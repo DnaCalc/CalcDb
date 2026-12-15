@@ -6,8 +6,10 @@ namespace CalcDb.Com.Odbc;
 internal enum OdbcStatementClassification : byte
 {
     SelectQuery = 1,
-    MutationOrDdl = 2,
-    Empty = 3,
+    DmlAction = 2,
+    DdlStatement = 3,
+    UnsupportedVerb = 4,
+    Empty = 5,
 }
 
 /// <summary>
@@ -44,10 +46,11 @@ internal static class OdbcSqlPreprocessor
             return new OdbcPreprocessedSql(OdbcStatementClassification.Empty, string.Empty, rawSql, string.Empty, []);
         }
 
-        if (IsMutationOrDdlKeyword(leadingKeyword))
+        OdbcStatementClassification classification = ClassifyKeyword(leadingKeyword);
+        if (classification is OdbcStatementClassification.DdlStatement or OdbcStatementClassification.UnsupportedVerb)
         {
             return new OdbcPreprocessedSql(
-                OdbcStatementClassification.MutationOrDdl,
+                classification,
                 leadingKeyword,
                 rawSql,
                 rawSql,
@@ -104,6 +107,15 @@ internal static class OdbcSqlPreprocessor
                     }
                     i++;
                 }
+                sb.Append(rawSql, start, i - start);
+                continue;
+            }
+
+            // Backtick-quoted identifier (`...` with `` escape; matches SQL_IDENTIFIER_QUOTE_CHAR = "`").
+            if (c == '`')
+            {
+                int start = i;
+                SkipQuoted(rawSql, ref i, '`');
                 sb.Append(rawSql, start, i - start);
                 continue;
             }
@@ -185,7 +197,7 @@ internal static class OdbcSqlPreprocessor
         }
 
         return new OdbcPreprocessedSql(
-            OdbcStatementClassification.SelectQuery,
+            classification,
             leadingKeyword,
             rawSql,
             sb.ToString(),
@@ -202,18 +214,31 @@ internal static class OdbcSqlPreprocessor
         return prefix;
     }
 
-    private static bool IsMutationOrDdlKeyword(string keyword) =>
-        keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("UPDATE", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("DELETE", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("CREATE", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("ALTER", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("DROP", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("GRANT", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("REVOKE", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("EXEC", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("EXECUTE", StringComparison.OrdinalIgnoreCase) ||
-        keyword.Equals("CALL", StringComparison.OrdinalIgnoreCase);
+    private static OdbcStatementClassification ClassifyKeyword(string keyword)
+    {
+        if (keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("UPDATE", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("DELETE", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("SELECT_INTO", StringComparison.OrdinalIgnoreCase))
+        {
+            return OdbcStatementClassification.DmlAction;
+        }
+        if (keyword.Equals("CREATE", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("ALTER", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("DROP", StringComparison.OrdinalIgnoreCase))
+        {
+            return OdbcStatementClassification.DdlStatement;
+        }
+        if (keyword.Equals("GRANT", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("REVOKE", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("EXEC", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("EXECUTE", StringComparison.OrdinalIgnoreCase) ||
+            keyword.Equals("CALL", StringComparison.OrdinalIgnoreCase))
+        {
+            return OdbcStatementClassification.UnsupportedVerb;
+        }
+        return OdbcStatementClassification.SelectQuery;
+    }
 
     /// <summary>
     /// Reads the leading SQL verb, skipping leading whitespace, comments, parenthesized UNION arms,
@@ -235,7 +260,7 @@ internal static class OdbcSqlPreprocessor
                     break;
                 }
                 char c = sql[i];
-                if (c is '\'' or '"')
+                if (c is '\'' or '"' or '`')
                 {
                     SkipQuoted(sql, ref i, c);
                     continue;
@@ -270,10 +295,10 @@ internal static class OdbcSqlPreprocessor
             first = ReadWord(sql, ref i);
         }
 
-        // Also detect SELECT ... INTO ... (make-table action query) as mutation, including after PARAMETERS or '('!
+        // Also detect SELECT ... INTO ... (make-table action query) as DML action, including after PARAMETERS or '('!
         if (first.Equals("SELECT", StringComparison.OrdinalIgnoreCase) && ContainsTopLevelSelectInto(sql, i))
         {
-            return "INSERT";
+            return "SELECT_INTO";
         }
 
         return first;
@@ -292,7 +317,7 @@ internal static class OdbcSqlPreprocessor
                 break;
             }
             char c = sql[i];
-            if (c is '\'' or '"')
+            if (c is '\'' or '"' or '`')
             {
                 SkipQuoted(sql, ref i, c);
                 continue;

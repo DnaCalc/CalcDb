@@ -178,12 +178,12 @@ internal static unsafe class OdbcDriver
                     return SQL_INVALID_HANDLE;
                 }
                 stmt.Diagnostics.Clear();
-                if (stmt.State == OdbcStatementState.SuspendedUnresolved)
+                if (stmt.State == OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
                 {
                     return stmt.Diagnostics.PostError(
                         "HY010",
                         0,
-                        "Function sequence error: statement has an unresolved operation.");
+                        "Function sequence error: statement has an active or unresolved operation.");
                 }
                 stmt.ParentConnection.UnregisterStatement(stmt);
                 stmt.FreeOwnedResources(Handles);
@@ -313,6 +313,7 @@ internal static unsafe class OdbcDriver
                 parsed.Dbq,
                 parsed.Password,
                 effectiveReadOnly,
+                dbc.IsTableInUseByCursor,
                 out OdbcOpenDatabase? database,
                 out string sqlState,
                 out int nativeError,
@@ -395,6 +396,7 @@ internal static unsafe class OdbcDriver
                 dsnOrPath,
                 pwd,
                 effectiveReadOnly,
+                dbc.IsTableInUseByCursor,
                 out OdbcOpenDatabase? database,
                 out string sqlState,
                 out int nativeError,
@@ -455,6 +457,11 @@ internal static unsafe class OdbcDriver
             return SQL_INVALID_HANDLE;
         }
 
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
+
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -464,7 +471,7 @@ internal static unsafe class OdbcDriver
                 return stmt.CloseCursor(requireOpenCursor: false);
 
             case SQL_UNBIND:
-                if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+                if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
                 {
                     return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: cannot unbind while statement operation is active.");
                 }
@@ -472,7 +479,7 @@ internal static unsafe class OdbcDriver
                 return SQL_SUCCESS;
 
             case SQL_RESET_PARAMS:
-                if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+                if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
                 {
                     return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: cannot reset parameters while statement operation is active.");
                 }
@@ -489,6 +496,11 @@ internal static unsafe class OdbcDriver
         if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
         {
             return SQL_INVALID_HANDLE;
+        }
+
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
         }
 
         stmt.Diagnostics.Clear();
@@ -632,15 +644,17 @@ internal static unsafe class OdbcDriver
                 return WriteInfoUShort(SQL_IC_MIXED, infoValuePtr, stringLengthPtr);
             case SQL_CURSOR_COMMIT_BEHAVIOR:
                 return WriteInfoUShort(SQL_CB_CLOSE, infoValuePtr, stringLengthPtr);
+            case SQL_CURSOR_ROLLBACK_BEHAVIOR:
+                return WriteInfoUShort(SQL_CB_CLOSE, infoValuePtr, stringLengthPtr);
             case SQL_TXN_CAPABLE:
-                // Honest per II-14 §31: SQLEndTran is added in W-L6/mutation-transaction-cancel (p2bs).
-                return WriteInfoUShort(SQL_TC_NONE, infoValuePtr, stringLengthPtr);
+                // Honest per II-14 §§31, 35 (W-L6/mutation-transaction-cancel p2bs): DML transactions supported via TransactionCoordinator.
+                return WriteInfoUShort(SQL_TC_DML, infoValuePtr, stringLengthPtr);
             case SQL_NULL_COLLATION:
                 return WriteInfoUShort(SQL_NC_LOW, infoValuePtr, stringLengthPtr);
 
             // 32-bit SQLUINTEGER metadata.
             case SQL_GETDATA_EXTENSIONS:
-                // Honest per II-14 §§31, 33: advertise only qualified GetData extensions (SQL_GD_BLOCK waits for SQLSetPos in p2bs).
+                // Honest per II-14 §§31, 33: advertise only qualified GetData extensions (SQL_GD_BLOCK stays unadvertised while SQLSetPos is unmodelled).
                 return WriteInfoUInt(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND, infoValuePtr, stringLengthPtr);
             case SQL_FETCH_DIRECTION:
                 return WriteInfoUInt(
@@ -655,9 +669,9 @@ internal static unsafe class OdbcDriver
             case SQL_ASYNC_MODE:
                 return WriteInfoUInt(SQL_AM_NONE, infoValuePtr, stringLengthPtr);
             case SQL_TXN_ISOLATION_OPTION:
-                return WriteInfoUInt(0, infoValuePtr, stringLengthPtr);
+                return WriteInfoUInt(SQL_TXN_READ_COMMITTED, infoValuePtr, stringLengthPtr);
             case SQL_DEFAULT_TXN_ISOLATION:
-                return WriteInfoUInt(0, infoValuePtr, stringLengthPtr);
+                return WriteInfoUInt(SQL_TXN_READ_COMMITTED, infoValuePtr, stringLengthPtr);
 
             default:
                 dbc.LastRefusalReason = $"NotModelled.OdbcInfoType({infoType})";
@@ -951,14 +965,7 @@ internal static unsafe class OdbcDriver
                 {
                     return dbc.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_AUTOCOMMIT value {(nuint)valuePtr}.");
                 }
-                if (autocommit == SQL_AUTOCOMMIT_OFF)
-                {
-                    // Honest per II-14 §31: SQL_TXN_CAPABLE == SQL_TC_NONE until W-L6/mutation-transaction-cancel (p2bs).
-                    dbc.LastRefusalReason = "NotModelled.OdbcManualTransaction";
-                    return dbc.Diagnostics.PostError("HYC00", 0, "Manual transactions (SQL_AUTOCOMMIT_OFF) are not implemented until W-L6/mutation-transaction-cancel.");
-                }
-                dbc.Autocommit = SQL_AUTOCOMMIT_ON;
-                return SQL_SUCCESS;
+                return OdbcTransactionManager.SwitchAutocommit(dbc, autocommit);
 
             case SQL_ATTR_LOGIN_TIMEOUT:
                 if (!TryReadUIntValue(valuePtr, out uint loginTimeout))
@@ -977,14 +984,27 @@ internal static unsafe class OdbcDriver
                 return SQL_SUCCESS;
 
             case SQL_ATTR_TXN_ISOLATION:
+                if (dbc.State == OdbcConnectionState.InManualTransaction)
+                {
+                    return dbc.Diagnostics.PostError("HY011", 0, "Attribute cannot be set now: cannot change SQL_ATTR_TXN_ISOLATION while a transaction is active.");
+                }
+                if (dbc.State == OdbcConnectionState.Unresolved)
+                {
+                    return dbc.Diagnostics.PostError("HY010", 0, "Function sequence error: connection is in an unresolved state.");
+                }
                 if (!TryReadUIntValue(valuePtr, out uint iso) ||
                     iso is not (SQL_TXN_READ_UNCOMMITTED or SQL_TXN_READ_COMMITTED or SQL_TXN_REPEATABLE_READ or SQL_TXN_SERIALIZABLE))
                 {
                     return dbc.Diagnostics.PostError("HY024", 0, $"Invalid SQL_ATTR_TXN_ISOLATION value {(nuint)valuePtr}.");
                 }
-                // Honest per II-14 §31: SQL_TXN_ISOLATION_OPTION == 0 until W-L6/mutation-transaction-cancel (p2bs).
-                dbc.LastRefusalReason = "NotModelled.OdbcTransactionIsolation";
-                return dbc.Diagnostics.PostError("HYC00", 0, "Transaction isolation configuration is not implemented until W-L6/mutation-transaction-cancel.");
+                if (iso != SQL_TXN_READ_COMMITTED)
+                {
+                    // Honest per II-14 §31: matches advertised SQL_TXN_ISOLATION_OPTION == SQL_TXN_READ_COMMITTED.
+                    dbc.LastRefusalReason = $"NotModelled.OdbcTransactionIsolation({iso})";
+                    return dbc.Diagnostics.PostError("HYC00", 0, $"Transaction isolation level {iso} is not supported; only SQL_TXN_READ_COMMITTED is supported.");
+                }
+                dbc.TxnIsolation = SQL_TXN_READ_COMMITTED;
+                return SQL_SUCCESS;
 
             case SQL_ATTR_ODBC_CURSORS:
                 if (dbc.State != OdbcConnectionState.Allocated)
@@ -1061,7 +1081,7 @@ internal static unsafe class OdbcDriver
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
-        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
         {
             return stmt.Diagnostics.PostError(
                 "HY010",
@@ -1205,7 +1225,7 @@ internal static unsafe class OdbcDriver
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
-        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
         {
             return stmt.Diagnostics.PostError(
                 "HY010",
@@ -1812,6 +1832,42 @@ internal static unsafe class OdbcDriver
         return OdbcStatementExecutor.MoreResults(stmt);
     }
 
+    // -------------------------------------------------------------------------
+    // W-L6/mutation-transaction-cancel (p2bs): Transactions and cancellation.
+    // -------------------------------------------------------------------------
+
+    public static short EndTran(short handleType, nint handle, short completionType) =>
+        OdbcTransactionManager.EndTran(Handles, handleType, handle, completionType);
+
+    public static short Cancel(nint hStmt)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_STMT, hStmt, out OdbcStatementHandle? stmt) || stmt is null)
+        {
+            return SQL_INVALID_HANDLE;
+        }
+        return OdbcCancellationManager.CancelStatement(stmt);
+    }
+
+    public static short CancelHandle(short handleType, nint inputHandle) =>
+        OdbcCancellationManager.CancelHandle(Handles, handleType, inputHandle);
+
+    /// <summary>
+    /// Internal test-cleanup helper to release OS file handles when a fault-injection test deliberately leaves
+    /// a connection permanently <see cref="OdbcConnectionState.Unresolved"/> without recovery.
+    /// Never exposed via public <c>SQLDisconnect</c> or <c>SQLFreeHandle</c>.
+    /// </summary>
+    internal static void AbandonUnresolvedConnectionForDispose(nint hDbc)
+    {
+        if (!Handles.TryGet(SQL_HANDLE_DBC, hDbc, out OdbcConnectionHandle? dbc) || dbc is null)
+        {
+            return;
+        }
+        dbc.CloseAllChildrenOnDisconnect(Handles);
+        dbc.CloseDatabase(skipCloseCommit: true);
+        dbc.ParentEnvironment.UnregisterConnection(dbc);
+        Handles.Unregister(dbc);
+    }
+
     private static short AssociateApplicationDescriptor(OdbcStatementHandle stmt, bool isArd, nint descHandleValue)
     {
         // SQL_NULL_HANDLE reverts to the statement's original automatic descriptor.
@@ -1997,6 +2053,8 @@ internal static unsafe class OdbcDriver
         SQL_API_SQLALLOCHANDLE,
         SQL_API_SQLBINDCOL,
         SQL_API_SQLBINDPARAMETER,
+        SQL_API_SQLCANCEL,
+        SQL_API_SQLCANCELHANDLE,
         SQL_API_SQLCLOSECURSOR,
         SQL_API_SQLCOLATTRIBUTE,
         SQL_API_SQLCONNECT,
@@ -2005,6 +2063,7 @@ internal static unsafe class OdbcDriver
         SQL_API_SQLDESCRIBEPARAM,
         SQL_API_SQLDISCONNECT,
         SQL_API_SQLDRIVERCONNECT,
+        SQL_API_SQLENDTRAN,
         SQL_API_SQLEXECDIRECT,
         SQL_API_SQLEXECUTE,
         SQL_API_SQLFETCH,

@@ -3,66 +3,223 @@ using CalcDb.Com.Com;
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Isam;
+using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Values.Scalar;
-using CalcDb.Values.Windows;
 
 namespace CalcDb.Com.Odbc;
 
 /// <summary>
 /// Owned open database handle held by a connected <see cref="OdbcConnectionHandle"/> directly over shared
-/// <c>CalcDb.Storage</c> / <c>CalcDb.Format</c> / <c>CalcDb.Catalog</c> / <c>CalcDb.Isam</c>
-/// (II-14 §31; II-16 §23: never forwarding through DAO, ADO, or OLE DB).
+/// <c>CalcDb.Storage</c> / <c>CalcDb.Format</c> / <c>CalcDb.Catalog</c> / <c>CalcDb.Isam</c> / <c>CalcDb.Sql</c>
+/// (<see cref="ComDatabaseSession"/>, <see cref="TransactionCoordinator"/>, <see cref="ComSqlDatabase"/>;
+/// II-14 §§31–36; II-16 §23: never forwarding through DAO, ADO, or OLE DB).
 /// </summary>
-internal sealed class OdbcOpenDatabase : IDisposable
+internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
 {
     private const int DefaultCachePages = 256;
 
-    private readonly SessionFile _file;
-    private readonly EncryptedDatabaseFile _encryptedFile;
-    private readonly OdbcSqlDatabase _sqlDatabase;
+    /// <summary>
+    /// Process-local lock, committed-page, and schema-change refresh coordinator shared across simultaneously open
+    /// <see cref="OdbcOpenDatabase"/> connections to the same canonical file path, enforcing genuine
+    /// <c>SQL_TXN_READ_COMMITTED</c> visibility between sibling ODBC connections without coupling to DAO/ADO.
+    /// </summary>
+    private sealed class OdbcPathCoordinator
+    {
+        private static readonly Lock RegistryGate = new();
+        private static readonly Dictionary<string, OdbcPathCoordinator> Active = new(StringComparer.OrdinalIgnoreCase);
+
+        private readonly Lock _gate = new();
+        private readonly string _fullPath;
+        private readonly HashSet<OdbcOpenDatabase> _sessions = [];
+        private int _refs;
+
+        private OdbcPathCoordinator(string fullPath)
+        {
+            _fullPath = fullPath;
+        }
+
+        public LocalLockManager Locks { get; } = new();
+
+        public static OdbcPathCoordinator Acquire(string fullPath)
+        {
+            lock (RegistryGate)
+            {
+                if (!Active.TryGetValue(fullPath, out OdbcPathCoordinator? coord))
+                {
+                    coord = new OdbcPathCoordinator(fullPath);
+                    Active.Add(fullPath, coord);
+                }
+                coord._refs++;
+                return coord;
+            }
+        }
+
+        public void Register(OdbcOpenDatabase db)
+        {
+            lock (_gate)
+            {
+                _sessions.Add(db);
+            }
+        }
+
+        public void UnregisterAndRelease(OdbcOpenDatabase? db)
+        {
+            if (db is not null)
+            {
+                lock (_gate)
+                {
+                    _sessions.Remove(db);
+                }
+            }
+            lock (RegistryGate)
+            {
+                _refs--;
+                if (_refs <= 0)
+                {
+                    Active.Remove(_fullPath);
+                }
+            }
+        }
+
+        public void NotifyDiskWrite(OdbcOpenDatabase writer, IReadOnlyCollection<ulong> pages, ulong extentPages)
+        {
+            OdbcOpenDatabase[] peers;
+            lock (_gate)
+            {
+                if (_sessions.Count <= 1)
+                {
+                    return;
+                }
+                peers = [.. _sessions];
+            }
+
+            foreach (OdbcOpenDatabase peer in peers)
+            {
+                if (ReferenceEquals(peer, writer))
+                {
+                    continue;
+                }
+                peer.RecordExternalDiskWrite(pages, extentPages);
+            }
+        }
+
+        public void NotifySchemaChanged(OdbcOpenDatabase writer)
+        {
+            OdbcOpenDatabase[] peers;
+            lock (_gate)
+            {
+                if (_sessions.Count <= 1)
+                {
+                    return;
+                }
+                peers = [.. _sessions];
+            }
+
+            foreach (OdbcOpenDatabase peer in peers)
+            {
+                if (ReferenceEquals(peer, writer))
+                {
+                    continue;
+                }
+                peer.RecordExternalSchemaChange();
+            }
+        }
+    }
+
+    private readonly OdbcPathCoordinator _pathCoordinator;
+    private readonly ComDatabaseSession _session;
+    private readonly ComSqlDatabase _sqlDatabase;
+    private readonly Func<string, bool>? _isTableInUse;
+    private readonly Lock _externalRefreshGate = new();
+    private readonly HashSet<ulong> _pendingExternalPages = [];
+    private ulong _pendingExternalExtent;
+    private bool _pendingExternalSchemaReload;
+
+    // Overlay-scoped schema caches for uncommitted depth-1 manual-transaction DDL (Gate 4 Finding 1).
+    private CatalogSnapshot? _overlayCatalog;
+    private IReadOnlyList<Relationship>? _overlayRelationships;
+    private Dictionary<int, TableEditContext>? _overlayEditContexts;
+    private List<MutationSemantics>? _retiredOverlaySemantics;
+    private CatalogRelationshipContext? _overlayRelationshipContext;
+    private ExpressionRuleBinder? _overlayRuleBinder;
+
+    private QueryCatalog? _queries;
+    private bool _queriesLoaded;
     private bool _disposed;
 
     private OdbcOpenDatabase(
         string fullPath,
         bool isReadOnly,
+        OdbcPathCoordinator pathCoordinator,
+        ComDatabaseSession session,
         SessionFile file,
-        EncryptedDatabaseFile encryptedFile,
-        PageCache cache,
-        FileProfile profile,
-        DatabaseHeader header,
-        ulong pageCount,
-        CatalogSnapshot catalog)
+        TransactionCoordinator transactions,
+        Func<string, bool>? isTableInUse)
     {
         FullPath = fullPath;
         IsReadOnly = isReadOnly;
-        _file = file;
-        _encryptedFile = encryptedFile;
-        Cache = cache;
-        Profile = profile;
-        Header = header;
-        PageCount = pageCount;
-        Catalog = catalog;
-        Source = new PageSource(cache);
-        _sqlDatabase = new OdbcSqlDatabase(this);
+        _pathCoordinator = pathCoordinator;
+        _session = session;
+        Transactions = transactions;
+        _isTableInUse = isTableInUse;
+        _sqlDatabase = new ComSqlDatabase(this);
+
+        file.OnPagesWritten = (pages, extentPages) => _pathCoordinator.NotifyDiskWrite(this, pages, extentPages);
+        _pathCoordinator.Register(this);
     }
 
     public string FullPath { get; }
     public bool IsReadOnly { get; }
-    public PageCache Cache { get; }
-    public FileProfile Profile { get; }
-    public FormatDescriptor Format => Profile.Descriptor;
-    public DatabaseHeader Header { get; }
-    public ulong PageCount { get; }
-    public CatalogSnapshot Catalog { get; }
-    public PageSource Source { get; }
+    public ComDatabaseSession Session => _session;
+    public TransactionCoordinator Transactions { get; }
+    public PageCache Cache => _session.Cache;
+    public FileProfile Profile => _session.Profile;
+    public FormatDescriptor Format => _session.Format;
+    public DatabaseHeader Header => _session.Header;
+    public TextSortOrder? SortOrder => _session.Header.SortOrder;
+
+    private bool HasActiveOverlaySchema =>
+        Transactions.HasSchemaChanges(_session.Cache) && Transactions.OverlayOf(_session.Cache) is not null;
+
+    public CatalogSnapshot Catalog => HasActiveOverlaySchema
+        ? _overlayCatalog ??= CatalogBootstrap.Open(
+            Cache,
+            Format,
+            PageCount,
+            out _,
+            readProperties: true,
+            overlay: Transactions.OverlayOf(Cache)) ?? _session.Catalog
+        : _session.Catalog;
+
+    public ulong PageCount => Transactions.OverlayOf(_session.Cache) is { } overlay
+        ? PageAllocator.ExtentOf(_session.Cache, _session.PageCount, overlay)
+        : _session.PageCount;
+
+    public bool ReadOnly => IsReadOnly;
     public ISqlDatabase SqlDatabase => _sqlDatabase;
+    public ISqlSchemaDatabase SqlSchemaDatabase => _sqlDatabase;
+
+    public QueryCatalog? Queries
+    {
+        get
+        {
+            if (!_queriesLoaded)
+            {
+                _queriesLoaded = true;
+                _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _);
+            }
+            return _queries;
+        }
+    }
 
     public static bool TryOpen(
         string dbqPath,
         string databasePassword,
         bool isReadOnly,
+        Func<string, bool>? isTableInUse,
         out OdbcOpenDatabase? database,
         out string sqlState,
         out int nativeError,
@@ -104,6 +261,9 @@ internal sealed class OdbcOpenDatabase : IDisposable
 
         bool kept = false;
         EncryptedDatabaseFile? encryptedFile = null;
+        OdbcPathCoordinator? coordinator = null;
+        ComDatabaseSession? session = null;
+        TransactionCoordinator? transactions = null;
         try
         {
             byte[] headerBytes = new byte[4096];
@@ -151,7 +311,8 @@ internal sealed class OdbcOpenDatabase : IDisposable
 
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, locks: null, cipher, out encryptedFile);
+            coordinator = OdbcPathCoordinator.Acquire(fullPath);
+            PageCache cache = file.CreateCache(format.PageSize, DefaultCachePages, coordinator.Locks, cipher, out encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {
@@ -161,7 +322,27 @@ internal sealed class OdbcOpenDatabase : IDisposable
                 return false;
             }
 
-            database = new OdbcOpenDatabase(fullPath, isReadOnly, file, encryptedFile, cache, profile, header, pageCount, catalog);
+            session = new ComDatabaseSession(
+                file,
+                lockFile: null,
+                cache,
+                profile,
+                header,
+                pageCount,
+                catalog,
+                readOnly: isReadOnly,
+                ownerLabel: "ODBC connection",
+                exclusive: false,
+                encryptedFile: encryptedFile);
+
+            LockerId locker = ComDatabaseSession.NextLocker();
+            transactions = new TransactionCoordinator(locker)
+            {
+                Publisher = isReadOnly ? null : new LockerAttributedPublicationTarget(session, locker),
+                WaitPolicy = LockWaitPolicy.Default,
+            };
+
+            database = new OdbcOpenDatabase(fullPath, isReadOnly, coordinator, session, file, transactions, isTableInUse);
             kept = true;
             sqlState = "00000";
             nativeError = 0;
@@ -172,19 +353,310 @@ internal sealed class OdbcOpenDatabase : IDisposable
         {
             if (!kept)
             {
+                transactions?.Dispose();
+                if (session is not null)
+                {
+                    session.DisposeAll();
+                }
+                else
+                {
+                    file.Dispose();
+                }
                 encryptedFile?.Dispose();
-                file.Dispose();
+                if (coordinator is not null)
+                {
+                    coordinator.UnregisterAndRelease(null);
+                }
             }
         }
     }
 
+    public ExpressionContext CreateExpressionContext(ExpressionUse use) => _session.CreateExpressionContext(use);
+
+    public TableDefinition? Definition(CatalogEntry entry, out string? failure)
+    {
+        if (HasActiveOverlaySchema && Transactions.OverlayOf(Cache) is { } overlay)
+        {
+            return ComDatabaseSession.DecodeTableDefinition(
+                new PageSource(Cache, overlay),
+                Format,
+                entry,
+                () => _session.Blob(entry, out _),
+                out failure);
+        }
+        return _session.Definition(entry, out failure);
+    }
+
+    public TableEditContext? EditContext(CatalogEntry entry, out string? failure)
+    {
+        if (!HasActiveOverlaySchema)
+        {
+            return _session.EditContext(entry, out failure);
+        }
+
+        failure = null;
+        if ((_overlayEditContexts ??= []).TryGetValue(entry.Id, out TableEditContext? known))
+        {
+            return known;
+        }
+        if (Definition(entry, out failure) is not { } table)
+        {
+            return null;
+        }
+        PropertyBlob? blob = _session.Blob(entry, out failure);
+        if (failure is not null)
+        {
+            return null;
+        }
+        if (Relationships(out failure) is not { } relationships)
+        {
+            return null;
+        }
+        if (_session.CheckConstraints(out failure) is not { } checkConstraints)
+        {
+            return null;
+        }
+
+        ulong extent = PageCount;
+        _overlayRuleBinder ??= new ExpressionRuleBinder(CreateExpressionContext(ExpressionUse.Query));
+        MutationSemantics semantics = MutationSemantics.Compile(
+            entry.Name,
+            table,
+            blob,
+            _overlayRuleBinder,
+            Format.IndexDescriptor,
+            CheckConstraintCatalog.ForTable(checkConstraints, entry.Name));
+        try
+        {
+            _overlayRelationshipContext ??= new CatalogRelationshipContext(Cache, Format, relationships, extent, ResolveOverlayEditContextByName);
+            IRelationshipProbe? relProbe = _overlayRelationshipContext.ForTable(entry.Name, table);
+            TableEditContext context = new(
+                semantics,
+                new StoredUniqueProbe(Cache, Format, table, extent),
+                SessionLocale.Lcid,
+                relProbe is not null,
+                new TableFootprints(Cache, Format, table, extent),
+                relProbe);
+            if (semantics.HasAppendOnlyColumns)
+            {
+                IMutationRuleBinder binder = _overlayRuleBinder;
+                int tableId = entry.Id;
+                CatalogSnapshot snap = Catalog;
+                ulong ext = extent;
+                context.AfterRowMutation = (ws, kind, newVals, oldVals) =>
+                    ComplexVersionHistory.RecordIfNeeded(Cache, Format, snap, ext, SessionLocale.Lcid, semantics, tableId, binder, ws, kind, newVals, oldVals);
+            }
+            _overlayEditContexts.Add(entry.Id, context);
+            return context;
+        }
+        catch
+        {
+            semantics.Dispose();
+            throw;
+        }
+    }
+
+    private TableEditContext? ResolveOverlayEditContextByName(string tableName)
+    {
+        CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e =>
+            CatalogRelationshipContext.NamesEqual(e.Name, tableName));
+        return entry is null ? null : EditContext(entry, out _);
+    }
+
+    public SchemaWriter? OpenSchemaWriter(out string? failure)
+    {
+        if (Transactions.OverlayOf(Cache) is { } overlay)
+        {
+            if (_session.SchemaFailure is { } stale)
+            {
+                failure = stale;
+                return null;
+            }
+            failure = null;
+            return new SchemaWriter(Cache, Format, Catalog, PageCount, Header.SortOrder, overlay);
+        }
+        return _session.OpenSchemaWriter(out failure);
+    }
+
+    public void SqlSchemaPublished(ulong extentPages)
+    {
+        // Inside an uncommitted manual transaction: refresh only overlay schema caches without inflating
+        // committed _session._extentPages or broadcasting uncommitted DDL to sibling connections (Gate 4 Finding 1).
+        if (Transactions.Depth > 0)
+        {
+            ClearOverlaySchemaCache();
+            _sqlDatabase.Forget();
+            return;
+        }
+
+        _session.SqlSchemaPublished(
+            extentPages,
+            IsTableInUse,
+            onCatalogReloaded: () =>
+            {
+                ClearOverlaySchemaCache();
+                _sqlDatabase.Forget();
+            });
+        _pathCoordinator.NotifySchemaChanged(this);
+    }
+
+    public void OnCommittedSchemaChanges()
+    {
+        ClearOverlaySchemaCache();
+        SqlSchemaPublished(Cache.KnownExtentPages);
+    }
+
+    public void ClearOverlaySchemaCache(bool forceDisposeAll = false)
+    {
+        _overlayCatalog = null;
+        _overlayRelationships = null;
+        _queries = null;
+        _queriesLoaded = false;
+
+        if (_overlayEditContexts is not null)
+        {
+            foreach (TableEditContext ctx in _overlayEditContexts.Values)
+            {
+                if (!forceDisposeAll && IsTableInUse(ctx.Semantics.TableName))
+                {
+                    (_retiredOverlaySemantics ??= []).Add(ctx.Semantics);
+                }
+                else
+                {
+                    ctx.Semantics.Dispose();
+                }
+            }
+            _overlayEditContexts = null;
+        }
+        if (forceDisposeAll && _retiredOverlaySemantics is not null)
+        {
+            foreach (MutationSemantics semantics in _retiredOverlaySemantics)
+            {
+                semantics.Dispose();
+            }
+            _retiredOverlaySemantics = null;
+        }
+        _overlayRelationshipContext = null;
+        _overlayRuleBinder = null;
+    }
+
+    public void InvalidateSqlCache()
+    {
+        ClearOverlaySchemaCache();
+        _sqlDatabase.Forget();
+    }
+
+    public IReadOnlyList<Relationship>? Relationships(out string? failure)
+    {
+        if (!HasActiveOverlaySchema)
+        {
+            return _session.Relationships(out failure);
+        }
+        failure = null;
+        if (_overlayRelationships is null)
+        {
+            _overlayRelationships = RelationshipCatalog.Read(Cache, Format, Catalog, PageCount, out failure);
+            if (_overlayRelationships is null)
+            {
+                failure = "MSysRelationships cannot be read: " + failure;
+            }
+        }
+        return _overlayRelationships;
+    }
+
+    public bool IsTableInUse(string tableName) =>
+        _isTableInUse is not null && _isTableInUse(tableName);
+
     /// <summary>
-    /// Resolves a local user table definition directly over shared <c>CalcDb.Catalog</c>/<c>CalcDb.Format</c>
-    /// (extension seam for <c>W-L6/bound-query-streams</c> <c>nn75</c>).
+    /// Refreshes clean cached pages and schema snapshots written to disk by sibling ODBC connections so each
+    /// connection observes committed updates immediately (<c>SQL_TXN_READ_COMMITTED</c>) without seeing uncommitted overlays.
+    /// </summary>
+    public void RefreshExternalCommittedWrites()
+    {
+        ulong[] pages;
+        ulong extent;
+        bool schemaReload;
+        lock (_externalRefreshGate)
+        {
+            if (_pendingExternalPages.Count == 0 && _pendingExternalExtent == 0 && !_pendingExternalSchemaReload)
+            {
+                return;
+            }
+            pages = [.. _pendingExternalPages];
+            extent = _pendingExternalExtent;
+            schemaReload = _pendingExternalSchemaReload;
+            _pendingExternalPages.Clear();
+            _pendingExternalExtent = 0;
+            _pendingExternalSchemaReload = false;
+        }
+
+        if (extent > Cache.KnownExtentPages)
+        {
+            Cache.NoteExtent(extent);
+        }
+        if (pages.Length > 0)
+        {
+            Cache.RefreshFromFile(pages);
+        }
+
+        if (!schemaReload)
+        {
+            foreach (ulong pg in pages)
+            {
+                if (pg <= 2)
+                {
+                    schemaReload = true;
+                    break;
+                }
+            }
+        }
+
+        if (schemaReload)
+        {
+            _session.ReloadCatalogFromCache(IsTableInUse, InvalidateSqlCache);
+        }
+        else if (pages.Length > 0)
+        {
+            InvalidateSqlCache();
+        }
+    }
+
+    public void RefreshBeforeWrite(bool allPages)
+    {
+        RefreshExternalCommittedWrites();
+        _session.RefreshBeforeWrite(allPages);
+    }
+
+    private void RecordExternalDiskWrite(IReadOnlyCollection<ulong> pages, ulong extentPages)
+    {
+        lock (_externalRefreshGate)
+        {
+            foreach (ulong p in pages)
+            {
+                _pendingExternalPages.Add(p);
+            }
+            if (extentPages > _pendingExternalExtent)
+            {
+                _pendingExternalExtent = extentPages;
+            }
+        }
+    }
+
+    private void RecordExternalSchemaChange()
+    {
+        lock (_externalRefreshGate)
+        {
+            _pendingExternalSchemaReload = true;
+        }
+    }
+
+    /// <summary>
+    /// Resolves a local user table definition directly over shared <c>CalcDb.Catalog</c>/<c>CalcDb.Format</c>.
     /// </summary>
     public bool TryResolveTable(string tableName, out CatalogEntry? entry, out TableDefinition? definition, out string? failure)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        RefreshExternalCommittedWrites();
         entry = Catalog.LocalTables(Format).FirstOrDefault(e =>
             string.Equals(e.Name, tableName, StringComparison.OrdinalIgnoreCase));
         if (entry is null)
@@ -193,139 +665,38 @@ internal sealed class OdbcOpenDatabase : IDisposable
             failure = $"Table '{tableName}' not found.";
             return false;
         }
-
-        TableDefSegmentView? view = TableDefSegmentView.Open((uint)entry.Id, PinCopy, Format, 64, out failure);
-        TableDefinition? raw = view is null ? null : TableDefDecoder.Decode(view, (uint)entry.Id, Format, out failure);
-        if (raw is null)
-        {
-            definition = null;
-            return false;
-        }
-
-        if (raw.Columns.Any(c => ScalarCodecs.IsCalculated(c, Format.Payload)))
-        {
-            PropertyBlob? blob = entry.Properties is { Length: > 0 } cached ? PropertyBlob.Read(cached, out _) : null;
-            definition = blob is null ? raw : ScalarCodecs.BindCalculatedResults(raw, blob, Format.Payload);
-        }
-        else
-        {
-            definition = raw;
-        }
-
-        failure = null;
-        return true;
+        definition = Definition(entry, out failure);
+        return definition is not null;
     }
 
-    private ReadOnlyMemory<byte>? PinCopy(uint page)
-    {
-        using PagePin? pin = Cache.Pin(page).Pin;
-        return pin is null ? null : pin.Bytes.ToArray();
-    }
+    public void Dispose() => Dispose(skipCloseCommit: false);
 
-    public void Dispose()
+    public void Dispose(bool skipCloseCommit)
     {
         if (_disposed)
         {
             return;
         }
         _disposed = true;
-        _sqlDatabase.ClearCache();
-        _encryptedFile.Dispose();
-        _file.Dispose();
-    }
-
-    /// <summary>
-    /// Direct <see cref="ISqlDatabase"/> adapter over <see cref="OdbcOpenDatabase"/> so ODBC read queries execute
-    /// strictly through the shared <c>CalcDb.Sql</c> + <c>CalcDb.Isam</c> + <c>CalcDb.Catalog</c> + <c>CalcDb.Values</c>
-    /// engine without touching DAO, ADO, or OLE DB (II-14 §§31, 36; II-16 §23; <c>W-L6/bound-query-streams</c> <c>nn75</c>).
-    /// </summary>
-    private sealed class OdbcSqlDatabase : ISqlDatabase
-    {
-        private readonly OdbcOpenDatabase _db;
-        private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
-        private QueryCatalog? _queries;
-        private bool _queriesLoaded;
-
-        public OdbcSqlDatabase(OdbcOpenDatabase db)
+        try
         {
-            _db = db;
-            TextCollation? collation = DatabaseCollation.For(db.Header.SortOrder);
-            Context = new ExpressionContext(
-                SessionLocale.Lcid,
-                TextCompareMode.Database,
-                collation,
-                ExpressionUse.Query,
-                WindowsTextCollation.For(SessionLocale.Lcid));
-        }
-
-        public ExpressionContext Context { get; }
-
-        public void ClearCache() => _tables.Clear();
-
-        public TableDefinition? Table(string name)
-        {
-            if (_tables.TryGetValue(name, out TableDefinition? cached))
+            if (!IsReadOnly && !skipCloseCommit && Transactions.UnresolvedAttempts.Count == 0 && Transactions.Depth == 0)
             {
-                return cached;
+                _session.CloseCommit(Transactions);
             }
-            TableDefinition? resolved = _db.TryResolveTable(name, out _, out TableDefinition? def, out _) ? def : null;
-            _tables[name] = resolved;
-            return resolved;
         }
-
-        public bool IsQuery(string name)
+        catch (Exception)
         {
-            QueryCatalog? catalog = GetQueries();
-            return catalog is not null &&
-                   catalog.Queries.Any(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase));
+            // Never throw across SQLDisconnect/Dispose cleanup.
         }
-
-        public string? SavedSelectSql(string name)
+        finally
         {
-            QueryCatalog? catalog = GetQueries();
-            if (catalog?.Queries.FirstOrDefault(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase)) is { Family: QueryFamily.Select } q &&
-                !q.Role(QueryAttributes.Parameter).Any() &&
-                !q.Role(QueryAttributes.Options).Any(r => (r.Flag & 0x0004) != 0))
-            {
-                return QuerySql.Render(q).Text;
-            }
-            return null;
-        }
-
-        public RowReader? OpenRows(TableDefinition table, out string? failure)
-        {
-            RowReader? reader = RowReader.Open(_db.Source, _db.Format, table, _db.PageCount, out TraversalFailure? f);
-            failure = f?.Predicate;
-            return reader;
-        }
-
-        public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure)
-        {
-            failure = null;
-            return new IndexNavigator(_db.Source, _db.Format, index, table.FirstPage);
-        }
-
-        public bool IsSystemTable(string name, TableDefinition table) =>
-            table.TableType == 0x53
-            || string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase)
-            || (_db.Catalog.LocalTables(_db.Format).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) is { } entry
-                && (entry.Flags & unchecked((int)0x80000002)) != 0);
-
-        public IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure) =>
-            ComplexColumnsCatalog.ReadForTable(_db.Cache, _db.Format, _db.Catalog, _db.PageCount, (int)table.FirstPage, out failure);
-
-        public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
-            ComplexColumnsCatalog.OpenFlatTable(_db.Cache, _db.Format, flatTableId, out failure);
-
-        private QueryCatalog? GetQueries()
-        {
-            if (!_queriesLoaded)
-            {
-                _queriesLoaded = true;
-                _queries = QueryCatalog.Read(_db.Cache, _db.Format, _db.Catalog, _db.PageCount, out _);
-            }
-            return _queries;
+            ClearOverlaySchemaCache(forceDisposeAll: true);
+            _sqlDatabase.Dispose();
+            Transactions.Dispose();
+            _session.DisposeAll();
+            _session.EncryptedFile?.Dispose();
+            _pathCoordinator.UnregisterAndRelease(this);
         }
     }
 }

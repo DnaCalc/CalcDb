@@ -257,15 +257,19 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCOPYDESC, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
 
-            // Honest capability advertisement (II-14 §31): nn75 query/fetch/GetData functions return SQL_TRUE;
-            // functions belonging to W-L6/mutation-transaction-cancel (p2bs) return SQL_FALSE.
+            // Honest capability advertisement (II-14 §31): implemented functions return SQL_TRUE;
+            // unmodelled functions (SQLSetPos, SQLBulkOperations) remain SQL_FALSE.
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLFETCH, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLGETDATA, &supported));
             Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLENDTRAN, &supported));
-            Assert.Equal((ushort)SQL_FALSE, supported);
+            Assert.Equal((ushort)SQL_TRUE, supported);
             Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCANCEL, &supported));
+            Assert.Equal((ushort)SQL_TRUE, supported);
+            Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLCANCELHANDLE, &supported));
+            Assert.Equal((ushort)SQL_TRUE, supported);
+            Assert.Equal(SQL_SUCCESS, Api.SQLGetFunctions(hDbc, SQL_API_SQLSETPOS, &supported));
             Assert.Equal((ushort)SQL_FALSE, supported);
 
             // SQL_API_ODBC3_ALL_FUNCTIONS 250-word bitmask matches individual queries.
@@ -276,7 +280,11 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             Assert.True(HasBit(bitmap, SQL_API_SQLGETDIAGREC));
             Assert.True(HasBit(bitmap, SQL_API_SQLSETDESCFIELD));
             Assert.True(HasBit(bitmap, SQL_API_SQLFETCH));
-            Assert.False(HasBit(bitmap, SQL_API_SQLENDTRAN));
+            Assert.True(HasBit(bitmap, SQL_API_SQLENDTRAN));
+            Assert.True(HasBit(bitmap, SQL_API_SQLCANCEL));
+            Assert.True(HasBit(bitmap, SQL_API_SQLCANCELHANDLE));
+            Assert.False(HasBit(bitmap, SQL_API_SQLSETPOS));
+            Assert.False(HasBit(bitmap, SQL_API_SQLBULKOPERATIONS));
         }
         finally
         {
@@ -419,7 +427,10 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Equal((ushort)64, GetInfoUShort(hDbc, SQL_MAX_COLUMN_NAME_LEN));
                 Assert.Equal((ushort)64, GetInfoUShort(hDbc, SQL_MAX_TABLE_NAME_LEN));
                 Assert.Equal((ushort)64, GetInfoUShort(hDbc, SQL_MAX_IDENTIFIER_LEN));
-                Assert.Equal((ushort)SQL_TC_NONE, GetInfoUShort(hDbc, SQL_TXN_CAPABLE));
+                Assert.Equal((ushort)SQL_TC_DML, GetInfoUShort(hDbc, SQL_TXN_CAPABLE));
+                Assert.Equal((ushort)SQL_CB_CLOSE, GetInfoUShort(hDbc, SQL_CURSOR_ROLLBACK_BEHAVIOR));
+                Assert.Equal(SQL_TXN_READ_COMMITTED, GetInfoUInt(hDbc, SQL_DEFAULT_TXN_ISOLATION));
+                Assert.Equal(SQL_TXN_READ_COMMITTED, GetInfoUInt(hDbc, SQL_TXN_ISOLATION_OPTION));
                 Assert.Equal(SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND, GetInfoUInt(hDbc, SQL_GETDATA_EXTENSIONS));
                 Assert.Equal(SQL_AM_NONE, GetInfoUInt(hDbc, SQL_ASYNC_MODE));
 
@@ -1170,14 +1181,15 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
             {
                 Assert.True(OdbcDriver.Handles.TryGet(SQL_HANDLE_DBC, hDbc, out OdbcConnectionHandle? dbcObj) && dbcObj is not null);
 
-                // Finding 5: capability honesty (HYC00 for unmodelled manual txn / isolation).
-                Assert.Equal(SQL_ERROR, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_OFF, 0));
-                Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_DBC, hDbc));
-                Assert.Equal("NotModelled.OdbcManualTransaction", dbcObj.LastRefusalReason);
+                // Finding 5: capability honesty — manual txn and SQL_TXN_READ_COMMITTED are now admitted (p2bs),
+                // while unsupported isolation levels (e.g. SQL_TXN_SERIALIZABLE) refuse honestly with HYC00.
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_OFF, 0));
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_AUTOCOMMIT, (void*)SQL_AUTOCOMMIT_ON, 0));
 
-                Assert.Equal(SQL_ERROR, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_TXN_ISOLATION, (void*)SQL_TXN_READ_COMMITTED, 0));
+                Assert.Equal(SQL_SUCCESS, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_TXN_ISOLATION, (void*)SQL_TXN_READ_COMMITTED, 0));
+                Assert.Equal(SQL_ERROR, Api.SQLSetConnectAttrW(hDbc, SQL_ATTR_TXN_ISOLATION, (void*)SQL_TXN_SERIALIZABLE, 0));
                 Assert.Equal("HYC00", ReadDiagSqlState(SQL_HANDLE_DBC, hDbc));
-                Assert.Equal("NotModelled.OdbcTransactionIsolation", dbcObj.LastRefusalReason);
+                Assert.Equal($"NotModelled.OdbcTransactionIsolation({SQL_TXN_SERIALIZABLE})", dbcObj.LastRefusalReason);
 
                 // Finding 6: SQL_API_ALL_FUNCTIONS populates 100-element array and clears LastRefusalReason.
                 ushort* all100 = stackalloc ushort[SQL_API_ALL_FUNCTIONS_SIZE];
@@ -1190,7 +1202,9 @@ public sealed unsafe class OdbcManagerHandlesDescriptorsTests
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLCONNECT]);
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLGETINFO]);
                 Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLFETCH]);
-                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLCANCEL]);
+                Assert.Equal((ushort)SQL_TRUE, all100[SQL_API_SQLCANCEL]);
+                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLSETPOS]);
+                Assert.Equal((ushort)SQL_FALSE, all100[SQL_API_SQLBULKOPERATIONS]);
                 Assert.Equal((ushort)SQL_FALSE, all100[0]);
 
                 // Finding 8: SQLGetDiagFieldW with Count == 0 still returns SQL_ERROR on invalid field ID,

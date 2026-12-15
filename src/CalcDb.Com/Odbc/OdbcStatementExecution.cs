@@ -7,9 +7,40 @@ using static CalcDb.Com.Odbc.OdbcAbiConstants;
 
 namespace CalcDb.Com.Odbc;
 
+/// <summary>Prepared statement kind distinguishing read queries, DML actions, and DDL statements.</summary>
+internal enum OdbcPreparedStatementKind : byte
+{
+    Select = 1,
+    DmlAction = 2,
+    Ddl = 3,
+}
+
+/// <summary>Per-parameter-set execution disposition for <c>T-PLAT-60</c> accepted-effect receipts.</summary>
+internal enum OdbcParameterSetDisposition : byte
+{
+    Succeeded = 1,
+    Failed = 2,
+    Ignored = 3,
+    Canceled = 4,
+    Unprocessed = 5,
+}
+
 /// <summary>
-/// Prepared read-only ODBC query owning the bound <see cref="BoundSelect"/> plan and resolved column metadata
-/// (II-14 §31; <c>W-L6/bound-query-streams</c> <c>nn75</c>).
+/// Per-set accepted-effect receipt recorded during parameter-array execution
+/// (II-14 §32; <c>W-L6/mutation-transaction-cancel</c>, <c>p2bs</c>; <c>T-PLAT-60</c>, <c>ODBC-ARRAY</c>).
+/// </summary>
+internal sealed record OdbcParameterSetReceipt(
+    int SetIndex,
+    OdbcParameterSetDisposition Disposition,
+    int RecordsAffected,
+    string SqlState,
+    int NativeError,
+    string Message);
+
+/// <summary>
+/// Prepared ODBC statement owning either a bound <see cref="BoundSelect"/>, a bound <see cref="BoundAction"/>,
+/// or a parsed <see cref="DdlStatement"/> (II-14 §31; <c>W-L6/bound-query-streams</c> <c>nn75</c>,
+/// <c>W-L6/mutation-transaction-cancel</c> <c>p2bs</c>).
 /// </summary>
 internal sealed class OdbcPreparedStatement : IDisposable
 {
@@ -21,24 +52,61 @@ internal sealed class OdbcPreparedStatement : IDisposable
         OdbcColumnMetadata[] columns,
         int[] positionalToBoundParamIndex)
     {
+        Kind = OdbcPreparedStatementKind.Select;
         Preprocessed = preprocessed;
         BoundSelect = boundSelect;
         Columns = columns;
         PositionalToBoundParamIndex = positionalToBoundParamIndex;
     }
 
+    public OdbcPreparedStatement(
+        OdbcPreprocessedSql preprocessed,
+        BoundAction boundAction,
+        int[] positionalToBoundParamIndex)
+    {
+        Kind = OdbcPreparedStatementKind.DmlAction;
+        Preprocessed = preprocessed;
+        BoundAction = boundAction;
+        Columns = [];
+        PositionalToBoundParamIndex = positionalToBoundParamIndex;
+    }
+
+    public OdbcPreparedStatement(
+        OdbcPreprocessedSql preprocessed,
+        string normalizedDdlSql,
+        DdlStatement parsedDdl)
+    {
+        Kind = OdbcPreparedStatementKind.Ddl;
+        Preprocessed = preprocessed;
+        NormalizedDdlSql = normalizedDdlSql;
+        ParsedDdl = parsedDdl;
+        Columns = [];
+        PositionalToBoundParamIndex = [];
+    }
+
+    public OdbcPreparedStatementKind Kind { get; }
     public OdbcPreprocessedSql Preprocessed { get; }
-    public BoundSelect BoundSelect { get; }
+    public BoundSelect? BoundSelect { get; }
+    public BoundAction? BoundAction { get; }
+    public string? NormalizedDdlSql { get; }
+    public DdlStatement? ParsedDdl { get; }
     public OdbcColumnMetadata[] Columns { get; private set; }
     public int[] PositionalToBoundParamIndex { get; }
+
+    public IReadOnlyList<QueryParameter> Parameters =>
+        BoundSelect?.Parameters ?? BoundAction?.Parameters ?? [];
 
     public int ParameterCount =>
         PositionalToBoundParamIndex.Length > 0
             ? PositionalToBoundParamIndex.Length
-            : BoundSelect.Parameters.Count;
+            : Parameters.Count;
 
     public void RefreshColumnsFromCursor(SelectCursor cursor)
     {
+        if (BoundSelect is null)
+        {
+            return;
+        }
         bool changed = false;
         OdbcColumnMetadata[] updated = new OdbcColumnMetadata[Columns.Length];
         for (int i = 0; i < Columns.Length; i++)
@@ -67,7 +135,8 @@ internal sealed class OdbcPreparedStatement : IDisposable
             return;
         }
         _disposed = true;
-        BoundSelect.Dispose();
+        BoundSelect?.Dispose();
+        BoundAction?.Dispose();
     }
 }
 
@@ -761,7 +830,7 @@ internal static unsafe class OdbcStatementExecutor
         {
             return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: close the open cursor before SQLPrepareW.");
         }
-        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
         {
             return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
         }
@@ -795,7 +864,7 @@ internal static unsafe class OdbcStatementExecutor
         {
             return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: close the open cursor before SQLExecDirectW.");
         }
-        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
         {
             return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
         }
@@ -841,7 +910,7 @@ internal static unsafe class OdbcStatementExecutor
         {
             return stmt.Diagnostics.PostError("24000", 0, "Invalid cursor state: close the open cursor before SQLExecute.");
         }
-        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved)
+        if (stmt.State is OdbcStatementState.NeedData or OdbcStatementState.SuspendedUnresolved || stmt.HasActiveOperation)
         {
             return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active or unresolved operation.");
         }
@@ -861,6 +930,10 @@ internal static unsafe class OdbcStatementExecutor
         nint bufferLength,
         nint* strLenOrIndPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -910,6 +983,10 @@ internal static unsafe class OdbcStatementExecutor
         nint bufferLength,
         nint* strLenOrIndPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -924,7 +1001,7 @@ internal static unsafe class OdbcStatementExecutor
         if (inputOutputType is SQL_PARAM_INPUT_OUTPUT or SQL_PARAM_OUTPUT)
         {
             stmt.LastRefusalReason = "NotModelled.OdbcOutputParameter";
-            return stmt.Diagnostics.PostError("HYC00", 0, $"Parameter direction {inputOutputType} is not supported on read-only SELECT statements.");
+            return stmt.Diagnostics.PostError("HYC00", 0, $"Parameter direction {inputOutputType} (OUTPUT/INPUT_OUTPUT) is not supported.");
         }
         if (inputOutputType != SQL_PARAM_INPUT)
         {
@@ -965,6 +1042,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short NumResultCols(OdbcStatementHandle stmt, short* columnCountPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -992,6 +1073,10 @@ internal static unsafe class OdbcStatementExecutor
         short* decimalDigitsPtr,
         short* nullablePtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1041,6 +1126,10 @@ internal static unsafe class OdbcStatementExecutor
         short* stringLengthPtrBytes,
         nint* numericAttributePtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1164,6 +1253,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short NumParams(OdbcStatementHandle stmt, short* parameterCountPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1189,6 +1282,10 @@ internal static unsafe class OdbcStatementExecutor
         short* decimalDigitsPtr,
         short* nullablePtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1205,7 +1302,7 @@ internal static unsafe class OdbcStatementExecutor
         int boundIndex = plan.PositionalToBoundParamIndex.Length > 0
             ? plan.PositionalToBoundParamIndex[parameterNumber - 1]
             : parameterNumber - 1;
-        QueryParameter param = plan.BoundSelect.Parameters[boundIndex];
+        QueryParameter param = plan.Parameters[boundIndex];
         (short sqlType, nuint size, short scale, short nullable) = OdbcTypeMapping.DescribeQueryParameter(param);
 
         if (dataTypePtr is not null) *dataTypePtr = sqlType;
@@ -1217,6 +1314,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short RowCount(OdbcStatementHandle stmt, nint* rowCountPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1229,8 +1330,8 @@ internal static unsafe class OdbcStatementExecutor
             return stmt.Diagnostics.PostError("HY009", 0, "Invalid use of null RowCountPtr.");
         }
 
-        // ODBC 3.8: SELECT statements return -1 (affected row count is not applicable to SELECT).
-        *rowCountPtr = -1;
+        // ODBC 3.8: returns affected row count for DML (>= 0), 0 for DDL, and -1 for SELECT (matching SQL_DIAG_ROW_COUNT).
+        *rowCountPtr = stmt.LastRowCount;
         return SQL_SUCCESS;
     }
 
@@ -1239,6 +1340,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short FetchScroll(OdbcStatementHandle stmt, short fetchOrientation, nint fetchOffset, bool fromSqlFetch = false)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1449,6 +1554,10 @@ internal static unsafe class OdbcStatementExecutor
         nint bufferLength,
         nint* strLenOrIndPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1462,9 +1571,9 @@ internal static unsafe class OdbcStatementExecutor
         }
         if (stmt.ActiveCursor.LastRowArraySize > 1)
         {
-            // Honest capability check: SQL_GETDATA_EXTENSIONS does not advertise SQL_GD_BLOCK until SQLSetPos (p2bs).
+            // Honest capability check: SQL_GETDATA_EXTENSIONS does not advertise SQL_GD_BLOCK while SQLSetPos is unmodelled.
             stmt.LastRefusalReason = "NotModelled.OdbcGetDataBlockRowset";
-            return stmt.Diagnostics.PostError("HYC00", 0, "SQLGetData on multi-row block rowsets (SQL_GD_BLOCK) is not implemented until W-L6/mutation-transaction-cancel.");
+            return stmt.Diagnostics.PostError("HYC00", 0, "SQLGetData on multi-row block rowsets (SQL_GD_BLOCK) is not supported.");
         }
 
         OdbcResultCursor cursor = stmt.ActiveCursor;
@@ -1712,6 +1821,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short ParamData(OdbcStatementHandle stmt, nint* valuePtrPtr)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1721,6 +1834,11 @@ internal static unsafe class OdbcStatementExecutor
         }
 
         OdbcDataAtExecOperation dae = stmt.ActiveDae;
+        if (stmt.ParentConnection.State == OdbcConnectionState.Unresolved)
+        {
+            RetireDaeOnFailure(stmt, dae);
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: connection has an unresolved transaction outcome.");
+        }
 
         // If currently receiving a parameter, finalize it first (II-14 §34 F-180: Receiving -> NeedData).
         if (dae.Phase == OdbcDaePhase.Receiving && dae.CurrentEntry is { } finished)
@@ -1841,6 +1959,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short PutData(OdbcStatementHandle stmt, void* dataPtr, nint strLenOrInd)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -1850,6 +1972,11 @@ internal static unsafe class OdbcStatementExecutor
         }
 
         OdbcDataAtExecOperation dae = stmt.ActiveDae;
+        if (stmt.ParentConnection.State == OdbcConnectionState.Unresolved)
+        {
+            RetireDaeOnFailure(stmt, dae);
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: connection has an unresolved transaction outcome.");
+        }
         if (dae.Phase != OdbcDaePhase.Receiving || dae.CurrentEntry is not { } entry)
         {
             return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: call SQLParamData before SQLPutData.");
@@ -1986,6 +2113,10 @@ internal static unsafe class OdbcStatementExecutor
 
     public static short MoreResults(OdbcStatementHandle stmt)
     {
+        if (stmt.HasActiveOperation)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: statement has an active operation.");
+        }
         stmt.Diagnostics.Clear();
         stmt.LastRefusalReason = null;
 
@@ -2028,12 +2159,24 @@ internal static unsafe class OdbcStatementExecutor
         out OdbcPreparedStatement? prepared)
     {
         prepared = null;
-        OdbcOpenDatabase? db = stmt.ParentConnection.Database;
-        if (db is null)
+        OdbcConnectionHandle dbc = stmt.ParentConnection;
+        OdbcOpenDatabase? db = dbc.Database;
+        if (db is null || dbc.State == OdbcConnectionState.Allocated)
         {
             stmt.Diagnostics.PostError("08003", 0, "Connection not open.");
             return false;
         }
+        if (dbc.State == OdbcConnectionState.Unresolved)
+        {
+            stmt.Diagnostics.PostError(
+                "HY010",
+                0,
+                "Function sequence error: connection has an unresolved transaction outcome.");
+            return false;
+        }
+
+        // Refresh committed disk writes from sibling ODBC connections before binding (SQL_TXN_READ_COMMITTED).
+        db.RefreshExternalCommittedWrites();
 
         OdbcPreprocessedSql pre = OdbcSqlPreprocessor.Preprocess(rawSql);
         if (pre.Classification == OdbcStatementClassification.Empty)
@@ -2042,14 +2185,56 @@ internal static unsafe class OdbcStatementExecutor
             return false;
         }
 
-        if (pre.Classification == OdbcStatementClassification.MutationOrDdl)
+        if (pre.Classification == OdbcStatementClassification.UnsupportedVerb)
         {
-            stmt.LastRefusalReason = "NotModelled.OdbcMutationStatement";
+            stmt.LastRefusalReason = $"NotModelled.OdbcUnsupportedStatement({pre.LeadingKeyword})";
             stmt.Diagnostics.PostError(
                 "HYC00",
                 0,
-                $"SQL mutation/DDL statement '{pre.LeadingKeyword}' is not implemented until W-L6/mutation-transaction-cancel.");
+                $"SQL statement verb '{pre.LeadingKeyword}' is not supported by the CalcDb ODBC driver.");
             return false;
+        }
+
+        if (pre.Classification is OdbcStatementClassification.DmlAction or OdbcStatementClassification.DdlStatement)
+        {
+            if (db.IsReadOnly)
+            {
+                stmt.LastRefusalReason = "NotModelled.OdbcReadOnlyMutation";
+                stmt.Diagnostics.PostError(
+                    "42000",
+                    3027,
+                    "Cannot update. Database or object is read-only.");
+                return false;
+            }
+
+            if (pre.Classification == OdbcStatementClassification.DdlStatement)
+            {
+                string trimmedSql = rawSql.Trim();
+                DdlStatement? ddl = DdlParser.Parse(trimmedSql, out SqlFailure? parseFail, allowAdoCheck: false);
+                if (ddl is null)
+                {
+                    PostSqlFailure(stmt, parseFail!);
+                    return false;
+                }
+                prepared = new OdbcPreparedStatement(pre, trimmedSql, ddl);
+                return true;
+            }
+
+            BoundAction? boundAction = BoundAction.Prepare(pre.TranslatedSql, db.SqlSchemaDatabase, out SqlFailure? actionFail);
+            if (boundAction is null)
+            {
+                PostSqlFailure(stmt, actionFail!);
+                return false;
+            }
+
+            if (!TryBuildPositionalParamMap(stmt, pre.PositionalParameterNames, boundAction.Parameters, out int[] actionParamMap))
+            {
+                boundAction.Dispose();
+                return false;
+            }
+
+            prepared = new OdbcPreparedStatement(pre, boundAction, actionParamMap);
+            return true;
         }
 
         BoundSelect? bound = BoundSelect.Prepare(pre.TranslatedSql, db.SqlDatabase, out SqlFailure? bindFailure);
@@ -2059,42 +2244,10 @@ internal static unsafe class OdbcStatementExecutor
             return false;
         }
 
-        // Map positional '?' parameter names to BoundSelect.Parameters indices.
-        if (pre.PositionalParameterNames.Length > 0 && pre.PositionalParameterNames.Length != bound.Parameters.Count)
+        if (!TryBuildPositionalParamMap(stmt, pre.PositionalParameterNames, bound.Parameters, out int[] positionalMap))
         {
             bound.Dispose();
-            stmt.LastRefusalReason = "NotModelled.OdbcMixedNamedAndPositionalParameters";
-            stmt.Diagnostics.PostError(
-                "HYC00",
-                0,
-                "Mixing positional '?' markers with named Access parameters in the same ODBC statement is not supported.");
             return false;
-        }
-        int[] positionalMap = new int[pre.PositionalParameterNames.Length];
-        for (int i = 0; i < pre.PositionalParameterNames.Length; i++)
-        {
-            string targetName = pre.PositionalParameterNames[i];
-            int idx = -1;
-            for (int j = 0; j < bound.Parameters.Count; j++)
-            {
-                string key = bound.Parameters[j].Name;
-                if (key is ['[', .., ']'])
-                {
-                    key = key[1..^1];
-                }
-                if (string.Equals(key, targetName, StringComparison.OrdinalIgnoreCase))
-                {
-                    idx = j;
-                    break;
-                }
-            }
-            if (idx < 0)
-            {
-                bound.Dispose();
-                stmt.Diagnostics.PostError("HY000", 0, $"Internal error: positional parameter {i + 1} was not bound.");
-                return false;
-            }
-            positionalMap[i] = idx;
         }
 
         OdbcColumnMetadata[] cols = new OdbcColumnMetadata[bound.Columns.Count];
@@ -2107,11 +2260,70 @@ internal static unsafe class OdbcStatementExecutor
         return true;
     }
 
+    private static bool TryBuildPositionalParamMap(
+        OdbcStatementHandle stmt,
+        string[] positionalParameterNames,
+        IReadOnlyList<QueryParameter> boundParameters,
+        out int[] positionalMap)
+    {
+        if (positionalParameterNames.Length > 0 && positionalParameterNames.Length != boundParameters.Count)
+        {
+            positionalMap = [];
+            stmt.LastRefusalReason = "NotModelled.OdbcMixedNamedAndPositionalParameters";
+            stmt.Diagnostics.PostError(
+                "HYC00",
+                0,
+                "Mixing positional '?' markers with named Access parameters in the same ODBC statement is not supported.");
+            return false;
+        }
+
+        positionalMap = new int[positionalParameterNames.Length];
+        for (int i = 0; i < positionalParameterNames.Length; i++)
+        {
+            string targetName = positionalParameterNames[i];
+            int idx = -1;
+            for (int j = 0; j < boundParameters.Count; j++)
+            {
+                string key = boundParameters[j].Name;
+                if (key is ['[', .., ']'])
+                {
+                    key = key[1..^1];
+                }
+                if (string.Equals(key, targetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    idx = j;
+                    break;
+                }
+            }
+            if (idx < 0)
+            {
+                positionalMap = [];
+                stmt.Diagnostics.PostError("HY000", 0, $"Internal error: positional parameter {i + 1} was not bound.");
+                return false;
+            }
+            positionalMap[i] = idx;
+        }
+        return true;
+    }
+
     private static short ExecutePlan(
         OdbcStatementHandle stmt,
         OdbcPreparedStatement plan,
         bool isPreparedExecution)
     {
+        if (stmt.ParentConnection.State == OdbcConnectionState.Unresolved)
+        {
+            return stmt.Diagnostics.PostError(
+                "HY010",
+                0,
+                "Function sequence error: connection has an unresolved transaction outcome.");
+        }
+
+        if (plan.Kind == OdbcPreparedStatementKind.Ddl)
+        {
+            return ExecuteDdlPlan(stmt, plan, isPreparedExecution);
+        }
+
         // Capture immutable APD & IPD snapshots at execution start (II-14 §§31–32).
         OdbcBindingPlanSnapshot apdPlan = stmt.ActiveApd.CaptureBindingPlan();
         OdbcBindingPlanSnapshot ipdPlan = stmt.ImplicitIpd.CaptureBindingPlan();
@@ -2225,7 +2437,7 @@ internal static unsafe class OdbcStatementExecutor
 
                     if (hasLen && lenVal == SQL_DEFAULT_PARAM)
                     {
-                        FailSetPreError(s, p + 1, "07S01|Invalid use of default parameter: Access SQL SELECT parameters have no default values.", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
+                        FailSetPreError(s, p + 1, "07S01|Invalid use of default parameter: Access SQL parameters have no default values.", setPreErrors, setPreErrorCols, stagedValues, daeEntries);
                         break;
                     }
 
@@ -2317,6 +2529,103 @@ internal static unsafe class OdbcStatementExecutor
         }
     }
 
+    private static short ExecuteDdlPlan(
+        OdbcStatementHandle stmt,
+        OdbcPreparedStatement plan,
+        bool isPreparedExecution)
+    {
+        OdbcConnectionHandle dbc = stmt.ParentConnection;
+        OdbcOpenDatabase? db = dbc.Database;
+        if (db is null || dbc.State == OdbcConnectionState.Allocated)
+        {
+            return stmt.Diagnostics.PostError("08003", 0, "Connection not open.");
+        }
+        if (dbc.State == OdbcConnectionState.Unresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: connection has an unresolved transaction outcome.");
+        }
+        if (db.IsReadOnly)
+        {
+            stmt.LastRefusalReason = "NotModelled.OdbcReadOnlyMutation";
+            return stmt.Diagnostics.PostError("42000", 3027, "Cannot update. Database or object is read-only.");
+        }
+
+        // In manual-transaction mode, CREATE TABLE and DROP TABLE join a depth-1 transaction so rollback works cleanly.
+        if (dbc.Autocommit == SQL_AUTOCOMMIT_OFF &&
+            dbc.State == OdbcConnectionState.Connected &&
+            plan.ParsedDdl is CreateTableStatement or DropTableStatement)
+        {
+            if (!OdbcTransactionManager.EnsureManualTransactionStarted(dbc, stmt))
+            {
+                return SQL_ERROR;
+            }
+        }
+
+        stmt.ClearActiveCursors();
+        stmt.LastParameterSetReceipts = [];
+        (string dynFn, int dynCode) = DescribeDynamicFunction(plan);
+
+        using OdbcOperationCancellationOwner opOwner = new(stmt.HandleValue, SQL_HANDLE_STMT, stmt.ExecutionIncarnation + 1);
+        stmt.ActiveOperation = opOwner;
+        try
+        {
+            stmt.ExecutionHook?.Invoke(OdbcExecutionStage.BeforeExecute, opOwner);
+            if (opOwner.IsCancelRequested)
+            {
+                stmt.LastRowCount = 0;
+                return RetireCanceledOperation(stmt, opOwner, dynFn, dynCode, clearBeforePost: true);
+            }
+
+            db.RefreshBeforeWrite(allPages: false);
+            ActionOutcome outcome = ActionExecutor.Execute(
+                plan.NormalizedDdlSql!,
+                db.SqlSchemaDatabase,
+                options: 128,
+                source: ActionErrorSource.Database,
+                cancellationToken: opOwner.Token);
+
+            if (!outcome.Succeeded)
+            {
+                if (db.Transactions.UnresolvedAttempts.Count > 0)
+                {
+                    dbc.CloseOpenCursorsForTransactionEnd();
+                    dbc.State = OdbcConnectionState.Unresolved;
+                    opOwner.SettleFailed();
+                    stmt.LastRowCount = 0;
+                    stmt.CloseToPostExecutionState();
+                    stmt.Diagnostics.SetExecutionHeader(0, dynFn, dynCode);
+                    return stmt.Diagnostics.PostError("08007", 0, $"Connection failure during DDL execution: {outcome.Failure!.Message}");
+                }
+                opOwner.SettleFailed();
+                stmt.LastRowCount = 0;
+                stmt.CloseToPostExecutionState();
+                return PostSqlFailure(stmt, outcome.Failure!);
+            }
+
+            stmt.ExecutionHook?.Invoke(OdbcExecutionStage.AfterCommitBeforeSettle, opOwner);
+            opOwner.SettleCompleted();
+
+            stmt.ExecutionIncarnation++;
+            stmt.LastRowCount = 0;
+            stmt.ImplicitIrd.SetCountInternal(0);
+            stmt.Diagnostics.SetExecutionHeader(0, dynFn, dynCode);
+            if (!isPreparedExecution)
+            {
+                stmt.CloseToPostExecutionState();
+            }
+            stmt.SetStateExecuted();
+            return SQL_SUCCESS;
+        }
+        finally
+        {
+            stmt.ActiveOperation = null;
+            if (stmt.State == OdbcStatementState.SuspendedUnresolved)
+            {
+                stmt.CloseToPostExecutionState();
+            }
+        }
+    }
+
     private static short ExecuteStagedParameterSets(
         OdbcStatementHandle stmt,
         OdbcPreparedStatement plan,
@@ -2329,40 +2638,129 @@ internal static unsafe class OdbcStatementExecutor
         nint paramsProcessedPtr,
         bool isPreparedExecution)
     {
-        OdbcOpenDatabase? db = stmt.ParentConnection.Database;
-        if (db is null)
+        if (plan.Kind == OdbcPreparedStatementKind.DmlAction)
+        {
+            return ExecuteStagedDmlSets(
+                stmt,
+                plan,
+                paramSetCount,
+                setIgnored,
+                setPreErrors,
+                setPreErrorCols,
+                stagedValues,
+                paramStatusPtr,
+                paramsProcessedPtr,
+                isPreparedExecution);
+        }
+
+        return ExecuteStagedSelectSets(
+            stmt,
+            plan,
+            paramSetCount,
+            setIgnored,
+            setPreErrors,
+            setPreErrorCols,
+            stagedValues,
+            paramStatusPtr,
+            paramsProcessedPtr,
+            isPreparedExecution);
+    }
+
+    private static short ExecuteStagedDmlSets(
+        OdbcStatementHandle stmt,
+        OdbcPreparedStatement plan,
+        int paramSetCount,
+        bool[] setIgnored,
+        string?[] setPreErrors,
+        int[] setPreErrorCols,
+        OwnedVariant?[][] stagedValues,
+        nint paramStatusPtr,
+        nint paramsProcessedPtr,
+        bool isPreparedExecution)
+    {
+        OdbcConnectionHandle dbc = stmt.ParentConnection;
+        OdbcOpenDatabase? db = dbc.Database;
+        if (db is null || dbc.State == OdbcConnectionState.Allocated)
         {
             return stmt.Diagnostics.PostError("08003", 0, "Connection not open.");
+        }
+        if (dbc.State == OdbcConnectionState.Unresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: connection has an unresolved transaction outcome.");
+        }
+        if (db.IsReadOnly)
+        {
+            stmt.LastRefusalReason = "NotModelled.OdbcReadOnlyMutation";
+            return stmt.Diagnostics.PostError("42000", 3027, "Cannot update. Database or object is read-only.");
+        }
+
+        BoundAction boundAction = plan.BoundAction!;
+        // Start manual transaction lazily for standard DML when SQL_AUTOCOMMIT_OFF is set (SELECT ... INTO stays outside manual txn unless already in one).
+        if (dbc.Autocommit == SQL_AUTOCOMMIT_OFF &&
+            dbc.State == OdbcConnectionState.Connected &&
+            boundAction.Kind != ActionKind.MakeTable)
+        {
+            if (!OdbcTransactionManager.EnsureManualTransactionStarted(dbc, stmt))
+            {
+                return SQL_ERROR;
+            }
         }
 
         ushort* statusArr = (ushort*)paramStatusPtr;
         nuint* processedPtr = (nuint*)paramsProcessedPtr;
-
-        // Clear any leftover cursors from prior calls.
         stmt.ClearActiveCursors();
+        (string dynFn, int dynCode) = DescribeDynamicFunction(plan);
 
-        ResultKind resultKind = stmt.CursorScrollable == SQL_SCROLLABLE ? ResultKind.Snapshot : ResultKind.ForwardOnly;
-        bool isScrollable = stmt.CursorScrollable == SQL_SCROLLABLE;
-
-        List<OdbcResultCursor> openedCursors = [];
+        List<OdbcParameterSetReceipt> receipts = new(paramSetCount);
         int succeededSets = 0;
         int failedSets = 0;
-        int ignoredSets = 0;
         int processedSets = 0;
+        long totalAffected = 0;
 
+        using OdbcOperationCancellationOwner opOwner = new(stmt.HandleValue, SQL_HANDLE_STMT, stmt.ExecutionIncarnation + 1);
+        stmt.ActiveOperation = opOwner;
         try
         {
+            stmt.ExecutionHook?.Invoke(OdbcExecutionStage.BeforeExecute, opOwner);
+            if (opOwner.IsCancelRequested)
+            {
+                for (int rem = 0; rem < paramSetCount; rem++)
+                {
+                    if (statusArr is not null) statusArr[rem] = SQL_PARAM_UNUSED;
+                    receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Canceled, 0, "HY008", 0, "Operation canceled."));
+                }
+                if (processedPtr is not null) *processedPtr = 0;
+                stmt.LastRowCount = 0;
+                stmt.LastParameterSetReceipts = receipts;
+                return RetireCanceledOperation(stmt, opOwner, dynFn, dynCode, clearBeforePost: true);
+            }
+
+            db.RefreshBeforeWrite(allPages: false);
+
             for (int s = 0; s < paramSetCount; s++)
             {
+                if (opOwner.IsCancelRequested)
+                {
+                    for (int rem = s; rem < paramSetCount; rem++)
+                    {
+                        if (statusArr is not null) statusArr[rem] = SQL_PARAM_UNUSED;
+                        receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Canceled, 0, "HY008", 0, "Operation canceled."));
+                    }
+                    if (processedPtr is not null) *processedPtr = (nuint)processedSets;
+                    stmt.LastRowCount = (nint)totalAffected;
+                    stmt.LastParameterSetReceipts = receipts;
+                    return RetireCanceledOperation(stmt, opOwner, dynFn, dynCode, clearBeforePost: failedSets == 0);
+                }
+
                 processedSets++;
 
                 if (setIgnored[s])
                 {
-                    ignoredSets++;
                     if (statusArr is not null)
                     {
                         statusArr[s] = SQL_PARAM_UNUSED;
                     }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Ignored, 0, "00000", 0, string.Empty));
                     continue;
                 }
 
@@ -2377,12 +2775,12 @@ internal static unsafe class OdbcStatementExecutor
                     {
                         statusArr[s] = SQL_PARAM_ERROR;
                     }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, errState, 0, errMsg));
                     continue;
                 }
 
-                // Map ODBC positional parameters into BoundSelect.Parameters order.
                 NativeVariant?[]? boundParams = null;
-                int boundParamCount = plan.BoundSelect.Parameters.Count;
+                int boundParamCount = boundAction.Parameters.Count;
                 if (boundParamCount > 0)
                 {
                     boundParams = new NativeVariant?[boundParamCount];
@@ -2395,15 +2793,264 @@ internal static unsafe class OdbcStatementExecutor
                     }
                 }
 
-                SelectCursor? cursor = SelectCursor.Open(plan.BoundSelect, db.SqlDatabase, resultKind, boundParams, out SqlFailure? openFail);
-                if (cursor is null)
+                // Execute through shared CalcDb.Sql ActionExecutor with dbFailOnError (128) so each parameter set
+                // enforces PK/unique/FK/NOT NULL/CHECK atomically while preserving earlier succeeded sets!
+                ActionOutcome outcome = ActionExecutor.Execute(
+                    boundAction,
+                    db.SqlSchemaDatabase,
+                    options: 128,
+                    parameters: boundParams,
+                    source: ActionErrorSource.Database,
+                    cancellationToken: opOwner.Token);
+
+                if (!outcome.Succeeded)
                 {
+                    SqlFailure fail = outcome.Failure!;
+                    if (fail.IsNotModelled && string.Equals(fail.NotModelled, "NotModelled.Canceled", StringComparison.Ordinal))
+                    {
+                        for (int rem = s; rem < paramSetCount; rem++)
+                        {
+                            if (statusArr is not null) statusArr[rem] = SQL_PARAM_UNUSED;
+                            receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Canceled, 0, "HY008", 0, "Operation canceled."));
+                        }
+                        if (processedPtr is not null) *processedPtr = (nuint)(processedSets - 1);
+                        stmt.LastRowCount = (nint)totalAffected;
+                        stmt.LastParameterSetReceipts = receipts;
+                        return RetireCanceledOperation(stmt, opOwner, dynFn, dynCode, clearBeforePost: failedSets == 0);
+                    }
+
+                    if (db.Transactions.UnresolvedAttempts.Count > 0)
+                    {
+                        dbc.CloseOpenCursorsForTransactionEnd();
+                        dbc.State = OdbcConnectionState.Unresolved;
+                        if (statusArr is not null)
+                        {
+                            statusArr[s] = SQL_PARAM_ERROR;
+                            for (int rem = s + 1; rem < paramSetCount; rem++)
+                            {
+                                statusArr[rem] = SQL_PARAM_UNUSED;
+                            }
+                        }
+                        if (processedPtr is not null) *processedPtr = (nuint)processedSets;
+                        receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, "08007", fail.Number, fail.Message));
+                        for (int rem = s + 1; rem < paramSetCount; rem++)
+                        {
+                            receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Unprocessed, 0, "00000", 0, string.Empty));
+                        }
+                        stmt.LastParameterSetReceipts = receipts;
+                        stmt.LastRowCount = (nint)totalAffected;
+                        opOwner.SettleFailed();
+                        stmt.CloseToPostExecutionState();
+                        stmt.Diagnostics.SetExecutionHeader((nint)totalAffected, dynFn, dynCode);
+                        return stmt.Diagnostics.PostError("08007", fail.Number, $"Connection failure during DML execution: {fail.Message}", rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
+                    }
+
                     failedSets++;
-                    PostSqlFailure(stmt, openFail!, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
+                    string mappedState = PostSqlFailureAndReturnState(stmt, fail, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
                     if (statusArr is not null)
                     {
                         statusArr[s] = SQL_PARAM_ERROR;
                     }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, mappedState, fail.IsNotModelled ? 0 : fail.Number, fail.Message));
+                    continue;
+                }
+
+                succeededSets++;
+                totalAffected += outcome.RecordsAffected;
+                if (statusArr is not null)
+                {
+                    statusArr[s] = SQL_PARAM_SUCCESS;
+                }
+                receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Succeeded, outcome.RecordsAffected, "00000", 0, string.Empty));
+            }
+
+            if (processedPtr is not null)
+            {
+                *processedPtr = (nuint)processedSets;
+            }
+
+            // F-181 row 3 race checkpoint: native DML effects are already accepted; a concurrent SQLCancel arriving here
+            // succeeds alongside our settled outcome without rolling back or replaying accepted rows.
+            stmt.ExecutionHook?.Invoke(OdbcExecutionStage.AfterCommitBeforeSettle, opOwner);
+
+            stmt.LastParameterSetReceipts = receipts;
+            stmt.LastRowCount = (nint)totalAffected;
+            stmt.ImplicitIrd.SetCountInternal(0);
+            stmt.Diagnostics.SetExecutionHeader((nint)totalAffected, dynFn, dynCode);
+
+            if (succeededSets > 0)
+            {
+                opOwner.SettleCompleted();
+                stmt.ExecutionIncarnation++;
+                if (!isPreparedExecution)
+                {
+                    stmt.CloseToPostExecutionState();
+                }
+                stmt.SetStateExecuted();
+
+                if (failedSets > 0)
+                {
+                    stmt.Diagnostics.SetReturnCode(SQL_SUCCESS_WITH_INFO);
+                    return SQL_SUCCESS_WITH_INFO;
+                }
+                return SQL_SUCCESS;
+            }
+
+            if (failedSets > 0)
+            {
+                opOwner.SettleFailed();
+                stmt.CloseToPostExecutionState();
+                stmt.Diagnostics.SetReturnCode(SQL_ERROR);
+                return SQL_ERROR;
+            }
+
+            // All sets ignored (SQL_PARAM_IGNORE).
+            opOwner.SettleCompleted();
+            stmt.ExecutionIncarnation++;
+            if (!isPreparedExecution)
+            {
+                stmt.CloseToPostExecutionState();
+            }
+            stmt.SetStateExecuted();
+            return SQL_SUCCESS;
+        }
+        finally
+        {
+            stmt.ActiveOperation = null;
+            if (stmt.State == OdbcStatementState.SuspendedUnresolved)
+            {
+                stmt.CloseToPostExecutionState();
+            }
+        }
+    }
+
+    private static short ExecuteStagedSelectSets(
+        OdbcStatementHandle stmt,
+        OdbcPreparedStatement plan,
+        int paramSetCount,
+        bool[] setIgnored,
+        string?[] setPreErrors,
+        int[] setPreErrorCols,
+        OwnedVariant?[][] stagedValues,
+        nint paramStatusPtr,
+        nint paramsProcessedPtr,
+        bool isPreparedExecution)
+    {
+        OdbcConnectionHandle dbc = stmt.ParentConnection;
+        OdbcOpenDatabase? db = dbc.Database;
+        if (db is null || dbc.State == OdbcConnectionState.Allocated)
+        {
+            return stmt.Diagnostics.PostError("08003", 0, "Connection not open.");
+        }
+        if (dbc.State == OdbcConnectionState.Unresolved)
+        {
+            return stmt.Diagnostics.PostError("HY010", 0, "Function sequence error: connection has an unresolved transaction outcome.");
+        }
+
+        // Refresh committed disk writes from sibling ODBC connections before reading (SQL_TXN_READ_COMMITTED).
+        db.RefreshExternalCommittedWrites();
+
+        ushort* statusArr = (ushort*)paramStatusPtr;
+        nuint* processedPtr = (nuint*)paramsProcessedPtr;
+
+        // Clear any leftover cursors from prior calls.
+        stmt.ClearActiveCursors();
+
+        ResultKind resultKind = stmt.CursorScrollable == SQL_SCROLLABLE ? ResultKind.Snapshot : ResultKind.ForwardOnly;
+        bool isScrollable = stmt.CursorScrollable == SQL_SCROLLABLE;
+
+        List<OdbcResultCursor> openedCursors = [];
+        List<OdbcParameterSetReceipt> receipts = new(paramSetCount);
+        int succeededSets = 0;
+        int failedSets = 0;
+        int processedSets = 0;
+
+        using OdbcOperationCancellationOwner opOwner = new(stmt.HandleValue, SQL_HANDLE_STMT, stmt.ExecutionIncarnation + 1);
+        stmt.ActiveOperation = opOwner;
+        try
+        {
+            stmt.ExecutionHook?.Invoke(OdbcExecutionStage.BeforeExecute, opOwner);
+            if (opOwner.IsCancelRequested)
+            {
+                for (int rem = 0; rem < paramSetCount; rem++)
+                {
+                    if (statusArr is not null) statusArr[rem] = SQL_PARAM_UNUSED;
+                    receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Canceled, 0, "HY008", 0, "Operation canceled."));
+                }
+                if (processedPtr is not null) *processedPtr = 0;
+                stmt.LastRowCount = -1;
+                stmt.LastParameterSetReceipts = receipts;
+                return RetireCanceledOperation(stmt, opOwner, "SELECT CURSOR", SQL_DIAG_SELECT_CURSOR, clearBeforePost: true);
+            }
+
+            BoundSelect boundSelect = plan.BoundSelect!;
+            for (int s = 0; s < paramSetCount; s++)
+            {
+                if (opOwner.IsCancelRequested)
+                {
+                    for (int rem = s; rem < paramSetCount; rem++)
+                    {
+                        if (statusArr is not null) statusArr[rem] = SQL_PARAM_UNUSED;
+                        receipts.Add(new OdbcParameterSetReceipt(rem, OdbcParameterSetDisposition.Canceled, 0, "HY008", 0, "Operation canceled."));
+                    }
+                    if (processedPtr is not null) *processedPtr = (nuint)processedSets;
+                    stmt.LastRowCount = -1;
+                    stmt.LastParameterSetReceipts = receipts;
+                    return RetireCanceledOperation(stmt, opOwner, "SELECT CURSOR", SQL_DIAG_SELECT_CURSOR, clearBeforePost: failedSets == 0);
+                }
+
+                processedSets++;
+
+                if (setIgnored[s])
+                {
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_UNUSED;
+                    }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Ignored, 0, "00000", 0, string.Empty));
+                    continue;
+                }
+
+                if (setPreErrors[s] is string preErr)
+                {
+                    failedSets++;
+                    int sep = preErr.IndexOf('|');
+                    string errState = sep > 0 ? preErr[..sep] : "HY000";
+                    string errMsg = sep > 0 ? preErr[(sep + 1)..] : preErr;
+                    stmt.Diagnostics.PostError(errState, 0, errMsg, rowNumber: s + 1, columnNumber: setPreErrorCols[s]);
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_ERROR;
+                    }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, errState, 0, errMsg));
+                    continue;
+                }
+
+                // Map ODBC positional parameters into BoundSelect.Parameters order.
+                NativeVariant?[]? boundParams = null;
+                int boundParamCount = boundSelect.Parameters.Count;
+                if (boundParamCount > 0)
+                {
+                    boundParams = new NativeVariant?[boundParamCount];
+                    for (int p = 0; p < stagedValues[s].Length; p++)
+                    {
+                        int targetIdx = plan.PositionalToBoundParamIndex.Length > 0
+                            ? plan.PositionalToBoundParamIndex[p]
+                            : p;
+                        boundParams[targetIdx] = stagedValues[s][p] is { } ov ? *ov.Pointer : null;
+                    }
+                }
+
+                SelectCursor? cursor = SelectCursor.Open(boundSelect, db.SqlDatabase, resultKind, boundParams, out SqlFailure? openFail);
+                if (cursor is null)
+                {
+                    failedSets++;
+                    string mappedState = PostSqlFailureAndReturnState(stmt, openFail!, rowNumber: s + 1, columnNumber: SQL_NO_COLUMN_NUMBER);
+                    if (statusArr is not null)
+                    {
+                        statusArr[s] = SQL_PARAM_ERROR;
+                    }
+                    receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Failed, 0, mappedState, openFail!.IsNotModelled ? 0 : openFail.Number, openFail.Message));
                     continue;
                 }
 
@@ -2414,6 +3061,7 @@ internal static unsafe class OdbcStatementExecutor
                 {
                     statusArr[s] = SQL_PARAM_SUCCESS;
                 }
+                receipts.Add(new OdbcParameterSetReceipt(s, OdbcParameterSetDisposition.Succeeded, -1, "00000", 0, string.Empty));
             }
 
             if (processedPtr is not null)
@@ -2421,8 +3069,14 @@ internal static unsafe class OdbcStatementExecutor
                 *processedPtr = (nuint)processedSets;
             }
 
+            stmt.ExecutionHook?.Invoke(OdbcExecutionStage.AfterCommitBeforeSettle, opOwner);
+            stmt.LastParameterSetReceipts = receipts;
+            stmt.LastRowCount = -1;
+            stmt.Diagnostics.SetExecutionHeader(-1, "SELECT CURSOR", SQL_DIAG_SELECT_CURSOR);
+
             if (openedCursors.Count > 0)
             {
+                opOwner.SettleCompleted();
                 stmt.ActiveCursor = openedCursors[0];
                 for (int i = 1; i < openedCursors.Count; i++)
                 {
@@ -2445,12 +3099,14 @@ internal static unsafe class OdbcStatementExecutor
             // No cursors opened: either all sets were ignored, or all non-ignored sets failed.
             if (failedSets > 0)
             {
+                opOwner.SettleFailed();
                 stmt.CloseToPostExecutionState();
                 stmt.Diagnostics.SetReturnCode(SQL_ERROR);
                 return SQL_ERROR;
             }
 
             // All sets ignored (SQL_PARAM_IGNORE).
+            opOwner.SettleCompleted();
             if (!isPreparedExecution)
             {
                 stmt.CloseToPostExecutionState();
@@ -2464,7 +3120,65 @@ internal static unsafe class OdbcStatementExecutor
             {
                 orphan.Dispose();
             }
+            stmt.ActiveOperation = null;
+            if (stmt.State == OdbcStatementState.SuspendedUnresolved)
+            {
+                stmt.CloseToPostExecutionState();
+            }
         }
+    }
+
+    private static short RetireCanceledOperation(
+        OdbcStatementHandle stmt,
+        OdbcOperationCancellationOwner opOwner,
+        string dynFn,
+        int dynCode,
+        bool clearBeforePost)
+    {
+        opOwner.TryBeginRetiringForCancel();
+        stmt.SetStateSuspendedUnresolved();
+        stmt.ExecutionHook?.Invoke(OdbcExecutionStage.DuringRetiring, opOwner);
+        opOwner.SettleCanceled();
+        stmt.CloseToPostExecutionState();
+        if (clearBeforePost)
+        {
+            stmt.Diagnostics.Clear();
+        }
+        stmt.Diagnostics.SetExecutionHeader(stmt.LastRowCount, dynFn, dynCode);
+        return stmt.Diagnostics.PostError("HY008", 0, "Operation canceled.");
+    }
+
+    private static (string DynamicFunction, int DynamicFunctionCode) DescribeDynamicFunction(OdbcPreparedStatement plan)
+    {
+        if (plan.Kind == OdbcPreparedStatementKind.Select)
+        {
+            return ("SELECT CURSOR", SQL_DIAG_SELECT_CURSOR);
+        }
+        if (plan.Kind == OdbcPreparedStatementKind.DmlAction && plan.BoundAction is { } act)
+        {
+            return act.Kind switch
+            {
+                ActionKind.InsertValues or ActionKind.InsertSelect or ActionKind.MakeTable => ("INSERT", SQL_DIAG_INSERT),
+                ActionKind.Update => ("UPDATE WHERE", SQL_DIAG_UPDATE_WHERE),
+                ActionKind.Delete => ("DELETE WHERE", SQL_DIAG_DELETE_WHERE),
+                _ => (string.Empty, SQL_DIAG_UNKNOWN_STATEMENT),
+            };
+        }
+        if (plan.Kind == OdbcPreparedStatementKind.Ddl && plan.ParsedDdl is { } ddl)
+        {
+            return ddl.Kind switch
+            {
+                DdlKind.CreateTable => ("CREATE TABLE", SQL_DIAG_CREATE_TABLE),
+                DdlKind.DropTable => ("DROP TABLE", SQL_DIAG_DROP_TABLE),
+                DdlKind.CreateIndex => ("CREATE INDEX", SQL_DIAG_CREATE_INDEX),
+                DdlKind.DropIndex => ("DROP INDEX", SQL_DIAG_DROP_INDEX),
+                DdlKind.AlterTable => ("ALTER TABLE", SQL_DIAG_ALTER_TABLE),
+                DdlKind.CreateView => ("CREATE VIEW", SQL_DIAG_CREATE_VIEW),
+                DdlKind.DropView => ("DROP VIEW", SQL_DIAG_DROP_VIEW),
+                _ => (string.Empty, SQL_DIAG_UNKNOWN_STATEMENT),
+            };
+        }
+        return (string.Empty, SQL_DIAG_UNKNOWN_STATEMENT);
     }
 
     private static void FailSetPreError(
@@ -2504,32 +3218,54 @@ internal static unsafe class OdbcStatementExecutor
         nint rowNumber = SQL_NO_ROW_NUMBER,
         int columnNumber = SQL_NO_COLUMN_NUMBER)
     {
+        PostSqlFailureAndReturnState(stmt, failure, rowNumber, columnNumber);
+        return SQL_ERROR;
+    }
+
+    private static string PostSqlFailureAndReturnState(
+        OdbcStatementHandle stmt,
+        SqlFailure failure,
+        nint rowNumber = SQL_NO_ROW_NUMBER,
+        int columnNumber = SQL_NO_COLUMN_NUMBER)
+    {
         if (failure.IsNotModelled)
         {
             stmt.LastRefusalReason = failure.NotModelled;
-            return stmt.Diagnostics.PostError(
+            stmt.Diagnostics.PostError(
                 "HYC00",
                 0,
                 failure.Message,
                 rowNumber: rowNumber,
                 columnNumber: columnNumber);
+            return "HYC00";
         }
 
         string sqlState = failure.Number switch
         {
-            3078 => "42S02", // Base table or view not found
-            3075 or 3131 or 3141 => "42000", // Syntax error
+            // Integrity constraint violations (PK/unique duplicate, null key, FK parent/child, NOT NULL, CHECK/validation, relationship drop).
+            3022 or 3058 or 3200 or 3201 or 3281 or 3314 or 3316 or 3317 or 3383 => "23000",
+            // Schema object existence errors.
+            3010 => "42S01", // Base table already exists
+            3078 or 3376 => "42S02", // Base table or view not found
+            3284 => "42S11", // Index already exists
+            3283 or 3372 => "42S12", // Index not found
+            3191 or 3380 => "42S21", // Column already exists / duplicate field
+            3381 => "42S22", // Column not found
+            // Syntax, permission, and read-only access errors.
+            3027 or 3073 or 3075 or 3086 or 3112 or 3131 or 3141 or 3290 or 3292 => "42000",
+            // Parameter / conversion / overflow / concurrency errors.
             3061 => "07002", // Too few parameters
             3464 or 3421 => "22018", // Data type mismatch
-            6 or 11 => "22003", // Overflow / division by zero
-            3112 => "42000", // System table read permission denied
+            6 or 11 or 3349 => "22003", // Overflow / division by zero
+            3045 or 3186 or 3188 or 3218 or 3260 => "40001", // Serialization / lock conflict
             _ => "HY000",
         };
-        return stmt.Diagnostics.PostError(
+        stmt.Diagnostics.PostError(
             sqlState,
             failure.Number,
             failure.Message,
             rowNumber: rowNumber,
             columnNumber: columnNumber);
+        return sqlState;
     }
 }
