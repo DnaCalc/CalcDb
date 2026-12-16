@@ -187,11 +187,12 @@ public sealed unsafe class Wave96DaoCplxEncLinkTests : IDisposable
         DispatchObject err0 = Item(errs, 0);
         Assert.Equal(-30020, Int32Value(Ok(Get(err0, "Number"))));
 
-        // Non-empty AutoNumber complex flat table 3058 has no kept .accdb bytes in att-file-failures-reacquired,
-        // so Update stays honestly refused as NotModelled.Edit.CounterWrite rather than inventing disk counter bytes.
+        // Non-empty AutoNumber complex flat table 3058 is now backed by kept bytes in
+        // evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages (fce50923ad.a1) and
+        // evidence/r-fix-cat-txn/att-file-failures-reacquired (e2ec85ed63.a1 call 100), so Update returns DAO 3058.
         Failure nullPkFail = Fail(Method(ch5, "Update"));
-        Assert.Equal(FailureKind.NotModelled, nullPkFail.Kind);
-        Assert.StartsWith("NotModelled.Edit.CounterWrite:", nullPkFail.Description, StringComparison.Ordinal);
+        Assert.Equal(3058, nullPkFail.Number);
+        Assert.Equal("Index or primary key cannot contain a Null value.", nullPkFail.Description);
         Ok(Method(ch5, "CancelUpdate"));
         Ok(Method(rs5, "CancelUpdate"));
         Assert.Equal(3420, Fail(Method(ch5, "Close")).Number);
