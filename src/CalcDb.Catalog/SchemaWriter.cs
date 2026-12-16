@@ -654,13 +654,40 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
+    /// NFC-normalizes <paramref name="value"/> safely without throwing <see cref="ArgumentException"/> on unpaired
+    /// UTF-16 surrogates (returns the raw string unchanged when unpaired surrogates are present).
+    /// </summary>
+    public static string SafeNormalizeFormC(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+                {
+                    i++;
+                    continue;
+                }
+                return value;
+            }
+            if (char.IsLowSurrogate(c))
+            {
+                return value;
+            }
+        }
+        return value.Normalize(System.Text.NormalizationForm.FormC);
+    }
+
+    /// <summary>
     /// True when two TablesContainer object names collide under ACE's naming rule: trailing ASCII spaces stripped,
-    /// Unicode FormC composed, case-insensitive (r-cat-1/names, r-fix-expr-sql/querydef-name-space-then-plain).
+    /// Unicode FormC composed (safely guarding lone surrogates), case-insensitive
+    /// (r-cat-1/names, r-fix-expr-sql/querydef-name-space-then-plain).
     /// </summary>
     public static bool TablesContainerNamesEqual(string left, string right) =>
         string.Equals(
-            left.TrimEnd(' ').Normalize(System.Text.NormalizationForm.FormC),
-            right.TrimEnd(' ').Normalize(System.Text.NormalizationForm.FormC),
+            SafeNormalizeFormC(left.TrimEnd(' ')),
+            SafeNormalizeFormC(right.TrimEnd(' ')),
             StringComparison.OrdinalIgnoreCase);
 
     /// <summary>OLE Automation DATE bits of a local clock reading, as MSysObjects stores DateCreate and DateUpdate.</summary>
@@ -8077,7 +8104,7 @@ public sealed partial class SchemaWriter
     /// <paramref name="failure"/> when the catalog cannot be read or name comparison is undecided (never conflated
     /// with absence).
     /// </summary>
-    public bool TryHasCheckConstraint(string tableName, string constraintName, out bool exists, out string? failure)
+    public bool TryHasCheckConstraint(string tableName, string constraintName, out bool exists, out string? failure, PrivateOverlay? overlay = null)
     {
         exists = false;
         failure = null;
@@ -8086,7 +8113,8 @@ public sealed partial class SchemaWriter
             failure = $"table '{tableName}' was not found in the catalog";
             return false;
         }
-        IReadOnlyList<CheckConstraintCatalogEntry>? constraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, EffectiveExtent(_overlay), out string? readFail, _overlay);
+        PrivateOverlay? activeOverlay = overlay ?? _overlay;
+        IReadOnlyList<CheckConstraintCatalogEntry>? constraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, EffectiveExtent(activeOverlay), out string? readFail, activeOverlay);
         if (constraints is null)
         {
             failure = readFail ?? "CheckConstraintCatalog could not be read";
@@ -8184,7 +8212,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP CONSTRAINT CHECK on '{request.Table}', which the catalog does not list"), default, _pageCount);
         }
-        if (!TryReadTableLvProp(entry, out LongValuePlan? oldPlan, out List<string> names, out List<PropertyMap> maps, out SchemaRefusal? lvRefusal))
+        PrivateOverlay? dropCheckOverlay = EffectiveOverlay(workspace);
+        ulong dropCheckExtent = EffectiveExtent(dropCheckOverlay);
+        if (!TryReadTableLvProp(entry, out LongValuePlan? oldPlan, out List<string> names, out List<PropertyMap> maps, out SchemaRefusal? lvRefusal, dropCheckOverlay))
         {
             return new SchemaOutcome(lvRefusal, default, _pageCount);
         }
@@ -8216,8 +8246,6 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(3755, null), default, _pageCount);
         }
 
-        PrivateOverlay? dropCheckOverlay = EffectiveOverlay(workspace);
-        ulong dropCheckExtent = EffectiveExtent(dropCheckOverlay);
         IReadOnlyList<SystemRow>? objRows = SystemTables.Read(_cache, _d, _catalog, dropCheckExtent, "MSysObjects",
             [("ParentId", NativeTypes.Long), ("Name", NativeTypes.Text), ("Type", NativeTypes.Integer), ("ForeignName", NativeTypes.Text)], out string? objReadFail, dropCheckOverlay);
         if (objRows is null)
@@ -8280,7 +8308,8 @@ public sealed partial class SchemaWriter
         out LongValuePlan? oldPlan,
         out List<string> names,
         out List<PropertyMap> maps,
-        out SchemaRefusal? refusal)
+        out SchemaRefusal? refusal,
+        PrivateOverlay? overlay = null)
     {
         oldPlan = null;
         names = [];
@@ -8288,7 +8317,7 @@ public sealed partial class SchemaWriter
         refusal = null;
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
-        var source = new PageSource(_cache, _overlay);
+        var source = new PageSource(_cache, overlay ?? _overlay);
         using RowView? objResolved = RowResolver.Resolve(source, _d, entry.Root, out TraversalFailure? objFailure);
         if (objResolved is not { } objRow)
         {
@@ -9155,7 +9184,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of populated table '{entry.Name}' with AutoNumber/COUNTER column is not recorded (evidence/r-q15-ddl-open/counter-drop-pages records empty Counter table; evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb record non-Counter Long PK)"), default, _pageCount);
         }
-        if (!TryReadTableLvProp(entry, out LongValuePlan? lvPlan, out _, out List<PropertyMap> dropLvMaps, out SchemaRefusal? lvRefusal))
+        if (!TryReadTableLvProp(entry, out LongValuePlan? lvPlan, out _, out List<PropertyMap> dropLvMaps, out SchemaRefusal? lvRefusal, dropOverlay))
         {
             return new SchemaOutcome(lvRefusal, default, _pageCount);
         }
@@ -13879,7 +13908,7 @@ public sealed partial class SchemaWriter
         }
         if (oldPlan is null or { Form: LongValueForm.Inline })
         {
-            IReadOnlyList<uint>? freePages = UsageMaps.Pages(Source, _d, lvMaps.FreeMap, _pageCount, out TraversalFailure? freeMapFailure);
+            IReadOnlyList<uint>? freePages = UsageMaps.Pages(source, _d, lvMaps.FreeMap, extent, out TraversalFailure? freeMapFailure);
             if (freePages is null)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp free map cannot be read: {freeMapFailure?.Predicate}");
@@ -13893,7 +13922,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page for CheckConstraints would keep {freeAfter} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
             }
-            byte[]? page1 = PinCopy(_d.Map.GlobalMapPage);
+            byte[]? page1 = PinCopy(source, _d.Map.GlobalMapPage);
             if (page1 is null)
             {
                 return new SchemaRefusal(null, $"the global map page {_d.Map.GlobalMapPage} could not be pinned");
@@ -13907,8 +13936,8 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp allocation reaches page {allocatedPage} (>= {InlineMapPageLimit}): MSysObjects.LvProp inline map only covers pages < {InlineMapPageLimit}");
             }
-            byte[]? ownedMapPage = PinCopy(lvMaps.OwnedMap.Page);
-            byte[]? freeMapPage = lvMaps.FreeMap.Page == lvMaps.OwnedMap.Page ? ownedMapPage : PinCopy(lvMaps.FreeMap.Page);
+            byte[]? ownedMapPage = PinCopy(source, lvMaps.OwnedMap.Page);
+            byte[]? freeMapPage = lvMaps.FreeMap.Page == lvMaps.OwnedMap.Page ? ownedMapPage : PinCopy(source, lvMaps.FreeMap.Page);
             if (ownedMapPage is null || freeMapPage is null)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp map page {lvMaps.OwnedMap.Page}/{lvMaps.FreeMap.Page} could not be pinned");
@@ -13927,7 +13956,7 @@ public sealed partial class SchemaWriter
             updatesExistingLvProp = true;
             uint oldPage = oldPlan.First.Page;
             byte oldSlot = oldPlan.First.Row;
-            byte[]? oldPageCopy = PinCopy(oldPage);
+            byte[]? oldPageCopy = PinCopy(source, oldPage);
             if (oldPageCopy is null)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
@@ -17750,26 +17779,20 @@ public sealed partial class SchemaWriter
         ProfileSelector.Select(page0, out FileProfile? profile, _d) == ProfileRefusal.None
         && profile!.Format == FileFormat.Jet4;
 
-    /// <summary>Any object in the Tables container of this name (local/linked/ODBC table or Type 5 QueryDef; composed, without case: R-CAT-1 CAT-B, BUG-CRB-037), or null.</summary>
+    /// <summary>Any object in the Tables container of this name (local/linked/ODBC table or Type 5 QueryDef; composed, trailing-space-trimmed, without case: R-CAT-1 CAT-B, BUG-CRB-037), or null.</summary>
     private CatalogEntry? FindTablesContainerEntry(string name) => FindTablesContainerEntryIn(_catalog, name);
 
-    private static CatalogEntry? FindTablesContainerEntryIn(CatalogSnapshot catalog, string name)
-    {
-        string composed = name.Normalize(System.Text.NormalizationForm.FormC);
-        return catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
-            && string.Equals(e.Name.Normalize(System.Text.NormalizationForm.FormC), composed, StringComparison.OrdinalIgnoreCase));
-    }
+    private static CatalogEntry? FindTablesContainerEntryIn(CatalogSnapshot catalog, string name) =>
+        catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
+            && TablesContainerNamesEqual(e.Name, name));
 
-    /// <summary>The local, ODBC, or linked table of this name (composed, without case: R-CAT-1 CAT-B; excludes Type 5 QueryDefs, BUG-CRB-037), or null.</summary>
+    /// <summary>The local, ODBC, or linked table of this name (composed, trailing-space-trimmed, without case: R-CAT-1 CAT-B; excludes Type 5 QueryDefs, BUG-CRB-037), or null.</summary>
     private CatalogEntry? FindTable(string name) => FindTableIn(_catalog, name);
 
-    private static CatalogEntry? FindTableIn(CatalogSnapshot catalog, string name)
-    {
-        string composed = name.Normalize(System.Text.NormalizationForm.FormC);
-        return catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
+    private static CatalogEntry? FindTableIn(CatalogSnapshot catalog, string name) =>
+        catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
             && e.Type is TableObjectType or OdbcTableObjectType or AttachedTableObjectType
-            && string.Equals(e.Name.Normalize(System.Text.NormalizationForm.FormC), composed, StringComparison.OrdinalIgnoreCase));
-    }
+            && TablesContainerNamesEqual(e.Name, name));
 
     /// <summary>
     /// Column lookup comparison for constraints, <c>CREATE INDEX</c>, <c>ALTER TABLE</c>, and <see cref="IndexRefusal"/>:
@@ -17825,7 +17848,7 @@ public sealed partial class SchemaWriter
         return table;
     }
 
-    private byte[]? TryReadTableLvPropRaw(CatalogEntry entry)
+    private byte[]? TryReadTableLvPropRaw(CatalogEntry entry, PrivateOverlay? overlay = null)
     {
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor? lvPropCol = objects.Columns.FirstOrDefault(static c => c.Name == "LvProp");
@@ -17833,7 +17856,7 @@ public sealed partial class SchemaWriter
         {
             return null;
         }
-        var source = new PageSource(_cache, _overlay);
+        var source = new PageSource(_cache, overlay ?? _overlay);
         using RowView? objResolved = RowResolver.Resolve(source, _d, entry.Root, out _);
         if (objResolved is not { } objRow)
         {
@@ -17855,9 +17878,11 @@ public sealed partial class SchemaWriter
         return stream is null ? null : TableDefDecoder.Decode(stream, (uint)entry.Id, _d, out failure);
     }
 
-    private byte[]? PinCopy(ulong page)
+    private byte[]? PinCopy(ulong page) => PinCopy(new PageSource(_cache, _overlay), page);
+
+    private static byte[]? PinCopy(PageSource source, ulong page)
     {
-        using PagePin? pin = new PageSource(_cache, _overlay).Pin(page).Pin;
+        using PagePin? pin = source.Pin(page).Pin;
         return pin?.Bytes.ToArray();
     }
 

@@ -121,8 +121,8 @@ public static class DdlBinder
         return true;
     }
 
-    /// <summary>NFC + case-insensitive name key (R-CAT-1 CAT-B; r-q15-ddl-open/dup-create-sql).</summary>
-    internal static string NameKey(string name) => name.Normalize(NormalizationForm.FormC);
+    /// <summary>NFC + case-insensitive name key (R-CAT-1 CAT-B; r-q15-ddl-open/dup-create-sql); guards lone UTF-16 surrogates.</summary>
+    internal static string NameKey(string name) => SchemaWriter.SafeNormalizeFormC(name);
 
     private static bool NamesEqual(string a, string b) =>
         string.Equals(NameKey(a), NameKey(b), StringComparison.OrdinalIgnoreCase);
@@ -211,14 +211,64 @@ public static class DdlBinder
 
     private static SqlFailure BindOpen(string name, string detail) => SqlFailure.Open(SqlPhase.Bind, name, detail);
 
-    internal static TableDefinition? FindTable(ISqlDatabase database, string name) =>
-        database.Table(name) ?? database.Table(NameKey(name));
+    internal enum QueryNameLookup : byte
+    {
+        Absent,
+        Present,
+        UnreadableCatalog,
+    }
 
-    internal static bool IsLinked(ISqlDatabase database, string name) =>
-        database is ISqlSchemaDatabase sd && (sd.IsLinkedTable(name) || sd.IsLinkedTable(NameKey(name)));
+    internal static TableDefinition? FindTable(ISqlDatabase database, string name)
+    {
+        if (database.Table(name) is { } exact)
+        {
+            return exact;
+        }
+        string key = NameKey(name);
+        if (!string.Equals(key, name, StringComparison.Ordinal) && database.Table(key) is { } nfc)
+        {
+            return nfc;
+        }
+        string trimmed = key.TrimEnd(' ');
+        return !string.Equals(trimmed, key, StringComparison.Ordinal) ? database.Table(trimmed) : null;
+    }
 
-    internal static bool IsQuery(ISqlDatabase database, string name) =>
-        database.IsQuery(name) || database.IsQuery(NameKey(name));
+    internal static bool IsLinked(ISqlDatabase database, string name)
+    {
+        if (database is not ISqlSchemaDatabase sd)
+        {
+            return false;
+        }
+        if (sd.IsLinkedTable(name))
+        {
+            return true;
+        }
+        string key = NameKey(name);
+        if (!string.Equals(key, name, StringComparison.Ordinal) && sd.IsLinkedTable(key))
+        {
+            return true;
+        }
+        string trimmed = key.TrimEnd(' ');
+        return !string.Equals(trimmed, key, StringComparison.Ordinal) && sd.IsLinkedTable(trimmed);
+    }
+
+    internal static QueryNameLookup LookupQuery(ISqlDatabase database, string name)
+    {
+        string key = NameKey(name);
+        string trimmed = key.TrimEnd(' ');
+        bool matched = database.IsQuery(name)
+            || (!string.Equals(key, name, StringComparison.Ordinal) && database.IsQuery(key))
+            || (!string.Equals(trimmed, key, StringComparison.Ordinal) && database.IsQuery(trimmed));
+        if (!matched)
+        {
+            return QueryNameLookup.Absent;
+        }
+        // ComSqlDatabase.IsQuery returns true for every name when MSysQueries could not be read (host.Queries is null).
+        // Probe an illegal name containing '.' and SOH so an unreadable query catalog surfaces as NotModelled rather than false ACE 3010.
+        return database.IsQuery("\u0001.\u0001")
+            ? QueryNameLookup.UnreadableCatalog
+            : QueryNameLookup.Present;
+    }
 
     // ---- CREATE TABLE ----------------------------------------------------------------------------------------------
 
@@ -230,11 +280,16 @@ public static class DdlBinder
         }
         // r-q15-ddl-open/dup-create-sql, r-def-expr-sql/ddl-name-and-size-limits, r-cat-1/names (BUG-CRB-037):
         // duplicate TablesContainer object name (local table, linked table, or saved QueryDef) is 3010 (not 3264/3380).
-        if (FindTable(database, stmt.TableName) is not null
-            || IsLinked(database, stmt.TableName)
-            || IsQuery(database, stmt.TableName))
+        if (FindTable(database, stmt.TableName) is not null || IsLinked(database, stmt.TableName))
         {
             return Fail(BindAce(3010, SqlMessages.TableAlreadyExists(stmt.TableName)), out failure);
+        }
+        switch (LookupQuery(database, stmt.TableName))
+        {
+            case QueryNameLookup.Present:
+                return Fail(BindAce(3010, SqlMessages.TableAlreadyExists(stmt.TableName)), out failure);
+            case QueryNameLookup.UnreadableCatalog:
+                return Fail(BindOpen("NotModelled.UnreadableQueryCatalog", "MSysQueries could not be read to check TablesContainer collision"), out failure);
         }
         // r-def-expr-sql/ddl-name-and-size-limits: > 255 columns fails 3190.
         if (stmt.Columns.Count > 255)

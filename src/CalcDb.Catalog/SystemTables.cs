@@ -305,7 +305,7 @@ public static class AttachmentBlobCodec
     {
         data = null;
         failure = null;
-        if (stored.Length < 8)
+        if (stored.Length < 4)
         {
             data = stored.ToArray();
             return true;
@@ -316,7 +316,7 @@ public static class AttachmentBlobCodec
             data = stored[4..].ToArray();
             return true;
         }
-        if (compressedFlag != 1)
+        if (stored.Length < 8 || compressedFlag != 1)
         {
             data = stored.ToArray();
             return true;
@@ -325,6 +325,12 @@ public static class AttachmentBlobCodec
         if (expectedLength > MaxDecompressedBytes)
         {
             failure = $"NotModelled.AttachmentBlobTooLarge: declared uncompressed attachment length {expectedLength} exceeds maximum {MaxDecompressedBytes} bytes";
+            return false;
+        }
+        // A valid ZLib stream requires at least a 2-byte header and 4-byte Adler-32 trailer (6 bytes after the 8-byte prefix).
+        if (stored.Length < 8 + 6)
+        {
+            failure = $"NotModelled.AttachmentBlobCorrupt: compressed attachment ZLib payload truncated ({stored.Length - 8} byte(s) after header)";
             return false;
         }
 
@@ -395,7 +401,7 @@ public static class AttachmentBlobCodec
             return true;
         }
         uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(uncompressed.AsSpan(0, 4));
-        if (headerLen > (uint)uncompressed.Length)
+        if (headerLen < 12 || headerLen > (uint)uncompressed.Length)
         {
             data = uncompressed;
             return true;

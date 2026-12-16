@@ -198,13 +198,26 @@ public sealed class BoundAction : IDisposable
         // r-cat-1/names (BUG-CRB-037): existing target TablesContainer object (local table, linked table, or saved QueryDef;
         // exact or case-insensitive) -> 3010 with statement spelling before source SELECT binding/scan.
         if (DdlBinder.FindTable(database, syntax.TargetName) is not null
-            || DdlBinder.IsLinked(database, syntax.TargetName)
-            || DdlBinder.IsQuery(database, syntax.TargetName))
+            || DdlBinder.IsLinked(database, syntax.TargetName))
         {
             string existing = syntax.TargetName;
             syntax.Dispose();
             failure = SqlFailure.Ace(SqlPhase.Bind, 3010, SqlMessages.TableAlreadyExists(existing));
             return null;
+        }
+        switch (DdlBinder.LookupQuery(database, syntax.TargetName))
+        {
+            case DdlBinder.QueryNameLookup.Present:
+            {
+                string existing = syntax.TargetName;
+                syntax.Dispose();
+                failure = SqlFailure.Ace(SqlPhase.Bind, 3010, SqlMessages.TableAlreadyExists(existing));
+                return null;
+            }
+            case DdlBinder.QueryNameLookup.UnreadableCatalog:
+                syntax.Dispose();
+                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnreadableQueryCatalog", "MSysQueries could not be read to check TablesContainer collision");
+                return null;
         }
 
         var parameters = new List<QueryParameter>();

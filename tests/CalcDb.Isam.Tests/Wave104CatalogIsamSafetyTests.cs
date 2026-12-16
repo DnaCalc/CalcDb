@@ -317,6 +317,11 @@ public sealed class Wave104CatalogIsamSafetyTests
         Assert.True(ovWriter.TryHasCheckConstraint("T1", "CK_V", out bool existsInOverlay, out string? hasFail), hasFail);
         Assert.False(existsInOverlay);
 
+        // Even a SchemaWriter constructed with overlay: null sees CK_V absent when explicit overlay is passed (M2).
+        SchemaWriter diskWriter = s.OpenWriter(passOverlay: false);
+        Assert.True(diskWriter.TryHasCheckConstraint("T1", "CK_V", out bool existsWithOverride, out string? overrideFail, ov), overrideFail);
+        Assert.False(existsWithOverride);
+
         Assert.True(s.Workspace.Rollback().Succeeded);
 
         // After rollback, CK_V is visible again.
@@ -358,16 +363,25 @@ public sealed class Wave104CatalogIsamSafetyTests
             }
         }
 
-        // Uncompressed wrapper (compressedFlag == 0) returns stored[4..].
+        // Uncompressed wrapper (compressedFlag == 0) returns stored[4..] even when 4..7 bytes long (m1).
         byte[] uncompressed = [0, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD];
         Assert.True(AttachmentBlobCodec.TryDecodeForDaoValue(uncompressed, out byte[]? uncompData, out string? uncompFail));
         Assert.Null(uncompFail);
         Assert.Equal([0xAA, 0xBB, 0xCC, 0xDD], uncompData);
 
-        // Short (< 8 bytes) and unknown flag (!= 0 && != 1) pass through unchanged.
+        byte[] shortUncompressed = [0, 0, 0, 0, 0x55, 0x66];
+        Assert.True(AttachmentBlobCodec.TryDecodeForDaoValue(shortUncompressed, out byte[]? shortUncompData, out _));
+        Assert.Equal([0x55, 0x66], shortUncompData);
+
+        // Short (< 4 bytes) and unknown flag (!= 0 && != 1) pass through unchanged.
         byte[] shortBlob = [1, 2, 3];
         Assert.True(AttachmentBlobCodec.TryDecodeForDaoValue(shortBlob, out byte[]? shortData, out _));
         Assert.Equal(shortBlob, shortData);
+
+        // headerLen < 12 in TryExtractRawPayload falls back to returning uncompressed wrapper intact (m1).
+        byte[] smallHeaderUncompressed = [0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0xDE, 0xAD];
+        Assert.True(AttachmentBlobCodec.TryExtractRawPayload(smallHeaderUncompressed, out byte[]? fallbackPayload, out _));
+        Assert.Equal([4, 0, 0, 0, 1, 0, 0, 0, 0xDE, 0xAD], fallbackPayload);
     }
 
     [Fact]
@@ -408,6 +422,13 @@ public sealed class Wave104CatalogIsamSafetyTests
         Assert.Throws<AttachmentBlobCorruptionException>(() => AttachmentBlobCodec.DecodeForDaoValue(corruptBlob));
         Assert.False(AttachmentBlobCodec.TryExtractRawPayload(corruptBlob, out _, out string? rawBadFail));
         Assert.Contains("NotModelled.AttachmentBlobCorrupt", rawBadFail);
+
+        // 5. Empty 0-byte ZLib stream with compressedFlag == 1 and expectedLength == 0 -> rejected as corrupt (m1).
+        byte[] emptyZlib = [1, 0, 0, 0, 0, 0, 0, 0];
+        Assert.False(AttachmentBlobCodec.TryDecodeForDaoValue(emptyZlib, out byte[]? emptyData, out string? emptyFail));
+        Assert.Null(emptyData);
+        Assert.Contains("NotModelled.AttachmentBlobCorrupt", emptyFail);
+        Assert.Throws<AttachmentBlobCorruptionException>(() => AttachmentBlobCodec.DecodeForDaoValue(emptyZlib));
     }
 
     // -------------------------------------------------------------------------
@@ -576,6 +597,45 @@ public sealed class Wave104CatalogIsamSafetyTests
         Assert.Equal(["V", "ID"], t1After.Columns.Select(c => c.Name).ToArray());
     }
 
+    [Fact]
+    public void BeginTrans_refuses_multi_file_deferred_close_flush_and_statement_level_object_row_close_edits()
+    {
+        using var s1 = new TestSession(SynthesizeAccdb());
+        using var s2 = new TestSession(SynthesizeAccdb());
+        ulong ts = SchemaWriter.DateBits(new DateTime(2026, 12, 16, 12, 0, 1));
+
+        // Create T1 in both files using separate coordinators first so each file is initialized.
+        Assert.True(s1.OpenWriter().CreateTable(s1.Workspace, new CreateTableRequest("T1", [new NewField("ID", NewFieldType.Long), new NewField("V", NewFieldType.Long)], SchemaRoute.Sql), ts, ts).Succeeded);
+        Assert.True(s2.OpenWriter().CreateTable(s2.Workspace, new CreateTableRequest("T1", [new NewField("ID", NewFieldType.Long), new NewField("V", NewFieldType.Long)], SchemaRoute.Sql), ts, ts).Succeeded);
+        s1.SyncPages();
+        s2.SyncPages();
+
+        // Queue a SetTableAttributes DataPageReplaceRowDelta on s1 and verify BeginStatement + BeginTrans refuses it cleanly (M4/m3).
+        SchemaOutcome attrOut = s1.OpenWriter().SetTableAttributes(s1.Workspace, new SetTableAttributesRequest("T1", 1, SchemaRoute.Dao), ts);
+        Assert.True(attrOut.Succeeded, $"{attrOut.Refused} {attrOut.Accepted}");
+        using (StatementScope stmt = s1.Workspace.BeginStatement())
+        {
+            MutationError? stmtErr = s1.Workspace.BeginTrans(out MutationOpen stmtOpen, out string? stmtDetail);
+            Assert.Null(stmtErr);
+            Assert.Equal(MutationOpen.Publication, stmtOpen);
+            Assert.Contains("NotModelled.PendingDeferredTableDefCloseEdit", stmtDetail);
+            Assert.Equal(0, s1.Workspace.Depth);
+            Assert.NotEmpty(s1.Workspace.PeekDeferredCloseEdits(s1.Cache));
+        }
+
+        // Queue deferred close catalog edits on TWO caches in the same workspace -> explicit BeginTrans refuses atomically before flushing either (M4).
+        byte[] snap1Before = s1.File.Snapshot();
+        byte[] snap2Before = s2.File.Snapshot();
+        s1.Workspace.AppendDeferredCloseEdits(s2.Cache, s1.Workspace.PeekDeferredCloseEdits(s1.Cache));
+        MutationError? multiErr = s1.Workspace.BeginTrans(out MutationOpen multiOpen, out string? multiDetail);
+        Assert.Null(multiErr);
+        Assert.Equal(MutationOpen.Publication, multiOpen);
+        Assert.Contains("NotModelled.MultiFileDeferredCloseFlush", multiDetail);
+        Assert.Equal(0, s1.Workspace.Depth);
+        Assert.Equal(snap1Before, s1.File.Snapshot());
+        Assert.Equal(snap2Before, s2.File.Snapshot());
+    }
+
     // -------------------------------------------------------------------------
     // Item 6 (BUG-CRB-037): SchemaWriter distinguishes QueryDef (Type == 5, Id < 0) from tables
     // -------------------------------------------------------------------------
@@ -669,5 +729,18 @@ public sealed class Wave104CatalogIsamSafetyTests
         SchemaOutcome refreshQ = w.RefreshLink(s.Workspace, new RefreshLinkedTableRequest("Q1", @"C:\temp\other.accdb"), ts, ts);
         Assert.False(refreshQ.Succeeded);
         Assert.Equal(3265, refreshQ.Refused?.Error);
+
+        // Trailing space collision ("Q1 ") matches "Q1" in TablesContainer (M5), and lone surrogate never throws ArgumentException (M5).
+        SchemaOutcome trailingSpaceDup = w.CreateTable(
+            s.Workspace,
+            new CreateTableRequest("Q1 ", [new NewField("ID", NewFieldType.Long)], SchemaRoute.Sql),
+            ts,
+            ts,
+            acceptsError: _ => false);
+        Assert.False(trailingSpaceDup.Succeeded);
+        Assert.Equal(3010, trailingSpaceDup.Refused?.Error);
+
+        Assert.Equal("Bad\uD800Name", SchemaWriter.SafeNormalizeFormC("Bad\uD800Name"));
+        Assert.False(SchemaWriter.TablesContainerNamesEqual("Bad\uD800Name", "Q1"));
     }
 }

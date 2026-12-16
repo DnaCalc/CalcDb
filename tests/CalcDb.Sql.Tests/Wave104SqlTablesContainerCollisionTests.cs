@@ -1,8 +1,13 @@
 using CalcDb.Catalog;
+using CalcDb.Expressions;
+using CalcDb.Expressions.Host;
 using CalcDb.Format;
+using CalcDb.Foundation;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
+using CalcDb.Values;
+using CalcDb.Values.Scalar;
 
 namespace CalcDb.Sql.Tests;
 
@@ -135,5 +140,44 @@ public sealed class Wave104SqlTablesContainerCollisionTests
 
         Assert.NotNull(db.SavedQuery("Q1"));
         Assert.True(db.IsQuery("Q1"));
+    }
+
+    private sealed class UnreadableQueryCatalogWrapper(ISqlDatabase inner) : ISqlDatabase
+    {
+        public ExpressionContext Context => inner.Context;
+        public ExpressionHostContext? HostContext => inner.HostContext;
+        public TableDefinition? Table(string name) => inner.Table(name);
+        public bool IsQuery(string name) => true; // Simulates ComSqlDatabase.IsQuery when host.Queries is null.
+        public CalcDb.Isam.RowReader? OpenRows(TableDefinition table, out string? failure) => inner.OpenRows(table, out failure);
+        public CalcDb.Isam.IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
+        public bool IsSystemTable(string name, TableDefinition table) => inner.IsSystemTable(name, table);
+        public string? SavedSelectSql(string name) => inner.SavedSelectSql(name);
+    }
+
+    [Fact]
+    public void Unreadable_query_catalog_surfaces_NotModelled_instead_of_false_3010_and_lone_surrogate_does_not_throw()
+    {
+        using WritableSqlFixture db = CreateFixtureWithTableAndQuery();
+        var brokenQueries = new UnreadableQueryCatalogWrapper(db);
+
+        // B1: When IsQuery returns true for every name (host.Queries == null), CREATE TABLE / SELECT INTO MUST NOT emit false 3010.
+        BoundDdl? ct = DdlBinder.Prepare("CREATE TABLE BrandNewTbl (ID LONG)", brokenQueries, out SqlFailure? ctFail);
+        Assert.Null(ct);
+        Assert.NotNull(ctFail);
+        Assert.True(ctFail!.IsNotModelled);
+        Assert.Equal("NotModelled.UnreadableQueryCatalog", ctFail.NotModelled);
+
+        using BoundAction? mt = BoundAction.Prepare("SELECT ID INTO BrandNewTbl FROM T1", brokenQueries, out SqlFailure? mtFail);
+        Assert.Null(mt);
+        Assert.NotNull(mtFail);
+        Assert.True(mtFail!.IsNotModelled);
+        Assert.Equal("NotModelled.UnreadableQueryCatalog", mtFail.NotModelled);
+
+        // M5: Trailing-space QueryDef collision ("Q1 ") fails 3010, and lone surrogate never throws ArgumentException.
+        BoundDdl? trailingCt = DdlBinder.Prepare("CREATE TABLE [Q1 ] (ID LONG)", db, out SqlFailure? trailingFail);
+        Assert.Null(trailingCt);
+        Assert.Equal(3010, trailingFail?.Number);
+
+        Assert.Equal("T\uD800X", DdlBinder.NameKey("T\uD800X"));
     }
 }
