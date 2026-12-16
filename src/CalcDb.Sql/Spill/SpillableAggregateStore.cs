@@ -605,6 +605,14 @@ public sealed class SpillableAggregateStore : IDisposable
             }
         }
 
+        // I-02 / II-11 §19 / T-SQL-59 (BUG-CRB-015): release any superseded distinct owned value before overwriting.
+        NativeVariant existingCellVal = group.Accumulators[cellIndex].Value;
+        if (existingCellVal.Pointer != 0
+            && (existingCellVal.Vt != updatedAccumulator.Value.Vt || existingCellVal.Pointer != updatedAccumulator.Value.Pointer))
+        {
+            SelectValues.Clear(ref existingCellVal);
+        }
+
         group.Accumulators[cellIndex] = updatedAccumulator;
         group.CompletedCellCount = cellIndex + 1;
         group.StateVersion = _nextStateVersion++;

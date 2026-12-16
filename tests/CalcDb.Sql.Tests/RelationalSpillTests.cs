@@ -252,10 +252,12 @@ public sealed unsafe class RelationalSpillTests
             out h1,
             out _));
 
-        // Encoding VT_DISPATCH records an OwnerTableHandle (not raw pointer), and keeps resident memory charged.
+        // Encoding VT_DISPATCH records an OwnerTableHandle (not raw pointer), retains a COM AddRef, and keeps resident memory charged.
+        using var comObj = new FakeComUnknown(initialRefCount: 1);
         var ctx = new TempCodecContext(ownerTable: ownerTable);
-        var disp = new NativeVariant { Vt = (ushort)VarType.Dispatch, Pointer = 0x2000 };
+        var disp = new NativeVariant { Vt = (ushort)VarType.Dispatch, Pointer = comObj.Pointer };
         Assert.True(TempRecordCodec.TryEncode([disp], 1, 0, 1, 0, out byte[] recBytes, out _, ctx));
+        Assert.Equal(2, comObj.RefCount);
         long bytesBeforeSpill = budget.OrdinaryUsedBytes;
         Assert.True(bytesBeforeSpill >= 528);
 
@@ -265,8 +267,10 @@ public sealed unsafe class RelationalSpillTests
         Assert.Equal(3035, capFail.Number);
 
         Assert.True(TempRecordCodec.TryDecode(recBytes, out _, out NativeVariant[] decDisp, out _, out _, context: ctx));
-        Assert.Equal((nint)0x2000, decDisp[0].Pointer);
+        Assert.Equal(comObj.Pointer, decDisp[0].Pointer);
+        Assert.Equal(3, comObj.RefCount);
         SelectValues.Clear(ref decDisp[0]);
+        Assert.Equal(2, comObj.RefCount);
 
         // Wrong table incarnation is rejected.
         using var otherTable = new TempOwnerTable(tableIncarnation: 99, maxEntries: 4);
@@ -284,6 +288,7 @@ public sealed unsafe class RelationalSpillTests
         var encodedHandle = new TempOwnerHandle(ownerTable.TableIncarnation, 2, 1);
         Assert.True(ownerTable.TryRelease(encodedHandle, out SqlFailure? h3RelFail), h3RelFail?.ToString());
         Assert.Equal(0, ownerTable.ActiveCount);
+        Assert.Equal(1, comObj.RefCount);
 
         // Stale handle decode fails with StaleOwnerGeneration.
         Assert.False(TempRecordCodec.TryDecode(recBytes, out _, out _, out _, out SqlFailure? staleFail, context: ctx));

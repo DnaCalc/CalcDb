@@ -142,7 +142,7 @@ public static class ActionParser
         ReadOnlySpan<char> text = (nul >= 0 ? source.AsSpan(0, nul) : source.AsSpan()).TrimStart();
         if (StartsWithWord(text, "PARAMETERS"))
         {
-            int semi = text.IndexOf(';');
+            int semi = SqlParser.FindTopLevelSemicolon(text);
             if (semi < 0)
             {
                 return false;
@@ -162,7 +162,7 @@ public static class ActionParser
         ReadOnlySpan<char> text = (nul >= 0 ? source.AsSpan(0, nul) : source.AsSpan()).TrimStart();
         if (StartsWithWord(text, "PARAMETERS"))
         {
-            int semi = text.IndexOf(';');
+            int semi = SqlParser.FindTopLevelSemicolon(text);
             if (semi < 0)
             {
                 return false;
@@ -175,29 +175,33 @@ public static class ActionParser
     internal static bool HasTopLevelIntoBeforeFrom(ReadOnlySpan<char> text)
     {
         int depth = 0;
-        char quote = '\0';
         int i = 0;
         while (i < text.Length)
         {
             char c = text[i];
-            if (quote != '\0')
-            {
-                if (c == quote)
-                {
-                    quote = '\0';
-                }
-                i++;
-                continue;
-            }
             if (c is '\'' or '"')
             {
-                quote = c;
                 i++;
+                while (i < text.Length)
+                {
+                    if (text[i] == c)
+                    {
+                        i++;
+                        if (i < text.Length && text[i] == c)
+                        {
+                            i++;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
                 continue;
             }
-            if (c == '[')
+            if (c is '[' or '`' or '#')
             {
-                int close = text[(i + 1)..].IndexOf(']');
+                char closing = c == '[' ? ']' : c;
+                int close = text[(i + 1)..].IndexOf(closing);
                 i = close < 0 ? text.Length : i + 1 + close + 1;
                 continue;
             }
@@ -218,19 +222,23 @@ public static class ActionParser
             }
             if (depth == 0 && IsWordStart(c))
             {
+                bool qualified = i > 0 && text[i - 1] is '.' or '!';
                 int q = i;
                 while (q < text.Length && IsWordPart(text[q]))
                 {
                     q++;
                 }
-                ReadOnlySpan<char> w = text[i..q];
-                if (w.Equals("INTO", StringComparison.OrdinalIgnoreCase))
+                if (!qualified)
                 {
-                    return true;
-                }
-                if (w.Equals("FROM", StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
+                    ReadOnlySpan<char> w = text[i..q];
+                    if (w.Equals("INTO", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    if (w.Equals("FROM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
                 }
                 i = q;
                 continue;
@@ -398,6 +406,7 @@ public static class ActionParser
                 : ExpressionSyntax.ParseFragment(s, exprStart, out end);
             if (syntax.Failure is { } f)
             {
+                syntax.Dispose();
                 fragment = null;
                 if (f.FullClauseExcerpt || f.Message == ExpressionMessages.CommaSyntax)
                 {

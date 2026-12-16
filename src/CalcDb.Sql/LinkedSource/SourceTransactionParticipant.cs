@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 
+using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 
 namespace CalcDb.Sql.LinkedSource;
@@ -239,10 +240,23 @@ public sealed class MultiParticipantOutcomeLedger
             }
         }
 
-        if (_localCoordinator is not null && _localCoordinator.BeginTrans() is { } mutErr)
+        if (_localCoordinator is not null)
         {
-            failure = SqlFailure.Ace(SqlPhase.Execute, mutErr.Number, mutErr.Argument ?? $"Local BeginTrans failed with ACE error {mutErr.Number}.");
-            return false;
+            // II-08 / II-14 §18 (BUG-CRB-037): surface deferred-close flush refusals cleanly as SqlFailure.Open instead of throwing.
+            if (_localCoordinator.BeginTrans(out MutationOpen open, out string? reason) is { } mutErr)
+            {
+                failure = SqlFailure.Ace(SqlPhase.Execute, mutErr.Number, mutErr.Argument ?? mutErr.Describe());
+                return false;
+            }
+            if (open != MutationOpen.None)
+            {
+                string detail = reason ?? open.ToString();
+                string name = detail.StartsWith("NotModelled.", StringComparison.Ordinal)
+                    ? detail.Split(':')[0].Trim()
+                    : "NotModelled.BeginTrans." + open;
+                failure = SqlFailure.Open(SqlPhase.Execute, name, detail);
+                return false;
+            }
         }
 
         _nestingDepth++;

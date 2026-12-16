@@ -1520,6 +1520,11 @@ public sealed class SortMergeCursor : IDisposable
             }
             if (consumed != (int)totalLength)
             {
+                // I-02 / II-11 §18 (BUG-CRB-015): release decoded owned cells before failing on frame mismatch.
+                for (int i = 0; i < allCells.Length; i++)
+                {
+                    SelectValues.Clear(ref allCells[i]);
+                }
                 failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.FrameLengthMismatch", $"decoded {consumed} bytes, expected {totalLength}");
                 return false;
             }

@@ -40,6 +40,11 @@ internal static unsafe class SelectValues
             }
             return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
         }
+        if ((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
+        {
+            _ = AddRefUnknown(v.Pointer);
+            return v;
+        }
         return v;
     }
 
@@ -53,8 +58,20 @@ internal static unsafe class SelectValues
         {
             using OwnedVariant owned = OwnedVariant.TakeArray(v.Pointer, VarType.UI1);
         }
+        else if ((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
+        {
+            _ = ReleaseUnknown(v.Pointer);
+        }
         v = default;
     }
+
+    /// <summary>IUnknown::AddRef through the COM interface's own vtable (I-02 / D-VALUE-1 / K-VALUE, BUG-CRB-015).</summary>
+    internal static uint AddRefUnknown(nint unknown) =>
+        ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[1])(unknown);
+
+    /// <summary>IUnknown::Release through the COM interface's own vtable (I-02 / D-VALUE-1 / K-VALUE, BUG-CRB-015).</summary>
+    internal static uint ReleaseUnknown(nint unknown) =>
+        ((delegate* unmanaged<nint, uint>)(*(nint**)unknown)[2])(unknown);
 }
 
 /// <summary>The DAO recordset type a result is opened as (RecordsetTypeEnum 2, 4, 8): it decides the order of tied rows.</summary>
@@ -3137,7 +3154,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             var tuple = new NativeVariant[indices.Count];
                             for (int m = 0; m < indices.Count; m++)
                             {
-                                tuple[m] = EvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], evalRow);
+                                if (!TryEvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], evalRow, out tuple[m], out failure))
+                                {
+                                    for (int u = 0; u < m; u++)
+                                    {
+                                        SelectValues.Clear(ref tuple[u]);
+                                    }
+                                    foreach (NativeVariant[] priorTuple in tuples)
+                                    {
+                                        ClearTuple(priorTuple);
+                                    }
+                                    for (int k = 0; k < g; k++)
+                                    {
+                                        foreach (NativeVariant[] priorTuple in perGroup[k])
+                                        {
+                                            ClearTuple(priorTuple);
+                                        }
+                                    }
+                                    return false;
+                                }
                             }
                             tuples.Add(tuple);
                         }
@@ -3244,11 +3279,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private static NativeVariant EvaluateExpansionValue(ComplexValueExpansion exp, SingleReaderRow evalRow)
+        private static bool TryEvaluateExpansionValue(
+            ComplexValueExpansion exp,
+            SingleReaderRow evalRow,
+            out NativeVariant value,
+            out SqlFailure? failure)
         {
+            failure = null;
             if (!exp.ValueReader.Evaluate(evalRow))
             {
-                return new NativeVariant { Vt = (ushort)VarType.Null };
+                value = new NativeVariant { Vt = (ushort)VarType.Null };
+                return true;
             }
             NativeVariant evalVal = exp.ValueReader.Value;
             if (exp.Info.ComplexTypeObjectId == ComplexColumnsCatalog.ComplexTypeAttachmentObjectId
@@ -3258,22 +3299,36 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && evalVal.Pointer != 0)
             {
                 // evidence/r-cplx-rebuild/read-cx-ado a4 (f6ba571307.a1), read-cx-sql-surface a2 (ef2074a655.a1):
-                // SQL projections of Att.FileData return the decoded 20B wrapper + raw payload (AttachmentBlobCodec.DecodeForDaoValue).
+                // SQL projections of Att.FileData return the decoded 20B wrapper + raw payload (AttachmentBlobCodec.TryDecodeForDaoValue, BUG-CRB-033).
                 (int lower, int count) = SafeArrays.Shape(evalVal.Pointer)[0];
                 if (count > 0)
                 {
-                    byte[] decoded = AttachmentBlobCodec.DecodeForDaoValue(
-                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(evalVal.Pointer, lower), count));
-                    if (decoded.Length > 0)
+                    if (!AttachmentBlobCodec.TryDecodeForDaoValue(
+                            new ReadOnlySpan<byte>(SafeArrays.ElementPointer(evalVal.Pointer, lower), count),
+                            out byte[]? decoded,
+                            out string? blobFailure))
+                    {
+                        value = default;
+                        string detail = blobFailure ?? "NotModelled.AttachmentBlobCorrupt: attachment payload could not be decoded";
+                        string name = detail.StartsWith("NotModelled.", StringComparison.Ordinal)
+                            ? detail.Split(':')[0].Trim()
+                            : "NotModelled.AttachmentBlobCorrupt";
+                        failure = SqlFailure.Open(SqlPhase.Open, name, detail);
+                        return false;
+                    }
+                    if (decoded is { Length: > 0 })
                     {
                         nint arr = SafeArrays.Create(VarType.UI1, (0, decoded.Length));
                         decoded.CopyTo(new Span<byte>(SafeArrays.ElementPointer(arr, 0), decoded.Length));
-                        return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = arr };
+                        value = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = arr };
+                        return true;
                     }
                 }
-                return new NativeVariant { Vt = (ushort)VarType.Null };
+                value = new NativeVariant { Vt = (ushort)VarType.Null };
+                return true;
             }
-            return Copy(evalVal);
+            value = Copy(evalVal);
+            return true;
         }
 
         private static readonly byte[] NonNullAscendingPrefix = [0x7F];
