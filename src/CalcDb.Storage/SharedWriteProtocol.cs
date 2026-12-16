@@ -1099,14 +1099,11 @@ public sealed class ExternalPublicationGate
         ArgumentNullException.ThrowIfNull(lease);
         lock (_latch)
         {
-            if (!lease.MarkReleased())
+            if (!ReferenceEquals(_current, lease) || !lease.MarkReleased())
             {
                 return;
             }
-            if (ReferenceEquals(_current, lease))
-            {
-                _current = null;
-            }
+            _current = null;
         }
     }
 
@@ -1115,15 +1112,12 @@ public sealed class ExternalPublicationGate
         ArgumentNullException.ThrowIfNull(lease);
         lock (_latch)
         {
-            if (!lease.MarkReleased())
+            if (!ReferenceEquals(_current, lease) || !lease.MarkReleased())
             {
                 return;
             }
-            if (ReferenceEquals(_current, lease))
-            {
-                _replanReleases++;
-                _current = null;
-            }
+            _replanReleases++;
+            _current = null;
         }
     }
 }
@@ -1336,7 +1330,10 @@ public sealed class RetiredPageQuarantine
     {
         lock (_latch)
         {
-            _activeParticipants.Add(participant);
+            if (_activeParticipants.Add(participant))
+            {
+                OnParticipantJoinedLocked();
+            }
         }
     }
 
@@ -1368,7 +1365,10 @@ public sealed class RetiredPageQuarantine
     {
         lock (_latch)
         {
-            _activeParticipants.Add(reader);
+            if (_activeParticipants.Add(reader))
+            {
+                OnParticipantJoinedLocked();
+            }
             var hold = new ActiveLvCaptureHold(++_nextCaptureId, reader, lvPage, registeredViewSerial, isExternalReader);
             _lvCaptureHolds.Add(hold);
             return hold;
@@ -1440,6 +1440,17 @@ public sealed class RetiredPageQuarantine
                 return false;
             }
 
+            if (Policy == RetiredPageReusePolicy.DelayUntilLastUserCloses && !entry.AllUsersClosedSinceRetirement)
+            {
+                if (_activeParticipants.Count > 1
+                    || (_activeParticipants.Count == 1 && !_activeParticipants.Contains(owner))
+                    || entry.RemainingConcurrentParticipants.Count > 0)
+                {
+                    refusalReason = $"Retired LV page {pageNumber} remains quarantined while other participants are active (activeParticipants={_activeParticipants.Count}, remainingConcurrent={entry.RemainingConcurrentParticipants.Count}); native map bit must remain non-free (II-09 §26).";
+                    return false;
+                }
+            }
+
             bool singleUserDelayEligible = Policy == RetiredPageReusePolicy.DelayUntilLastUserCloses
                 && owner == entry.RetiringOwner
                 && _activeParticipants.Count == 1
@@ -1469,7 +1480,10 @@ public sealed class RetiredPageQuarantine
     {
         lock (_latch)
         {
-            _activeParticipants.Add(reader);
+            if (_activeParticipants.Add(reader))
+            {
+                OnParticipantJoinedLocked();
+            }
             var hold = new MemoReadHold(reader, rowRootPage, rowSlot, lvPage);
             if (!_memoHolds.Contains(hold))
             {
@@ -1704,6 +1718,24 @@ public sealed class RetiredPageQuarantine
         return false;
     }
 
+    private void OnParticipantJoinedLocked()
+    {
+        if (Policy != RetiredPageReusePolicy.DelayUntilLastUserCloses)
+        {
+            return;
+        }
+        foreach (RetiredPageEntry entry in _retired.Values)
+        {
+            if (!entry.AllUsersClosedSinceRetirement
+                && !entry.IsNativeMapFree
+                && entry.State == RetiredPageState.EligibleForReuse
+                && (_activeParticipants.Count > 1 || !_activeParticipants.Contains(entry.RetiringOwner)))
+            {
+                entry.State = RetiredPageState.Quarantined;
+            }
+        }
+    }
+
     private void EvaluateEligibilityLocked()
     {
         if (!IsQualified)
@@ -1717,11 +1749,17 @@ public sealed class RetiredPageQuarantine
                 continue;
             }
             bool allClosed = _activeParticipants.Count == 0;
+            if (allClosed)
+            {
+                entry.AllUsersClosedSinceRetirement = true;
+                entry.State = RetiredPageState.EligibleForReuse;
+                continue;
+            }
             bool soleRetiringOwnerLeft = Policy == RetiredPageReusePolicy.DelayUntilLastUserCloses
                 && _activeParticipants.Count == 1
                 && _activeParticipants.Contains(entry.RetiringOwner)
                 && entry.RemainingConcurrentParticipants.Count == 0;
-            if (allClosed || soleRetiringOwnerLeft)
+            if (soleRetiringOwnerLeft)
             {
                 entry.State = RetiredPageState.EligibleForReuse;
             }
@@ -1738,6 +1776,7 @@ public sealed class RetiredPageQuarantine
         public LockerId RetiringOwner { get; } = retiringOwner;
         public RetiredPageState State { get; set; } = RetiredPageState.Quarantined;
         public bool IsNativeMapFree { get; set; }
+        public bool AllUsersClosedSinceRetirement { get; set; }
         public IReadOnlyList<LockerId> Participants { get; } = participants;
         public HashSet<LockerId> RemainingConcurrentParticipants { get; } = remainingConcurrentParticipants;
 

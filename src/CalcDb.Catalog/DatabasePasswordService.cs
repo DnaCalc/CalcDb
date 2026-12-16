@@ -169,9 +169,9 @@ public static class DatabasePasswordService
                 return new NewPasswordOutcome(null, null, aceTag ?? "NotModelled.NewPassword", aceFail);
             }
         }
-        else if ((xor0 | xor1) != 0)
+        else
         {
-            return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "MSysACEs table could not be opened for SID re-masking");
+            return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "MSysACEs table could not be opened for SID validation/re-masking");
         }
 
         using MutationSemantics objectSemantics = MutationSemantics.Compile(

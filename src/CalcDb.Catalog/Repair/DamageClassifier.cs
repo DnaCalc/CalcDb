@@ -1206,6 +1206,13 @@ public static class DamageClassifier
                 if (lvalIssues.Count > 0)
                 {
                     allRowsVerified = false;
+                    bool hasSemanticLvalDamage = lvalIssues.Any(static i => i.Col.Name is "Connect" or "Database" or "LvProp" or "LvExtra");
+                    bool isSuppressibleCatalogObject = !isOpaqueFrontEnd
+                        && type is 1 or 4 or 5 or 6 or 9
+                        && !DatabaseCompactor.CoreSystemTableIds.Contains(id)
+                        && !(srcIsAccdb && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(id) && name.StartsWith("MSysComplex", StringComparison.Ordinal));
+                    bool suppressSemanticLvalObject = hasSemanticLvalDamage && isSuppressibleCatalogObject;
+
                     foreach ((ColumnDescriptor col, byte[]? frag, List<uint> lvPages, string lvFail, bool isCycle) in lvalIssues)
                     {
                         uint[] errPages = lvPages.Count > 0 ? [dp, .. lvPages] : [dp];
@@ -1234,8 +1241,10 @@ public static class DamageClassifier
                                 ObjectName: name,
                                 DamageClass: DamageClass.TruncatedLongValueChain,
                                 OutcomeKind: isCycle ? SalvageOutcomeKind.Uncertain : SalvageOutcomeKind.EvidencedLoss,
-                                RecoveryAction: "RetainVerifiedLvalPrefixAndSuppressDamagedBlob",
-                                DestinationAssociation: $"msysobjects:{name}:{col.Name}",
+                                RecoveryAction: suppressSemanticLvalObject
+                                    ? "SuppressCatalogObjectWithDamagedSemanticLval"
+                                    : "RetainVerifiedLvalPrefixAndSuppressDamagedBlob",
+                                DestinationAssociation: suppressSemanticLvalObject ? null : $"msysobjects:{name}:{col.Name}",
                                 DefectEvidence: $"MSysObjects '{name}' (id={id}) column '{col.Name}' LVAL failed: {lvFail}. Prefix not published as intact.",
                                 RetainedFragmentBytes: frag));
                         }
@@ -1248,11 +1257,7 @@ public static class DamageClassifier
                         suppressedObjectCount++;
                         continue;
                     }
-                    bool hasSemanticLvalDamage = lvalIssues.Any(static i => i.Col.Name is "Connect" or "Database" or "LvProp" or "LvExtra");
-                    bool isSuppressibleCatalogObject = type is 1 or 4 or 5 or 6 or 9
-                        && !DatabaseCompactor.CoreSystemTableIds.Contains(id)
-                        && !(srcIsAccdb && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(id) && name.StartsWith("MSysComplex", StringComparison.Ordinal));
-                    if (hasSemanticLvalDamage && isSuppressibleCatalogObject)
+                    if (suppressSemanticLvalObject)
                     {
                         // Suppress catalog object with damaged semantic LVAL (Connect, Database, LvProp, LvExtra)
                         // rather than stripping the field to NULL and publishing a broken catalog row (F-175, T-PLAT-49).
@@ -2517,6 +2522,8 @@ public static class DamageClassifier
         }
 
         // Enforce left-to-right leaf peer-chain correspondence and cross-leaf strict entry ordering (II-05 §2, F-175).
+        byte[]? prevNonEmptyLast = null;
+        uint prevNonEmptyPage = 0;
         for (int i = 0; i < leavesInOrder.Count; i++)
         {
             (uint leafPage, IndexPage leaf, byte[][] leafFullEntries) = leavesInOrder[i];
@@ -2527,15 +2534,15 @@ public static class DamageClassifier
                 failure = $"index leaf {leafPage} peer links (prev={leaf.PreviousPeer}, next={leaf.NextPeer}) disagree with left-to-right tree order (expected prev={expectedPrev}, next={expectedNext})";
                 return false;
             }
-            if (i > 0 && leavesInOrder[i - 1].FullEntries.Length > 0 && leafFullEntries.Length > 0)
+            if (leafFullEntries.Length > 0)
             {
-                byte[] prevLast = leavesInOrder[i - 1].FullEntries[^1];
-                byte[] currFirst = leafFullEntries[0];
-                if (IndexKeys.Compare(prevLast, currFirst) >= 0)
+                if (prevNonEmptyLast is not null && IndexKeys.Compare(prevNonEmptyLast, leafFullEntries[0]) >= 0)
                 {
-                    failure = $"index leaf {leafPage} first entry does not strictly follow last entry of previous leaf {leavesInOrder[i - 1].Page}";
+                    failure = $"index leaf {leafPage} first entry does not strictly follow last entry of previous non-empty leaf {prevNonEmptyPage}";
                     return false;
                 }
+                prevNonEmptyLast = leafFullEntries[^1];
+                prevNonEmptyPage = leafPage;
             }
         }
 

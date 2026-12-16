@@ -203,6 +203,17 @@ public sealed class Wave109SharedWriteProtocolTests
             Assert.Equal(previousReplanCount, gate.ReplanReleases);
             nextLease!.Dispose();
         }
+
+        // Passing a lease from gateA to an unrelated gateB must NOT flip leaseA.IsReleased or wedge gateA.
+        var gateB = new ExternalPublicationGate();
+        Assert.True(gate.TryEnter(9001, LockerA, out ExternalPublicationGateLease? foreignLease, out _));
+        gateB.Release(foreignLease!);
+        gateB.ReleaseForReplan(foreignLease!);
+        Assert.False(foreignLease!.IsReleased);
+        Assert.True(gate.IsHeld);
+        foreignLease.Dispose();
+        Assert.True(foreignLease.IsReleased);
+        Assert.False(gate.IsHeld);
     }
 
     [Fact]
@@ -279,5 +290,31 @@ public sealed class Wave109SharedWriteProtocolTests
         quarantine.UnregisterParticipant(LockerC);
         Assert.Equal(RetiredPageState.EligibleForReuse, quarantine.GetRecord(83)!.State);
         Assert.True(quarantine.TryAllocateRetiredPage(83, LockerC, isLaterLvAddition: true, out _));
+
+        // 5. Gate 4 regression: {A, B} -> B closes (A is sole retiring owner -> EligibleForReuse) -> C joins BEFORE
+        //    native map free -> entry MUST revert to Quarantined and refuse BOTH TryReleaseNativeMapBit and
+        //    TryAllocateRetiredPage while {A, C} are active AND after A closes leaving only non-owner C (no all-users-closed
+        //    barrier yet) until C closes!
+        quarantine.RegisterParticipant(LockerA);
+        quarantine.RegisterParticipant(LockerB);
+        quarantine.RetirePage(84, LockerA);
+        quarantine.UnregisterParticipant(LockerB);
+        Assert.Equal(RetiredPageState.EligibleForReuse, quarantine.GetRecord(84)!.State);
+
+        quarantine.RegisterParticipant(LockerC);
+        Assert.Equal(RetiredPageState.Quarantined, quarantine.GetRecord(84)!.State);
+        Assert.False(quarantine.TryReleaseNativeMapBit(84, LockerA, out _));
+        Assert.False(quarantine.TryReleaseNativeMapBit(84, LockerC, out _));
+        Assert.False(quarantine.TryAllocateRetiredPage(84, LockerA, isLaterLvAddition: true, out _));
+
+        quarantine.UnregisterParticipant(LockerA);
+        Assert.Equal(RetiredPageState.Quarantined, quarantine.GetRecord(84)!.State);
+        Assert.False(quarantine.TryReleaseNativeMapBit(84, LockerC, out _));
+        Assert.False(quarantine.TryAllocateRetiredPage(84, LockerC, isLaterLvAddition: true, out _));
+
+        quarantine.UnregisterParticipant(LockerC);
+        Assert.Equal(RetiredPageState.EligibleForReuse, quarantine.GetRecord(84)!.State);
+        Assert.True(quarantine.TryReleaseNativeMapBit(84, LockerC, out _));
+        Assert.True(quarantine.TryAllocateRetiredPage(84, LockerC, isLaterLvAddition: true, out _));
     }
 }
