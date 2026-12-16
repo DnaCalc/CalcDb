@@ -982,7 +982,7 @@ internal static unsafe class AdoAdtgCodec
                         byteLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(pos, 4));
                         pos += 4;
                     }
-                    if (byteLen < 0 || (byteLen & 1) != 0 || pos + byteLen > bytes.Length) return false;
+                    if (byteLen < 0 || (byteLen & 1) != 0 || byteLen > bytes.Length - pos) return false;
                     ReadOnlySpan<byte> raw = bytes.Slice(pos, byteLen);
                     pos += byteLen;
                     // BUG-CRB-020: reconstruct BSTR from raw UTF-16LE code units so lone surrogates round-trip without U+FFFD replacement.
@@ -1021,7 +1021,7 @@ internal static unsafe class AdoAdtgCodec
                         byteLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(pos, 4));
                         pos += 4;
                     }
-                    if (byteLen < 0 || pos + byteLen > bytes.Length) return false;
+                    if (byteLen < 0 || byteLen > bytes.Length - pos) return false;
                     nint psa = SafeArrays.Create(VarType.UI1, (0, byteLen));
                     if (byteLen > 0)
                     {

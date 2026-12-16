@@ -2121,12 +2121,23 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         _syncedClientBatchVersion = cb.Buffer.Version;
 
+        ClientRow? restoredFromDeleted = null;
         if (cb.IsDeletedCurrent)
         {
-            int clamped = Math.Clamp(cb.DeletedSlotIndex, 0, cb.View.Count);
-            cb.ClampDeletedSlotIndex(clamped);
-            _position = clamped;
-            return;
+            if (cb.ActiveRow is { State: not (ClientRowState.Deleted or ClientRowState.Purged) } restored)
+            {
+                // Sibling Clone resurrected our deleted current row (e.g., via CancelBatch): clear deleted-current
+                // state and re-anchor onto the live restored row.
+                cb.ClearTransientRowState();
+                restoredFromDeleted = restored;
+            }
+            else
+            {
+                int clamped = Math.Clamp(cb.DeletedSlotIndex, 0, cb.View.Count);
+                cb.ClampDeletedSlotIndex(clamped);
+                _position = clamped;
+                return;
+            }
         }
         if (cb.NoCurrentAfterCancelAdd)
         {
@@ -2140,7 +2151,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return;
         }
 
-        if (_bof || _eof)
+        if ((_bof || _eof) && restoredFromDeleted is null)
         {
             if (resetFromEmptyOnReappear)
             {
@@ -2160,7 +2171,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return;
         }
 
-        ClientRow? anchor = preferredRow ?? cb.CurrentRow;
+        ClientRow? anchor = preferredRow ?? restoredFromDeleted ?? cb.CurrentRow;
         if (anchor is not null)
         {
             int idx = cb.IndexOfRow(anchor);
@@ -3957,6 +3968,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
+        SyncClientBatchPosition();
         IReadOnlyList<ClientRow> targets;
         if (affect == 1) // adAffectCurrent
         {
@@ -3980,7 +3992,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
             targets = [.. cb.Buffer.Rows];
         }
 
-        SyncClientBatchPosition();
         _activeConnection.OpenSession.Core.RefreshTableBeforeWrite(cb.Buffer.TableName);
         ClientRow? activeBeforeFlush = !_bof && !_eof && !cb.IsDeletedCurrent ? cb.ActiveRow : null;
         int slotBeforeFlush = _position;
@@ -4136,7 +4147,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _position = cb.DeletedSlotIndex;
                 _syncedClientBatchVersion = cb.Buffer.Version;
             }
-            else if (_sortSpec is not null && _sortSpec.Keys.Length > 0)
+            else if (_filterGroup is 1 or 2 or 3 or 5 && _sortSpec is not null && _sortSpec.Keys.Length > 0)
             {
                 int newIdx = cb.ReSortKeepingCurrent(_sortSpec, out _);
                 if (newIdx >= 0)
@@ -4243,6 +4254,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return FailAdo(AdoErrors.ConnectionCannotBeUsed);
             }
 
+            SyncClientBatchPosition();
             if (!cb.IsBatchOptimistic && cb.ActiveRow is { IsPending: true, HasUnpostedPut: true })
             {
                 // r-ado-1b/edit-pending-ops #195-#205: Resync on client immediate (3,3,3) implicitly flushes an
@@ -4285,7 +4297,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
             }
 
-            SyncClientBatchPosition();
             ClientRow? activeBeforeResync = !_bof && !_eof && !cb.IsDeletedCurrent ? cb.ActiveRow : null;
             bool ok = cb.Buffer.TryResync(targets, clientAffect, clientResync, out List<MappedProviderError> errors, out Failure? resyncRefusal);
             SyncClientBatchPosition(preferredRow: activeBeforeResync);
@@ -4621,7 +4632,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _activeConnection.EmitExecuteComplete(0, _activeConnection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, null, this);
                 return CallResult.Fail(pe.ComFailure);
             }
-            _activeConnection.EmitExecuteComplete(0, _activeConnection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, null, this);
+            _activeConnection.EmitExecuteComplete(0, null, AdoEventStatus.ErrorsOccurred, null, this);
             return CallResult.Fail(refusal!);
         }
 
@@ -4636,7 +4647,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (snapshot is null)
             {
                 ClearClosedStateAfterRowsetDisposal();
-                _activeConnection.EmitExecuteComplete(0, _activeConnection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, null, this);
+                _activeConnection.EmitExecuteComplete(0, null, AdoEventStatus.ErrorsOccurred, null, this);
                 return CallResult.Fail(matFailure!);
             }
             fresh = snapshot;
@@ -4901,6 +4912,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 {
                     return flushErr;
                 }
+                SyncClientBatchPosition();
                 ClientRow[]? fetched = null;
                 if (code == 3)
                 {
@@ -5113,6 +5125,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_rows is ClientBatchRowSource cbFind)
         {
+            SyncClientBatchPosition();
             if (FlushPendingEdit(out _) is { } flushErr)
             {
                 return flushErr;
@@ -5376,6 +5389,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         // No match: forward lands at EOF, backward lands at BOF (evidence/r-ado-1b/view-find-client).
+        if (_rows is ClientBatchRowSource cbNoMatch)
+        {
+            cbNoMatch.ClearTransientRowState();
+        }
         ResetServerValueReadState();
         if (dir > 0)
         {
@@ -8979,6 +8996,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (IsOpen && _rows is ClientBatchRowSource cb)
         {
             EnsureInitialPositionRealized();
+            SyncClientBatchPosition();
             if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
             {
                 ClearConnectionErrors();
@@ -9021,6 +9039,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (IsOpen && _rows is ClientBatchRowSource cb)
         {
             EnsureInitialPositionRealized();
+            SyncClientBatchPosition();
             if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
             {
                 ClearConnectionErrors();
@@ -9076,6 +9095,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (IsOpen && _rows is ClientBatchRowSource { IsBatchOptimistic: true } cb)
         {
             EnsureInitialPositionRealized();
+            SyncClientBatchPosition();
             if (!cb.NoCurrentAfterCancelAdd && !cb.IsDeletedCurrent && !_bof && !_eof
                 && cb.ActiveRow is { State: not (ClientRowState.Deleted or ClientRowState.Purged) })
             {
@@ -9097,6 +9117,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (IsOpen && _rows is ClientBatchRowSource cb)
         {
             EnsureInitialPositionRealized();
+            SyncClientBatchPosition();
             if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
             {
                 return field.Fail(AdoErrors.NoCurrentRecord);

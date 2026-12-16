@@ -343,6 +343,20 @@ public sealed unsafe class Wave107AdoSafetyTests : ComManagedTestBase
                 }
             }
         }
+
+        // (c) Odd UTF-16 byte length in a corrupt ADTG adVarWChar stream is rejected by TryDecode.
+        using (var row2 = new PersistedRow(ClientRowState.Clean, [OwnedVariant.FromText("AB")], [OwnedVariant.FromText("AB")], [false], 0))
+        using (var data2 = new PersistedRecordsetData(shortCol, [row2], null, false))
+        {
+            byte[] encoded = AdoAdtgCodec.Encode(data2, out Failure? encErr);
+            Assert.Null(encErr);
+            // Tail layout: [byteLen=4][0x41 0x00 0x42 0x00][TokenDone=0x0F] -> byteLen is at Length - 6.
+            byte[] oddLenBytes = (byte[])encoded.Clone();
+            Assert.Equal(4, oddLenBytes[^6]);
+            oddLenBytes[^6] = 3;
+            Assert.False(AdoAdtgCodec.TryDecode(oddLenBytes, out _, out Failure? oddErr));
+            Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, oddErr!.Description);
+        }
     }
 
     [Fact]
@@ -357,6 +371,22 @@ public sealed unsafe class Wave107AdoSafetyTests : ComManagedTestBase
             _ = AdoXmlPersistCodec.Encode(data, out Failure? refusal);
             Assert.NotNull(refusal);
             Assert.StartsWith("NotModelled.AdoPersistXmlControlChar", refusal!.Description, StringComparison.Ordinal);
+        }
+
+        // Illegal control characters in BaseTableName / BaseColumnName are also refused cleanly.
+        PersistedColumn[] badBaseTableCol = [new PersistedColumn("S", 202, 255, 0, 0, 0x20, BaseTableName: "T\u0001X", BaseColumnName: "S")];
+        using (var dataBt = new PersistedRecordsetData(badBaseTableCol, [], "T\u0001X", true))
+        {
+            _ = AdoXmlPersistCodec.Encode(dataBt, out Failure? btRefusal);
+            Assert.NotNull(btRefusal);
+            Assert.StartsWith("NotModelled.AdoPersistXmlControlChar", btRefusal!.Description, StringComparison.Ordinal);
+        }
+        PersistedColumn[] badBaseCol = [new PersistedColumn("S", 202, 255, 0, 0, 0x20, BaseTableName: "T", BaseColumnName: "C\u001FX")];
+        using (var dataBc = new PersistedRecordsetData(badBaseCol, [], "T", true))
+        {
+            _ = AdoXmlPersistCodec.Encode(dataBc, out Failure? bcRefusal);
+            Assert.NotNull(bcRefusal);
+            Assert.StartsWith("NotModelled.AdoPersistXmlControlChar", bcRefusal!.Description, StringComparison.Ordinal);
         }
 
         // Legal XML 1.0 whitespace (\t, \r, \n) and valid surrogate pair round-trip cleanly through XDocument.Parse
@@ -751,6 +781,69 @@ public sealed unsafe class Wave107AdoSafetyTests : ComManagedTestBase
             }
             Ok(Method(roClone, "Close"));
             Ok(Method(ro, "Close"));
+        }
+        finally
+        {
+            Ok(Method(cn, "Close"));
+        }
+    }
+
+    [Fact]
+    public void BugCrb040_Sibling_Clone_CancelBatch_resurrects_deleted_current_row_and_entry_points_sync_before_reading_cursor_state()
+    {
+        string dbPath = CreateThreeRowDb("bugcrb040-gate4-sync.accdb");
+        AdoConnectionObject cn = OpenAceConnection(dbPath, mode: 3);
+        try
+        {
+            AdoRecordsetObject rs = CreateAdoRecordset();
+            Ok(Put(rs, "CursorLocation", 3));
+            Ok(Method(rs, "Open", "SELECT ID, V FROM T ORDER BY ID", cn, 3, 4, 1));
+            AdoRecordsetObject clone = Recover<AdoRecordsetObject>(Ok(Method(rs, "Clone")));
+            AdoRecordsetObject cloneFind = Recover<AdoRecordsetObject>(Ok(Method(rs, "Clone")));
+            AdoRecordsetObject cloneFields = Recover<AdoRecordsetObject>(Ok(Method(rs, "Clone")));
+
+            AdoFieldsObject rsF = Recover<AdoFieldsObject>(Ok(Get(rs, "Fields")));
+            AdoFieldObject rsId = Recover<AdoFieldObject>(Ok(Get(rsF, "Item", "ID")));
+            AdoFieldObject rsV = Recover<AdoFieldObject>(Ok(Get(rsF, "Item", "V")));
+
+            // (a) Finding 4: rs self-deletes row 1, then sibling clone calls CancelBatch(3) resurrecting row 1.
+            // rs must clear IsDeletedCurrent and re-anchor cleanly onto live row 1 (Status=8, AbsPos=1, Value=1).
+            Ok(Method(rs, "Delete"));
+            Assert.Equal(4, Int32Value(Ok(Get(rs, "Status"))));
+            Ok(Method(clone, "CancelBatch", 3));
+            Assert.Equal(8, Int32Value(Ok(Get(rs, "Status"))));
+            Assert.Equal(1, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
+            Assert.Equal(1, Int32Value(Ok(Get(rsId, "Value"))));
+            Assert.Equal("A", TextValue(Ok(Get(rsV, "Value"))));
+
+            // (b) Finding 3: sibling deletes cloneFind's current row (ID=1), then cloneFind runs a non-matching Find.
+            // cloneFind must land cleanly at EOF with Status/EditMode/Field.Value failing 0x800A0BCD (NOT stale Status=4!).
+            Ok(Method(rs, "Delete"));
+            Ok(Method(cloneFind, "Find", "ID = 999"));
+            Assert.True(BoolValue(Ok(Get(cloneFind, "EOF"))));
+            Assert.Equal(unchecked((int)0x800A0BCD), Get(cloneFind, "Status").Failure!.Scode);
+            Assert.Equal(unchecked((int)0x800A0BCD), Get(cloneFind, "EditMode").Failure!.Scode);
+
+            // (c) Findings 1 & 2: sibling deletes remaining rows (ID=2, ID=3) -> buffer view is empty.
+            // Direct Field.OriginalValue, Field.UnderlyingValue, Field.Value put, UpdateBatch(1), and Resync(1, 2)
+            // on cloneFields must sync first and fail 0x800A0BCD (NoCurrentRecord) instead of seeing stale row state.
+            AdoFieldsObject cf = Recover<AdoFieldsObject>(Ok(Get(cloneFields, "Fields")));
+            AdoFieldObject cfV = Recover<AdoFieldObject>(Ok(Get(cf, "Item", "V")));
+            Ok(Method(rs, "MoveNext"));
+            Ok(Method(rs, "Delete"));
+            Ok(Method(rs, "MoveNext"));
+            Ok(Method(rs, "Delete"));
+
+            Assert.Equal(unchecked((int)0x800A0BCD), Get(cfV, "OriginalValue").Failure!.Scode);
+            Assert.Equal(unchecked((int)0x800A0BCD), Get(cfV, "UnderlyingValue").Failure!.Scode);
+            Assert.Equal(unchecked((int)0x800A0BCD), Put(cfV, "Value", "nope").Failure!.Scode);
+            Assert.Equal(unchecked((int)0x800A0BCD), Method(cloneFields, "UpdateBatch", 1).Failure!.Scode);
+            Assert.Equal(unchecked((int)0x800A0BCD), Method(cloneFields, "Resync", 1, 2).Failure!.Scode);
+
+            Ok(Method(cloneFields, "Close"));
+            Ok(Method(cloneFind, "Close"));
+            Ok(Method(clone, "Close"));
+            Ok(Method(rs, "Close"));
         }
         finally
         {
