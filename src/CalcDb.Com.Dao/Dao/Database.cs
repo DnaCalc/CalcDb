@@ -2973,6 +2973,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefRefreshInTxn", "TableDef.RefreshLink inside BeginTrans is not recorded"));
         }
+        if (workspace.PeekDeferredCloseEdits(Cache).Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
+        {
+            return EditPublication.Open(MutationOpen.Publication, "TableDef.RefreshLink while deferred Close edits are pending is not recorded");
+        }
         if (FlushPendingDeferredTableDefForExecute() is { } flushErr)
         {
             return flushErr;
@@ -2982,7 +2986,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("RefreshLink: " + writerFailure));
         }
         ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
-        bool savePwd = (tableDef.Entry.Flags & TableDefObject.CatalogAttachSavePwdFlag) != 0 && password is not null;
+        bool savePwd = TableDefObject.HasCatalogAttachSavePwd(tableDef.Entry) && password is not null;
         string? storedConnect = savePwd ? $"MS Access;PWD={password};" : null;
         SchemaOutcome outcome = writer.RefreshLink(
             workspace,
@@ -3882,7 +3886,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     /// <summary>
     /// Attached <c>_TableDef.Attributes = value</c> (<c>r-cat-1b/tabledef-attributes-put</c>,
-    /// <c>evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>): sets <c>MSysObjects.Flags</c> and
+    /// <c>evidence/r-q57-ready-gate/rename-index-and-tdef-attrs-accdb</c>,
+    /// <c>evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages</c>,
+    /// <c>evidence/r-enc-link/link-credentials</c>): sets <c>MSysObjects.Flags</c> and
     /// <c>DateUpdate</c> in deferred-close storage via <see cref="SchemaWriter.SetTableAttributes"/>; the held wrapper
     /// reads the requested attribute value until <c>TableDefs.Refresh</c> reloads the effective <c>MSysObjects.Flags</c>.
     /// </summary>
