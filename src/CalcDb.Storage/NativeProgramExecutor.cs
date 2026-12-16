@@ -633,7 +633,7 @@ public static class NativeProgramExecutor
         {
             receipt.ObservedExtent = file.GetExtent();
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             receipt.ObservedExtent = null;
         }

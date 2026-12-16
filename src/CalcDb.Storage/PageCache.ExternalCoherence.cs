@@ -14,10 +14,17 @@ public sealed record ExternalInvalidationReceipt(
 
 public sealed partial class PageCache
 {
+    private sealed record ExternalInvalidationBoundary(
+        ulong InvalidationSerial,
+        bool FullCache,
+        HashSet<ulong> ExemptOrBackedPages,
+        Dictionary<ulong, ulong> LostFromByPage);
+
     private NativeReadCertificate? _boundExternalCertificate;
     private ulong _externalBindingGeneration;
     private long _externalInvalidationCount;
-    private readonly List<(ulong InvalidationSerial, HashSet<ulong> MaterializedPages)> _externalInvalidationBoundaries = [];
+    private readonly List<ExternalInvalidationBoundary> _externalInvalidationBoundaries = [];
+    private readonly Dictionary<ulong, List<(ulong From, ulong ToExclusive)>> _lostVersionRanges = [];
 
     /// <summary>
     /// Monotonic generation incremented whenever unprotected external bindings are invalidated. Higher layers
@@ -129,16 +136,31 @@ public sealed partial class PageCache
 
     /// <summary>
     /// Resolve <paramref name="pageNumber"/> for an external snapshot <see cref="ReadView"/>: returns null when the
-    /// page had no materialized backing before an external invalidation retired unprotected native sources (T-LOCK-38).
+    /// page had no materialized backing before an external invalidation retired unprotected native sources (T-LOCK-38,
+    /// BUG-CRB-043). Rejects views in lost serial ranges <c>[lostFrom, invalidationSerial)</c> while permitting older
+    /// backed versions and pages excluded from subset or protected by an active certificate.
     /// </summary>
     public ImageId? ResolveExternalView(ReadView view, ulong pageNumber)
     {
         ArgumentNullException.ThrowIfNull(view);
         lock (_latch)
         {
-            foreach ((ulong invalidationSerial, HashSet<ulong> materializedPages) in _externalInvalidationBoundaries)
+            ObjectDisposedException.ThrowIf(view.Released, view);
+            foreach (ExternalInvalidationBoundary boundary in _externalInvalidationBoundaries)
             {
-                if (view.Serial < invalidationSerial && !materializedPages.Contains(pageNumber))
+                if (view.Serial >= boundary.InvalidationSerial)
+                {
+                    continue;
+                }
+                if (boundary.LostFromByPage.TryGetValue(pageNumber, out ulong lostFrom))
+                {
+                    if (view.Serial >= lostFrom)
+                    {
+                        return null;
+                    }
+                    continue;
+                }
+                if (boundary.FullCache && !boundary.ExemptOrBackedPages.Contains(pageNumber))
                 {
                     return null;
                 }
@@ -183,6 +205,7 @@ public sealed partial class PageCache
                 return new ExternalInvalidationReceipt(_externalBindingGeneration, [], [], [], [], SessionClosed: true);
             }
 
+            bool fullCache = pages is null;
             IEnumerable<ulong> targets;
             if (pages is not null)
             {
@@ -198,37 +221,14 @@ public sealed partial class PageCache
                 targets = all;
             }
 
+            bool hasLiveCert = protectedCertificate is { IsLive: true } && protectedCertificate.SessionIncarnation == FileIncarnation;
             ulong serial = Interlocked.Increment(ref _published);
             if (trackExternalState)
             {
                 _externalBindingGeneration++;
                 _externalInvalidationCount++;
-                _externalInvalidationBoundaries.RemoveAll(b => !AnyView(0, b.InvalidationSerial));
-                if (_viewCount > 0 && AnyView(0, serial))
-                {
-                    var materialized = new HashSet<ulong>();
-                    foreach ((ulong pNum, PageEntry pe) in _pages)
-                    {
-                        bool currentBacked = _directory.TryGetValue(pe.Current, out ImageRecord? rec)
-                            && (rec.Ready is not null || rec.Source == ImageSource.Spill);
-                        if (currentBacked || pe.Versions is { Count: > 0 })
-                        {
-                            materialized.Add(pNum);
-                        }
-                    }
-                    foreach ((ImageId id, ImageRecord rec) in _directory)
-                    {
-                        if ((rec.Ready is not null || rec.Source == ImageSource.Spill)
-                            && id == CurrentImageUnderLatch(id.Page.PageNumber))
-                        {
-                            materialized.Add(id.Page.PageNumber);
-                        }
-                    }
-                    _externalInvalidationBoundaries.Add((serial, materialized));
-                }
-                _boundExternalCertificate = protectedCertificate is { IsLive: true } && protectedCertificate.SessionIncarnation == FileIncarnation
-                    ? protectedCertificate
-                    : null;
+                PruneExternalInvalidationStateUnderLatch();
+                _boundExternalCertificate = hasLiveCert ? protectedCertificate : null;
             }
 
             var invalidated = new List<ulong>();
@@ -236,14 +236,22 @@ public sealed partial class PageCache
             var protectedPages = new List<ulong>();
             var skippedActiveLoad = new List<ulong>();
 
+            bool recordBoundary = trackExternalState && _viewCount > 0 && AnyView(0, serial);
+            HashSet<ulong>? exemptOrBacked = recordBoundary ? [] : null;
+            Dictionary<ulong, ulong>? lostFromByPage = recordBoundary ? [] : null;
+            HashSet<ulong>? protectedSet = fullCache && hasLiveCert ? [] : null;
+            HashSet<ulong>? invalidatedSet = fullCache && hasLiveCert ? [] : null;
+
             foreach (ulong pageNumber in targets)
             {
-                if (protectedCertificate is { IsLive: true }
-                    && protectedCertificate.SessionIncarnation == FileIncarnation
-                    && protectedCertificate.ProtectsPage(pageNumber)
-                    && protectedCertificate.HasCapturedImage(CurrentImageUnderLatch(pageNumber)))
+                if (hasLiveCert
+                    && protectedCertificate!.ProtectsPage(pageNumber)
+                    && (protectedCertificate.HasCapturedImage(CurrentImageUnderLatch(pageNumber))
+                        || (!_pages.ContainsKey(pageNumber) && !_directory.ContainsKey(DefaultImage(pageNumber)))))
                 {
                     protectedPages.Add(pageNumber);
+                    protectedSet?.Add(pageNumber);
+                    exemptOrBacked?.Add(pageNumber);
                     continue;
                 }
 
@@ -251,6 +259,7 @@ public sealed partial class PageCache
                 if (entry.State != PhysicalState.Readable || entry.ActiveLoads > 0 || entry.Publication is not null)
                 {
                     skippedActiveLoad.Add(pageNumber);
+                    exemptOrBacked?.Add(pageNumber);
                     continue;
                 }
                 ImageId oldCurrent = entry.Current;
@@ -258,15 +267,62 @@ public sealed partial class PageCache
                 if (oldRecord?.Loading is not null)
                 {
                     skippedActiveLoad.Add(pageNumber);
+                    exemptOrBacked?.Add(pageNumber);
                     continue;
                 }
 
-                RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out bool retainedForView);
+                RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out bool retainedForView, out ulong? lostFrom);
                 if (retainedForView)
                 {
                     retainedSnapshot.Add(pageNumber);
                 }
+                if (lostFrom is { } lost)
+                {
+                    lostFromByPage?.Add(pageNumber, lost);
+                }
+                else
+                {
+                    exemptOrBacked?.Add(pageNumber);
+                }
                 invalidated.Add(pageNumber);
+                invalidatedSet?.Add(pageNumber);
+            }
+
+            if (fullCache && hasLiveCert)
+            {
+                foreach (ulong certPage in protectedCertificate!.CapturedPageImages.Keys)
+                {
+                    if ((invalidatedSet is null || !invalidatedSet.Contains(certPage))
+                        && protectedCertificate.ProtectsPage(certPage)
+                        && protectedCertificate.HasCapturedImage(CurrentImageUnderLatch(certPage)))
+                    {
+                        exemptOrBacked?.Add(certPage);
+                        if (protectedSet!.Add(certPage))
+                        {
+                            protectedPages.Add(certPage);
+                        }
+                    }
+                }
+                foreach (ExternalReferenceLink link in protectedCertificate.ProtectedReferenceSet)
+                {
+                    if (invalidatedSet is null || !invalidatedSet.Contains(link.SourcePage))
+                    {
+                        exemptOrBacked?.Add(link.SourcePage);
+                    }
+                    if (invalidatedSet is null || !invalidatedSet.Contains(link.TargetPage))
+                    {
+                        exemptOrBacked?.Add(link.TargetPage);
+                    }
+                }
+            }
+
+            if (recordBoundary)
+            {
+                _externalInvalidationBoundaries.Add(new ExternalInvalidationBoundary(
+                    serial,
+                    fullCache,
+                    exemptOrBacked!,
+                    lostFromByPage!));
             }
 
             return new ExternalInvalidationReceipt(
@@ -290,30 +346,54 @@ public sealed partial class PageCache
         ImageId oldCurrent,
         ImageRecord? oldRecord,
         ulong serial,
-        out bool retainedForView)
+        out bool retainedForView) =>
+        RetireNativeSourceUnderLatch(entry, oldCurrent, oldRecord, serial, out retainedForView, out _);
+
+    private void RetireNativeSourceUnderLatch(
+        PageEntry entry,
+        ImageId oldCurrent,
+        ImageRecord? oldRecord,
+        ulong serial,
+        out bool retainedForView,
+        out ulong? lostFrom)
     {
         retainedForView = false;
+        lostFrom = null;
+        ulong oldFrom = entry.CurrentFrom;
         bool oldBacked = oldRecord is not null && (oldRecord.Ready is not null || oldRecord.Source == ImageSource.Spill);
-        bool hasViewForCurrent = AnyView(entry.CurrentFrom, ulong.MaxValue);
+        bool hasViewForCurrent = AnyView(oldFrom, serial);
         if (hasViewForCurrent && oldBacked)
         {
             if (entry.Versions is null)
             {
-                entry.Versions = [new PageVersion(entry.CurrentFrom, oldCurrent)];
+                entry.Versions = [new PageVersion(oldFrom, oldCurrent)];
                 _historyPages.Add(entry.PageNumber);
             }
             AddOwner(oldCurrent);
             retainedForView = true;
         }
-        else if (hasViewForCurrent && entry.Versions is not null)
+        else
         {
-            // Keep an unbacked sentinel version at entry.CurrentFrom so views at [entry.CurrentFrom, serial)
-            // receive NoSource rather than falling back to an even older version in entry.Versions.
-            AddOwner(oldCurrent);
-        }
-        else if (entry.Versions is not null)
-        {
-            entry.Versions.RemoveAt(entry.Versions.Count - 1);
+            if (entry.Versions is not null)
+            {
+                entry.Versions.RemoveAt(entry.Versions.Count - 1);
+            }
+            if (!oldBacked)
+            {
+                lostFrom = oldFrom;
+                if (hasViewForCurrent)
+                {
+                    // Record the lost interval [oldFrom, serial) without creating an unbacked owned sentinel so
+                    // views in [oldFrom, serial) get NoSource instead of time-travelling to an older version while
+                    // keeping PageCache conservation exact (BUG-CRB-043).
+                    if (!_lostVersionRanges.TryGetValue(entry.PageNumber, out List<(ulong From, ulong ToExclusive)>? ranges))
+                    {
+                        ranges = [];
+                        _lostVersionRanges[entry.PageNumber] = ranges;
+                    }
+                    ranges.Add((oldFrom, serial));
+                }
+            }
         }
 
         entry.Allocation++;
@@ -349,5 +429,46 @@ public sealed partial class PageCache
         entry.Current = fresh;
         entry.CurrentFrom = serial;
         entry.NativeSource = fresh;
+    }
+
+    private bool IsLostForViewUnderLatch(ulong pageNumber, ulong viewSerial)
+    {
+        if (_lostVersionRanges.TryGetValue(pageNumber, out List<(ulong From, ulong ToExclusive)>? ranges))
+        {
+            foreach ((ulong from, ulong toExclusive) in ranges)
+            {
+                if (viewSerial >= from && viewSerial < toExclusive)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void PruneExternalInvalidationStateUnderLatch()
+    {
+        _externalInvalidationBoundaries.RemoveAll(b => !AnyView(0, b.InvalidationSerial));
+        if (_lostVersionRanges.Count == 0)
+        {
+            return;
+        }
+        List<ulong>? emptyPages = null;
+        foreach ((ulong pageNumber, List<(ulong From, ulong ToExclusive)> ranges) in _lostVersionRanges)
+        {
+            ranges.RemoveAll(r => !AnyView(r.From, r.ToExclusive));
+            if (ranges.Count == 0)
+            {
+                emptyPages ??= [];
+                emptyPages.Add(pageNumber);
+            }
+        }
+        if (emptyPages is not null)
+        {
+            foreach (ulong pageNumber in emptyPages)
+            {
+                _lostVersionRanges.Remove(pageNumber);
+            }
+        }
     }
 }

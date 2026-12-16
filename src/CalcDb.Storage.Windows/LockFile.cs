@@ -24,6 +24,7 @@ public sealed class LockFile : IDisposable
 
     private readonly WindowsFile _file;
     private readonly LockReceipt _slotLock;
+    private int _disposed;
 
     private LockFile(string path, WindowsFile file, int slot, LockReceipt slotLock)
     {
@@ -105,6 +106,10 @@ public sealed class LockFile : IDisposable
     /// </summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
         _file.Unlock(_slotLock);
         bool othersHold = false;
         for (int slot = 1; slot <= MaxSlots && !othersHold; slot++)
