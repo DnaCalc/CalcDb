@@ -72,7 +72,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private readonly List<RowSlot> _rows = [];
     private int _pos = -1;
     private int _seenCount;
-    private bool _childAddNewDirty;
+    private bool _suppressAttachmentAddNewUpdate;
     private bool _directlyClosed;
     private bool _closedFromDatabase;
     private ComplexChildFieldsObject? _fields;
@@ -442,7 +442,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private void DiscardEdit()
     {
-        _childAddNewDirty = false;
+        _suppressAttachmentAddNewUpdate = false;
         _frame?.Discard();
     }
 
@@ -645,7 +645,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(3001, DaoErrors.InvalidArgument);
         }
-        _childAddNewDirty = false;
+        _suppressAttachmentAddNewUpdate = false;
         _frame?.Discard();
         _pos = target;
         _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
@@ -689,7 +689,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             _frame.Discard();
             return MapEditFailure(fkAssign);
         }
-        _childAddNewDirty = false;
+        _suppressAttachmentAddNewUpdate = false;
         return CallResult.Nothing;
     }
 
@@ -735,10 +735,16 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return ParentNotInEditModeFailure();
         }
         bool wasAdd = _frame.Mode == EditMode.AddNew;
-        if (wasAdd && _info.DaoComplexType == 101 && !_childAddNewDirty)
+        if (wasAdd && _info.DaoComplexType == 101 && _suppressAttachmentAddNewUpdate)
         {
-            // r-cplx-rebuild/att-file-failures call 34 & r-fix-cat-txn/att-file-failures-reacquired call 50:
-            // Update() on an unmodified Attachment AddNew buffer exits edit mode silently, inserts no row, and preserves Engine.Errors.
+            // evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages (fce50923ad.a1 calls 14-16, 21),
+            // evidence/r-cplx-rebuild/att-file-failures (call 34), and
+            // evidence/r-fix-cat-txn/att-file-failures-reacquired (e2ec85ed63.a1 calls 46, 50, 54):
+            // Update() on an Attachment AddNew buffer after a missing-file LoadFromFile (3024) exits edit mode
+            // silently, inserts no row, and preserves Engine.Errors; unmodified AddNew without LoadFromFile
+            // (fce50923ad.a1 calls 81-82) or after locked-file LoadFromFile (calls 46, 51) reaches EditFrame.Update()
+            // and fails DAO 3058.
+            _suppressAttachmentAddNewUpdate = false;
             _frame.Discard();
             return CallResult.Nothing;
         }
@@ -763,7 +769,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return MapUpdateFailure(outcome);
         }
-        _childAddNewDirty = false;
+        _suppressAttachmentAddNewUpdate = false;
         if (wasAdd)
         {
             RowSlot? insertedSlot = null;
@@ -1003,7 +1009,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(MutationError.NoEdit, "Update or CancelUpdate without AddNew or Edit.");
         }
-        _childAddNewDirty = false;
+        _suppressAttachmentAddNewUpdate = false;
         _frame.Discard();
         return CallResult.Nothing;
     }
@@ -1133,7 +1139,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         if (_frame.Mode == EditMode.AddNew)
         {
-            _childAddNewDirty = true;
+            _suppressAttachmentAddNewUpdate = false;
         }
         if (_info.DaoComplexType == 101 && string.Equals(col.Name, "FileName", StringComparison.OrdinalIgnoreCase))
         {
@@ -1181,9 +1187,29 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         if (!File.Exists(filePath))
         {
-            // r-cplx-rebuild/att-file-failures call 30 & r-fix-cat-txn/att-file-failures-reacquired call 46:
-            // missing source file fails DAO 3024 from DAO.Field without IErrorInfo and leaves AddNew buffer clean.
+            // evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages (fce50923ad.a1 calls 15-16),
+            // evidence/r-cplx-rebuild/att-file-failures (call 30), and
+            // evidence/r-fix-cat-txn/att-file-failures-reacquired (e2ec85ed63.a1 call 46):
+            // missing source file fails DAO 3024 from DAO.Field without IErrorInfo and marks the Attachment AddNew
+            // buffer so a subsequent Update() exits edit mode silently as a no-op.
+            if (_frame.Mode == EditMode.AddNew)
+            {
+                _suppressAttachmentAddNewUpdate = true;
+            }
             return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
+        }
+        if (IsOpenWritableEngineDatabase(displayPath))
+        {
+            // evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages (fce50923ad.a1 calls 46, 51) and
+            // evidence/r-fix-cat-txn/att-file-failures-reacquired (e2ec85ed63.a1 calls 96, 98, 100):
+            // ACE holds open writable databases with GENERIC_WRITE so LoadFromFile(open .accdb) hits a sharing
+            // violation (0x800C000E / Number=-30020 from CDAO.Field) even on a shared OpenDatabase(path, false, false),
+            // leaving AddNew dirty so subsequent Update() reaches EditFrame.Update() and fails DAO 3058.
+            if (_frame.Mode == EditMode.AddNew)
+            {
+                _suppressAttachmentAddNewUpdate = false;
+            }
+            return AttachmentLockedFileFailure();
         }
         byte[] encoded;
         string fileName;
@@ -1194,22 +1220,22 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020))
         {
-            // r-fix-cat-txn/att-file-failures-reacquired calls 96, 98, 100:
-            // locked source file (e.g. open .accdb) fails 0x800C000E (Number=-30020) from CDAO.Field and leaves AddNew dirty (subsequent Update -> 3058).
+            // evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages (fce50923ad.a1 calls 46, 51) and
+            // evidence/r-fix-cat-txn/att-file-failures-reacquired (e2ec85ed63.a1 calls 96, 98, 100):
+            // locked source file fails 0x800C000E (Number=-30020) from CDAO.Field and leaves AddNew
+            // dirty so subsequent Update() reaches EditFrame.Update() and fails DAO 3058.
             if (_frame.Mode == EditMode.AddNew)
             {
-                _childAddNewDirty = true;
+                _suppressAttachmentAddNewUpdate = false;
             }
-            return CallResult.Fail(new Failure(
-                FailureKind.Dao,
-                unchecked((int)0x800C000E),
-                "CDAO.Field",
-                "<Unknown Error-message> HRESULT: &H800C000E",
-                HelpFile: "jeterr40.chm",
-                HelpContext: 4969980));
+            return AttachmentLockedFileFailure();
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
+            if (_frame.Mode == EditMode.AddNew)
+            {
+                _suppressAttachmentAddNewUpdate = true;
+            }
             return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -1218,7 +1244,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         if (_frame.Mode == EditMode.AddNew)
         {
-            _childAddNewDirty = true;
+            _suppressAttachmentAddNewUpdate = false;
         }
         EditOutcome fdRes = _frame.AssignNative(col, new NativeValue(NativeKind.LongBinary) { Bytes = encoded });
         if (!fdRes.Succeeded)
@@ -1410,6 +1436,28 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         _database.Release();
     }
+
+    private bool IsOpenWritableEngineDatabase(string fullPath)
+    {
+        foreach (DatabaseObject session in _database.Engine.Sessions)
+        {
+            if (!session.Closed && !session.ReadOnly
+                && string.Equals(session.Name, fullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static CallResult AttachmentLockedFileFailure() =>
+        CallResult.Fail(new Failure(
+            FailureKind.Dao,
+            unchecked((int)0x800C000E),
+            "CDAO.Field",
+            "<Unknown Error-message> HRESULT: &H800C000E",
+            HelpFile: "jeterr40.chm",
+            HelpContext: 4969980));
 }
 
 internal sealed unsafe class ComplexChildFieldsObject : DaoObject, IDaoEnumerableCollection

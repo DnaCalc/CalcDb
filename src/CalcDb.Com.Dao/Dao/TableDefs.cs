@@ -293,8 +293,11 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
                 OperationTable operations = new OperationTable(decl)
                     .Get("Count", (self, args) => Live(self, c => c.Gap is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
                         : c.CountDenied is { } denied ? c.Fail(denied.Number, denied.Text) : Int16(c._names.Count)))
-                    .Get("Item", (self, args) => { nint index = args[0]; return Live(self, c => (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
-                        : c.Item(index)); })
+                    .Get("Item", (self, args) =>
+                    {
+                        nint index = args[0]; return Live(self, c => (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
+                        : c.Item(index));
+                    })
                     .Method("_NewEnum", (self, args) => Live(self, c => (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
                         : c.CountDenied is { } denied ? c.Fail(denied.Number, denied.Text) : NewEnumResult(c)))
                     .Method("Refresh", (self, args) => Live(self, c => c.Refresh()));
@@ -443,8 +446,17 @@ internal sealed unsafe class TableDefObject : DaoObject
     internal const int SystemObjectFlag = unchecked((int)0x80000000);
     internal const int AttachedTableFlag = 0x40000000;
     internal const int AttachSavePwdFlag = 0x00020000;
-    // r-enc-link/create-linked (71871f1208ea): MSysObjects.Flags stores 0x20000000 for dbAttachSavePWD (DAO exposes 0x00020000).
+    // evidence/r-enc-link/create-linked (71871f1208ea): MSysObjects.Flags stores 0x20000000 | 0x00200000 on LKP
+    // (CalcDb SchemaWriter writes 0x20000000), while plain LK stores 0x00200000 with empty Connect;
+    // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 after-refresh-open ->
+    // after-attr0-close): ACE RefreshLink stores 0x00200000 with non-empty Connect and Attributes = 0 clears Flags
+    // to 0 while leaving MSysObjects.Connect untouched (DAO exposes dbAttachSavePWD = 0x00020000).
     internal const int CatalogAttachSavePwdFlag = 0x20000000;
+    internal const int CatalogLinkedSavePwdFlag = 0x00200000;
+
+    internal static bool HasCatalogAttachSavePwd(CatalogEntry entry) =>
+        (entry.Flags & CatalogAttachSavePwdFlag) != 0
+        || ((entry.Flags & CatalogLinkedSavePwdFlag) != 0 && !string.IsNullOrEmpty(entry.Connect));
     private const int InternalTableFlagsMask = 0x00040000 | 0x00000008;
 
     private static readonly InterfaceDecl Decl = DaoTypes.TableDef;
@@ -454,10 +466,13 @@ internal sealed unsafe class TableDefObject : DaoObject
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
         .Get("Attributes", (self, args) => Live(self, t => t.IsLinked
             ? t._entry.Type == 6
-                ? Int32(AttachedTableFlag | ((t._sessionAttributesOverride ?? ((t._entry.Flags & CatalogAttachSavePwdFlag) != 0 ? AttachSavePwdFlag : 0)) & AttachSavePwdFlag))
+                ? Int32(AttachedTableFlag | ((t._sessionAttributesOverride ?? (HasCatalogAttachSavePwd(t._entry) ? AttachSavePwdFlag : 0)) & AttachSavePwdFlag))
                 : t.LinkedNotModelled("TableDef.Attributes")
             : Int32((t._sessionAttributesOverride ?? t._entry.Flags) & ~InternalTableFlagsMask)))
-        .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked ? t.LinkedNotModelled("TableDef.Attributes put") : t.PutAttributes(value)); })
+        // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 calls 19-21, 37-38) and
+        // evidence/r-enc-link/link-credentials (08abb7d03d.a1 calls 58, 62-63): TableDef.Attributes = 0 on an attached
+        // Access linked table (Type == 6) routes through SchemaWriter.SetTableAttributes to clear MSysObjects.Flags.
+        .Put("Attributes", (self, args) => { nint value = args[^1]; return Live(self, t => t.IsLinked && t._entry.Type != 6 ? t.LinkedNotModelled("TableDef.Attributes put") : t.PutAttributes(value)); })
         .Get("Connect", (self, args) => Live(self, t => t.IsLinked
             ? t._entry.Type == 6 ? Text(t.EffectiveConnect) : t.LinkedNotModelled("TableDef.Connect")
             : Text("")))
@@ -556,6 +571,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     internal void OnLinkedRefreshed(CatalogEntry updatedEntry, string sessionConnect, TableDefinition? def, PropertyBlob? blob)
     {
         _entry = updatedEntry;
+        _sessionAttributesOverride = null;
         _sessionConnect = sessionConnect;
         _pendingConnect = null;
         _linkedTargetError = LinkedTargetError.None;
