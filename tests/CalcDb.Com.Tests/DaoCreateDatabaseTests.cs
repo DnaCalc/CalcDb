@@ -432,7 +432,14 @@ public sealed unsafe class DaoCreateDatabaseTests : IDisposable
     public void CreateDatabase_gives_named_NotModelled_refusals_for_out_of_stretch_forms()
     {
         DBEngineObject eng = Engine();
-        Refused(Method(eng, "CreateDatabase", TempPath("m2.accdb"), DbLangGeneral, 192), "NotModelled.CreateJet4Mdb");
+        // r-q-cat-txn-lock/cat-new-argument-forms call 73: VT_I4 192 (dbVersion40 | dbVersion120) creates a Jet 4.0 database;
+        // non-VT_I4 192 stays refused by name.
+        string m2Path = TempPath("m2.accdb");
+        DatabaseObject dbM2 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", m2Path, DbLangGeneral, 192)));
+        Assert.Equal("4.0", Text(Get(dbM2, "Version")));
+        Assert.Equal((VarType.I4, 1033L), Scalar(Get(dbM2, "CollatingOrder")));
+        Ok(Method(dbM2, "Close"));
+        Refused(Method(eng, "CreateDatabase", TempPath("m2b.accdb"), DbLangGeneral, (short)192), "NotModelled.CreateDatabaseArgumentType");
         Refused(Method(eng, "CreateDatabase", TempPath("m3a.accdb"), DbLangGeneral, (short)256), "NotModelled.CreateDatabaseArgumentType");
         // Partial General 0x0409 spelling with Option=256 (Ace2010) stays unrecorded; non-General locales stay 12.0 (Ace2007).
         Refused(Method(eng, "CreateDatabase", TempPath("m3b.accdb"), ";LANGID=0x0409", 256), "NotModelled.CreateLocale");

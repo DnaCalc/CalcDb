@@ -71,7 +71,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         .Get("Transactions", (self, args) => Live(self, d => Bool(true)))
         .Get("Connect", (self, args) => Live(self, d => Text("")))
         .Get("QueryTimeout", (self, args) => Live(self, d => Int16(60)))
-        .Get("RecordsAffected", (self, args) => Live(self, d => Int32(d._recordsAffected.Current)))
+        .Get("RecordsAffected", (self, args) => Live(self, d => Int32(d._ddlRecordsAffectedOverride ?? d._recordsAffected.Current)))
         .Get("ReplicaID", (self, args) => Live(self, d => NullBstr()))
         .Get("DesignMasterID", (self, args) => Live(self, d => NullBstr()))
         .Get("Connection", (self, args) => Live(self, d => d.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -112,6 +112,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private HashSet<int>? _peerDropped;
     private Dictionary<int, int>? _sessionTableDefRowCounts;
     private Dictionary<int, Dictionary<string, int>>? _sessionIndexDistinctCounts;
+    private Dictionary<int, List<(ColumnDescriptor Column, PropertyBlob? Blob)>>? _sessionTableDefFields;
     private Dictionary<int, string>? _linkedSessionConnects;
 
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
@@ -161,6 +162,114 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// A QueryDef's Execute counts on the QueryDef and leaves this one (r-cat-1b/qd-execute-action-saved: db.RecordsAffected reads 0 after each).
     /// </summary>
     private RecordsAffectedState _recordsAffected;
+    private int _lastAnyDmlAffected;
+    private int? _ddlRecordsAffectedOverride;
+
+    /// <summary>
+    /// Remember a successful QueryDef DML row count so a later <c>Database.Execute</c> DDL reports it
+    /// (<c>r-q-cat-txn-lock/cat-i-saved-append-after-rule-change</c> call 111) while leaving
+    /// <c>Database.RecordsAffected</c> unchanged immediately after <c>QueryDef.Execute</c>
+    /// (<c>r-cat-1b/qd-execute-action-saved</c>).
+    /// </summary>
+    internal void RememberQueryDefDmlAffected(int recordsAffected) => _lastAnyDmlAffected = recordsAffected;
+
+    internal void OnDatabaseExecuteSucceeded(ActionOutcome outcome)
+    {
+        if (outcome.PreservesRecordsAffected)
+        {
+            _ddlRecordsAffectedOverride = _lastAnyDmlAffected;
+        }
+        else
+        {
+            _lastAnyDmlAffected = outcome.RecordsAffected;
+            _ddlRecordsAffectedOverride = null;
+        }
+    }
+
+    internal void ClearDdlRecordsAffectedOverride() => _ddlRecordsAffectedOverride = null;
+
+    internal IReadOnlyList<(ColumnDescriptor Column, PropertyBlob? Blob)>? TryGetCachedTableDefFields(int tableId) =>
+        _sessionTableDefFields is not null && _sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached)
+            ? cached
+            : null;
+
+    internal void CacheTableDefFields(int tableId, IReadOnlyList<ColumnDescriptor> columns, PropertyBlob? blob)
+    {
+        _sessionTableDefFields ??= [];
+        var list = new List<(ColumnDescriptor Column, PropertyBlob? Blob)>(columns.Count);
+        foreach (ColumnDescriptor col in columns)
+        {
+            list.Add((col, blob));
+        }
+        _sessionTableDefFields[tableId] = list;
+    }
+
+    internal void AppendCachedTableDefField(int tableId, ColumnDescriptor column, PropertyBlob? blob)
+    {
+        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        {
+            return;
+        }
+        for (int i = 0; i < cached.Count; i++)
+        {
+            if (NamesEqual(cached[i].Column.Name, column.Name))
+            {
+                cached.RemoveAt(i);
+                break;
+            }
+        }
+        cached.Add((column, blob));
+    }
+
+    internal void SyncLiveCachedTableDefFields(int tableId, TableDefinition? def, PropertyBlob? blob)
+    {
+        if (def is null || _sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        {
+            return;
+        }
+        for (int i = 0; i < cached.Count; i++)
+        {
+            ColumnDescriptor? live = def.Columns.FirstOrDefault(c => NamesEqual(c.Name, cached[i].Column.Name));
+            if (live is not null)
+            {
+                cached[i] = (live, blob);
+            }
+        }
+    }
+
+    internal void RemoveCachedTableDefField(int tableId, string fieldName)
+    {
+        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        {
+            return;
+        }
+        for (int i = 0; i < cached.Count; i++)
+        {
+            if (NamesEqual(cached[i].Column.Name, fieldName))
+            {
+                cached.RemoveAt(i);
+                break;
+            }
+        }
+    }
+
+    internal void RenameCachedTableDefField(int tableId, string oldName, ColumnDescriptor updatedColumn, PropertyBlob? blob)
+    {
+        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        {
+            return;
+        }
+        for (int i = 0; i < cached.Count; i++)
+        {
+            if (NamesEqual(cached[i].Column.Name, oldName))
+            {
+                cached[i] = (updatedColumn, blob);
+                break;
+            }
+        }
+    }
+
+    internal void InvalidateTableDefFields(int tableId) => _sessionTableDefFields?.Remove(tableId);
     private CatalogSnapshot? _overlayCatalog;
     private CatalogSnapshot? _pendingDeferredCatalog;
     private IReadOnlyList<Relationship>? _overlayRelationships;
@@ -1888,6 +1997,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private CallResult Affected(CallResult failed)
     {
         _recordsAffected.Fail();
+        _ddlRecordsAffectedOverride = null;
         return failed;
     }
 
@@ -2163,6 +2273,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         _sessionTableDefRowCounts?.Remove(entry.Id);
         _sessionIndexDistinctCounts?.Remove(entry.Id);
+        _sessionTableDefFields?.Remove(entry.Id);
         _linkedSessionConnects?.Remove(entry.Id);
         foreach (TableDefObject held in _heldTableDefs.ToArray())
         {
@@ -3357,7 +3468,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 ClearSameWorkspaceOverlaySchemaCaches();
             }
-            fields.Relist();
+            tableDef.Refresh();
             if (tableDef.Definition is { } updatedDef && updatedDef.Columns.Count > 0)
             {
                 ColumnDescriptor[] visibleCols = [.. updatedDef.Columns.Where(TableDefObject.IsVisibleTableDefColumn)];
@@ -3365,9 +3476,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 if (ordinal >= 0)
                 {
                     ColumnDescriptor addedCol = visibleCols[ordinal];
+                    AppendCachedTableDefField(tableDef.Entry.Id, addedCol, tableDef.Blob);
+                    tableDef.RelistFieldsFromCache();
                     field.Attach(tableDef, fields, addedCol, ordinal);
                     fields.RegisterHeld(addedCol.Name, field);
                 }
+                else
+                {
+                    tableDef.RelistFieldsFromCache();
+                }
+            }
+            else
+            {
+                tableDef.RelistFieldsFromCache();
             }
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
@@ -3491,7 +3612,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             newField.InvalidateDeleted();
         }
-        fields.Relist();
+        tableDef.Refresh();
+        RemoveCachedTableDefField(tableDef.Entry.Id, fieldName);
+        tableDef.RelistFieldsFromCache();
         tableDef.RefreshHeldFieldsFromDefinition();
         return CallResult.Nothing;
     }
@@ -3963,6 +4086,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 : EditPublication.Open(accepted.Open, accepted.Detail);
         }
         tableDef.Refresh(preserveProperties: true);
+        SyncLiveCachedTableDefFields(tableDef.Entry.Id, tableDef.Definition, tableDef.Blob);
         tableDef.RefreshHeldFieldsFromDefinition();
         return CallResult.Nothing;
     }
@@ -4085,6 +4209,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
             tableDef.Refresh();
+            SyncLiveCachedTableDefFields(tableDef.Entry.Id, tableDef.Definition, tableDef.Blob);
             field.InvalidateProperties();
         }
         if (outcome.Refused is { } refused)
@@ -4250,11 +4375,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 if (updatedCol is not null)
                 {
                     field.UpdateColumn(updatedCol);
+                    RenameCachedTableDefField(tableDef.Entry.Id, oldColName, updatedCol, tableDef.Blob);
                 }
             }
             field.ClearRenamedValidationRule();
             field.InvalidateProperties();
-            fields.Relist(renamed: (oldColName, newName));
+            tableDef.RelistFieldsFromCache(renamed: (oldColName, newName));
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
             : accepted.Open != MutationOpen.None ? EditPublication.Open(accepted.Open, accepted.Detail)
@@ -4578,6 +4704,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         // TableDefs.Refresh clears cached TableDef.RecordCount and Index.DistinctCount so the next read sees live counts.
         _sessionTableDefRowCounts?.Clear();
         _sessionIndexDistinctCounts?.Clear();
+        _sessionTableDefFields?.Clear();
         // r-fix-cat-txn/link-relink-bad-targets-own-link call 23: TableDefs.Refresh clears session linked-Connect overrides so re-fetched TableDefs read canonical catalog Connect.
         _linkedSessionConnects?.Clear();
         foreach (TableDefObject t in _heldTableDefs.ToArray())
@@ -4824,6 +4951,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
         if (name.Length == 0)
         {
+            int nul = sql.IndexOf('\0', StringComparison.Ordinal);
+            int effectiveSqlLength = nul >= 0 ? nul : sql.Length;
+            if (effectiveSqlLength >= 65534)
+            {
+                // r-sql-1/b-limit-length calls 116, 141, 166, 191; r-q-expr-sql/sqlb-limit-length call 40:
+                // CreateQueryDef("", longSql) at >= 65534 chars fails DAO 3035 ("System resource exceeded.")
+                // from DAO.Database with HelpFile=null, HelpContext=-1 (0xFFFFFFFF), and no IErrorInfo.
+                return CallResult.Fail(Failure.Dao(3035, Source, DaoErrors.SystemResourceExceeded) with { HelpFile = null, HelpContext = unchecked((int)0xFFFFFFFF) });
+            }
             // r-sql-13b/top-parameter-forms calls 5, 29, 53, 77, 101: temporary CreateQueryDef("", sql) validates
             // SELECT TOP <parameter> forms and fails 3141 from DAO.Database without IErrorInfo.
             if (sql.Length > 0 && sql.Contains("TOP", StringComparison.OrdinalIgnoreCase))
@@ -5363,6 +5499,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return Fail(3421, DaoErrors.ConversionError);
         }
+        if (name!.Length > 64)
+        {
+            // r-q-cat-txn-lock/cat-b-names-fields-indexes-relations call 196: CreateRelation with a
+            // >64-character name on ACCDB fails DAO 3001 ("Invalid argument.") from DAO.Database without IErrorInfo.
+            return Profile.IsAce
+                ? Fail(3001, DaoErrors.InvalidArgument)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.DaoCreateRelationNameOver64Mdb",
+                    "Database.CreateRelation with a >64-character name on Jet 4 MDB is not recorded"));
+        }
         int? attrs = IsOmittedVariant(attributesArg) ? 0 : Args.Int32(attributesArg, null);
         if (attrs is not int attrVal)
         {
@@ -5619,7 +5765,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            tableDef?.Refresh(preserveProperties: true);
+            if (tableDef is not null)
+            {
+                tableDef.Refresh(preserveProperties: true);
+                SyncLiveCachedTableDefFields(tableDef.Entry.Id, tableDef.Definition, tableDef.Blob);
+            }
         }
         if (outcome.Refused is { } refused)
         {
@@ -5676,7 +5826,23 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         foreach (IDatabaseRecordset r in _recordsets)
         {
-            if (r is not SelectRecordsetObject sr || !sr.AllowsOtherWorkspaceRollback(frameBeginSeq))
+            if (r is not SelectRecordsetObject sr || (!sr.AllowsOtherWorkspaceRollback(frameBeginSeq) && !sr.IsInvalidatedByRollback))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// True when every open recordset on this Database is already invalidated by its own depth-1 rollback
+    /// (<c>r-q-cat-txn-lock/txn-close-recordset-close-variants</c> calls 129, 176).
+    /// </summary>
+    internal bool AllOpenRecordsetsInvalidatedByRollback()
+    {
+        foreach (IDatabaseRecordset r in _recordsets)
+        {
+            if (r is not SelectRecordsetObject { IsInvalidatedByRollback: true })
             {
                 return false;
             }
@@ -5754,6 +5920,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             NotifyAllSessionsTransactionSettled();
         }
         ClearOverlaySchemaCache();
+        _sessionTableDefFields?.Clear();
         foreach (IDatabaseRecordset r in _recordsets.ToArray())
         {
             r.RolledBack(level, outermost);
@@ -5863,6 +6030,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _txnTemporaryQueryDefs?.Clear();
         _sessionTableDefRowCounts?.Clear();
         _sessionIndexDistinctCounts?.Clear();
+        _sessionTableDefFields?.Clear();
         _linkedSessionConnects?.Clear();
         _containers?.Release();
         _containers = null;

@@ -1611,7 +1611,9 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 {
                     if (!other.Closed && !ReferenceEquals(other.Workspace, this) && other.HoldsSessionCache(session.Cache) && other.HasOpenRecordsets)
                     {
-                        if (accdbOverlayOnly && other.Workspace.Transactions.Depth == 0 && other.AllowsOtherWorkspaceRollback(frameSeq!.Value))
+                        if (other.Workspace.Transactions.Depth == 0
+                            && ((accdbOverlayOnly && other.AllowsOtherWorkspaceRollback(frameSeq!.Value))
+                                || (level.Level == 1 && session.Profile.Format != FileFormat.Jet4 && other.AllOpenRecordsetsInvalidatedByRollback())))
                         {
                             continue;
                         }
@@ -2131,10 +2133,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             case 130 when vt == VarType.I4:
                 // r-enc-link/create-enc-accdb-enc call 4: dbVersion120 | dbEncrypt (130) fails DAO 3001 from DAO.Workspace without creating a file.
                 return Fail(3001, DaoErrors.InvalidArgument);
+            case 192 when vt == VarType.I4:
+                format = FileFormat.Jet4;
+                return null; // dbVersion40 | dbVersion120 -> Jet 4.0 (r-q-cat-txn-lock/cat-new-argument-forms call 73)
             case 192:
                 return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.CreateJet4Mdb",
-                    "CreateDatabase option 192 (dbVersion40 | dbVersion120): only option 64 (Jet 4 MDB), option 128/omitted (ACCDB 2007), and option 256 (ACE 2010) are implemented"));
+                    "NotModelled.CreateDatabaseArgumentType",
+                    $"CreateDatabase Option 192 with {vt} argument (only VT_I4 192 is recorded for Jet 4.0)"));
             case null:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.CreateOption", "CreateDatabase with a non-integer Option argument"));
             default:

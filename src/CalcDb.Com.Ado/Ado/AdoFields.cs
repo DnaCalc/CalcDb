@@ -186,14 +186,24 @@ internal sealed record AdoFieldDescriptor(
         {
             if (col.DecimalPrecision is byte prec && col.DecimalScale is byte scale)
             {
+                // r-fix-expr-sql/ado-decimal-union call 35: UNION Decimal column reports adNumeric (131),
+                // DefinedSize=19, Precision=22, NumericScale=4, Attr=122 (AttrBaseFixedNullable).
                 // r-fix-wire-ado/fields-meta-decimal-expressions (x1/x3/x4/x5), r-ado-1b/fields-meta-expressions (e2/e14):
                 // expression Decimal reports adNumeric (131), DefinedSize=19, Attr=114, server ActualSize=16 / client ActualSize=19.
-                return new(col.Name, 131, 19, prec, scale, AttrExprFixed, false, null, -1, DecimalActualSize19OnServer: false);
+                int decAttr = col.Origin == ColumnOrigin.Union ? AttrBaseFixedNullable : AttrExprFixed;
+                return new(col.Name, 131, 19, prec, scale, decAttr, false, null, -1, DecimalActualSize19OnServer: false);
             }
             return Refused(
                 col.Name,
                 "NotModelled.AdoDecimalExpressionMetadata",
                 $"ADO Field Precision/NumericScale for Decimal expression '{col.Name}' is not recorded");
+        }
+
+        // r-fix-expr-sql/ado-decimal-union call 22: UNION Currency column reports adCurrency (6),
+        // DefinedSize=8, Precision=19, NumericScale=255, Attr=122 (AttrBaseFixedNullable).
+        if (col.Origin == ColumnOrigin.Union && daoType == 5)
+        {
+            return new(col.Name, 6, 8, 19, 255, AttrBaseFixedNullable, false, null, -1);
         }
 
         return daoType switch
