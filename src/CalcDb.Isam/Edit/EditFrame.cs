@@ -2286,9 +2286,13 @@ public sealed class EditFrame : IDisposable
         {
             if (_workspace.Depth == 0)
             {
-                if (_workspace.BeginTrans() is { } beginErr)
+                if (_workspace.BeginTrans(out MutationOpen beginOpen, out string? beginDetail) is { } beginErr)
                 {
                     return new UpdateOutcome(beginErr);
+                }
+                if (beginOpen != MutationOpen.None)
+                {
+                    return new UpdateOutcome(null, beginOpen, beginDetail);
                 }
                 startedTxn = true;
             }

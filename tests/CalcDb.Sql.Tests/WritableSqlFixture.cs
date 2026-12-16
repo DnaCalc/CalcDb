@@ -113,9 +113,9 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         _editContexts.Clear();
         ulong extent = PageCount;
         _catalog = CatalogBootstrap.Open(_cache, D, extent, out _, readProperties: true, overlay: overlay)!;
-        _queries = QueryCatalog.Read(_cache, D, _catalog, extent, out _);
+        _queries = QueryCatalog.Read(_cache, D, _catalog, extent, out _, overlay);
         _relationships = RelationshipCatalog.Read(_cache, D, _catalog, extent, out _, overlay) ?? [];
-        _checkConstraints = CheckConstraintCatalog.Read(_cache, D, _catalog, extent, out _) ?? [];
+        _checkConstraints = CheckConstraintCatalog.Read(_cache, D, _catalog, extent, out _, overlay) ?? [];
         _relationshipContext = new CatalogRelationshipContext(_cache, D, _relationships, extent, name => EditContext(name, out _));
     }
 

@@ -358,6 +358,7 @@ public sealed partial class SchemaWriter
 
     /// <summary>A table's MSysObjects Type (1) and its Flags on both routes (0; r-q11 create-one-long and append-dao).</summary>
     private const short TableObjectType = 1;
+    private const short OdbcTableObjectType = 4;
     private const int NewTableFlags = 0;
 
     /// <summary>
@@ -625,6 +626,10 @@ public sealed partial class SchemaWriter
 
     private PageSource Source => new(_cache, _overlay);
 
+    private PrivateOverlay? EffectiveOverlay(TransactionCoordinator workspace) => _overlay ?? workspace.OverlayOf(_cache);
+
+    private ulong EffectiveExtent(PrivateOverlay? overlay) => PageAllocator.ExtentOf(_cache, _pageCount, overlay);
+
     /// <summary>
     /// The object-name rule of R-CAT-1 CAT-B as recorded for tables (evidence/r-cat-1/names, r-dao-1-err-1/err-invalid-names
     /// and draft-tabledef-field): an empty name, a leading space, and <c>. ! [ ]</c> or a backquote anywhere are 3125; a
@@ -649,13 +654,40 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
+    /// NFC-normalizes <paramref name="value"/> safely without throwing <see cref="ArgumentException"/> on unpaired
+    /// UTF-16 surrogates (returns the raw string unchanged when unpaired surrogates are present).
+    /// </summary>
+    public static string SafeNormalizeFormC(string value)
+    {
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+                {
+                    i++;
+                    continue;
+                }
+                return value;
+            }
+            if (char.IsLowSurrogate(c))
+            {
+                return value;
+            }
+        }
+        return value.Normalize(System.Text.NormalizationForm.FormC);
+    }
+
+    /// <summary>
     /// True when two TablesContainer object names collide under ACE's naming rule: trailing ASCII spaces stripped,
-    /// Unicode FormC composed, case-insensitive (r-cat-1/names, r-fix-expr-sql/querydef-name-space-then-plain).
+    /// Unicode FormC composed (safely guarding lone surrogates), case-insensitive
+    /// (r-cat-1/names, r-fix-expr-sql/querydef-name-space-then-plain).
     /// </summary>
     public static bool TablesContainerNamesEqual(string left, string right) =>
         string.Equals(
-            left.TrimEnd(' ').Normalize(System.Text.NormalizationForm.FormC),
-            right.TrimEnd(' ').Normalize(System.Text.NormalizationForm.FormC),
+            SafeNormalizeFormC(left.TrimEnd(' ')),
+            SafeNormalizeFormC(right.TrimEnd(' ')),
             StringComparison.OrdinalIgnoreCase);
 
     /// <summary>OLE Automation DATE bits of a local clock reading, as MSysObjects stores DateCreate and DateUpdate.</summary>
@@ -707,7 +739,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(3125, null);
         }
-        if (FindTable(request.Name) is not null)
+        if (FindTablesContainerEntry(request.Name) is not null)
         {
             return new SchemaRefusal(3010, null);
         }
@@ -3100,7 +3132,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"DAO TableDefs.Append of {request.Name}: catalog reload before draft index failed: {reloadFail}"), extent, PublishedAny: true);
             }
-            var idxWriter = new SchemaWriter(_cache, _d, reloadedCatalog, extent, _sortOrder);
+            var idxWriter = new SchemaWriter(_cache, _d, reloadedCatalog, extent, _sortOrder, _overlay);
             foreach (NewIndex draftIdx in request.AllIndexes)
             {
                 SchemaOutcome idxOutcome = idxWriter.CreateIndex(workspace, new CreateIndexRequest(request.Name, draftIdx, SchemaRoute.Dao), dateUpdateBits, acceptsError, fromDraftTableCreate: true);
@@ -4414,6 +4446,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE ADD CONSTRAINT CHECK inside BeginTrans is not recorded (evidence/r-q34-ddl-sweep/alt-check-*)"), default, _pageCount);
         }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "AddCheckConstraint while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
+        }
         if (request.Route != SchemaRoute.Ado)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on {request.Route} route is not written (DAO fails 3289 without writing: evidence/r-q34-ddl-sweep/alt-check-empty-accdb-dao)"), default, _pageCount);
@@ -4472,11 +4508,15 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"CHECK constraint '{request.ConstraintName}' Connect field ({connectPayload.Length} bytes) exceeds inline LVAL limit ({LongValuePlan.InlinePayloadMax}): external MSysObjects.Connect is not recorded"), default, _pageCount);
         }
 
+        PrivateOverlay? checkOverlay = EffectiveOverlay(workspace);
+        ulong checkExtent = EffectiveExtent(checkOverlay);
         if (PrepareCheckConstraintState(
             entry,
             request.ConstraintName,
             parsedExpr,
             isJet4Mdb,
+            checkOverlay,
+            checkExtent,
             out int nextId,
             out IReadOnlyList<string> explicitNames,
             out PropertyMap[] newPropMaps,
@@ -4584,6 +4624,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 1 || (workspace.Depth == 1 && request.Route != SchemaRoute.Dao))
         {
             return new SchemaOutcome(new SchemaRefusal(null, "adding a FOREIGN KEY / Relation inside BeginTrans is not recorded for SQL or nested depth > 1 (evidence/r-q34-ddl-sweep/alt-fk-*, evidence/r-q53-conv-abspos-subq-loc/dao-ddl-begintrans-*)"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "AddForeignKey while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Dao))
         {
@@ -4783,6 +4827,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 0 && workspace.TryPeekDeferredCatalogCommit(_cache, out _))
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO Relations.Delete inside BeginTrans while a deferred catalog commit is pending is not recorded (4nfc)"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DeleteRelation while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (request.Route is not (SchemaRoute.Dao or SchemaRoute.Sql))
         {
@@ -7094,7 +7142,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable to invalid or >64-char name '{request.NewName}' is not recorded (error number not probed in r-q55)"), default, _pageCount);
         }
-        if (TablesContainerNamesEqual(entry.Name, request.NewName) || FindTable(request.NewName) is not null)
+        if (TablesContainerNamesEqual(entry.Name, request.NewName) || FindTablesContainerEntry(request.NewName) is not null)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable '{entry.Name}' -> '{request.NewName}' to an existing/same table name is not recorded (error number not probed in r-q55)"), default, _pageCount);
         }
@@ -7208,7 +7256,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameQueryDef to invalid or >64-char name '{request.NewName}' is not recorded"), default, _pageCount);
         }
-        if (TablesContainerNamesEqual(entry.Name, request.NewName) || FindTable(request.NewName) is not null || FindQuery(request.NewName) is not null)
+        if (TablesContainerNamesEqual(entry.Name, request.NewName) || FindTablesContainerEntry(request.NewName) is not null)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameQueryDef '{entry.Name}' -> '{request.NewName}' to an existing/same catalog name is not recorded"), default, _pageCount);
         }
@@ -7720,7 +7768,7 @@ public sealed partial class SchemaWriter
         {
             if (next.Delta is WholePage)
             {
-                merged.RemoveAll(e => e.Page == next.Page && e.Delta is WholePage);
+                merged.RemoveAll(e => e.Page == next.Page);
             }
             else if (next.Delta is DataPageReplaceRowDelta rep)
             {
@@ -7882,6 +7930,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DROP INDEX / DROP CONSTRAINT inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DropIndex while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Dao))
         {
@@ -8052,7 +8104,7 @@ public sealed partial class SchemaWriter
     /// <paramref name="failure"/> when the catalog cannot be read or name comparison is undecided (never conflated
     /// with absence).
     /// </summary>
-    public bool TryHasCheckConstraint(string tableName, string constraintName, out bool exists, out string? failure)
+    public bool TryHasCheckConstraint(string tableName, string constraintName, out bool exists, out string? failure, PrivateOverlay? overlay = null)
     {
         exists = false;
         failure = null;
@@ -8061,7 +8113,8 @@ public sealed partial class SchemaWriter
             failure = $"table '{tableName}' was not found in the catalog";
             return false;
         }
-        IReadOnlyList<CheckConstraintCatalogEntry>? constraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, _pageCount, out string? readFail, _overlay);
+        PrivateOverlay? activeOverlay = overlay ?? _overlay;
+        IReadOnlyList<CheckConstraintCatalogEntry>? constraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, EffectiveExtent(activeOverlay), out string? readFail, activeOverlay);
         if (constraints is null)
         {
             failure = readFail ?? "CheckConstraintCatalog could not be read";
@@ -8147,6 +8200,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE DROP CONSTRAINT CHECK in an exclusive session is not recorded"), default, _pageCount);
         }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DropCheckConstraint while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
+        }
         if (request.Route != SchemaRoute.Ado)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DropCheckConstraint on {request.Route} route is not recorded (ADO only: evidence/r-q44-ddl-alter-types/dropcon-check-*-ado)"), default, _pageCount);
@@ -8155,7 +8212,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP CONSTRAINT CHECK on '{request.Table}', which the catalog does not list"), default, _pageCount);
         }
-        if (!TryReadTableLvProp(entry, out LongValuePlan? oldPlan, out List<string> names, out List<PropertyMap> maps, out SchemaRefusal? lvRefusal))
+        PrivateOverlay? dropCheckOverlay = EffectiveOverlay(workspace);
+        ulong dropCheckExtent = EffectiveExtent(dropCheckOverlay);
+        if (!TryReadTableLvProp(entry, out LongValuePlan? oldPlan, out List<string> names, out List<PropertyMap> maps, out SchemaRefusal? lvRefusal, dropCheckOverlay))
         {
             return new SchemaOutcome(lvRefusal, default, _pageCount);
         }
@@ -8187,8 +8246,8 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(3755, null), default, _pageCount);
         }
 
-        IReadOnlyList<SystemRow>? objRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysObjects",
-            [("ParentId", NativeTypes.Long), ("Name", NativeTypes.Text), ("Type", NativeTypes.Integer), ("ForeignName", NativeTypes.Text)], out string? objReadFail, _overlay);
+        IReadOnlyList<SystemRow>? objRows = SystemTables.Read(_cache, _d, _catalog, dropCheckExtent, "MSysObjects",
+            [("ParentId", NativeTypes.Long), ("Name", NativeTypes.Text), ("Type", NativeTypes.Integer), ("ForeignName", NativeTypes.Text)], out string? objReadFail, dropCheckOverlay);
         if (objRows is null)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "MSysObjects: " + objReadFail), default, _pageCount);
@@ -8249,7 +8308,8 @@ public sealed partial class SchemaWriter
         out LongValuePlan? oldPlan,
         out List<string> names,
         out List<PropertyMap> maps,
-        out SchemaRefusal? refusal)
+        out SchemaRefusal? refusal,
+        PrivateOverlay? overlay = null)
     {
         oldPlan = null;
         names = [];
@@ -8257,7 +8317,7 @@ public sealed partial class SchemaWriter
         refusal = null;
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
-        var source = new PageSource(_cache, _overlay);
+        var source = new PageSource(_cache, overlay ?? _overlay);
         using RowView? objResolved = RowResolver.Resolve(source, _d, entry.Root, out TraversalFailure? objFailure);
         if (objResolved is not { } objRow)
         {
@@ -8961,6 +9021,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DROP TABLE inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"), default, _pageCount);
         }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DropTable while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
+        }
         if (FindTable(request.Table) is not { } entry)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of {request.Table}, which the catalog does not list (ACE's refusal is not recorded)"), default, _pageCount);
@@ -8990,10 +9054,12 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
         }
+        PrivateOverlay? dropOverlay = EffectiveOverlay(workspace);
+        ulong dropExtent = EffectiveExtent(dropOverlay);
         List<SystemRow> complexRowsToDelete = [];
         List<(CatalogEntry FlatEntry, TableDefinition FlatTable)> complexBackingTables = [];
         TableDefinition? complexColsTable = null;
-        if (SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysComplexColumns", [("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long)], out string? ccDropFail, _overlay) is { } ccDropRows)
+        if (SystemTables.Read(_cache, _d, _catalog, dropExtent, "MSysComplexColumns", [("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long)], out string? ccDropFail, dropOverlay) is { } ccDropRows)
         {
             foreach (SystemRow ccRow in ccDropRows)
             {
@@ -9048,7 +9114,7 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of table '{entry.Name}' (rows={table.RowCount}, lval={table.LongValueMaps.Count}) inside BeginTrans is not recorded (4nfc / r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb)"), default, _pageCount);
         }
         List<Relationship> childRelationships = [];
-        if (RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out string? relReadFailure, _overlay) is { } existingRels)
+        if (RelationshipCatalog.Read(_cache, _d, _catalog, dropExtent, out string? relReadFailure, dropOverlay) is { } existingRels)
         {
             foreach (Relationship rel in existingRels)
             {
@@ -9118,7 +9184,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of populated table '{entry.Name}' with AutoNumber/COUNTER column is not recorded (evidence/r-q15-ddl-open/counter-drop-pages records empty Counter table; evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb record non-Counter Long PK)"), default, _pageCount);
         }
-        if (!TryReadTableLvProp(entry, out LongValuePlan? lvPlan, out _, out List<PropertyMap> dropLvMaps, out SchemaRefusal? lvRefusal))
+        if (!TryReadTableLvProp(entry, out LongValuePlan? lvPlan, out _, out List<PropertyMap> dropLvMaps, out SchemaRefusal? lvRefusal, dropOverlay))
         {
             return new SchemaOutcome(lvRefusal, default, _pageCount);
         }
@@ -9138,7 +9204,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
         }
-        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, _pageCount, out string? checkReadFail, _overlay) is not { } checkEntries)
+        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, dropExtent, out string? checkReadFail, dropOverlay) is not { } checkEntries)
         {
             return new SchemaOutcome(new SchemaRefusal(null, checkReadFail ?? "MSysObjects CHECK constraint catalog could not be read"), default, _pageCount);
         }
@@ -9206,6 +9272,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 1)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "attached DAO TableDef.Fields.Append inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "AddField while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (workspace.Depth > 0 && workspace.IsExclusiveSession(_cache))
         {
@@ -9864,6 +9934,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting TableDef.{property} inside BeginTrans is not recorded (evidence/r-q58-ready-gate/field-rules-and-tdef-valrule-accdb)"), default, _pageCount);
         }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"SetTableValidationProperty({property}) while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
+        }
         if (value.Contains('\0'))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting TableDef.{property} to a string containing an embedded NUL is not recorded"), default, _pageCount);
@@ -10127,6 +10201,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.{propertyLabel} inside BeginTrans is not recorded (evidence/r-q37-valrule-put)"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"setting Field.{propertyLabel} while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (textForNullCheck is not null && textForNullCheck.Contains('\0'))
         {
@@ -10489,6 +10567,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 1 || (workspace.Depth > 0 && (isJet4Mdb || isExclusiveSession)))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} inside BeginTrans is not recorded (evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb, r-q72-q2)"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"MutateUserProperty('{propertyName}') while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         bool flushedDaoDrop = false;
         if (workspace.Depth == 0)
@@ -10947,6 +11029,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO CreateQueryDef inside BeginTrans is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"), default, _pageCount);
         }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "CreateQueryDef while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
+        }
         if (!IsValidName(request.Name))
         {
             return new SchemaOutcome(new SchemaRefusal(3125, null), default, _pageCount);
@@ -11129,6 +11215,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put inside BeginTrans is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"), default, _pageCount);
         }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "UpdateQueryDefSql while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
+        }
         if (FindQuery(request.Name) is not { } entry)
         {
             return new SchemaOutcome(new SchemaRefusal(3265, null), default, _pageCount);
@@ -11268,6 +11358,10 @@ public sealed partial class SchemaWriter
                         : "DAO QueryDefs.Delete inside nested BeginTrans (Depth > 1) is not recorded (r-q60-ready-gate/querydef-delete-shared-lvprop-accdb)"),
                 default,
                 _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "DeleteQueryDef while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (FindQuery(name) is not { } entry)
         {
@@ -13550,6 +13644,8 @@ public sealed partial class SchemaWriter
         string constraintName,
         CheckConstraintExpression parsedExpr,
         bool isJet4Mdb,
+        PrivateOverlay? overlay,
+        ulong extent,
         out int nextId,
         out IReadOnlyList<string> explicitNames,
         out PropertyMap[] newPropMaps,
@@ -13562,7 +13658,8 @@ public sealed partial class SchemaWriter
         updatesExistingLvProp = false;
         hadExistingCheckConstraints = false;
 
-        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, _pageCount, out string? ccFailure, _overlay) is not { } existingChecks)
+        var source = new PageSource(_cache, overlay);
+        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, extent, out string? ccFailure, overlay) is not { } existingChecks)
         {
             return new SchemaRefusal(null, ccFailure ?? "MSysObjects CHECK constraint catalog could not be read");
         }
@@ -13582,11 +13679,11 @@ public sealed partial class SchemaWriter
 
         int? maxNegativeId = null;
         List<TraversalFailure> objScanFailures = [];
-        foreach (RowView row in RowResolver.Scan(Source, _d, objects, _pageCount, objScanFailures))
+        foreach (RowView row in RowResolver.Scan(source, _d, objects, extent, objScanFailures))
         {
             using (row)
             {
-                NativeValue idVal = FieldDecoder.Read(row, objects, idCol, Source, _d);
+                NativeValue idVal = FieldDecoder.Read(row, objects, idCol, source, _d);
                 if (idVal.Kind == NativeKind.Failed)
                 {
                     return new SchemaRefusal(null, $"MSysObjects row {row.Root} Id: {idVal.Failure}");
@@ -13599,14 +13696,14 @@ public sealed partial class SchemaWriter
                         maxNegativeId = id;
                     }
                 }
-                NativeValue parentVal = FieldDecoder.Read(row, objects, parentCol, Source, _d);
+                NativeValue parentVal = FieldDecoder.Read(row, objects, parentCol, source, _d);
                 if (parentVal.Kind == NativeKind.Failed)
                 {
                     return new SchemaRefusal(null, $"MSysObjects row {row.Root} ParentId: {parentVal.Failure}");
                 }
                 if (parentVal.Kind == NativeKind.Long && (int)parentVal.Integer == CheckConstraintCatalog.RecordedParentId)
                 {
-                    NativeValue existingNameVal = FieldDecoder.Read(row, objects, nameCol, Source, _d);
+                    NativeValue existingNameVal = FieldDecoder.Read(row, objects, nameCol, source, _d);
                     if (existingNameVal.Kind == NativeKind.Failed)
                     {
                         return new SchemaRefusal(null, $"MSysObjects row {row.Root} Name: {existingNameVal.Failure}");
@@ -13635,7 +13732,7 @@ public sealed partial class SchemaWriter
         nextId = maxNegativeId is int maxNeg ? maxNeg + 1 : int.MinValue;
 
         // Inspect table's existing MSysObjects.LvProp (merge recorded ColumnValues/ObjectValues; refuse unrecorded shapes by name).
-        using RowView? tableObjResolved = RowResolver.Resolve(Source, _d, entry.Root, out TraversalFailure? objFailure);
+        using RowView? tableObjResolved = RowResolver.Resolve(source, _d, entry.Root, out TraversalFailure? objFailure);
         if (tableObjResolved is not { } tableObjRow)
         {
             return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} cannot be read: {objFailure?.Predicate ?? "deleted"}");
@@ -13676,7 +13773,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' whose MSysObjects.LvProp has form {oldPlan.Form} is not recorded (only Inline and SingleRow are recorded: evidence/r-q43-schema-lval-index/chk-lvprop-*)");
             }
-            NativeValue lvValue = FieldDecoder.Read(tableObjRow, objects, lvPropCol, Source, _d);
+            NativeValue lvValue = FieldDecoder.Read(tableObjRow, objects, lvPropCol, source, _d);
             if (lvValue.Kind != NativeKind.LongBinary || lvValue.Bytes is not { } rawBlob)
             {
                 return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp could not be decoded ({lvValue.Kind}: {lvValue.Failure})");
@@ -13811,7 +13908,7 @@ public sealed partial class SchemaWriter
         }
         if (oldPlan is null or { Form: LongValueForm.Inline })
         {
-            IReadOnlyList<uint>? freePages = UsageMaps.Pages(Source, _d, lvMaps.FreeMap, _pageCount, out TraversalFailure? freeMapFailure);
+            IReadOnlyList<uint>? freePages = UsageMaps.Pages(source, _d, lvMaps.FreeMap, extent, out TraversalFailure? freeMapFailure);
             if (freePages is null)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp free map cannot be read: {freeMapFailure?.Predicate}");
@@ -13825,7 +13922,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page for CheckConstraints would keep {freeAfter} free bytes (< {LvalFreeMapStaysAtOrAbove}): leaving or uncertain MSysObjects.LvProp free map is not recorded");
             }
-            byte[]? page1 = PinCopy(_d.Map.GlobalMapPage);
+            byte[]? page1 = PinCopy(source, _d.Map.GlobalMapPage);
             if (page1 is null)
             {
                 return new SchemaRefusal(null, $"the global map page {_d.Map.GlobalMapPage} could not be pinned");
@@ -13839,8 +13936,8 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp allocation reaches page {allocatedPage} (>= {InlineMapPageLimit}): MSysObjects.LvProp inline map only covers pages < {InlineMapPageLimit}");
             }
-            byte[]? ownedMapPage = PinCopy(lvMaps.OwnedMap.Page);
-            byte[]? freeMapPage = lvMaps.FreeMap.Page == lvMaps.OwnedMap.Page ? ownedMapPage : PinCopy(lvMaps.FreeMap.Page);
+            byte[]? ownedMapPage = PinCopy(source, lvMaps.OwnedMap.Page);
+            byte[]? freeMapPage = lvMaps.FreeMap.Page == lvMaps.OwnedMap.Page ? ownedMapPage : PinCopy(source, lvMaps.FreeMap.Page);
             if (ownedMapPage is null || freeMapPage is null)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp map page {lvMaps.OwnedMap.Page}/{lvMaps.FreeMap.Page} could not be pinned");
@@ -13859,7 +13956,7 @@ public sealed partial class SchemaWriter
             updatesExistingLvProp = true;
             uint oldPage = oldPlan.First.Page;
             byte oldSlot = oldPlan.First.Row;
-            byte[]? oldPageCopy = PinCopy(oldPage);
+            byte[]? oldPageCopy = PinCopy(source, oldPage);
             if (oldPageCopy is null)
             {
                 return new SchemaRefusal(null, $"MSysObjects.LvProp LVAL page {oldPage} could not be pinned");
@@ -17682,15 +17779,20 @@ public sealed partial class SchemaWriter
         ProfileSelector.Select(page0, out FileProfile? profile, _d) == ProfileRefusal.None
         && profile!.Format == FileFormat.Jet4;
 
-    /// <summary>The user table of this name (composed, without case: R-CAT-1 CAT-B), or null.</summary>
+    /// <summary>Any object in the Tables container of this name (local/linked/ODBC table or Type 5 QueryDef; composed, trailing-space-trimmed, without case: R-CAT-1 CAT-B, BUG-CRB-037), or null.</summary>
+    private CatalogEntry? FindTablesContainerEntry(string name) => FindTablesContainerEntryIn(_catalog, name);
+
+    private static CatalogEntry? FindTablesContainerEntryIn(CatalogSnapshot catalog, string name) =>
+        catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
+            && TablesContainerNamesEqual(e.Name, name));
+
+    /// <summary>The local, ODBC, or linked table of this name (composed, trailing-space-trimmed, without case: R-CAT-1 CAT-B; excludes Type 5 QueryDefs, BUG-CRB-037), or null.</summary>
     private CatalogEntry? FindTable(string name) => FindTableIn(_catalog, name);
 
-    private static CatalogEntry? FindTableIn(CatalogSnapshot catalog, string name)
-    {
-        string composed = name.Normalize(System.Text.NormalizationForm.FormC);
-        return catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
-            && string.Equals(e.Name.Normalize(System.Text.NormalizationForm.FormC), composed, StringComparison.OrdinalIgnoreCase));
-    }
+    private static CatalogEntry? FindTableIn(CatalogSnapshot catalog, string name) =>
+        catalog.Entries.FirstOrDefault(e => e.ParentId == catalog.TablesContainer
+            && e.Type is TableObjectType or OdbcTableObjectType or AttachedTableObjectType
+            && TablesContainerNamesEqual(e.Name, name));
 
     /// <summary>
     /// Column lookup comparison for constraints, <c>CREATE INDEX</c>, <c>ALTER TABLE</c>, and <see cref="IndexRefusal"/>:
@@ -17715,6 +17817,11 @@ public sealed partial class SchemaWriter
 
     private TableDefinition? Table(CatalogEntry entry, out string? failure)
     {
+        if (entry.Type != TableObjectType || entry.Id < 0)
+        {
+            failure = $"{entry.Name} is not a local table (type {entry.Type}, id {entry.Id})";
+            return null;
+        }
         TableDefSegmentView? stream = TableDefSegmentView.Open((uint)entry.Id, page => PinCopy(page), _d, 16, out failure);
         TableDefinition? table = stream is null ? null : TableDefDecoder.Decode(stream, (uint)entry.Id, _d, out failure);
         if (table is not null && table.TableType != UserTableType)
@@ -17741,7 +17848,7 @@ public sealed partial class SchemaWriter
         return table;
     }
 
-    private byte[]? TryReadTableLvPropRaw(CatalogEntry entry)
+    private byte[]? TryReadTableLvPropRaw(CatalogEntry entry, PrivateOverlay? overlay = null)
     {
         TableDefinition objects = _catalog.ObjectTable;
         ColumnDescriptor? lvPropCol = objects.Columns.FirstOrDefault(static c => c.Name == "LvProp");
@@ -17749,7 +17856,7 @@ public sealed partial class SchemaWriter
         {
             return null;
         }
-        var source = new PageSource(_cache, _overlay);
+        var source = new PageSource(_cache, overlay ?? _overlay);
         using RowView? objResolved = RowResolver.Resolve(source, _d, entry.Root, out _);
         if (objResolved is not { } objRow)
         {
@@ -17771,9 +17878,11 @@ public sealed partial class SchemaWriter
         return stream is null ? null : TableDefDecoder.Decode(stream, (uint)entry.Id, _d, out failure);
     }
 
-    private byte[]? PinCopy(ulong page)
+    private byte[]? PinCopy(ulong page) => PinCopy(new PageSource(_cache, _overlay), page);
+
+    private static byte[]? PinCopy(PageSource source, ulong page)
     {
-        using PagePin? pin = new PageSource(_cache, _overlay).Pin(page).Pin;
+        using PagePin? pin = source.Pin(page).Pin;
         return pin?.Bytes.ToArray();
     }
 

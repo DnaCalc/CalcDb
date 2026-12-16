@@ -145,10 +145,10 @@ public sealed class QueryCatalog
         return new QueryCatalog(updated, Orphans);
     }
 
-    public static QueryCatalog? Read(PageCache cache, FormatDescriptor d, CatalogSnapshot catalog, ulong pageCount, out string? failure)
+    public static QueryCatalog? Read(PageCache cache, FormatDescriptor d, CatalogSnapshot catalog, ulong pageCount, out string? failure, PrivateOverlay? overlay = null)
     {
         CatalogRules rules = d.Catalog;
-        IReadOnlyList<SystemRow>? rows = SystemTables.Read(cache, d, catalog, pageCount, rules.QueryTableName, rules.QueryFields, out failure);
+        IReadOnlyList<SystemRow>? rows = SystemTables.Read(cache, d, catalog, pageCount, rules.QueryTableName, rules.QueryFields, out failure, overlay);
         if (rows is null)
         {
             return null;

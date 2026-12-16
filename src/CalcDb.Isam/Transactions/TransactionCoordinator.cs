@@ -34,6 +34,19 @@ public readonly record struct ResolutionOutcome(MutationError? Error = null, Mut
 }
 
 /// <summary>
+/// Typed refusal exception thrown by the legacy parameterless <see cref="TransactionCoordinator.BeginTrans()"/>
+/// overload when flushing pending deferred close catalog edits fails with an unrecorded <see cref="MutationOpen"/>
+/// refusal (BUG-CRB-037). Callers that handle <see cref="MutationOpen"/> directly should use
+/// <see cref="TransactionCoordinator.BeginTrans(out MutationOpen, out string?)"/>.
+/// </summary>
+public sealed class BeginTransRefusalException(MutationOpen open, string detail) : Exception(detail)
+{
+    public MutationOpen Open { get; } = open;
+
+    public string Detail { get; } = detail;
+}
+
+/// <summary>
 /// An Update's acceptance by the Workspace: whether the change joined the change set, and the error or named case. An
 /// accepted automatic operation whose publication did not happen carries <see cref="MutationOpen.Publication"/>.
 /// </summary>
@@ -1344,6 +1357,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <summary>Clear buffered deferred close edits on <paramref name="cache"/> once folded into a published commit.</summary>
     public void ClearDeferredCloseEdits(PageCache cache) => _deferredCloseEdits.Remove(cache);
 
+    /// <summary>
+    /// True when <paramref name="cache"/> holds a buffered deferred close <see cref="WholePage"/> edit (for example
+    /// from <c>SchemaWriter.RenameIndex</c> or <c>SchemaWriter.SetFieldOrdinalPosition</c>), which would overwrite
+    /// subsequent TableDef counter or schema mutations if replayed later at Close (BUG-CRB-037).
+    /// </summary>
+    public bool HasPendingDeferredWholePageEdit(PageCache cache) =>
+        _deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? list)
+        && list.Any(static e => e.Delta is WholePage);
+
+    private static string PendingDeferredWholePageDetail(string operation) =>
+        $"NotModelled.PendingDeferredTableDefCloseEdit: {operation} while deferred TableDef WholePage Close edits (RenameIndex/SetFieldOrdinalPosition) are pending is not recorded (BUG-CRB-037)";
+
     /// <summary>Rolled-back pages from an earlier failed <c>Relations.Append</c> awaiting page-1 free on the next op or Close.</summary>
     public IReadOnlyList<uint> PendingRolledBackPages(PageCache cache) =>
         _pendingRolledBackPages.TryGetValue(cache, out List<uint>? pages) ? [.. pages] : [];
@@ -2039,6 +2064,27 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <summary>BeginTrans (II-08 §1: a level with no mutation reserves one frame entry and copies nothing).</summary>
     public MutationError? BeginTrans()
     {
+        MutationError? error = BeginTrans(out MutationOpen open, out string? detail);
+        if (error is not null)
+        {
+            return error;
+        }
+        if (open != MutationOpen.None)
+        {
+            throw new BeginTransRefusalException(open, detail ?? "Deferred close catalog edits could not be published before BeginTrans.");
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// BeginTrans (II-08 §1: a level with no mutation reserves one frame entry and copies nothing), surfacing
+    /// any unrecorded refusal (<paramref name="open"/>, <paramref name="detail"/>) when flushing pending deferred
+    /// close catalog edits before entering depth 1 instead of throwing (BUG-CRB-037).
+    /// </summary>
+    public MutationError? BeginTrans(out MutationOpen open, out string? detail)
+    {
+        open = MutationOpen.None;
+        detail = null;
         if (_statement is not null && _statementChanges > 0)
         {
             // The level would share the statement's overlay scope, and its Rollback would discard the statement's rows.
@@ -2048,52 +2094,71 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return new MutationError(MutationError.TooManyTransactions, MutationErrorSource.Workspace);
         }
-        if (_frames.Count == 0 && Publisher is not null && _deferredCloseEdits.Count > 0)
+        if (_frames.Count == 0 && _deferredCloseEdits.Count > 0)
         {
-            // r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb: queued deferred close edits
-            // (e.g. Field.OrdinalPosition put at depth 0) publish immediately when BeginTrans starts.
-            List<PageCache> catalogCaches = [];
-            foreach ((PageCache cache, List<PageEdit> closeEdits) in _deferredCloseEdits)
+            if (_statement is not null
+                && _deferredCloseEdits.Values.Any(static list => list.Any(static e => e.Delta is WholePage or DataPageReplaceRowDelta)))
             {
-                if (closeEdits.Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
-                {
-                    catalogCaches.Add(cache);
-                }
+                open = MutationOpen.Publication;
+                detail = PendingDeferredWholePageDetail("a statement transaction");
+                return null;
             }
-            foreach (PageCache cache in catalogCaches)
+            if (Publisher is not null)
             {
-                List<PageEdit> closeEdits = _deferredCloseEdits[cache];
-                List<PageEdit> flushEdits = [.. closeEdits.Where(e => e.Delta is WholePage or DataPageReplaceRowDelta)];
-                List<LockResource> closeFootprint = [];
-                HashSet<ulong> lockedPages = [];
-                foreach (PageEdit edit in flushEdits)
+                // r-q59-ready-gate/ordinalposition-neighbors-accdb-mdb: queued deferred close edits
+                // (e.g. Field.OrdinalPosition put at depth 0) publish immediately when BeginTrans starts.
+                List<PageCache> catalogCaches = [];
+                foreach ((PageCache cache, List<PageEdit> closeEdits) in _deferredCloseEdits)
                 {
-                    if (lockedPages.Add(edit.Page))
+                    if (closeEdits.Any(e => e.Delta is WholePage or DataPageReplaceRowDelta))
                     {
-                        closeFootprint.Add(new LockResource(edit.Page, LockPurpose.TableDef));
+                        catalogCaches.Add(cache);
                     }
                 }
-                (MutationOpen flushOpen, string? flushDetail) = PublishNonTransactional(
-                    cache,
-                    flushEdits,
-                    [.. closeFootprint],
-                    CommitMode.Immediate,
-                    MutationErrorSource.Workspace,
-                    out MutationError? flushError,
-                    allowDuringRollbackExtent: true);
-                if (flushError is { } flushRefused)
+                if (catalogCaches.Count > 1)
                 {
-                    return flushRefused;
+                    open = MutationOpen.Publication;
+                    detail = "NotModelled.MultiFileDeferredCloseFlush: BeginTrans flushing pending deferred close catalog edits across multiple files is not recorded (BUG-CRB-037)";
+                    return null;
                 }
-                if (flushOpen != MutationOpen.None)
+                foreach (PageCache cache in catalogCaches)
                 {
-                    throw new InvalidOperationException(flushDetail ?? "Deferred close catalog edits could not be published before BeginTrans.");
-                }
-                closeEdits.RemoveAll(e => e.Delta is WholePage or DataPageReplaceRowDelta);
-                if (closeEdits.Count == 0)
-                {
-                    _deferredCloseEdits.Remove(cache);
-                    _splitDeferredCloseEdits.Remove(cache);
+                    List<PageEdit> closeEdits = _deferredCloseEdits[cache];
+                    List<PageEdit> flushEdits = [.. closeEdits.Where(e => e.Delta is WholePage or DataPageReplaceRowDelta)];
+                    List<LockResource> closeFootprint = [];
+                    HashSet<ulong> lockedPages = [];
+                    foreach (PageEdit edit in flushEdits)
+                    {
+                        if (lockedPages.Add(edit.Page))
+                        {
+                            closeFootprint.Add(new LockResource(edit.Page, LockPurpose.TableDef));
+                        }
+                    }
+                    (MutationOpen flushOpen, string? flushDetail) = PublishNonTransactional(
+                        cache,
+                        flushEdits,
+                        [.. closeFootprint],
+                        CommitMode.Immediate,
+                        MutationErrorSource.Workspace,
+                        out MutationError? flushError,
+                        allowDuringRollbackExtent: true,
+                        allowPendingDeferredWholePage: true);
+                    if (flushError is { } flushRefused)
+                    {
+                        return flushRefused;
+                    }
+                    if (flushOpen != MutationOpen.None)
+                    {
+                        open = flushOpen;
+                        detail = flushDetail ?? "Deferred close catalog edits could not be published before BeginTrans.";
+                        return null;
+                    }
+                    closeEdits.RemoveAll(e => e.Delta is WholePage or DataPageReplaceRowDelta);
+                    if (closeEdits.Count == 0)
+                    {
+                        _deferredCloseEdits.Remove(cache);
+                        _splitDeferredCloseEdits.Remove(cache);
+                    }
                 }
             }
         }
@@ -2676,7 +2741,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool allowDuringRollbackExtent = false,
         bool allowPendingDeferredCatalogCommit = false,
         bool allowBesideParticipants = false,
-        bool useTransientOverlay = false)
+        bool useTransientOverlay = false,
+        bool allowPendingDeferredWholePage = false)
     {
         error = null;
         if (Publisher is not { } publisher)
@@ -2690,6 +2756,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (!allowDuringRollbackExtent && _jet4MdbRollbackPending.Contains(cache))
         {
             return (MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
+        }
+        if (!allowPendingDeferredWholePage && HasPendingDeferredWholePageEdit(cache))
+        {
+            return (MutationOpen.Publication, PendingDeferredWholePageDetail("a non-transactional write"));
         }
         if (!allowPendingDeferredCatalogCommit && _deferredCatalogCommit.TryGetValue(cache, out DeferredCatalogCommit? pendingDeferred))
         {
@@ -6628,6 +6698,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     return new AcceptOutcome(false, null, MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
                 }
+                if (HasPendingDeferredWholePageEdit(physical.File))
+                {
+                    return new AcceptOutcome(false, null, MutationOpen.Publication, PendingDeferredWholePageDetail("a data write"));
+                }
                 if (TouchesGlobalMapPage(physical.Edits) && physical.File.HasPendingRollbackExtent)
                 {
                     return new AcceptOutcome(
@@ -6940,6 +7014,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_jet4MdbRollbackPending.Contains(file))
         {
             return new AcceptOutcome(false, null, MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
+        }
+        if (HasPendingDeferredWholePageEdit(file))
+        {
+            return new AcceptOutcome(false, null, MutationOpen.Publication, PendingDeferredWholePageDetail("a catalog write"));
         }
         if (_deferredCatalogCommit.TryGetValue(file, out DeferredCatalogCommit? pendingDeferred)
             && pendingDeferred.Kind != allowPendingDeferredKind)
@@ -7297,7 +7375,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     CommitMode.Immediate,
                     MutationErrorSource.Workspace,
                     out MutationError? countError,
-                    allowDuringRollbackExtent: true);
+                    allowDuringRollbackExtent: true,
+                    allowPendingDeferredWholePage: true);
                 if (countError is { } countRefused)
                 {
                     return (MutationOpen.Publication, $"the closing catalog-count commit: {countRefused.Describe()}");
@@ -7336,7 +7415,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             CommitMode.Immediate,
             MutationErrorSource.Workspace,
             out MutationError? error,
-            allowDuringRollbackExtent: true);
+            allowDuringRollbackExtent: true,
+            allowPendingDeferredWholePage: true);
         if (open == MutationOpen.None && error is null && hadExtraCloseCommit)
         {
             (open, detail) = PublishNonTransactional(
@@ -7346,7 +7426,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 CommitMode.Immediate,
                 MutationErrorSource.Workspace,
                 out error,
-                allowDuringRollbackExtent: true);
+                allowDuringRollbackExtent: true,
+                allowPendingDeferredWholePage: true);
         }
         if (open == MutationOpen.None && error is null)
         {
