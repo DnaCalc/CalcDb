@@ -737,6 +737,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Release(ref _stack[0]);
             _holdsResult = false;
         }
+        bool enableReplayProtection = explicitInputOccurrence.HasValue;
         long inputOccurrence = explicitInputOccurrence ?? (_hostContext?.OperationScope ?? _defaultOperationScope)?.AllocateInputOccurrence() ?? ++_inputOccurrenceCounter;
         int nestedHostCallOrdinal = 0;
         int sp = 0;
@@ -1100,7 +1101,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             inputOccurrence,
                             nestedHostCallOrdinal++,
                             use: _active.Use,
-                            enableOccurrenceReplayProtection: true);
+                            enableOccurrenceReplayProtection: enableReplayProtection);
 
                         for (int i = first; i < sp; i++)
                         {
@@ -2610,6 +2611,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 _hostFunctions[i].Dispose();
             }
+            _defaultOperationScope?.Dispose();
         }
         else if (_holdsResult)
         {

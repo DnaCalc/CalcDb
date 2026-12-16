@@ -352,265 +352,400 @@ public sealed unsafe partial class ComDispatchInvokerOwner : IHostInvokerOwner
         {
             NativeVariant* rgvarg = argCount == 0 ? null : (heapRgvarg != null ? heapRgvarg : stackPtr);
 
-        NativeVariant* byRefBlock = null;
-        var byRefCells = new List<(int CellIndex, CallFrameArgument Arg, ByRefAliasCell? AliasCell)>();
-        var aliasMap = new Dictionary<ByRefAliasCell, int>(ReferenceEqualityComparer.Instance);
-        int byRefCount = 0;
+            NativeVariant* byRefBlock = null;
+            int* heapNamedDispIds = null;
+            Span<int> stackNamedDispIds = argCount > 0 && argCount <= StackAllocArgLimit
+                ? stackalloc int[argCount]
+                : default;
+            var byRefCells = new List<(int CellIndex, CallFrameArgument Arg, ByRefAliasCell? AliasCell, bool IsByRefDecimal)>();
+            var aliasMap = new Dictionary<ByRefAliasCell, (int CellIndex, VarType ByRefVarType)>(ReferenceEqualityComparer.Instance);
+            int byRefCount = 0;
 
-        NativeVariant result = default;
-        OleAut.VariantInit(&result);
+            NativeVariant result = default;
+            OleAut.VariantInit(&result);
 
-        try
-        {
-            bool anyByRef = false;
-            for (int i = 0; i < argCount; i++)
+            fixed (int* stackNamedPtr = stackNamedDispIds)
             {
-                if (request.Arguments[i].IsByRef)
+                try
                 {
-                    anyByRef = true;
-                    break;
-                }
-            }
-
-            if (anyByRef)
-            {
-                byRefBlock = (NativeVariant*)NativeMemory.AllocZeroed((nuint)argCount, (nuint)sizeof(NativeVariant));
-                for (int i = 0; i < argCount; i++)
-                {
-                    OleAut.VariantInit(byRefBlock + i);
-                }
-            }
-
-            for (int i = 0; i < argCount; i++)
-            {
-                CallFrameArgument arg = request.Arguments[i];
-                int slot = arg.DispparamsIndex;
-                if ((uint)slot >= (uint)argCount)
-                {
-                    return HostInvokeOutcome.Failure(
-                        HResults.E_INVALIDARG,
-                        ExternalEntryState.NotEntered,
-                        mappedFailure: ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.InvalidDispparamsSlot",
-                            $"DispparamsIndex {slot} is outside [0, {argCount})."));
-                }
-
-                if (arg.IsByRef)
-                {
-                    int cellIndex;
-                    if (arg.AliasCell is { } aliasCell && aliasMap.TryGetValue(aliasCell, out int existingIndex))
+                    bool anyByRef = false;
+                    int namedArgCount = 0;
+                    bool allFullReversedPositional = true;
+                    for (int i = 0; i < argCount; i++)
                     {
-                        cellIndex = existingIndex;
+                        CallFrameArgument a = request.Arguments[i];
+                        if (a.IsByRef)
+                        {
+                            anyByRef = true;
+                        }
+                        if (a.IsNamed)
+                        {
+                            namedArgCount++;
+                        }
+                        if (a.DispparamsIndex != argCount - 1 - a.LogicalIndex
+                            || (a.IsNamed && a.NamedDispid != a.LogicalIndex))
+                        {
+                            allFullReversedPositional = false;
+                        }
                     }
-                    else
+
+                    if (anyByRef)
                     {
-                        cellIndex = byRefCount++;
-                        NativeVariant* cell = byRefBlock + cellIndex;
-                        NativeVariant borrowed = arg.ReadBorrowedVariant();
-                        int copyHr = OleAut.VariantCopy(cell, &borrowed);
-                        if (copyHr < 0)
+                        byRefBlock = (NativeVariant*)NativeMemory.AllocZeroed((nuint)argCount, (nuint)sizeof(NativeVariant));
+                        for (int i = 0; i < argCount; i++)
+                        {
+                            OleAut.VariantInit(byRefBlock + i);
+                        }
+                    }
+
+                    bool isPropertyPut = Metadata.InvokeKind is InvokeKind.PropertyPut or InvokeKind.PropertyPutRef;
+                    bool useExplicitNamedDispIds = namedArgCount > 0 && (!allFullReversedPositional || isPropertyPut);
+                    int* rgdispidNamedArgs = null;
+                    uint dispParamsNamedCount = 0;
+
+                    if (useExplicitNamedDispIds)
+                    {
+                        if (isPropertyPut)
                         {
                             return HostInvokeOutcome.Failure(
-                                copyHr,
+                                HResults.E_INVALIDARG,
                                 ExternalEntryState.NotEntered,
                                 mappedFailure: ExpressionFailure.Open(
                                     ExpressionPhase.Evaluate,
-                                    "NotModelled.ByRefCellCopy",
-                                    $"VariantCopy for ByRef argument '{arg.ParameterName}' failed with {OleAut.Hr(copyHr)}."));
+                                    "NotModelled.NamedHostArguments",
+                                    $"Property-put invocation '{Metadata.MemberName}' with additional named arguments is not modelled."));
                         }
 
-                        if (arg.AliasCell is { } ac)
+                        if (namedArgCount > StackAllocArgLimit)
                         {
-                            aliasMap[ac] = cellIndex;
+                            heapNamedDispIds = (int*)NativeMemory.AllocZeroed((nuint)namedArgCount, (nuint)sizeof(int));
                         }
-                        byRefCells.Add((cellIndex, arg, arg.AliasCell));
+                        rgdispidNamedArgs = heapNamedDispIds != null ? heapNamedDispIds : stackNamedPtr;
+                        dispParamsNamedCount = (uint)namedArgCount;
                     }
 
-                    NativeVariant* targetCell = byRefBlock + cellIndex;
-                    VarType declared = arg.Contract.DeclaredType;
-                    if (declared == VarType.Variant || (VarType)targetCell->Vt != declared)
+                    bool[]? seenSlots = argCount > 0 ? new bool[argCount] : null;
+
+                    for (int i = 0; i < argCount; i++)
                     {
-                        rgvarg[slot].Vt = (ushort)(VarType.Variant | VarType.ByRef);
-                        rgvarg[slot].Pointer = (nint)targetCell;
+                        CallFrameArgument arg = request.Arguments[i];
+                        int slot = arg.DispparamsIndex;
+                        if ((uint)slot >= (uint)argCount || seenSlots![slot])
+                        {
+                            return HostInvokeOutcome.Failure(
+                                HResults.E_INVALIDARG,
+                                ExternalEntryState.NotEntered,
+                                mappedFailure: ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.InvalidDispparamsSlot",
+                                    $"DispparamsIndex {slot} is invalid or duplicated for argCount {argCount}."));
+                        }
+                        seenSlots[slot] = true;
+
+                        if (useExplicitNamedDispIds && arg.IsNamed)
+                        {
+                            if (arg.NamedDispid is not { } dispid || slot >= namedArgCount)
+                            {
+                                return HostInvokeOutcome.Failure(
+                                    HResults.E_INVALIDARG,
+                                    ExternalEntryState.NotEntered,
+                                    mappedFailure: ExpressionFailure.Open(
+                                        ExpressionPhase.Evaluate,
+                                        "NotModelled.NamedHostArguments",
+                                        $"Named argument '{arg.ParameterName}' (slot {slot}, dispid {arg.NamedDispid}) must occupy a leading DISPPARAMS slot [0, {namedArgCount}) with an explicit DISPID."));
+                            }
+                            rgdispidNamedArgs[slot] = dispid;
+                        }
+
+                        if (arg.IsByRef)
+                        {
+                            VarType declared = arg.Contract.DeclaredType;
+                            int cellIndex;
+                            VarType byRefKind;
+                            if (arg.AliasCell is { } aliasCell && aliasMap.TryGetValue(aliasCell, out (int ExistingIndex, VarType ExistingByRefType) existing))
+                            {
+                                cellIndex = existing.ExistingIndex;
+                                NativeVariant* existingCell = byRefBlock + cellIndex;
+                                if (declared == VarType.Variant)
+                                {
+                                    byRefKind = VarType.Variant;
+                                }
+                                else if (aliasCell.DeclaredType != declared || (VarType)existingCell->Vt != declared)
+                                {
+                                    return HostInvokeOutcome.Failure(
+                                        HResults.DISP_E_TYPEMISMATCH,
+                                        ExternalEntryState.NotEntered,
+                                        mappedFailure: ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.IncompatibleByRefAlias",
+                                            $"ByRef alias cell '{aliasCell.VariableIdentity}' (declared {aliasCell.DeclaredType}, cell {(VarType)existingCell->Vt}) cannot alias parameter '{arg.ParameterName}' (declared {declared})."));
+                                }
+                                else
+                                {
+                                    byRefKind = declared;
+                                }
+
+                                if (existing.ExistingByRefType != byRefKind)
+                                {
+                                    return HostInvokeOutcome.Failure(
+                                        HResults.DISP_E_TYPEMISMATCH,
+                                        ExternalEntryState.NotEntered,
+                                        mappedFailure: ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.IncompatibleByRefAlias",
+                                            $"ByRef alias cell '{aliasCell.VariableIdentity}' cannot mix VT_BYREF representations ({existing.ExistingByRefType} vs {byRefKind}) on the same VARIANT cell."));
+                                }
+                            }
+                            else
+                            {
+                                if (arg.AliasCell is { } checkAlias
+                                    && (checkAlias.DeclaredType != declared
+                                        || (declared != VarType.Variant && checkAlias.CurrentValue.Type != declared)))
+                                {
+                                    return HostInvokeOutcome.Failure(
+                                        HResults.DISP_E_TYPEMISMATCH,
+                                        ExternalEntryState.NotEntered,
+                                        mappedFailure: ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.IncompatibleByRefAlias",
+                                            $"ByRef alias cell '{checkAlias.VariableIdentity}' (declared {checkAlias.DeclaredType}, runtime {checkAlias.CurrentValue.Type}) is incompatible with parameter '{arg.ParameterName}' (declared {declared})."));
+                                }
+
+                                cellIndex = byRefCount++;
+                                NativeVariant* cell = byRefBlock + cellIndex;
+                                NativeVariant borrowed = arg.ReadBorrowedVariant();
+                                int copyHr = OleAut.VariantCopy(cell, &borrowed);
+                                if (copyHr < 0)
+                                {
+                                    return HostInvokeOutcome.Failure(
+                                        copyHr,
+                                        ExternalEntryState.NotEntered,
+                                        mappedFailure: ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.ByRefCellCopy",
+                                            $"VariantCopy for ByRef argument '{arg.ParameterName}' failed with {OleAut.Hr(copyHr)}."));
+                                }
+
+                                if (declared == VarType.Variant || (arg.AliasCell is null && (VarType)cell->Vt != declared))
+                                {
+                                    byRefKind = VarType.Variant;
+                                }
+                                else if ((VarType)cell->Vt != declared)
+                                {
+                                    return HostInvokeOutcome.Failure(
+                                        HResults.DISP_E_TYPEMISMATCH,
+                                        ExternalEntryState.NotEntered,
+                                        mappedFailure: ExpressionFailure.Open(
+                                            ExpressionPhase.Evaluate,
+                                            "NotModelled.IncompatibleByRefAlias",
+                                            $"ByRef cell for '{arg.ParameterName}' holds {(VarType)cell->Vt} instead of declared {declared}."));
+                                }
+                                else
+                                {
+                                    byRefKind = declared;
+                                }
+
+                                if (arg.AliasCell is { } ac)
+                                {
+                                    aliasMap[ac] = (cellIndex, byRefKind);
+                                }
+                                byRefCells.Add((cellIndex, arg, arg.AliasCell, byRefKind == VarType.Decimal));
+                            }
+
+                            NativeVariant* targetCell = byRefBlock + cellIndex;
+                            if (byRefKind == VarType.Variant)
+                            {
+                                rgvarg[slot].Vt = (ushort)(VarType.Variant | VarType.ByRef);
+                                rgvarg[slot].Pointer = (nint)targetCell;
+                            }
+                            else if (byRefKind == VarType.Decimal)
+                            {
+                                rgvarg[slot].Vt = (ushort)(VarType.Decimal | VarType.ByRef);
+                                rgvarg[slot].Pointer = (nint)targetCell;
+                            }
+                            else
+                            {
+                                rgvarg[slot].Vt = (ushort)(byRefKind | VarType.ByRef);
+                                rgvarg[slot].Pointer = (nint)(&targetCell->Int64);
+                            }
+                        }
+                        else
+                        {
+                            rgvarg[slot] = arg.ReadBorrowedVariant();
+                        }
                     }
-                    else if (declared == VarType.Decimal)
+
+                    int namedPropertyPutDispid = DispidPropertyPut;
+                    var dispParams = new DispParams
                     {
-                        rgvarg[slot].Vt = (ushort)(VarType.Decimal | VarType.ByRef);
-                        rgvarg[slot].Pointer = (nint)targetCell;
+                        Args = (nint)rgvarg,
+                        ArgCount = (uint)argCount,
+                        NamedArgs = useExplicitNamedDispIds ? (nint)rgdispidNamedArgs : 0,
+                        NamedArgCount = dispParamsNamedCount,
+                    };
+
+                    if (isPropertyPut && argCount > 0)
+                    {
+                        dispParams.NamedArgs = (nint)(&namedPropertyPutDispid);
+                        dispParams.NamedArgCount = 1;
+                    }
+
+                    ushort invokeFlags = Metadata.InvokeKind switch
+                    {
+                        InvokeKind.Method => 1,
+                        InvokeKind.PropertyGet => 2,
+                        InvokeKind.PropertyPut => 4,
+                        InvokeKind.PropertyPutRef => 8,
+                        _ => 1,
+                    };
+
+                    // Clear stale TLS IErrorInfo before calling IDispatch::Invoke so GetErrorInfo captures only this call.
+                    ClearThreadErrorInfo();
+
+                    Guid riidNull = Guid.Empty;
+                    ExcepInfo excepInfo = default;
+                    uint puArgErr = uint.MaxValue;
+
+                    int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(
+                        dispatch,
+                        Metadata.DispId,
+                        &riidNull,
+                        request.Lcid,
+                        invokeFlags,
+                        &dispParams,
+                        &result,
+                        &excepInfo,
+                        &puArgErr);
+
+                    if (hr < 0)
+                    {
+                        // Capture TLS IErrorInfo and deferred EXCEPINFO immediately before any cleanup COM calls (T-EXPR-60).
+                        string? errorInfoDescription = CaptureErrorInfoDescription();
+                        HostExceptionInfo? capturedExcep = CaptureAndFreeExcepInfo(
+                            ref excepInfo,
+                            hr,
+                            errorInfoDescription,
+                            request.Attempt.OperationScope);
+
+                        int? argErrIndex = null;
+                        bool argErrIsDispparams = false;
+                        if ((uint)puArgErr < (uint)argCount
+                            && hr is HResults.DISP_E_TYPEMISMATCH
+                                or HResults.DISP_E_PARAMNOTFOUND
+                                or HResults.DISP_E_OVERFLOW
+                                or unchecked((int)0x80020008) // DISP_E_BADVARTYPE
+                                or HResults.DISP_E_EXCEPTION)
+                        {
+                            argErrIndex = (int)puArgErr;
+                            argErrIsDispparams = true;
+                        }
+
+                        ExternalEntryState entryState = ClassifyFailureEntryState(hr);
+                        int? errorNumber = hr switch
+                        {
+                            HResults.DISP_E_TYPEMISMATCH => request.Route == HostExpressionRoute.AccessApplicationEval ? 13 : AceError.TypeMismatch,
+                            HResults.DISP_E_OVERFLOW => AceError.Overflow,
+                            _ => null,
+                        };
+
+                        return HostInvokeOutcome.Failure(
+                            hResult: hr,
+                            entryState: entryState,
+                            errorNumber: errorNumber,
+                            exceptionInfo: capturedExcep,
+                            argumentErrorIndex: argErrIndex,
+                            argumentIndexIsReversedDispparams: argErrIsDispparams);
+                    }
+
+                    // Snapshot return value (and indirect VT_BYREF referents) before clearing ByRef scratch cells.
+                    OwnedVariant ownedResult;
+                    if (result.Vt == (ushort)VarType.Empty)
+                    {
+                        ownedResult = OwnedVariant.Empty();
+                    }
+                    else if (VarTypes.IsByRef((VarType)result.Vt))
+                    {
+                        NativeVariant indirect = default;
+                        OleAut.VariantInit(&indirect);
+                        int copyIndHr = OleAut.VariantCopyInd(&indirect, &result);
+                        if (copyIndHr < 0)
+                        {
+                            return HostInvokeOutcome.Failure(
+                                copyIndHr,
+                                ExternalEntryState.Entered,
+                                mappedFailure: ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.ByRefReturnSnapshot",
+                                    $"VariantCopyInd failed with {OleAut.Hr(copyIndHr)}."));
+                        }
+                        ownedResult = OwnedVariant.Adopt(indirect);
                     }
                     else
                     {
-                        rgvarg[slot].Vt = (ushort)(declared | VarType.ByRef);
-                        rgvarg[slot].Pointer = (nint)(&targetCell->Int64);
+                        ownedResult = OwnedVariant.Adopt(result);
+                        result = default; // ownership transferred to ownedResult
+                    }
+
+                    // Write back mutated ByRef cells (temporary and deduplicated shared alias groups) in order.
+                    for (int i = 0; i < byRefCells.Count; i++)
+                    {
+                        (int cellIndex, CallFrameArgument arg, _, bool isByRefDecimal) = byRefCells[i];
+                        if (request.Attempt.OperationScope.RevalidateContinuation(request.Attempt.ContinuationDependencySnapshot) == ContinuationValidity.SemanticOwnerInvalid)
+                        {
+                            break;
+                        }
+
+                        NativeVariant* cell = byRefBlock + cellIndex;
+                        if (isByRefDecimal)
+                        {
+                            // COM callees write a standard DECIMAL with wReserved = 0 at offset 0 (overlaying VARIANT.vt).
+                            cell->Vt = (ushort)VarType.Decimal;
+                        }
+                        CaptureResult captured = ValueCapture.Capture(cell, new CaptureContract { DereferenceByRef = false }, AllocationBudget.Unbounded());
+                        if (!captured.Succeeded || captured.Value is null)
+                        {
+                            ownedResult.Dispose();
+                            return HostInvokeOutcome.Failure(
+                                HResults.E_UNEXPECTED,
+                                ExternalEntryState.Entered,
+                                mappedFailure: ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.ByRefWritebackCapture",
+                                    captured.Failure?.Detail ?? $"Failed to capture ByRef writeback for '{arg.ParameterName}'."));
+                        }
+
+                        arg.WriteBack(captured.Value);
+                    }
+
+                    return HostInvokeOutcome.Success(ownedResult, returnedByRefReferentRequiresSnapshot: false);
+                }
+                finally
+                {
+                    if (result.Vt != 0)
+                    {
+                        _ = OleAut.VariantClear(&result);
+                    }
+
+                    if (byRefBlock is not null)
+                    {
+                        for (int i = 0; i < byRefCount; i++)
+                        {
+                            _ = OleAut.VariantClear(byRefBlock + i);
+                        }
+                        NativeMemory.Free(byRefBlock);
+                    }
+
+                    if (heapNamedDispIds is not null)
+                    {
+                        NativeMemory.Free(heapNamedDispIds);
+                    }
+
+                    if (heapRgvarg is not null)
+                    {
+                        NativeMemory.Free(heapRgvarg);
                     }
                 }
-                else
-                {
-                    rgvarg[slot] = arg.ReadBorrowedVariant();
-                }
             }
-
-            int namedPropertyPutDispid = DispidPropertyPut;
-            var dispParams = new DispParams
-            {
-                Args = (nint)rgvarg,
-                ArgCount = (uint)argCount,
-                NamedArgs = 0,
-                NamedArgCount = 0,
-            };
-
-            if (Metadata.InvokeKind is InvokeKind.PropertyPut or InvokeKind.PropertyPutRef && argCount > 0)
-            {
-                dispParams.NamedArgs = (nint)(&namedPropertyPutDispid);
-                dispParams.NamedArgCount = 1;
-            }
-
-            ushort invokeFlags = Metadata.InvokeKind switch
-            {
-                InvokeKind.Method => 1,
-                InvokeKind.PropertyGet => 2,
-                InvokeKind.PropertyPut => 4,
-                InvokeKind.PropertyPutRef => 8,
-                _ => 1,
-            };
-
-            // Clear stale TLS IErrorInfo before calling IDispatch::Invoke so GetErrorInfo captures only this call.
-            ClearThreadErrorInfo();
-
-            Guid riidNull = Guid.Empty;
-            ExcepInfo excepInfo = default;
-            uint puArgErr = uint.MaxValue;
-
-            int hr = ((delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6])(
-                dispatch,
-                Metadata.DispId,
-                &riidNull,
-                request.Lcid,
-                invokeFlags,
-                &dispParams,
-                &result,
-                &excepInfo,
-                &puArgErr);
-
-            if (hr < 0)
-            {
-                // Capture TLS IErrorInfo and deferred EXCEPINFO immediately before any cleanup COM calls (T-EXPR-60).
-                string? errorInfoDescription = CaptureErrorInfoDescription();
-                HostExceptionInfo? capturedExcep = CaptureAndFreeExcepInfo(
-                    ref excepInfo,
-                    hr,
-                    errorInfoDescription,
-                    request.Attempt.OperationScope);
-
-                int? argErrIndex = null;
-                bool argErrIsDispparams = false;
-                if ((uint)puArgErr < (uint)argCount
-                    && hr is HResults.DISP_E_TYPEMISMATCH
-                        or HResults.DISP_E_PARAMNOTFOUND
-                        or HResults.DISP_E_OVERFLOW
-                        or unchecked((int)0x80020008) // DISP_E_BADVARTYPE
-                        or HResults.DISP_E_EXCEPTION)
-                {
-                    argErrIndex = (int)puArgErr;
-                    argErrIsDispparams = true;
-                }
-
-                ExternalEntryState entryState = ClassifyFailureEntryState(hr);
-                int? errorNumber = hr switch
-                {
-                    HResults.DISP_E_TYPEMISMATCH => request.Route == HostExpressionRoute.AccessApplicationEval ? 13 : AceError.TypeMismatch,
-                    HResults.DISP_E_OVERFLOW => AceError.Overflow,
-                    _ => null,
-                };
-
-                return HostInvokeOutcome.Failure(
-                    hResult: hr,
-                    entryState: entryState,
-                    errorNumber: errorNumber,
-                    exceptionInfo: capturedExcep,
-                    argumentErrorIndex: argErrIndex,
-                    argumentIndexIsReversedDispparams: argErrIsDispparams);
-            }
-
-            // Snapshot return value (and indirect VT_BYREF referents) before clearing ByRef scratch cells.
-            OwnedVariant ownedResult;
-            if (result.Vt == (ushort)VarType.Empty)
-            {
-                ownedResult = OwnedVariant.Empty();
-            }
-            else if (VarTypes.IsByRef((VarType)result.Vt))
-            {
-                NativeVariant indirect = default;
-                OleAut.VariantInit(&indirect);
-                int copyIndHr = OleAut.VariantCopyInd(&indirect, &result);
-                if (copyIndHr < 0)
-                {
-                    return HostInvokeOutcome.Failure(
-                        copyIndHr,
-                        ExternalEntryState.Entered,
-                        mappedFailure: ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.ByRefReturnSnapshot",
-                            $"VariantCopyInd failed with {OleAut.Hr(copyIndHr)}."));
-                }
-                ownedResult = OwnedVariant.Adopt(indirect);
-            }
-            else
-            {
-                ownedResult = OwnedVariant.Adopt(result);
-                result = default; // ownership transferred to ownedResult
-            }
-
-            // Write back mutated ByRef cells (temporary and deduplicated shared alias groups) in order.
-            for (int i = 0; i < byRefCells.Count; i++)
-            {
-                (int cellIndex, CallFrameArgument arg, _) = byRefCells[i];
-                if (request.Attempt.OperationScope.RevalidateContinuation(request.Attempt.ContinuationDependencySnapshot) == ContinuationValidity.SemanticOwnerInvalid)
-                {
-                    break;
-                }
-
-                NativeVariant* cell = byRefBlock + cellIndex;
-                CaptureResult captured = ValueCapture.Capture(cell, new CaptureContract { DereferenceByRef = false }, AllocationBudget.Unbounded());
-                if (!captured.Succeeded || captured.Value is null)
-                {
-                    ownedResult.Dispose();
-                    return HostInvokeOutcome.Failure(
-                        HResults.E_UNEXPECTED,
-                        ExternalEntryState.Entered,
-                        mappedFailure: ExpressionFailure.Open(
-                            ExpressionPhase.Evaluate,
-                            "NotModelled.ByRefWritebackCapture",
-                            captured.Failure?.Detail ?? $"Failed to capture ByRef writeback for '{arg.ParameterName}'."));
-                }
-
-                arg.WriteBack(captured.Value);
-            }
-
-            return HostInvokeOutcome.Success(ownedResult, returnedByRefReferentRequiresSnapshot: false);
-        }
-        finally
-        {
-            if (result.Vt != 0)
-            {
-                _ = OleAut.VariantClear(&result);
-            }
-
-            if (byRefBlock is not null)
-            {
-                for (int i = 0; i < byRefCount; i++)
-                {
-                    _ = OleAut.VariantClear(byRefBlock + i);
-                }
-                NativeMemory.Free(byRefBlock);
-            }
-
-            if (heapRgvarg is not null)
-            {
-                NativeMemory.Free(heapRgvarg);
-            }
-        }
         }
     }
 
@@ -1447,7 +1582,14 @@ public sealed class ComHostExtensionSession : IDisposable
             }
             finally
             {
-                Registry.Dispose();
+                try
+                {
+                    OperationScope.Dispose();
+                }
+                finally
+                {
+                    Registry.Dispose();
+                }
             }
         }
     }

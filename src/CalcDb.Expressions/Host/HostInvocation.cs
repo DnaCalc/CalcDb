@@ -100,7 +100,9 @@ public sealed unsafe class CallFrameArgument : IDisposable
         OwnedVariant? ownedValue,
         ByRefAliasCell? aliasCell,
         CaptureBranch? captureBranch,
-        bool wasCoerced)
+        bool wasCoerced,
+        bool isNamed = false,
+        int? namedDispid = null)
     {
         LogicalIndex = logicalIndex;
         DispparamsIndex = dispparamsIndex;
@@ -112,7 +114,36 @@ public sealed unsafe class CallFrameArgument : IDisposable
         AliasCell = aliasCell;
         CaptureBranch = captureBranch;
         WasCoerced = wasCoerced;
+        IsNamed = isNamed;
+        NamedDispid = namedDispid;
     }
+
+    public static CallFrameArgument Create(
+        int logicalIndex,
+        int dispparamsIndex,
+        int expressionNodeId,
+        string parameterName,
+        ArgumentContract contract,
+        CallFrameArgumentKind kind,
+        OwnedVariant? ownedValue,
+        ByRefAliasCell? aliasCell,
+        CaptureBranch? captureBranch = null,
+        bool wasCoerced = false,
+        bool isNamed = false,
+        int? namedDispid = null) =>
+        new(
+            logicalIndex,
+            dispparamsIndex,
+            expressionNodeId,
+            parameterName,
+            contract,
+            kind,
+            ownedValue,
+            aliasCell,
+            captureBranch,
+            wasCoerced,
+            isNamed,
+            namedDispid);
 
     public int LogicalIndex { get; }
 
@@ -131,6 +162,10 @@ public sealed unsafe class CallFrameArgument : IDisposable
     public CaptureBranch? CaptureBranch { get; }
 
     public bool WasCoerced { get; }
+
+    public bool IsNamed { get; }
+
+    public int? NamedDispid { get; }
 
     public bool IsByRef => Kind is CallFrameArgumentKind.ByRefTemporary or CallFrameArgumentKind.ByRefAliasGroup;
 
@@ -425,9 +460,11 @@ public readonly struct HostCallInput
         new() { AliasCell = aliasCell, ExpressionNodeId = expressionNodeId };
 }
 
-internal sealed class AcceptedOccurrenceRecord(HostInvocationOutcome prototype)
+internal sealed class AcceptedOccurrenceRecord(HostInvocationOutcome prototype) : IDisposable
 {
     public HostInvocationOutcome Prototype { get; } = prototype;
+
+    public void Dispose() => Prototype.Dispose();
 }
 
 /// <summary>
@@ -435,7 +472,7 @@ internal sealed class AcceptedOccurrenceRecord(HostInvocationOutcome prototype)
 /// internal latch checks, queue-precedence ancestry, accepted occurrence receipts, and reentrant Close transitions
 /// (II-10 §§25–26, T-EXPR-56..59).
 /// </summary>
-public sealed class HostOperationScope
+public sealed class HostOperationScope : IDisposable
 {
     private readonly Lock _sync = new();
     private readonly List<InvocationAttempt> _activeAttempts = [];
@@ -443,6 +480,7 @@ public sealed class HostOperationScope
     private long _nextInvocationId = 1;
     private long _nextInputOccurrence = 1000;
     private int _internalLatchDepth;
+    private bool _disposed;
 
     public HostOperationScope(long operationIncarnation = 1)
     {
@@ -476,6 +514,17 @@ public sealed class HostOperationScope
     public bool HasWaitingExclusiveLockRequest { get; set; }
 
     public int InternalLatchDepth => Volatile.Read(ref _internalLatchDepth);
+
+    public int AcceptedOccurrenceCount
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _acceptedOccurrences.Count;
+            }
+        }
+    }
 
     public IReadOnlyList<InvocationAttempt> ActiveAttempts
     {
@@ -519,6 +568,7 @@ public sealed class HostOperationScope
 
     internal void UnregisterAttempt(InvocationAttempt attempt)
     {
+        AcceptedOccurrenceRecord[]? stale = null;
         lock (_sync)
         {
             _activeAttempts.Remove(attempt);
@@ -526,8 +576,14 @@ public sealed class HostOperationScope
             {
                 IsClosed = true;
                 SemanticGeneration++;
+                if (_acceptedOccurrences.Count > 0)
+                {
+                    stale = [.. _acceptedOccurrences.Values];
+                    _acceptedOccurrences.Clear();
+                }
             }
         }
+        DisposeOccurrenceRecords(stale);
     }
 
     public void AssertNoInternalLatchHeld(string boundary)
@@ -588,10 +644,59 @@ public sealed class HostOperationScope
 
     public void AdvanceOperationIncarnation()
     {
+        AcceptedOccurrenceRecord[]? stale = null;
         lock (_sync)
         {
             OperationIncarnation++;
             SemanticGeneration++;
+            if (_acceptedOccurrences.Count > 0)
+            {
+                stale = [.. _acceptedOccurrences.Values];
+                _acceptedOccurrences.Clear();
+            }
+        }
+        DisposeOccurrenceRecords(stale);
+    }
+
+    /// <summary>Deterministically release all retained accepted-occurrence <see cref="OwnedVariant"/> receipts outside internal locks.</summary>
+    public void ClearAcceptedOccurrences()
+    {
+        AcceptedOccurrenceRecord[]? stale = null;
+        lock (_sync)
+        {
+            if (_acceptedOccurrences.Count > 0)
+            {
+                stale = [.. _acceptedOccurrences.Values];
+                _acceptedOccurrences.Clear();
+            }
+        }
+        DisposeOccurrenceRecords(stale);
+    }
+
+    public void Dispose()
+    {
+        AcceptedOccurrenceRecord[]? stale = null;
+        lock (_sync)
+        {
+            _disposed = true;
+            if (_acceptedOccurrences.Count > 0)
+            {
+                stale = [.. _acceptedOccurrences.Values];
+                _acceptedOccurrences.Clear();
+            }
+        }
+        DisposeOccurrenceRecords(stale);
+    }
+
+    private static void DisposeOccurrenceRecords(AcceptedOccurrenceRecord[]? records)
+    {
+        if (records is null)
+        {
+            return;
+        }
+        for (int i = 0; i < records.Length; i++)
+        {
+            records[i].Dispose();
         }
     }
 
@@ -601,6 +706,8 @@ public sealed class HostOperationScope
     /// </summary>
     public CloseDisposition RequestClose()
     {
+        CloseDisposition result;
+        AcceptedOccurrenceRecord[]? stale = null;
         lock (_sync)
         {
             if (IsClosed)
@@ -621,8 +728,15 @@ public sealed class HostOperationScope
             IsClosed = true;
             CloseState = CloseDisposition.Immediate;
             SemanticGeneration++;
-            return CloseState;
+            if (_acceptedOccurrences.Count > 0)
+            {
+                stale = [.. _acceptedOccurrences.Values];
+                _acceptedOccurrences.Clear();
+            }
+            result = CloseState;
         }
+        DisposeOccurrenceRecords(stale);
+        return result;
     }
 
     /// <summary>
@@ -682,7 +796,7 @@ public sealed class HostOperationScope
     {
         lock (_sync)
         {
-            if (_acceptedOccurrences.TryGetValue(key, out AcceptedOccurrenceRecord? rec))
+            if (!_disposed && !IsClosed && _acceptedOccurrences.TryGetValue(key, out AcceptedOccurrenceRecord? rec))
             {
                 outcome = rec.Prototype.CloneAcceptedResult();
                 return true;
@@ -698,10 +812,24 @@ public sealed class HostOperationScope
         {
             return;
         }
+        AcceptedOccurrenceRecord? previous = null;
+        AcceptedOccurrenceRecord? discardedNew = null;
+        HostInvocationOutcome cloned = outcome.CloneAcceptedResult();
+        var next = new AcceptedOccurrenceRecord(cloned);
         lock (_sync)
         {
-            _acceptedOccurrences[key] = new AcceptedOccurrenceRecord(outcome.CloneAcceptedResult());
+            if (_disposed || IsClosed)
+            {
+                discardedNew = next;
+            }
+            else
+            {
+                _acceptedOccurrences.TryGetValue(key, out previous);
+                _acceptedOccurrences[key] = next;
+            }
         }
+        discardedNew?.Dispose();
+        previous?.Dispose();
     }
 }
 
@@ -979,11 +1107,16 @@ public static unsafe class HostInvocation
         bool enableOccurrenceReplayProtection = false,
         ExpressionUse use = ExpressionUse.Query,
         Func<InvocationAttempt, bool>? beforeInvokeHook = null,
-        Func<InvocationAttempt, OwnedVariant, WritebackReceipt>? writebackHandler = null)
+        Func<InvocationAttempt, OwnedVariant, WritebackReceipt>? writebackHandler = null,
+        Func<InvocationAttempt, CallFrameArgument, OwnedVariant, WritebackReceipt>? argumentWritebackHandler = null)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(policyPublisher);
         ArgumentNullException.ThrowIfNull(operationScope);
+        if (writebackHandler is not null && argumentWritebackHandler is not null)
+        {
+            throw new ArgumentException("Specify either writebackHandler or argumentWritebackHandler, not both.", nameof(argumentWritebackHandler));
+        }
 
         var occurrenceKey = new InvocationOccurrenceKey(
             operationScope.OperationIncarnation,
@@ -1341,7 +1474,7 @@ public static unsafe class HostInvocation
             attempt.ResultOwner = returnedValue;
 
             // Step-wise writeback / continuation revalidation (II-10 §§24–25).
-            if (writebackHandler is not null)
+            if (writebackHandler is not null || argumentWritebackHandler is not null)
             {
                 for (int i = 0; i < attempt.ArgumentCells.Count; i++)
                 {
@@ -1359,7 +1492,9 @@ public static unsafe class HostInvocation
                             invokeOutcome.EntryState,
                             continuationValidity: ContinuationValidity.SemanticOwnerInvalid);
                     }
-                    WritebackReceipt wb = writebackHandler(attempt, returnedValue);
+                    WritebackReceipt wb = argumentWritebackHandler is not null
+                        ? argumentWritebackHandler(attempt, arg, returnedValue)
+                        : writebackHandler!(attempt, returnedValue);
                     attempt.AddWritebackReceipt(wb);
                     if (!wb.Completed)
                     {
@@ -1488,9 +1623,20 @@ public static unsafe class HostInvocation
         {
             if (contract.Direction == ArgumentDirection.ByRef && contract.AliasPolicy == ArgumentAliasPolicy.PreserveByRefAlias)
             {
+                if (aliasCell.DeclaredType != contract.DeclaredType
+                    || (contract.DeclaredType != VarType.Variant && aliasCell.CurrentValue.Type != contract.DeclaredType))
+                {
+                    failure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.IncompatibleByRefAlias",
+                        $"ByRef alias cell '{aliasCell.VariableIdentity}' (declared {aliasCell.DeclaredType}, runtime {aliasCell.CurrentValue.Type}) is incompatible with parameter '{contract.Name}' (declared {contract.DeclaredType}).");
+                    cause = SandboxAdmissionCause.BindingTypeFailure;
+                    return false;
+                }
                 prepared = new CallFrameArgument(
                     logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-                    contract, CallFrameArgumentKind.ByRefAliasGroup, null, aliasCell, CaptureBranch.NoForeignCode, wasCoerced: false);
+                    contract, CallFrameArgumentKind.ByRefAliasGroup, null, aliasCell, CaptureBranch.NoForeignCode, wasCoerced: false,
+                    mapping.IsNamed, mapping.NamedDispid);
                 return true;
             }
             // Independent snapshot so callee mutation cannot mutate the caller's alias cell; fall through to the
@@ -1504,148 +1650,152 @@ public static unsafe class HostInvocation
         CaptureResult? byRefUnwrapped = null;
         try
         {
-        // Preserve Empty, Null, Error explicitly when target is Variant (F-93, generated-module).
-        if (contract.DeclaredType == VarType.Variant || contract.CoercionRule == ArgumentCoercionRule.Variant)
-        {
-            CaptureResult captured = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
-            if (!captured.Succeeded || captured.Value is null)
+            // Preserve Empty, Null, Error explicitly when target is Variant (F-93, generated-module).
+            if (contract.DeclaredType == VarType.Variant || contract.CoercionRule == ArgumentCoercionRule.Variant)
             {
-                failure = ExpressionFailure.Open(
-                    ExpressionPhase.Evaluate,
-                    "NotModelled.ValueCapture",
-                    captured.Failure?.Detail ?? "Value capture failed.");
-                cause = SandboxAdmissionCause.BindingTypeFailure;
-                return false;
-            }
-
-            VarType capturedVt = captured.Value.Type;
-            CallFrameArgumentKind argKind = contract.Direction == ArgumentDirection.ByRef
-                ? CallFrameArgumentKind.ByRefTemporary
-                : capturedVt switch
+                CaptureResult captured = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
+                if (!captured.Succeeded || captured.Value is null)
                 {
-                    VarType.Empty => CallFrameArgumentKind.ExplicitEmpty,
-                    VarType.Null => CallFrameArgumentKind.ExplicitNull,
-                    VarType.Error => unchecked((int)captured.Value.Pointer->Int64) == DispEParamNotFound && contract.IsOptional
-                        ? CallFrameArgumentKind.MissingOptional
-                        : CallFrameArgumentKind.ExplicitError,
-                    _ => CallFrameArgumentKind.Scalar,
-                };
+                    failure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.ValueCapture",
+                        captured.Failure?.Detail ?? "Value capture failed.");
+                    cause = SandboxAdmissionCause.BindingTypeFailure;
+                    return false;
+                }
 
-            prepared = new CallFrameArgument(
-                logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-                contract, argKind, captured.Value, null, captured.Branch, wasCoerced: false);
-            return true;
-        }
+                VarType capturedVt = captured.Value.Type;
+                CallFrameArgumentKind argKind = contract.Direction == ArgumentDirection.ByRef
+                    ? CallFrameArgumentKind.ByRefTemporary
+                    : capturedVt switch
+                    {
+                        VarType.Empty => CallFrameArgumentKind.ExplicitEmpty,
+                        VarType.Null => CallFrameArgumentKind.ExplicitNull,
+                        VarType.Error => unchecked((int)captured.Value.Pointer->Int64) == DispEParamNotFound && contract.IsOptional
+                            ? CallFrameArgumentKind.MissingOptional
+                            : CallFrameArgumentKind.ExplicitError,
+                        _ => CallFrameArgumentKind.Scalar,
+                    };
 
-        // For typed parameters, unwrap ByRef once so tag and Null checks inspect the dereferenced value.
-        if (VarTypes.IsByRef((VarType)raw.Vt))
-        {
-            byRefUnwrapped = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
-            if (!byRefUnwrapped.Succeeded || byRefUnwrapped.Value is null)
-            {
-                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ValueCapture", byRefUnwrapped.Failure?.Detail ?? "Value capture failed.");
-                cause = SandboxAdmissionCause.BindingTypeFailure;
-                return false;
+                prepared = new CallFrameArgument(
+                    logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
+                    contract, argKind, captured.Value, null, captured.Branch, wasCoerced: false,
+                    mapping.IsNamed, mapping.NamedDispid);
+                return true;
             }
-        }
 
-        VarType effectiveVt = byRefUnwrapped is not null ? byRefUnwrapped.Value!.Type : (VarType)raw.Vt;
-        NativeVariant* effectivePtr = byRefUnwrapped is not null ? byRefUnwrapped.Value!.Pointer : &raw;
+            // For typed parameters, unwrap ByRef once so tag and Null checks inspect the dereferenced value.
+            if (VarTypes.IsByRef((VarType)raw.Vt))
+            {
+                byRefUnwrapped = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
+                if (!byRefUnwrapped.Succeeded || byRefUnwrapped.Value is null)
+                {
+                    failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ValueCapture", byRefUnwrapped.Failure?.Detail ?? "Value capture failed.");
+                    cause = SandboxAdmissionCause.BindingTypeFailure;
+                    return false;
+                }
+            }
 
-        // Typed parameter: check Exact vs OleAutomationCoerce.
-        if (contract.CoercionRule == ArgumentCoercionRule.Exact)
-        {
-            if (effectiveVt != contract.DeclaredType)
+            VarType effectiveVt = byRefUnwrapped is not null ? byRefUnwrapped.Value!.Type : (VarType)raw.Vt;
+            NativeVariant* effectivePtr = byRefUnwrapped is not null ? byRefUnwrapped.Value!.Pointer : &raw;
+
+            // Typed parameter: check Exact vs OleAutomationCoerce.
+            if (contract.CoercionRule == ArgumentCoercionRule.Exact)
+            {
+                if (effectiveVt != contract.DeclaredType)
+                {
+                    byRefUnwrapped?.Value?.Dispose();
+                    failure = MapCoercionFailure(DispETypeMismatch, route, mapping.ExpressionNodeId);
+                    cause = SandboxAdmissionCause.BindingTypeFailure;
+                    return false;
+                }
+                OwnedVariant ownedExact;
+                CaptureBranch? exactBranch;
+                if (byRefUnwrapped is not null)
+                {
+                    ownedExact = byRefUnwrapped.Value!;
+                    exactBranch = byRefUnwrapped.Branch;
+                }
+                else
+                {
+                    CaptureResult exactCap = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
+                    if (!exactCap.Succeeded || exactCap.Value is null)
+                    {
+                        failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ValueCapture", exactCap.Failure?.Detail ?? "Value capture failed.");
+                        cause = SandboxAdmissionCause.BindingTypeFailure;
+                        return false;
+                    }
+                    ownedExact = exactCap.Value;
+                    exactBranch = exactCap.Branch;
+                }
+                CallFrameArgumentKind exactKind = contract.Direction == ArgumentDirection.ByRef
+                    ? CallFrameArgumentKind.ByRefTemporary
+                    : CallFrameArgumentKind.Scalar;
+                prepared = new CallFrameArgument(
+                    logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
+                    contract, exactKind, ownedExact, null, exactBranch, wasCoerced: false,
+                    mapping.IsNamed, mapping.NamedDispid);
+                return true;
+            }
+
+            if (effectiveVt == contract.DeclaredType)
+            {
+                OwnedVariant ownedSame;
+                CaptureBranch? sameBranch;
+                if (byRefUnwrapped is not null)
+                {
+                    ownedSame = byRefUnwrapped.Value!;
+                    sameBranch = byRefUnwrapped.Branch;
+                }
+                else
+                {
+                    CaptureResult sameCap = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
+                    if (!sameCap.Succeeded || sameCap.Value is null)
+                    {
+                        failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ValueCapture", sameCap.Failure?.Detail ?? "Value capture failed.");
+                        cause = SandboxAdmissionCause.BindingTypeFailure;
+                        return false;
+                    }
+                    ownedSame = sameCap.Value;
+                    sameBranch = sameCap.Branch;
+                }
+                CallFrameArgumentKind sameKind = contract.Direction == ArgumentDirection.ByRef
+                    ? CallFrameArgumentKind.ByRefTemporary
+                    : CallFrameArgumentKind.Scalar;
+                prepared = new CallFrameArgument(
+                    logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
+                    contract, sameKind, ownedSame, null, sameBranch, wasCoerced: false,
+                    mapping.IsNamed, mapping.NamedDispid);
+                return true;
+            }
+
+            if (effectiveVt == VarType.Null)
             {
                 byRefUnwrapped?.Value?.Dispose();
+                // Typed VBA parameter cannot receive Null (Invalid use of Null / Type mismatch).
                 failure = MapCoercionFailure(DispETypeMismatch, route, mapping.ExpressionNodeId);
                 cause = SandboxAdmissionCause.BindingTypeFailure;
                 return false;
             }
-            OwnedVariant ownedExact;
-            CaptureBranch? exactBranch;
-            if (byRefUnwrapped is not null)
-            {
-                ownedExact = byRefUnwrapped.Value!;
-                exactBranch = byRefUnwrapped.Branch;
-            }
-            else
-            {
-                CaptureResult exactCap = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
-                if (!exactCap.Succeeded || exactCap.Value is null)
-                {
-                    failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ValueCapture", exactCap.Failure?.Detail ?? "Value capture failed.");
-                    cause = SandboxAdmissionCause.BindingTypeFailure;
-                    return false;
-                }
-                ownedExact = exactCap.Value;
-                exactBranch = exactCap.Branch;
-            }
-            CallFrameArgumentKind exactKind = contract.Direction == ArgumentDirection.ByRef
-                ? CallFrameArgumentKind.ByRefTemporary
-                : CallFrameArgumentKind.Scalar;
-            prepared = new CallFrameArgument(
-                logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-                contract, exactKind, ownedExact, null, exactBranch, wasCoerced: false);
-            return true;
-        }
 
-        if (effectiveVt == contract.DeclaredType)
-        {
-            OwnedVariant ownedSame;
-            CaptureBranch? sameBranch;
-            if (byRefUnwrapped is not null)
-            {
-                ownedSame = byRefUnwrapped.Value!;
-                sameBranch = byRefUnwrapped.Branch;
-            }
-            else
-            {
-                CaptureResult sameCap = ValueCapture.Capture(&raw, new CaptureContract { DereferenceByRef = true }, budget);
-                if (!sameCap.Succeeded || sameCap.Value is null)
-                {
-                    failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.ValueCapture", sameCap.Failure?.Detail ?? "Value capture failed.");
-                    cause = SandboxAdmissionCause.BindingTypeFailure;
-                    return false;
-                }
-                ownedSame = sameCap.Value;
-                sameBranch = sameCap.Branch;
-            }
-            CallFrameArgumentKind sameKind = contract.Direction == ArgumentDirection.ByRef
-                ? CallFrameArgumentKind.ByRefTemporary
-                : CallFrameArgumentKind.Scalar;
-            prepared = new CallFrameArgument(
-                logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-                contract, sameKind, ownedSame, null, sameBranch, wasCoerced: false);
-            return true;
-        }
-
-        if (effectiveVt == VarType.Null)
-        {
+            // Coerce to declared type under explicit LCID (r-access-host/generated-module CalcDbDouble("2") -> 4, "abc" -> type mismatch).
+            OwnedVariant? coerced = OwnedVariant.ChangeType(effectivePtr, contract.DeclaredType, lcid, out int hr);
             byRefUnwrapped?.Value?.Dispose();
-            // Typed VBA parameter cannot receive Null (Invalid use of Null / Type mismatch).
-            failure = MapCoercionFailure(DispETypeMismatch, route, mapping.ExpressionNodeId);
-            cause = SandboxAdmissionCause.BindingTypeFailure;
-            return false;
-        }
+            if (coerced is null)
+            {
+                failure = MapCoercionFailure(hr, route, mapping.ExpressionNodeId);
+                cause = SandboxAdmissionCause.BindingTypeFailure;
+                return false;
+            }
 
-        // Coerce to declared type under explicit LCID (r-access-host/generated-module CalcDbDouble("2") -> 4, "abc" -> type mismatch).
-        OwnedVariant? coerced = OwnedVariant.ChangeType(effectivePtr, contract.DeclaredType, lcid, out int hr);
-        byRefUnwrapped?.Value?.Dispose();
-        if (coerced is null)
-        {
-            failure = MapCoercionFailure(hr, route, mapping.ExpressionNodeId);
-            cause = SandboxAdmissionCause.BindingTypeFailure;
-            return false;
-        }
-
-        CallFrameArgumentKind coercedKind = contract.Direction == ArgumentDirection.ByRef
-            ? CallFrameArgumentKind.ByRefTemporary
-            : CallFrameArgumentKind.Scalar;
-        prepared = new CallFrameArgument(
-            logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-            contract, coercedKind, coerced, null, CaptureBranch.NoForeignCode, wasCoerced: true);
-        return true;
+            CallFrameArgumentKind coercedKind = contract.Direction == ArgumentDirection.ByRef
+                ? CallFrameArgumentKind.ByRefTemporary
+                : CallFrameArgumentKind.Scalar;
+            prepared = new CallFrameArgument(
+                logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
+                contract, coercedKind, coerced, null, CaptureBranch.NoForeignCode, wasCoerced: true,
+                mapping.IsNamed, mapping.NamedDispid);
+            return true;
         }
         finally
         {

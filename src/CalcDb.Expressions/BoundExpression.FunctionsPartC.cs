@@ -1164,7 +1164,7 @@ public sealed unsafe partial class BoundExpression
         }
     }
 
-    /// <summary><c>Str(number)</c> and <c>Str$(number)</c> (r-expr-1b/meta-text-function-field-types, r-expr-1b/info-result-vartype-text-date #131).</summary>
+    /// <summary><c>Str(number)</c> and <c>Str$(number)</c> (r-expr-1b/conv-cstr-forms, r-expr-1b/meta-text-function-field-types, r-expr-1b/info-result-vartype-text-date #131, r-def-expr-sql/expr-bigint-stored-compare-convert).</summary>
     private ScalarOutcome EvalStr(ref int sp, Instruction ins, bool dollar = false)
     {
         int first = sp - 1;
@@ -1185,9 +1185,65 @@ public sealed unsafe partial class BoundExpression
                 string exact = iv.ToString(CultureInfo.InvariantCulture);
                 return MakeBstr(iv >= 0 ? " " + exact : exact);
             }
+            if (arg.Vt == (ushort)VarType.Decimal)
+            {
+                DecimalValue dec = OwnedVariant.ReadDecimal(arg);
+                if (dec.High32 == 0 && dec.Low64 == 0)
+                {
+                    return MakeBstr(" 0");
+                }
+                NativeVariant copy = arg;
+                using OwnedVariant? decBstr = OwnedVariant.ChangeType(&copy, VarType.Bstr, 0x0409, out int hr);
+                if (decBstr is not null && hr >= 0)
+                {
+                    string text = Bstrs.Chars(decBstr.Pointer->Pointer).ToString();
+                    return MakeBstr(text.StartsWith('-') ? text : " " + text);
+                }
+                decimal decVal = dec.ToDecimal();
+                string decText = decVal.ToString("G29", CultureInfo.InvariantCulture);
+                return MakeBstr(decText.StartsWith('-') ? decText : " " + decText);
+            }
+            if (arg.Vt == (ushort)VarType.Currency)
+            {
+                if (arg.Int64 == 0)
+                {
+                    return MakeBstr(" 0");
+                }
+                NativeVariant copy = arg;
+                using OwnedVariant? cyBstr = OwnedVariant.ChangeType(&copy, VarType.Bstr, 0x0409, out int hr);
+                if (cyBstr is not null && hr >= 0)
+                {
+                    string text = Bstrs.Chars(cyBstr.Pointer->Pointer).ToString();
+                    return MakeBstr(text.StartsWith('-') ? text : " " + text);
+                }
+                decimal cyVal = decimal.FromOACurrency(arg.Int64);
+                string cyText = (cyVal / 1.00000000000000000000000000000m).ToString("G29", CultureInfo.InvariantCulture);
+                return MakeBstr(cyText.StartsWith('-') ? cyText : " " + cyText);
+            }
+            if (arg.Vt == (ushort)VarType.R4)
+            {
+                float fval = BitConverter.Int32BitsToSingle(unchecked((int)arg.Int64));
+                if (fval == 0.0f)
+                {
+                    return MakeBstr(" 0");
+                }
+                NativeVariant copy = new() { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(fval) };
+                using OwnedVariant? r4Bstr = OwnedVariant.ChangeType(&copy, VarType.Bstr, 0x0409, out int hr);
+                if (r4Bstr is not null && hr >= 0)
+                {
+                    string text = Bstrs.Chars(r4Bstr.Pointer->Pointer).ToString();
+                    return MakeBstr(text.StartsWith('-') ? text : " " + text);
+                }
+                string r4Text = fval.ToString("G7", CultureInfo.InvariantCulture);
+                return MakeBstr(r4Text.StartsWith('-') ? r4Text : " " + r4Text);
+            }
             if (!TryConvertDouble(_descriptors[d], arg, _active, out double val, out ScalarOutcome fail))
             {
                 return fail;
+            }
+            if (val == 0.0)
+            {
+                val = 0.0;
             }
             string formatted = val.ToString("G15", CultureInfo.InvariantCulture);
             if (!formatted.StartsWith('-'))
@@ -1587,11 +1643,37 @@ public sealed unsafe partial class BoundExpression
             {
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
-            if (!TryConvertDouble(_descriptors[d], numArg, _active, out double rawNum, out fail))
+            long n;
+            if (numArg.Vt == (ushort)VarType.I8)
             {
-                return fail;
+                n = numArg.Int64;
             }
-            long n = (long)Math.Round(rawNum, MidpointRounding.ToEven);
+            else if (numArg.Vt == (ushort)VarType.Decimal)
+            {
+                decimal decRounded = Math.Round(OwnedVariant.ReadDecimal(numArg).ToDecimal(), MidpointRounding.ToEven);
+                if (decRounded < long.MinValue || decRounded > long.MaxValue)
+                {
+                    return FailAce(_descriptors[d], AceError.Overflow);
+                }
+                n = (long)decRounded;
+            }
+            else if (numArg.Vt == (ushort)VarType.Currency)
+            {
+                n = (long)Math.Round(decimal.FromOACurrency(numArg.Int64), MidpointRounding.ToEven);
+            }
+            else
+            {
+                if (!TryConvertDouble(_descriptors[d], numArg, _active, out double rawNum, out fail))
+                {
+                    return fail;
+                }
+                double rounded = Math.Round(rawNum, MidpointRounding.ToEven);
+                if (double.IsNaN(rounded) || double.IsInfinity(rounded) || rounded < long.MinValue || rounded >= 9223372036854775808.0)
+                {
+                    return FailAce(_descriptors[d], AceError.Overflow);
+                }
+                n = (long)rounded;
+            }
             string stopPlusStr = ((long)stop + 1L).ToString(CultureInfo.InvariantCulture);
             string startMinusStr = ((long)start - 1L).ToString(CultureInfo.InvariantCulture);
             int width = Math.Max(stopPlusStr.Length, startMinusStr.Length);
