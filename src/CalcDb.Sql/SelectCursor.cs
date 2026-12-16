@@ -7207,7 +7207,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // GROUP BY g, 1-page Snapshot): single-page filtered Snapshot GROUP BY also scans physically;
             // multi-page filtered (WHERE) or non-Snapshot indexed GROUP BY stays guarded via NotModelled.FeedOrderIndex.
             bool checkIndexedGroupKeys = kind != ResultKind.Snapshot
-                || (plan.Where is not null && (readers[0] is null || readers[0]!.Scan.Navigator.PageCount > 1));
+                || (plan.Where is not null && (readers.Length != 1 || readers[0] is null || readers[0]!.Scan.Navigator.PageCount > 1));
             if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: checkIndexedGroupKeys, rowCount: roots.Count) is { } feedOpen)
             {
                 failure = feedOpen;
