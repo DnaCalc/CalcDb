@@ -130,16 +130,17 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.True(ActionExecutor.Execute("INSERT INTO MEdge2 VALUES (2, 'abc ')", wdb, options: 128).Succeeded);
         AssertOpenNotModelled(wdb, "SELECT Min(t) AS lo FROM MEdge2", "NotModelled.MinMaxSpelling");
 
-        // Refused RepresentativeSpelling neighbours: > 3 rows DISTINCT and > 6 rows UNION with ae/æ stay refused.
+        // evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1):
+        // <= 15 input rows DISTINCT and UNION preserve first-seen spelling ("ae" on 4-row Eq4 and 7-row Eq4 UNION Eq1).
         Assert.True(DdlExecutor.Execute("CREATE TABLE Eq4 (id LONG, t TEXT(20))", wdb).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (1, 'ae')", wdb, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (2, 'æ')", wdb, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (3, 'AE')", wdb, options: 128).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (4, 'zz')", wdb, options: 128).Succeeded);
-        AssertOpenNotModelled(wdb, "SELECT DISTINCT t FROM Eq4", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(wdb, "SELECT t FROM Eq4 UNION SELECT t FROM Eq1", "NotModelled.RepresentativeSpelling");
+        Assert.Equal("ae", wdb.ReadSelect("SELECT DISTINCT t FROM Eq4")[0][0].Text);
+        Assert.Equal("ae", wdb.ReadSelect("SELECT t FROM Eq4 UNION SELECT t FROM Eq1")[0][0].Text);
 
-        // Refused RepresentativeSpelling neighbour (r-sql-1/eq-distinct-text #6 & union-types #46).
+        // Refused RepresentativeSpelling neighbour (>= 16 input rows: r-sql-1/eq-distinct-text #6 & union-types #46).
         var sql1 = new SqlFixture(Sql1AccdbMainSha);
         AssertOpenNotModelled(sql1, "SELECT DISTINCT t FROM S", "NotModelled.RepresentativeSpelling");
         AssertOpenNotModelled(sql1, "SELECT name AS v FROM L UNION SELECT t FROM S", "NotModelled.RepresentativeSpelling");

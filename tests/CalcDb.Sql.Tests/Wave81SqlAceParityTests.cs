@@ -106,9 +106,25 @@ public sealed unsafe class Wave81SqlAceParityTests
         Assert.Null(openFail);
         Assert.False(rs!.Eof);
         Assert.Equal(16, rs.FieldType(1, out _));
-        // Evaluation stays honestly refused as NotModelled.Scalar.BigIntWithDecimal rather than returning wrong 6 or VT_I8.
+        // evidence/r-expr-1/b-integer-widening (f50cf473da.a1 calls 361, 376) &
+        // evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1):
+        // Row 1 (LL = Int64.MaxValue): LL + 0.5 has hi32 != 0 -> DAO 3464; Row 2 (LL = -1): -0.5 rounds to VT_I8 0.
         Assert.False(rs.Read(1, out _, out SqlFailure? readFail));
-        Assert.Equal("NotModelled.Scalar.BigIntWithDecimal", readFail?.NotModelled);
+        Assert.False(readFail!.IsNotModelled, readFail.ToString());
+        Assert.Equal(3464, readFail.Number);
+        Assert.Equal(CalcDb.Isam.MoveOutcome.Moved, rs.MoveNext());
+        Assert.False(rs.Eof);
+        Assert.True(rs.Read(1, out NativeVariant row2Val, out SqlFailure? row2Fail), row2Fail?.ToString());
+        Assert.Equal((ushort)VarType.I8, row2Val.Vt);
+        Assert.Equal(0L, row2Val.Int64);
+
+        // Unprobed neighbour: BigInt * DecimalLiteral stays honestly refused as NotModelled.Scalar.BigIntWithDecimal.
+        using BoundSelect? mulPlan = BoundSelect.Prepare("SELECT ID, LL * 0.5 AS v FROM Big ORDER BY ID", db, out SqlFailure? mulBindFail);
+        Assert.Null(mulBindFail);
+        using SelectCursor? mulRs = SelectCursor.Open(mulPlan!, db, ResultKind.Snapshot, out SqlFailure? mulOpenFail);
+        Assert.Null(mulOpenFail);
+        Assert.False(mulRs!.Read(1, out _, out SqlFailure? mulReadFail));
+        Assert.Equal("NotModelled.Scalar.BigIntWithDecimal", mulReadFail?.NotModelled);
     }
 
     // 1.5 r-expr-1/b-plus-versus-concat (b0f05ab3a9.a1 calls 102, 110, 125, 133, 148, 156):

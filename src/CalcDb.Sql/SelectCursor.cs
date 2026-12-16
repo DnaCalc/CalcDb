@@ -885,9 +885,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (source.Vt == (ushort)VarType.Decimal)
             {
-                // r-def-expr-sql/expr-bigint-stored-arith (2^62 + 1.5 -> 3464) vs r-expr-1/b-integer-widening (-1 + 0.5 -> VT_I8 0):
-                // VT_DECIMAL -> BigInt (16) projection threshold is unrecorded; refuse honestly instead of mapping through VariantChangeTypeEx.
-                failure = SqlFailure.Open(phase, "NotModelled.BigIntProjection.Decimal", "projecting VT_DECIMAL into BigInt (16) is not recorded");
+                // evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 51..84),
+                // evidence/r-fix-expr-sql/bigint-stored-arith (39720af343.a1 calls 654, 1014, 1374, 1734),
+                // evidence/r-expr-1/b-integer-widening (f50cf473da.a1 calls 361, 376):
+                // VT_DECIMAL -> BigInt (16) requires hi32 == 0, uses banker's rounding, and fails 3464 on overflow / hi32 != 0.
+                if (OwnedVariant.ReadDecimal(source).TryToAceBigInt(out long decBigInt))
+                {
+                    converted = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = decBigInt };
+                    return true;
+                }
+                failure = SqlFailure.Ace(phase, AceError.TypeMismatch, AceError.Describe(AceError.TypeMismatch));
                 return false;
             }
             // evidence/r-def-expr-sql/expr-bigint-stored-arith, evidence/r-q47-bigint-expr-edges/bi-select-arith-*:
@@ -5227,9 +5234,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 if (kept.Count > 0 && CompareTuple(_slots, kept[^1] * width, row * width, width, out _) == 0)
                 {
                     // r-sql-13b/union-dedup-cross-type #85 ('a' UNION 'A' -> 'a'), #95 ('a' UNION 'a ' -> 'a'),
-                    // r-q-expr-sql/eq-repr-order (#51/#106/#161: General collation <= 6 rows UNION with ae/æ keeps first row):
-                    // keep > 6 rows ae/æ distinct UNION refused (r-sql-1/union-types #46/#56 returns 'æ' on 19 rows).
-                    if (!SameTupleOrAdmittedSpelling(_slots, kept[^1] * width, row * width, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 6))
+                    // r-q-expr-sql/eq-repr-order (#51/#106/#161), and r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold
+                    // (b4887e5bdd.a1 calls 231..240): ACE preserves first-seen spelling for <= 15 input rows and switches to an
+                    // unstable sort at >= 16 input rows (flipping case, trailing space, and ae/æ), so >= 16 rows stay refused.
+                    if (!SameTupleOrAdmittedSpelling(_slots, kept[^1] * width, row * width, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 15, admitDifferingSpelling: rows.Count <= 15))
                     {
                         failure = Spelling();
                         return rows;
@@ -5252,7 +5260,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 GetSpillBudget(),
                 executionOptions!.TempStore,
                 executionOptions,
-                duplicateValidator: (rep, cur) => SameTupleOrAdmittedSpellingVariants(rep, cur, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 6) ? null : Spelling(),
+                duplicateValidator: (rep, cur) => SameTupleOrAdmittedSpellingVariants(rep, cur, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 15, admitDifferingSpelling: rows.Count <= 15) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var keyRow = new NativeVariant[width];
@@ -6847,7 +6855,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         kept.Insert(lo, r);
                     }
-                    else if (!SameTupleOrAdmittedSpelling(values, start, kept[(lo + hi) / 2] * n, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 3))
+                    else if (!SameTupleOrAdmittedSpelling(values, start, kept[(lo + hi) / 2] * n, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 15, admitDifferingSpelling: roots.Count <= 15))
                     {
                         failure = Spelling();
                         return null;
@@ -6874,7 +6882,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 executionOptions!.TempStore,
                 executionOptions,
                 duplicateValidator: (rep, cur) =>
-                    SameTupleOrAdmittedSpellingVariants(rep, cur, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 3) ? null : Spelling(),
+                    SameTupleOrAdmittedSpellingVariants(rep, cur, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 15, admitDifferingSpelling: roots.Count <= 15) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var tuple = new NativeVariant[n];
@@ -6960,7 +6968,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int n,
             bool[]? observable,
             IReadOnlyList<ResultColumn> columns,
-            bool allowAeLigature = false)
+            bool allowAeLigature = false,
+            bool admitDifferingSpelling = true)
         {
             for (int j = 0; j < n; j++)
             {
@@ -6970,7 +6979,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 bool isMemo = columns[j].FieldType == 12
                     || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
-                if (!SameOrAdmittedSpelling(a[j], b[j], isMemo, allowAeLigature))
+                if (!SameOrAdmittedSpelling(a[j], b[j], isMemo, allowAeLigature, admitDifferingSpelling))
                 {
                     return false;
                 }
@@ -6980,18 +6989,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>
         /// qualified.md SQL-EQ / r-q55-cat-pct / r-q73-lab-ready-gate (r-q73-q6.a1) / r-q-expr-sql/eq-repr-order /
-        /// r-sql-1/eq-distinct-text (#16): <c>GROUP BY</c> (and small &lt;= 9 row <c>SELECT DISTINCT</c> / distinct
-        /// <c>UNION</c>) keeps the first row's spelling in scan order for non-Memo <c>Text</c> values differing only
-        /// in ASCII casing, trailing spaces (<c>'Norway'</c> vs <c>'Norway  '</c>), German sharp-s expansion
-        /// (<c>'Strasse'</c> vs <c>'Straße'</c>), or (when <paramref name="allowAeLigature"/> is true) <c>æ</c>/<c>ae</c>
-        /// ligature; larger <c>DISTINCT</c>/<c>UNION</c> sets (&gt;= 10 rows, e.g. <c>r-sql-1/eq-distinct-text</c> #6 and
-        /// <c>r-sql-1/union-types</c> #46) and Memo stay refused as <c>NotModelled.RepresentativeSpelling</c>.
+        /// r-sql-1/eq-distinct-text (#16) / r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1):
+        /// <c>GROUP BY</c> (and <c>SELECT DISTINCT</c> / distinct <c>UNION</c> over &lt;= 15 input rows) keeps the first
+        /// row's spelling in scan order for non-Memo <c>Text</c> values differing only in ASCII casing, trailing spaces
+        /// (<c>'Norway'</c> vs <c>'Norway  '</c>), German sharp-s expansion (<c>'Strasse'</c> vs <c>'Straße'</c>), or
+        /// (when <paramref name="allowAeLigature"/> is true on General collation 1033) <c>æ</c>/<c>ae</c> ligature;
+        /// <c>DISTINCT</c>/<c>UNION</c> over &gt;= 16 input rows (where ACE switches to an unstable sort flipping case,
+        /// trailing spaces, and <c>æ</c>/<c>ae</c>) and Memo stay refused as <c>NotModelled.RepresentativeSpelling</c>.
         /// </summary>
         private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
 
-        private static bool SameOrAdmittedSpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool allowAeLigature = false) =>
+        private static bool SameOrAdmittedSpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool allowAeLigature = false, bool admitDifferingSpelling = true) =>
             Same(a, b)
-            || (!isMemo
+            || (admitDifferingSpelling
+                && !isMemo
                 && a.Vt == (ushort)VarType.Bstr
                 && b.Vt == (ushort)VarType.Bstr
                 && EqualsAdmittedTextSpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer), allowAeLigature));
@@ -7130,7 +7141,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
-        private static bool SameTupleOrAdmittedSpelling(List<NativeVariant> values, int a, int b, int n, bool[]? observable, IReadOnlyList<ResultColumn> columns, bool allowAeLigature = false)
+        private static bool SameTupleOrAdmittedSpelling(List<NativeVariant> values, int a, int b, int n, bool[]? observable, IReadOnlyList<ResultColumn> columns, bool allowAeLigature = false, bool admitDifferingSpelling = true)
         {
             for (int j = 0; j < n; j++)
             {
@@ -7140,7 +7151,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 bool isMemo = columns[j].FieldType == 12
                     || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
-                if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo, allowAeLigature))
+                if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo, allowAeLigature, admitDifferingSpelling))
                 {
                     return false;
                 }

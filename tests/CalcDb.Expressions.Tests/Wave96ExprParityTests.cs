@@ -110,13 +110,29 @@ public sealed class Wave96ExprParityTests
             Assert.Contains("Wrong number of arguments", fail.Message);
         }
 
-        // Unprobed neighbours: other 2-arg integer pairs (CDec(5, 3)), non-numeric 2-arg CDec, and Find CDec(1, 2) stay NotModelled.Function.
-        foreach (string unprobedTwoArg in new[] { "CDec(5, 3)", "CDec('1', 2)" })
+        // evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 88..99):
+        // standalone 2-arg SQL CDec validates arg1 numeric (Null -> 94, non-numeric -> 3464), ignores arg2, returns VT_I4 0;
+        // Find CDec(1, 2) stays NotModelled.Function.
+        foreach (string validTwoArg in new[] { "CDec(5, 3)", "CDec('123.45', 2)", "CDec(5, Null)", "CDec(5, 'abc')" })
         {
-            using BoundExpression? other = BoundExpression.Compile(unprobedTwoArg, schema, QueryContext, out ExpressionFailure? otherFail);
-            Assert.Null(other);
-            Assert.NotNull(otherFail);
-            Assert.Equal("NotModelled.Function", otherFail!.NotModelled);
+            using BoundExpression? other = BoundExpression.Compile(validTwoArg, schema, QueryContext, out ExpressionFailure? otherFail);
+            Assert.Null(otherFail);
+            Assert.NotNull(other);
+            Assert.True(other!.Evaluate(new EmptyRow()), other.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.I4, other.Value.Vt);
+            Assert.Equal(0L, other.Value.Int64);
+        }
+        using (BoundExpression? nullArg1 = BoundExpression.Compile("CDec(Null, 2)", schema, QueryContext, out ExpressionFailure? nullBindFail))
+        {
+            Assert.Null(nullBindFail);
+            Assert.False(nullArg1!.Evaluate(new EmptyRow()));
+            Assert.Equal(94, nullArg1.LastFailure?.Number);
+        }
+        using (BoundExpression? badArg1 = BoundExpression.Compile("CDec('abc', 2)", schema, QueryContext, out ExpressionFailure? badBindFail))
+        {
+            Assert.Null(badBindFail);
+            Assert.False(badArg1!.Evaluate(new EmptyRow()));
+            Assert.Equal(3464, badArg1.LastFailure?.Number);
         }
         using (BoundExpression? findExpr = BoundExpression.Compile("CDec(1, 2)", schema, FindContext, out ExpressionFailure? findFail))
         {

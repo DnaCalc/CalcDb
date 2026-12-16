@@ -108,7 +108,7 @@ public readonly record struct ScalarDescriptor
         ScalarOperation.Negate or ScalarOperation.Not => (1, 1),
         <= ScalarOperation.Imp => (2, 2),
         ScalarOperation.Round or ScalarOperation.Nz => (1, 2),
-        ScalarOperation.Left or ScalarOperation.Right or ScalarOperation.Like => (2, 2),
+        ScalarOperation.Left or ScalarOperation.Right or ScalarOperation.Like or ScalarOperation.CDec => (2, 2),
         ScalarOperation.Mid => (2, 3),
         ScalarOperation.DateSerial => (3, 3),
         _ => (1, 1),
@@ -122,7 +122,7 @@ public readonly record struct ScalarDescriptor
     {
         descriptor = default;
         (int min, int max) = ArityOf(operation);
-        if (operation == ScalarOperation.CDec || arity < min || arity > max)
+        if (arity < min || arity > max)
         {
             refusal = ScalarFailure.Ace(AceError.WrongArgumentCount, site, operation, ScalarPhase.Bind);
             return false;

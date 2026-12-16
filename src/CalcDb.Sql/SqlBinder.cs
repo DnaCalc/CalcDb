@@ -4932,11 +4932,11 @@ public sealed class BoundSelect : IDisposable
                     // r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb (String$/Right$): 10 (Text, VT_BSTR).
                     return new(OperandKind.Text, 10, true);
                 }
-                if (name.Equals("CDec", StringComparison.OrdinalIgnoreCase)
-                    && root.Items[0] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 1 }
-                    && root.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 2 })
+                if (name.Equals("CDec", StringComparison.OrdinalIgnoreCase) && !root.Bracketed)
                 {
-                    // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29): standalone 2-arg CDec(1, 2) returns Long (Type 4, Size 4, VT_I4 0).
+                    // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29) &
+                    // r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 88..95):
+                    // standalone 2-arg CDec(arg1, arg2) returns Long (Type 4, Size 4, VT_I4 0).
                     return new(OperandKind.Long, 4, true);
                 }
             }

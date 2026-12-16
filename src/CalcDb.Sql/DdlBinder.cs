@@ -1398,6 +1398,9 @@ public static class DdlBinder
         {
             return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58/r-q64 record 3-column Long and IX_FKN3)"), out failure);
         }
+        // r-cplx-rebuild/create-rb-rich2-accdb, r-cplx-rebuild/create-rb-rich2-mdb (#10 IX_Parent_Name_Born: Text ASC, DateTime DESC),
+        // r-sql-1/create-accdb-main, r-sql-1/create-mdb-main (#462 IX_AGI_gd: Long ASC, Double DESC),
+        // b3dde04c73.a1 / sort3-fr-*: (Long DESC, Double ASC) & (Double ASC, Text ASC).
         bool hasExtendedTwoColMix = stmt.Columns.Count == 2
             && !stmt.Unique
             && !primary
@@ -1406,8 +1409,12 @@ public static class DdlBinder
             && ((boundCols![0].TypeCode == NativeTypes.Long && stmt.Columns[0].Descending
                 && boundCols[1].TypeCode == NativeTypes.Double && !stmt.Columns[1].Descending)
                 || (route == SchemaRoute.Sql
-                    && boundCols[0].TypeCode == NativeTypes.Double && !stmt.Columns[0].Descending
-                    && boundCols[1].TypeCode == NativeTypes.Text && !stmt.Columns[1].Descending));
+                    && ((boundCols[0].TypeCode == NativeTypes.Double && !stmt.Columns[0].Descending
+                            && boundCols[1].TypeCode == NativeTypes.Text && !stmt.Columns[1].Descending)
+                        || (boundCols[0].TypeCode == NativeTypes.Long && !stmt.Columns[0].Descending
+                            && boundCols[1].TypeCode == NativeTypes.Double && stmt.Columns[1].Descending)
+                        || (boundCols[0].TypeCode == NativeTypes.Text && !stmt.Columns[0].Descending
+                            && boundCols[1].TypeCode == NativeTypes.DateTime && stmt.Columns[1].Descending))));
         for (int i = 0; i < boundCols!.Count; i++)
         {
             ColumnDescriptor col = boundCols[i];
@@ -1421,8 +1428,9 @@ public static class DdlBinder
             {
                 bool allowedDoubleIgnoreNull = col.TypeCode == NativeTypes.Double && ignoreNull && !primary && !stmt.Unique && !disallowNull && stmt.Columns.Count == 1;
                 bool allowedMixedDouble = col.TypeCode == NativeTypes.Double && (hasExtendedTwoColMix || allowedThreeColMixedFr);
+                bool allowedMixedDateTime = col.TypeCode == NativeTypes.DateTime && hasExtendedTwoColMix;
                 bool allowedCurrency = col.TypeCode == NativeTypes.Currency && !primary && !stmt.Unique && !disallowNull && !ignoreNull && stmt.Columns.Count == 1;
-                if (route != SchemaRoute.Sql || (!allowedMixedDouble && !allowedCurrency && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
+                if (route != SchemaRoute.Sql || (!allowedMixedDouble && !allowedMixedDateTime && !allowedCurrency && (stmt.Columns.Count != 1 || primary || disallowNull || (ignoreNull && !allowedDoubleIgnoreNull))))
                 {
                     return Fail(BindOpen("NotModelled.DdlIndexKeyType", $"CREATE INDEX on native type 0x{col.TypeCode:X2} via {route} with {stmt.Columns.Count} column(s) or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59 record supported options only)"), out failure);
                 }

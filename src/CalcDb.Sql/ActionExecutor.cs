@@ -2331,9 +2331,20 @@ public static unsafe class ActionExecutor
             case NativeTypes.BigInt:
             {
                 // evidence/r-q47-bigint-expr-edges/bi-ddl-insert-bounds-accdb, bi-insert-overflow-accdb, bi-update-bounds-accdb;
-                // evidence/r-def-expr-sql/expr-bigint-stored-arith:
-                // SQL literal overflow (VT_DECIMAL 9223372036854775808 or VALUES VT_R8 1E19) fails 3464;
-                // expression arithmetic overflow widened to VT_R8 in INSERT...SELECT / UPDATE (B + 1, B - 1) fails 6 (Overflow).
+                // evidence/r-def-expr-sql/expr-bigint-stored-arith;
+                // evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 51..84):
+                // VT_DECIMAL -> BIGINT uses banker's rounding with hi32 == 0 and [Int64.MinValue, Int64.MaxValue], else 3464;
+                // SQL literal overflow (VT_R8 1E19) fails 3464; expression arithmetic overflow widened to VT_R8 (B + 1, B - 1) fails 6.
+                if (vt == VarType.Decimal)
+                {
+                    if (OwnedVariant.ReadDecimal(incoming).TryToAceBigInt(out long decBigInt))
+                    {
+                        converted = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = decBigInt };
+                        return true;
+                    }
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
                 NativeVariant source = incoming;
                 if (OwnedVariant.TryChangeScalar(&source, VarType.I8, context.Lcid, out converted, out int hr))
                 {
