@@ -1260,14 +1260,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         long count;
         if (!Cursor.TryRecordCount(out count, out string? openName, out string? openDetail))
         {
-            // Derived Filter/Sort OpenRecordset walked to EOF, or unordered SELECT dynaset reached full population via MoveLast/EOF
+            // Derived Filter/Sort OpenRecordset walked to EOF, unordered SELECT dynaset reached full population via MoveLast/EOF,
+            // or ACCDB saved single-table Snapshot with a mid-scan WHERE fetch failure walked to EOF/MoveLast cleanly
             // (evidence/r-q53-conv-abspos-subq-loc/filter-sort-openrs-read-accdb,
             // evidence/r-q53-conv-abspos-subq-loc/filter-sort-openrs-read-mdb call 23,
-            // evidence/r-def-cursor-dao/addnew-landing-by-index-and-type call 121):
+            // evidence/r-def-cursor-dao/addnew-landing-by-index-and-type call 121,
+            // evidence/r-q-expr-sql/demand-saved-querydefs calls 31-41):
             // RecordCount is the full populated count.
             if ((_isDerived && _isSingleTableRowSelect && RecordsetType is 2 or 4 && Cursor.Eof)
                 || (_familyPopulatedHere && string.Equals(openName, "NotModelled.QueryRecordCount.UnorderedDynasetMove", StringComparison.Ordinal))
-                || (_familyPopulatedHere && _isUpdatableJoin && string.Equals(openName, "NotModelled.QueryRecordCount.JoinKind", StringComparison.Ordinal)))
+                || (_familyPopulatedHere && _isUpdatableJoin && string.Equals(openName, "NotModelled.QueryRecordCount.JoinKind", StringComparison.Ordinal))
+                || (!IsMdb
+                    && !_isDerived
+                    && _queryEntry is not null
+                    && RecordsetType == 4
+                    && _isSingleTableRowSelect
+                    && _familyPopulatedHere
+                    && Cursor.FetchFailure is null
+                    && !_lostCurrentAfterWhereFailure
+                    && string.Equals(openName, "NotModelled.QueryRecordCount.FetchFailure", StringComparison.Ordinal)))
             {
                 count = Cursor.RecordCount;
             }
@@ -3879,7 +3890,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             return CallResult.Of(OwnedVariant.TakeArray(SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount)), VarType.Variant));
         }
-        if (Cursor.FetchFailure is not null)
+        if (Cursor.FetchFailure is { } openOrPrevFetch
+            && !(IsUnionAllRowFetchFailure(openOrPrevFetch) && !IsAtEof && !IsAtBof))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows after a WHERE fetch failure (not recorded)"));
         }
@@ -4043,6 +4055,18 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
     }
 
+    private bool IsUnionAllRowFetchFailure(SqlFailure fetch) =>
+        !IsMdb
+        && !_isDerived
+        && _queryEntry is null
+        && Plan.IsUnion
+        && !_hasOrderBy
+        && Cursor.Columns.Count == 1
+        && RecordsetType == 4
+        && !fetch.IsNotModelled
+        && fetch.Phase == SqlPhase.Fetch
+        && fetch.Number == AceError.ExpressionTooComplex;
+
     private bool AdvanceOneRowForGetRows(int rowsRead, out bool reachedEnd, out Failure? failure)
     {
         failure = null;
@@ -4073,6 +4097,24 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             : Cursor.MoveNext();
         if (Cursor.FetchFailure is { } fetch)
         {
+            if (IsUnionAllRowFetchFailure(fetch) && rowsRead > 0 && move == MoveOutcome.Moved && !Cursor.Eof && !Cursor.Bof)
+            {
+                // evidence/r-par-1/err-union-bad-late-arm (calls 12-15, 25, 52-55, 69):
+                // on an ACCDB ad-hoc single-column pure UNION ALL (no ORDER BY) snapshot, hitting a failing row (3071)
+                // during GetRows stops returning S_OK with the rows read so far, leaves EOF=False positioned on the
+                // failing row (whose Value reads VT_NULL on the next GetRows), and records DAO 3021 ("No current record.")
+                // from DAO.Recordset in DBEngine.Errors.
+                _deletedCurrent = false;
+                _deletedCursorOrdinal = -1;
+                _deletedAddedRowIndex = -1;
+                _noMatch = false;
+                _selectOrdinal = nextOrdinal;
+                _movedSinceOpen = true;
+                CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
+                Engine.Record(Failure.Dao(3021, Source, DaoErrors.NoCurrentRecord));
+                reachedEnd = true;
+                return true;
+            }
             if (!IsMdb
                 && !_isDerived
                 && _queryEntry is null
@@ -7009,6 +7051,29 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 : CallResult.Fail(Failure.NotModelled(
                     decCol.NumericPrecision == 38 ? "NotModelled.FieldSize.Decimal38CursorType" : "NotModelled.FieldSize.DecimalCursorType",
                     $"Field.Size of Decimal({decCol.NumericPrecision}) base column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
+        }
+        if (Column.Origin == ColumnOrigin.GroupKey
+            && !Column.IsGroupExpressionKey
+            && Column.SourceColumn?.Column is { CalculatedResultType: null } grpCol)
+        {
+            // r-fix-expr-sql/eq-decimal-bigint-groups calls 40-68:
+            // non-expression GROUP BY key over stored Decimal (1..28 -> 16) or BigInt (8) on recorded cursor types (2/4/8).
+            if (grpCol.TypeCode == NativeTypes.Numeric && grpCol.NumericPrecision is >= 1 and <= 28 && ColumnFacts.Size(grpCol) is int grpDecSize)
+            {
+                return Recordset.RecordsetType is 2 or 4 or 8
+                    ? Int32(grpDecSize)
+                    : CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.FieldSize.DecimalCursorType",
+                        $"Field.Size of Decimal({grpCol.NumericPrecision}) GROUP BY column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
+            }
+            if (grpCol.TypeCode == NativeTypes.BigInt)
+            {
+                return Recordset.RecordsetType is 2 or 4 or 8
+                    ? Int32(8)
+                    : CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.FieldSize.GroupKeyCursorType",
+                        $"Field.Size of BigInt GROUP BY column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
+            }
         }
         if (Column.Origin == ColumnOrigin.Expression || (Column.Origin == ColumnOrigin.GroupKey && Column.IsGroupExpressionKey))
         {

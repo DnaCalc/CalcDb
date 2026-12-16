@@ -483,7 +483,9 @@ public sealed unsafe class Wave85ComDaoTxnParamsMetaTests : IDisposable
         AssertDaoError(Method(rq, "Requery"), 3420, "DAO.Recordset", DaoErrors.ObjectInvalid, publishesErrorInfo: false);
         Assert.True(BoolValue(Ok(Get(rq, "EOF"))));
         AssertDaoError(Method(qt, "OpenRecordset", 2), 3420, "DAO.Database", DaoErrors.ObjectInvalid, publishesErrorInfo: false);
-        AssertNotModelled(Get(qt, "SQL"), "NotModelled.Txn.TempQueryDefAfterRollback");
+        // r-txn-1b/temp-querydef-execute-rollback call 19 admits SQL get after depth-1 rollback; unrecorded members stay refused.
+        Assert.Equal("SELECT ID, V FROM R ORDER BY ID", TextValue(Ok(Get(qt, "SQL"))));
+        AssertNotModelled(Get(qt, "Type"), "NotModelled.Txn.TempQueryDefAfterRollback");
         Ok(Method(rq, "Close"));
     }
 

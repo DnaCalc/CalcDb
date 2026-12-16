@@ -1967,9 +1967,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     }
 
     /// <summary>
-    /// Attributes: 0, 131072 (r-ado-1b/conn-set-while-open), or 393216 (adXactCommitRetaining | adXactAbortRetaining;
-    /// r-oledb-odbc/txn-held-rows #146-161). Mid-transaction mutation and other values refuse by name; starting a
-    /// transaction requires 0 or 393216 (single retaining flags are unrecorded for transactions).
+    /// Attributes: 0, 131072 (adXactCommitRetaining; r-ado-1b/conn-set-while-open, r-q-cat-txn-lock/txn-support-ado-nesting #19),
+    /// 262144 (adXactAbortRetaining; r-q-cat-txn-lock/txn-support-ado-nesting #27), or 393216 (adXactCommitRetaining |
+    /// adXactAbortRetaining; r-oledb-odbc/txn-held-rows #146-161). Mid-transaction mutation is recorded for 131072/262144
+    /// (and admitted for all four flags); MSPersist mutations and other values refuse by name.
     /// </summary>
     private CallResult PutAttributes(nint arg)
     {
@@ -1981,17 +1982,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.Attributes = a value that is not a number");
         }
-        if (IsOpen && !_isPersistenceOpen && _session!.Transactions.Depth > 0)
-        {
-            return NotImplemented("Connection.Attributes mutation inside an active transaction (not recorded)");
-        }
         if (_isPersistenceOpen)
         {
             return NotImplemented("Connection.Attributes mutation on an open MSPersist connection (not recorded)");
         }
-        if (attrs is not (0 or 131072 or (131072 | 262144)))
+        if (attrs is not (0 or 131072 or 262144 or (131072 | 262144)))
         {
-            return NotImplemented($"Connection.Attributes = {attrs} (only 0, 131072, and 393216 are recorded)");
+            return NotImplemented($"Connection.Attributes = {attrs} (only 0, 131072, 262144, and 393216 are recorded)");
         }
         _attributes = attrs;
         return CallResult.Nothing;
@@ -3037,17 +3034,28 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented($"Connection.BeginTrans with IsolationLevel={_isolationLevel} (only 4096 and 1048576 are recorded)");
         }
-        if (_attributes is not (0 or (131072 | 262144)))
+        if (_attributes is not (0 or 131072 or 262144 or (131072 | 262144)))
         {
-            return NotImplemented($"Connection.BeginTrans with Attributes={_attributes} (only 0 and 393216 are recorded for transactions)");
+            return NotImplemented($"Connection.BeginTrans with Attributes={_attributes} (only 0, 131072, 262144, and 393216 are recorded)");
         }
         if (_attributes == (131072 | 262144) && _session.Transactions.Depth >= 1)
         {
             return NotImplemented("Connection.BeginTrans nested while Attributes=393216 (retaining is only recorded at depth 1)");
         }
-        if (_session.Transactions.Depth >= 3)
+        if (_attributes is 131072 or 262144)
         {
-            return NotImplemented("Connection.BeginTrans beyond nesting depth 3 (only depths 1-3 are recorded)");
+            if (_session.Transactions.Depth == 0)
+            {
+                return NotImplemented($"Connection.BeginTrans at depth 0 while Attributes={_attributes} (only nested depths 1..4 are recorded in r-q-cat-txn-lock/txn-support-ado-nesting)");
+            }
+            if (_session.Transactions.Depth >= 5)
+            {
+                return NotImplemented($"Connection.BeginTrans beyond nesting depth 5 while Attributes={_attributes} (only depths 1..5 are recorded)");
+            }
+        }
+        else if (_attributes == 0 && _session.Transactions.Depth >= 3)
+        {
+            return NotImplemented("Connection.BeginTrans beyond nesting depth 3 with Attributes=0 (only depths 1-3 are recorded)");
         }
         if (_session.Transactions.BeginTrans() is { } mutErr)
         {
@@ -3098,6 +3106,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.CommitTrans with Attributes=393216 at nested depth > 1 (not recorded)");
         }
+        if (_attributes == 131072 && tx.Depth != 2)
+        {
+            return NotImplemented($"Connection.CommitTrans with Attributes=131072 at depth {tx.Depth} (only depth 2 is recorded in r-q-cat-txn-lock/txn-support-ado-nesting)");
+        }
+        if (_attributes == 262144)
+        {
+            return NotImplemented("Connection.CommitTrans with Attributes=262144 (not recorded)");
+        }
         bool hadSchemaChanges = tx.Depth == 1 && tx.HasSchemaChanges(_session.Core.Cache);
         if (tx.Depth == 1)
         {
@@ -3136,7 +3152,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _session.Core.NotifyTransactionSettled(tx.Locker);
         }
         _session.NotifyTransactionCommitted(tx.Depth);
-        if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
+        if ((_attributes & 131072) != 0 && tx.BeginTrans() is { } retainErr)
         {
             MappedProviderError? mapped = AdoEditErrors.MapTxnError(retainErr, out Failure? unmodelled);
             if (mapped is { } pe)
@@ -3184,6 +3200,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (_attributes == (131072 | 262144) && tx.Depth > 1)
         {
             return NotImplemented("Connection.RollbackTrans with Attributes=393216 at nested depth > 1 (not recorded)");
+        }
+        if (_attributes is 131072 or 262144)
+        {
+            return NotImplemented($"Connection.RollbackTrans with Attributes={_attributes} (not recorded)");
         }
         if (_session.HasActiveChunkState())
         {
