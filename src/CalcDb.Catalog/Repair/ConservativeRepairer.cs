@@ -157,6 +157,16 @@ public static class ConservativeRepairer
             }
         }
 
+        // Propagate suppression atomically between (ConceptualTableID, FlatTableID) complex-column pairs
+        // so DestinationImage never retains orphaned NativeTypes.Complex columns or orphaned f_<hex>_* flat helper tables (F-175).
+        PropagateAtomicComplexTableSuppression(
+            audit,
+            d,
+            suppressedIds,
+            suppressedNames,
+            entries,
+            ref suppressedCount);
+
         // Pass 1: clean each retained table's physical & logical indexes (preserving source li.Number for FK remapping).
         var preCleanedTables = new List<(AuditedTable Audited, TableDefinition CleanedDef)>();
         var retainedLogicalByTable = new Dictionary<int, HashSet<uint>>();
@@ -228,6 +238,37 @@ public static class ConservativeRepairer
             TableDefinition finalDef = cleanedDef with { PhysicalIndexes = finalPhys, LogicalIndexes = finalLog };
             List<DatabaseCompactor.SourceRawRow> rows = [.. at.VerifiedRows.Select(static v => v.Row)];
             retainedTables.Add(new DatabaseCompactor.SourceUserTable(at.ObjectRow, finalDef, rows));
+        }
+
+        // Filter orphaned Type = 9 SQL CHECK constraints referencing suppressed tables (before building retainedObjects/retainedAces).
+        if (suppressedNames.Count > 0)
+        {
+            foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+            {
+                if (suppressedIds.Contains(o.Id) || o.Type != CheckConstraintCatalog.ObjectType)
+                {
+                    continue;
+                }
+                string? targetTable = o.ForeignNameBytes is { Length: > 0 }
+                    ? DatabaseCompactor.DecodeJetText(o.ForeignNameBytes).TrimEnd('\0')
+                    : null;
+                if (!string.IsNullOrEmpty(targetTable) && suppressedNames.Contains(targetTable))
+                {
+                    suppressedIds.Add(o.Id);
+                    suppressedCount++;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: 2L * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [2u],
+                        NativeObjectId: o.Id,
+                        ObjectName: o.Name,
+                        DamageClass: DamageClass.BrokenCatalogLink,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressOrphanedCheckConstraint",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"SQL CHECK constraint '{o.Name}' (id={o.Id}) references suppressed table '{targetTable}'; constraint suppressed."));
+                }
+            }
         }
 
         // Filter MSysObjects, MSysACEs, MSysQueries, MSysRelationships, and MSysComplexColumns consistently.
@@ -382,17 +423,17 @@ public static class ConservativeRepairer
                             $"Read cancelled at offset 0x{offset:X}.");
 
                     case TransferStatus.EndOfFile:
-                    {
-                        ulong currentExtent = sourceFile.GetExtent();
-                        FileIdentity currentIdentity = sourceFile.Identity;
-                        if (currentExtent != initialExtent || !Equals(currentIdentity, initialIdentity))
                         {
-                            return TransportFailure(knownLength, AccessFailureKind.ExternalReplacement,
-                                $"Source replaced or truncated mid-read (extent {initialExtent} -> {currentExtent}).");
+                            ulong currentExtent = sourceFile.GetExtent();
+                            FileIdentity currentIdentity = sourceFile.Identity;
+                            if (currentExtent != initialExtent || !Equals(currentIdentity, initialIdentity))
+                            {
+                                return TransportFailure(knownLength, AccessFailureKind.ExternalReplacement,
+                                    $"Source replaced or truncated mid-read (extent {initialExtent} -> {currentExtent}).");
+                            }
+                            return TransportFailure(knownLength, AccessFailureKind.InterruptedRead,
+                                $"Unexpected EndOfFile at offset 0x{offset:X} before declared extent {initialExtent} (proven {receipt.ProvenPrefixBytes} bytes).");
                         }
-                        return TransportFailure(knownLength, AccessFailureKind.InterruptedRead,
-                            $"Unexpected EndOfFile at offset 0x{offset:X} before declared extent {initialExtent} (proven {receipt.ProvenPrefixBytes} bytes).");
-                    }
 
                     case TransferStatus.Failed:
                     default:
@@ -563,16 +604,16 @@ public static class ConservativeRepairer
         bool ignoreNulls = phys.IgnoreNulls(d.IndexDescriptor);
         var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
         var seenKeys = isUnique ? new HashSet<string>(StringComparer.Ordinal) : null;
-        byte[] keyBuf = new byte[Math.Max(8192, phys.Columns.Count * 4096)];
+        byte[] colScratch = DatabaseCompactor.AllocateSingleFieldKeyScratch(phys.Columns, colByPhys, sortOrder);
+        Span<byte> finalKeyBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
 
         foreach ((DatabaseCompactor.SourceRawRow row, _) in rows)
         {
             bool allNull = true;
             bool anyNull = false;
-            int pos = 0;
             foreach (IndexColumn ic in phys.Columns)
             {
-                if (!colByPhys.TryGetValue(ic.PhysicalNumber, out ColumnDescriptor? col) || keyBuf.Length - pos < 520)
+                if (!colByPhys.TryGetValue(ic.PhysicalNumber, out ColumnDescriptor? col))
                 {
                     return false;
                 }
@@ -585,17 +626,16 @@ public static class ConservativeRepairer
                 {
                     allNull = false;
                 }
-                if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _, isCompositeIndex: phys.Columns.Count > 1))
-                {
-                    return false;
-                }
-                pos += w;
             }
             if (ignoreNulls && allNull) continue;
+            if (!DatabaseCompactor.TryEncodeCompositeIndexKey(
+                phys.Columns, colByPhys, row, sortOrder, ref colScratch, finalKeyBuf, out int finalLen, out _))
+            {
+                return false;
+            }
             if (seenKeys is not null && !anyNull)
             {
-                int finalLen = IndexKeys.FinishComposite(keyBuf, pos);
-                string hexKey = Convert.ToHexString(keyBuf.AsSpan(0, finalLen));
+                string hexKey = Convert.ToHexString(finalKeyBuf[..finalLen]);
                 if (!seenKeys.Add(hexKey))
                 {
                     uniqueViolation = true;
@@ -604,6 +644,153 @@ public static class ConservativeRepairer
             }
         }
         return true;
+    }
+
+    private static void PropagateAtomicComplexTableSuppression(
+        DamageAuditReport audit,
+        FormatDescriptor d,
+        HashSet<int> suppressedIds,
+        HashSet<string> suppressedNames,
+        List<SalvageEntry> entries,
+        ref int suppressedCount)
+    {
+        var auditedById = new Dictionary<int, AuditedTable>(audit.AuditedTables.Count);
+        foreach (AuditedTable at in audit.AuditedTables)
+        {
+            auditedById.TryAdd(at.ObjectRow.Id, at);
+        }
+        var objectById = new Dictionary<int, DatabaseCompactor.SourceObjectRow>(audit.SourceObjects.Count);
+        foreach (DatabaseCompactor.SourceObjectRow obj in audit.SourceObjects)
+        {
+            objectById.TryAdd(obj.Id, obj);
+        }
+
+        var complexPairs = new List<(int ConceptualId, int FlatId, string? ColumnName)>();
+        if (audit.ComplexColsDef is { } ccDef && audit.ComplexColsRows.Count > 0)
+        {
+            ColumnDescriptor? colConc = ccDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
+            ColumnDescriptor? colFlat = ccDef.Columns.SingleOrDefault(c => c.Name == "FlatTableID");
+            ColumnDescriptor? colName = ccDef.Columns.SingleOrDefault(c => c.Name == "ColumnName");
+            if (colConc is not null && colFlat is not null)
+            {
+                foreach (DatabaseCompactor.SourceRawRow row in audit.ComplexColsRows)
+                {
+                    int cId = DatabaseCompactor.ReadInt32(row, colConc);
+                    int fId = DatabaseCompactor.ReadInt32(row, colFlat);
+                    string? colNameVal = colName is not null ? DatabaseCompactor.ReadText(row, colName) : null;
+                    complexPairs.Add((cId, fId, colNameVal));
+                }
+            }
+        }
+
+        bool IsRetainedTable(int tableId) =>
+            tableId > 0
+            && !suppressedIds.Contains(tableId)
+            && auditedById.TryGetValue(tableId, out AuditedTable? at)
+            && !at.IsSuppressed
+            && at.Definition is not null;
+
+        bool SuppressTableById(int tableId, string recoveryAction, string defectEvidence, ref int count)
+        {
+            if (tableId <= 0 || !suppressedIds.Add(tableId))
+            {
+                return false;
+            }
+            string objName = $"Table#{tableId}";
+            if (auditedById.TryGetValue(tableId, out AuditedTable? at))
+            {
+                at.IsSuppressed = true;
+                objName = at.ObjectRow.Name;
+                suppressedNames.Add(objName);
+            }
+            else if (objectById.TryGetValue(tableId, out DatabaseCompactor.SourceObjectRow? obj))
+            {
+                objName = obj.Name;
+                suppressedNames.Add(objName);
+            }
+            count++;
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)tableId * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [(uint)tableId],
+                NativeObjectId: tableId,
+                ObjectName: objName,
+                DamageClass: DamageClass.BrokenCatalogLink,
+                OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                RecoveryAction: recoveryAction,
+                DestinationAssociation: null,
+                DefectEvidence: defectEvidence));
+            return true;
+        }
+
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+
+            // 1. Propagate suppression bidirectionally across MSysComplexColumns (ConceptualTableID <-> FlatTableID).
+            foreach ((int cId, int fId, _) in complexPairs)
+            {
+                bool concAlive = IsRetainedTable(cId);
+                bool flatAlive = IsRetainedTable(fId);
+                if (!concAlive && flatAlive)
+                {
+                    string flatName = auditedById.TryGetValue(fId, out AuditedTable? flatAt) ? flatAt.ObjectRow.Name : $"Table#{fId}";
+                    if (SuppressTableById(
+                        fId,
+                        "SuppressOrphanedComplexFlatTable",
+                        $"Hidden complex backing table '{flatName}' (id={fId}) suppressed atomically because conceptual table id={cId} is suppressed or absent.",
+                        ref suppressedCount))
+                    {
+                        changed = true;
+                    }
+                }
+                else if (concAlive && !flatAlive)
+                {
+                    string concName = auditedById.TryGetValue(cId, out AuditedTable? concAt) ? concAt.ObjectRow.Name : $"Table#{cId}";
+                    if (SuppressTableById(
+                        cId,
+                        "SuppressComplexConceptualTableWithDamagedBacking",
+                        $"Conceptual table '{concName}' (id={cId}) suppressed atomically because its complex backing table id={fId} is suppressed or absent.",
+                        ref suppressedCount))
+                    {
+                        changed = true;
+                    }
+                }
+            }
+
+            // 2. Any retained table still carrying a NativeTypes.Complex column must have a retained MSysComplexColumns backing pair.
+            foreach (AuditedTable at in audit.AuditedTables)
+            {
+                if (!IsRetainedTable(at.ObjectRow.Id))
+                {
+                    continue;
+                }
+                foreach (ColumnDescriptor col in at.Definition!.Columns)
+                {
+                    if (col.TypeCode != NativeTypes.Complex)
+                    {
+                        continue;
+                    }
+                    bool hasRetainedBacking = complexPairs.Any(p =>
+                        p.ConceptualId == at.ObjectRow.Id
+                        && IsRetainedTable(p.FlatId)
+                        && (string.IsNullOrEmpty(p.ColumnName) || string.Equals(p.ColumnName, col.Name, StringComparison.OrdinalIgnoreCase)));
+                    if (!hasRetainedBacking)
+                    {
+                        if (SuppressTableById(
+                            at.ObjectRow.Id,
+                            "SuppressComplexConceptualTableWithMissingBacking",
+                            $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) lacks a retained backing flat table in MSysComplexColumns; table suppressed atomically.",
+                            ref suppressedCount))
+                        {
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     private static List<DatabaseCompactor.SourceRawRow> FilterQueries(

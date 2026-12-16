@@ -269,6 +269,7 @@ public static class DamageClassifier
         }
 
         // Record ownership of MSysObjects and audit its rows (handling per-row/LVAL damage conservatively).
+        bool srcIsAccdb = profile.Format == FileFormat.Ace2007;
         var srcObjects = new List<DatabaseCompactor.SourceObjectRow>();
         var suppressedObjectIds = new HashSet<int>();
         var suppressedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -276,8 +277,8 @@ public static class DamageClassifier
         bool systemIndexNeedsRebuild = false;
 
         bool msysObjectsReadable = AuditMSysObjectsTable(
-            sourceImage, pageCount, objectsDef, srcHeader.SortOrder, srcSidKeystream, policy, d,
-            ref totalSalvageBudget, AddClaim, entries, srcObjects, suppressedObjectIds,
+            sourceImage, pageCount, objectsDef, srcHeader.SortOrder, srcSidKeystream, srcIsAccdb, policy, d,
+            ref totalSalvageBudget, AddClaim, entries, srcObjects, suppressedObjectIds, suppressedTableNames,
             ref rebuiltIndexCount, ref suppressedObjectCount, out bool msysObjectsIndexRebuilt);
         if (msysObjectsIndexRebuilt)
         {
@@ -290,7 +291,6 @@ public static class DamageClassifier
         }
 
         // 4. Audit remaining core system tables: MSysACEs (3), MSysQueries (4), MSysRelationships (5), MSysComplexColumns (18).
-        bool srcIsAccdb = profile.Format == FileFormat.Ace2007;
         TableDefinition? acesDef = TryDecodeTableDef(sourceImage, 3, pageCount, d, out string? acesTdefFail);
         string? acesColFail = null;
         var srcAces = new List<DatabaseCompactor.SourceAceRow>();
@@ -516,6 +516,42 @@ public static class DamageClassifier
                 suppressedObjectIds.Add(at.ObjectRow.Id);
                 suppressedTableNames.Add(at.ObjectRow.Name);
             }
+        }
+
+        // Never trust first traversal order on DuplicatePageOwnership for core system tables (F-175):
+        // MSysObjects (2), MSysACEs (3), MSysQueries (4), MSysRelationships (5), or MSysComplexColumns (18).
+        List<int> contestedCoreIds =
+        [
+            .. DatabaseCompactor.CoreSystemTableIds.Where(contestedObjects.Contains).Order(),
+        ];
+        if (srcIsAccdb && contestedObjects.Contains(18))
+        {
+            contestedCoreIds.Add(18);
+        }
+        if (contestedCoreIds.Count > 0)
+        {
+            string coreNames = string.Join(", ", contestedCoreIds.Select(static id => id switch
+            {
+                2 => "MSysObjects",
+                3 => "MSysACEs",
+                4 => "MSysQueries",
+                5 => "MSysRelationships",
+                18 => "MSysComplexColumns",
+                _ => $"SystemTable#{id}",
+            }));
+            entries.Add(new SalvageEntry(
+                StartOffset: (long)contestedCoreIds[0] * d.PageSize,
+                Length: d.PageSize,
+                PageNumbers: [.. contestedCoreIds.Select(static id => (uint)id)],
+                NativeObjectId: contestedCoreIds[0],
+                ObjectName: coreNames,
+                DamageClass: DamageClass.DuplicatePageOwnership,
+                OutcomeKind: SalvageOutcomeKind.Uncertain,
+                RecoveryAction: "RefuseContestedCoreSystemTableOwnership",
+                DestinationAssociation: null,
+                DefectEvidence: $"Core system table(s) [{coreNames}] have contested physical page ownership; first traversal order is not trusted and contested system rows cannot be safely published (F-175)."));
+            AuditOrphanPages(sourceImage, pageCount, d, [.. pageOwnership.Keys], globalFreePages, entries, ref suppressedObjectCount);
+            return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
         // 7. Decide damaged index rebuilds ONLY when AllRowsVerifiedComplete && !HasDataDamage && !HasOwnershipConflict on table data!
@@ -893,6 +929,7 @@ public static class DamageClassifier
         TableDefinition table,
         TextSortOrder sortOrder,
         ReadOnlySpan<byte> srcSidKeystream,
+        bool srcIsAccdb,
         RepairPolicy policy,
         FormatDescriptor d,
         ref long totalSalvageBudget,
@@ -900,6 +937,7 @@ public static class DamageClassifier
         List<SalvageEntry> entries,
         List<DatabaseCompactor.SourceObjectRow> objectsOut,
         HashSet<int> suppressedObjectIds,
+        HashSet<string> suppressedTableNames,
         ref int rebuiltIndexCount,
         ref int suppressedObjectCount,
         out bool indexRebuilt)
@@ -1087,45 +1125,45 @@ public static class DamageClassifier
                             fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, read.Value, null, false);
                             break;
                         case FieldOutcome.Bytes:
-                        {
-                            ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
-                            if (col.UsesLongValueStorage)
                             {
-                                if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
-                                        out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
+                                ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
+                                if (col.UsesLongValueStorage)
                                 {
-                                    foreach (uint lvp in lvPages)
+                                    if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
+                                            out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
                                     {
-                                        addClaim(lvp, (int)table.FirstPage, "MSysObjects", "Lval", null);
-                                        if (!lvalOwnedPages.Contains(lvp))
+                                        foreach (uint lvp in lvPages)
                                         {
-                                            entries.Add(new SalvageEntry(
-                                                StartOffset: (long)lvp * d.PageSize,
-                                                Length: d.PageSize,
-                                                PageNumbers: [lvp],
-                                                NativeObjectId: (int)table.FirstPage,
-                                                ObjectName: "MSysObjects",
-                                                DamageClass: DamageClass.AllocationMismatch,
-                                                OutcomeKind: SalvageOutcomeKind.Uncertain,
-                                                RecoveryAction: "RecordUnlistedLvalPage",
-                                                DestinationAssociation: null,
-                                                DefectEvidence: $"MSysObjects row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
+                                            addClaim(lvp, (int)table.FirstPage, "MSysObjects", "Lval", null);
+                                            if (!lvalOwnedPages.Contains(lvp))
+                                            {
+                                                entries.Add(new SalvageEntry(
+                                                    StartOffset: (long)lvp * d.PageSize,
+                                                    Length: d.PageSize,
+                                                    PageNumbers: [lvp],
+                                                    NativeObjectId: (int)table.FirstPage,
+                                                    ObjectName: "MSysObjects",
+                                                    DamageClass: DamageClass.AllocationMismatch,
+                                                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                                                    RecoveryAction: "RecordUnlistedLvalPage",
+                                                    DestinationAssociation: null,
+                                                    DefectEvidence: $"MSysObjects row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
+                                            }
                                         }
+                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
                                     }
-                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
+                                    else
+                                    {
+                                        lvalIssues.Add((col, frag, lvPages, lvFail!, isCycle));
+                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(true, false, null, true);
+                                    }
                                 }
                                 else
                                 {
-                                    lvalIssues.Add((col, frag, lvPages, lvFail!, isCycle));
-                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(true, false, null, true);
+                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, slice.ToArray(), false);
                                 }
+                                break;
                             }
-                            else
-                            {
-                                fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, slice.ToArray(), false);
-                            }
-                            break;
-                        }
                         default:
                             scalarFailed = true;
                             scalarFailReason = $"col '{col.Name}': {read.Failure}";
@@ -1210,9 +1248,19 @@ public static class DamageClassifier
                         suppressedObjectCount++;
                         continue;
                     }
-                    if (type == 6 && lvalIssues.Any(i => i.Col.Name is "Connect" or "Database"))
+                    bool hasSemanticLvalDamage = lvalIssues.Any(static i => i.Col.Name is "Connect" or "Database" or "LvProp" or "LvExtra");
+                    bool isSuppressibleCatalogObject = type is 1 or 4 or 5 or 6 or 9
+                        && !DatabaseCompactor.CoreSystemTableIds.Contains(id)
+                        && !(srcIsAccdb && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(id) && name.StartsWith("MSysComplex", StringComparison.Ordinal));
+                    if (hasSemanticLvalDamage && isSuppressibleCatalogObject)
                     {
+                        // Suppress catalog object with damaged semantic LVAL (Connect, Database, LvProp, LvExtra)
+                        // rather than stripping the field to NULL and publishing a broken catalog row (F-175, T-PLAT-49).
                         suppressedObjectIds.Add(id);
+                        if (type == d.Catalog.LocalTableType && !string.IsNullOrEmpty(name))
+                        {
+                            suppressedTableNames.Add(name);
+                        }
                         suppressedObjectCount++;
                         continue;
                     }
@@ -1368,6 +1416,22 @@ public static class DamageClassifier
                         DestinationAssociation: $"table:{tableName};index:phys#{phys.Number}",
                         DefectEvidence: $"{tableName} physical index {phys.Number} damaged ({ixFail}); rebuilt from {rowsOut.Count} verified rows."));
                 }
+                else
+                {
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)errPage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages.Count > 0 ? ixPages : [errPage],
+                        NativeObjectId: objectId,
+                        ObjectName: tableName,
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: policy.AllowIndexRebuildOnVerifiedRows
+                            ? "RecordDamagedSystemIndexAfterPartialTableAudit"
+                            : "RecordDamagedSystemIndexRebuildDisabled",
+                        DestinationAssociation: $"table:{tableName};index:phys#{phys.Number}",
+                        DefectEvidence: $"{tableName} physical index {phys.Number} damaged ({ixFail}); {(policy.AllowIndexRebuildOnVerifiedRows ? "table rows were not independently verified complete" : "index rebuild is disabled by policy")}."));
+                }
             }
         }
 
@@ -1463,6 +1527,22 @@ public static class DamageClassifier
                         RecoveryAction: "RebuildIndexFromVerifiedRows",
                         DestinationAssociation: $"table:MSysQueries;index:phys#{phys.Number}",
                         DefectEvidence: $"MSysQueries physical index {phys.Number} damaged ({ixFail}); rebuilt from {rawRows.Count} verified rows."));
+                }
+                else
+                {
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)errPage * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: ixPages.Count > 0 ? ixPages : [errPage],
+                        NativeObjectId: 4,
+                        ObjectName: "MSysQueries",
+                        DamageClass: DamageClass.DamagedIndexWithVerifiedRows,
+                        OutcomeKind: SalvageOutcomeKind.Uncertain,
+                        RecoveryAction: policy.AllowIndexRebuildOnVerifiedRows
+                            ? "RecordDamagedSystemIndexAfterPartialTableAudit"
+                            : "RecordDamagedSystemIndexRebuildDisabled",
+                        DestinationAssociation: $"table:MSysQueries;index:phys#{phys.Number}",
+                        DefectEvidence: $"MSysQueries physical index {phys.Number} damaged ({ixFail}); {(policy.AllowIndexRebuildOnVerifiedRows ? "table rows were not independently verified complete" : "index rebuild is disabled by policy")}."));
                 }
             }
         }
@@ -2045,58 +2125,58 @@ public static class DamageClassifier
                             fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, read.Value, null, false);
                             break;
                         case FieldOutcome.Bytes:
-                        {
-                            ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
-                            if (col.UsesLongValueStorage || lvalPhysCols.Contains(col.PhysicalNumber))
                             {
-                                if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
-                                        out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
+                                ReadOnlySpan<byte> slice = body.AsSpan(read.Start, read.End - read.Start);
+                                if (col.UsesLongValueStorage || lvalPhysCols.Contains(col.PhysicalNumber))
                                 {
-                                    foreach (uint lvp in lvPages)
+                                    if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
+                                            out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
                                     {
-                                        addClaim(lvp, objectId, tableName, "Lval", null);
-                                        if (!lvalOwnedPages.Contains(lvp))
+                                        foreach (uint lvp in lvPages)
                                         {
-                                            entries.Add(new SalvageEntry(
-                                                StartOffset: (long)lvp * d.PageSize,
-                                                Length: d.PageSize,
-                                                PageNumbers: [lvp],
-                                                NativeObjectId: objectId,
-                                                ObjectName: tableName,
-                                                DamageClass: DamageClass.AllocationMismatch,
-                                                OutcomeKind: SalvageOutcomeKind.Uncertain,
-                                                RecoveryAction: "RecordUnlistedLvalPage",
-                                                DestinationAssociation: null,
-                                                DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
+                                            addClaim(lvp, objectId, tableName, "Lval", null);
+                                            if (!lvalOwnedPages.Contains(lvp))
+                                            {
+                                                entries.Add(new SalvageEntry(
+                                                    StartOffset: (long)lvp * d.PageSize,
+                                                    Length: d.PageSize,
+                                                    PageNumbers: [lvp],
+                                                    NativeObjectId: objectId,
+                                                    ObjectName: tableName,
+                                                    DamageClass: DamageClass.AllocationMismatch,
+                                                    OutcomeKind: SalvageOutcomeKind.Uncertain,
+                                                    RecoveryAction: "RecordUnlistedLvalPage",
+                                                    DestinationAssociation: null,
+                                                    DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
+                                            }
                                         }
+                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
                                     }
-                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
+                                    else
+                                    {
+                                        rowHasError = true;
+                                        anyRowOrPageFailed = true;
+                                        uint[] errPages = lvPages.Count > 0 ? [dp, .. lvPages] : [dp];
+                                        entries.Add(new SalvageEntry(
+                                            StartOffset: (long)errPages[0] * d.PageSize,
+                                            Length: d.PageSize,
+                                            PageNumbers: errPages,
+                                            NativeObjectId: objectId,
+                                            ObjectName: tableName,
+                                            DamageClass: DamageClass.TruncatedLongValueChain,
+                                            OutcomeKind: isCycle ? SalvageOutcomeKind.Uncertain : SalvageOutcomeKind.EvidencedLoss,
+                                            RecoveryAction: "RetainVerifiedPrefixFragmentsAndSuppressDamagedRow",
+                                            DestinationAssociation: null,
+                                            DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL failed: {lvFail}. Prefix not zero-padded or published as intact.",
+                                            RetainedFragmentBytes: frag));
+                                    }
                                 }
                                 else
                                 {
-                                    rowHasError = true;
-                                    anyRowOrPageFailed = true;
-                                    uint[] errPages = lvPages.Count > 0 ? [dp, .. lvPages] : [dp];
-                                    entries.Add(new SalvageEntry(
-                                        StartOffset: (long)errPages[0] * d.PageSize,
-                                        Length: d.PageSize,
-                                        PageNumbers: errPages,
-                                        NativeObjectId: objectId,
-                                        ObjectName: tableName,
-                                        DamageClass: DamageClass.TruncatedLongValueChain,
-                                        OutcomeKind: isCycle ? SalvageOutcomeKind.Uncertain : SalvageOutcomeKind.EvidencedLoss,
-                                        RecoveryAction: "RetainVerifiedPrefixFragmentsAndSuppressDamagedRow",
-                                        DestinationAssociation: null,
-                                        DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL failed: {lvFail}. Prefix not zero-padded or published as intact.",
-                                        RetainedFragmentBytes: frag));
+                                    fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, slice.ToArray(), false);
                                 }
+                                break;
                             }
-                            else
-                            {
-                                fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, slice.ToArray(), false);
-                            }
-                            break;
-                        }
                         default:
                             rowHasError = true;
                             anyRowOrPageFailed = true;
@@ -2425,155 +2505,36 @@ public static class DamageClassifier
 
         ReadOnlySpan<byte> bytes = image.Span;
         var visited = new HashSet<uint>();
-        var queue = new Queue<(uint Page, int Depth, int? ExpectedLevel)>();
-        queue.Enqueue((phys.RootPage, 0, null));
-
         var leafEntries = new List<(byte[] Key, RowId Row)>();
-        var decodedPages = new Dictionary<uint, IndexPage>();
-        var leafPages = new List<uint>();
+        var leavesInOrder = new List<(uint Page, IndexPage Decoded, byte[][] FullEntries)>();
 
-        while (queue.Count > 0)
+        if (!TraverseIndexSubtree(
+            bytes, pageCount, table, phys.RootPage, depth: 0, expectedLevel: null,
+            policy, d, visited, visitedPages, leavesInOrder, leafEntries,
+            out _, out _, out failure))
         {
-            (uint pg, int depth, int? expectedLevel) = queue.Dequeue();
-            if (depth >= policy.MaxBTreeDepth)
-            {
-                failure = $"B-tree depth {depth} reached MaxBTreeDepth ({policy.MaxBTreeDepth})";
-                return false;
-            }
-            if (!visited.Add(pg))
-            {
-                failure = $"B-tree cycle or shared page at page {pg}";
-                return false;
-            }
-            visitedPages.Add(pg);
+            return false;
+        }
 
-            if (pg == 0 || pg >= pageCount)
+        // Enforce left-to-right leaf peer-chain correspondence and cross-leaf strict entry ordering (II-05 §2, F-175).
+        for (int i = 0; i < leavesInOrder.Count; i++)
+        {
+            (uint leafPage, IndexPage leaf, byte[][] leafFullEntries) = leavesInOrder[i];
+            uint expectedPrev = i == 0 ? 0u : leavesInOrder[i - 1].Page;
+            uint expectedNext = i == leavesInOrder.Count - 1 ? 0u : leavesInOrder[i + 1].Page;
+            if (leaf.PreviousPeer != expectedPrev || leaf.NextPeer != expectedNext)
             {
-                failure = $"index page {pg} is outside [1, {pageCount})";
+                failure = $"index leaf {leafPage} peer links (prev={leaf.PreviousPeer}, next={leaf.NextPeer}) disagree with left-to-right tree order (expected prev={expectedPrev}, next={expectedNext})";
                 return false;
             }
-            IndexPage? decoded = IndexPages.Decode(PageSpan(bytes, pg, d), d, out string? decFail);
-            if (decoded is null)
+            if (i > 0 && leavesInOrder[i - 1].FullEntries.Length > 0 && leafFullEntries.Length > 0)
             {
-                failure = $"index page {pg} decode failed: {decFail}";
-                return false;
-            }
-            if (decoded.Owner != table.FirstPage)
-            {
-                failure = $"index page {pg} has owner {decoded.Owner}, expected {table.FirstPage}";
-                return false;
-            }
-            if (expectedLevel is int expLvl && decoded.Level != expLvl)
-            {
-                failure = $"index page {pg} has level {decoded.Level}, expected {expLvl}";
-                return false;
-            }
-            if (decoded.IsLeaf != (decoded.Level == 0))
-            {
-                failure = $"index page {pg} leaf flag ({decoded.IsLeaf}) disagrees with level {decoded.Level}";
-                return false;
-            }
-
-            decodedPages[pg] = decoded;
-
-            // Validate peer pointers when present.
-            if (decoded.PreviousPeer != 0)
-            {
-                if (decoded.PreviousPeer >= pageCount)
+                byte[] prevLast = leavesInOrder[i - 1].FullEntries[^1];
+                byte[] currFirst = leafFullEntries[0];
+                if (IndexKeys.Compare(prevLast, currFirst) >= 0)
                 {
-                    failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} out of bounds";
+                    failure = $"index leaf {leafPage} first entry does not strictly follow last entry of previous leaf {leavesInOrder[i - 1].Page}";
                     return false;
-                }
-                IndexPage? prev = IndexPages.Decode(PageSpan(bytes, decoded.PreviousPeer, d), d, out string? pf);
-                if (prev is null || prev.Owner != table.FirstPage || prev.Level != decoded.Level || prev.NextPeer != pg)
-                {
-                    failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} invalid or non-reciprocal ({pf})";
-                    return false;
-                }
-            }
-            if (decoded.NextPeer != 0)
-            {
-                if (decoded.NextPeer >= pageCount)
-                {
-                    failure = $"index page {pg} NextPeer {decoded.NextPeer} out of bounds";
-                    return false;
-                }
-                IndexPage? next = IndexPages.Decode(PageSpan(bytes, decoded.NextPeer, d), d, out string? nf);
-                if (next is null || next.Owner != table.FirstPage || next.Level != decoded.Level || next.PreviousPeer != pg)
-                {
-                    failure = $"index page {pg} NextPeer {decoded.NextPeer} invalid or non-reciprocal ({nf})";
-                    return false;
-                }
-            }
-
-            // Validate entry ordering on this page.
-            byte[]? prevEntryFull = null;
-            for (int i = 0; i < decoded.Count; i++)
-            {
-                IndexEntryView e = decoded.Entry(i);
-                byte[] full = e.FullBytes();
-                ReadOnlySpan<byte> cmpSpan = decoded.IsLeaf ? full : full.AsSpan(0, full.Length - 4);
-                if (prevEntryFull is not null && IndexKeys.Compare(prevEntryFull, cmpSpan) >= 0)
-                {
-                    failure = $"index page {pg} entry {i} is out of key order";
-                    return false;
-                }
-                prevEntryFull = cmpSpan.ToArray();
-
-                if (decoded.IsLeaf)
-                {
-                    uint dataPg = e.DataPage;
-                    byte rowSlot = e.RowSlot;
-                    if (dataPg == 0 || dataPg >= pageCount)
-                    {
-                        failure = $"index leaf {pg} entry {i} references out-of-range data page {dataPg}";
-                        return false;
-                    }
-                    ReadOnlySpan<byte> dataPageSpan = PageSpan(bytes, dataPg, d);
-                    if (dataPageSpan[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPageSpan, d)
-                        || (uint)d.DataPage.Owner.Read(dataPageSpan) != table.FirstPage)
-                    {
-                        failure = $"index leaf {pg} entry {i} references invalid data page {dataPg}";
-                        return false;
-                    }
-                    SlotView? slot = DataPages.CheckedSlot(dataPageSpan, rowSlot, d, out string? sf);
-                    if (slot is null || slot.Value.Deleted)
-                    {
-                        failure = $"index leaf {pg} entry {i} references missing/deleted row ({dataPg},{rowSlot}): {sf}";
-                        return false;
-                    }
-                    leafEntries.Add((e.Key.ToArray(), new RowId(dataPg, rowSlot)));
-                }
-                else
-                {
-                    if (e.ChildPage is not uint child || child == 0 || child >= pageCount)
-                    {
-                        failure = $"index interior {pg} entry {i} has invalid child page";
-                        return false;
-                    }
-                    queue.Enqueue((child, depth + 1, decoded.Level - 1));
-                }
-            }
-
-            if (decoded.IsLeaf)
-            {
-                leafPages.Add(pg);
-            }
-            else
-            {
-                if (decoded.Count == 0 && decoded.TailChild == 0)
-                {
-                    failure = $"index interior page {pg} has 0 entries and 0 TailChild";
-                    return false;
-                }
-                if (decoded.TailChild != 0)
-                {
-                    if (decoded.TailChild >= pageCount)
-                    {
-                        failure = $"index interior {pg} TailChild {decoded.TailChild} out of bounds";
-                        return false;
-                    }
-                    queue.Enqueue((decoded.TailChild, depth + 1, decoded.Level - 1));
                 }
             }
         }
@@ -2585,7 +2546,8 @@ public static class DamageClassifier
             var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
             var expectedRows = new HashSet<RowId>();
             var expectedKeysByRow = new Dictionary<RowId, byte[]>();
-            byte[] keyBuf = new byte[Math.Max(8192, phys.Columns.Count * 4096)];
+            byte[] colScratch = DatabaseCompactor.AllocateSingleFieldKeyScratch(phys.Columns, colByPhys, sortOrder);
+            Span<byte> finalKeyBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
             bool allKeysEncoded = true;
 
             foreach ((DatabaseCompactor.SourceRawRow row, RowId rowId) in verifiedRows)
@@ -2604,26 +2566,14 @@ public static class DamageClassifier
                 expectedRows.Add(rowId);
                 if (allKeysEncoded)
                 {
-                    int pos = 0;
-                    foreach (IndexColumn ic in phys.Columns)
+                    if (DatabaseCompactor.TryEncodeCompositeIndexKey(
+                        phys.Columns, colByPhys, row, sortOrder, ref colScratch, finalKeyBuf, out int finalLen, out _))
                     {
-                        if (!colByPhys.TryGetValue(ic.PhysicalNumber, out ColumnDescriptor? col) || keyBuf.Length - pos < 520)
-                        {
-                            allKeysEncoded = false;
-                            break;
-                        }
-                        DatabaseCompactor.SourceFieldData f = DatabaseCompactor.GetFieldOrNull(row, col.PhysicalNumber);
-                        if (!DatabaseCompactor.TryEncodeIndexField(col, f, ic.Ascending, sortOrder, keyBuf.AsSpan(pos), out int w, out _, isCompositeIndex: phys.Columns.Count > 1))
-                        {
-                            allKeysEncoded = false;
-                            break;
-                        }
-                        pos += w;
+                        expectedKeysByRow[rowId] = finalKeyBuf[..finalLen].ToArray();
                     }
-                    if (allKeysEncoded)
+                    else
                     {
-                        int finalLen = IndexKeys.FinishComposite(keyBuf, pos);
-                        expectedKeysByRow[rowId] = keyBuf.AsSpan(0, finalLen).ToArray();
+                        allKeysEncoded = false;
                     }
                 }
             }
@@ -2650,6 +2600,225 @@ public static class DamageClassifier
             }
         }
 
+        return true;
+    }
+
+    private static bool TraverseIndexSubtree(
+        ReadOnlySpan<byte> bytes,
+        uint pageCount,
+        TableDefinition table,
+        uint pg,
+        int depth,
+        int? expectedLevel,
+        RepairPolicy policy,
+        FormatDescriptor d,
+        HashSet<uint> visited,
+        List<uint> visitedPages,
+        List<(uint Page, IndexPage Decoded, byte[][] FullEntries)> leavesInOrder,
+        List<(byte[] Key, RowId Row)> leafEntries,
+        out byte[]? minEntry,
+        out byte[]? maxEntry,
+        out string? failure)
+    {
+        minEntry = null;
+        maxEntry = null;
+        failure = null;
+
+        if (depth >= policy.MaxBTreeDepth)
+        {
+            failure = $"B-tree depth {depth} reached MaxBTreeDepth ({policy.MaxBTreeDepth})";
+            return false;
+        }
+        if (!visited.Add(pg))
+        {
+            failure = $"B-tree cycle or shared page at page {pg}";
+            return false;
+        }
+        visitedPages.Add(pg);
+
+        if (pg == 0 || pg >= pageCount)
+        {
+            failure = $"index page {pg} is outside [1, {pageCount})";
+            return false;
+        }
+        IndexPage? decoded = IndexPages.Decode(PageSpan(bytes, pg, d), d, out string? decFail);
+        if (decoded is null)
+        {
+            failure = $"index page {pg} decode failed: {decFail}";
+            return false;
+        }
+        if (decoded.Owner != table.FirstPage)
+        {
+            failure = $"index page {pg} has owner {decoded.Owner}, expected {table.FirstPage}";
+            return false;
+        }
+        if (expectedLevel is int expLvl && decoded.Level != expLvl)
+        {
+            failure = $"index page {pg} has level {decoded.Level}, expected {expLvl}";
+            return false;
+        }
+        if (decoded.IsLeaf != (decoded.Level == 0))
+        {
+            failure = $"index page {pg} leaf flag ({decoded.IsLeaf}) disagrees with level {decoded.Level}";
+            return false;
+        }
+
+        // Validate peer pointers when present.
+        if (decoded.PreviousPeer != 0)
+        {
+            if (decoded.PreviousPeer >= pageCount)
+            {
+                failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} out of bounds";
+                return false;
+            }
+            IndexPage? prev = IndexPages.Decode(PageSpan(bytes, decoded.PreviousPeer, d), d, out string? pf);
+            if (prev is null || prev.Owner != table.FirstPage || prev.Level != decoded.Level || prev.NextPeer != pg)
+            {
+                failure = $"index page {pg} PreviousPeer {decoded.PreviousPeer} invalid or non-reciprocal ({pf})";
+                return false;
+            }
+        }
+        if (decoded.NextPeer != 0)
+        {
+            if (decoded.NextPeer >= pageCount)
+            {
+                failure = $"index page {pg} NextPeer {decoded.NextPeer} out of bounds";
+                return false;
+            }
+            IndexPage? next = IndexPages.Decode(PageSpan(bytes, decoded.NextPeer, d), d, out string? nf);
+            if (next is null || next.Owner != table.FirstPage || next.Level != decoded.Level || next.PreviousPeer != pg)
+            {
+                failure = $"index page {pg} NextPeer {decoded.NextPeer} invalid or non-reciprocal ({nf})";
+                return false;
+            }
+        }
+
+        // Validate intra-page strict entry ordering and collect full entry bytes.
+        var pageEntries = new byte[decoded.Count][];
+        byte[]? prevEntryCmp = null;
+        for (int i = 0; i < decoded.Count; i++)
+        {
+            IndexEntryView e = decoded.Entry(i);
+            byte[] full = e.FullBytes();
+            if (full.Length < 4)
+            {
+                failure = $"index page {pg} entry {i} length {full.Length} is shorter than 4-byte trailer";
+                return false;
+            }
+            ReadOnlySpan<byte> cmpSpan = decoded.IsLeaf ? full : full.AsSpan(0, full.Length - 4);
+            if (prevEntryCmp is not null && IndexKeys.Compare(prevEntryCmp, cmpSpan) >= 0)
+            {
+                failure = $"index page {pg} entry {i} is out of key order";
+                return false;
+            }
+            prevEntryCmp = cmpSpan.ToArray();
+            pageEntries[i] = full;
+
+            if (decoded.IsLeaf)
+            {
+                uint dataPg = e.DataPage;
+                byte rowSlot = e.RowSlot;
+                if (dataPg == 0 || dataPg >= pageCount)
+                {
+                    failure = $"index leaf {pg} entry {i} references out-of-range data page {dataPg}";
+                    return false;
+                }
+                ReadOnlySpan<byte> dataPageSpan = PageSpan(bytes, dataPg, d);
+                if (dataPageSpan[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(dataPageSpan, d)
+                    || (uint)d.DataPage.Owner.Read(dataPageSpan) != table.FirstPage)
+                {
+                    failure = $"index leaf {pg} entry {i} references invalid data page {dataPg}";
+                    return false;
+                }
+                SlotView? slot = DataPages.CheckedSlot(dataPageSpan, rowSlot, d, out string? sf);
+                if (slot is null || slot.Value.Deleted)
+                {
+                    failure = $"index leaf {pg} entry {i} references missing/deleted row ({dataPg},{rowSlot}): {sf}";
+                    return false;
+                }
+                leafEntries.Add((e.Key.ToArray(), new RowId(dataPg, rowSlot)));
+            }
+        }
+
+        if (decoded.IsLeaf)
+        {
+            leavesInOrder.Add((pg, decoded, pageEntries));
+            if (pageEntries.Length > 0)
+            {
+                minEntry = pageEntries[0];
+                maxEntry = pageEntries[^1];
+            }
+            return true;
+        }
+
+        // Interior page: traverse children left-to-right and enforce Jet/ACE separator fence bounds (II-05 §2).
+        if (decoded.TailChild == 0 || decoded.TailChild >= pageCount)
+        {
+            failure = decoded.TailChild == 0
+                ? $"index interior page {pg} has TailChild=0"
+                : $"index interior {pg} TailChild {decoded.TailChild} out of bounds";
+            return false;
+        }
+
+        int childLevel = decoded.Level - 1;
+        for (int i = 0; i < decoded.Count; i++)
+        {
+            if (decoded.Entry(i).ChildPage is not uint child || child == 0 || child >= pageCount)
+            {
+                failure = $"index interior {pg} entry {i} has invalid child page";
+                return false;
+            }
+            if (!TraverseIndexSubtree(
+                bytes, pageCount, table, child, depth + 1, childLevel,
+                policy, d, visited, visitedPages, leavesInOrder, leafEntries,
+                out byte[]? cMin, out byte[]? cMax, out failure))
+            {
+                return false;
+            }
+            minEntry ??= cMin;
+            // Interior entry i's leaf-portion (full[..^4]) is the high fence for child i and strict lower bound for child i+1.
+            if (i > 0 && cMin is not null)
+            {
+                ReadOnlySpan<byte> prevFence = pageEntries[i - 1].AsSpan(0, pageEntries[i - 1].Length - 4);
+                if (IndexKeys.Compare(cMin, prevFence) <= 0)
+                {
+                    failure = $"index interior {pg} child {child} min entry is not strictly above previous fence [{i - 1}]";
+                    return false;
+                }
+            }
+            ReadOnlySpan<byte> fence = pageEntries[i].AsSpan(0, pageEntries[i].Length - 4);
+            if (cMax is not null && IndexKeys.Compare(cMax, fence) > 0)
+            {
+                failure = $"index interior {pg} child {child} max entry exceeds fence [{i}]";
+                return false;
+            }
+            if (cMax is not null)
+            {
+                maxEntry = cMax;
+            }
+        }
+
+        if (!TraverseIndexSubtree(
+            bytes, pageCount, table, decoded.TailChild, depth + 1, childLevel,
+            policy, d, visited, visitedPages, leavesInOrder, leafEntries,
+            out byte[]? tailMin, out byte[]? tailMax, out failure))
+        {
+            return false;
+        }
+        if (pageEntries.Length > 0 && tailMin is not null)
+        {
+            ReadOnlySpan<byte> lastFence = pageEntries[^1].AsSpan(0, pageEntries[^1].Length - 4);
+            if (IndexKeys.Compare(tailMin, lastFence) <= 0)
+            {
+                failure = $"index interior {pg} tail child {decoded.TailChild} min entry is not strictly above last fence";
+                return false;
+            }
+        }
+        minEntry ??= tailMin;
+        if (tailMax is not null)
+        {
+            maxEntry = tailMax;
+        }
         return true;
     }
 

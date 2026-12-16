@@ -151,30 +151,27 @@ public static class DatabasePasswordService
         };
 
         var source = new PageSource(cache, workspace);
-        if ((xor0 | xor1) != 0)
+        if (!TryCollectSidPatches(source, catalog, catalog.ObjectTable, "Owner", pageCount, d, xor0, xor1, edits, footprint, out string? objTag, out string? objFail))
         {
-            if (!TryCollectSidPatches(source, catalog, catalog.ObjectTable, "Owner", pageCount, d, xor0, xor1, edits, footprint, out string? objFail))
+            return new NewPasswordOutcome(null, null, objTag ?? "NotModelled.NewPassword", objFail);
+        }
+        if (catalog.TablesContainer is { } tablesContainer
+            && catalog.ByName(tablesContainer, "MSysACEs").Single is { } acesEntry
+            && TableDefSegmentView.Open((uint)acesEntry.Id, p =>
             {
-                return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", objFail);
-            }
-            if (catalog.TablesContainer is { } tablesContainer
-                && catalog.ByName(tablesContainer, "MSysACEs").Single is { } acesEntry
-                && TableDefSegmentView.Open((uint)acesEntry.Id, p =>
-                {
-                    using PagePin? pin = source.Pin(p).Pin;
-                    return pin?.Bytes.ToArray();
-                }, d, 64, out _) is { } acesView
-                && TableDefDecoder.Decode(acesView, (uint)acesEntry.Id, d, out _) is { } acesTable)
+                using PagePin? pin = source.Pin(p).Pin;
+                return pin?.Bytes.ToArray();
+            }, d, 64, out _) is { } acesView
+            && TableDefDecoder.Decode(acesView, (uint)acesEntry.Id, d, out _) is { } acesTable)
+        {
+            if (!TryCollectSidPatches(source, catalog, acesTable, "SID", pageCount, d, xor0, xor1, edits, footprint, out string? aceTag, out string? aceFail))
             {
-                if (!TryCollectSidPatches(source, catalog, acesTable, "SID", pageCount, d, xor0, xor1, edits, footprint, out string? aceFail))
-                {
-                    return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", aceFail);
-                }
+                return new NewPasswordOutcome(null, null, aceTag ?? "NotModelled.NewPassword", aceFail);
             }
-            else
-            {
-                return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "MSysACEs table could not be opened for SID re-masking");
-            }
+        }
+        else if ((xor0 | xor1) != 0)
+        {
+            return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "MSysACEs table could not be opened for SID re-masking");
         }
 
         using MutationSemantics objectSemantics = MutationSemantics.Compile(
@@ -217,8 +214,10 @@ public static class DatabasePasswordService
         byte xor1,
         List<PageEdit> edits,
         List<LockResource> footprint,
+        out string? notModelledTag,
         out string? failure)
     {
+        notModelledTag = null;
         failure = null;
         ColumnDescriptor? col = table.Columns.FirstOrDefault(c => string.Equals(c.Name, columnName, StringComparison.Ordinal));
         if (col is null)
@@ -250,7 +249,22 @@ public static class DatabasePasswordService
                     failure = fr.Failure;
                     return false;
                 }
-                if (fr.Outcome != FieldOutcome.Bytes || fr.End - fr.Start != 2)
+                if (fr.Outcome != FieldOutcome.Bytes)
+                {
+                    continue;
+                }
+                int sidLen = fr.End - fr.Start;
+                if (sidLen == 0)
+                {
+                    continue;
+                }
+                if (sidLen != 2)
+                {
+                    notModelledTag = "NotModelled.NewPasswordCustomSid";
+                    failure = $"custom {sidLen}-byte {columnName} SID on row {row.Root} is not recorded for NewPassword";
+                    return false;
+                }
+                if ((xor0 | xor1) == 0)
                 {
                     continue;
                 }

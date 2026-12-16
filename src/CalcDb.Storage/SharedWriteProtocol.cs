@@ -392,10 +392,17 @@ public sealed class SharedLockRequestCoordinator
 
         if (budgetPolicy is not null)
         {
+            HashSet<LockResource> existingSet = existingHeldLocalLocks is { Count: > 0 }
+                ? [.. existingHeldLocalLocks]
+                : [];
+            int additionalLocks = CountDistinctAdditionalLockUnits(
+                request.LocalConflictFootprint,
+                request.ExpandedNativePlan,
+                existingSet);
             LockBudgetOutcome budgetOutcome = budgetPolicy.TryReserve(
                 request.LockerId,
-                request.LocalConflictFootprint.Count + request.ExpandedNativePlan.Count,
-                existingHeldLocalLocks ?? []);
+                additionalLocks,
+                existingSet);
             if (budgetOutcome.Exceeded)
             {
                 lock (_latch)
@@ -881,6 +888,43 @@ public sealed class SharedLockRequestCoordinator
         return new LockRequestResult(false, request, anyReleaseFailed ? held : null, failureDetail, nativeError);
     }
 
+    private static int CountDistinctAdditionalLockUnits(
+        IReadOnlyList<LockResource> localFootprint,
+        IReadOnlyList<NativeRangeRequest> expandedNativePlan,
+        HashSet<LockResource> existingHeld)
+    {
+        HashSet<LockResource>? distinctLocal = null;
+        int newLocalCount = 0;
+        if (localFootprint.Count > 0)
+        {
+            distinctLocal = new HashSet<LockResource>(localFootprint.Count);
+            foreach (LockResource res in localFootprint)
+            {
+                if (distinctLocal.Add(res) && !existingHeld.Contains(res))
+                {
+                    newLocalCount++;
+                }
+            }
+        }
+        int distinctLocalCount = distinctLocal?.Count ?? 0;
+
+        int distinctNativeCount = 0;
+        if (expandedNativePlan.Count > 0)
+        {
+            var distinctNative = new HashSet<(NativeResourceNamespace, ulong, ulong, NativeLockMode)>(expandedNativePlan.Count);
+            foreach (NativeRangeRequest nativeReq in expandedNativePlan)
+            {
+                distinctNative.Add((nativeReq.ResourceNamespace, nativeReq.Offset, nativeReq.Length, nativeReq.SharedOrExclusive));
+            }
+            distinctNativeCount = distinctNative.Count;
+        }
+
+        // LocalConflictFootprint and ExpandedNativePlan are the local and native projections of the same logical locks;
+        // never charge 2x by summing both counts, and charge only native ranges that exceed the local footprint.
+        int extraNativeBeyondLocal = Math.Max(0, distinctNativeCount - distinctLocalCount);
+        return newLocalCount + extraNativeBeyondLocal;
+    }
+
     private static NativeRangeReleaseResult ReleaseGrantExact(INativeRangeAdapter adapter, NativeGrant grant, LockerId locker) =>
         adapter.Release(grant, locker);
 }
@@ -1053,12 +1097,12 @@ public sealed class ExternalPublicationGate
     public void Release(ExternalPublicationGateLease lease)
     {
         ArgumentNullException.ThrowIfNull(lease);
-        if (!lease.MarkReleased())
-        {
-            return;
-        }
         lock (_latch)
         {
+            if (!lease.MarkReleased())
+            {
+                return;
+            }
             if (ReferenceEquals(_current, lease))
             {
                 _current = null;
@@ -1069,23 +1113,17 @@ public sealed class ExternalPublicationGate
     public void ReleaseForReplan(ExternalPublicationGateLease lease)
     {
         ArgumentNullException.ThrowIfNull(lease);
-        bool releasedThisGate;
         lock (_latch)
         {
+            if (!lease.MarkReleased())
+            {
+                return;
+            }
             if (ReferenceEquals(_current, lease))
             {
                 _replanReleases++;
                 _current = null;
-                releasedThisGate = true;
             }
-            else
-            {
-                releasedThisGate = false;
-            }
-        }
-        if (releasedThisGate)
-        {
-            lease.MarkReleased();
         }
     }
 }
@@ -1309,6 +1347,10 @@ public sealed class RetiredPageQuarantine
             _activeParticipants.Remove(participant);
             _memoHolds.RemoveAll(h => h.Reader == participant);
             _lvCaptureHolds.RemoveAll(h => h.Reader == participant && h.RegisteredViewSerial is null);
+            foreach (RetiredPageEntry entry in _retired.Values)
+            {
+                entry.RemainingConcurrentParticipants.Remove(participant);
+            }
             EvaluateEligibilityLocked();
         }
     }
@@ -1398,12 +1440,21 @@ public sealed class RetiredPageQuarantine
                 return false;
             }
 
-            if (entry.State != RetiredPageState.EligibleForReuse)
+            bool singleUserDelayEligible = Policy == RetiredPageReusePolicy.DelayUntilLastUserCloses
+                && owner == entry.RetiringOwner
+                && _activeParticipants.Count == 1
+                && _activeParticipants.Contains(owner)
+                && entry.RemainingConcurrentParticipants.Count == 0;
+            if (entry.State != RetiredPageState.EligibleForReuse && !singleUserDelayEligible)
             {
                 refusalReason = $"Retired LV page {pageNumber} is still {entry.State} (activeParticipants={_activeParticipants.Count}); native map bit must remain non-free (II-09 §26).";
                 return false;
             }
 
+            if (singleUserDelayEligible)
+            {
+                entry.State = RetiredPageState.EligibleForReuse;
+            }
             entry.IsNativeMapFree = true;
             refusalReason = null;
             return true;
@@ -1466,6 +1517,41 @@ public sealed class RetiredPageQuarantine
     }
 
     /// <summary>
+    /// Commit-time atomic check and LVAL retirement (II-09 §26, R-LOCK-4 <c>WRITE-LV</c>): validates no other reader
+    /// holds a memo read on <c>(rowRootPage, rowSlot)</c> and retires <paramref name="oldLvPage"/> only once publication
+    /// commits. Call <see cref="CanReplaceMemo"/> during pre-flight validation so aborted writes never leak live pages
+    /// into quarantine, or call <see cref="TryRollbackRetiredPage"/> if a speculative retirement rolls back.
+    /// </summary>
+    public bool CommitMemoReplacement(
+        LockerId writer,
+        uint rowRootPage,
+        byte rowSlot,
+        uint oldLvPage,
+        out int? daoError,
+        out string? detail,
+        out RetiredPageRecord? retiredRecord)
+    {
+        lock (_latch)
+        {
+            foreach (MemoReadHold hold in _memoHolds)
+            {
+                if (hold.Reader != writer && hold.RowRootPage == rowRootPage && hold.RowSlot == rowSlot)
+                {
+                    daoError = 3186;
+                    detail = $"Could not save; currently locked by user 'admin' (memo reader {hold.Reader.Value} holds row ({rowRootPage},{rowSlot})).";
+                    retiredRecord = null;
+                    return false;
+                }
+            }
+
+            retiredRecord = oldLvPage != 0 ? RetirePageLocked(oldLvPage, writer) : null;
+            daoError = null;
+            detail = null;
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Check whether <paramref name="writer"/> may replace the memo on <c>(rowRootPage, rowSlot)</c> and retire
     /// <paramref name="oldLvPage"/>. Active memo reads by another reader on the same row fail with <c>3186</c>
     /// (<c>q2/write-lv-replace-after-memo-read</c>); pending edits on the data page are checked separately (<c>3260</c>).
@@ -1476,28 +1562,25 @@ public sealed class RetiredPageQuarantine
         byte rowSlot,
         uint oldLvPage,
         out int? daoError,
-        out string? detail)
+        out string? detail) =>
+        CommitMemoReplacement(writer, rowRootPage, rowSlot, oldLvPage, out daoError, out detail, out _);
+
+    /// <summary>
+    /// Roll back a pre-commit page retirement owned by <paramref name="retiringOwner"/> when the enclosing write or
+    /// publication aborts before commit, provided the page has not already been marked free in the native map or reused.
+    /// </summary>
+    public bool TryRollbackRetiredPage(uint pageNumber, LockerId retiringOwner)
     {
         lock (_latch)
         {
-            foreach (MemoReadHold hold in _memoHolds)
+            if (!_retired.TryGetValue(pageNumber, out RetiredPageEntry? entry)
+                || entry.RetiringOwner != retiringOwner
+                || entry.State == RetiredPageState.Reused
+                || entry.IsNativeMapFree)
             {
-                if (hold.Reader != writer && hold.RowRootPage == rowRootPage && hold.RowSlot == rowSlot)
-                {
-                    daoError = 3186;
-                    detail = $"Could not save; currently locked by user 'admin' (memo reader {hold.Reader.Value} holds row ({rowRootPage},{rowSlot})).";
-                    return false;
-                }
+                return false;
             }
-
-            if (oldLvPage != 0)
-            {
-                RetirePageLocked(oldLvPage, writer);
-            }
-
-            daoError = null;
-            detail = null;
-            return true;
+            return _retired.Remove(pageNumber);
         }
     }
 
@@ -1542,7 +1625,15 @@ public sealed class RetiredPageQuarantine
                     refusalReason = $"Retired page {pageNumber} remains quarantined until other active participants close ({_activeParticipants.Count} active).";
                     return false;
                 }
-                if (entry.State == RetiredPageState.Quarantined && _activeParticipants.Count > 0)
+                if (entry.RemainingConcurrentParticipants.Count > 0)
+                {
+                    refusalReason = $"Retired page {pageNumber} remains quarantined until concurrent retirement participants close ({entry.RemainingConcurrentParticipants.Count} remaining).";
+                    return false;
+                }
+                bool soleRetiringOwner = _activeParticipants.Count == 1
+                    && _activeParticipants.Contains(allocator)
+                    && allocator == entry.RetiringOwner;
+                if (entry.State == RetiredPageState.Quarantined && _activeParticipants.Count > 0 && !soleRetiringOwner)
                 {
                     refusalReason = $"Retired page {pageNumber} awaits last-user close before native map reuse.";
                     return false;
@@ -1578,7 +1669,9 @@ public sealed class RetiredPageQuarantine
     private RetiredPageRecord RetirePageLocked(uint pageNumber, LockerId retiringOwner)
     {
         _activeParticipants.Add(retiringOwner);
-        var entry = new RetiredPageEntry(pageNumber, retiringOwner, [.. _activeParticipants])
+        var otherAtRetirement = new HashSet<LockerId>(_activeParticipants);
+        otherAtRetirement.Remove(retiringOwner);
+        var entry = new RetiredPageEntry(pageNumber, retiringOwner, [.. _activeParticipants], otherAtRetirement)
         {
             State = RetiredPageState.Quarantined,
             IsNativeMapFree = false, // II-09 §26: keep retired page non-free in native map while quarantined
@@ -1613,26 +1706,40 @@ public sealed class RetiredPageQuarantine
 
     private void EvaluateEligibilityLocked()
     {
-        if (!IsQualified || _activeParticipants.Count != 0)
+        if (!IsQualified)
         {
             return;
         }
         foreach (RetiredPageEntry entry in _retired.Values)
         {
-            if (entry.State == RetiredPageState.Quarantined && !HasActiveLvReferenceLocked(entry.PageNumber, out _))
+            if (entry.State != RetiredPageState.Quarantined || HasActiveLvReferenceLocked(entry.PageNumber, out _))
+            {
+                continue;
+            }
+            bool allClosed = _activeParticipants.Count == 0;
+            bool soleRetiringOwnerLeft = Policy == RetiredPageReusePolicy.DelayUntilLastUserCloses
+                && _activeParticipants.Count == 1
+                && _activeParticipants.Contains(entry.RetiringOwner)
+                && entry.RemainingConcurrentParticipants.Count == 0;
+            if (allClosed || soleRetiringOwnerLeft)
             {
                 entry.State = RetiredPageState.EligibleForReuse;
             }
         }
     }
 
-    private sealed class RetiredPageEntry(uint pageNumber, LockerId retiringOwner, IReadOnlyList<LockerId> participants)
+    private sealed class RetiredPageEntry(
+        uint pageNumber,
+        LockerId retiringOwner,
+        IReadOnlyList<LockerId> participants,
+        HashSet<LockerId> remainingConcurrentParticipants)
     {
         public uint PageNumber { get; } = pageNumber;
         public LockerId RetiringOwner { get; } = retiringOwner;
         public RetiredPageState State { get; set; } = RetiredPageState.Quarantined;
         public bool IsNativeMapFree { get; set; }
         public IReadOnlyList<LockerId> Participants { get; } = participants;
+        public HashSet<LockerId> RemainingConcurrentParticipants { get; } = remainingConcurrentParticipants;
 
         public RetiredPageRecord ToRecord() => new(PageNumber, RetiringOwner, State, IsNativeMapFree, Participants);
     }

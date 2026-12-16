@@ -267,7 +267,8 @@ public static class DatabaseCompactor
         }
 
         // 5. ACCDB -> Jet 4 MDB guard: refuse databases using attachments, multi-valued lookup fields, or calculated fields -> 3818
-        // (evidence/r-cplx-rebuild/compact-complex-fixtures: mv-text, types, attach, calc -> 3818; history -> succeeds).
+        // (evidence/r-cplx-rebuild/compact-complex-fixtures: mv-text, types, attach, calc -> 3818; history -> succeeds),
+        // and refuse ACCDB-only modern scalar types (BigInt 0x13, ExtendedDateTime 0x14) rather than emitting a corrupt Jet 4 MDB.
         if (isAccdbToMdb)
         {
             if (srcComplexCols.Count > 0 || userTables.Any(HasComplexOrCalculatedColumn))
@@ -275,6 +276,13 @@ public static class DatabaseCompactor
                 return CompactResult.Fail(
                     CompactFailureKind.ComplexToJet4,
                     "Operation cannot be completed on this database because it uses attachments or multi-valued lookup fields.");
+            }
+            if (userTables.Any(HasModernAceOnlyColumn))
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    "CompactDatabase from ACCDB to Jet 4 MDB for tables with BigInt (0x13) or ExtendedDateTime (0x14) columns is not recorded",
+                    "NotModelled.CompactModernTypesToJet4");
             }
         }
         if (srcProfile.Format == FileFormat.Ace2010 && request.TargetFormat == FileFormat.Ace2007 && !srcIsAgileFlagged)
@@ -569,6 +577,18 @@ public static class DatabaseCompactor
         return false;
     }
 
+    internal static bool HasModernAceOnlyColumn(SourceUserTable table)
+    {
+        foreach (ColumnDescriptor col in table.Definition.Columns)
+        {
+            if (col.TypeCode is NativeTypes.BigInt or NativeTypes.ExtendedDateTime)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static uint AllocatePage(List<byte[]> pages, FormatDescriptor d)
     {
         uint pageNumber = (uint)pages.Count;
@@ -761,30 +781,30 @@ public static class DatabaseCompactor
                             fields[col.PhysicalNumber] = new SourceFieldData(false, read.Value, null, false);
                             break;
                         case FieldOutcome.Bytes:
-                        {
-                            ReadOnlySpan<byte> slice = rowView.Body.Slice(read.Start, read.End - read.Start);
-                            if (col.UsesLongValueStorage || table.LongValueMaps.Any(m => m.PhysicalNumber == col.PhysicalNumber))
                             {
-                                LongValuePlan? plan = LongValuePlan.Inspect(slice, out string? planFail);
-                                if (plan is null)
+                                ReadOnlySpan<byte> slice = rowView.Body.Slice(read.Start, read.End - read.Start);
+                                if (col.UsesLongValueStorage || table.LongValueMaps.Any(m => m.PhysicalNumber == col.PhysicalNumber))
                                 {
-                                    failure = $"row {rowView.Root} col '{col.Name}': {planFail}";
-                                    return false;
+                                    LongValuePlan? plan = LongValuePlan.Inspect(slice, out string? planFail);
+                                    if (plan is null)
+                                    {
+                                        failure = $"row {rowView.Root} col '{col.Name}': {planFail}";
+                                        return false;
+                                    }
+                                    byte[]? payload = LongValueReader.Read(plan, slice, cache, d, MaxLvalBudgetBytes, out TraversalFailure? lvalFail);
+                                    if (payload is null)
+                                    {
+                                        failure = $"row {rowView.Root} col '{col.Name}': {lvalFail}";
+                                        return false;
+                                    }
+                                    fields[col.PhysicalNumber] = new SourceFieldData(false, false, payload, IsLvalPayload: true);
                                 }
-                                byte[]? payload = LongValueReader.Read(plan, slice, cache, d, MaxLvalBudgetBytes, out TraversalFailure? lvalFail);
-                                if (payload is null)
+                                else
                                 {
-                                    failure = $"row {rowView.Root} col '{col.Name}': {lvalFail}";
-                                    return false;
+                                    fields[col.PhysicalNumber] = new SourceFieldData(false, false, slice.ToArray(), IsLvalPayload: false);
                                 }
-                                fields[col.PhysicalNumber] = new SourceFieldData(false, false, payload, IsLvalPayload: true);
+                                break;
                             }
-                            else
-                            {
-                                fields[col.PhysicalNumber] = new SourceFieldData(false, false, slice.ToArray(), IsLvalPayload: false);
-                            }
-                            break;
-                        }
                         default:
                             failure = $"row {rowView.Root} col '{col.Name}': {read.Failure}";
                             return false;
@@ -1315,7 +1335,8 @@ public static class DatabaseCompactor
         var colByPhys = table.Columns.ToDictionary(c => c.PhysicalNumber);
 
         var rawEntries = new List<(byte[] Key, byte[] FullEntry)>(placedRows.Count);
-        byte[] keyBuf = new byte[Math.Max(4096, phys.Columns.Count * 4096)];
+        byte[] colScratch = AllocateSingleFieldKeyScratch(phys.Columns, colByPhys, targetSort);
+        Span<byte> finalKeyBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
 
         foreach ((SourceRawRow row, RowId rowId) in placedRows)
         {
@@ -1323,20 +1344,19 @@ public static class DatabaseCompactor
             {
                 continue;
             }
-            int keyPos = 0;
-            foreach (IndexColumn ixCol in phys.Columns)
+            if (!TryEncodeCompositeIndexKey(
+                phys.Columns,
+                colByPhys,
+                row,
+                targetSort,
+                ref colScratch,
+                finalKeyBuf,
+                out int finalKeyLen,
+                out CompactResult? encFail))
             {
-                ColumnDescriptor col = colByPhys[ixCol.PhysicalNumber];
-                bool ascending = ixCol.Ascending;
-                SourceFieldData f = GetFieldOrNull(row, col.PhysicalNumber);
-                if (!TryEncodeIndexField(col, f, ascending, targetSort, keyBuf.AsSpan(keyPos), out int written, out CompactResult? encFail, isCompositeIndex: phys.Columns.Count > 1))
-                {
-                    return encFail;
-                }
-                keyPos += written;
+                return encFail;
             }
-            int finalKeyLen = IndexKeys.FinishComposite(keyBuf, keyPos);
-            byte[] keyBytes = keyBuf.AsSpan(0, finalKeyLen).ToArray();
+            byte[] keyBytes = finalKeyBuf[..finalKeyLen].ToArray();
             byte[] fullEntry = new byte[finalKeyLen + 4];
             keyBytes.CopyTo(fullEntry, 0);
             NewDatabaseSynthesizer.WriteLeafTrailer(fullEntry.AsSpan(finalKeyLen), rowId.Page, rowId.Row);
@@ -1387,6 +1407,148 @@ public static class DatabaseCompactor
             ? f
             : new SourceFieldData(IsNull: true, false, null, false);
 
+    internal static byte[] AllocateSingleFieldKeyScratch(
+        IReadOnlyList<IndexColumn> ixCols,
+        Dictionary<int, ColumnDescriptor> colByPhys,
+        TextSortOrder targetSort)
+    {
+        int maxField = 4096;
+        int maxTextPayload = Math.Max(
+            Math.Max(SortDescriptors.GeneralLegacy.MaxPayloadBytes, SortDescriptors.General.MaxPayloadBytes),
+            LocaleTextKeys.MaxPayloadBytes());
+        if (SortDescriptors.For(targetSort, out _) is { } sortDesc)
+        {
+            maxTextPayload = Math.Max(maxTextPayload, sortDesc.MaxPayloadBytes);
+        }
+
+        foreach (IndexColumn ic in ixCols)
+        {
+            if (!colByPhys.TryGetValue(ic.PhysicalNumber, out ColumnDescriptor? col))
+            {
+                continue;
+            }
+            if (IndexKeys.IsText(col.TypeCode))
+            {
+                maxField = Math.Max(maxField, 1 + maxTextPayload);
+            }
+            else if (col.TypeCode == NativeTypes.Binary)
+            {
+                maxField = Math.Max(maxField, IndexKeys.ChunkedFieldBytes(Math.Max(col.Length, 1)));
+            }
+            else if (IndexKeys.CodecFor(col, out _, ic.Ascending) is { } scalarCodec)
+            {
+                maxField = Math.Max(maxField, scalarCodec.MaxFieldBytes);
+            }
+        }
+        return new byte[maxField];
+    }
+
+    /// <summary>
+    /// Encode a single-column or composite index key incrementally using a reusable single-column scratch buffer
+    /// and streaming CRC digest matching <see cref="IndexKeys.FinishComposite"/> bit-for-bit (II-05 §6),
+    /// preventing buffer overflow on multi-column <c>Text(255)</c> keys.
+    /// </summary>
+    internal static bool TryEncodeCompositeIndexKey(
+        IReadOnlyList<IndexColumn> ixCols,
+        Dictionary<int, ColumnDescriptor> colByPhys,
+        SourceRawRow row,
+        TextSortOrder targetSort,
+        ref byte[] colScratch,
+        Span<byte> dest510,
+        out int finalLength,
+        out CompactResult? failure)
+    {
+        finalLength = 0;
+        failure = null;
+        if (dest510.Length < IndexKeys.MaxUnshortenedKey)
+        {
+            failure = CompactResult.Fail(CompactFailureKind.Malformed, "composite key destination buffer shorter than 510 bytes");
+            return false;
+        }
+
+        bool isComposite = ixCols.Count > 1;
+        var acc = new CompositeKeyAccumulator();
+        foreach (IndexColumn ic in ixCols)
+        {
+            if (!colByPhys.TryGetValue(ic.PhysicalNumber, out ColumnDescriptor? col))
+            {
+                failure = CompactResult.Fail(CompactFailureKind.Malformed, $"index column physical#{ic.PhysicalNumber} missing from TableDef");
+                return false;
+            }
+            SourceFieldData f = GetFieldOrNull(row, col.PhysicalNumber);
+            if (!f.IsNull && col.TypeCode == NativeTypes.Binary && f.RawBytes is { Length: > 0 } binBytes)
+            {
+                int needed = IndexKeys.ChunkedFieldBytes(binBytes.Length);
+                if (colScratch.Length < needed)
+                {
+                    colScratch = new byte[needed];
+                }
+            }
+            if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, colScratch, out int written, out failure, isCompositeIndex: isComposite))
+            {
+                return false;
+            }
+            acc.Append(dest510, colScratch.AsSpan(0, written));
+        }
+
+        finalLength = acc.Finish(dest510);
+        return true;
+    }
+
+    private struct CompositeKeyAccumulator
+    {
+        private ushort _crc;
+        private int _totalLength;
+
+        public void Append(Span<byte> outPrefix510, ReadOnlySpan<byte> chunk)
+        {
+            for (int i = 0; i < chunk.Length; i++)
+            {
+                byte b = chunk[i];
+                if (_totalLength < IndexKeys.MaxUnshortenedKey)
+                {
+                    outPrefix510[_totalLength] = b;
+                }
+                else
+                {
+                    if (_totalLength == IndexKeys.MaxUnshortenedKey)
+                    {
+                        FeedCrc(outPrefix510[IndexKeys.RetainedPrefix]);
+                        FeedCrc(outPrefix510[IndexKeys.RetainedPrefix + 1]);
+                    }
+                    FeedCrc(b);
+                }
+                _totalLength++;
+            }
+        }
+
+        public int Finish(Span<byte> outPrefix510)
+        {
+            if (_totalLength <= IndexKeys.MaxUnshortenedKey)
+            {
+                return _totalLength;
+            }
+            outPrefix510[IndexKeys.RetainedPrefix] = (byte)(_crc & 0xFF);
+            outPrefix510[IndexKeys.RetainedPrefix + 1] = (byte)(_crc >> 8);
+            return IndexKeys.MaxUnshortenedKey;
+        }
+
+        private void FeedCrc(byte b)
+        {
+            ushort r = _crc;
+            for (int bit = 7; bit >= 0; bit--)
+            {
+                bool high = (r & 0x8000) != 0;
+                r = (ushort)((r << 1) | ((b >> bit) & 1));
+                if (high)
+                {
+                    r ^= 0x8005;
+                }
+            }
+            _crc = r;
+        }
+    }
+
     internal static bool TryEncodeIndexField(
         ColumnDescriptor col,
         SourceFieldData field,
@@ -1402,6 +1564,11 @@ public static class DatabaseCompactor
 
         if (field.IsNull)
         {
+            if (dest.IsEmpty)
+            {
+                failure = CompactResult.Fail(CompactFailureKind.Malformed, $"insufficient key buffer for NULL field '{col.Name}'");
+                return false;
+            }
             dest[0] = ascending ? (byte)0x00 : (byte)0xFF;
             written = 1;
             return true;
@@ -1440,7 +1607,13 @@ public static class DatabaseCompactor
             return false;
         }
 
-        KeyValue kv = MakeKeyValue(col, field);
+        if (!TryMakeKeyValue(col, field, out KeyValue kv))
+        {
+            failure = CompactResult.Fail(
+                CompactFailureKind.Malformed,
+                $"corrupt or truncated fixed-width index value for column '{col.Name}' (type 0x{col.TypeCode:X2}, length {field.RawBytes?.Length ?? 0})");
+            return false;
+        }
         if (col.TypeCode == NativeTypes.Binary && kv.Kind == KeyValueKind.Bytes && kv.Bytes.Length == 0 && (!ascending || isCompositeIndex))
         {
             // evidence/r-q74-lab-ready-gate/empty-binary-ado-write-and-orderby-accdb (39636e482a.a1, after-emptybin-dml-close,
@@ -1460,40 +1633,82 @@ public static class DatabaseCompactor
         return true;
     }
 
-    private static KeyValue MakeKeyValue(ColumnDescriptor col, SourceFieldData field)
+    private static bool TryMakeKeyValue(ColumnDescriptor col, SourceFieldData field, out KeyValue value)
     {
         if (field.IsNull)
         {
-            return KeyValue.Null;
+            value = KeyValue.Null;
+            return true;
         }
         if (col.IsMaskBoolean)
         {
-            return new KeyValue(KeyValueKind.Boolean, Boolean: field.Boolean);
+            value = new KeyValue(KeyValueKind.Boolean, Boolean: field.Boolean);
+            return true;
         }
         byte[] b = field.RawBytes ?? [];
-        return col.TypeCode switch
+        switch (col.TypeCode)
         {
-            NativeTypes.Boolean => new KeyValue(KeyValueKind.Boolean, Boolean: b.Length > 0 && b[0] != 0),
-            NativeTypes.Byte when b.Length >= 1 => new KeyValue(KeyValueKind.Integer, Integer: b[0]),
-            NativeTypes.Integer when b.Length >= 2 => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt16LittleEndian(b)),
-            NativeTypes.Long or NativeTypes.Complex when b.Length >= 4 => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt32LittleEndian(b)),
-            NativeTypes.BigInt when b.Length >= 8 => new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt64LittleEndian(b)),
-            NativeTypes.Currency when b.Length >= 8 => new KeyValue(KeyValueKind.ScaledCurrency, Integer: BinaryPrimitives.ReadInt64LittleEndian(b)),
-            NativeTypes.Single when b.Length >= 4 => new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt32LittleEndian(b)),
-            NativeTypes.Double or NativeTypes.DateTime when b.Length >= 8 => new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt64LittleEndian(b)),
-            NativeTypes.Numeric => KeyValue.OfNumeric(DecodeStoredNumeric(b, col.NumericScale)),
-            NativeTypes.Binary or NativeTypes.Guid or NativeTypes.ExtendedDateTime => KeyValue.OfBytes(b),
-            _ => KeyValue.OfBytes(b),
-        };
+            case NativeTypes.Boolean:
+                if (b.Length < 1) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.Boolean, Boolean: b[0] != 0);
+                return true;
+            case NativeTypes.Byte:
+                if (b.Length < 1) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.Integer, Integer: b[0]);
+                return true;
+            case NativeTypes.Integer:
+                if (b.Length < 2) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt16LittleEndian(b));
+                return true;
+            case NativeTypes.Long or NativeTypes.Complex:
+                if (b.Length < 4) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt32LittleEndian(b));
+                return true;
+            case NativeTypes.BigInt:
+                if (b.Length < 8) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.Integer, Integer: BinaryPrimitives.ReadInt64LittleEndian(b));
+                return true;
+            case NativeTypes.Currency:
+                if (b.Length < 8) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.ScaledCurrency, Integer: BinaryPrimitives.ReadInt64LittleEndian(b));
+                return true;
+            case NativeTypes.Single:
+                if (b.Length < 4) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt32LittleEndian(b));
+                return true;
+            case NativeTypes.Double or NativeTypes.DateTime:
+                if (b.Length < 8) { value = default; return false; }
+                value = new KeyValue(KeyValueKind.FloatBits, Bits: BinaryPrimitives.ReadUInt64LittleEndian(b));
+                return true;
+            case NativeTypes.Numeric:
+                if (!TryDecodeStoredNumeric(b, col.NumericScale, out NativeDecimal dec)) { value = default; return false; }
+                value = KeyValue.OfNumeric(dec);
+                return true;
+            case NativeTypes.Guid:
+                if (b.Length != 16) { value = default; return false; }
+                value = KeyValue.OfBytes(b);
+                return true;
+            case NativeTypes.ExtendedDateTime:
+                if (b.Length != 42) { value = default; return false; }
+                value = KeyValue.OfBytes(b);
+                return true;
+            case NativeTypes.Binary:
+                value = KeyValue.OfBytes(b);
+                return true;
+            default:
+                value = default;
+                return false;
+        }
     }
 
-    private static NativeDecimal DecodeStoredNumeric(ReadOnlySpan<byte> raw, byte scale)
+    private static bool TryDecodeStoredNumeric(ReadOnlySpan<byte> raw, byte scale, out NativeDecimal value)
     {
         // Jet/ACE 17-byte stored NUMERIC: byte 0 sign (0x80 negative, 0x00 positive),
         // followed by four u32LE words ordered high-to-low (hi, midHi, midLo, lo) (II-04 §3.5).
         if (raw.Length < 17)
         {
-            return new NativeDecimal(false, 0, scale);
+            value = default;
+            return false;
         }
         bool negative = (raw[0] & 0x80) != 0;
         uint w3 = BinaryPrimitives.ReadUInt32LittleEndian(raw[1..]);
@@ -1502,7 +1717,8 @@ public static class DatabaseCompactor
         uint w0 = BinaryPrimitives.ReadUInt32LittleEndian(raw[13..]);
         ulong upper = ((ulong)w3 << 32) | w2;
         ulong lower = ((ulong)w1 << 32) | w0;
-        return new NativeDecimal(negative, new UInt128(upper, lower), scale);
+        value = new NativeDecimal(negative, new UInt128(upper, lower), scale);
+        return true;
     }
 
     private static void BuildIndexBTreeFromEntries(
@@ -1794,23 +2010,17 @@ public static class DatabaseCompactor
 
         // Rebuild index 0 (ObjectIdAttribute) rooted at page 12.
         PhysicalIndex phys0 = dstDef.PhysicalIndexes[0];
+        var dstColsByPhys = dstDef.Columns.ToDictionary(c => c.PhysicalNumber);
         var entries = new List<(byte[] Key, byte[] Full)>(placed.Count);
-        byte[] keyBuf = new byte[Math.Max(4096, phys0.Columns.Count * 4096)];
+        byte[] colScratch = AllocateSingleFieldKeyScratch(phys0.Columns, dstColsByPhys, targetSort);
+        Span<byte> finalKeyBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
         foreach ((SourceRawRow r, RowId rid) in placed)
         {
-            int pos = 0;
-            foreach (IndexColumn ic in phys0.Columns)
+            if (!TryEncodeCompositeIndexKey(phys0.Columns, dstColsByPhys, r, targetSort, ref colScratch, finalKeyBuf, out int finalKeyLen, out CompactResult? fail))
             {
-                ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
-                SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
-                if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail, isCompositeIndex: phys0.Columns.Count > 1))
-                {
-                    return fail;
-                }
-                pos += w;
+                return fail;
             }
-            int finalKeyLen = IndexKeys.FinishComposite(keyBuf, pos);
-            byte[] keyBytes = keyBuf.AsSpan(0, finalKeyLen).ToArray();
+            byte[] keyBytes = finalKeyBuf[..finalKeyLen].ToArray();
             byte[] full = new byte[finalKeyLen + 4];
             keyBytes.CopyTo(full, 0);
             NewDatabaseSynthesizer.WriteLeafTrailer(full.AsSpan(finalKeyLen), rid.Page, rid.Row);
@@ -1890,26 +2100,20 @@ public static class DatabaseCompactor
         uint[] rootPages = [14, 15, 16];
         var ixOwnedAll = new uint[3][];
         var ixUniqueAll = new uint[3];
+        var relColsByPhys = dstDef.Columns.ToDictionary(c => c.PhysicalNumber);
+        Span<byte> relFinalKeyBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
         for (int ixIdx = 0; ixIdx < 3; ixIdx++)
         {
             PhysicalIndex phys = dstDef.PhysicalIndexes[ixIdx];
             var entries = new List<(byte[] Key, byte[] Full)>(placed.Count);
-            byte[] keyBuf = new byte[Math.Max(4096, phys.Columns.Count * 4096)];
+            byte[] colScratch = AllocateSingleFieldKeyScratch(phys.Columns, relColsByPhys, targetSort);
             foreach ((SourceRawRow r, RowId rid) in placed)
             {
-                int pos = 0;
-                foreach (IndexColumn ic in phys.Columns)
+                if (!TryEncodeCompositeIndexKey(phys.Columns, relColsByPhys, r, targetSort, ref colScratch, relFinalKeyBuf, out int finalKeyLen, out CompactResult? fail))
                 {
-                    ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
-                    SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
-                    if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail, isCompositeIndex: phys.Columns.Count > 1))
-                    {
-                        return fail;
-                    }
-                    pos += w;
+                    return fail;
                 }
-                int finalKeyLen = IndexKeys.FinishComposite(keyBuf, pos);
-                byte[] keyBytes = keyBuf.AsSpan(0, finalKeyLen).ToArray();
+                byte[] keyBytes = relFinalKeyBuf[..finalKeyLen].ToArray();
                 byte[] full = new byte[finalKeyLen + 4];
                 keyBytes.CopyTo(full, 0);
                 NewDatabaseSynthesizer.WriteLeafTrailer(full.AsSpan(finalKeyLen), rid.Page, rid.Row);
@@ -1993,28 +2197,23 @@ public static class DatabaseCompactor
         uint[] rootPages = [20, 21, 22];
         var ixOwnedAll = new uint[3][];
         var ixUniqueAll = new uint[3];
+        var ccColsByPhys = dstDef.Columns.ToDictionary(c => c.PhysicalNumber);
+        Span<byte> ccFinalKeyBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
         for (int ixIdx = 0; ixIdx < 3; ixIdx++)
         {
             PhysicalIndex phys = dstDef.PhysicalIndexes[ixIdx];
             var entries = new List<(byte[] Key, byte[] Full)>(placed.Count);
-            byte[] keyBuf = new byte[Math.Max(1024, phys.Columns.Count * 4096)];
+            byte[] colScratch = AllocateSingleFieldKeyScratch(phys.Columns, ccColsByPhys, targetSort);
             foreach ((SourceRawRow r, RowId rid) in placed)
             {
-                int pos = 0;
-                foreach (IndexColumn ic in phys.Columns)
+                if (!TryEncodeCompositeIndexKey(phys.Columns, ccColsByPhys, r, targetSort, ref colScratch, ccFinalKeyBuf, out int finalKeyLen, out CompactResult? fail))
                 {
-                    ColumnDescriptor col = dstDef.Columns.Single(c => c.PhysicalNumber == ic.PhysicalNumber);
-                    SourceFieldData f = GetFieldOrNull(r, col.PhysicalNumber);
-                    if (!TryEncodeIndexField(col, f, ic.Ascending, targetSort, keyBuf.AsSpan(pos), out int w, out CompactResult? fail, isCompositeIndex: phys.Columns.Count > 1))
-                    {
-                        return fail;
-                    }
-                    pos += w;
+                    return fail;
                 }
-                byte[] keyBytes = keyBuf.AsSpan(0, pos).ToArray();
-                byte[] full = new byte[pos + 4];
+                byte[] keyBytes = ccFinalKeyBuf[..finalKeyLen].ToArray();
+                byte[] full = new byte[finalKeyLen + 4];
                 keyBytes.CopyTo(full, 0);
-                NewDatabaseSynthesizer.WriteLeafTrailer(full.AsSpan(pos), rid.Page, rid.Row);
+                NewDatabaseSynthesizer.WriteLeafTrailer(full.AsSpan(finalKeyLen), rid.Page, rid.Row);
                 entries.Add((keyBytes, full));
             }
             entries.Sort(static (a, b) => IndexKeys.Compare(a.Full, b.Full));
@@ -2283,40 +2482,73 @@ public static class DatabaseCompactor
         {
             return payload;
         }
+        bool wasCompressed = payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xFE;
         string path = DecodeJetText(payload);
-        if (string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path))
+        int trimmedEnd = path.Length;
+        while (trimmedEnd > 0 && path[trimmedEnd - 1] == '\0')
+        {
+            trimmedEnd--;
+        }
+        string cleanPath = path[..trimmedEnd];
+        if (string.IsNullOrWhiteSpace(cleanPath) || Path.IsPathRooted(cleanPath))
         {
             return payload;
         }
         string baseDir = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory;
-        string full = Path.GetFullPath(Path.Combine(baseDir, path));
-        return Encoding.Unicode.GetBytes(full);
+        string full = Path.GetFullPath(Path.Combine(baseDir, cleanPath)) + path[trimmedEnd..];
+        return EncodeNormalizedLinkedPayload(full, wasCompressed);
     }
 
-    private static byte[]? NormalizeLinkedConnectPayload(byte[]? payload, string? workingDirectory)
+    internal static byte[]? NormalizeLinkedConnectPayload(byte[]? payload, string? workingDirectory)
     {
         if (payload is null || payload.Length == 0)
         {
             return payload;
         }
+        bool wasCompressed = payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xFE;
         string connect = DecodeJetText(payload);
-        const string prefix = ";DATABASE=";
-        int idx = connect.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
-        if (idx < 0)
+        const string leadingPrefix = "DATABASE=";
+        const string infixPrefix = ";DATABASE=";
+        int valStart;
+        if (connect.StartsWith(leadingPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            return payload;
+            valStart = leadingPrefix.Length;
         }
-        int valStart = idx + prefix.Length;
+        else
+        {
+            int idx = connect.IndexOf(infixPrefix, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return payload;
+            }
+            valStart = idx + infixPrefix.Length;
+        }
         int valEnd = connect.IndexOf(';', valStart);
-        string path = valEnd < 0 ? connect[valStart..] : connect[valStart..valEnd];
+        int pathEnd = valEnd < 0 ? connect.Length : valEnd;
+        while (pathEnd > valStart && connect[pathEnd - 1] == '\0')
+        {
+            pathEnd--;
+        }
+        string path = connect[valStart..pathEnd];
         if (string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path))
         {
             return payload;
         }
         string baseDir = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory;
         string full = Path.GetFullPath(Path.Combine(baseDir, path));
-        string updated = connect[..valStart] + full + (valEnd < 0 ? "" : connect[valEnd..]);
-        return Encoding.Unicode.GetBytes(updated);
+        string updated = connect[..valStart] + full + connect[pathEnd..];
+        return EncodeNormalizedLinkedPayload(updated, wasCompressed);
+    }
+
+    private static byte[] EncodeNormalizedLinkedPayload(string text, bool wasCompressed)
+    {
+        if (wasCompressed
+            && TextCodec.TryEncode(text, TextCompressionPolicy.CompressIfShorter, out byte[]? encoded, out _)
+            && encoded is not null)
+        {
+            return encoded;
+        }
+        return Encoding.Unicode.GetBytes(text);
     }
 
     private static List<TargetAceRow> BuildTargetAces(
