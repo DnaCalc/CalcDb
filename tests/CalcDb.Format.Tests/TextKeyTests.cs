@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace CalcDb.Format.Tests;
 
 /// <summary>
@@ -258,5 +260,304 @@ public sealed class TextKeyTests
         Assert.Equal("7F7F0B7F03010101FF9C0280FF8000", Key(G, "キー"));
         Assert.Equal("7F7F027F02010101FF9C0280FF8000", Key(G, "ア\uFF70"));
         Assert.Equal("7F0E020E020100", Key(G, "Aー"));
+    }
+
+    private const string PinnedGeneralHash = "ae42cb01460e33fb59fe0dfe623da0193422932ad5ac5f1932e57d901c48daa7";
+
+    private const string PinnedGeneralLegacyHash = "e3012db19c13580f9eeb9d1d13ba838d80d34035d35575e96778062cc78756de";
+
+    private const string PinnedGeneral97Hash = "16f0869a1d3c74154590bad871cad2212906276f76b91688096d5a27e6b1e4bf";
+
+    [Fact]
+    public void Pinned_sort_descriptors_keep_exact_content_hash_record_count_and_crlf_parity()
+    {
+        // W-04/weight-tables-per-sort-order, PRD-05: span-based compiler and lazy ContentHash preserve bit-exact output.
+        Assert.Equal(56_357, G.RecordCount);
+        Assert.Equal(PinnedGeneralHash, G.ContentHash);
+        Assert.Same(G.ContentHash, G.ContentHash);
+
+        Assert.Equal(35_888, L.RecordCount);
+        Assert.Equal(PinnedGeneralLegacyHash, L.ContentHash);
+        Assert.Same(L.ContentHash, L.ContentHash);
+
+        Assert.Equal(141, SortDescriptors.General97.RecordCount);
+        Assert.Equal(PinnedGeneral97Hash, SortDescriptors.General97.ContentHash);
+        Assert.Same(SortDescriptors.General97.ContentHash, SortDescriptors.General97.ContentHash);
+
+        // CRLF + extra trailing newlines compile to the exact same bit-for-bit descriptor.
+        byte[] legBaseCrlf = ToCrlfWithTrailingBlankLines(SortDescriptors.LoadResourceBytes(SortDescriptors.LegBase));
+        byte[] legExtCrlf = ToCrlfWithTrailingBlankLines(SortDescriptors.LoadResourceBytes(SortDescriptors.LegExt));
+        SortDescriptor crlfLegacy = SortTableCompiler.CompileGeneralFamily(
+            TextSortFamily.GeneralLegacy,
+            legBaseCrlf,
+            legExtCrlf,
+            [SortDescriptors.LegBase, SortDescriptors.LegExt]);
+        Assert.Equal(L.RecordCount, crlfLegacy.RecordCount);
+        Assert.Equal(PinnedGeneralLegacyHash, crlfLegacy.ContentHash);
+
+        byte[] g97BaseCrlf = ToCrlfWithTrailingBlankLines(SortDescriptors.LoadResourceBytes(SortDescriptors.G97Base));
+        byte[] g97MapCrlf = ToCrlfWithTrailingBlankLines(SortDescriptors.LoadResourceBytes(SortDescriptors.G97Map));
+        SortDescriptor crlfG97 = SortTableCompiler.CompileGeneral97(
+            g97BaseCrlf,
+            g97MapCrlf,
+            [SortDescriptors.G97Base, SortDescriptors.G97Map]);
+        Assert.Equal(SortDescriptors.General97.RecordCount, crlfG97.RecordCount);
+        Assert.Equal(PinnedGeneral97Hash, crlfG97.ContentHash);
+    }
+
+    [Fact]
+    public void SortTableCompiler_rejects_malformed_inputs_with_InvalidDataException()
+    {
+        SortSourceIdentity[] dummyInputs =
+        [
+            new SortSourceIdentity("TEST-BASE", "base.txt", 0, "0"),
+            new SortSourceIdentity("TEST-EXT", "ext.txt", 0, "0"),
+        ];
+
+        byte[] validBase = BuildRepeatedLines("X", 256);
+        byte[] validExt = BuildRepeatedLines("X", 0x10000 - 256 - 0x800);
+
+        // Wrong family argument
+        Assert.Throws<ArgumentException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General97, validBase, validExt, dummyInputs));
+
+        // Bad record counts (empty, too few, too many)
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, [], validExt, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, BuildRepeatedLines("X", 255), validExt, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, BuildRepeatedLines("X", 257), validExt, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, validBase, BuildRepeatedLines("X", 10), dummyInputs));
+
+        // Malformed records in base table (empty line, invalid class, bad shapes, invalid hex)
+        string[] badRecords =
+        [
+            "",
+            "Q4A",
+            "X1",
+            "I4A",
+            "I4A,1,2",
+            "Z4A,1",
+            "Z4A,1,2",
+            "Z4A,1,1,",
+            "P",
+            "P1234",
+            "P" + new string('A', 512),
+            "S4G",
+            "SG",
+            "I4A,ZZ",
+            "U!",
+            "Z4A,0G,1",
+            "s4A",
+        ];
+        foreach (string bad in badRecords)
+        {
+            byte[] badBase = BuildLinesWithReplacement("X", 256, 7, bad);
+            Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, badBase, validExt, dummyInputs));
+        }
+
+        // Non-ASCII byte inside hex field is rejected
+        byte[] nonAsciiBase = BuildLinesWithReplacement("X", 256, 3, "S4A");
+        int s4aOffset = Encoding.ASCII.GetString(nonAsciiBase).IndexOf("S4A", StringComparison.Ordinal);
+        nonAsciiBase[s4aOffset + 2] = 0xFF;
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, nonAsciiBase, validExt, dummyInputs));
+
+        // General 97 grammar violations (disallowed class, bad secondary nibble)
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(BuildLinesWithReplacement("X", 256, 5, "U03"), "338,140\n"u8, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(BuildLinesWithReplacement("X", 256, 5, "P0C"), "338,140\n"u8, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(BuildLinesWithReplacement("X", 256, 5, "Z4A,1,"), "338,140\n"u8, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(BuildLinesWithReplacement("X", 256, 5, "I66,10"), "338,140\n"u8, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(BuildLinesWithReplacement("X", 256, 5, "I66,"), "338,140\n"u8, dummyInputs));
+        Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(BuildLinesWithReplacement("X", 256, 5, "I66,0102"), "338,140\n"u8, dummyInputs));
+
+        // General 97 malformed mappings
+        string[] badMappings = ["", "338", "abc,140", "338,xyz", "255,10", "65536,10", "338,-1", "338,256", "338,140,1"];
+        foreach (string badMap in badMappings)
+        {
+            byte[] mapBytes = Encoding.ASCII.GetBytes(badMap + "\n");
+            Assert.Throws<InvalidDataException>(() => SortTableCompiler.CompileGeneral97(validBase, mapBytes, dummyInputs));
+        }
+
+        // Valid odd-length hex, lowercase hex, interior CR, empty optional hex fields, and trailing-comma fields
+        byte[] edgeBase = BuildLinesWithReplacements(
+            "X",
+            256,
+            [
+                (1, "S7"),
+                (2, "S4\ra"),
+                (3, "I4A,"),
+                (4, "Z4A,,"),
+                (5, "Z4A,,1"),
+                (6, "S4B,ignored"),
+            ]);
+        SortDescriptor compiled = SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, edgeBase, validExt, dummyInputs);
+        Assert.Equal(TextRecordClass.Simple, compiled.ClassOf('\u0001'));
+        Assert.Equal("7F070100", Key(compiled, "\u0001"));
+        Assert.Equal(TextRecordClass.Simple, compiled.ClassOf('\u0002'));
+        Assert.Equal("7F4A0100", Key(compiled, "\u0002"));
+        Assert.Equal(TextRecordClass.International, compiled.ClassOf('\u0003'));
+        Assert.Equal("7F4A0100", Key(compiled, "\u0003"));
+        Assert.Equal(TextRecordClass.InternationalFlagged, compiled.ClassOf('\u0004'));
+        Assert.Equal(TextRecordClass.InternationalFlagged, compiled.ClassOf('\u0005'));
+        Assert.Equal("7F4B0100", Key(compiled, "\u0006"));
+    }
+
+    [Fact]
+    public void CompileGeneralFamily_stays_within_bounded_allocation_budget_and_hashes_lazily()
+    {
+        // RQ-PERF-01/02, The Plan §3.2: steady-state compilation allocates only the final descriptor arrays
+        // (_directory + _records + _payload: ~1.54 MB General, ~1.05 MB GeneralLegacy vs 38.9 MB / 24.8 MB previously)
+        // and defers ContentHash serialization/SHA-256 until first read.
+        byte[] genBase = SortDescriptors.LoadResourceBytes(SortDescriptors.GenBase);
+        byte[] genExt = SortDescriptors.LoadResourceBytes(SortDescriptors.GenExt);
+        SortSourceIdentity[] genInputs = [SortDescriptors.GenBase, SortDescriptors.GenExt];
+
+        byte[] legBase = SortDescriptors.LoadResourceBytes(SortDescriptors.LegBase);
+        byte[] legExt = SortDescriptors.LoadResourceBytes(SortDescriptors.LegExt);
+        SortSourceIdentity[] legInputs = [SortDescriptors.LegBase, SortDescriptors.LegExt];
+
+        // Warm JIT + ArrayPool once
+        SortDescriptor warmGen = SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, genBase, genExt, genInputs);
+        Assert.Equal(PinnedGeneralHash, warmGen.ContentHash);
+        SortDescriptor warmLeg = SortTableCompiler.CompileGeneralFamily(TextSortFamily.GeneralLegacy, legBase, legExt, legInputs);
+        Assert.Equal(PinnedGeneralLegacyHash, warmLeg.ContentHash);
+
+        // Measure across three runs and take the minimum so a concurrent Gen2 GC clearing ArrayPool TLS cannot flake.
+        long genAllocated = long.MaxValue;
+        SortDescriptor compiledGen = null!;
+        for (int i = 0; i < 3; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            compiledGen = SortTableCompiler.CompileGeneralFamily(TextSortFamily.General, genBase, genExt, genInputs);
+            genAllocated = Math.Min(genAllocated, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        long legAllocated = long.MaxValue;
+        SortDescriptor compiledLeg = null!;
+        for (int i = 0; i < 3; i++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            compiledLeg = SortTableCompiler.CompileGeneralFamily(TextSortFamily.GeneralLegacy, legBase, legExt, legInputs);
+            legAllocated = Math.Min(legAllocated, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        Assert.Equal(56_357, compiledGen.RecordCount);
+        Assert.Equal(35_888, compiledLeg.RecordCount);
+
+        // Final arrays alone are ~1.54 MB (General) and ~1.05 MB (GeneralLegacy); keep tight cap well below old 38.9 MB / 24.8 MB
+        Assert.InRange(genAllocated, 1_000_000, 2_200_000);
+        Assert.InRange(legAllocated, 700_000, 1_600_000);
+
+        // First ContentHash read computes lazily (allocating serialization buffer + hex string); second read allocates zero bytes
+        long firstHashBefore = GC.GetAllocatedBytesForCurrentThread();
+        string firstHash = compiledGen.ContentHash;
+        long firstHashAlloc = GC.GetAllocatedBytesForCurrentThread() - firstHashBefore;
+        Assert.Equal(PinnedGeneralHash, firstHash);
+        Assert.True(firstHashAlloc > 1_000_000);
+
+        long hashBefore = GC.GetAllocatedBytesForCurrentThread();
+        string cachedHash = compiledGen.ContentHash;
+        long hashSecondAlloc = GC.GetAllocatedBytesForCurrentThread() - hashBefore;
+        Assert.Equal(PinnedGeneralHash, cachedHash);
+        Assert.Equal(0, hashSecondAlloc);
+
+        Assert.Equal(PinnedGeneralLegacyHash, compiledLeg.ContentHash);
+    }
+
+    private static byte[] ToCrlfWithTrailingBlankLines(byte[] lfBytes) =>
+        Encoding.ASCII.GetBytes(Encoding.ASCII.GetString(lfBytes).Replace("\n", "\r\n", StringComparison.Ordinal) + "\r\n\r\n");
+
+    private static byte[] BuildRepeatedLines(string line, int count)
+    {
+        var sb = new StringBuilder((line.Length + 1) * count);
+        for (int i = 0; i < count; i++)
+        {
+            sb.Append(line).Append('\n');
+        }
+        return Encoding.ASCII.GetBytes(sb.ToString());
+    }
+
+    private static byte[] BuildLinesWithReplacement(string fill, int count, int replaceIndex, string replacement) =>
+        BuildLinesWithReplacements(fill, count, [(replaceIndex, replacement)]);
+
+    private static byte[] BuildLinesWithReplacements(string fill, int count, (int Index, string Value)[] replacements)
+    {
+        var sb = new StringBuilder((fill.Length + 1) * count + 64);
+        for (int i = 0; i < count; i++)
+        {
+            string value = fill;
+            foreach ((int idx, string rep) in replacements)
+            {
+                if (idx == i)
+                {
+                    value = rep;
+                    break;
+                }
+            }
+            sb.Append(value).Append('\n');
+        }
+        return Encoding.ASCII.GetBytes(sb.ToString());
+    }
+
+    [Fact]
+    public void SortTableCompiler_builder_growth_preserves_every_record_and_payload_slice()
+    {
+        // Deterministically exercise all four Builder growth paths:
+        // 1. GrowRecords: 33,000 unique records in ~252 KB input (estimatedRecords < 32,768 -> _records starts at 32,768 and doubles).
+        // 2. GrowRecordBuckets & GrowSliceTable: 46,000 unique records in ~305 KB input (bucketCapacity 65,536, growAt 45,875).
+        // 3. EnsurePayloadCapacity: General97 with 256 x 8-byte primaries (2,048 bytes > initial 512-byte payload buffer).
+        SortSourceIdentity[] dummyInputs =
+        [
+            new SortSourceIdentity("GROW-BASE", "base.txt", 0, "0"),
+            new SortSourceIdentity("GROW-EXT", "ext.txt", 0, "0"),
+        ];
+
+        static SortDescriptor CompileWithUniqueCount(int uniqueExtCount, SortSourceIdentity[] inputs)
+        {
+            var baseSb = new StringBuilder(256 * 5);
+            for (int i = 0; i < 256; i++)
+            {
+                baseSb.Append('S').Append((i + 1).ToString("X", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+            }
+            int extCount = 0x10000 - 256 - 0x800;
+            var extSb = new StringBuilder(extCount * 6);
+            for (int i = 0; i < extCount; i++)
+            {
+                if (i < uniqueExtCount)
+                {
+                    extSb.Append('S').Append((0x101 + i).ToString("X", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+                }
+                else
+                {
+                    extSb.Append("X\n");
+                }
+            }
+            return SortTableCompiler.CompileGeneralFamily(
+                TextSortFamily.GeneralLegacy,
+                Encoding.ASCII.GetBytes(baseSb.ToString()),
+                Encoding.ASCII.GetBytes(extSb.ToString()),
+                inputs);
+        }
+
+        SortDescriptor grewRecords = CompileWithUniqueCount(33_000, dummyInputs);
+        Assert.Equal(256 + 33_000 + 1, grewRecords.RecordCount);
+        Assert.Equal("7F01010100", Key(grewRecords, "\u0100"));
+        Assert.Equal("7F81E80100", Key(grewRecords, (char)(0x0100 + 32_999) + ""));
+        Assert.Equal(TextRecordClass.Ignored, grewRecords.ClassOf((char)(0x0100 + 33_000)));
+
+        SortDescriptor grewBuckets = CompileWithUniqueCount(46_000, dummyInputs);
+        Assert.Equal(256 + 46_000 + 1, grewBuckets.RecordCount);
+        Assert.Equal("7F01010100", Key(grewBuckets, "\u0100"));
+        Assert.Equal("7FB4B00100", Key(grewBuckets, (char)(0x0100 + 45_999) + ""));
+        Assert.Equal(TextRecordClass.Ignored, grewBuckets.ClassOf('\uD800'));
+
+        var g97BaseSb = new StringBuilder(256 * 18);
+        for (int i = 0; i < 256; i++)
+        {
+            g97BaseSb.Append("S11223344556677").Append(i.ToString("X2", System.Globalization.CultureInfo.InvariantCulture)).Append('\n');
+        }
+        SortDescriptor grewPayload = SortTableCompiler.CompileGeneral97(
+            Encoding.ASCII.GetBytes(g97BaseSb.ToString()),
+            "338,140\n"u8,
+            dummyInputs);
+        Assert.Equal(257, grewPayload.RecordCount);
+        Assert.Equal("7F112233445566778C00", Key(grewPayload, "\u0152"));
     }
 }

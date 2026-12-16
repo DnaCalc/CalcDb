@@ -8,6 +8,8 @@
 
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 namespace CalcDb.Format;
@@ -15,6 +17,8 @@ namespace CalcDb.Format;
 /// <summary>
 /// Compiles the pinned resource text (II-05 §5 grammar) into a <see cref="SortDescriptor"/>: every one of the 65,536
 /// UTF-16 code units gets a record once, records and payload slices are deduplicated, and the encoder only reads them.
+/// All parsing and deduplication run directly over <see cref="ReadOnlySpan{T}"/> with pooled scratch tables so cold
+/// startup performs zero per-line allocations (The Plan §3.2, RQ-PERF-01/02).
 /// </summary>
 internal static class SortTableCompiler
 {
@@ -32,77 +36,136 @@ internal static class SortTableCompiler
     internal const byte FlagMarked = 2, FlagDefault = 3;
 
     /// <summary>General or General – Legacy: a 256-record base table and its extended table.</summary>
-    public static SortDescriptor CompileGeneralFamily(TextSortFamily family, byte[] baseCodes, byte[] extCodes, IReadOnlyList<SortSourceIdentity> inputs)
+    public static SortDescriptor CompileGeneralFamily(
+        TextSortFamily family,
+        ReadOnlySpan<byte> baseCodes,
+        ReadOnlySpan<byte> extCodes,
+        IReadOnlyList<SortSourceIdentity> inputs)
     {
         if (family == TextSortFamily.General97)
         {
             throw new ArgumentException("General 97 has its own compiler", nameof(family));
         }
-        string[] baseLines = Lines(baseCodes, BaseRecords, inputs[0].SourceId);
-        string[] extLines = Lines(extCodes, ExtendedRecords, inputs[1].SourceId);
-        var builder = new Builder();
-        var directory = new int[0x10000];
-        for (int c = 0; c < BaseRecords; c++)
+
+        ReadOnlySpan<byte> baseTrimmed = ValidateLines(baseCodes, BaseRecords, inputs[0].SourceId, out bool baseHasCr);
+        ReadOnlySpan<byte> extTrimmed = ValidateLines(extCodes, ExtendedRecords, inputs[1].SourceId, out bool extHasCr);
+
+        long totalInput = (long)baseCodes.Length + extCodes.Length;
+        int estimatedRecords = (int)Math.Clamp(totalInput / 8, BaseRecords, 0x10000);
+        int estimatedPayload = (int)Math.Clamp(totalInput / 2, 512, 262144);
+        var builder = new Builder(estimatedRecords, estimatedPayload);
+        try
         {
-            directory[c] = builder.Add(Parse(baseLines[c], inputs[0].SourceId, c));
+            var directory = new int[0x10000];
+            Span<byte> scratch0 = stackalloc byte[byte.MaxValue];
+            Span<byte> scratch1 = stackalloc byte[byte.MaxValue];
+            Span<byte> cleanLine = stackalloc byte[256];
+
+            int pos = 0;
+            for (int c = 0; c < BaseRecords; c++)
+            {
+                ReadOnlySpan<byte> line = NextLine(baseTrimmed, ref pos, baseHasCr, cleanLine);
+                ParsedRecord p = Parse(line, inputs[0].SourceId, c, scratch0, scratch1);
+                directory[c] = builder.Add(p.Class, p.Inline, p.Extra, p.Unprintable, p.Modifier, p.Flag);
+            }
+
+            pos = 0;
+            for (int i = 0; i < ExtendedRecords; i++)
+            {
+                ReadOnlySpan<byte> line = NextLine(extTrimmed, ref pos, extHasCr, cleanLine);
+                int c = BaseRecords + i;
+                c += c >= 0xD800 ? 0x800 : 0;
+                ParsedRecord p = Parse(line, inputs[1].SourceId, i, scratch0, scratch1);
+                directory[c] = builder.Add(p.Class, p.Inline, p.Extra, p.Unprintable, p.Modifier, p.Flag);
+            }
+
+            for (int c = 0xD800; c <= 0xDFFF; c++)
+            {
+                directory[c] = family == TextSortFamily.General
+                    ? AddGeneralSurrogate(ref builder, (char)c)
+                    : builder.Add(TextRecordClass.Ignored, [], [], [], 0, 0);
+            }
+
+            return builder.Build(family, inputs, directory);
         }
-        for (int i = 0; i < ExtendedRecords; i++)
+        finally
         {
-            int c = BaseRecords + i;
-            c += c >= 0xD800 ? 0x800 : 0;
-            directory[c] = builder.Add(Parse(extLines[i], inputs[1].SourceId, i));
+            builder.Dispose();
         }
-        for (int c = 0xD800; c <= 0xDFFF; c++)
-        {
-            directory[c] = builder.Add(family == TextSortFamily.General ? GeneralSurrogate((char)c) : Parsed.Ignored);
-        }
-        return builder.Build(family, inputs, directory);
     }
 
     /// <summary>
     /// General 97: the 256-record base table, and the sparse mapping of extended units onto base records (II-05 §5.3);
     /// an unmapped extended unit, surrogates included, is ignored.
     /// </summary>
-    public static SortDescriptor CompileGeneral97(byte[] baseCodes, byte[] mappings, IReadOnlyList<SortSourceIdentity> inputs)
+    public static SortDescriptor CompileGeneral97(
+        ReadOnlySpan<byte> baseCodes,
+        ReadOnlySpan<byte> mappings,
+        IReadOnlyList<SortSourceIdentity> inputs)
     {
-        string[] baseLines = Lines(baseCodes, BaseRecords, inputs[0].SourceId);
-        var builder = new Builder();
-        var baseRecords = new int[BaseRecords];
-        for (int c = 0; c < BaseRecords; c++)
+        ReadOnlySpan<byte> baseTrimmed = ValidateLines(baseCodes, BaseRecords, inputs[0].SourceId, out bool baseHasCr);
+        var builder = new Builder(BaseRecords, 512);
+        try
         {
-            Parsed p = Parse(baseLines[c], inputs[0].SourceId, c);
-            if (p.Class is not (TextRecordClass.Ignored or TextRecordClass.Simple or TextRecordClass.International or TextRecordClass.Significant))
+            Span<int> baseRecords = stackalloc int[BaseRecords];
+            Span<byte> scratch0 = stackalloc byte[byte.MaxValue];
+            Span<byte> scratch1 = stackalloc byte[byte.MaxValue];
+            Span<byte> cleanLine = stackalloc byte[256];
+
+            int pos = 0;
+            for (int c = 0; c < BaseRecords; c++)
             {
-                throw new InvalidDataException($"{inputs[0].SourceId} record {c}: class {p.Class} is not in the General 97 grammar");
+                ReadOnlySpan<byte> line = NextLine(baseTrimmed, ref pos, baseHasCr, cleanLine);
+                ParsedRecord p = Parse(line, inputs[0].SourceId, c, scratch0, scratch1);
+                if (p.Class is not (TextRecordClass.Ignored or TextRecordClass.Simple or TextRecordClass.International or TextRecordClass.Significant))
+                {
+                    throw new InvalidDataException($"{inputs[0].SourceId} record {c}: class {p.Class} is not in the General 97 grammar");
+                }
+                if (p.Class == TextRecordClass.International && (p.Extra.Length != 1 || p.Extra[0] > 0x0F))
+                {
+                    throw new InvalidDataException($"{inputs[0].SourceId} record {c}: a General 97 secondary is one nibble");
+                }
+                baseRecords[c] = builder.Add(p.Class, p.Inline, p.Extra, p.Unprintable, p.Modifier, p.Flag);
             }
-            if (p.Class == TextRecordClass.International && (p.Extra.Length != 1 || p.Extra[0] > 0x0F))
+
+            var directory = new int[0x10000];
+            int ignored = builder.Add(TextRecordClass.Ignored, [], [], [], 0, 0);
+            directory.AsSpan(BaseRecords).Fill(ignored);
+            baseRecords.CopyTo(directory);
+
+            ReadOnlySpan<byte> mapTrimmed = ValidateLines(mappings, -1, inputs[1].SourceId, out bool mapHasCr);
+            pos = 0;
+            while (true)
             {
-                throw new InvalidDataException($"{inputs[0].SourceId} record {c}: a General 97 secondary is one nibble");
+                bool hasMore = TryNextLine(mapTrimmed, ref pos, mapHasCr, cleanLine, out ReadOnlySpan<byte> line);
+                int comma = line.IndexOf((byte)',');
+                if (comma < 0
+                    || !int.TryParse(line[..comma], NumberStyles.Integer, CultureInfo.InvariantCulture, out int unit)
+                    || !int.TryParse(line[(comma + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out int target)
+                    || unit < BaseRecords || unit > 0xFFFF || target is < 0 or >= BaseRecords)
+                {
+                    throw new InvalidDataException($"{inputs[1].SourceId}: mapping '{Encoding.ASCII.GetString(line)}' is not unit,base-record");
+                }
+                directory[unit] = baseRecords[target];
+                if (!hasMore)
+                {
+                    break;
+                }
             }
-            baseRecords[c] = builder.Add(p);
+
+            return builder.Build(TextSortFamily.General97, inputs, directory);
         }
-        var directory = new int[0x10000];
-        int ignored = builder.Add(Parsed.Ignored);
-        Array.Fill(directory, ignored, BaseRecords, 0x10000 - BaseRecords);
-        Array.Copy(baseRecords, directory, BaseRecords);
-        foreach (string line in Lines(mappings, -1, inputs[1].SourceId))
+        finally
         {
-            int comma = line.IndexOf(',');
-            if (comma < 0 || !int.TryParse(line.AsSpan(0, comma), out int unit) || !int.TryParse(line.AsSpan(comma + 1), out int target)
-                || unit < BaseRecords || unit > 0xFFFF || target is < 0 or >= BaseRecords)
-            {
-                throw new InvalidDataException($"{inputs[1].SourceId}: mapping '{line}' is not unit,base-record");
-            }
-            directory[unit] = baseRecords[target];
+            builder.Dispose();
         }
-        return builder.Build(TextSortFamily.General97, inputs, directory);
     }
 
     /// <summary>
     /// General's computed weight of a surrogate unit (II-05 §5.3 table): a big-endian 16-bit primary and secondary 3F,
     /// from the unit alone, never from the pair's scalar; high units U+D880..U+DB7F are ignored.
     /// </summary>
-    private static Parsed GeneralSurrogate(char c)
+    private static int AddGeneralSurrogate(ref Builder builder, char c)
     {
         int weight;
         byte secondary;
@@ -131,15 +194,30 @@ internal static class SortTableCompiler
         }
         if (weight < 0)
         {
-            return Parsed.Ignored;
+            return builder.Add(TextRecordClass.Ignored, [], [], [], 0, 0);
         }
-        return new Parsed(TextRecordClass.International, [(byte)(weight >> 8), (byte)weight], [secondary], [], 0, 0);
+        Span<byte> inline = [(byte)(weight >> 8), (byte)weight];
+        Span<byte> extra = [secondary];
+        return builder.Add(TextRecordClass.International, inline, extra, [], 0, 0);
     }
 
-    /// <summary>One resource record before deduplication.</summary>
-    private readonly record struct Parsed(TextRecordClass Class, byte[] Inline, byte[] Extra, byte[] Unprintable, byte Modifier, byte Flag)
+    /// <summary>One parsed resource record referencing stack scratch spans before deduplication.</summary>
+    private readonly ref struct ParsedRecord(
+        TextRecordClass recordClass,
+        ReadOnlySpan<byte> inline,
+        ReadOnlySpan<byte> extra,
+        ReadOnlySpan<byte> unprintable,
+        byte modifier,
+        byte flag)
     {
-        public static Parsed Ignored => new(TextRecordClass.Ignored, [], [], [], 0, 0);
+        public TextRecordClass Class { get; } = recordClass;
+        public ReadOnlySpan<byte> Inline { get; } = inline;
+        public ReadOnlySpan<byte> Extra { get; } = extra;
+        public ReadOnlySpan<byte> Unprintable { get; } = unprintable;
+        public byte Modifier { get; } = modifier;
+        public byte Flag { get; } = flag;
+
+        public static ParsedRecord Ignored => new(TextRecordClass.Ignored, [], [], [], 0, 0);
     }
 
     /// <summary>
@@ -147,90 +225,559 @@ internal static class SortTableCompiler
     /// implicit leading zero nibble). S primary; I primary,secondary; U unprintable code; P modifier; Z
     /// primary,secondary,flag ("1" or empty); G a General 97 significant primary; X nothing.
     /// </summary>
-    private static Parsed Parse(string line, string source, int index)
+    private static ParsedRecord Parse(
+        ReadOnlySpan<byte> line,
+        string source,
+        int index,
+        Span<byte> scratch0,
+        Span<byte> scratch1)
     {
         if (line.Length == 0)
         {
             throw new InvalidDataException($"{source} record {index} is empty");
         }
-        string[] fields = line[1..].Split(',');
-        try
+
+        ReadOnlySpan<byte> rest = line[1..];
+        switch (line[0])
         {
-            return line[0] switch
+            case (byte)'X' when line.Length == 1:
+                return ParsedRecord.Ignored;
+
+            case (byte)'S':
+                return new ParsedRecord(TextRecordClass.Simple, DecodeHex(FirstField(rest), scratch0, line, source, index), [], [], 0, 0);
+
+            case (byte)'G':
+                return new ParsedRecord(TextRecordClass.Significant, DecodeHex(FirstField(rest), scratch0, line, source, index), [], [], 0, 0);
+
+            case (byte)'I':
+                {
+                    int c1 = rest.IndexOf((byte)',');
+                    if (c1 < 0)
+                    {
+                        throw InvalidRecord(source, index, line, "unknown record shape");
+                    }
+                    ReadOnlySpan<byte> f1 = rest[(c1 + 1)..];
+                    if (f1.Contains((byte)','))
+                    {
+                        throw InvalidRecord(source, index, line, "unknown record shape");
+                    }
+                    return new ParsedRecord(
+                        TextRecordClass.International,
+                        DecodeHex(rest[..c1], scratch0, line, source, index),
+                        DecodeHex(f1, scratch1, line, source, index),
+                        [],
+                        0,
+                        0);
+                }
+
+            case (byte)'U':
+                return new ParsedRecord(TextRecordClass.Unprintable, [], [], DecodeHex(FirstField(rest), scratch0, line, source, index), 0, 0);
+
+            case (byte)'P':
+                {
+                    ReadOnlySpan<byte> f0 = FirstField(rest);
+                    if (f0.Length is 0 or > 2)
+                    {
+                        throw InvalidRecord(source, index, line, "modifier must be a single byte");
+                    }
+                    ReadOnlySpan<byte> mod = DecodeHex(f0, scratch0, line, source, index);
+                    return new ParsedRecord(TextRecordClass.UnprintableModifier, [], [], [], mod[0], 0);
+                }
+
+            case (byte)'Z':
+                {
+                    int c1 = rest.IndexOf((byte)',');
+                    if (c1 < 0)
+                    {
+                        throw InvalidRecord(source, index, line, "unknown record shape");
+                    }
+                    ReadOnlySpan<byte> after1 = rest[(c1 + 1)..];
+                    int c2 = after1.IndexOf((byte)',');
+                    if (c2 < 0)
+                    {
+                        throw InvalidRecord(source, index, line, "unknown record shape");
+                    }
+                    ReadOnlySpan<byte> f2 = after1[(c2 + 1)..];
+                    byte flag;
+                    if (f2.Length == 0)
+                    {
+                        flag = FlagDefault;
+                    }
+                    else if (f2.Length == 1 && f2[0] == (byte)'1')
+                    {
+                        flag = FlagMarked;
+                    }
+                    else
+                    {
+                        throw InvalidRecord(source, index, line, "unknown record shape");
+                    }
+                    return new ParsedRecord(
+                        TextRecordClass.InternationalFlagged,
+                        DecodeHex(rest[..c1], scratch0, line, source, index),
+                        DecodeHex(after1[..c2], scratch1, line, source, index),
+                        [],
+                        0,
+                        flag);
+                }
+
+            default:
+                throw InvalidRecord(source, index, line, "unknown record shape");
+        }
+    }
+
+    private static ReadOnlySpan<byte> FirstField(ReadOnlySpan<byte> rest)
+    {
+        int comma = rest.IndexOf((byte)',');
+        return comma < 0 ? rest : rest[..comma];
+    }
+
+    private static ReadOnlySpan<byte> DecodeHex(
+        ReadOnlySpan<byte> field,
+        Span<byte> dest,
+        ReadOnlySpan<byte> line,
+        string source,
+        int index)
+    {
+        if (field.Length == 0)
+        {
+            return [];
+        }
+
+        int byteCount = (int)(((uint)field.Length + 1u) >> 1);
+        if (byteCount > dest.Length)
+        {
+            for (int i = 0; i < field.Length; i++)
             {
-                'X' when line.Length == 1 => Parsed.Ignored,
-                'S' => new Parsed(TextRecordClass.Simple, Hex(fields[0]), [], [], 0, 0),
-                'G' => new Parsed(TextRecordClass.Significant, Hex(fields[0]), [], [], 0, 0),
-                'I' when fields.Length == 2 => new Parsed(TextRecordClass.International, Hex(fields[0]), Hex(fields[1]), [], 0, 0),
-                'U' => new Parsed(TextRecordClass.Unprintable, [], [], Hex(fields[0]), 0, 0),
-                'P' => new Parsed(TextRecordClass.UnprintableModifier, [], [], [], Hex(fields[0]).Single(), 0),
-                'Z' when fields.Length == 3 && fields[2] is "" or "1" =>
-                    new Parsed(TextRecordClass.InternationalFlagged, Hex(fields[0]), Hex(fields[1]), [], 0, fields[2] == "1" ? FlagMarked : FlagDefault),
-                _ => throw new FormatException("unknown record shape"),
-            };
+                if (HexNibble(field[i]) < 0)
+                {
+                    throw InvalidRecord(source, index, line, "invalid hex field");
+                }
+            }
+            throw new OverflowException($"Hex field decoded length {byteCount} exceeds {dest.Length} bytes");
         }
-        catch (Exception e) when (e is FormatException or InvalidOperationException)
+
+        int src = 0;
+        int dst = 0;
+        if ((field.Length & 1) != 0)
         {
-            throw new InvalidDataException($"{source} record {index} '{line}': {e.Message}", e);
+            int lo = HexNibble(field[src++]);
+            if (lo < 0)
+            {
+                throw InvalidRecord(source, index, line, "invalid hex field");
+            }
+            dest[dst++] = (byte)lo;
         }
+
+        while (src < field.Length)
+        {
+            int hi = HexNibble(field[src++]);
+            int lo = HexNibble(field[src++]);
+            if ((hi | lo) < 0)
+            {
+                throw InvalidRecord(source, index, line, "invalid hex field");
+            }
+            dest[dst++] = (byte)((hi << 4) | lo);
+        }
+
+        return dest[..dst];
     }
 
-    private static byte[] Hex(string field) => Convert.FromHexString(field.Length % 2 == 1 ? "0" + field : field);
-
-    /// <summary>The resource's lines (LF, a final LF optional); <paramref name="expected"/> checks the count when not -1.</summary>
-    private static string[] Lines(byte[] text, int expected, string source)
+    private static int HexNibble(byte b)
     {
-        string[] lines = Encoding.ASCII.GetString(text).Replace("\r", "", StringComparison.Ordinal).TrimEnd('\n').Split('\n');
-        if (expected >= 0 && lines.Length != expected)
+        uint d = (uint)(b - (byte)'0');
+        if (d <= 9)
         {
-            throw new InvalidDataException($"{source}: {lines.Length} records, not {expected}");
+            return (int)d;
         }
-        return lines;
+        uint a = (uint)((b | 0x20) - (byte)'a');
+        if (a <= 5)
+        {
+            return (int)(a + 10);
+        }
+        return -1;
     }
 
-    /// <summary>Deduplicates records and payload slices into one pool.</summary>
-    private sealed class Builder
-    {
-        private readonly Dictionary<TextRecord, int> _records = [];
-        private readonly List<TextRecord> _ordered = [];
-        private readonly Dictionary<string, int> _slices = new(StringComparer.Ordinal);
-        private readonly List<byte> _payload = [];
+    private static InvalidDataException InvalidRecord(string source, int index, ReadOnlySpan<byte> line, string reason) =>
+        new($"{source} record {index} '{Encoding.ASCII.GetString(line)}': {reason}");
 
-        public int Add(Parsed p)
+    /// <summary>
+    /// Trims trailing LF/CR terminators (matching <c>.Replace("\r", "").TrimEnd('\n').Split('\n')</c>) and validates
+    /// the line count when <paramref name="expected"/> is non-negative.
+    /// </summary>
+    private static ReadOnlySpan<byte> ValidateLines(ReadOnlySpan<byte> text, int expected, string source, out bool hasCarriageReturn)
+    {
+        int end = text.Length;
+        while (end > 0 && text[end - 1] is (byte)'\n' or (byte)'\r')
+        {
+            end--;
+        }
+        ReadOnlySpan<byte> trimmed = text[..end];
+        if (expected >= 0)
+        {
+            int count = trimmed.Count((byte)'\n') + 1;
+            if (count != expected)
+            {
+                throw new InvalidDataException($"{source}: {count} records, not {expected}");
+            }
+        }
+        hasCarriageReturn = trimmed.Contains((byte)'\r');
+        return trimmed;
+    }
+
+    private static ReadOnlySpan<byte> NextLine(ReadOnlySpan<byte> trimmed, ref int pos, bool hasCarriageReturn, Span<byte> cleanBuf)
+    {
+        _ = TryNextLine(trimmed, ref pos, hasCarriageReturn, cleanBuf, out ReadOnlySpan<byte> line);
+        return line;
+    }
+
+    private static bool TryNextLine(
+        ReadOnlySpan<byte> trimmed,
+        ref int pos,
+        bool hasCarriageReturn,
+        Span<byte> cleanBuf,
+        out ReadOnlySpan<byte> line)
+    {
+        int nl = trimmed[pos..].IndexOf((byte)'\n');
+        bool hasMore;
+        if (nl < 0)
+        {
+            line = trimmed[pos..];
+            pos = trimmed.Length;
+            hasMore = false;
+        }
+        else
+        {
+            line = trimmed.Slice(pos, nl);
+            pos += nl + 1;
+            hasMore = true;
+        }
+
+        if (hasCarriageReturn)
+        {
+            line = StripCarriageReturns(line, cleanBuf);
+        }
+        return hasMore;
+    }
+
+    private static ReadOnlySpan<byte> StripCarriageReturns(ReadOnlySpan<byte> line, Span<byte> cleanBuf)
+    {
+        line = line.TrimEnd((byte)'\r');
+        if (!line.Contains((byte)'\r'))
+        {
+            return line;
+        }
+        Span<byte> dst = line.Length <= cleanBuf.Length ? cleanBuf : new byte[line.Length];
+        int written = 0;
+        for (int i = 0; i < line.Length; i++)
+        {
+            byte b = line[i];
+            if (b != (byte)'\r')
+            {
+                dst[written++] = b;
+            }
+        }
+        return dst[..written];
+    }
+
+    /// <summary>
+    /// Deduplicates records and payload slices into one pool using open-addressed tables over pooled scratch arrays,
+    /// preserving the exact first-seen insertion order of records and payload slices.
+    /// </summary>
+    private struct Builder
+    {
+        private TextRecord[] _records;
+        private int _recordCount;
+        private int[] _recordBuckets;
+        private int _recordMask;
+        private int _recordGrowAt;
+
+        private byte[] _payload;
+        private int _payloadLength;
+        private ulong[] _sliceTable;
+        private int _sliceMask;
+        private int _sliceCount;
+        private int _sliceGrowAt;
+
+        public Builder(int initialRecords, int initialPayload)
+        {
+            int recordCapacity = Math.Max(initialRecords, 16);
+            int bucketCapacity = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(16L, ((long)recordCapacity * 10 / 7) + 1));
+
+            _records = null!;
+            _recordBuckets = null!;
+            _payload = null!;
+            _sliceTable = null!;
+            _recordCount = 0;
+            _payloadLength = 0;
+            _sliceCount = 0;
+            _recordMask = bucketCapacity - 1;
+            _recordGrowAt = (int)((long)bucketCapacity * 7 / 10);
+            _sliceMask = bucketCapacity - 1;
+            _sliceGrowAt = (int)((long)bucketCapacity * 7 / 10);
+
+            try
+            {
+                _records = ArrayPool<TextRecord>.Shared.Rent(recordCapacity);
+                _recordBuckets = ArrayPool<int>.Shared.Rent(bucketCapacity);
+                Array.Clear(_recordBuckets, 0, bucketCapacity);
+                _payload = ArrayPool<byte>.Shared.Rent(Math.Max(initialPayload, 256));
+                _sliceTable = ArrayPool<ulong>.Shared.Rent(bucketCapacity);
+                Array.Clear(_sliceTable, 0, bucketCapacity);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        public int Add(
+            TextRecordClass recordClass,
+            ReadOnlySpan<byte> inline,
+            ReadOnlySpan<byte> extra,
+            ReadOnlySpan<byte> unprintable,
+            byte modifier,
+            byte flag)
         {
             var record = new TextRecord(
-                p.Class,
-                Slice(p.Inline), checked((byte)p.Inline.Length),
-                Slice(p.Extra), checked((byte)p.Extra.Length),
-                Slice(p.Unprintable), checked((byte)p.Unprintable.Length),
-                p.Modifier, p.Flag);
-            if (!_records.TryGetValue(record, out int index))
+                recordClass,
+                Slice(inline), checked((byte)inline.Length),
+                Slice(extra), checked((byte)extra.Length),
+                Slice(unprintable), checked((byte)unprintable.Length),
+                modifier, flag);
+
+            int mask = _recordMask;
+            int slot = (int)HashRecord(in record) & mask;
+            int[] buckets = _recordBuckets;
+            TextRecord[] records = _records;
+
+            while (true)
             {
-                index = _ordered.Count;
-                _records.Add(record, index);
-                _ordered.Add(record);
+                int stored = buckets[slot];
+                if (stored == 0)
+                {
+                    break;
+                }
+                int existingIndex = stored - 1;
+                if (records[existingIndex] == record)
+                {
+                    return existingIndex;
+                }
+                slot = (slot + 1) & mask;
+            }
+
+            int index = _recordCount;
+            if (index == records.Length)
+            {
+                GrowRecords();
+                records = _records;
+            }
+            records[index] = record;
+            _recordCount = index + 1;
+            buckets[slot] = index + 1;
+
+            if (_recordCount >= _recordGrowAt)
+            {
+                GrowRecordBuckets();
             }
             return index;
         }
 
-        private int Slice(byte[] bytes)
+        private int Slice(ReadOnlySpan<byte> bytes)
         {
             if (bytes.Length == 0)
             {
                 return 0;
             }
-            string key = Convert.ToHexString(bytes);
-            if (!_slices.TryGetValue(key, out int start))
+
+            int mask = _sliceMask;
+            int slot = (int)HashBytes(bytes) & mask;
+            ulong[] table = _sliceTable;
+            byte[] payload = _payload;
+
+            while (true)
             {
-                start = _payload.Count;
-                _payload.AddRange(bytes);
-                _slices.Add(key, start);
+                ulong entry = table[slot];
+                if (entry == 0)
+                {
+                    break;
+                }
+                int existingLen = (int)(uint)entry;
+                if (existingLen == bytes.Length)
+                {
+                    int existingStart = (int)(entry >> 32);
+                    if (payload.AsSpan(existingStart, existingLen).SequenceEqual(bytes))
+                    {
+                        return existingStart;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            }
+
+            int start = _payloadLength;
+            int nextLength = checked(start + bytes.Length);
+            EnsurePayloadCapacity(nextLength);
+            bytes.CopyTo(_payload.AsSpan(start));
+            _payloadLength = nextLength;
+
+            table[slot] = ((ulong)(uint)start << 32) | (uint)bytes.Length;
+            _sliceCount++;
+            if (_sliceCount >= _sliceGrowAt)
+            {
+                GrowSliceTable();
             }
             return start;
         }
 
-        public SortDescriptor Build(TextSortFamily family, IReadOnlyList<SortSourceIdentity> inputs, int[] directory) =>
-            new(family, inputs, directory, [.. _ordered], [.. _payload]);
+        private void EnsurePayloadCapacity(int required)
+        {
+            if (required <= _payload.Length)
+            {
+                return;
+            }
+            int newCapacity = Math.Max(checked(_payload.Length * 2), required);
+            byte[] next = ArrayPool<byte>.Shared.Rent(newCapacity);
+            _payload.AsSpan(0, _payloadLength).CopyTo(next);
+            ArrayPool<byte>.Shared.Return(_payload);
+            _payload = next;
+        }
+
+        private void GrowRecords()
+        {
+            int newCapacity = checked(_records.Length * 2);
+            TextRecord[] next = ArrayPool<TextRecord>.Shared.Rent(newCapacity);
+            _records.AsSpan(0, _recordCount).CopyTo(next);
+            ArrayPool<TextRecord>.Shared.Return(_records);
+            _records = next;
+        }
+
+        private void GrowRecordBuckets()
+        {
+            int oldCapacity = _recordMask + 1;
+            int newCapacity = checked(oldCapacity * 2);
+            int newMask = newCapacity - 1;
+            int[] newBuckets = ArrayPool<int>.Shared.Rent(newCapacity);
+            Array.Clear(newBuckets, 0, newCapacity);
+
+            int[] oldBuckets = _recordBuckets;
+            TextRecord[] records = _records;
+            for (int i = 0; i < oldCapacity; i++)
+            {
+                int stored = oldBuckets[i];
+                if (stored == 0)
+                {
+                    continue;
+                }
+                int index = stored - 1;
+                int slot = (int)HashRecord(in records[index]) & newMask;
+                while (newBuckets[slot] != 0)
+                {
+                    slot = (slot + 1) & newMask;
+                }
+                newBuckets[slot] = stored;
+            }
+
+            ArrayPool<int>.Shared.Return(oldBuckets);
+            _recordBuckets = newBuckets;
+            _recordMask = newMask;
+            _recordGrowAt = (int)((long)newCapacity * 7 / 10);
+        }
+
+        private void GrowSliceTable()
+        {
+            int oldCapacity = _sliceMask + 1;
+            int newCapacity = checked(oldCapacity * 2);
+            int newMask = newCapacity - 1;
+            ulong[] newTable = ArrayPool<ulong>.Shared.Rent(newCapacity);
+            Array.Clear(newTable, 0, newCapacity);
+
+            ulong[] oldTable = _sliceTable;
+            byte[] payload = _payload;
+            for (int i = 0; i < oldCapacity; i++)
+            {
+                ulong entry = oldTable[i];
+                if (entry == 0)
+                {
+                    continue;
+                }
+                int start = (int)(entry >> 32);
+                int len = (int)(uint)entry;
+                int slot = (int)HashBytes(payload.AsSpan(start, len)) & newMask;
+                while (newTable[slot] != 0)
+                {
+                    slot = (slot + 1) & newMask;
+                }
+                newTable[slot] = entry;
+            }
+
+            ArrayPool<ulong>.Shared.Return(oldTable);
+            _sliceTable = newTable;
+            _sliceMask = newMask;
+            _sliceGrowAt = (int)((long)newCapacity * 7 / 10);
+        }
+
+        public readonly SortDescriptor Build(TextSortFamily family, IReadOnlyList<SortSourceIdentity> inputs, int[] directory) =>
+            new(
+                family,
+                inputs,
+                directory,
+                _records.AsSpan(0, _recordCount).ToArray(),
+                _payload.AsSpan(0, _payloadLength).ToArray());
+
+        public void Dispose()
+        {
+            if (_records is not null)
+            {
+                ArrayPool<TextRecord>.Shared.Return(_records);
+                _records = null!;
+            }
+            if (_recordBuckets is not null)
+            {
+                ArrayPool<int>.Shared.Return(_recordBuckets);
+                _recordBuckets = null!;
+            }
+            if (_sliceTable is not null)
+            {
+                ArrayPool<ulong>.Shared.Return(_sliceTable);
+                _sliceTable = null!;
+            }
+            if (_payload is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_payload);
+                _payload = null!;
+            }
+        }
+
+        private static uint HashBytes(ReadOnlySpan<byte> bytes)
+        {
+            uint h = 2166136261u;
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                h = (h ^ bytes[i]) * 16777619u;
+            }
+            h ^= h >> 16;
+            h *= 0x7FEB352Du;
+            h ^= h >> 15;
+            h *= 0x846CA68Bu;
+            h ^= h >> 16;
+            return h;
+        }
+
+        private static uint HashRecord(in TextRecord r)
+        {
+            uint h = (uint)r.Class
+                ^ ((uint)r.InlineLength << 8)
+                ^ ((uint)r.ExtraLength << 16)
+                ^ ((uint)r.UnprintableLength << 24);
+            h = (h * 0x9E3779B1u) ^ (uint)r.InlineStart;
+            h = (h * 0x9E3779B1u) ^ (uint)r.ExtraStart;
+            h = (h * 0x9E3779B1u) ^ (uint)r.UnprintableStart;
+            h = (h * 0x9E3779B1u) ^ ((uint)r.Modifier | ((uint)r.Flag << 8));
+            h ^= h >> 16;
+            h *= 0x7FEB352Du;
+            h ^= h >> 15;
+            return h;
+        }
     }
 }
 
