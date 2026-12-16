@@ -459,14 +459,14 @@ public static class RowEncoder
         }
 
         int maskBytes = (newC + 7) / 8;
-        int initialVarPos = oldV > 0 ? oldVarEnd + varShift : newFixedEnd;
+        long initialVarPos = oldV > 0 ? (long)oldVarEnd + varShift : newFixedEnd;
         int newVarBytes = !newColumn.IsFixed && !newValue.IsNull ? (newValue.Bytes?.Length ?? 0) : 0;
         long expectedEod = newV == 0
             ? Math.Max((long)newFixedEnd, d.Row.FixedBase + 2)
-            : (long)initialVarPos + newVarBytes;
+            : initialVarPos + newVarBytes;
         long expectedTrailerLen = newV == 0 ? 0L : 4L + (2L * newV);
         long total = expectedEod + expectedTrailerLen + maskBytes;
-        if (total > MaxOrdinaryRowBytes || expectedEod > ushort.MaxValue || total > workBuffer.Length)
+        if (expectedEod < d.Row.FixedBase || total > MaxOrdinaryRowBytes || expectedEod > ushort.MaxValue || total > workBuffer.Length)
         {
             failure = $"altered row of {total} bytes exceeds the {MaxOrdinaryRowBytes}-byte ordinary row limit";
             return false;
@@ -499,7 +499,7 @@ public static class RowEncoder
             {
                 oldBody.Slice(oldFixedAreaEnd, oldVarEnd - oldFixedAreaEnd).CopyTo(workBuffer.Slice(newFixedEnd));
             }
-            int pos = initialVarPos;
+            int pos = (int)initialVarPos;
             for (int j = oldV; j < newV; j++)
             {
                 starts[j] = pos;

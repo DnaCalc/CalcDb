@@ -193,7 +193,7 @@ public sealed unsafe class Wave109ValuesSafetyTests
             }
         }
 
-        // 4. Forged 0-dimension SAFEARRAY fails closed in ValueCapture and ManagedVariantProjection (never uncaught ArgumentException).
+        // 5. Forged 0-dimension SAFEARRAY fails closed in ValueCapture and ManagedVariantProjection (never uncaught ArgumentException).
         nint zeroDimPsa = SafeArrays.Create(VarType.UI1, (0, 0));
         ushort* cDimsPtr = (ushort*)zeroDimPsa;
         try

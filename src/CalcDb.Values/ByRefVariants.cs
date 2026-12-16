@@ -475,11 +475,11 @@ public static unsafe class ByRefVariants
             nint oldObj = *(nint*)targetPtr;
             NativeVariant moved;
             newValue.TransferTo(&moved);
+            *(nint*)targetPtr = moved.Pointer;
             if (!selfCell && oldObj != 0)
             {
                 _ = OleAut.Release(oldObj);
             }
-            *(nint*)targetPtr = moved.Pointer;
             hresult = OleAut.S_OK;
             return true;
         }
