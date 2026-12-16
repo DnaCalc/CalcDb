@@ -233,4 +233,181 @@ public sealed class AllocationTests(ITestOutputHelper output)
         Assert.Equal(0, withOverlayBytes);
         Assert.Equal(0, afterRollbackBytes);
     }
+
+    [Fact]
+    public void Big_accdb_all_tables_RowReader_and_TableCursor_allocations_per_row()
+    {
+        string root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "CalcDb.slnx")))
+        {
+            root = Path.GetDirectoryName(root)!;
+        }
+        byte[] file = CalcDb.Evidence.ArtifactStore.ForRepository(root).ReadAll(Big);
+        var image = new ImagePageSource(file, D.PageSize);
+        var cache = new PageCache(image, 1, D.PageSize, 256);
+        CatalogSnapshot catalog = CatalogBootstrap.Open(cache, D, image.PageCount, out _)!;
+        List<TableDefinition> tables = [];
+        foreach (CatalogEntry entry in catalog.LocalTables(D))
+        {
+            if (entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            TableDefinition def = TableDefDecoder.Decode(
+                TableDefSegmentView.Open((uint)entry.Id, p => cache.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 8, out _)!,
+                (uint)entry.Id,
+                D,
+                out _)!;
+            tables.Add(def);
+        }
+
+        // Open one RowReader and one TableCursor per user table, warm up once, then measure full scan.
+        List<RowReader> readers = [];
+        List<TableCursor> cursors = [];
+        try
+        {
+            foreach (TableDefinition t in tables)
+            {
+                readers.Add(RowReader.Open(cache, D, t, image.PageCount, out _)!);
+                cursors.Add(TableCursor.Open(cache, D, t, image.PageCount, 1, out _)!);
+            }
+
+            (long Rows, long Cells, long Bytes) ScanReaders(bool borrowedText)
+            {
+                long rows = 0, cells = 0;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                foreach (RowReader r in readers)
+                {
+                    IReadOnlyList<ColumnDescriptor> cols = r.Table.Columns;
+                    RowId? cur = null;
+                    while ((cur = r.Scan.Next(cur)) is { } row)
+                    {
+                        r.Position(row);
+                        for (int i = 0; i < cols.Count; i++)
+                        {
+                            if (borrowedText && cols[i].TypeCode is NativeTypes.Text or NativeTypes.Memo)
+                            {
+                                _ = r.ReadText(cols[i]);
+                            }
+                            else
+                            {
+                                _ = r.Read(cols[i]);
+                            }
+                            cells++;
+                        }
+                        rows++;
+                    }
+                    r.Position(null);
+                }
+                return (rows, cells, GC.GetAllocatedBytesForCurrentThread() - before);
+            }
+
+            (long Rows, long Cells, long Bytes) ScanCursors(bool borrowedText)
+            {
+                long rows = 0, cells = 0;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                foreach (TableCursor c in cursors)
+                {
+                    IReadOnlyList<ColumnDescriptor> cols = c.Table.Columns;
+                    for (c.MoveFirst(); !c.Eof; c.MoveNext())
+                    {
+                        for (int i = 0; i < cols.Count; i++)
+                        {
+                            if (borrowedText && cols[i].TypeCode is NativeTypes.Text or NativeTypes.Memo)
+                            {
+                                _ = c.ReadText(cols[i]);
+                            }
+                            else
+                            {
+                                _ = c.Read(cols[i]);
+                            }
+                            cells++;
+                        }
+                        rows++;
+                    }
+                }
+                return (rows, cells, GC.GetAllocatedBytesForCurrentThread() - before);
+            }
+
+            // Warm up once
+            _ = ScanReaders(borrowedText: false);
+            _ = ScanReaders(borrowedText: true);
+            _ = ScanCursors(borrowedText: false);
+            _ = ScanCursors(borrowedText: true);
+
+            var rrRead = ScanReaders(borrowedText: false);
+            var rrText = ScanReaders(borrowedText: true);
+            var tcRead = ScanCursors(borrowedText: false);
+            var tcText = ScanCursors(borrowedText: true);
+
+            output.WriteLine($"big.accdb user tables ({tables.Count}): {string.Join(", ", tables.Select(t => $"{t.RowCount}x[{string.Join(",", t.Columns.Select(c => $"{c.Name}:{c.TypeCode}"))}]"))}");
+            output.WriteLine($"RowReader.Read:     rows={rrRead.Rows} cells={rrRead.Cells} total={rrRead.Bytes} B ({rrRead.Bytes / (double)rrRead.Rows:F2} B/row)");
+            output.WriteLine($"RowReader.ReadText: rows={rrText.Rows} cells={rrText.Cells} total={rrText.Bytes} B ({rrText.Bytes / (double)rrText.Rows:F2} B/row)");
+            output.WriteLine($"TableCursor.Read:     rows={tcRead.Rows} cells={tcRead.Cells} total={tcRead.Bytes} B ({tcRead.Bytes / (double)tcRead.Rows:F2} B/row)");
+            output.WriteLine($"TableCursor.ReadText: rows={tcText.Rows} cells={tcText.Cells} total={tcText.Bytes} B ({tcText.Bytes / (double)tcText.Rows:F2} B/row)");
+
+            Assert.Equal(2116, rrRead.Rows);
+            Assert.Equal(4269, rrRead.Cells);
+            Assert.Equal(rrRead.Rows, tcRead.Rows);
+            Assert.Equal(rrRead.Cells, tcRead.Cells);
+            // Budget (The Plan §3.2, W99 audit): sharing ScanNavigator's SourceHold with RowBinding cuts pin allocations
+            // in half (before: 10.62 B/row ReadText, 228.98 B/row Read; after: 5.32 B/row ReadText, 223.69 B/row Read).
+            Assert.True(rrText.Bytes / (double)rrText.Rows < 8, $"RowReader.ReadText allocates {rrText.Bytes / (double)rrText.Rows:F2} B/row");
+            Assert.True(tcText.Bytes / (double)tcText.Rows < 8, $"TableCursor.ReadText allocates {tcText.Bytes / (double)tcText.Rows:F2} B/row");
+            Assert.True(rrRead.Bytes / (double)rrRead.Rows < 230, $"RowReader.Read allocates {rrRead.Bytes / (double)rrRead.Rows:F2} B/row");
+            Assert.True(tcRead.Bytes / (double)tcRead.Rows < 230, $"TableCursor.Read allocates {tcRead.Bytes / (double)tcRead.Rows:F2} B/row");
+        }
+        finally
+        {
+            foreach (RowReader r in readers)
+            {
+                r.Dispose();
+            }
+            foreach (TableCursor c in cursors)
+            {
+                c.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public void RowReader_rebinds_safely_when_Scan_advances_past_current_page()
+    {
+        string root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "CalcDb.slnx")))
+        {
+            root = Path.GetDirectoryName(root)!;
+        }
+        byte[] file = CalcDb.Evidence.ArtifactStore.ForRepository(root).ReadAll(Big);
+        var image = new ImagePageSource(file, D.PageSize);
+        var cache = new PageCache(image, 1, D.PageSize, 256);
+        CatalogSnapshot catalog = CatalogBootstrap.Open(cache, D, image.PageCount, out _)!;
+        CatalogEntry entry = catalog.LocalTables(D).Single(e => e.Name == "Big");
+        TableDefinition def = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)entry.Id, p => cache.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 8, out _)!,
+            (uint)entry.Id,
+            D,
+            out _)!;
+        ColumnDescriptor idCol = def.Columns.Single(c => c.Name == "ID");
+        ColumnDescriptor vCol = def.Columns.Single(c => c.Name == "V");
+
+        using RowReader reader = RowReader.Open(cache, D, def, image.PageCount, out _)!;
+        RowId first = reader.Scan.Next(null)!.Value;
+        reader.Position(first);
+        long firstId = reader.Read(idCol).Value.Integer;
+        string firstV = reader.Read(vCol).Value.Text!;
+
+        // Advance Scan across a page boundary WITHOUT repositioning RowReader.
+        RowId cur = first;
+        while (cur.Page == first.Page)
+        {
+            cur = reader.Scan.Next(cur)!.Value;
+        }
+        Assert.NotEqual(first.Page, cur.Page);
+
+        // Reading from the previously bound row must detect the shared-hold generation change and rebind cleanly.
+        Assert.Equal(firstId, reader.Read(idCol).Value.Integer);
+        Assert.Equal(firstV, reader.Read(vCol).Value.Text);
+        Assert.True(reader.ReadText(vCol).HasText);
+    }
 }

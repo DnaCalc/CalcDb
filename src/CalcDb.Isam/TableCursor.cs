@@ -141,9 +141,11 @@ internal sealed class RowBinding : IDisposable
     private readonly FormatDescriptor _d;
     private readonly TableDefinition _table;
     private readonly SourceHold _hold;
+    private readonly SourceHold? _sharedHold;
     private SourceHold? _mapHold;
     private SourceHold? _bitmapHold;
     private RowView? _bound;
+    private long _boundSharedGeneration;
     private ulong _boundSerial;
     private ReadView? _boundView;
     private PrivateOverlay? _boundOverlay;
@@ -169,12 +171,13 @@ internal sealed class RowBinding : IDisposable
 
     private readonly record struct TextLocation(long Generation, Range At, TextShape Shape);
 
-    public RowBinding(PageSource source, FormatDescriptor d, TableDefinition table)
+    public RowBinding(PageSource source, FormatDescriptor d, TableDefinition table, SourceHold? sharedHold = null)
     {
         _source = source;
         _d = d;
         _table = table;
         _hold = new SourceHold(source);
+        _sharedHold = sharedHold;
     }
 
     /// <summary>Whether SQL query text round-trip applies to uncompressed Text columns starting with <c>FF FE</c>.</summary>
@@ -253,6 +256,7 @@ internal sealed class RowBinding : IDisposable
         PrivateOverlay? overlay = view is null ? _source.Overlay : null;
         if (_bound is not null
             && (!ReferenceEquals(view, _boundView)
+                || (_boundSharedGeneration != 0 && (_sharedHold is null || _sharedHold.Generation != _boundSharedGeneration))
                 || (view is null && (serial != _boundSerial || !ReferenceEquals(overlay, _boundOverlay) || (overlay is not null && !BoundImagesCurrent(overlay))))))
         {
             Unbind();
@@ -276,10 +280,16 @@ internal sealed class RowBinding : IDisposable
                     ? new FieldResult(default, CursorFailure.DeletedRecord, $"row {root} page {root.Page} is no longer owned")
                     : new FieldResult(default, CursorFailure.Storage, ownerFailure.Predicate);
             }
-            // Over the current images the bound row borrows the binding's page hold: consecutive rows on one page share
-            // one pin (task 6p9q). Under a view the row owns its pin until the next move.
+            // Over the current images the bound row borrows the binding's page hold (or a paired scan navigator's
+            // already-held pin when on the same page): consecutive rows on one page share one pin (task 6p9q). Under a
+            // view the row owns its pin until the next move.
             TraversalFailure? failure;
-            _bound = view is null ? RowResolver.Resolve(_hold, _d, root, out failure) : RowResolver.Resolve(view, _d, root, out failure);
+            long sharedGen = 0;
+            SourceHold? eligibleShared = _sharedHold is { } sh && sh.Source.SameSource(_source) ? sh : null;
+            _bound = view is null
+                ? RowResolver.Resolve(_hold, eligibleShared, _d, root, out sharedGen, out failure)
+                : RowResolver.Resolve(view, _d, root, out failure);
+            _boundSharedGeneration = sharedGen;
             if (_bound is null)
             {
                 return failure is null
@@ -354,6 +364,7 @@ internal sealed class RowBinding : IDisposable
     {
         _bound?.Dispose();
         _bound = null;
+        _boundSharedGeneration = 0;
         _boundView = null;
         _boundOverlay = null;
         _boundRoot = null;
@@ -537,7 +548,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         _scan = source;
         FileIncarnation = fileIncarnation;
         TableIncarnation = tableIncarnation;
-        _row = new RowBinding(cache, d, table);
+        _row = new RowBinding(cache, d, table, source.Navigator.Hold);
         _order = new StorageOrder(source);
         _position = new PositionState<TableOccurrence>(_order, forwardOnly: false);
         _rowCount = table.RowCount;
@@ -682,6 +693,10 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             return IndexRefusal.Storage;
         }
         _row.Unbind();
+        if (navigator is not null)
+        {
+            _scan.Navigator.Hold.Release();
+        }
         _index = navigator;
         _keyColumns = keyColumns;
         _keyCodecs = codecs;

@@ -11,7 +11,7 @@ using CalcDb.Foundation;
 namespace CalcDb.Values.Temporary;
 
 /// <summary>The temporary oleaut32 stand-ins (see the file header): BSTR, VARIANT lifetime, SAFEARRAY access, a few conversions.</summary>
-internal static unsafe class StandIns
+internal static unsafe partial class StandIns
 {
     // SAFEARRAY features (oaidl.h).
     private const ushort FadfRecord = 0x0020, FadfHaveIid = 0x0040, FadfHaveVartype = 0x0080, FadfBstr = 0x0100,
@@ -33,17 +33,17 @@ internal static unsafe class StandIns
         VariantCopy = &VariantCopy,
         VariantCopyInd = &VariantCopyInd,
         VariantChangeTypeEx = &VariantChangeTypeEx,
-        VarAdd = &Binary,
-        VarSub = &Binary,
-        VarMul = &Binary,
-        VarDiv = &Binary,
-        VarIdiv = &Binary,
-        VarMod = &Binary,
-        VarPow = &Binary,
-        VarNeg = &Unary,
-        VarAbs = &Unary,
-        VarInt = &Unary,
-        VarFix = &Unary,
+        VarAdd = &VarAdd,
+        VarSub = &VarSub,
+        VarMul = &VarMul,
+        VarDiv = &VarDiv,
+        VarIdiv = &VarIdiv,
+        VarMod = &VarMod,
+        VarPow = &VarPow,
+        VarNeg = &VarNeg,
+        VarAbs = &VarAbs,
+        VarInt = &VarInt,
+        VarFix = &VarFix,
         VarRound = &VarRound,
         VarCmp = &VarCmp,
         SysAllocStringByteLen = &SysAllocStringByteLen,
@@ -870,28 +870,6 @@ internal static unsafe class StandIns
 
     // ---- Not available here ---------------------------------------------------------------------------------------------
 
-    /// <summary>
-    /// The Var* arithmetic and comparison the scalar kernel calls (W-02/shared-scalar-services): not available on this
-    /// platform until the cross-platform library exists.
-    /// </summary>
-    [UnmanagedCallersOnly]
-    private static int Binary(NativeVariant* left, NativeVariant* right, NativeVariant* result) => OleAut.NotAvailableOnPlatform;
-
-    [UnmanagedCallersOnly]
-    private static int Unary(NativeVariant* input, NativeVariant* result) => OleAut.NotAvailableOnPlatform;
-
-    [UnmanagedCallersOnly]
-    private static int VarRound(NativeVariant* input, int decimals, NativeVariant* result) => OleAut.NotAvailableOnPlatform;
-
-    [UnmanagedCallersOnly]
-    private static int VarCmp(NativeVariant* left, NativeVariant* right, uint lcid, uint flags) => OleAut.NotAvailableOnPlatform;
-
-    [UnmanagedCallersOnly]
-    private static int VarDecFromStr(char* text, uint lcid, uint flags, byte* decimalOut) => OleAut.NotAvailableOnPlatform;
-
-    [UnmanagedCallersOnly]
-    private static int VarBstrFromDec(byte* decimalIn, uint lcid, uint flags, nint* bstr) => OleAut.NotAvailableOnPlatform;
-
     [UnmanagedCallersOnly]
     private static int CreateErrorInfo(nint* createErrorInfo)
     {
@@ -984,28 +962,6 @@ internal static unsafe class StandIns
             return OleAut.E_INVALIDARG;
         }
         *bstr = 0;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int VarUdateFromDate(double dateIn, uint flags, OleUDate* udateOut)
-    {
-        if (udateOut is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *udateOut = default;
-        return OleAut.NotAvailableOnPlatform;
-    }
-
-    [UnmanagedCallersOnly]
-    private static int VarDateFromUdate(OleUDate* udateIn, uint flags, double* dateOut)
-    {
-        if (udateIn is null || dateOut is null)
-        {
-            return OleAut.E_INVALIDARG;
-        }
-        *dateOut = 0;
         return OleAut.NotAvailableOnPlatform;
     }
 

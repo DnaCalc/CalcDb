@@ -17,7 +17,7 @@ public sealed class RowReader : IRecordCursor, IRowPositioned
     {
         Table = table;
         Scan = scan;
-        _row = new RowBinding(cache, d, table);
+        _row = new RowBinding(cache, d, table, scan.Navigator.Hold);
     }
 
     /// <param name="cache">The pages the reader reads: the committed images, or a Workspace's overlay, whose own unpublished

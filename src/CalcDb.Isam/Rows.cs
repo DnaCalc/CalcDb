@@ -70,24 +70,34 @@ public static class RowResolver
     /// a row). An overflow root's first four bytes are the target locator; the target may carry the deleted bit and
     /// still be live data. Hops are bounded and (page, row) cycles detected.
     /// </summary>
-    public static RowView? Resolve(PageSource source, FormatDescriptor d, RowId root, out TraversalFailure? failure) => Resolve(source, null, null, d, root, out failure);
+    public static RowView? Resolve(PageSource source, FormatDescriptor d, RowId root, out TraversalFailure? failure) => Resolve(source, null, null, null, d, root, out _, out failure);
 
     /// <summary>
     /// Resolve through a page hold (task 6p9q): the pages come from the hold, and the view borrows the hold's pin, valid
     /// until the hold moves to another page.
     /// </summary>
-    internal static RowView? Resolve(SourceHold hold, FormatDescriptor d, RowId root, out TraversalFailure? failure) => Resolve(null, hold, null, d, root, out failure);
+    internal static RowView? Resolve(SourceHold hold, FormatDescriptor d, RowId root, out TraversalFailure? failure) => Resolve(null, hold, null, null, d, root, out _, out failure);
+
+    /// <summary>
+    /// Resolve through <paramref name="hold"/>, reusing an already-held pin from <paramref name="sharedHold"/> when the
+    /// resolved page matches its current image (eliminating a duplicate <see cref="PagePin"/> allocation per page during
+    /// sequential scans). <paramref name="sharedGeneration"/> is non-zero when the returned <see cref="RowView"/> borrows
+    /// <paramref name="sharedHold"/>'s pin.
+    /// </summary>
+    internal static RowView? Resolve(SourceHold hold, SourceHold? sharedHold, FormatDescriptor d, RowId root, out long sharedGeneration, out TraversalFailure? failure) =>
+        Resolve(null, hold, sharedHold, null, d, root, out sharedGeneration, out failure);
 
     /// <summary>
     /// Resolve under a registered read view (II-03 §3.1): every page of the chain is the image the view's serial selects,
     /// and the view owns its pin. A snapshot reads a row it fixed at an earlier publication serial this way (R-CURSOR-1
     /// CUR-POP, <see cref="SnapshotValues"/>).
     /// </summary>
-    public static RowView? Resolve(ReadView view, FormatDescriptor d, RowId root, out TraversalFailure? failure) => Resolve(null, null, view, d, root, out failure);
+    public static RowView? Resolve(ReadView view, FormatDescriptor d, RowId root, out TraversalFailure? failure) => Resolve(null, null, null, view, d, root, out _, out failure);
 
     /// <summary>Exactly one of <paramref name="source"/>, <paramref name="hold"/> and <paramref name="view"/> supplies the pages.</summary>
-    private static RowView? Resolve(PageSource? source, SourceHold? hold, ReadView? view, FormatDescriptor d, RowId root, out TraversalFailure? failure)
+    private static RowView? Resolve(PageSource? source, SourceHold? hold, SourceHold? sharedHold, ReadView? view, FormatDescriptor d, RowId root, out long sharedGeneration, out TraversalFailure? failure)
     {
+        sharedGeneration = 0;
         failure = null;
         // The visited set of a bounded chain: at most MaxOverflowHops + 1 locators, kept on the stack.
         Span<RowId> seen = stackalloc RowId[MaxOverflowHops + 1];
@@ -101,13 +111,24 @@ public static class RowResolver
                 return null;
             }
             seen[hop] = at;
-            PinResult pinned = hold is not null ? hold.Get(at.Page) : view is not null ? view.Pin(at.Page) : source!.Value.Pin(at.Page);
-            if (pinned.Pin is not { } pin)
+            PagePin? pin;
+            long hopSharedGen = 0;
+            if (hold is not null && sharedHold is not null && sharedHold.TryGetHeld(at.Page, out PagePin? sharedPin, out long gen))
             {
-                failure = new TraversalFailure($"page {at.Page}: {pinned.Failure} {pinned.Detail}", at);
-                return null;
+                pin = sharedPin;
+                hopSharedGen = gen;
             }
-            ReadOnlySpan<byte> page = pin.Bytes;
+            else
+            {
+                PinResult pinned = hold is not null ? hold.Get(at.Page) : view is not null ? view.Pin(at.Page) : source!.Value.Pin(at.Page);
+                if (pinned.Pin is not { } p)
+                {
+                    failure = new TraversalFailure($"page {at.Page}: {pinned.Failure} {pinned.Detail}", at);
+                    return null;
+                }
+                pin = p;
+            }
+            ReadOnlySpan<byte> page = pin!.Bytes;
             if (atRoot && page[d.DataPage.Kind.Offset] == d.DataPage.ReleasedDataKind)
             {
                 // Emptied data page released by row delete when FreeMap held a lower page Q < P
@@ -135,6 +156,7 @@ public static class RowResolver
             }
             if (!s.Overflow)
             {
+                sharedGeneration = hopSharedGen;
                 return new RowView(root, at, pin, s, borrowed: hold is not null, view);
             }
             if (s.Length < 4)

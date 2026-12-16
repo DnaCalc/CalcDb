@@ -110,6 +110,7 @@ public sealed class ScanNavigator : IDisposable
     private readonly FormatDescriptor _d;
     private readonly IReadOnlyList<uint> _pages;
     private readonly uint _owner;
+    private int _lastPageIndex = -1;
 
     private ScanNavigator(PageSource source, FormatDescriptor d, IReadOnlyList<uint> pages, uint owner)
     {
@@ -118,6 +119,9 @@ public sealed class ScanNavigator : IDisposable
         _pages = pages;
         _owner = owner;
     }
+
+    /// <summary>The navigator's active page hold, so a paired <see cref="RowBinding"/> can borrow the pinned page without re-pinning.</summary>
+    internal SourceHold Hold => _hold;
 
     public long PageVisits { get; private set; }
 
@@ -296,10 +300,30 @@ public sealed class ScanNavigator : IDisposable
 
     private int IndexOfPage(uint page)
     {
+        int last = _lastPageIndex;
+        if ((uint)last < (uint)_pages.Count)
+        {
+            if (_pages[last] == page)
+            {
+                return last;
+            }
+            int next = last + 1;
+            if (next < _pages.Count && _pages[next] == page)
+            {
+                _lastPageIndex = next;
+                return next;
+            }
+            if (last > 0 && _pages[last - 1] == page)
+            {
+                _lastPageIndex = last - 1;
+                return last - 1;
+            }
+        }
         for (int i = 0; i < _pages.Count; i++)
         {
             if (_pages[i] == page)
             {
+                _lastPageIndex = i;
                 return i;
             }
         }
