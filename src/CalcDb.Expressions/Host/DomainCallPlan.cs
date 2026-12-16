@@ -176,6 +176,7 @@ public sealed class DomainCallPlan : IDisposable
 
     public static string NormalizeDomainName(string rawDomain)
     {
+        ArgumentNullException.ThrowIfNull(rawDomain);
         string trimmed = rawDomain.Trim();
         if (trimmed.Length >= 2 && trimmed[0] == '[' && trimmed[^1] == ']')
         {

@@ -145,6 +145,40 @@ public sealed unsafe class Wave108ComHostSafetyTests
             Assert.Equal(VarType.Decimal, decCell.CurrentValue.Type);
             Assert.Equal(123456789.0125m, OwnedVariant.ReadDecimal(*decCell.CurrentValue.Pointer).ToDecimal());
             Assert.Equal(1, decCell.WriteCount);
+
+            // Gate 4 Major #2 regression: COM callee writes pointer-bearing VARTYPE (VT_BSTR=8) into DECIMAL.wReserved
+            // with bogus Lo64 pointer bits and fails Invoke — finally must restore VT_DECIMAL before VariantClear!
+            var failMeta = new ComDispatchMemberMetadata(
+                DispId: SafetyDispatchHost.DispIdFailCorruptDecimal,
+                InvokeKind: InvokeKind.Method,
+                MemberName: "FailCorruptDecimal",
+                TypeInfoGuid: Guid.Empty,
+                OptionalCount: 0,
+                IsVariadic: false,
+                ReturnVarType: VarType.I4,
+                ParameterNames: ["amount"]);
+            using var failInvoker = new ComDispatchInvokerOwner(dispatch, failMeta, "SafetyHost");
+            FunctionDescriptor failDesc = registry.Register(new FunctionRegistration
+            {
+                CanonicalName = "FailCorruptDecimal",
+                ProviderIdentity = "SafetyHost",
+                SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                ArgumentContracts = [ArgumentContract.ByRefParameter("amount", 0, VarType.Decimal, ArgumentAliasPolicy.PreserveByRefAlias)],
+                PolicyCapabilityIdentity = "dna.host.safetyhost.mutatedecimal",
+                InvokerOwner = failInvoker,
+            });
+            using HostInvocationOutcome failOutcome = HostInvocation.PrepareAndExecute(
+                failDesc,
+                registry,
+                publisher,
+                scope,
+                [HostCallInput.Alias(decCell, 2)],
+                HostExpressionRoute.OptInDnaHost,
+                1033);
+            Assert.False(failOutcome.Succeeded);
+            Assert.NotNull(failOutcome.Failure);
+            // Original alias cell value stays intact because Invoke failed before writeback.
+            Assert.Equal(123456789.0125m, OwnedVariant.ReadDecimal(*decCell.CurrentValue.Pointer).ToDecimal());
         }
         finally
         {
@@ -330,6 +364,79 @@ public sealed unsafe class Wave108ComHostSafetyTests
         }
     }
 
+    [Fact]
+    public void HostOperationScope_occurrence_replay_runs_COM_AddRef_outside_sync_lock_safely_on_reentrant_clear()
+    {
+        int finalReleases = 0;
+        bool clearOnNextAddRef = false;
+        bool reenteredClear = false;
+        HostOperationScope? activeScope = null;
+        var hostCom = new SafetyDispatchHost(
+            onTrackedFinalRelease: () => Interlocked.Increment(ref finalReleases),
+            onTrackedAddRef: () =>
+            {
+                // During TryGetAcceptedOccurrence replay, COM VariantCopy calls IUnknown::AddRef;
+                // reenter activeScope.ClearAcceptedOccurrences()! Atomic ref-counting on AcceptedOccurrenceRecord must keep
+                // the prototype alive until the replay clone finishes and release it cleanly afterward without deadlock/UAF.
+                if (clearOnNextAddRef)
+                {
+                    clearOnNextAddRef = false;
+                    reenteredClear = true;
+                    activeScope?.ClearAcceptedOccurrences();
+                }
+            });
+        nint dispatch = 0;
+        Assert.Equal(HResults.S_OK, hostCom.Publish(ComIids.IDispatch, &dispatch));
+        try
+        {
+            using var session = new ComHostExtensionSession(HostExpressionRoute.OptInDnaHost);
+            activeScope = session.OperationScope;
+            var meta = new ComDispatchMemberMetadata(
+                DispId: SafetyDispatchHost.DispIdReturnTrackedObject,
+                InvokeKind: InvokeKind.Method,
+                MemberName: "GetTrackedObj",
+                TypeInfoGuid: Guid.Empty,
+                OptionalCount: 0,
+                IsVariadic: false,
+                ReturnVarType: VarType.Dispatch,
+                ParameterNames: []);
+            using var invokerOwner = new ComDispatchInvokerOwner(dispatch, meta, "SafetyHost");
+            session.Registry.Register(new FunctionRegistration
+            {
+                CanonicalName = "GetTrackedObj",
+                ProviderIdentity = "SafetyHost",
+                SemanticFamily = FunctionSemanticFamily.OptInDnaHost,
+                ResultContract = new ResultContract(VarType.Dispatch, ResultAcquisitionMode.SnapshotReferent),
+                PolicyCapabilityIdentity = "dna.host.safetyhost.gettrackedobj",
+                InvokerOwner = invokerOwner,
+            });
+            session.PolicyPublisher.GrantCapability("dna.host.safetyhost.gettrackedobj");
+
+            using (BoundExpression expr = BoundExpression.Compile("GetTrackedObj()", new EmptySchema(), QueryContext, session.Context, out ExpressionFailure? bf)!)
+            {
+                Assert.Null(bf);
+                Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 801), expr.LastFailure?.ToString());
+                Assert.Equal(1, hostCom.InvokeCount);
+                Assert.Equal(1, session.OperationScope.AcceptedOccurrenceCount);
+
+                // Replay occurrence 801: triggers reentrant ClearAcceptedOccurrences() inside COM AddRef outside _sync!
+                clearOnNextAddRef = true;
+                Assert.True(expr.Evaluate(EmptyRow.Instance, explicitInputOccurrence: 801), expr.LastFailure?.ToString());
+                Assert.True(reenteredClear);
+                Assert.Equal(1, hostCom.InvokeCount); // Replayed, not re-invoked.
+                Assert.Equal((ushort)VarType.Dispatch, expr.Value.Vt);
+                Assert.Equal(0, session.OperationScope.AcceptedOccurrenceCount);
+                Assert.Equal(0, Volatile.Read(ref finalReleases)); // Replayed result still alive on stack slot 0.
+            }
+            // Disposing BoundExpression releases the replayed result; final COM release reaches 1 cleanly.
+            Assert.Equal(1, Volatile.Read(ref finalReleases));
+        }
+        finally
+        {
+            _ = Marshal.Release(dispatch);
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Test COM doubles
     // -------------------------------------------------------------------------
@@ -350,7 +457,7 @@ public sealed unsafe class Wave108ComHostSafetyTests
         public NativeVariant Slot(int slot) => default;
     }
 
-    private sealed class TrackedDispatchObject(Action onFinalRelease) : ComObject(DispatchVtable)
+    private sealed class TrackedDispatchObject(Action onFinalRelease, Action? onAddRef = null) : ComObject(DispatchVtable)
     {
         private static readonly nint DispatchVtable = BuildMinimalDispatchVtable();
 
@@ -366,7 +473,7 @@ public sealed unsafe class Wave108ComHostSafetyTests
         {
             nint* table = (nint*)NativeMemory.AllocZeroed(7, (nuint)sizeof(nint));
             table[0] = DualEntries.QueryInterfaceEntry;
-            table[1] = (nint)(delegate* unmanaged<nint, uint>)&DualEntries.AddRef;
+            table[1] = (nint)(delegate* unmanaged<nint, uint>)&TrackedAddRef;
             table[2] = (nint)(delegate* unmanaged<nint, uint>)&DualEntries.Release;
             table[3] = (nint)(delegate* unmanaged<nint, uint*, int>)&NotImplCount;
             table[4] = (nint)(delegate* unmanaged<nint, uint, uint, nint*, int>)&NotImplTypeInfo;
@@ -374,6 +481,17 @@ public sealed unsafe class Wave108ComHostSafetyTests
             table[6] = (nint)(delegate* unmanaged<nint, int, Guid*, uint, ushort, DispParams*, NativeVariant*, ExcepInfo*, uint*, int>)&NotImplInvoke;
             return (nint)table;
         }
+
+        [UnmanagedCallersOnly]
+        private static uint TrackedAddRef(nint self)
+        {
+            delegate* unmanaged<nint, uint> baseAddRef = &DualEntries.AddRef;
+            uint rc = baseAddRef(self);
+            Recover<TrackedDispatchObject>(self).InvokeOnAddRef();
+            return rc;
+        }
+
+        private void InvokeOnAddRef() => onAddRef?.Invoke();
 
         [UnmanagedCallersOnly]
         private static int NotImplCount(nint self, uint* count) { *count = 0; return HResults.S_OK; }
@@ -388,12 +506,13 @@ public sealed unsafe class Wave108ComHostSafetyTests
         private static int NotImplInvoke(nint self, int dispId, Guid* iid, uint lcid, ushort flags, DispParams* p, NativeVariant* r, ExcepInfo* e, uint* a) => HResults.E_NOTIMPL;
     }
 
-    private sealed class SafetyDispatchHost(Action? onTrackedFinalRelease = null) : ComObject(DispatchVtable)
+    private sealed class SafetyDispatchHost(Action? onTrackedFinalRelease = null, Action? onTrackedAddRef = null) : ComObject(DispatchVtable)
     {
         public const int DispIdReturnTrackedObject = 1;
         public const int DispIdMutateDecimal = 2;
         public const int DispIdEchoSum = 3;
         public const int DispIdInspectNamed = 4;
+        public const int DispIdFailCorruptDecimal = 5;
 
         private static readonly nint DispatchVtable = BuildDispatchVtable();
 
@@ -445,7 +564,7 @@ public sealed unsafe class Wave108ComHostSafetyTests
             {
                 case DispIdReturnTrackedObject:
                     {
-                        var tracked = new TrackedDispatchObject(onTrackedFinalRelease ?? (() => { }));
+                        var tracked = new TrackedDispatchObject(onTrackedFinalRelease ?? (() => { }), onTrackedAddRef);
                         nint objPtr = 0;
                         int hr = tracked.Publish(ComIids.IDispatch, &objPtr);
                         if (hr < 0)
@@ -489,6 +608,25 @@ public sealed unsafe class Wave108ComHostSafetyTests
                             result->Int64 = 1;
                         }
                         return HResults.S_OK;
+                    }
+                case DispIdFailCorruptDecimal:
+                    {
+                        if (parameters is null || parameters->ArgCount != 1)
+                        {
+                            return HResults.DISP_E_BADPARAMCOUNT;
+                        }
+                        NativeVariant* arg = (NativeVariant*)parameters->Args;
+                        if (arg->Vt != (ushort)(VarType.Decimal | VarType.ByRef) || arg->Pointer == 0)
+                        {
+                            return HResults.DISP_E_TYPEMISMATCH;
+                        }
+                        // Write a pointer-bearing VARTYPE (VT_BSTR = 8) into DECIMAL.wReserved with bogus Lo64 pointer bits,
+                        // then fail Invoke: InvokeCore.finally must restore VT_DECIMAL before VariantClear.
+                        NativeVariant poisoned = default;
+                        poisoned.Vt = (ushort)VarType.Bstr;
+                        poisoned.Int64 = 0x00000000DEADBEEF;
+                        *(NativeVariant*)arg->Pointer = poisoned;
+                        return HResults.E_UNEXPECTED;
                     }
                 case DispIdInspectNamed:
                     {

@@ -2600,52 +2600,87 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     private void Dispose(bool disposing)
     {
-        if (disposing)
+        Exception? firstManagedDisposeException = null;
+        try
         {
-            if (_holdsResult)
+            if (disposing)
             {
-                Release(ref _stack[0]);
-                _holdsResult = false;
-            }
-            for (int i = 0; i < _hostFunctions.Length; i++)
-            {
-                _hostFunctions[i].Dispose();
-            }
-            _defaultOperationScope?.Dispose();
-        }
-        else if (_holdsResult)
-        {
-            // GC finalizer thread: never touch managed Slot.OwnedResource or _hostFunctions COM/STA leases;
-            // only release directly owned unmanaged BSTR / VT_ARRAY|VT_UI1 payloads held in _stack[0].
-            ref Slot top = ref _stack[0];
-            if (top.OwnedResource is null
-                && top.Owned
-                && top.Value.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1))
-            {
-                ScalarOutcome.Of(top.Value).Clear();
-                top.Owned = false;
-                top.Value = default;
-            }
-            _holdsResult = false;
-        }
-        nint[]? ownedTexts = Interlocked.Exchange(ref _ownedTexts, []);
-        if (ownedTexts is not null)
-        {
-            foreach (nint b in ownedTexts)
-            {
-                Bstrs.Free(b);
-            }
-        }
-        if (_scratch is not null)
-        {
-            for (int i = 0; i < _scratch.Length; i++)
-            {
-                nint ptr = Interlocked.Exchange(ref _scratch[i], 0);
-                if (ptr != 0)
+                if (_holdsResult)
                 {
-                    NativeMemory.Free((void*)(ptr - 4));
+                    _holdsResult = false;
+                    try
+                    {
+                        Release(ref _stack[0]);
+                    }
+                    catch (Exception ex)
+                    {
+                        firstManagedDisposeException ??= ex;
+                    }
+                }
+                for (int i = 0; i < _hostFunctions.Length; i++)
+                {
+                    try
+                    {
+                        _hostFunctions[i].Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        firstManagedDisposeException ??= ex;
+                    }
+                }
+                if (_defaultOperationScope is not null)
+                {
+                    try
+                    {
+                        _defaultOperationScope.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        firstManagedDisposeException ??= ex;
+                    }
                 }
             }
+            else if (_holdsResult)
+            {
+                // GC finalizer thread: never touch managed Slot.OwnedResource or _hostFunctions COM/STA leases;
+                // only release directly owned unmanaged BSTR / VT_ARRAY|VT_UI1 payloads held in _stack[0].
+                ref Slot top = ref _stack[0];
+                if (top.OwnedResource is null
+                    && top.Owned
+                    && top.Value.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1))
+                {
+                    ScalarOutcome.Of(top.Value).Clear();
+                    top.Owned = false;
+                    top.Value = default;
+                }
+                _holdsResult = false;
+            }
+        }
+        finally
+        {
+            nint[]? ownedTexts = Interlocked.Exchange(ref _ownedTexts, []);
+            if (ownedTexts is not null)
+            {
+                foreach (nint b in ownedTexts)
+                {
+                    Bstrs.Free(b);
+                }
+            }
+            if (_scratch is not null)
+            {
+                for (int i = 0; i < _scratch.Length; i++)
+                {
+                    nint ptr = Interlocked.Exchange(ref _scratch[i], 0);
+                    if (ptr != 0)
+                    {
+                        NativeMemory.Free((void*)(ptr - 4));
+                    }
+                }
+            }
+        }
+        if (firstManagedDisposeException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstManagedDisposeException);
         }
     }
 

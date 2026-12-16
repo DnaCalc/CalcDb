@@ -372,6 +372,7 @@ public sealed unsafe class Wave108ExpressionsSafetyTests
     public void DomainCallPlan_NormalizeDomainName_handles_single_and_multipart_quoted_names(string raw, string expected)
     {
         Assert.Equal(expected, DomainCallPlan.NormalizeDomainName(raw));
+        Assert.Throws<ArgumentNullException>(() => DomainCallPlan.NormalizeDomainName(null!));
     }
 
     [Fact]

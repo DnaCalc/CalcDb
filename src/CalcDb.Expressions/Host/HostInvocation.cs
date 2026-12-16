@@ -460,11 +460,35 @@ public readonly struct HostCallInput
         new() { AliasCell = aliasCell, ExpressionNodeId = expressionNodeId };
 }
 
-internal sealed class AcceptedOccurrenceRecord(HostInvocationOutcome prototype) : IDisposable
+internal sealed class AcceptedOccurrenceRecord(HostInvocationOutcome prototype)
 {
+    private int _refCount = 1;
+
     public HostInvocationOutcome Prototype { get; } = prototype;
 
-    public void Dispose() => Prototype.Dispose();
+    public bool TryAcquire()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return false;
+            }
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    public void Release()
+    {
+        if (Interlocked.Decrement(ref _refCount) == 0)
+        {
+            Prototype.Dispose();
+        }
+    }
 }
 
 /// <summary>
@@ -583,7 +607,7 @@ public sealed class HostOperationScope : IDisposable
                 }
             }
         }
-        DisposeOccurrenceRecords(stale);
+        DisposeOccurrenceRecords(stale, suppressExceptions: true);
     }
 
     public void AssertNoInternalLatchHeld(string boundary)
@@ -688,15 +712,27 @@ public sealed class HostOperationScope : IDisposable
         DisposeOccurrenceRecords(stale);
     }
 
-    private static void DisposeOccurrenceRecords(AcceptedOccurrenceRecord[]? records)
+    private static void DisposeOccurrenceRecords(AcceptedOccurrenceRecord[]? records, bool suppressExceptions = false)
     {
         if (records is null)
         {
             return;
         }
+        Exception? firstException = null;
         for (int i = 0; i < records.Length; i++)
         {
-            records[i].Dispose();
+            try
+            {
+                records[i].Release();
+            }
+            catch (Exception ex)
+            {
+                firstException ??= ex;
+            }
+        }
+        if (firstException is not null && !suppressExceptions)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(firstException);
         }
     }
 
@@ -794,15 +830,28 @@ public sealed class HostOperationScope : IDisposable
 
     internal bool TryGetAcceptedOccurrence(in InvocationOccurrenceKey key, out HostInvocationOutcome? outcome)
     {
+        AcceptedOccurrenceRecord? pinned = null;
         lock (_sync)
         {
-            if (!_disposed && !IsClosed && _acceptedOccurrences.TryGetValue(key, out AcceptedOccurrenceRecord? rec))
+            if (!_disposed && !IsClosed && _acceptedOccurrences.TryGetValue(key, out AcceptedOccurrenceRecord? rec) && rec.TryAcquire())
             {
-                outcome = rec.Prototype.CloneAcceptedResult();
-                return true;
+                pinned = rec;
             }
+        }
+        if (pinned is null)
+        {
             outcome = null;
             return false;
+        }
+        try
+        {
+            AssertNoInternalLatchHeld("ReplayAcceptedOccurrence");
+            outcome = pinned.Prototype.CloneAcceptedResult();
+            return true;
+        }
+        finally
+        {
+            pinned.Release();
         }
     }
 
@@ -828,8 +877,8 @@ public sealed class HostOperationScope : IDisposable
                 _acceptedOccurrences[key] = next;
             }
         }
-        discardedNew?.Dispose();
-        previous?.Dispose();
+        discardedNew?.Release();
+        previous?.Release();
     }
 }
 

@@ -728,6 +728,15 @@ public sealed unsafe partial class ComDispatchInvokerOwner : IHostInvokerOwner
 
                     if (byRefBlock is not null)
                     {
+                        for (int i = 0; i < byRefCells.Count; i++)
+                        {
+                            if (byRefCells[i].IsByRefDecimal)
+                            {
+                                // Restore VT_DECIMAL before VariantClear even on Invoke/early-exit failures so arbitrary
+                                // callee bits in DECIMAL.wReserved (offset 0) can never be misinterpreted as a pointer VARTYPE.
+                                (byRefBlock + byRefCells[i].CellIndex)->Vt = (ushort)VarType.Decimal;
+                            }
+                        }
                         for (int i = 0; i < byRefCount; i++)
                         {
                             _ = OleAut.VariantClear(byRefBlock + i);
