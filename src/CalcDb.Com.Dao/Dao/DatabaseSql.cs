@@ -172,6 +172,13 @@ internal static unsafe class SelectRoute
         SelectSyntax? syntax = SqlParser.Parse(sql, out SqlFailure? failure);
         if (syntax is null)
         {
+            if (name is null && queryEntry is null && !fromTempQueryDef
+                && recordsetType == 4 && options == 0 && database.Profile.IsAce && !database.ReadOnly
+                && ((failure!.IsNotModelled && failure.NotModelled == "NotModelled.ExternalSource") || failure.Number == 3131)
+                && ExternalInClauseRoute.TryOpen(database, sql) is { } externalResult)
+            {
+                return externalResult;
+            }
             return Published(database, failure!);
         }
         bool hasOrderBy = syntax.OrderBy.Count > 0;
@@ -1162,6 +1169,15 @@ internal static class ActionRoute
             ActionSyntax? syntax = preParsed ?? ActionParser.Parse(sql, out parseFailure);
             if (syntax is null)
             {
+                if (source == ActionErrorSource.Database
+                    && database.Profile.IsAce
+                    && !database.ReadOnly
+                    && options == 0
+                    && parseFailure!.NotModelled is "NotModelled.ExternalDatabaseAction" or "NotModelled.ExternalSource"
+                    && ExternalInClauseRoute.TryExecute(database, caller, sql, ref recordsAffected) is { } externalResult)
+                {
+                    return externalResult;
+                }
                 return Published(database, caller, ActionOutcome.Fail(parseFailure!), source, options, isInsertValues: false, ref recordsAffected);
             }
             database.RefreshTableBeforeWrite(syntax.TargetName);
@@ -1557,4 +1573,609 @@ internal static class ActionRoute
     /// <summary>Whether another open Database of the process has the same file open read/write.</summary>
     private static bool ReadWriteBeside(DatabaseObject database) =>
         database.Engine.Sessions.Any(d => !ReferenceEquals(d, database) && !d.Closed && !d.ReadOnly && string.Equals(d.Name, database.Name, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// Recorded external-database <c>IN '...'</c> / <c>[;DATABASE=...].T</c> SQL forms on an ACCDB database
+/// (<c>evidence/r-fix-cat-txn/link-select-in-clause-forms-columns</c>, <c>1c51682b47.a1</c> calls 7, 17, 27, 37, 47, 57, 67, 78):
+/// missing <c>IN 'path'</c> fails DAO 3024 (<c>Could not find file</c>), while existing ACCDB sources fail DAO 3251
+/// (<c>Operation is not supported for this type of object.</c>) from <c>DAO.Database</c> without <c>IErrorInfo</c>.
+/// Unrecorded forms (e.g. <c>INSERT INTO T IN '...'</c> without a column list, MDB hosts, non-snapshot opens) stay
+/// refused by name via the SQL parser.
+/// </summary>
+file static class ExternalInClauseRoute
+{
+    private enum ExternalForm : byte
+    {
+        InPath,
+        InEmptyWithConnect,
+        BracketDot,
+    }
+
+    public static CallResult? TryOpen(DatabaseObject database, string sql)
+    {
+        if (!TryParseExternalSelect(sql, out ExternalForm form, out string path))
+        {
+            return null;
+        }
+        return ResolveExternalTarget(database, form, path);
+    }
+
+    public static CallResult? TryExecute(DatabaseObject database, DaoObject caller, string sql, ref RecordsAffectedState recordsAffected)
+    {
+        if (TryParseInsertWithColumnsAndIn(sql, out string targetPath, out string sourcePath))
+        {
+            if (IsExternalAceTarget(database, targetPath, out _, out _, out _, out _, out _)
+                && IsExternalAceTarget(database, sourcePath, out _, out _, out _, out _, out _)
+                && TryOpenAceTarget(database, targetPath, out _, out _)
+                && TryOpenAceTarget(database, sourcePath, out _, out _))
+            {
+                recordsAffected.Fail();
+                if (ReferenceEquals(caller, database))
+                {
+                    database.ClearDdlRecordsAffectedOverride();
+                }
+                return caller.Fail(3251, DaoErrors.NotSupportedForType);
+            }
+            return null;
+        }
+        if (TryParseSelectIntoFromIn(sql, out string makeSourcePath))
+        {
+            if (IsExternalAceTarget(database, makeSourcePath, out _, out _, out _, out _, out _)
+                && TryOpenAceTarget(database, makeSourcePath, out _, out _))
+            {
+                recordsAffected.Fail();
+                if (ReferenceEquals(caller, database))
+                {
+                    database.ClearDdlRecordsAffectedOverride();
+                }
+                return caller.Fail(3251, DaoErrors.NotSupportedForType);
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static CallResult ResolveExternalTarget(DatabaseObject database, ExternalForm form, string path)
+    {
+        bool isAce = IsExternalAceTarget(database, path, out bool validPath, out bool directoryExists, out bool isSelf, out bool fileExists, out string fullPath);
+        if (!isAce)
+        {
+            if (validPath && directoryExists && !isSelf && !fileExists && form == ExternalForm.InPath)
+            {
+                return database.Fail(3024, DaoErrors.FileNotFound(fullPath));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ExternalSource",
+                $"FROM external database '{path}' ({form}) is not recorded"));
+        }
+        if (TryOpenAceTarget(database, path, out LinkedTargetError err, out fullPath))
+        {
+            return database.Fail(3251, DaoErrors.NotSupportedForType);
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.ExternalSource",
+            $"FROM external database '{path}' ({form}, error={err}) is not recorded"));
+    }
+
+    private static bool IsExternalAceTarget(
+        DatabaseObject database,
+        string path,
+        out bool validPath,
+        out bool directoryExists,
+        out bool isSelf,
+        out bool fileExists,
+        out string fullPath)
+    {
+        validPath = false;
+        directoryExists = false;
+        isSelf = false;
+        fileExists = false;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            fullPath = path;
+            return false;
+        }
+        validPath = true;
+        string? dir = Path.GetDirectoryName(fullPath);
+        directoryExists = !string.IsNullOrEmpty(dir) && Directory.Exists(dir);
+        isSelf = string.Equals(fullPath, database.Name, StringComparison.OrdinalIgnoreCase);
+        if (!directoryExists || isSelf)
+        {
+            return false;
+        }
+        fileExists = File.Exists(fullPath);
+        if (!fileExists)
+        {
+            return false;
+        }
+        try
+        {
+            byte[] header = new byte[4096];
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int totalRead = 0;
+            while (totalRead < header.Length)
+            {
+                int n = fs.Read(header, totalRead, header.Length - totalRead);
+                if (n <= 0)
+                {
+                    break;
+                }
+                totalRead += n;
+            }
+            if (totalRead < header.Length)
+            {
+                return false;
+            }
+            ProfileSelector.Select(header, out FileProfile? profile);
+            return profile is not null
+                && profile.IsAce
+                && DatabaseProtection.TryAuthenticate(header, null, out _, out _, out _, profile.Descriptor);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryOpenAceTarget(DatabaseObject database, string path, out LinkedTargetError error, out string fullPath)
+    {
+        ComDatabaseSession? session = database.AcquireLinkedSession(path, out error, out _, out fullPath);
+        return session is not null && session.Profile.IsAce;
+    }
+
+    private static bool TryParseExternalSelect(string sql, out ExternalForm form, out string path)
+    {
+        form = default;
+        path = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "SELECT"))
+        {
+            return false;
+        }
+        // Scan SELECT projection up to top-level FROM; reject SELECT ... INTO here so ActionRoute handles it.
+        if (!ScanToTopLevelFrom(sql, ref i))
+        {
+            return false;
+        }
+        if (!TryParseExternalFromSource(sql, ref i, out form, out path))
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (TakeWord(sql, ref i, "ORDER"))
+        {
+            if (!TakeWord(sql, ref i, "BY"))
+            {
+                return false;
+            }
+            if (!ScanOrderByClause(sql, ref i))
+            {
+                return false;
+            }
+        }
+        SkipWs(sql, ref i);
+        if (i < sql.Length && sql[i] == ';')
+        {
+            i++;
+            SkipWs(sql, ref i);
+        }
+        return i == sql.Length;
+    }
+
+    private static bool TryParseInsertWithColumnsAndIn(string sql, out string targetPath, out string sourcePath)
+    {
+        targetPath = "";
+        sourcePath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "INSERT") || !TakeWord(sql, ref i, "INTO") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i >= sql.Length || sql[i] != '(')
+        {
+            return false;
+        }
+        // Require a non-empty column list inside (...) so columnless INSERT INTO T IN '...' stays refused for 3352.
+        i++;
+        if (!ScanColumnList(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "SELECT") || !ScanToTopLevelFrom(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeIdentifier(sql, ref i) || !TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out sourcePath) || sourcePath.Length == 0)
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i < sql.Length && sql[i] == ';')
+        {
+            i++;
+            SkipWs(sql, ref i);
+        }
+        return i == sql.Length;
+    }
+
+    private static bool TryParseSelectIntoFromIn(string sql, out string sourcePath)
+    {
+        sourcePath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "SELECT"))
+        {
+            return false;
+        }
+        int depth = 0;
+        bool sawProjection = false;
+        bool foundInto = false;
+        while (i < sql.Length)
+        {
+            SkipWs(sql, ref i);
+            if (i >= sql.Length)
+            {
+                break;
+            }
+            if (depth == 0 && sawProjection && TakeWord(sql, ref i, "INTO"))
+            {
+                foundInto = true;
+                break;
+            }
+            if (!AdvanceToken(sql, ref i, ref depth))
+            {
+                return false;
+            }
+            sawProjection = true;
+        }
+        if (!foundInto || !TakeIdentifier(sql, ref i) || !TakeWord(sql, ref i, "FROM"))
+        {
+            return false;
+        }
+        if (!TakeIdentifier(sql, ref i) || !TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out sourcePath) || sourcePath.Length == 0)
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i < sql.Length && sql[i] == ';')
+        {
+            i++;
+            SkipWs(sql, ref i);
+        }
+        return i == sql.Length;
+    }
+
+    private static bool TryParseExternalFromSource(string sql, ref int i, out ExternalForm form, out string path)
+    {
+        form = default;
+        path = "";
+        SkipWs(sql, ref i);
+        if (i < sql.Length && sql[i] == '[')
+        {
+            int end = sql.IndexOf(']', i + 1);
+            if (end < 0)
+            {
+                return false;
+            }
+            string connect = sql[(i + 1)..end];
+            i = end + 1;
+            SkipWs(sql, ref i);
+            if (i >= sql.Length || sql[i] != '.')
+            {
+                return false;
+            }
+            i++;
+            if (!TakeIdentifier(sql, ref i))
+            {
+                return false;
+            }
+            if (!TryExtractAccessDatabaseConnect(connect, out path))
+            {
+                return false;
+            }
+            form = ExternalForm.BracketDot;
+            return true;
+        }
+        if (!TakeIdentifier(sql, ref i) || !TakeWord(sql, ref i, "IN"))
+        {
+            return false;
+        }
+        if (!TakeSingleQuoted(sql, ref i, out string inText))
+        {
+            return false;
+        }
+        if (inText.Length > 0)
+        {
+            SkipWs(sql, ref i);
+            if (i < sql.Length && sql[i] == '[')
+            {
+                return false;
+            }
+            form = ExternalForm.InPath;
+            path = inText;
+            return true;
+        }
+        SkipWs(sql, ref i);
+        if (i >= sql.Length || sql[i] != '[')
+        {
+            return false;
+        }
+        int closeBracket = sql.IndexOf(']', i + 1);
+        if (closeBracket < 0)
+        {
+            return false;
+        }
+        string bracketConnect = sql[(i + 1)..closeBracket];
+        i = closeBracket + 1;
+        if (!TryExtractAccessDatabaseConnect(bracketConnect, out path))
+        {
+            return false;
+        }
+        form = ExternalForm.InEmptyWithConnect;
+        return true;
+    }
+
+    private static bool TryExtractAccessDatabaseConnect(string connect, out string path)
+    {
+        path = "";
+        int semi = connect.IndexOf(';');
+        if (semi < 0)
+        {
+            return false;
+        }
+        string prefix = connect[..semi].Trim();
+        if (prefix.Length > 0 && !prefix.Equals("MS Access", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        string rest = connect[(semi + 1)..];
+        if (rest.Contains(';'))
+        {
+            return false;
+        }
+        int eq = rest.IndexOf('=');
+        if (eq <= 0 || !rest[..eq].Trim().Equals("DATABASE", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        path = rest[(eq + 1)..].Trim();
+        return path.Length > 0;
+    }
+
+    private static bool ScanToTopLevelFrom(string sql, ref int i)
+    {
+        int depth = 0;
+        bool sawProjection = false;
+        while (i < sql.Length)
+        {
+            SkipWs(sql, ref i);
+            if (i >= sql.Length)
+            {
+                return false;
+            }
+            if (depth == 0 && sawProjection)
+            {
+                if (PeekWord(sql, i, "INTO"))
+                {
+                    return false;
+                }
+                if (TakeWord(sql, ref i, "FROM"))
+                {
+                    return true;
+                }
+            }
+            if (!AdvanceToken(sql, ref i, ref depth))
+            {
+                return false;
+            }
+            sawProjection = true;
+        }
+        return false;
+    }
+
+    private static bool ScanColumnList(string sql, ref int i)
+    {
+        bool any = false;
+        while (true)
+        {
+            if (!TakeIdentifier(sql, ref i))
+            {
+                return false;
+            }
+            any = true;
+            SkipWs(sql, ref i);
+            if (i < sql.Length && sql[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            if (i < sql.Length && sql[i] == ')')
+            {
+                i++;
+                return any;
+            }
+            return false;
+        }
+    }
+
+    private static bool ScanOrderByClause(string sql, ref int i)
+    {
+        while (true)
+        {
+            if (!TakeIdentifier(sql, ref i))
+            {
+                return false;
+            }
+            _ = TakeWord(sql, ref i, "ASC") || TakeWord(sql, ref i, "DESC");
+            SkipWs(sql, ref i);
+            if (i < sql.Length && sql[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            return true;
+        }
+    }
+
+    private static bool AdvanceToken(string sql, ref int i, ref int depth)
+    {
+        char c = sql[i];
+        if (c is '\'' or '"')
+        {
+            return TakeQuoted(sql, ref i, c, out _);
+        }
+        if (c == '[')
+        {
+            int end = sql.IndexOf(']', i + 1);
+            if (end < 0)
+            {
+                return false;
+            }
+            i = end + 1;
+            return true;
+        }
+        if (c == '(')
+        {
+            depth++;
+            i++;
+            return true;
+        }
+        if (c == ')')
+        {
+            if (depth == 0)
+            {
+                return false;
+            }
+            depth--;
+            i++;
+            return true;
+        }
+        if (char.IsLetter(c) || c == '_')
+        {
+            i++;
+            while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_'))
+            {
+                i++;
+            }
+            return true;
+        }
+        if (char.IsDigit(c))
+        {
+            i++;
+            while (i < sql.Length && (char.IsDigit(sql[i]) || sql[i] == '.'))
+            {
+                i++;
+            }
+            return true;
+        }
+        i++;
+        return true;
+    }
+
+    private static void SkipWs(string sql, ref int i)
+    {
+        while (i < sql.Length && char.IsWhiteSpace(sql[i]))
+        {
+            i++;
+        }
+    }
+
+    private static bool PeekWord(string sql, int i, string keyword)
+    {
+        if (i + keyword.Length > sql.Length || !sql.AsSpan(i, keyword.Length).Equals(keyword, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        int after = i + keyword.Length;
+        return after == sql.Length || (!char.IsLetterOrDigit(sql[after]) && sql[after] != '_');
+    }
+
+    private static bool TakeWord(string sql, ref int i, string keyword)
+    {
+        SkipWs(sql, ref i);
+        if (!PeekWord(sql, i, keyword))
+        {
+            return false;
+        }
+        i += keyword.Length;
+        return true;
+    }
+
+    private static bool TakeIdentifier(string sql, ref int i)
+    {
+        SkipWs(sql, ref i);
+        if (i >= sql.Length)
+        {
+            return false;
+        }
+        if (sql[i] == '[')
+        {
+            int end = sql.IndexOf(']', i + 1);
+            if (end <= i + 1)
+            {
+                return false;
+            }
+            i = end + 1;
+            return true;
+        }
+        if (!char.IsLetter(sql[i]) && sql[i] != '_')
+        {
+            return false;
+        }
+        i++;
+        while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_'))
+        {
+            i++;
+        }
+        return true;
+    }
+
+    private static bool TakeSingleQuoted(string sql, ref int i, out string value)
+    {
+        SkipWs(sql, ref i);
+        return TakeQuoted(sql, ref i, '\'', out value);
+    }
+
+    private static bool TakeQuoted(string sql, ref int i, char quote, out string value)
+    {
+        value = "";
+        if (i >= sql.Length || sql[i] != quote)
+        {
+            return false;
+        }
+        i++;
+        int start = i;
+        System.Text.StringBuilder? sb = null;
+        while (i < sql.Length)
+        {
+            if (sql[i] == quote)
+            {
+                if (i + 1 < sql.Length && sql[i + 1] == quote)
+                {
+                    sb ??= new System.Text.StringBuilder(sql[start..i]);
+                    sb.Append(quote);
+                    i += 2;
+                    continue;
+                }
+                value = sb is null ? sql[start..i] : sb.ToString();
+                i++;
+                return true;
+            }
+            sb?.Append(sql[i]);
+            i++;
+        }
+        return false;
+    }
 }

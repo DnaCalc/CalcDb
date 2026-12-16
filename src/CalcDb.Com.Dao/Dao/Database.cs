@@ -779,14 +779,27 @@ internal sealed unsafe class DatabaseObject : DaoObject
         database = null;
         if (name.StartsWith(@"\\?\", StringComparison.Ordinal))
         {
-            if (!exclusive && !readOnly)
+            bool isDriveExtended = name.Length >= 7
+                && char.IsAsciiLetter(name[4])
+                && name[5] == ':'
+                && name[6] == '\\';
+            if (isDriveExtended && (!exclusive || !readOnly) && password is null)
             {
-                // r-q2-cursor-dao/boot-alias-path-open-twice call 20: shared RW extended \\?\ path fails 3043 from DAO.Workspace.
+                // r-q2-cursor-dao/boot-alias-path-open-twice call 20 (False, False),
+                // r-lock-1-2/{accdb,mdb}-alias-inproc-extended calls 11 & 25 ((False, False) and (True, False)),
+                // r-q-cat-txn-lock/ex-alias-extended-path-unheld-control call 21 (False, True):
+                // drive-letter extended \\?\ path fails 3043 from DAO.Workspace.
                 return workspace.Fail(3043, "Your network access was interrupted. To continue, close the database, and then open it again.");
             }
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ExtendedPathOpenDatabase",
                 $"OpenDatabase with \\\\?\\ extended path (exclusive={exclusive}, readOnly={readOnly}) is not recorded"));
+        }
+        if (name.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.DeviceNamespacePathOpenDatabase",
+                $"OpenDatabase with \\\\.\\ device namespace path (exclusive={exclusive}, readOnly={readOnly}) is not recorded"));
         }
         string full;
         try
