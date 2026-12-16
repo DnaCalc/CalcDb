@@ -284,11 +284,12 @@ public sealed partial class SchemaWriter
         }
         byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
         List<uint> releasedAtClose = [];
+        List<LockResource> extraFootprint = [];
         // R-LINK-1 (evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages 0509ce8de5.a1):
         // RefreshLink deletes the old MSysObjects row (clearing any chained Lv OLE pages from MSysObjects.Lv's owned
         // map immediately and releasing them in page 1 at Database.Close) and writes MSysObjects.Flags = 0x00200000
         // (LinkedClearSavePwdFlag) when dbAttachSavePWD is active.
-        if (!DeleteLinkedObjectAndAces(work, p, aces, entry, releasedAtClose, allowChainedCatalogOleReleaseAtClose: true))
+        if (!DeleteLinkedObjectAndAces(work, p, aces, entry, releasedAtClose, allowChainedCatalogOleReleaseAtClose: true, extraFootprint: extraFootprint))
         {
             return work.NotWritten();
         }
@@ -296,7 +297,10 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
+        CompiledChange compiled = BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages: null, out extent, usePageCountFloorForBaseExtent: false);
+        return compiled.Change is { } phys && extraFootprint.Count > 0
+            ? new CompiledChange(phys.WithExtraFootprint(extraFootprint), compiled.NotWritten, compiled.Error)
+            : compiled;
     }
 
     private CompiledChange CompileDropLinkedTable(FileParticipant p, CatalogEntry entry, TableDefinition aces)
@@ -316,7 +320,8 @@ public sealed partial class SchemaWriter
         TableDefinition aces,
         CatalogEntry entry,
         List<uint> releasedAtClose,
-        bool allowChainedCatalogOleReleaseAtClose)
+        bool allowChainedCatalogOleReleaseAtClose,
+        List<LockResource>? extraFootprint = null)
     {
         IReadOnlyList<SystemRow>? aceRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysACEs", [("ObjectId", NativeTypes.Long)], out string? readFailure, _overlay);
         if (aceRows is null)
@@ -344,6 +349,10 @@ public sealed partial class SchemaWriter
                 {
                     return false;
                 }
+            }
+            if (extraFootprint is not null && change.Footprint.Count > 0)
+            {
+                extraFootprint.AddRange(change.Footprint);
             }
             if (change.ReleasedAtClose.Count > 0)
             {

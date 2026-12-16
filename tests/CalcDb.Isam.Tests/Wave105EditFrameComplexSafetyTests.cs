@@ -614,6 +614,41 @@ public sealed class Wave105EditFrameComplexSafetyTests
             Assert.True(frame.CancelUpdate().Succeeded);
         }
 
+        // 3e. Gate 4 Major #1: inside an explicit BeginTrans, a companion hook that writes a VersionHistory row
+        // (AutoNumber flat table) and then fails MUST NOT leak ConsumedAutoNumbers onto the explicit transaction frame!
+        byte[] beforeTxnFail = s.File.Snapshot();
+        using (MutationSemantics hSem = MutationSemantics.Compile("H", hDef, hBlob, NoRules.Instance, D.IndexDescriptor))
+        {
+            var hCtx = new TableEditContext(hSem, new StoredUniqueProbe(s.Cache, D, hDef, s.Pages), 1033, false, new TableFootprints(s.Cache, D, hDef, s.Pages))
+            {
+                AfterRowMutation = (ws, kind, newVals, oldVals) =>
+                {
+                    UpdateOutcome? vhOk = ComplexVersionHistory.RecordIfNeeded(
+                        s.Cache, D, cat, s.Pages, 1033, hSem, hEntry.Id, NoRules.Instance, ws, kind, newVals, oldVals,
+                        nowDateBits: () => FixedDateBits);
+                    Assert.True(vhOk is { Succeeded: true });
+                    return new UpdateOutcome(null, MutationOpen.Publication, "simulated post-companion failure");
+                },
+            };
+            using PopulationCursor cur = PopulationCursor.Open(new PageSource(s.Cache, s.Workspace), D, hDef, s.Pages, forwardOnly: false, out _)!;
+            using var frame = new EditFrame(hCtx, cur, s.Workspace);
+
+            Assert.Null(s.Workspace.BeginTrans(out MutationOpen beginOpen, out _));
+            Assert.Equal(MutationOpen.None, beginOpen);
+            Assert.Equal(MoveOutcome.Moved, cur.MoveFirst());
+            Assert.True(frame.Edit().Succeeded);
+            Assert.True(frame.AssignNative(notesCol, new NativeValue(NativeKind.Text) { Text = "v3-txn-fail" }).Succeeded);
+            UpdateOutcome txnFail = frame.Update();
+            Assert.False(txnFail.Succeeded);
+            Assert.Equal(MutationOpen.Publication, txnFail.Open);
+            Assert.Equal(EditMode.Edit, frame.Mode);
+            Assert.True(frame.CancelUpdate().Succeeded);
+
+            ResolutionOutcome rb = s.Workspace.Rollback();
+            Assert.True(rb.Succeeded, rb.Detail ?? rb.Error?.ToString());
+            Assert.Equal(beforeTxnFail, s.File.Snapshot());
+        }
+
         // Verify zero lock leaks: a second LockerId can immediately edit row 1 without 3188 conflict.
         using (var ws2 = new TransactionCoordinator(new LockerId(2)) { Publisher = new SimpleTarget(s.File, exclusive: false), Scheduler = new ImmediateScheduler(), Clock = static () => TimeSpan.Zero })
         using (MutationSemantics hSem2 = MutationSemantics.Compile("H", hDef, hBlob, NoRules.Instance, D.IndexDescriptor))
@@ -707,15 +742,27 @@ public sealed class Wave105EditFrameComplexSafetyTests
             Assert.Equal("P2", missP2.Error.Value.Argument);
             Assert.True(cFrame.CancelUpdate().Succeeded);
 
-            // Call 78: INSERT INTO C (ID, PID) VALUES (3, 9) -> fails 3201 naming 'P' (R1 before R2).
+            // Call 78: SQL INSERT INTO C (ID, PID) VALUES (3, 9) (InStatement == true) -> fails 3201 naming 'P' (R1 before R2).
+            using (StatementScope stmt = s.Workspace.BeginStatement())
+            {
+                Assert.True(cFrame.AddNew().Succeeded);
+                Assert.True(cFrame.Assign(cDef.Columns[0], I4(3)).Succeeded);
+                Assert.True(cFrame.Assign(cDef.Columns[1], I4(9)).Succeeded);
+                UpdateOutcome missBoth = cFrame.Update();
+                Assert.Equal(MutationOpen.None, missBoth.Open);
+                Assert.Equal(MutationError.RelatedRecordRequired, missBoth.Error!.Value.Number);
+                Assert.Equal("P", missBoth.Error.Value.Argument);
+                Assert.Equal("You cannot add or change a record because a related record is required in table 'P'.", missBoth.Error.Value.Describe());
+                Assert.True(cFrame.CancelUpdate().Succeeded);
+            }
+
+            // Refused neighbour 0 (Gate 4 Minor #7): DAO recordset AddNew outside a SQL statement stays MutationOpen.CheckOrder.
             Assert.True(cFrame.AddNew().Succeeded);
             Assert.True(cFrame.Assign(cDef.Columns[0], I4(3)).Succeeded);
             Assert.True(cFrame.Assign(cDef.Columns[1], I4(9)).Succeeded);
-            UpdateOutcome missBoth = cFrame.Update();
-            Assert.Equal(MutationOpen.None, missBoth.Open);
-            Assert.Equal(MutationError.RelatedRecordRequired, missBoth.Error!.Value.Number);
-            Assert.Equal("P", missBoth.Error.Value.Argument);
-            Assert.Equal("You cannot add or change a record because a related record is required in table 'P'.", missBoth.Error.Value.Describe());
+            UpdateOutcome rsMissBoth = cFrame.Update();
+            Assert.False(rsMissBoth.Succeeded);
+            Assert.Equal(MutationOpen.CheckOrder, rsMissBoth.Open);
             Assert.True(cFrame.CancelUpdate().Succeeded);
 
             // Refused neighbour 1: UPDATE C SET PID = 9 WHERE ID = 1 (isEdit == true) stays MutationOpen.CheckOrder.
@@ -758,12 +805,15 @@ public sealed class Wave105EditFrameComplexSafetyTests
                 TableDefinition c2Def = ctx2["C2"].Semantics.Table;
                 using TableCursor cur2 = TableCursor.Open(new PageSource(s2.Cache, s2.Workspace), D, c2Def, s2.Pages, 0, out _)!;
                 using var f2 = new EditFrame(ctx2["C2"], cur2, s2.Workspace);
-                Assert.True(f2.AddNew().Succeeded);
-                Assert.True(f2.Assign(c2Def.Columns[0], I4(1)).Succeeded);
-                Assert.True(f2.Assign(c2Def.Columns[1], I4(9)).Succeeded);
-                Assert.True(f2.Assign(c2Def.Columns[2], I4(9)).Succeeded);
-                UpdateOutcome distinctFail = f2.Update();
-                Assert.Equal(MutationOpen.CheckOrder, distinctFail.Open);
+                using (StatementScope stmt = s2.Workspace.BeginStatement())
+                {
+                    Assert.True(f2.AddNew().Succeeded);
+                    Assert.True(f2.Assign(c2Def.Columns[0], I4(1)).Succeeded);
+                    Assert.True(f2.Assign(c2Def.Columns[1], I4(9)).Succeeded);
+                    Assert.True(f2.Assign(c2Def.Columns[2], I4(9)).Succeeded);
+                    UpdateOutcome distinctFail = f2.Update();
+                    Assert.Equal(MutationOpen.CheckOrder, distinctFail.Open);
+                }
             }
             finally
             {
@@ -802,15 +852,68 @@ public sealed class Wave105EditFrameComplexSafetyTests
                 TableDefinition c3Def = ctx3["C3"].Semantics.Table;
                 using TableCursor cur3 = TableCursor.Open(new PageSource(s3.Cache, s3.Workspace), D, c3Def, s3.Pages, 0, out _)!;
                 using var f3 = new EditFrame(ctx3["C3"], cur3, s3.Workspace);
-                Assert.True(f3.AddNew().Succeeded);
-                Assert.True(f3.Assign(c3Def.Columns[0], I4(1)).Succeeded);
-                Assert.True(f3.Assign(c3Def.Columns[1], I4(9)).Succeeded);
-                UpdateOutcome orderDisagree = f3.Update();
-                Assert.Equal(MutationOpen.CheckOrder, orderDisagree.Open);
+                using (StatementScope stmt = s3.Workspace.BeginStatement())
+                {
+                    Assert.True(f3.AddNew().Succeeded);
+                    Assert.True(f3.Assign(c3Def.Columns[0], I4(1)).Succeeded);
+                    Assert.True(f3.Assign(c3Def.Columns[1], I4(9)).Succeeded);
+                    UpdateOutcome orderDisagree = f3.Update();
+                    Assert.Equal(MutationOpen.CheckOrder, orderDisagree.Open);
+                }
             }
             finally
             {
                 foreach (TableEditContext ctx in ctx3.Values)
+                {
+                    ctx.Semantics.Dispose();
+                }
+            }
+        }
+
+        // Refused neighbour 4 (Gate 4 Major #4): 3rd failing relation to already-seen parent table P on another column
+        // (R1: P->PID, R2: P2->PID, R3: P->OtherCol) MUST NOT be hidden by ParentTable deduplication -> MutationOpen.CheckOrder.
+        using (var s4 = new TestSession(FreshAccdb()))
+        {
+            Assert.True(s4.OpenWriter().CreateTable(s4.Workspace, new CreateTableRequest("P", [new NewField("ID", NewFieldType.Long)], SchemaRoute.Sql, [new NewIndex("PK_P", ["ID"], PrimaryKey: true)]), FixedDateBits, FixedDateBits).Succeeded);
+            s4.SyncPages();
+            Assert.True(s4.OpenWriter().CreateTable(s4.Workspace, new CreateTableRequest("P2", [new NewField("ID", NewFieldType.Long)], SchemaRoute.Sql, [new NewIndex("PK_P2", ["ID"], PrimaryKey: true)]), FixedDateBits, FixedDateBits).Succeeded);
+            s4.SyncPages();
+            Assert.True(s4.OpenWriter().CreateTable(s4.Workspace, new CreateTableRequest("C4", [new NewField("ID", NewFieldType.Long), new NewField("PID", NewFieldType.Long), new NewField("OtherCol", NewFieldType.Long)], SchemaRoute.Sql, [new NewIndex("PK_C4", ["ID"], PrimaryKey: true)]), FixedDateBits, FixedDateBits).Succeeded);
+            s4.SyncPages();
+            Assert.True(s4.OpenWriter().AddForeignKey(s4.Workspace, new AddForeignKeyRequest("C4", new NewForeignKey("R1", ["PID"], "P", ["ID"]), SchemaRoute.Dao), FixedDateBits, FixedDateBits).Succeeded);
+            s4.SyncPages();
+            Assert.True(s4.OpenWriter().AddForeignKey(s4.Workspace, new AddForeignKeyRequest("C4", new NewForeignKey("R2", ["PID"], "P2", ["ID"]), SchemaRoute.Dao), FixedDateBits, FixedDateBits).Succeeded);
+            s4.SyncPages();
+            Assert.True(s4.OpenWriter().AddForeignKey(s4.Workspace, new AddForeignKeyRequest("C4", new NewForeignKey("R3", ["OtherCol"], "P", ["ID"]), SchemaRoute.Dao), FixedDateBits, FixedDateBits).Succeeded);
+            s4.SyncPages();
+
+            CatalogSnapshot cat4 = s4.OpenCatalog();
+            IReadOnlyList<Relationship> rels4 = RelationshipCatalog.Read(s4.Cache, D, cat4, s4.Pages, out _)!;
+            Dictionary<string, TableEditContext> ctx4 = new(StringComparer.OrdinalIgnoreCase);
+            CatalogRelationshipContext rc4 = new(s4.Cache, D, rels4, s4.Pages, n => ctx4.GetValueOrDefault(n));
+            foreach (string tbl in new[] { "P", "P2", "C4" })
+            {
+                TableDefinition td = s4.DecodeTable(cat4.LocalTables(D).Single(e => e.Name == tbl));
+                ctx4[tbl] = new TableEditContext(MutationSemantics.Compile(tbl, td, null, NoRules.Instance, D.IndexDescriptor), new StoredUniqueProbe(s4.Cache, D, td, s4.Pages), 1033, true, new TableFootprints(s4.Cache, D, td, s4.Pages), rc4.ForTable(tbl, td));
+            }
+            try
+            {
+                TableDefinition c4Def = ctx4["C4"].Semantics.Table;
+                using TableCursor cur4 = TableCursor.Open(new PageSource(s4.Cache, s4.Workspace), D, c4Def, s4.Pages, 0, out _)!;
+                using var f4 = new EditFrame(ctx4["C4"], cur4, s4.Workspace);
+                using (StatementScope stmt = s4.Workspace.BeginStatement())
+                {
+                    Assert.True(f4.AddNew().Succeeded);
+                    Assert.True(f4.Assign(c4Def.Columns[0], I4(1)).Succeeded);
+                    Assert.True(f4.Assign(c4Def.Columns[1], I4(9)).Succeeded);
+                    Assert.True(f4.Assign(c4Def.Columns[2], I4(9)).Succeeded);
+                    UpdateOutcome threeRels = f4.Update();
+                    Assert.Equal(MutationOpen.CheckOrder, threeRels.Open);
+                }
+            }
+            finally
+            {
+                foreach (TableEditContext ctx in ctx4.Values)
                 {
                     ctx.Semantics.Dispose();
                 }

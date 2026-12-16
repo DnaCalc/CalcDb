@@ -139,6 +139,10 @@ internal sealed class CatalogRelationshipProbe(
         semantics.HasAppendOnlyColumns
         || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
 
+    private bool HasCalculatedColumns(MutationSemantics semantics) =>
+        semantics.HasCalculatedColumns
+        || semantics.Table.Columns.Any(c => ScalarCodecs.IsCalculated(c, context.Format.Payload));
+
     public RelationshipOutcome CheckUpdate(
         ReadOnlySpan<NativeValue> candidate,
         ReadOnlySpan<NativeValue> originals,
@@ -147,6 +151,7 @@ internal sealed class CatalogRelationshipProbe(
         TransactionCoordinator workspace)
     {
         List<ChildFailure> childFailures = [];
+        int totalChildFailureRelations = 0;
         List<string> parentFailures = [];
         List<string> cascadingTables = [];
         List<CascadeStep>? cascades = null;
@@ -216,6 +221,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             if (nullCount > 0)
             {
+                totalChildFailureRelations++;
                 AddDistinctChildFailure(childFailures, r, isPartialNull: true);
                 continue;
             }
@@ -280,6 +286,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             if (matches.Count == 0)
             {
+                totalChildFailureRelations++;
                 AddDistinctChildFailure(childFailures, r, isPartialNull: false);
             }
         }
@@ -407,7 +414,7 @@ internal sealed class CatalogRelationshipProbe(
             }
         }
 
-        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades, isEdit: isEdit);
+        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades, isEdit: isEdit, inStatement: workspace.InStatement, totalChildFailureRelations: totalChildFailureRelations);
     }
 
     public RelationshipOutcome CheckDelete(
@@ -580,7 +587,7 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"update cascade into shared foreign-key column '{childName}.{fkCol.Name}' is not recorded";
             return false;
         }
-        if (childCtx.Semantics.HasCalculatedColumns)
+        if (HasCalculatedColumns(childCtx.Semantics))
         {
             openDetail = $"update cascade into child table '{childName}' with calculated column(s) is not recorded (BUG-CRB-038)";
             return false;
@@ -1098,7 +1105,9 @@ internal sealed class CatalogRelationshipProbe(
         string? openDetail,
         List<CascadeStep>? cascades,
         bool isDelete = false,
-        bool isEdit = false)
+        bool isEdit = false,
+        bool inStatement = false,
+        int totalChildFailureRelations = 0)
     {
         if (childFailures.Count > 0 && parentFailures.Count > 0)
         {
@@ -1107,13 +1116,16 @@ internal sealed class CatalogRelationshipProbe(
         if (childFailures.Count > 1)
         {
             // R-CAT-1 CAT-D (evidence/r-q-cat-txn-lock/cat-d-two-relations-shared-fk-columns 9659b7f177.a1 call 78):
-            // on INSERT into a child table with two enforced single-column LONG relations (Attributes == 0, non-self-ref)
-            // sharing the same FK column where both miss their parent PK and MSysRelationships encounter order agrees with
-            // relation-name and parent-table-name order, ACE reports 3201 naming the first parent table. Every other
-            // multi-FK conflict (distinct FK columns, UPDATE, order disagreement, partial-Null, 3+ relations) stays refused.
+            // on SQL INSERT (InStatement) into a child table with exactly two failing enforced single-column LONG
+            // relations (Attributes == 0, non-self-ref) sharing the same FK column where both miss their parent PK and
+            // MSysRelationships encounter order agrees with relation-name and parent-table-name order, ACE reports 3201
+            // naming the first parent table. Every other multi-FK conflict (distinct FK columns, UPDATE, recordset
+            // AddNew, order disagreement, partial-Null, 3+ failing relations) stays refused.
             bool isRecordedSharedFkInsertOrder = !isEdit
                 && !isDelete
+                && inStatement
                 && childFailures.Count == 2
+                && totalChildFailureRelations == 2
                 && !childFailures[0].IsPartialNull
                 && !childFailures[1].IsPartialNull
                 && childFailures[0].Relation.Attributes == 0

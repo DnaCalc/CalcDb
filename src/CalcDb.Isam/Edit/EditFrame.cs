@@ -184,17 +184,22 @@ public sealed class EditFrame : IDisposable
 {
     private sealed class ActiveCompanionBatch(
         TransactionCoordinator workspace,
+        PageCache? file,
         Func<AcceptedRowChange, AcceptOutcome> apply,
         List<LockResource> footprint,
         LockLifetime held)
     {
         public TransactionCoordinator Workspace { get; } = workspace;
 
+        public PageCache? File { get; } = file;
+
         public Func<AcceptedRowChange, AcceptOutcome> Apply { get; } = apply;
 
         public List<LockResource> Footprint { get; } = footprint;
 
         public LockLifetime Held { get; } = held;
+
+        public List<Action> PostCommitActions { get; } = [];
     }
 
     [ThreadStatic]
@@ -203,6 +208,10 @@ public sealed class EditFrame : IDisposable
     private static bool HasComplexOrAppendOnlyBacking(MutationSemantics semantics) =>
         semantics.HasAppendOnlyColumns
         || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
+
+    private static bool HasCalculatedColumns(MutationSemantics semantics) =>
+        semantics.HasCalculatedColumns
+        || semantics.Table.Columns.Any(static c => ScalarCodecs.IsCalculated(c, FormatDescriptor.Jet4Family.Payload));
     private readonly TableEditContext _table;
     private readonly IRecordCursor _cursor;
     private readonly TransactionCoordinator _workspace;
@@ -1793,7 +1802,11 @@ public sealed class EditFrame : IDisposable
         }
         // An explicit AutoNumber value replaces the issued one: the ticket is then consumed with no row (R-FMT-2 Generated values).
         GeneratedTicket? used = _ticket is not null && s.AutoNumber is { } numbered && values[numbered.Ordinal] is { Kind: NativeKind.Long } issued && issued.Integer == _ticket.Value ? _ticket : null;
-        LockLifetime held = _workspace.ChangeLifetime;
+        ActiveCompanionBatch? activeBatch = t_activeCompanionBatch is { } currentBatch
+            && ReferenceEquals(currentBatch.Workspace, _workspace)
+            ? currentBatch
+            : null;
+        LockLifetime held = activeBatch?.Held ?? _workspace.ChangeLifetime;
 
         // 6. The physical form (W-05/same-width-mutation, W-05/growth-structural-closure) over the pages as this
         // Workspace sees them, its closure locked with the footprint's lifetime; then the operation frame of the
@@ -1870,10 +1883,6 @@ public sealed class EditFrame : IDisposable
                 MutationOpen.AutoNumberReseed,
                 $"explicit AutoNumber value below counter taking a new data page on {s.TableName} is not recorded (qualified.md R-TXN-1 TXN-STMT Open)");
         }
-        ActiveCompanionBatch? activeBatch = t_activeCompanionBatch is { } currentBatch
-            && ReferenceEquals(currentBatch.Workspace, _workspace)
-            ? currentBatch
-            : null;
         if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held, activeBatch: activeBatch) is { } refusedClosure)
         {
             return refusedClosure;
@@ -1891,6 +1900,10 @@ public sealed class EditFrame : IDisposable
             if (_table.AfterRowMutation is not null)
             {
                 return new UpdateOutcome(null, MutationOpen.Publication, "nested companion row mutation inside an active companion batch is not recorded");
+            }
+            if (mode == EditMode.AddNew && DeferInsertTableDefCounts && !_workspace.InStatement && _workspace.Depth == 0)
+            {
+                return new UpdateOutcome(null, MutationOpen.Publication, "deferred insert TableDef counts inside a companion mutation batch is not recorded");
             }
             change = new AcceptedRowChange(s, changeKind, _original, values, assigned, used, physical);
             accepted = activeBatch.Apply(change);
@@ -1954,37 +1967,56 @@ public sealed class EditFrame : IDisposable
         }
         if (s.AutoNumber is { } auto && _table.Counter is { } counter && mode == EditMode.AddNew && values[auto.Ordinal].Kind == NativeKind.Long)
         {
-            if (_workspace.InStatement)
+            long acceptedAutoVal = values[auto.Ordinal].Integer;
+            bool assignedAuto = assigned[auto.Ordinal];
+            long? savedCounterBefore = _counterBeforeAddNew;
+            uint? capturedFloor = acceptedAutoFloor;
+            bool capturedReseed = reseedAcceptedAuto;
+            SameWidthWriter? acceptWriter = _table.Writer;
+            uint tdefPage = s.Table.FirstPage;
+            void CommitAutoNumberState()
             {
-                _workspace.SaveStatementCounterBefore(counter, _counterBeforeAddNew);
+                if (_workspace.InStatement)
+                {
+                    _workspace.SaveStatementCounterBefore(counter, savedCounterBefore);
+                }
+                if (_workspace.Depth > 0 && assignedAuto)
+                {
+                    _workspace.SaveExplicitCounterBefore(counter, savedCounterBefore);
+                }
+                if (capturedReseed)
+                {
+                    counter.Reseed(acceptedAutoVal);
+                }
+                else
+                {
+                    counter.Observe(acceptedAutoVal);
+                }
+                if (capturedFloor is { } floorVal && _workspace.Depth > 0 && acceptWriter is not null)
+                {
+                    // Explicit AutoNumbers inside a transaction remain unrecorded on Rollback; non-1 increment recordset
+                    // AddNew stays refused on Rollback (MutationOpen.AutoNumberIncrement); unit-increment recordset AddNew
+                    // (rs-addnew-txn-rb-existing, rs-addnew-txn-rb-newpage) and positive non-1 increment ACCDB SQL INSERT
+                    // taking a new page (ins-txn-rb-counter-100-5) are decided by PlanRolledBackAutoNumbers.
+                    bool recordedExplicitTxnAccept = assignedAuto
+                        && _workspace.InExplicitTxnFailOnErrorStatementLevel
+                        && counter.Increment == 1
+                        && acceptWriter.IsAccdb(_workspace.OverlayOf(acceptWriter.File))
+                        && !_workspace.HasStatementGlobalMapAllocation(acceptWriter.File);
+                    string? unrecorded = assignedAuto && !recordedExplicitTxnAccept ? "an explicit AutoNumber"
+                        : !_workspace.InStatement && counter.Increment != 1 ? $"increment {counter.Increment} on recordset AddNew"
+                        : null;
+                    _workspace.RecordConsumedAutoNumber(acceptWriter.File, tdefPage, floorVal, counter.Increment, reseed: capturedReseed, unrecorded, isExplicit: assignedAuto);
+                }
             }
-            if (_workspace.Depth > 0 && assigned[auto.Ordinal])
+
+            if (activeBatch is not null)
             {
-                _workspace.SaveExplicitCounterBefore(counter, _counterBeforeAddNew);
-            }
-            if (reseedAcceptedAuto)
-            {
-                counter.Reseed(values[auto.Ordinal].Integer);
+                activeBatch.PostCommitActions.Add(CommitAutoNumberState);
             }
             else
             {
-                counter.Observe(values[auto.Ordinal].Integer);
-            }
-            if (acceptedAutoFloor is { } floorVal && _workspace.Depth > 0 && _table.Writer is { } acceptWriter)
-            {
-                // Explicit AutoNumbers inside a transaction remain unrecorded on Rollback; non-1 increment recordset
-                // AddNew stays refused on Rollback (MutationOpen.AutoNumberIncrement); unit-increment recordset AddNew
-                // (rs-addnew-txn-rb-existing, rs-addnew-txn-rb-newpage) and positive non-1 increment ACCDB SQL INSERT
-                // taking a new page (ins-txn-rb-counter-100-5) are decided by PlanRolledBackAutoNumbers.
-                bool recordedExplicitTxnAccept = assigned[auto.Ordinal]
-                    && _workspace.InExplicitTxnFailOnErrorStatementLevel
-                    && counter.Increment == 1
-                    && acceptWriter.IsAccdb(_workspace.OverlayOf(acceptWriter.File))
-                    && !_workspace.HasStatementGlobalMapAllocation(acceptWriter.File);
-                string? unrecorded = assigned[auto.Ordinal] && !recordedExplicitTxnAccept ? "an explicit AutoNumber"
-                    : !_workspace.InStatement && counter.Increment != 1 ? $"increment {counter.Increment} on recordset AddNew"
-                    : null;
-                _workspace.RecordConsumedAutoNumber(acceptWriter.File, s.Table.FirstPage, floorVal, counter.Increment, reseed: reseedAcceptedAuto, unrecorded, isExplicit: assigned[auto.Ordinal]);
+                CommitAutoNumberState();
             }
         }
         if (_ticket is not null)
@@ -2460,6 +2492,10 @@ public sealed class EditFrame : IDisposable
         {
             return null;
         }
+        if (activeBatch is not null && (activeBatch.File is null || !ReferenceEquals(fp.File, activeBatch.File)))
+        {
+            return new UpdateOutcome(null, MutationOpen.Publication, "cross-file companion row mutation inside an active companion batch is not recorded");
+        }
         LockResource[] held = footprint;
         LockResource[] extra = activeBatch is not null
             ? [.. compiled.Footprint.Where(r => !held.Contains(r) && !activeBatch.Footprint.Contains(r))]
@@ -2468,7 +2504,8 @@ public sealed class EditFrame : IDisposable
         {
             return null;
         }
-        LockAcquisition got = _workspace.Lock(fp.File, extra, lifetime);
+        LockLifetime effectiveLifetime = activeBatch?.Held ?? lifetime;
+        LockAcquisition got = _workspace.Lock(fp.File, extra, effectiveLifetime);
         if (got.Conflict is { } conflict)
         {
             if (activeBatch is null)
@@ -2621,10 +2658,15 @@ public sealed class EditFrame : IDisposable
             && ReferenceEquals(currentBatch.Workspace, _workspace)
             ? currentBatch
             : null;
+        if (activeBatch is not null && (activeBatch.File is null || !ReferenceEquals(fp.File, activeBatch.File)))
+        {
+            footprint = [];
+            return new UpdateOutcome(null, MutationOpen.Publication, "cross-file companion row mutation inside an active companion batch is not recorded");
+        }
         LockResource[] toLock = activeBatch is not null
             ? [.. pages.Where(r => !activeBatch.Footprint.Contains(r))]
             : footprint;
-        LockLifetime lifetime = _workspace.ChangeLifetime;
+        LockLifetime lifetime = activeBatch?.Held ?? _workspace.ChangeLifetime;
         fp.File.LastConflictHolder = null;
         if (toLock.Length > 0)
         {
@@ -2634,28 +2676,19 @@ public sealed class EditFrame : IDisposable
                 footprint = [];
                 return ConflictOutcome(conflict);
             }
-            if (activeBatch is not null)
-            {
-                activeBatch.Footprint.AddRange(toLock);
-                footprint = [];
-            }
             fp.File.OnWriteLockAcquired?.Invoke(fp.File, toLock);
-        }
-        else if (activeBatch is not null)
-        {
-            footprint = [];
         }
         if (!LockEdits && !StoredRowUnchanged(out string? unread, out bool deleted))
         {
             if (deleted)
             {
-                UnlockFootprint(footprint, lifetime);
+                UnlockFootprint(toLock, lifetime);
                 footprint = [];
                 return new UpdateOutcome(new MutationError(MutationError.RecordDeleted, MutationErrorSource.Recordset));
             }
             if (!_conflictReported)
             {
-                UnlockFootprint(footprint, lifetime);
+                UnlockFootprint(toLock, lifetime);
                 footprint = [];
                 if (unread is not null)
                 {
@@ -2664,6 +2697,14 @@ public sealed class EditFrame : IDisposable
                 _conflictReported = true;
                 return new UpdateOutcome(new MutationError(MutationError.WriteConflict, MutationErrorSource.Recordset));
             }
+        }
+        if (activeBatch is not null)
+        {
+            if (toLock.Length > 0)
+            {
+                activeBatch.Footprint.AddRange(toLock);
+            }
+            footprint = [];
         }
         return null;
     }
@@ -3352,11 +3393,10 @@ public sealed class EditFrame : IDisposable
     };
 
     /// <summary>
-    /// Execute a parent change together with its recorded child-row cascades through
-    /// <see cref="TransactionCoordinator.AcceptBatch"/> so every unresolved-file, extent-reservation, overlay-edit,
-    /// statement-count, and per-row <see cref="AcceptedRowChange"/> invariant applies to both the parent and every
-    /// cascaded child row atomically (and rolls back or commits together inside an explicit BeginTrans:
-    /// <c>r-def-cat-txn/txn-cascade-delete-rollback-and-commit</c>).
+    /// Execute a parent change together with its catalog-supplied companion hook (e.g., <c>AppendOnly</c>
+    /// VersionHistory insert) atomically inside one <see cref="TransactionCoordinator.AcceptBatch"/> so any companion
+    /// failure rolls back the parent change with zero bytes written and leaves <see cref="Mode"/>, buffer, counters,
+    /// and cursors untouched (BUG-CRB-038; II-08).
     /// </summary>
     private UpdateOutcome AcceptWithCompanionHook(
         MutationSemantics parentSemantics,
@@ -3373,7 +3413,9 @@ public sealed class EditFrame : IDisposable
         out AcceptOutcome accepted)
     {
         var parentChange = new AcceptedRowChange(parentSemantics, parentKind, parentOriginal, parentValues, parentAssigned, parentTicket, parentCompiled);
+        PageCache? batchFile = parentCompiled.Change?.File ?? _table.Footprints?.File;
         List<LockResource> batchFootprint = [.. footprint];
+        List<Action>? postCommitActions = null;
         UpdateOutcome? companionFailure = null;
         try
         {
@@ -3385,7 +3427,9 @@ public sealed class EditFrame : IDisposable
                     return parentResult;
                 }
                 ActiveCompanionBatch? previous = t_activeCompanionBatch;
-                t_activeCompanionBatch = new ActiveCompanionBatch(_workspace, apply, batchFootprint, held);
+                var batch = new ActiveCompanionBatch(_workspace, batchFile, apply, batchFootprint, held);
+                postCommitActions = batch.PostCommitActions;
+                t_activeCompanionBatch = batch;
                 try
                 {
                     UpdateOutcome? afterOutcome = companionHook(_workspace, parentKind, parentValues, priorOriginals);
@@ -3417,9 +3461,23 @@ public sealed class EditFrame : IDisposable
             footprint = [];
             return companionFailure ?? new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
         }
+        if (postCommitActions is not null)
+        {
+            for (int i = 0; i < postCommitActions.Count; i++)
+            {
+                postCommitActions[i]();
+            }
+        }
         return new UpdateOutcome(null, accepted.Open, accepted.Detail, parentChange);
     }
 
+    /// <summary>
+    /// Execute a parent change together with its recorded child-row cascades through
+    /// <see cref="TransactionCoordinator.AcceptBatch"/> so every unresolved-file, extent-reservation, overlay-edit,
+    /// statement-count, and per-row <see cref="AcceptedRowChange"/> invariant applies to both the parent and every
+    /// cascaded child row atomically (and rolls back or commits together inside an explicit BeginTrans:
+    /// <c>r-def-cat-txn/txn-cascade-delete-rollback-and-commit</c>).
+    /// </summary>
     private UpdateOutcome AcceptWithCascades(
         MutationSemantics parentSemantics,
         RowChangeKind parentKind,
@@ -3473,7 +3531,7 @@ public sealed class EditFrame : IDisposable
                     MutationOpen.Rule,
                     $"CHECK constraint {DescribeCheckConstraints(targetCtx.Semantics)} on {targetCtx.Semantics.TableName}: cascading write onto a table with a CHECK constraint is not recorded");
             }
-            if (cascades[i].Kind == RowChangeKind.Modify && targetCtx.Semantics.HasCalculatedColumns)
+            if (cascades[i].Kind == RowChangeKind.Modify && HasCalculatedColumns(targetCtx.Semantics))
             {
                 UnlockFootprint(footprint, held);
                 footprint = [];
@@ -3518,6 +3576,7 @@ public sealed class EditFrame : IDisposable
 
         var parentChange = new AcceptedRowChange(parentSemantics, parentKind, parentOriginal, parentValues, parentAssigned, parentTicket, parentCompiled);
         List<LockResource> batchFootprint = [.. footprint];
+        List<Action>? postCommitActions = null;
         UpdateOutcome? companionFailure = null;
         try
         {
@@ -3574,7 +3633,9 @@ public sealed class EditFrame : IDisposable
                 if (afterRowMutation is not null)
                 {
                     ActiveCompanionBatch? previous = t_activeCompanionBatch;
-                    t_activeCompanionBatch = new ActiveCompanionBatch(_workspace, apply, batchFootprint, held);
+                    var batch = new ActiveCompanionBatch(_workspace, file, apply, batchFootprint, held);
+                    postCommitActions = batch.PostCommitActions;
+                    t_activeCompanionBatch = batch;
                     try
                     {
                         UpdateOutcome? afterOutcome = afterRowMutation(_workspace, parentKind, parentValues, priorOriginals);
@@ -3606,6 +3667,13 @@ public sealed class EditFrame : IDisposable
             UnlockFootprint(footprint, held);
             footprint = [];
             return companionFailure ?? new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+        }
+        if (postCommitActions is not null)
+        {
+            for (int i = 0; i < postCommitActions.Count; i++)
+            {
+                postCommitActions[i]();
+            }
         }
         return new UpdateOutcome(null, accepted.Open, accepted.Detail, parentChange);
     }

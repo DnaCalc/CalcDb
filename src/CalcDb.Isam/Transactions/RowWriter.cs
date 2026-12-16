@@ -91,6 +91,42 @@ public sealed class PhysicalChange(PageCache file, IReadOnlyList<PageEdit> edits
     /// </summary>
     public IReadOnlyList<int>? DeferredEntryDecrements { get; init; }
 
+    /// <summary>Return a copy carrying any additional lock resources not already in <see cref="Footprint"/>.</summary>
+    public PhysicalChange WithExtraFootprint(IReadOnlyList<LockResource> extra)
+    {
+        if (extra.Count == 0)
+        {
+            return this;
+        }
+        List<LockResource>? merged = null;
+        for (int i = 0; i < extra.Count; i++)
+        {
+            if (!Footprint.Contains(extra[i]) && (merged is null || !merged.Contains(extra[i])))
+            {
+                merged ??= [.. Footprint];
+                merged.Add(extra[i]);
+            }
+        }
+        if (merged is null)
+        {
+            return this;
+        }
+        return new PhysicalChange(File, Edits, merged, InsertedRow)
+        {
+            ReleasedAtClose = ReleasedAtClose,
+            HasReservedExtent = HasReservedExtent,
+            ReservedExtentPages = ReservedExtentPages,
+            ConsumedReservedPages = ConsumedReservedPages,
+            ReleasedFromPendingClose = ReleasedFromPendingClose,
+            ReplacesPendingRetiredChain = ReplacesPendingRetiredChain,
+            NextPendingRetiredChainPages = NextPendingRetiredChainPages,
+            AllocatedGlobalMapPages = AllocatedGlobalMapPages,
+            BaseExtentPages = BaseExtentPages,
+            DeferredEntryDecrements = DeferredEntryDecrements,
+            DeferredEntryIncrements = DeferredEntryIncrements,
+        };
+    }
+
     /// <summary>
     /// Physical index ordinals whose bulk-built counters wait until Database.Close
     /// (<see cref="Edit.EditFrame.DeferInsertTableDefCounts"/>; r-q50/dao-edit-buf-commit-rb).
