@@ -127,9 +127,11 @@ scope or design, the book wins.
   kept page bytes and what changed against the input or an earlier point. It is not on the PATH: use a worktree's
   build or a compare snapshot's `runner\calcdb-oracle.exe`, and `show --record <record.json>` for a retained record
   ([oracle-runner.md](docs/work/oracle-runner.md), Use).
-- At milestones and process checkpoints, record `pwsh tools/process-indicators.ps1` metrics, baseline verdicts, compare
-  stops, and tooling benchmarks in [docs/work/process-log.md](docs/work/process-log.md). A full process review runs when
-  an indicator crosses its line, or during ongoing ~15% daily process/tooling improvement work (The Plan §4).
+- At milestones, process checkpoints, and **after every third completed wave** (The Plan §4.1 item 6), run a cadence
+  review auditing elapsed clock time, turn counts, model-tier usage efficiency, warm-daemon reuse, Gate 4 finding
+  density, and `pwsh tools/process-indicators.ps1` metrics; apply any workflow or tooling improvements found right away
+  and record them in [docs/work/process-log.md](docs/work/process-log.md). A full process review also runs whenever an
+  indicator crosses its threshold (The Plan §4).
 
 ## C# navigation and edits (`roslynskills` MCP / `roscli`)
 
