@@ -525,7 +525,8 @@ public sealed unsafe class DaoWiringTests : IDisposable
         LogicalIndex[] stored = [.. CreationOrder.Select((n, i) => new LogicalIndex(n, i, i, 0, 0, uint.MaxValue, 0)),
             new LogicalIndex(".rF", 7, 0, rules.ForeignKeyType, 1, 2, 50)];
         DatabaseCollation general = Open(EditFixture, readOnly: true).Collation!; // an ACCDB in the General order
-        LogicalIndex[] listed = ListedIndexes.Of(stored, rules, general);
+        LogicalIndex[]? listed = ListedIndexes.Of(stored, rules, general);
+        Assert.NotNull(listed);
         Assert.Equal(["_first", "0_ix", "a_ix", "B_ix", "M_ix", "PK_T", "Z_ix"], listed.Select(i => i.Name));
     }
 

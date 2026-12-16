@@ -78,6 +78,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private ComplexChildFieldsObject? _fields;
     private EditFrame? _frame;
     private TableCursor? _cursor;
+    private int _cursorOwnedPageCount;
 
     private ComplexChildRecordsetObject(
         DatabaseObject database,
@@ -217,6 +218,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     protected override OperationTable Table => Operations;
 
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
+    public override bool Invalid => Closed;
 
     public bool Closed => _directlyClosed || _closedFromDatabase || _isParentClosed();
     internal string FlatTableName => _flatEntry.Name;
@@ -383,7 +386,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     }
 
     private PageSource LiveSource() =>
-        new(_targetSession.Cache, _database.Workspace.Transactions.OverlayOf(_targetSession.Cache));
+        new(_targetSession.Cache, _database.Workspace.Transactions);
 
     private ulong LiveExtent() =>
         PageAllocator.ExtentOf(_targetSession.Cache, _targetSession.PageCount, _database.Workspace.Transactions.OverlayOf(_targetSession.Cache));
@@ -449,9 +452,22 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private bool EnsureEditFrame(out CallResult failure)
     {
         failure = default;
+        ulong extent = LiveExtent();
+        int ownedPages = UsageMaps.Pages(LiveSource(), _targetSession.Format, _flatTable.OwnedMap, extent, out _)?.Count ?? 0;
         if (_frame is not null && _cursor is not null)
         {
-            return true;
+            if (_frame.Mode == EditMode.None
+                && (_cursor.PositionTag == PositionTag.Empty || ownedPages > _cursorOwnedPageCount))
+            {
+                _frame.Dispose();
+                _frame = null;
+                _cursor.Dispose();
+                _cursor = null;
+            }
+            else
+            {
+                return true;
+            }
         }
         TableEditContext? ctx = ReferenceEquals(_targetSession, _database.Session)
             ? _database.EditContext(_flatEntry, out string? ctxFail)
@@ -461,13 +477,14 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             failure = CallResult.Fail(Failure.NotImplemented($"Complex child edit context failed: {ctxFail}"));
             return false;
         }
-        TableCursor? cursor = TableCursor.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), 0, out TraversalFailure? curFail);
+        TableCursor? cursor = TableCursor.Open(LiveSource(), _targetSession.Format, _flatTable, extent, 0, out TraversalFailure? curFail);
         if (cursor is null)
         {
             failure = CallResult.Fail(Failure.NotImplemented($"Complex child cursor open failed: {curFail?.Predicate}"));
             return false;
         }
         _cursor = cursor;
+        _cursorOwnedPageCount = ownedPages;
         _frame = new EditFrame(ctx, cursor, _database.Workspace.Transactions, updatable: true)
         {
             ConflictSource = MutationErrorSource.Recordset,
@@ -538,6 +555,15 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         return CallResult.Nothing;
     }
+
+    protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion) => conversion.Reason switch
+    {
+        ArgumentConversionReason.Missing => InvalidArgumentCount(),
+        ArgumentConversionReason.TypeMismatch => Failure.Dao(3421, Source, DaoErrors.ConversionError) with { PublishesErrorInfo = true },
+        _ => Failure.NotModelled(
+            "NotModelled.RecordsetArgumentConversion",
+            $"Recordset.{member.Name} parameter {conversion.Parameter} ({conversion.SourceType}) failed coercion with 0x{conversion.HResult:X8} (not recorded)"),
+    };
 
     private CallResult Move(nint rowsArg)
     {
@@ -1486,6 +1512,8 @@ internal sealed unsafe class ComplexChildFieldsObject : DaoObject, IDaoEnumerabl
         _owner.Release();
     }
 
+    public override bool Invalid => _owner.Closed;
+
     protected override OperationTable Table => Operations;
 
     private static CallResult Live(ComObject self, Func<ComplexChildFieldsObject, CallResult> op)
@@ -1568,6 +1596,8 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
         _ordinal = ordinal;
         _fields.AddRef();
     }
+
+    public override bool Invalid => _owner.Closed;
 
     protected override OperationTable Table => Operations;
 

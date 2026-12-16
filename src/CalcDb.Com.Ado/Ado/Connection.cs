@@ -2787,27 +2787,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 && existingCoord.HasExclusiveConflict(EngineKind.Ado, exclusive, readOnly, out EngineKind holderKind, out bool holderExclusive, out bool holderReadOnly, out FileFormat? conflictFormat))
             {
                 DisposeValues(initValues);
-                if (holderKind == EngineKind.Dao && holderExclusive && !holderReadOnly && !exclusive && !readOnly)
-                {
-                    bool isAceConflict = conflictFormat != FileFormat.Jet4;
-                    return new AsyncOpenOutcome
-                    {
-                        Kind = AsyncOpenOutcomeKind.FailAce,
-                        PersistSecurityInfo = persistSecurityInfo,
-                        Scode = HResultFail,
-                        Description = isAceConflict ? $"Could not use '{dataSource}'; file already in use." : "Could not use ''; file already in use.",
-                        HelpContext = 5003045,
-                        SqlState = "3045",
-                        NativeError = isAceConflict ? -534643712 : -67044352,
-                    };
-                }
-                return new AsyncOpenOutcome
-                {
-                    Kind = AsyncOpenOutcomeKind.Refusal,
-                    Refusal = Failure.NotImplemented(exclusive
-                        ? "Connection.Open with Mode=12 while the file is already open in this process (conflict not recorded)"
-                        : "Connection.Open while the file is already open exclusively in this process (conflict not recorded)"),
-                };
+                return BuildExclusiveConflictOutcome(dataSource, exclusive, readOnly, persistSecurityInfo, holderKind, holderExclusive, holderReadOnly, conflictFormat);
             }
 
             if (SessionFile.OpenReader(full, out OpenResult opened) is not { } file)
@@ -2896,7 +2876,13 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
 
             var freshCore = new ComDatabaseSession(file, lockFile, cache, profile, decodedHeader, pages, catalog, readOnly: readOnly, "ADO session", exclusive: exclusive, encryptedFile: encryptedFile);
-            freshCore.AttachFileCoordinator(coordinator, EngineKind.Ado);
+            if (!freshCore.TryAttachFileCoordinator(coordinator, EngineKind.Ado, out EngineKind raceHolderKind, out bool raceHolderExclusive, out bool raceHolderReadOnly, out FileFormat? raceConflictFormat))
+            {
+                freshCore.DisposeAll();
+                FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+                DisposeValues(initValues);
+                return BuildExclusiveConflictOutcome(dataSource, exclusive, readOnly, persistSecurityInfo, raceHolderKind, raceHolderExclusive, raceHolderReadOnly, raceConflictFormat);
+            }
             SharedComSession shared = AdoFilePool.Register(full, freshCore);
 
             int engineType = profile.IsAce ? 6 : 5;
@@ -4841,6 +4827,39 @@ internal sealed unsafe class ConnectionObject : AdoObject
             previous.Dispose();
         }
         map[key] = value;
+    }
+
+    private static AsyncOpenOutcome BuildExclusiveConflictOutcome(
+        string dataSource,
+        bool exclusive,
+        bool readOnly,
+        bool persistSecurityInfo,
+        EngineKind holderKind,
+        bool holderExclusive,
+        bool holderReadOnly,
+        FileFormat? conflictFormat)
+    {
+        if (holderKind == EngineKind.Dao && holderExclusive && !holderReadOnly && !exclusive && !readOnly)
+        {
+            bool isAceConflict = conflictFormat != FileFormat.Jet4;
+            return new AsyncOpenOutcome
+            {
+                Kind = AsyncOpenOutcomeKind.FailAce,
+                PersistSecurityInfo = persistSecurityInfo,
+                Scode = HResultFail,
+                Description = isAceConflict ? $"Could not use '{dataSource}'; file already in use." : "Could not use ''; file already in use.",
+                HelpContext = 5003045,
+                SqlState = "3045",
+                NativeError = isAceConflict ? -534643712 : -67044352,
+            };
+        }
+        return new AsyncOpenOutcome
+        {
+            Kind = AsyncOpenOutcomeKind.Refusal,
+            Refusal = Failure.NotImplemented(exclusive
+                ? "Connection.Open with Mode=12 while the file is already open in this process (conflict not recorded)"
+                : "Connection.Open while the file is already open exclusively in this process (conflict not recorded)"),
+        };
     }
 
     private static void DisposeValues(Dictionary<string, OwnedVariant> map)

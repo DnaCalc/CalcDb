@@ -399,16 +399,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Catalog flags of rows neither TableDefs nor the Tables Documents list (the MSysComplexType_* tables; r-dao-1b/documents-members-each: 17 documents).</summary>
     public const int HiddenFromTableDefs = 0x0003_0000;
 
-    private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, SessionFile file, LockFile? lockFile, PageCache cache, FileProfile profile, DatabaseHeader header, ulong pageCount, CatalogSnapshot catalog, InProcessFileCoordinator? coordinator = null, EncryptedDatabaseFile? encryptedFile = null)
+    private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, ComDatabaseSession session, InProcessFileCoordinator? coordinator = null)
         : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
         Name = name;
         ReadOnly = readOnly;
-        _session = new ComDatabaseSession(file, lockFile, cache, profile, header, pageCount, catalog, readOnly, "Database", OnEditContextCreated, exclusive: exclusive, encryptedFile: encryptedFile);
+        _session = session;
         if (coordinator is not null)
         {
-            _session.AttachFileCoordinator(coordinator, EngineKind.Dao);
             coordinator.RegisterLocker(workspace.Transactions.Locker, EngineKind.Dao, workspace.UserName, _session);
         }
         _pooled = FileSessionPool.Register(name, workspace.Engine.Binding.Identity, _session, new FileBinding(exclusive, readOnly, workspace.UserName));
@@ -458,14 +457,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
-    private void OnEditContextCreated(TableEditContext context, CatalogEntry entry, TableDefinition table)
+    private static void RegisterEditContextChanges(EngineState engine, string dbName, PageCache cache, TableEditContext context, CatalogEntry entry, TableDefinition table)
     {
-        Engine.Changes.Register(context.Semantics, Name);
+        engine.Changes.Register(context.Semantics, dbName);
         if (context.Counter is { } counter)
         {
-            Engine.Changes.Register(Name, entry.Name, counter, table.AutoNumber, Cache, table.FirstPage);
+            engine.Changes.Register(dbName, entry.Name, counter, table.AutoNumber, cache, table.FirstPage);
         }
     }
+
+    private void OnEditContextCreated(TableEditContext context, CatalogEntry entry, TableDefinition table) =>
+        RegisterEditContextChanges(Engine, Name, Cache, context, entry, table);
 
     /// <summary>The cache backing this Database's primary open session, exposed for Workspace transaction settlement.</summary>
     internal ComDatabaseSession Session => _session;
@@ -825,15 +827,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (FileSessionPool.FindCoordinator(full) is { } existingCoord
             && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive, readOnly, out EngineKind holderKind, out bool holderExclusive, out _, out _))
         {
-            if (holderKind == EngineKind.Ado && holderExclusive && !exclusive)
-            {
-                // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb and vis-dao-ado-admit-mdb calls 166, 170:
-                // ADO Exclusive (Mode=12) blocks DAO Shared RW & RO with DAO 3045 from DAO.Workspace.
-                return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
-            }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.CrossEngineExclusiveOpen",
-                $"OpenDatabase(exclusive={exclusive}, readOnly={readOnly}) beside an open {holderKind} {(holderExclusive ? "exclusive" : "shared")} session is not recorded"));
+            return OpenDatabaseExclusiveConflictFailure(workspace, name, exclusive, holderKind, holderExclusive);
         }
         if (SessionFile.OpenReader(full, out OpenResult opened) is not { } file)
         {
@@ -894,8 +888,41 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the lock file cannot be joined (Win32 {lockError}; folder and lock-file permissions are T-LOCK-11)"));
             }
         }
-        database = new DatabaseObject(workspace, full, readOnly, exclusive, file, lockFile, cache, profile, DatabaseHeader.Decode(header, format), pages, catalog, coordinator, encryptedFile);
+        EngineState openEngine = workspace.Engine;
+        var session = new ComDatabaseSession(
+            file,
+            lockFile,
+            cache,
+            profile,
+            DatabaseHeader.Decode(header, format),
+            pages,
+            catalog,
+            readOnly,
+            "Database",
+            (ctx, ent, tbl) => RegisterEditContextChanges(openEngine, full, cache, ctx, ent, tbl),
+            exclusive: exclusive,
+            encryptedFile: encryptedFile);
+        if (!session.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out EngineKind raceHolderKind, out bool raceHolderExclusive, out _, out _))
+        {
+            session.DisposeAll();
+            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+            return OpenDatabaseExclusiveConflictFailure(workspace, name, exclusive, raceHolderKind, raceHolderExclusive);
+        }
+        database = new DatabaseObject(workspace, full, readOnly, exclusive, session, coordinator);
         return CallResult.Nothing;
+    }
+
+    private static CallResult OpenDatabaseExclusiveConflictFailure(WorkspaceObject workspace, string name, bool exclusive, EngineKind holderKind, bool holderExclusive)
+    {
+        if (holderKind == EngineKind.Ado && holderExclusive && !exclusive)
+        {
+            // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb and vis-dao-ado-admit-mdb calls 166, 170:
+            // ADO Exclusive (Mode=12) blocks DAO Shared RW & RO with DAO 3045 from DAO.Workspace.
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.CrossEngineExclusiveOpen",
+            $"OpenDatabase(exclusive={exclusive}) beside an open {holderKind} {(holderExclusive ? "exclusive" : "shared")} session is not recorded"));
     }
 
     /// <summary>
@@ -1041,7 +1068,21 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return CallResult.Fail(Failure.NotImplemented("CreateDatabase catalog bootstrap failed: " + failure));
             }
 
-            database = new DatabaseObject(workspace, full, readOnly: false, exclusive: true, file, lockFile: null, cache, profile, DatabaseHeader.Decode(synthesizedPages[0], format), pageCount, catalog, coordinator: null, encryptedFile: encryptedFile);
+            EngineState createEngine = workspace.Engine;
+            var session = new ComDatabaseSession(
+                file,
+                lockFile: null,
+                cache,
+                profile,
+                DatabaseHeader.Decode(synthesizedPages[0], format),
+                pageCount,
+                catalog,
+                readOnly: false,
+                "Database",
+                (ctx, ent, tbl) => RegisterEditContextChanges(createEngine, full, cache, ctx, ent, tbl),
+                exclusive: true,
+                encryptedFile: encryptedFile);
+            database = new DatabaseObject(workspace, full, readOnly: false, exclusive: true, session, coordinator: null);
             created = false;
             return CallResult.Nothing;
         }
@@ -2481,10 +2522,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 failure = $"linked database '{fullPath}' could not be authenticated";
                 return null;
             }
-            if (existingPooled.Admit(new FileBinding(false, ReadOnly, _workspace.UserName), joinedSession.Profile.Format == FileFormat.Jet4) != InProcessRefusal.None)
+            InProcessRefusal admit = existingPooled.Admit(new FileBinding(false, ReadOnly, _workspace.UserName), joinedSession.Profile.Format == FileFormat.Jet4);
+            if (admit != InProcessRefusal.None)
             {
-                error = LinkedTargetError.ReadFailure;
-                failure = $"linked database '{fullPath}' is opened in an incompatible mode in this process";
+                error = admit == InProcessRefusal.FileInUse ? LinkedTargetError.FileInUse : LinkedTargetError.ReadFailure;
+                failure = admit == InProcessRefusal.FileInUse
+                    ? DaoErrors.FileAlreadyInUse(fullPath)
+                    : $"linked database '{fullPath}' is opened in an incompatible mode in this process";
                 return null;
             }
             if (!ReadOnly && joinedSession.ReadOnly)
@@ -2514,6 +2558,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             error = LinkedTargetError.FileNotFound;
             failure = $"linked database '{fullPath}' was not found";
+            return null;
+        }
+        if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
+            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: ReadOnly, out _, out _, out _, out _))
+        {
+            error = LinkedTargetError.FileInUse;
+            failure = DaoErrors.FileAlreadyInUse(fullPath);
             return null;
         }
         if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
@@ -2593,7 +2644,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
             },
             exclusive: false,
             encryptedFile: encryptedFile);
-        createdSession.AttachFileCoordinator(coordinator, EngineKind.Dao);
+        if (!createdSession.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out _, out _, out _, out _))
+        {
+            createdSession.DisposeAll();
+            FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+            error = LinkedTargetError.FileInUse;
+            failure = DaoErrors.FileAlreadyInUse(fullPath);
+            return null;
+        }
         coordinator.RegisterLocker(_workspace.Transactions.Locker, EngineKind.Dao, _workspace.UserName, createdSession);
         PooledFileSession pooled = FileSessionPool.Register(fullPath, Engine.Binding.Identity, createdSession, new FileBinding(false, ReadOnly, _workspace.UserName));
         pooled.AttachCoordinator(_workspace.Transactions);
@@ -2655,6 +2713,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 LinkedTargetError.UnrecognizedFormat => Fail(3343, $"Unrecognized database format '{fullPath}'."),
                 LinkedTargetError.FileNotFound => Fail(3024, DaoErrors.FileNotFound(fullPath)),
+                LinkedTargetError.FileInUse => Fail(3045, DaoErrors.FileAlreadyInUse(fullPath)),
                 _ => CallResult.Fail(Failure.NotImplemented("OpenRecordset of linked table: " + openFail)),
             };
         }
@@ -2853,6 +2912,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             detail = $"Could not find file '{fullPath}'.";
             return false;
         }
+        if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
+            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: true, out _, out _, out _, out _))
+        {
+            error = LinkedTargetError.FileInUse;
+            detail = DaoErrors.FileAlreadyInUse(fullPath);
+            return false;
+        }
         if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
         {
             error = opened.PathNotFound ? LinkedTargetError.FileNotFound : LinkedTargetError.ReadFailure;
@@ -2978,6 +3044,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
                 LinkedTargetError.UnrecognizedFormat => CallResult.Fail(Failure.Dao(3343, "DAO.TableDef", $"Unrecognized database format '{fullPath}'.")),
                 LinkedTargetError.ObjectNotFound => CallResult.Fail(Failure.Dao(3011, "DAO.TableDef", DaoErrors.ObjectNotFound(sourceTable))),
+                LinkedTargetError.FileInUse => CallResult.Fail(Failure.Dao(3045, "DAO.TableDef", DaoErrors.FileAlreadyInUse(fullPath))),
                 _ => CallResult.Fail(Failure.NotImplemented("RefreshLink target: " + openFail)),
             };
         }
@@ -3140,6 +3207,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
                 // f814d88706.a1 call 44: missing source table fails 3011 from DAO.TableDefs without IErrorInfo.
                 LinkedTargetError.ObjectNotFound => tableDefs.Fail(3011, DaoErrors.ObjectNotFound(draft.SourceTableName)),
+                LinkedTargetError.FileInUse => CallResult.Fail(Failure.Dao(3045, "DAO.TableDef", DaoErrors.FileAlreadyInUse(fullPath))),
                 _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked target: " + openFail)),
             };
         }
@@ -5010,6 +5078,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     {
                         return Fail(parseFailure.Number, parseFailure.Message);
                     }
+                }
+            }
+            // r-sql-13b/params-positions call 197: temporary CreateQueryDef("", sql) validates JOIN ... ON expressions
+            // and fails 3296 ("JOIN expression not supported.") from DAO.Database without IErrorInfo while keeping
+            // missing-table binding (3078) deferred to OpenRecordset.
+            if (sql.Length > 0 && ContainsSqlWord(sql, "JOIN") && !ActionParser.IsAction(sql))
+            {
+                using BoundSelect? bound = BoundSelect.Prepare(sql, Sql, out SqlFailure? bindFailure);
+                if (bound is null && bindFailure is { IsNotModelled: false, Number: 3296 })
+                {
+                    return Fail(bindFailure.Number, bindFailure.Message);
                 }
             }
             var temp = new QueryDefObject(this, QueryDefMode.Temporary, sql);

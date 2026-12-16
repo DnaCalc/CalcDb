@@ -889,7 +889,8 @@ internal static unsafe class SelectRoute
                     }
                     return CallResult.Fail(
                         Failure.Dao(MutationError.InvalidCalculatedExpression, "DAO.Database", "This calculated column contains an invalid expression.")
-                        with { HelpFile = null, HelpContext = -1 });
+                        with
+                        { HelpFile = null, HelpContext = -1 });
                 }
                 if (cs.CalculatedStatus == CalculatedBindStatus.NotModelled
                     && (hasUnboundParameters || plan.ReferencesSourceColumn(slot.Index, cs.Column)))
@@ -921,6 +922,7 @@ internal static unsafe class SelectRoute
         {
             LinkedTargetError.UnrecognizedFormat => owner.Fail(3343, $"Unrecognized database format '{linked.FullPath}'."),
             LinkedTargetError.FileNotFound => owner.Fail(3024, DaoErrors.FileNotFound(linked.FullPath)),
+            LinkedTargetError.FileInUse => owner.Fail(3045, DaoErrors.FileAlreadyInUse(linked.FullPath)),
             _ => null,
         };
     }

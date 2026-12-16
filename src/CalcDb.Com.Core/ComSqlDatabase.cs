@@ -65,6 +65,7 @@ public enum LinkedTargetError : byte
     ObjectNotFound,
     UnrecognizedFormat,
     ReadFailure,
+    FileInUse,
 }
 
 /// <summary>
@@ -117,6 +118,13 @@ public sealed class LinkedTargetSession : IDisposable
             detail = $"Could not find file '{fullPath}'.";
             return null;
         }
+        if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
+            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: true, out _, out _, out _, out _))
+        {
+            error = LinkedTargetError.FileInUse;
+            detail = $"Could not use '{fullPath}'; file already in use.";
+            return null;
+        }
         if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
         {
             error = LinkedTargetError.ReadFailure;
@@ -148,6 +156,13 @@ public sealed class LinkedTargetSession : IDisposable
             {
                 error = LinkedTargetError.ReadFailure;
                 detail = $"linked database '{fullPath}' catalog cannot be read ({catFail})";
+                return null;
+            }
+            if (FileSessionPool.FindCoordinator(fullPath) is { } racedCoord
+                && racedCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: true, out _, out _, out _, out _))
+            {
+                error = LinkedTargetError.FileInUse;
+                detail = $"Could not use '{fullPath}'; file already in use.";
                 return null;
             }
             kept = true;
@@ -315,9 +330,12 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             if (hostErr != LinkedTargetError.None)
             {
                 var errInfo = (hostErr, hostFullPath, hostDetail);
-                _linkedErrors[name] = errInfo;
                 _lastLinkedError = errInfo;
-                _tables[name] = null;
+                if (hostErr != LinkedTargetError.FileInUse)
+                {
+                    _linkedErrors[name] = errInfo;
+                    _tables[name] = null;
+                }
                 return null;
             }
             string fullPath = Path.GetFullPath(linkedEntry.Database);
@@ -329,10 +347,17 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                     if (openErr != LinkedTargetError.None)
                     {
                         var errInfo = (openErr, fullPath, openDetail);
-                        _linkedErrors[name] = errInfo;
                         _lastLinkedError = errInfo;
+                        if (openErr != LinkedTargetError.FileInUse)
+                        {
+                            _linkedErrors[name] = errInfo;
+                            _tables[name] = null;
+                        }
                     }
-                    _tables[name] = null;
+                    else
+                    {
+                        _tables[name] = null;
+                    }
                     return null;
                 }
                 _linkedTargets[fullPath] = target;
@@ -351,8 +376,9 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     /// <summary>A saved query of that name; when MSysQueries cannot be read, any name is taken as one, so the source is named rather than answered 3078.</summary>
     public bool IsQuery(string name) =>
-        host.Queries is not { } catalog
-        || catalog.Queries.Any(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase));
+        !IsLinkedTable(name)
+        && (host.Queries is not { } catalog
+            || catalog.Queries.Any(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
     /// SQL text of a parameterless saved SELECT query without <c>WITH OWNERACCESS OPTION</c>, used when expanding

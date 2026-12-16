@@ -241,6 +241,38 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
 
         coordinator.RegisterSession(this, kind, Exclusive, ReadOnly);
+        InstallCoordinatorCallbacks(coordinator);
+    }
+
+    /// <summary>
+    /// Atomically check <see cref="InProcessFileCoordinator.HasExclusiveConflict"/> and attach this session under the
+    /// coordinator's gate so concurrent linked-table or async opens cannot attach beside an exclusive in-process holder.
+    /// </summary>
+    public bool TryAttachFileCoordinator(
+        InProcessFileCoordinator coordinator,
+        EngineKind kind,
+        out EngineKind holderKind,
+        out bool holderExclusive,
+        out bool holderReadOnly,
+        out FileFormat? format)
+    {
+        ArgumentNullException.ThrowIfNull(coordinator);
+        ObjectDisposedException.ThrowIf(_file is null, this);
+        if (_fileCoordinator is not null)
+        {
+            throw new InvalidOperationException("This session is already attached to a file coordinator.");
+        }
+
+        if (!coordinator.TryAttachSession(this, kind, Exclusive, ReadOnly, out holderKind, out holderExclusive, out holderReadOnly, out format))
+        {
+            return false;
+        }
+        InstallCoordinatorCallbacks(coordinator);
+        return true;
+    }
+
+    private void InstallCoordinatorCallbacks(InProcessFileCoordinator coordinator)
+    {
         try
         {
             _fileCoordinator = coordinator;
