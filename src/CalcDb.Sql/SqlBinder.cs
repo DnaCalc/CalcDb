@@ -2565,7 +2565,7 @@ public sealed class BoundSelect : IDisposable
             }
             ClassifyTwoTable();
             ClassifySingleTableWhere();
-            if (Aliases() is { } aliasFailure)
+            if (Aliases(grouped) is { } aliasFailure)
             {
                 return aliasFailure;
             }
@@ -2621,11 +2621,12 @@ public sealed class BoundSelect : IDisposable
         /// The aliases (qualified.md "refusals of a SELECT's output"): a repeated alias is 3062, an alias with '!' 3125, in
         /// list order; other punctuation in an alias is not decided.
         /// </summary>
-        private SqlFailure? Aliases()
+        private SqlFailure? Aliases(bool grouped)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (SelectItem item in syntax.Items)
+            for (int itemIdx = 0; itemIdx < syntax.Items.Count; itemIdx++)
             {
+                SelectItem item = syntax.Items[itemIdx];
                 if (item.Alias is not { } alias)
                 {
                     continue;
@@ -2642,9 +2643,16 @@ public sealed class BoundSelect : IDisposable
                 {
                     return SqlFailure.Ace(SqlPhase.Bind, 3062, $"Duplicate output alias '{alias}'.");
                 }
+                // r-sql-1/order-nulls-text (#66: SELECT id AS t, t AS x FROM S ORDER BY t): in a plain (non-grouped,
+                // non-MakeTable, non-INSERT-SELECT) query, a later bare aliased SELECT item referencing an earlier
+                // bare-column shadowing alias resolves to the earlier alias (x binds to S.id while ORDER BY t still
+                // binds to S.t); compound expressions, unaliased items, forward refs, WHERE/GROUP BY/HAVING stay refused.
+                bool plainBareAlias = !grouped && !allowDuplicateOutputNames && !allowRepeatedSingleSourceColumn
+                    && item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name };
                 if (_scope.Slot(alias) is not null && AllExpressions().Any(f => !ReferenceEquals(f, item.Expression)
                     && !syntax.OrderBy.Any(o => ReferenceEquals(o.Expression, f))
                     && !(allowDuplicateOutputNames && syntax.Items.Any(other => ReferenceEquals(other.Expression, f) && other.Alias is null && other.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } bare } && string.Equals(bare, alias, StringComparison.OrdinalIgnoreCase)))
+                    && !(plainBareAlias && IsLaterBareAliasedSelectItem(f, itemIdx, alias))
                     && Walk(f.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name && string.Equals(n.Text, alias, StringComparison.OrdinalIgnoreCase))))
                 {
                     // r-sql-1/order-nulls-text: in SELECT id AS t, t AS x FROM S the second t is the alias (x is id), where
@@ -3557,13 +3565,34 @@ public sealed class BoundSelect : IDisposable
             _ => [],
         };
 
+        private bool IsLaterBareAliasedSelectItem(Fragment f, int aliasItemIndex, string alias)
+        {
+            for (int j = aliasItemIndex + 1; j < syntax.Items.Count; j++)
+            {
+                SelectItem other = syntax.Items[j];
+                if (ReferenceEquals(other.Expression, f))
+                {
+                    return other.Alias is not null
+                        && other.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } bare }
+                        && string.Equals(bare, alias, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            return false;
+        }
+
         private SqlFailure? Join(JoinNode join)
         {
             SqlFailure unsupported = SqlFailure.Ace(SqlPhase.Bind, 3296, "JOIN expression not supported.");
             if (Walk(join.OnSyntax.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Between))
             {
-                // r-sql-13b/join-on-predicate-forms, r-def-expr-sql/sql-join-syntax-forms: an ON reads AND as its own
-                // conjunction, so Between there is "Between operator without And" (3075).
+                // r-sql-13b/join-on-predicate-forms (#125: JA.a BETWEEN JB.b AND 4 -> 'JA.a BETWEEN JB.'),
+                // r-def-expr-sql/sql-join-syntax-forms (#147: Dm.ID BETWEEN One.ID AND 3 -> 'Dm.ID BETWEEN One.I'):
+                // an ON splits at AND, producing "Between operator without And" (3075) quoting the left conjunct minus 1 char.
+                if (join.OnSyntax.Syntax.Root is { Kind: SyntaxKind.Between, Negated: false, Items.Count: 2 } between
+                    && TryFormatOnBetweenExcerpt(join.OnSyntax, between, out string exactExcerpt))
+                {
+                    return new SqlFailure(SqlPhase.Bind, 3075, $"Between operator without And{SqlFailure.QueryExpression}{exactExcerpt}'.") { ExcerptExact = true };
+                }
                 return new SqlFailure(SqlPhase.Bind, 3075, $"Between operator without And{SqlFailure.QueryExpression}{join.OnSyntax.Text(syntax.Source)}'.") { ExcerptExact = false };
             }
             if (Program(join.OnSyntax, _scope, out BoundExpression? program) is { } bindFailure)
@@ -3775,6 +3804,31 @@ public sealed class BoundSelect : IDisposable
         /// compared fail 3118, a Long field equal to a Text field 3615; numeric fields join each other (Single = Double,
         /// Currency = Double open). Other pairs of fields of different families are not recorded and named.
         /// </summary>
+        private bool TryFormatOnBetweenExcerpt(Fragment onSyntax, SyntaxNode between, out string excerpt)
+        {
+            excerpt = "";
+            string src = syntax.Source;
+            int lowPos = between.Offset;
+            int highPos = between.Items[1].Offset;
+            if (lowPos < onSyntax.Start || highPos <= lowPos || highPos > onSyntax.End)
+            {
+                return false;
+            }
+            string mid = src[lowPos..highPos];
+            int andRel = mid.LastIndexOf("AND", StringComparison.OrdinalIgnoreCase);
+            if (andRel < 0)
+            {
+                return false;
+            }
+            string leftConjunct = src[onSyntax.Start..(lowPos + andRel)].Trim();
+            if (leftConjunct.Length <= 1)
+            {
+                return false;
+            }
+            excerpt = leftConjunct[..^1];
+            return true;
+        }
+
         private SqlFailure? OnTypes(SyntaxNode on)
         {
             foreach (SyntaxNode n in Walk(on))
@@ -3791,8 +3845,10 @@ public sealed class BoundSelect : IDisposable
                 {
                     if (n.Operation == ScalarOperation.Equal && a is not null && EffectiveType(a) == NativeTypes.Memo && b is not null && EffectiveType(b) == NativeTypes.Memo)
                     {
+                        // r-sql-13b/memo-compare-scope (#5/#6), r-sql-1/b-join-bound-types (#6/#7):
+                        // "Cannot join on Memo, OLE, or Hyperlink Object (a.m=b.m)."
                         string quote = $"{n.Left!.Text}={n.Right!.Text}";
-                        return new SqlFailure(SqlPhase.Bind, 3118, $"Cannot join on Memo, OLE, or Hyperlink Object ({quote}).") { ExcerptExact = false, Quote = "Hyperlink Object (" };
+                        return new SqlFailure(SqlPhase.Bind, 3118, $"Cannot join on Memo, OLE, or Hyperlink Object ({quote}).") { ExcerptExact = true, Quote = "Hyperlink Object (" };
                     }
                     return Open("NotModelled.LongValueJoin", "an ON comparison over a Memo, OLE or Binary field other than Memo = Memo");
                 }
@@ -3919,9 +3975,25 @@ public sealed class BoundSelect : IDisposable
                     }
                     continue;
                 }
-                SyntaxNode effectiveRoot = priorAliases.Count > 0
-                    ? ExpandPriorAliases(item.Expression!.Syntax.Root!, priorAliases)
-                    : item.Expression!.Syntax.Root!;
+                SyntaxNode rawRoot = item.Expression!.Syntax.Root!;
+                SyntaxNode effectiveRoot;
+                if (!allowDuplicateOutputNames
+                    && !allowRepeatedSingleSourceColumn
+                    && item.Alias is not null
+                    && rawRoot is { Kind: SyntaxKind.Name, Text: { } bareAliasRef }
+                    && priorAliases.TryGetValue(bareAliasRef, out SyntaxNode? shadowedTarget)
+                    && shadowedTarget.Kind == SyntaxKind.Name
+                    && !_scope.IsDeclaredParameter(bareAliasRef))
+                {
+                    // r-sql-1/order-nulls-text (#66): SELECT id AS t, t AS x FROM S ORDER BY t binds x to S.id.
+                    effectiveRoot = shadowedTarget;
+                }
+                else
+                {
+                    effectiveRoot = priorAliases.Count > 0
+                        ? ExpandPriorAliases(rawRoot, priorAliases)
+                        : rawRoot;
+                }
                 if (Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true) is { } f)
                 {
                     return f;
@@ -4464,9 +4536,17 @@ public sealed class BoundSelect : IDisposable
         {
             column.Origin = ColumnOrigin.Parameter;
             column.FieldType = p.FieldType;
-            column.Size = ParameterSize(p.FieldType);
+            column.Size = !p.Declared ? 0 : ParameterSize(p.FieldType);
             column.TypeRule = p.FieldType is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound;
             column.TypeOpen = p.FieldType is null ? "NotModelled.ParameterFieldType" : null;
+            if (!p.Declared)
+            {
+                // r-sql-1/b-name-resolution (#94: SELECT nosuch FROM L with parameter value "2"):
+                // an implicit (undeclared) bare parameter column has Size = 0, SourceTable = "", SourceField = ""
+                // (its Field.Type is resolved at open from the bound value: 0 on Null, 10 on VT_BSTR, SelectCursor:2046).
+                column.SourceTable = "";
+                column.SourceField = "";
+            }
         }
 
         /// <summary>

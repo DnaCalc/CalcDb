@@ -125,14 +125,17 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         AssertRowOrderNamed(dbPar, "SELECT JLI.id, JRI.rid FROM JLI INNER JOIN JRI ON JLI.k = JRI.k");
         AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.t = b.t");
 
-        // 3. Non-LONG equality keys on a 1-page <= 6-row table (N has 6 rows, Single/Double).
-        AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.s = b.d");
+        // 3. Unrecorded non-LONG equality keys on a 1-page <= 6-row table (Single=Double, Currency=Double, Currency=Decimal
+        //    are now recorded by r-sql-1/b-join-bound-types #26/#36 & r-fix-expr-sql/eq-decimal-bigint-groups #29; Byte=Integer stays refused).
+        AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.b = b.i");
 
-        // 4. Three-table join (R.rid varies across the 4 matching rows: 10, 11).
-        AssertRowOrderNamed(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid");
+        // 4. Multi-table join with extra WHERE (unfiltered <= 6-row single-page nested LONG equality joins are now recorded
+        //    by r-sql-13b/join-nesting-four-tables #5/#15/#65/#85/#105 and r-sql-1/b-join-nesting #26; filtered stays refused).
+        AssertRowOrderNamed(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid WHERE L.id > 0");
 
-        // 5. Non-equality ON predicate.
-        AssertRowOrderNamed(db13, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a < JB.b");
+        // 5. Unrecorded non-equality ON predicate (equal-size unindexed <= 6-row single-page non-= ON is now recorded by
+        //    r-sql-13b/join-on-predicate-forms #5..#135; indexed/unequal-size L INNER JOIN R ON L.id < R.lid stays refused).
+        AssertRowOrderNamed(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id < R.lid");
 
         // 6. Cross join where at least one table has an index (L has PK on id).
         AssertRowOrderNamed(db1, "SELECT L.id, R.rid FROM L, R");

@@ -361,8 +361,11 @@ public static class ActionParser
             return true;
         }
 
-        private string? Name(bool allowStopWord = false)
+        private string? Name(bool allowStopWord = false) => Name(allowStopWord, out _);
+
+        private string? Name(bool allowStopWord, out bool bracketed)
         {
+            bracketed = false;
             Skip();
             if (_p < s.Length && s[_p] is '[' or '`')
             {
@@ -374,6 +377,7 @@ public static class ActionParser
                 }
                 string name = s[(_p + 1)..close];
                 _p = close + 1;
+                bracketed = true;
                 return name;
             }
             string? word = PeekWord();
@@ -616,9 +620,12 @@ public static class ActionParser
                 targetCols = [];
                 do
                 {
-                    string? col = Name(allowStopWord: true);
-                    if (col is null)
+                    string? col = Name(allowStopWord: true, out bool colBracketed);
+                    if (col is null || (!colBracketed && string.Equals(col, "NOTE", StringComparison.OrdinalIgnoreCase)))
                     {
+                        // r-cplx-rebuild/create-rb-rich-{accdb,mdb} (#12..#35) &
+                        // r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (#98):
+                        // unbracketed NOTE is a Jet/ACE SQL reserved word and fails parse (3134) in INSERT column lists; [Note] is accepted.
                         failure = SqlFailure.Ace(SqlPhase.Parse, 3134, SqlMessages.InsertSyntaxError);
                         return null;
                     }
@@ -794,7 +801,7 @@ public static class ActionParser
                     action.Dispose();
                     return null;
                 }
-                string? first = Name(allowStopWord: true);
+                string? first = Name(allowStopWord: true, out bool firstBracketed);
                 if (first is null)
                 {
                     failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
@@ -814,6 +821,14 @@ public static class ActionParser
                     }
                     qualifier = first;
                     column = second;
+                }
+                else if (!firstBracketed && string.Equals(first, "NOTE", StringComparison.OrdinalIgnoreCase))
+                {
+                    // r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (#103):
+                    // unbracketed NOTE in UPDATE SET target fails parse (3144); [Note] is accepted.
+                    failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
+                    action.Dispose();
+                    return null;
                 }
                 if (!TakeSymbol('='))
                 {

@@ -261,10 +261,10 @@ public sealed class StatisticalAggregateTests
 
     /// <summary>
     /// <c>r-par-1/fold-double-large-var</c> and <c>r-par-1/fold-double-routes-var-minmax</c>:
-    /// unindexed FL, derived bare-column <c>ORDER BY</c> over FL (calls 25..55: ACE elides the inner <c>ORDER BY</c>
-    /// and scans FL in physical order), and plain FO match bit-for-bit; indexed GROUP BY (FLI) and non-elided derived
-    /// tables with <c>TOP</c> + <c>ORDER BY</c> refuse cleanly with <c>NotModelled.FeedOrderIndex</c> and
-    /// <c>NotModelled.FeedOrderDerived</c>.
+    /// unindexed FL, indexed GROUP BY (FLI, call 15: physical scan order already holds the rotated row order),
+    /// derived bare-column <c>ORDER BY</c> over FL (calls 25..55: ACE elides the inner <c>ORDER BY</c> and scans
+    /// FL in physical order), and plain FO match bit-for-bit; non-elided derived tables with <c>TOP</c> +
+    /// <c>ORDER BY</c> refuse cleanly with <c>NotModelled.FeedOrderDerived</c>.
     /// </summary>
     [Fact]
     public void Double_large_and_routes_match_and_guard_unrecorded_feed_orders()
@@ -314,7 +314,31 @@ public sealed class StatisticalAggregateTests
             AssertDoubleExact(cur, 3, 140703137003520.48);
         }
 
-        AssertOpenNotModelled(db, "SELECT g, Var(d) AS v FROM FLI GROUP BY g", "NotModelled.FeedOrderIndex");
+        // r-par-1/fold-double-large-var call 15: indexed GROUP BY (FLI) matches ACE bit-for-bit via physical page scan.
+        using (BoundSelect plan = Prepare(db, "SELECT g, Var(d) AS v, VarP(d) AS vp, StDev(d) AS sd, StDevP(d) AS sdp FROM FLI GROUP BY g"))
+        using (SelectCursor cur = OpenSnapshot(db, plan))
+        {
+            Assert.Equal(1, ReadInt32(cur, 0));
+            AssertDoubleExact(cur, 1, 1.9802206105591087E+28);
+            AssertDoubleExact(cur, 2, 1.979737276263146E+28);
+            AssertDoubleExact(cur, 3, 140720311631232.14);
+            AssertDoubleExact(cur, 4, 140703137003520.5);
+            cur.MoveNext();
+
+            Assert.Equal(2, ReadInt32(cur, 0));
+            AssertDoubleExact(cur, 1, 1.9802206105591082E+28);
+            AssertDoubleExact(cur, 2, 1.9797372762631455E+28);
+            AssertDoubleExact(cur, 3, 140720311631232.12);
+            AssertDoubleExact(cur, 4, 140703137003520.48);
+            cur.MoveNext();
+
+            Assert.Equal(3, ReadInt32(cur, 0));
+            AssertDoubleExact(cur, 1, 3.9604412211182173E+28);
+            AssertDoubleExact(cur, 2, 3.9594747884141866E+28);
+            AssertDoubleExact(cur, 3, 199008573210256.88);
+            AssertDoubleExact(cur, 4, 198984290546117.9);
+        }
+
         AssertOpenNotModelled(db, "SELECT Var(d) AS v FROM (SELECT TOP 10 d FROM FL WHERE g = 2 ORDER BY d DESC)", "NotModelled.FeedOrderDerived");
     }
 
