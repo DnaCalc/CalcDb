@@ -8,11 +8,11 @@ namespace CalcDb.Sql.Tests;
 /// <summary>
 /// Wave 97 Track 1 ACE 16 SQL &amp; Expressions parity tests (<c>W-06/W-07/R-EXPR-1/R-SQL-1/R-SQL-2/R-SQL-3/R-PAR-1/R-DDL-1</c>):
 /// <list type="bullet">
-///   <item><c>r-cplx-rebuild/create-rb-rich-{accdb,mdb}</c> (#12..#35) &amp; <c>r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion</c> (#98, #103):
+///   <item><c>r-cplx-rebuild/create-rb-rich-accdb</c>, <c>r-cplx-rebuild/create-rb-rich-mdb</c> (#12..#35, seq 33-34) &amp; <c>r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion</c> (#98):
 ///     unbracketed reserved word <c>NOTE</c> fails parse 3134 in <c>INSERT INTO</c> column lists and 3144 in <c>UPDATE SET</c>, while <c>[Note]</c> succeeds.</item>
 ///   <item><c>r-sql-13b/agg-min-max-text</c> (#5..#35) &amp; <c>r-q-expr-sql/eq-repr-order</c> (#7..#161):
-///     <c>Min</c>/<c>Max</c> preserve first-seen non-Memo spelling for ASCII case and <c>æ</c>/<c>ae</c> ligature, <c>Min</c> returns <c>" "</c> over <c>""</c> followed by <c>" "</c>,
-///     and <c>GROUP BY</c> + small (&lt;= 9 row) <c>DISTINCT</c>/<c>UNION</c> admit <c>æ</c>/<c>ae</c> first-seen spelling while larger <c>DISTINCT</c>/<c>UNION</c> (&gt;= 10 rows) and unprobed <c>Min</c>/<c>Max</c> neighbours stay refused.</item>
+///     <c>Min</c>/<c>Max</c> preserve first-seen non-Memo spelling for ASCII case and (General collation) <c>æ</c>/<c>ae</c> ligature, <c>Min</c> returns <c>" "</c> over <c>""</c> followed by <c>" "</c>,
+///     and General-collation <c>GROUP BY</c> + small <c>DISTINCT</c> (&lt;= 3 rows) / <c>UNION</c> (&lt;= 6 rows) admit <c>æ</c>/<c>ae</c> first-seen spelling while larger <c>DISTINCT</c>/<c>UNION</c> and unprobed <c>Min</c>/<c>Max</c> neighbours stay refused.</item>
 ///   <item><c>r-sql-13b/join-nesting-four-tables</c> (#5, #15, #65, #85, #105) &amp; <c>r-sql-1/b-join-nesting</c> (#26):
 ///     multi-table nested Snapshot bare-column <c>LONG</c> equality joins (&lt;= 6 rows/table, single-page, no WHERE) follow ACE's recursive outer/inner-reversed order.</item>
 ///   <item><c>r-sql-13b/join-on-predicate-forms</c> (#5..#135) &amp; <c>r-def-expr-sql/sql-join-syntax-forms</c> (#147):
@@ -53,7 +53,7 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal(3134, insFail.Number);
         Assert.Equal(SqlMessages.InsertSyntaxError, insFail.Message);
 
-        // evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (#103):
+        // evidence/r-cplx-rebuild/create-rb-rich-accdb (seq 33-34) & r-cplx-rebuild/create-rb-rich-mdb:
         // unbracketed Note in UPDATE SET fails parse 3144 before table-existence check (3078).
         ActionSyntax? upd = ActionParser.Parse("UPDATE MissingParent SET Note = 'x'", out SqlFailure? updFail);
         Assert.Null(upd);
@@ -130,7 +130,16 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.True(ActionExecutor.Execute("INSERT INTO MEdge2 VALUES (2, 'abc ')", wdb, options: 128).Succeeded);
         AssertOpenNotModelled(wdb, "SELECT Min(t) AS lo FROM MEdge2", "NotModelled.MinMaxSpelling");
 
-        // Refused RepresentativeSpelling neighbour (r-sql-1/eq-distinct-text #6 & union-types #46: >= 10 rows with ae/æ).
+        // Refused RepresentativeSpelling neighbours: > 3 rows DISTINCT and > 6 rows UNION with ae/æ stay refused.
+        Assert.True(DdlExecutor.Execute("CREATE TABLE Eq4 (id LONG, t TEXT(20))", wdb).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (1, 'ae')", wdb, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (2, 'æ')", wdb, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (3, 'AE')", wdb, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Eq4 VALUES (4, 'zz')", wdb, options: 128).Succeeded);
+        AssertOpenNotModelled(wdb, "SELECT DISTINCT t FROM Eq4", "NotModelled.RepresentativeSpelling");
+        AssertOpenNotModelled(wdb, "SELECT t FROM Eq4 UNION SELECT t FROM Eq1", "NotModelled.RepresentativeSpelling");
+
+        // Refused RepresentativeSpelling neighbour (r-sql-1/eq-distinct-text #6 & union-types #46).
         var sql1 = new SqlFixture(Sql1AccdbMainSha);
         AssertOpenNotModelled(sql1, "SELECT DISTINCT t FROM S", "NotModelled.RepresentativeSpelling");
         AssertOpenNotModelled(sql1, "SELECT name AS v FROM L UNION SELECT t FROM S", "NotModelled.RepresentativeSpelling");
@@ -172,6 +181,9 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal([1, 10, null], b26[1]);
         Assert.Equal([2, 12, null], b26[2]);
         Assert.Equal([3, null, null], b26[3]);
+
+        // Refused nested join neighbours: indexed 3-table INNER JOIN stays NotModelled.RowOrder.
+        AssertReadNotModelled(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid", "NotModelled.RowOrder");
     }
 
     // ---- Rule 4: Non-equality ON joins & exact 3075 Between / 3118 Memo excerpts -----------------------------------
@@ -223,6 +235,19 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal([1, 2], mmp25[0]);
         Assert.Equal([1, 3], mmp25[1]);
         Assert.Equal([2, 3], mmp25[2]);
+
+        // Refused neighbours: discriminating non-= INNER JOIN, non-cross-Memo comma join with PK equality,
+        // and unprobed Between / compound Memo ON excerpts keep ExcerptExact=false or NotModelled.RowOrder.
+        AssertReadNotModelled(db13b, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b", "NotModelled.RowOrder");
+        AssertReadNotModelled(db13b, "SELECT a.id, b.id FROM MMP AS a, MMP AS b WHERE a.id = b.id AND a.m IS NOT NULL", "NotModelled.RowOrder");
+        BoundSelect? numBet = BoundSelect.Prepare("SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a BETWEEN 1 AND 4", db13b, out SqlFailure? numBetFail);
+        Assert.Null(numBet);
+        Assert.NotNull(numBetFail);
+        Assert.False(numBetFail!.ExcerptExact);
+        BoundSelect? compoundMemo = BoundSelect.Prepare("SELECT a.id, b.id FROM MMP AS a INNER JOIN MMP AS b ON a.m = b.m AND a.id = b.id", db13b, out SqlFailure? compoundMemoFail);
+        Assert.Null(compoundMemo);
+        Assert.NotNull(compoundMemoFail);
+        Assert.False(compoundMemoFail!.ExcerptExact);
     }
 
     // ---- Rule 5: Cross-numeric & self-expression INNER JOINs -------------------------------------------------------
@@ -264,6 +289,10 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal(6, ReadRows(fix, "SELECT v, Count(*) AS n FROM (SELECT x AS v FROM ND UNION ALL SELECT c FROM N) GROUP BY v").Count);
         Assert.Equal(6, ReadRows(fix, "SELECT v, Count(*) AS n FROM (SELECT v FROM NB UNION ALL SELECT d FROM N) GROUP BY v").Count);
         Assert.Equal(6, ReadRows(fix, "SELECT v, Count(*) AS n FROM (SELECT d AS v FROM N UNION ALL SELECT v FROM NB) GROUP BY v").Count);
+
+        // Refused neighbours: reversed cross-numeric pair (Double=Single) and indexed bare right column in self expr INNER JOIN stay NotModelled.RowOrder.
+        AssertReadNotModelled(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.d = b.s", "NotModelled.RowOrder");
+        AssertReadNotModelled(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.id + 0 = b.id", "NotModelled.RowOrder");
     }
 
     // ---- Rule 6: Parameter metadata, Expression Field.Size, and Plain Shadowing Alias ------------------------------
@@ -328,10 +357,12 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal([2, 2], aliased[1]);   // t = ""
         Assert.Equal([13, 13], aliased[2]); // t = " abc"
 
-        // Refused AliasShadowsColumn neighbours stay refused (compound expression, forward reference, WHERE).
+        // Refused AliasShadowsColumn neighbours stay refused (compound expression, forward reference, WHERE, undeclared-param target, multi-hop chain).
         AssertBindNotModelled(db1, "SELECT id AS t, t + 1 AS x FROM S", "NotModelled.AliasShadowsColumn");
         AssertBindNotModelled(db1, "SELECT t AS x, id AS t FROM S", "NotModelled.AliasShadowsColumn");
         AssertBindNotModelled(db1, "SELECT id AS t FROM S WHERE t = 'a'", "NotModelled.AliasShadowsColumn");
+        AssertBindNotModelled(db1, "SELECT nosuch AS t, t AS x FROM S", "NotModelled.AliasShadowsColumn");
+        AssertBindNotModelled(db1, "SELECT id AS t, t AS m, m AS x FROM S", "NotModelled.AliasShadowsColumn");
     }
 
     // ---- Rule 7: Indexed GROUP BY physical scan order (FLG/FLI) ----------------------------------------------------
@@ -350,6 +381,9 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal(9007199254740992.0, Convert.ToDouble(fli[0][1]));
         Assert.Equal(9007199254745088.0, Convert.ToDouble(fli[1][1]));
         Assert.Equal(1360.0, Convert.ToDouble(fli[2][1]));
+
+        // Refused neighbour: filtered indexed GROUP BY (WHERE on indexed group key) stays NotModelled.FeedOrderIndex.
+        AssertOpenNotModelled(db, "SELECT g, Sum(d) AS s FROM FLI WHERE g >= 2 GROUP BY g", "NotModelled.FeedOrderIndex");
     }
 
     // ---- Rule 8: act-owneraccess-routes (#8..#63) ------------------------------------------------------------------
@@ -426,6 +460,18 @@ public sealed unsafe class Wave97SqlExprParityTests
         VarType.I8 => v.Int64,
         _ => v.Vt.ToString(),
     };
+
+    private static void AssertReadNotModelled(ISqlDatabase db, string sql, string expectedName)
+    {
+        using BoundSelect plan = Prepare(db, sql);
+        using SelectCursor? cursor = SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        Assert.NotNull(cursor);
+        Assert.Equal(MoveOutcome.Moved, cursor!.MoveFirst());
+        Assert.False(cursor.Read(0, out _, out SqlFailure? readFail), $"Expected {expectedName} for: {sql}");
+        Assert.NotNull(readFail);
+        Assert.Equal(expectedName, readFail!.NotModelled);
+    }
 
     private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expectedName)
     {

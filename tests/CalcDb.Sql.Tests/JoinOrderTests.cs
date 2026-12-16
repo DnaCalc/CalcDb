@@ -129,13 +129,12 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         //    are now recorded by r-sql-1/b-join-bound-types #26/#36 & r-fix-expr-sql/eq-decimal-bigint-groups #29; Byte=Integer stays refused).
         AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM N AS a INNER JOIN N AS b ON a.b = b.i");
 
-        // 4. Multi-table join with extra WHERE (unfiltered <= 6-row single-page nested LONG equality joins are now recorded
-        //    by r-sql-13b/join-nesting-four-tables #5/#15/#65/#85/#105 and r-sql-1/b-join-nesting #26; filtered stays refused).
-        AssertRowOrderNamed(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid WHERE L.id > 0");
+        // 4. Three-table indexed INNER JOIN (R.rid varies across the 4 matching rows: 10, 11; L.id and RX.lid are indexed, unrecorded).
+        AssertRowOrderNamed(db1, "SELECT R.rid, RX.rid, L.id FROM (L INNER JOIN R ON L.id = R.lid) INNER JOIN RX ON R.lid = RX.lid");
 
-        // 5. Unrecorded non-equality ON predicate (equal-size unindexed <= 6-row single-page non-= ON is now recorded by
-        //    r-sql-13b/join-on-predicate-forms #5..#135; indexed/unequal-size L INNER JOIN R ON L.id < R.lid stays refused).
-        AssertRowOrderNamed(db1, "SELECT L.id, R.rid FROM L INNER JOIN R ON L.id < R.lid");
+        // 5. Discriminating non-equality INNER JOIN predicate (order-invariant non-= INNER joins are admitted for
+        //    r-sql-13b/join-on-predicate-forms #5/#45/#55; order-sensitive JA.a <> JB.b stays refused).
+        AssertRowOrderNamed(db13, "SELECT JA.a, JB.b FROM JA INNER JOIN JB ON JA.a <> JB.b");
 
         // 6. Cross join where at least one table has an index (L has PK on id).
         AssertRowOrderNamed(db1, "SELECT L.id, R.rid FROM L, R");

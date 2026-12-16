@@ -3967,10 +3967,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && two.RightIndex is null;
             // r-fix-expr-sql/eq-decimal-bigint-groups (#29/#33: N.c = ND.x),
             // r-sql-1/b-join-bound-types (#26: N.s = N.d, #36: N.c = N.d):
-            // small (<= 6 x <= 6) single-page Snapshot unindexed INNER JOIN with no extra WHERE on cross-numeric keys
-            // uses the same outer-second / inner-reversed storage order as LONG/Text equality joins.
+            // equal-size (<= 6 x <= 6) single-page Snapshot unindexed INNER JOIN ... ON with no extra WHERE on
+            // the recorded cross-numeric pairs uses the same outer-second / inner-reversed storage order.
             bool numericCrossTypeUnindexedSnapshot = kind == ResultKind.Snapshot
+                && plan.Tree is JoinNode
                 && two.Form == TwoTableJoinForm.InnerEquality
+                && count0 == count1
                 && two.LeftIndex is null
                 && two.RightIndex is null
                 && !two.HasExtraWhere
@@ -4224,19 +4226,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
-        private static bool IsRecordedCrossNumericJoinPair(ColumnDescriptor a, ColumnDescriptor b)
+        private static bool IsRecordedCrossNumericJoinPair(ColumnDescriptor leftKey, ColumnDescriptor rightKey)
         {
-            if (a.CalculatedResultType is not null || b.CalculatedResultType is not null)
+            if (leftKey.CalculatedResultType is not null || rightKey.CalculatedResultType is not null)
             {
                 return false;
             }
-            byte ta = BoundSelect.EffectiveType(a), tb = BoundSelect.EffectiveType(b);
-            return (ta == NativeTypes.Currency && tb == NativeTypes.Numeric && b.NumericPrecision <= 28)
-                || (tb == NativeTypes.Currency && ta == NativeTypes.Numeric && a.NumericPrecision <= 28)
+            byte ta = BoundSelect.EffectiveType(leftKey), tb = BoundSelect.EffectiveType(rightKey);
+            // Recorded left -> right pairs only (r-fix-expr-sql/eq-decimal-bigint-groups #29/#33 Currency = DECIMAL(p<=28);
+            // r-sql-1/b-join-bound-types #26 Single = Double, #36 Currency = Double).
+            return (ta == NativeTypes.Currency && tb == NativeTypes.Numeric && rightKey.NumericPrecision <= 28)
                 || (ta == NativeTypes.Single && tb == NativeTypes.Double)
-                || (tb == NativeTypes.Single && ta == NativeTypes.Double)
-                || (ta == NativeTypes.Currency && tb == NativeTypes.Double)
-                || (tb == NativeTypes.Currency && ta == NativeTypes.Double);
+                || (ta == NativeTypes.Currency && tb == NativeTypes.Double);
         }
 
         private List<RowId>? ScanAll(int slot, out SqlFailure? failure)
@@ -4338,7 +4339,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         && plan.Sources[topLeftTable.Slots[0]].Subquery is null
                         && plan.Sources[topRightTable.Slots[0]].Subquery is null;
                     bool isEqualityOn = join.OnSyntax.Syntax.Root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal };
-                    bool isRecordedInnerSmallNonEq = isTopBaseTwoTableSnapshotNoWhere
+                    bool isRecordedInnerSmallNonEqCandidate = isTopBaseTwoTableSnapshotNoWhere
                         && join.Kind == JoinKind.Inner
                         && !isEqualityOn
                         && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
@@ -4347,15 +4348,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
                         && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1;
                     // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
-                    // Snapshot self INNER JOIN on an expression equality (<= 16 rows/side, <= 2 pages) runs outer=right forward, inner=left forward.
+                    // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
+                    // runs outer=right forward, inner=left forward. Indexed bare columns and reversed operands stay refused.
                     bool isRecordedInnerSelfExprEq = isTopBaseTwoTableSnapshotNoWhere
                         && join.Kind == JoinKind.Inner
-                        && isEqualityOn
                         && left.Count <= 16 && right.Count <= 16 && left.Count == right.Count
                         && string.Equals(plan.Sources[join.Left.Slots[0]].TableName, plan.Sources[join.Right.Slots[0]].TableName, StringComparison.OrdinalIgnoreCase)
-                        && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 2
-                        && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 2;
-                    bool rightPreserved = join.Kind == JoinKind.Right || isRecordedInnerSmallNonEq || isRecordedInnerSelfExprEq;
+                        && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                        && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                        && IsRecordedSelfExprEqualsUnindexedCol(join);
+                    bool rightPreserved = join.Kind == JoinKind.Right || isRecordedInnerSelfExprEq;
                     (List<RowId?[]> outer, List<RowId?[]> inner) = rightPreserved ? (right, left) : (left, right);
                     var list = new List<RowId?[]>();
                     int maxMatchesPerOuter = 0;
@@ -4397,10 +4399,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             list.Add((RowId?[])o.Clone());
                         }
                     }
-                    if (isRecordedInnerSmallNonEq || isRecordedInnerSelfExprEq)
+                    if (isRecordedInnerSelfExprEq)
                     {
-                        // r-sql-13b/join-on-predicate-forms (#5 <, #45 OR, #55 OR/IS NULL) and
                         // r-sql-1/b-join-bound-types (#16/#20 Left(a.m, 255) = b.t): outer=right forward, inner=left forward.
+                        _joinOrderIdentified = true;
+                    }
+                    else if (isRecordedInnerSmallNonEqCandidate && IsInnerJoinOrderInvariant(left, right, list))
+                    {
+                        // r-sql-13b/join-on-predicate-forms (#5 <, #45 OR, #55 OR/IS NULL): admit only when
+                        // outer=left/inner=right forward and outer=right/inner=left forward produce the exact same
+                        // row-id sequence; discriminating non-= INNER JOINs (e.g. JA.a <> JB.b) stay NotModelled.RowOrder.
                         _joinOrderIdentified = true;
                     }
                     else if (isTopBaseTwoTableSnapshotNoWhere
@@ -4466,16 +4474,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 case CrossNode cross:
                 {
                     // r-sql-13b/memo-compare-scope (#15/#25: FROM MMP AS a, MMP AS b WHERE a.m =|< b.m AND a.id < b.id):
-                    // Snapshot 2-table comma self-join (<= 16 rows/side, <= 2 pages) with a Memo WHERE predicate runs
-                    // outer=second-listed (b) forward, inner=first-listed (a) forward.
+                    // Snapshot 2-table comma self-join (<= 15 rows/side, <= 2 pages) with a cross-alias Memo =|< WHERE
+                    // predicate (and no cross-alias equality on indexed columns) runs outer=b forward, inner=a forward.
                     if (ReferenceEquals(cross, plan.Tree)
                         && kind == ResultKind.Snapshot
+                        && plan.IsMemoSelfJoinWhere
                         && cross.Items is [TableNode { Slots: [0] }, TableNode { Slots: [1] }]
                         && plan.Sources[0].Subquery is null
-                        && plan.Sources[1].Subquery is null
-                        && string.Equals(plan.Sources[0].TableName, plan.Sources[1].TableName, StringComparison.OrdinalIgnoreCase)
-                        && plan.Where is not null
-                        && plan.Where.Fields.Any(static f => BoundSelect.EffectiveType(f.Column) == NativeTypes.Memo))
+                        && plan.Sources[1].Subquery is null)
                     {
                         List<RowId>? rows0 = ScanAll(0, out failure);
                         List<RowId>? rows1 = rows0 is null ? null : ScanAll(1, out failure);
@@ -4488,7 +4494,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{rows0.Count} x {rows1.Count} candidate pairs: the cross product is bounded at {PairBudget}");
                             return null;
                         }
-                        if (rows0.Count <= 16 && rows1.Count <= 16
+                        if (rows0.Count <= 15 && rows1.Count <= 15
                             && readers[0]!.Scan.Navigator.PageCount <= 2
                             && readers[1]!.Scan.Navigator.PageCount <= 2)
                         {
@@ -4544,24 +4550,168 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         /// <summary>
-        /// Multi-table nested Snapshot bare-column LONG equality joins over small (&lt;= 6 rows/table) single-page
-        /// base tables with no WHERE (r-sql-13b/join-nesting-four-tables #5/#15/#65/#85/#105; r-sql-1/b-join-nesting #26).
+        /// Checks <c>r-sql-1/b-join-bound-types</c> (#16/#20: <c>Left(a.m, 255) = b.t</c>): non-bare expression on
+        /// slot 0 equal to a bare unindexed column on slot 1.
         /// </summary>
-        private bool IsRecordedNestedLongEqualityJoin(SourceNode node)
+        private bool IsRecordedSelfExprEqualsUnindexedCol(JoinNode join)
         {
-            switch (node)
+            if (join.OnSyntax.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left.Kind: not SyntaxKind.Name, Right: { Kind: SyntaxKind.Name } }
+                || join.On is null
+                || join.On.Fields.Count < 2)
             {
-                case TableNode t:
-                    int slot = t.Slots[0];
-                    return plan.Sources[slot].Subquery is null
-                        && readers[slot]!.Scan.Navigator.PageCount <= 1;
-                case JoinNode j:
-                    return TryNestedLongEqualityKeys(j, out _, out _)
-                        && IsRecordedNestedLongEqualityJoin(j.Left)
-                        && IsRecordedNestedLongEqualityJoin(j.Right);
-                default:
-                    return false;
+                return false;
             }
+            // In BoundExpression.Fields, operands are bound left-to-right, so the final field is Right (bare column).
+            ColumnBinding rightField = join.On.Fields[^1];
+            if (rightField.Source != 1 || plan.Sources[1].IndexLeaders.Contains(rightField.Column.PhysicalNumber))
+            {
+                return false;
+            }
+            for (int i = 0; i < join.On.Fields.Count - 1; i++)
+            {
+                if (join.On.Fields[i].Source != 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Checks whether a small non-equality INNER JOIN's matched (slot 0, slot 1) RowId sequence from
+        /// <c>(outer=left, inner=right)</c> forward is identical to <c>(outer=right, inner=left)</c> forward
+        /// (<c>r-sql-13b/join-on-predicate-forms</c> #5, #45, #55).
+        /// </summary>
+        private static bool IsInnerJoinOrderInvariant(List<RowId?[]> left, List<RowId?[]> right, List<RowId?[]> leftOuterMatches)
+        {
+            if (leftOuterMatches.Count <= 1)
+            {
+                return true;
+            }
+            var leftIndex = new Dictionary<RowId, int>(left.Count);
+            for (int i = 0; i < left.Count; i++)
+            {
+                if (left[i][0] is { } id)
+                {
+                    leftIndex[id] = i;
+                }
+            }
+            var rightIndex = new Dictionary<RowId, int>(right.Count);
+            for (int j = 0; j < right.Count; j++)
+            {
+                if (right[j][1] is { } id)
+                {
+                    rightIndex[id] = j;
+                }
+            }
+            // Matches are already ordered by (leftIdx, rightIdx) ascending. They are identical under (rightIdx, leftIdx)
+            // ascending iff rightIdx is non-decreasing across the sequence (and whenever rightIdx ties, leftIdx increases).
+            int prevR = -1, prevL = -1;
+            foreach (RowId?[] m in leftOuterMatches)
+            {
+                if (m[0] is not { } lid || m[1] is not { } rid
+                    || !leftIndex.TryGetValue(lid, out int lPos)
+                    || !rightIndex.TryGetValue(rid, out int rPos))
+                {
+                    return false;
+                }
+                if (rPos < prevR || (rPos == prevR && lPos < prevL))
+                {
+                    return false;
+                }
+                prevR = rPos;
+                prevL = lPos;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Multi-table nested Snapshot bare-column LONG equality joins over small (&lt;= 6 rows/table and &lt;= 6 intermediate
+        /// rows) single-page base tables with no WHERE:
+        /// <list type="bullet">
+        ///   <item>Left-deep unindexed <c>LEFT</c>/<c>INNER</c> chains (<c>r-sql-13b/join-nesting-four-tables</c> #5, #105),</item>
+        ///   <item>Right-nested unindexed <c>T1 LEFT (T2 LEFT T3)</c> (<c>r-sql-13b/join-nesting-four-tables</c> #15),</item>
+        ///   <item>Right-nested unindexed <c>T1 INNER (T2 RIGHT T3)</c> (<c>r-sql-13b/join-nesting-four-tables</c> #65),</item>
+        ///   <item>Balanced 2x2 unindexed <c>(T1 INNER T2) INNER (T3 INNER T4)</c> (<c>r-sql-13b/join-nesting-four-tables</c> #85),</item>
+        ///   <item>Left-deep <c>LEFT</c> chains where each inner join key is unindexed or matches at most 1 row per outer row (<c>r-sql-1/b-join-nesting</c> #26).</item>
+        /// </list>
+        /// Indexed nested <c>INNER</c> joins, multi-match indexed inner keys, unprobed nesting shapes, and
+        /// intermediate counts &gt; 6 stay refused as <c>NotModelled.RowOrder</c>.
+        /// </summary>
+        private bool IsRecordedNestedLongEqualityJoin(JoinNode root)
+        {
+            if (IsLeftDeepNestedChain(root, requireAllUnindexed: true))
+            {
+                return true;
+            }
+            if (IsLeftDeepAllLeftChain(root))
+            {
+                return true;
+            }
+            // Right-nested unindexed T1 LEFT (T2 LEFT T3) (join-nesting-four-tables #15)
+            // or T1 INNER (T2 RIGHT T3) (join-nesting-four-tables #65).
+            if (root is { Left: TableNode rt1, Right: JoinNode { Left: TableNode rt2, Right: TableNode rt3 } rInner }
+                && ((root.Kind == JoinKind.Left && rInner.Kind == JoinKind.Left)
+                    || (root.Kind == JoinKind.Inner && rInner.Kind == JoinKind.Right))
+                && TryNestedLongEqualityKeys(root, out _, out _)
+                && TryNestedLongEqualityKeys(rInner, out _, out _)
+                && IsRecordedNestedLeaf(rt1, requireUnindexed: true)
+                && IsRecordedNestedLeaf(rt2, requireUnindexed: true)
+                && IsRecordedNestedLeaf(rt3, requireUnindexed: true))
+            {
+                return true;
+            }
+            // Balanced 2x2 unindexed all-INNER: (T1 INNER JOIN T2) INNER JOIN (T3 INNER JOIN T4) (join-nesting-four-tables #85).
+            if (root is { Kind: JoinKind.Inner, Left: JoinNode { Kind: JoinKind.Inner, Left: TableNode t1, Right: TableNode t2 } jl, Right: JoinNode { Kind: JoinKind.Inner, Left: TableNode t3, Right: TableNode t4 } jr }
+                && TryNestedLongEqualityKeys(root, out _, out _)
+                && TryNestedLongEqualityKeys(jl, out _, out _)
+                && TryNestedLongEqualityKeys(jr, out _, out _)
+                && IsRecordedNestedLeaf(t1, requireUnindexed: true)
+                && IsRecordedNestedLeaf(t2, requireUnindexed: true)
+                && IsRecordedNestedLeaf(t3, requireUnindexed: true)
+                && IsRecordedNestedLeaf(t4, requireUnindexed: true))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private bool IsRecordedNestedLeaf(TableNode t, bool requireUnindexed)
+        {
+            int slot = t.Slots[0];
+            return plan.Sources[slot].Subquery is null
+                && readers[slot]!.Scan.Navigator.PageCount <= 1
+                && (!requireUnindexed || plan.Sources[slot].Table.PhysicalIndexes.Count == 0);
+        }
+
+        private bool IsLeftDeepNestedChain(SourceNode node, bool requireAllUnindexed)
+        {
+            if (node is TableNode leaf)
+            {
+                return IsRecordedNestedLeaf(leaf, requireAllUnindexed);
+            }
+            if (node is not JoinNode j || j.Right is not TableNode rightLeaf || j.Kind is not (JoinKind.Inner or JoinKind.Left))
+            {
+                return false;
+            }
+            return TryNestedLongEqualityKeys(j, out _, out _)
+                && IsRecordedNestedLeaf(rightLeaf, requireAllUnindexed)
+                && IsLeftDeepNestedChain(j.Left, requireAllUnindexed);
+        }
+
+        private bool IsLeftDeepAllLeftChain(SourceNode node)
+        {
+            if (node is TableNode leaf)
+            {
+                return IsRecordedNestedLeaf(leaf, requireUnindexed: false);
+            }
+            if (node is not JoinNode j || j.Kind != JoinKind.Left || j.Right is not TableNode rightLeaf)
+            {
+                return false;
+            }
+            return TryNestedLongEqualityKeys(j, out _, out _)
+                && IsRecordedNestedLeaf(rightLeaf, requireUnindexed: false)
+                && IsLeftDeepAllLeftChain(j.Left);
         }
 
         private static bool TryNestedLongEqualityKeys(JoinNode join, out ColumnBinding leftKey, out ColumnBinding rightKey)
@@ -4627,7 +4777,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return false;
             }
-            if ((long)left!.Count * right!.Count > PairBudget)
+            if (left!.Count > 6 || right!.Count > 6)
+            {
+                return false;
+            }
+            if ((long)left.Count * right.Count > PairBudget)
             {
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{left.Count} x {right.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
                 return false;
@@ -4640,59 +4794,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             };
             SourceNode innerNode = rightOuter ? join.Left : join.Right;
             ColumnBinding innerKey = rightOuter ? leftKey : rightKey;
+            bool innerKeyIndexed = innerNode is TableNode innerLeaf
+                && plan.Sources[innerLeaf.Slots[0]].IndexLeaders.Contains(innerKey.Column.PhysicalNumber);
             List<RowId?[]> outer = rightOuter ? right : left;
             List<RowId?[]> inner = rightOuter ? left : right;
-
-            if (innerNode is TableNode innerTable && inner.Count > 1)
-            {
-                int innerSlot = innerTable.Slots[0];
-                TableDefinition tbl = plan.Sources[innerSlot].Table;
-                PhysicalIndex? matchIdx = null;
-                bool ambiguous = false;
-                foreach (PhysicalIndex pi in tbl.PhysicalIndexes)
-                {
-                    if (pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == innerKey.Column.PhysicalNumber)
-                    {
-                        if (matchIdx is not null)
-                        {
-                            ambiguous = true;
-                            break;
-                        }
-                        matchIdx = pi;
-                    }
-                }
-                if (matchIdx is not null)
-                {
-                    if (ambiguous || !matchIdx.Columns[0].Ascending)
-                    {
-                        return false;
-                    }
-                    if (!WalkIndexRows(innerSlot, matchIdx, inner.Count, out List<RowId>? idxRows, out failure) || idxRows is null)
-                    {
-                        return false;
-                    }
-                    inner = new List<RowId?[]>(idxRows.Count);
-                    foreach (RowId r in idxRows)
-                    {
-                        var t = new RowId?[width];
-                        t[innerSlot] = r;
-                        inner.Add(t);
-                    }
-                }
-                else
-                {
-                    inner.Reverse();
-                }
-            }
-            else
-            {
-                inner.Reverse();
-            }
+            inner.Reverse();
 
             var result = new List<RowId?[]>();
             foreach (RowId?[] o in outer)
             {
-                bool matched = false;
+                int matchCount = 0;
                 foreach (RowId?[] i in inner)
                 {
                     var t = new RowId?[width];
@@ -4709,11 +4820,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     if (test == RowTest.Match)
                     {
-                        matched = true;
+                        matchCount++;
+                        if (innerKeyIndexed && matchCount > 1)
+                        {
+                            // Indexed inner join key with >1 matches per outer row is unprobed; fall back to NotModelled.RowOrder.
+                            return false;
+                        }
                         result.Add(t);
                     }
                 }
-                if (!matched && join.Kind != JoinKind.Inner)
+                if (matchCount == 0 && join.Kind != JoinKind.Inner)
                 {
                     result.Add((RowId?[])o.Clone());
                 }
@@ -5111,9 +5227,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 if (kept.Count > 0 && CompareTuple(_slots, kept[^1] * width, row * width, width, out _) == 0)
                 {
                     // r-sql-13b/union-dedup-cross-type #85 ('a' UNION 'A' -> 'a'), #95 ('a' UNION 'a ' -> 'a'),
-                    // r-q-expr-sql/eq-repr-order (#51/#106/#161: <= 6 rows UNION with ae/æ keeps first row):
-                    // keep >= 10 rows ae/æ distinct UNION refused (r-sql-1/union-types #46/#56 returns 'æ' on >= 19 rows).
-                    if (!SameTupleOrAdmittedSpelling(_slots, kept[^1] * width, row * width, width, observable: null, plan.ColumnList, allowAeLigature: rows.Count <= 9))
+                    // r-q-expr-sql/eq-repr-order (#51/#106/#161: General collation <= 6 rows UNION with ae/æ keeps first row):
+                    // keep > 6 rows ae/æ distinct UNION refused (r-sql-1/union-types #46/#56 returns 'æ' on 19 rows).
+                    if (!SameTupleOrAdmittedSpelling(_slots, kept[^1] * width, row * width, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 6))
                     {
                         failure = Spelling();
                         return rows;
@@ -5136,7 +5252,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 GetSpillBudget(),
                 executionOptions!.TempStore,
                 executionOptions,
-                duplicateValidator: (rep, cur) => SameTupleOrAdmittedSpellingVariants(rep, cur, width, observable: null, plan.ColumnList, allowAeLigature: rows.Count <= 9) ? null : Spelling(),
+                duplicateValidator: (rep, cur) => SameTupleOrAdmittedSpellingVariants(rep, cur, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 6) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var keyRow = new NativeVariant[width];
@@ -6731,7 +6847,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         kept.Insert(lo, r);
                     }
-                    else if (!SameTupleOrAdmittedSpelling(values, start, kept[(lo + hi) / 2] * n, n, observableColumns, plan.ColumnList, allowAeLigature: roots.Count <= 9))
+                    else if (!SameTupleOrAdmittedSpelling(values, start, kept[(lo + hi) / 2] * n, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 3))
                     {
                         failure = Spelling();
                         return null;
@@ -6758,7 +6874,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 executionOptions!.TempStore,
                 executionOptions,
                 duplicateValidator: (rep, cur) =>
-                    SameTupleOrAdmittedSpellingVariants(rep, cur, n, observableColumns, plan.ColumnList, allowAeLigature: roots.Count <= 9) ? null : Spelling(),
+                    SameTupleOrAdmittedSpellingVariants(rep, cur, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 3) ? null : Spelling(),
                 cancellation: cancellationToken);
 
             var tuple = new NativeVariant[n];
@@ -6950,18 +7066,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return ia == a.Length && ib == b.Length;
         }
 
+        private bool IsGeneralCollation() => Collation is DatabaseCollation { Order: { Reserved: 0, Identifier: 1033 } };
+
         /// <summary>
         /// Non-Memo BSTR spelling equivalence for <c>Min</c>/<c>Max</c> first-row preservation
-        /// (r-sql-13b/agg-min-max-text #5/#15/#25/#35 ASCII case; r-q-expr-sql/eq-repr-order #29/#84/#139 æ/ae ligature):
-        /// admits only ASCII case and <c>æ</c>/<c>ae</c> (<c>Æ</c>/<c>AE</c>) without trailing-space trimming.
+        /// (r-sql-13b/agg-min-max-text #5/#15/#25/#35 ASCII case; r-q-expr-sql/eq-repr-order #29/#84/#139 æ/ae ligature
+        /// on General collation): admits ASCII case and (under General collation) <c>æ</c>/<c>ae</c> (<c>Æ</c>/<c>AE</c>)
+        /// without trailing-space trimming.
         /// </summary>
-        private static bool EqualsMinMaxFirstRowSpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+        private static bool EqualsMinMaxFirstRowSpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b, bool allowAeLigature)
         {
             int ia = 0, ib = 0;
             while (ia < a.Length && ib < b.Length)
             {
                 char ca = a[ia], cb = b[ib];
-                if (ca is '\u00E6' or '\u00C6')
+                if (allowAeLigature && ca is '\u00E6' or '\u00C6')
                 {
                     if (cb is '\u00E6' or '\u00C6')
                     {
@@ -6977,7 +7096,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     return false;
                 }
-                if (cb is '\u00E6' or '\u00C6')
+                if (allowAeLigature && cb is '\u00E6' or '\u00C6')
                 {
                     if (ia + 1 < a.Length && ToAsciiLower(ca) == 'a' && ToAsciiLower(a[ia + 1]) == 'e')
                     {
@@ -7069,10 +7188,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
             // r-q-expr-sql/fold-scan-FLG (#7/#40), fold-scan-FLI (#7/#40), r-par-1/fold-double-large-groups,
-            // fold-double-large-var (#15), order-groupby-output-order, -mdb: GROUP BY over a single base table
-            // scans in physical page order even when the GROUP BY key is indexed (FLI's rotated row order is
-            // already in its physical data pages). Only join/derived ORDER BY feeds remain guarded via FeedOrderOpen.
-            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: false, rowCount: roots.Count) is { } feedOpen)
+            // fold-double-large-var (#15), order-groupby-output-order, -mdb: unfiltered Snapshot GROUP BY over a
+            // single base table scans in physical page order even when the GROUP BY key is indexed (FLI's rotated
+            // row order is already in its physical data pages). Filtered (WHERE) or non-Snapshot indexed GROUP BY
+            // stays guarded via NotModelled.FeedOrderIndex.
+            bool checkIndexedGroupKeys = plan.Where is not null || kind != ResultKind.Snapshot;
+            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: checkIndexedGroupKeys, rowCount: roots.Count) is { } feedOpen)
             {
                 failure = feedOpen;
                 return null;
@@ -7178,8 +7299,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 bool isMemo = plan.KeyMemoPrefix[k]
                                     || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
                                 // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16):
-                                // GROUP BY on non-Memo Text keeps first-seen spelling including æ/ae ligature.
-                                if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, allowAeLigature: true))
+                                // GROUP BY on non-Memo Text under General collation keeps first-seen spelling including æ/ae ligature.
+                                if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, allowAeLigature: IsGeneralCollation()))
                                 {
                                     ClearProbe(probe, keys);
                                     failure = Spelling();
@@ -7334,7 +7455,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     bool isMemo = plan.KeyMemoPrefix[k]
                         || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                    if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo, allowAeLigature: true))
+                    if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo, allowAeLigature: IsGeneralCollation()))
                     {
                         ClearProbe(probe, keys);
                         failure = Spelling();
@@ -8768,7 +8889,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 Replace(ref s.Value, v);
                                 break;
                             }
-                            if (EqualsMinMaxFirstRowSpelling(sv, vv))
+                            if (EqualsMinMaxFirstRowSpelling(sv, vv, allowAeLigature: IsGeneralCollation()))
                             {
                                 // r-sql-13b/agg-min-max-text (#5/#15/#25/#35: 'a'/'A', 'b'/'B') and
                                 // r-q-expr-sql/eq-repr-order (#29/#84/#139: 'ae'/'æ'/'AE'):

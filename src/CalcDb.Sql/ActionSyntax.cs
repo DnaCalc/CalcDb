@@ -623,7 +623,7 @@ public static class ActionParser
                     string? col = Name(allowStopWord: true, out bool colBracketed);
                     if (col is null || (!colBracketed && string.Equals(col, "NOTE", StringComparison.OrdinalIgnoreCase)))
                     {
-                        // r-cplx-rebuild/create-rb-rich-{accdb,mdb} (#12..#35) &
+                        // r-cplx-rebuild/create-rb-rich-accdb, r-cplx-rebuild/create-rb-rich-mdb (#12..#35) &
                         // r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (#98):
                         // unbracketed NOTE is a Jet/ACE SQL reserved word and fails parse (3134) in INSERT column lists; [Note] is accepted.
                         failure = SqlFailure.Ace(SqlPhase.Parse, 3134, SqlMessages.InsertSyntaxError);
@@ -824,7 +824,7 @@ public static class ActionParser
                 }
                 else if (!firstBracketed && string.Equals(first, "NOTE", StringComparison.OrdinalIgnoreCase))
                 {
-                    // r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (#103):
+                    // r-cplx-rebuild/create-rb-rich-accdb (seq 33-34), r-cplx-rebuild/create-rb-rich-mdb:
                     // unbracketed NOTE in UPDATE SET target fails parse (3144); [Note] is accepted.
                     failure = SqlFailure.Ace(SqlPhase.Parse, 3144, SqlMessages.UpdateSyntaxError);
                     action.Dispose();

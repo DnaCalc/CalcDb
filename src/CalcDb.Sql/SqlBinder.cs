@@ -1209,6 +1209,15 @@ public sealed class BoundSelect : IDisposable
     /// <summary>Whether the statement carried trailing <c>WITH OWNERACCESS OPTION</c>.</summary>
     internal bool WithOwnerAccess => _syntax.WithOwnerAccess;
 
+    /// <summary>
+    /// Whether this 2-table self-comma-join has a recorded Memo cross-alias WHERE predicate
+    /// (<c>a.m = b.m</c> or <c>a.m &lt; b.m</c> optionally conjoined with <c>a.col &lt; b.col</c>,
+    /// <c>r-sql-13b/memo-compare-scope</c> #15/#25).
+    /// </summary>
+    internal bool IsMemoSelfJoinWhere { get; private set; }
+
+    internal void SetMemoSelfJoinWhere() => IsMemoSelfJoinWhere = true;
+
     /// <summary>Parse and bind a statement.</summary>
     public static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false, ExpressionHostContext? hostContext = null) =>
         Prepare(sql, database, out failure, ansi92Like, hostContext, bindContext: null);
@@ -2624,6 +2633,7 @@ public sealed class BoundSelect : IDisposable
         private SqlFailure? Aliases(bool grouped)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var shadowedAliasesSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int itemIdx = 0; itemIdx < syntax.Items.Count; itemIdx++)
             {
                 SelectItem item = syntax.Items[itemIdx];
@@ -2643,12 +2653,22 @@ public sealed class BoundSelect : IDisposable
                 {
                     return SqlFailure.Ace(SqlPhase.Bind, 3062, $"Duplicate output alias '{alias}'.");
                 }
-                // r-sql-1/order-nulls-text (#66: SELECT id AS t, t AS x FROM S ORDER BY t): in a plain (non-grouped,
-                // non-MakeTable, non-INSERT-SELECT) query, a later bare aliased SELECT item referencing an earlier
-                // bare-column shadowing alias resolves to the earlier alias (x binds to S.id while ORDER BY t still
-                // binds to S.t); compound expressions, unaliased items, forward refs, WHERE/GROUP BY/HAVING stay refused.
+                // r-sql-1/order-nulls-text (#66: SELECT id AS t, t AS x FROM S ORDER BY t): in a plain single-table
+                // non-DISTINCT (non-grouped, non-MakeTable, non-INSERT-SELECT) query, a later bare aliased SELECT item
+                // referencing an earlier bare-column (non-parameter, non-chained) shadowing alias resolves to that
+                // earlier column (x binds to S.id while ORDER BY t still binds to S.t); undeclared-parameter targets,
+                // multi-hop chains, compound expressions, unaliased items, forward refs, WHERE/GROUP BY/HAVING stay refused.
                 bool plainBareAlias = !grouped && !allowDuplicateOutputNames && !allowRepeatedSingleSourceColumn
-                    && item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name };
+                    && syntax.Predicate != SelectPredicate.Distinct
+                    && bound.SourceList.Count == 1
+                    && item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } srcName }
+                    && _scope.Slot(srcName) is not null
+                    && !_scope.IsDeclaredParameter(srcName)
+                    && !shadowedAliasesSeen.Contains(srcName);
+                if (_scope.Slot(alias) is not null)
+                {
+                    shadowedAliasesSeen.Add(alias);
+                }
                 if (_scope.Slot(alias) is not null && AllExpressions().Any(f => !ReferenceEquals(f, item.Expression)
                     && !syntax.OrderBy.Any(o => ReferenceEquals(o.Expression, f))
                     && !(allowDuplicateOutputNames && syntax.Items.Any(other => ReferenceEquals(other.Expression, f) && other.Alias is null && other.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } bare } && string.Equals(bare, alias, StringComparison.OrdinalIgnoreCase)))
@@ -3182,10 +3202,61 @@ public sealed class BoundSelect : IDisposable
                 AnalyzeWhere(syntax.Where, out bool touchesBoth, out bool touchesIndexed);
                 if (touchesBoth)
                 {
+                    if (syntax.Where is { } memoWhere
+                        && bound.SourceList[0].Subquery is null
+                        && bound.SourceList[1].Subquery is null
+                        && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
+                        && IsRecordedMemoSelfJoinWhere(memoWhere.Syntax.Root!))
+                    {
+                        bound.SetMemoSelfJoinWhere();
+                    }
                     return;
                 }
                 bound.SetTwoTable(new TwoTableJoin(TwoTableJoinForm.Cross, null, null, null, null, false, false, touchesIndexed, HasExtraWhere: syntax.Where is not null, IsCommaJoin: true));
             }
+        }
+
+        private bool IsRecordedMemoSelfJoinWhere(SyntaxNode root)
+        {
+            var conjuncts = new List<SyntaxNode>();
+            CollectAndConjuncts(root, conjuncts);
+            bool hasCrossMemo = false;
+            foreach (SyntaxNode c in conjuncts)
+            {
+                if (c is not { Kind: SyntaxKind.Binary, Left: { Kind: SyntaxKind.Name, Text: { } lt }, Right: { Kind: SyntaxKind.Name, Text: { } rt } })
+                {
+                    return false;
+                }
+                if (_scope.Resolve(lt, out _) is not { } lb || _scope.Resolve(rt, out _) is not { } rb || lb.Source == rb.Source)
+                {
+                    return false;
+                }
+                bool bothMemo = EffectiveType(lb.Column) == NativeTypes.Memo && EffectiveType(rb.Column) == NativeTypes.Memo;
+                if (bothMemo && c.Operation is ScalarOperation.Equal or ScalarOperation.Less)
+                {
+                    hasCrossMemo = true;
+                }
+                else if (!bothMemo && c.Operation == ScalarOperation.Less)
+                {
+                    // Matches a.id < b.id in r-sql-13b/memo-compare-scope (#15/#25); no cross-alias equality on indexed columns.
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return hasCrossMemo;
+        }
+
+        private static void CollectAndConjuncts(SyntaxNode node, List<SyntaxNode> conjuncts)
+        {
+            if (node is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And, Left: { } l, Right: { } r })
+            {
+                CollectAndConjuncts(l, conjuncts);
+                CollectAndConjuncts(r, conjuncts);
+                return;
+            }
+            conjuncts.Add(node);
         }
 
         /// <summary>
@@ -3807,6 +3878,16 @@ public sealed class BoundSelect : IDisposable
         private bool TryFormatOnBetweenExcerpt(Fragment onSyntax, SyntaxNode between, out string excerpt)
         {
             excerpt = "";
+            // r-sql-13b/join-on-predicate-forms (#125: JA.a BETWEEN JB.b AND 4 -> 'JA.a BETWEEN JB.'),
+            // r-def-expr-sql/sql-join-syntax-forms (#147: Dm.ID BETWEEN One.ID AND 3 -> 'Dm.ID BETWEEN One.I'):
+            // only mark ExcerptExact=true for unparenthesized ON with a qualified Table.Col lower bound.
+            string rawOn = onSyntax.Text(syntax.Source).TrimStart();
+            if (rawOn.StartsWith('(')
+                || between.Items[0] is not { Kind: SyntaxKind.Name, Text: { Length: >= 3 } lowText }
+                || !lowText.Contains('.'))
+            {
+                return false;
+            }
             string src = syntax.Source;
             int lowPos = between.Offset;
             int highPos = between.Items[1].Offset;
@@ -3846,9 +3927,15 @@ public sealed class BoundSelect : IDisposable
                     if (n.Operation == ScalarOperation.Equal && a is not null && EffectiveType(a) == NativeTypes.Memo && b is not null && EffectiveType(b) == NativeTypes.Memo)
                     {
                         // r-sql-13b/memo-compare-scope (#5/#6), r-sql-1/b-join-bound-types (#6/#7):
-                        // "Cannot join on Memo, OLE, or Hyperlink Object (a.m=b.m)."
+                        // "Cannot join on Memo, OLE, or Hyperlink Object (a.m=b.m)." for top-level unbracketed ON a.m = b.m.
                         string quote = $"{n.Left!.Text}={n.Right!.Text}";
-                        return new SqlFailure(SqlPhase.Bind, 3118, $"Cannot join on Memo, OLE, or Hyperlink Object ({quote}).") { ExcerptExact = true, Quote = "Hyperlink Object (" };
+                        bool exact = ReferenceEquals(n, on)
+                            && n.Left is { Kind: SyntaxKind.Name, Offset: >= 0 } ln
+                            && n.Right is { Kind: SyntaxKind.Name, Offset: >= 0 } rn
+                            && ln.Offset < syntax.Source.Length && syntax.Source[ln.Offset] != '['
+                            && rn.Offset < syntax.Source.Length && syntax.Source[rn.Offset] != '['
+                            && !syntax.Source[ln.Offset..Math.Min(syntax.Source.Length, rn.Offset + (rn.Text?.Length ?? 0))].Contains('[');
+                        return new SqlFailure(SqlPhase.Bind, 3118, $"Cannot join on Memo, OLE, or Hyperlink Object ({quote}).") { ExcerptExact = exact, Quote = "Hyperlink Object (" };
                     }
                     return Open("NotModelled.LongValueJoin", "an ON comparison over a Memo, OLE or Binary field other than Memo = Memo");
                 }
@@ -3965,6 +4052,7 @@ public sealed class BoundSelect : IDisposable
             // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 208-215):
             // a SELECT expression may reference an earlier sibling SELECT alias when unshadowed by source columns.
             var priorAliases = new Dictionary<string, SyntaxNode>(StringComparer.OrdinalIgnoreCase);
+            var shadowedExpandedAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (SelectItem item in syntax.Items)
             {
                 if (item.Star)
@@ -3977,16 +4065,23 @@ public sealed class BoundSelect : IDisposable
                 }
                 SyntaxNode rawRoot = item.Expression!.Syntax.Root!;
                 SyntaxNode effectiveRoot;
+                bool expandedFromShadowedAlias = false;
                 if (!allowDuplicateOutputNames
                     && !allowRepeatedSingleSourceColumn
+                    && syntax.Predicate != SelectPredicate.Distinct
+                    && bound.SourceList.Count == 1
                     && item.Alias is not null
                     && rawRoot is { Kind: SyntaxKind.Name, Text: { } bareAliasRef }
+                    && !shadowedExpandedAliases.Contains(bareAliasRef)
                     && priorAliases.TryGetValue(bareAliasRef, out SyntaxNode? shadowedTarget)
-                    && shadowedTarget.Kind == SyntaxKind.Name
-                    && !_scope.IsDeclaredParameter(bareAliasRef))
+                    && shadowedTarget is { Kind: SyntaxKind.Name, Text: { } targetColName }
+                    && _scope.Slot(targetColName) is not null
+                    && !_scope.IsDeclaredParameter(bareAliasRef)
+                    && !_scope.IsDeclaredParameter(targetColName))
                 {
                     // r-sql-1/order-nulls-text (#66): SELECT id AS t, t AS x FROM S ORDER BY t binds x to S.id.
                     effectiveRoot = shadowedTarget;
+                    expandedFromShadowedAlias = _scope.Slot(bareAliasRef) is not null;
                 }
                 else
                 {
@@ -4087,6 +4182,10 @@ public sealed class BoundSelect : IDisposable
                 if (item.Alias is { } itemAlias)
                 {
                     priorAliases[itemAlias] = effectiveRoot;
+                    if (expandedFromShadowedAlias)
+                    {
+                        shadowedExpandedAliases.Add(itemAlias);
+                    }
                 }
             }
             foreach (OrderItem o in syntax.OrderBy)
