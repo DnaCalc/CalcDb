@@ -20,10 +20,12 @@ persistent check worktree and gave code writers worktrees of their own.
    gives the writer every test file that asserts it, in whichever project (2026-11-25: nnnh, owning Sql and
    Expressions, met a stale refusal assertion in CalcDb.Com.Tests and left it, as the file was not its own).
 3. **Write.** A code writer in a writer slot (`CalcDb-w1`, `CalcDb-w2`; AGENTS.md, Repository), a prober in the persistent
-   prober worktree (`CalcDb-probe`), each on a branch `alta/<name>`. The child checks itself with
-   `pwsh tools/landing-check.ps1 -Name <topic>-self -InPlace -Solution CalcDb.<Area>.slnf` (with `-Filter` while it
-   fixes its own new tests) until it passes, commits on its branch, and returns the report below to its parent (or
-   posts `@coordinator` on the swarm board when in `/swarm`).
+   prober worktree (`CalcDb-probe`), each on a branch `alta/<name>`. Prefer `roslyn_edit_transaction` for C# edits and
+   verify pre-Gate-4 and post-Gate-4 with `roslyn_diag_snapshot` + targeted `dotnet test <Area>.Tests` (`~15–30 s`,
+   avoiding redundant full `landing-check.ps1 -InPlace` runs when the organizer will immediately run
+   `landing-check.ps1 -Land`; use `-InPlace -Fast -Solution CalcDb.<Area>.slnf` only for standalone checks without
+   immediate `-Land`), commit on its branch, and return the report below to its parent (or post `@coordinator` on the
+   swarm board when in `/swarm`).
 4. **Review.** Every rule against a record that shows the very case it names, every new refusal against the records of
    the case it refuses (a refused recorded case is a regression), and every changed test assertion against its record,
    in a session other than the writer's. Per **The Plan §4.1**, a deep-lane (`Model: "inherit"`, Neon High) writer

@@ -627,6 +627,8 @@ try {
         # Build everything needed in one dotnet build call (x38g). The tests run with --no-build: any selected test
         # project outside an area filter, plus the runner and worker when -Questions or -Snapshot is used, is folded
         # into a single temporary solution filter instead of running N separate dotnet build invocations.
+        # Under -Fast (default CalcDb.slnx, no -Snapshot/-Questions/-PublishNative), also scope the build to the
+        # transitive closure of changed + tested projects instead of building all 26 projects in CalcDb.slnx.
         $buildTarget = $Solution
         $buildLabel = $Solution
         $tempSlnf = $null
@@ -652,26 +654,49 @@ try {
                 $buildTarget = $tempSlnf
                 $buildLabel = "$Solution + $($extra.Count) extra"
             }
-        }
-
-        # Skip NuGet restore only when every project in the build set already has an up-to-date project.assets.json.
-        $canSkipRestore = $true
-        $globalConfigMax = [DateTime]::MinValue
-        foreach ($cfg in @('Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', 'global.json', 'NuGet.config')) {
-            $cfgPath = Join-Path $work $cfg
-            if (Test-Path $cfgPath) {
-                $t = (Get-Item $cfgPath).LastWriteTimeUtc
-                if ($t -gt $globalConfigMax) { $globalConfigMax = $t }
+        } elseif ($Fast -and -not $everything -and -not $Snapshot -and -not $Questions.Count -and -not $PublishNative -and ($changedProjects.Count -gt 0 -or $Tests.Count -gt 0)) {
+            $neededSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $roots = @($changedProjects) + @($Tests | ForEach-Object { "CalcDb.$_.Tests" })
+            foreach ($rootName in ($roots | Sort-Object -Unique)) {
+                if ($projects[$rootName]) {
+                    foreach ($c in (Closure $rootName)) { if ($projects[$c]) { [void] $neededSet.Add($projects[$c].Proj) } }
+                }
+            }
+            if ($neededSet.Count -gt 0 -and $neededSet.Count -lt $buildProjectPaths.Count) {
+                $buildProjectPaths = @($neededSet | Sort-Object)
+                $tempSlnf = Join-Path $env:TEMP "calcdb-build-$PID.slnf"
+                @{ solution = @{ path = (Join-Path $work "CalcDb.slnx"); projects = $buildProjectPaths } } |
+                    ConvertTo-Json -Depth 4 | Set-Content $tempSlnf -Encoding utf8
+                $buildTarget = $tempSlnf
+                $buildLabel = "fast ($($buildProjectPaths.Count) projects)"
             }
         }
+
+        # Skip NuGet restore when every project in the build set already has project.assets.json and its
+        # content-hashed restore stamp (global build files + .csproj) matches the last successful restore in this worktree.
+        # (NuGet does not rewrite project.nuget.cache on no-op restores, so mtime checks against Directory.Build.props drift.)
+        $workKeyBytes = [Text.Encoding]::UTF8.GetBytes(([IO.Path]::GetFullPath($work).TrimEnd('\').ToLowerInvariant()))
+        $workKeyHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($workKeyBytes)).Substring(0, 16)
+        $restoreStampDir = Join-Path $env:LOCALAPPDATA "CalcDb\restore-stamps\$workKeyHash"
+        $globalHashParts = foreach ($cfg in @('Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', 'global.json', 'NuGet.config')) {
+            $cfgPath = Join-Path $work $cfg
+            if (Test-Path $cfgPath) { "$cfg=$((Get-FileHash $cfgPath -Algorithm SHA256).Hash)" }
+        }
+        $globalRestoreFingerprint = ($globalHashParts -join "`n")
+        $projectRestoreHashes = @{}
+        $canSkipRestore = $true
         foreach ($proj in $buildProjectPaths) {
             $projFull = Join-Path $work $proj
-            $objDir = Join-Path (Split-Path $projFull) "obj"
-            $assets = Join-Path $objDir "project.assets.json"
-            if (-not (Test-Path $assets)) { $canSkipRestore = $false; break }
-            $stampFile = Join-Path $objDir "project.nuget.cache"
-            $stampTime = if (Test-Path $stampFile) { (Get-Item $stampFile).LastWriteTimeUtc } else { (Get-Item $assets).LastWriteTimeUtc }
-            if ($stampTime -lt $globalConfigMax -or $stampTime -lt (Get-Item $projFull).LastWriteTimeUtc) { $canSkipRestore = $false; break }
+            $projHash = if (Test-Path $projFull) { (Get-FileHash $projFull -Algorithm SHA256).Hash } else { "missing" }
+            $keyText = "$globalRestoreFingerprint`n$proj=$projHash"
+            $keySha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($keyText)))
+            $projLeaf = [IO.Path]::GetFileNameWithoutExtension($proj)
+            $projectRestoreHashes[$projLeaf] = $keySha
+            $assets = Join-Path (Split-Path $projFull) "obj\project.assets.json"
+            $stampPath = Join-Path $restoreStampDir "$projLeaf.sha256"
+            if (-not (Test-Path $assets) -or -not (Test-Path $stampPath) -or ((Get-Content $stampPath -Raw).Trim() -ne $keySha)) {
+                $canSkipRestore = $false
+            }
         }
         $msbuildArgs = @("-m:$MaxCpuCount", "-nr:false")
         # @(...) around the if: PowerShell unwraps a one-element array returned by an if, and splatting the bare string
@@ -694,6 +719,12 @@ try {
                 if ($Finish) { Step "finish skipped: build failed; baseline and worktree left to the organizer" }
                 Write-PhaseTelemetry $candidate $failed $Tests
                 exit $failed
+            }
+            if (-not $canSkipRestore) {
+                New-Item -ItemType Directory -Force $restoreStampDir | Out-Null
+                foreach ($kv in $projectRestoreHashes.GetEnumerator()) {
+                    Set-Content (Join-Path $restoreStampDir "$($kv.Key).sha256") $kv.Value -NoNewline
+                }
             }
             Step "built $buildLabel$(if ($canSkipRestore) { ' (no-restore)' } else { '' })"
 
