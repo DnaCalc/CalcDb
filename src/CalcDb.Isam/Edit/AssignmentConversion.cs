@@ -263,18 +263,34 @@ public static unsafe class AssignmentConversion
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
+        (int Lower, int Count)[] shape;
+        try
+        {
+            shape = SafeArrays.Shape(incoming.Pointer);
+        }
+        catch (Exception ex) when (ex is OverflowException or AutomationServiceException { HResult: DispOverflow })
+        {
+            // BUG-CRB-034 (II-07 §14, R-FMT-2): cElements > int.MaxValue overflowed SafeArrayGetUBound (DISP_E_OVERFLOW)
+            // or signed bound arithmetic (OverflowException).
+            return new ConversionResult(default, new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Field));
+        }
         if (shape.Length != 1)
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        if (shape[0].Count == 0)
+        uint count = unchecked((uint)shape[0].Count);
+        if (count == 0)
         {
             return allowEmptyLongBinary
                 ? new ConversionResult(new NativeValue(NativeKind.LongBinary) { Bytes = [] })
                 : new ConversionResult(NativeValue.Null);
         }
-        byte[] bytes = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), shape[0].Count).ToArray();
+        // BUG-CRB-034 (II-07 §14, R-FMT-2): guard uint cElements > int.MaxValue (negative signed count) before casting to int.
+        if (count > (uint)int.MaxValue)
+        {
+            return new ConversionResult(default, new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Field));
+        }
+        byte[] bytes = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), (int)count).ToArray();
         return new ConversionResult(new NativeValue(NativeKind.LongBinary) { Bytes = bytes });
     }
 
@@ -304,12 +320,22 @@ public static unsafe class AssignmentConversion
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
+        (int Lower, int Count)[] shape;
+        try
+        {
+            shape = SafeArrays.Shape(incoming.Pointer);
+        }
+        catch (Exception ex) when (ex is OverflowException or AutomationServiceException { HResult: DispOverflow })
+        {
+            // BUG-CRB-034 (II-07 §14, R-FMT-2): cElements > int.MaxValue overflowed SafeArrayGetUBound (DISP_E_OVERFLOW)
+            // or signed bound arithmetic (OverflowException) -> 3163 FieldTooSmall.
+            return new ConversionResult(default, new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field));
+        }
         if (shape.Length != 1)
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        int count = shape[0].Count;
+        uint count = unchecked((uint)shape[0].Count);
         if (count == 0)
         {
             return new ConversionResult(NativeValue.Null);
@@ -320,11 +346,12 @@ public static unsafe class AssignmentConversion
         }
         // evidence/r-q-fmt-sort/binary-bytes-accdb #82 and evidence/r-fix-wire-ado/ado-write-values-text-binary #948:
         // writing more bytes than BINARY(N) holds fails 3163 ("The field is too small...") from DAO/Field, matching Text.
-        if (count > column.Length)
+        // BUG-CRB-034 (II-07 §14, R-FMT-2): compare unsigned count so cElements > int.MaxValue never wraps negative.
+        if (count > (uint)column.Length)
         {
             return new ConversionResult(default, new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field));
         }
-        ReadOnlySpan<byte> src = new(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count);
+        ReadOnlySpan<byte> src = new(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), (int)count);
         byte[] bytes;
         if (column.IsFixed)
         {

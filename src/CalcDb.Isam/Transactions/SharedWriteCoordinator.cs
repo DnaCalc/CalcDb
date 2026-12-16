@@ -537,7 +537,19 @@ public static class SharedWriteCoordinator
                     RetainedReleaseObligations: retained);
             }
 
-            Dictionary<ulong, byte[]> workingPages = LoadFreshCommittedPages(request);
+            var newOverlayPages = new HashSet<ulong>();
+            if (!TryLoadFreshCommittedPages(request, newOverlayPages, out Dictionary<ulong, byte[]> workingPages, out string? loadFailure))
+            {
+                request.PublicationGate.Release(gateLease);
+                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    OpenReason: MutationOpen.Publication,
+                    FailureDetail: loadFailure,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true,
+                    RetainedReleaseObligations: retained);
+            }
 
             // Step 5: Compare optimistic originals (R-LOCK-4 WRITE-ORIGINAL).
             foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
@@ -574,7 +586,23 @@ public static class SharedWriteCoordinator
                 }
             }
 
-            // Step 6: Rebase accepted effect-free page deltas & allocator bitmaps onto fresh committed images (T-LOCK-42/43).
+            // Step 6a: Replay overlay deltas for newly allocated overlay pages and existing overlay pages without a
+            // duplicate AcceptedMutationDelta onto their fresh committed bases (BUG-CRB-018, II-09 §§23-24).
+            if (!TryApplyOverlayPagesOntoFresh(request, newOverlayPages, workingPages, out RebaseConflict? overlayConflict, out string? overlayFailure))
+            {
+                request.PublicationGate.Release(gateLease);
+                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    Error: overlayConflict is not null ? new MutationError(MutationError.WriteConflict, MutationErrorSource.Database) : null,
+                    OpenReason: overlayConflict is null ? MutationOpen.Publication : MutationOpen.None,
+                    FailureDetail: overlayFailure,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true,
+                    RetainedReleaseObligations: retained);
+            }
+
+            // Step 6b: Rebase accepted effect-free page deltas & allocator bitmaps onto fresh committed images (T-LOCK-42/43).
             foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
             {
                 if (!ApplyPageDeltasOntoFresh(request, delta, workingPages, out string? rebaseFailure))
@@ -1075,19 +1103,28 @@ public static class SharedWriteCoordinator
         return (true, result.Grants, PrepareProgramStatus.Prepared, null, null);
     }
 
-    private static Dictionary<ulong, byte[]> LoadFreshCommittedPages(SharedWritePreparationRequest request)
+    private static bool TryLoadFreshCommittedPages(
+        SharedWritePreparationRequest request,
+        HashSet<ulong> newOverlayPages,
+        out Dictionary<ulong, byte[]> pages,
+        out string? failure)
     {
-        var pages = new Dictionary<ulong, byte[]>();
-        void LoadPage(ulong pageNumber)
+        var loaded = new Dictionary<ulong, byte[]>();
+        pages = loaded;
+        ulong knownExtent = request.Cache.KnownExtentPages;
+
+        bool TryLoadPage(ulong pageNumber, out string? loadError)
         {
-            if (pages.ContainsKey(pageNumber))
+            if (loaded.ContainsKey(pageNumber))
             {
-                return;
+                loadError = null;
+                return true;
             }
             PinResult pin = request.Cache.Pin(pageNumber);
             if (!pin.Succeeded || pin.Pin is null)
             {
-                throw new InvalidOperationException($"Fresh committed page {pageNumber} could not be pinned: {pin.Failure} {pin.Detail}");
+                loadError = $"Fresh committed page {pageNumber} could not be pinned: {pin.Failure} {pin.Detail}";
+                return false;
             }
             using (pin.Pin)
             {
@@ -1101,36 +1138,165 @@ public static class SharedWriteCoordinator
                     {
                         request.MeasurementTracker?.RecordCodecBytes(decoded.Length);
                     }
-                    pages[pageNumber] = decoded;
+                    loaded[pageNumber] = decoded;
                 }
                 else
                 {
-                    pages[pageNumber] = pin.Pin.Bytes.ToArray();
+                    loaded[pageNumber] = pin.Pin.Bytes.ToArray();
                 }
+            }
+            loadError = null;
+            return true;
+        }
+
+        HashSet<ulong>? optimisticPages = null;
+        foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+        {
+            if (delta.OptimisticOriginal is { IsOptimistic: true })
+            {
+                (optimisticPages ??= []).Add(delta.DataPage);
             }
         }
 
         foreach (ulong p in request.Overlay.ChangedPages)
         {
-            LoadPage(p);
+            // BUG-CRB-018: newly allocated overlay pages past committed EOF (created via ReplacesPage/WholePage) do
+            // not exist in committed backing yet; initialize a zero buffer and materialize via overlay deltas in Step 6a.
+            if (p >= knownExtent
+                && (optimisticPages is null || !optimisticPages.Contains(p))
+                && request.Cache.OverlayPageReplacesBase(request.Overlay, p))
+            {
+                loaded[p] = new byte[request.Format.PageSize];
+                newOverlayPages.Add(p);
+                continue;
+            }
+            if (!TryLoadPage(p, out failure))
+            {
+                return false;
+            }
         }
         foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
         {
-            LoadPage(delta.DataPage);
+            if (!TryLoadPage(delta.DataPage, out failure))
+            {
+                return false;
+            }
             if (delta.AllocationReservations.Count > 0)
             {
-                LoadPage(delta.GlobalMapPage);
-                LoadPage(delta.OwnerMapPage);
+                if (!TryLoadPage(delta.GlobalMapPage, out failure)
+                    || !TryLoadPage(delta.OwnerMapPage, out failure))
+                {
+                    return false;
+                }
             }
             foreach (IndexClosureDelta idx in delta.IndexDeltas)
             {
-                if (!idx.TraverseFromRoot && idx.TargetLeafPage != 0)
+                if (!idx.TraverseFromRoot && idx.TargetLeafPage != 0 && !TryLoadPage(idx.TargetLeafPage, out failure))
                 {
-                    LoadPage(idx.TargetLeafPage);
+                    return false;
                 }
             }
         }
-        return pages;
+        failure = null;
+        return true;
+    }
+
+    private static bool TryApplyOverlayPagesOntoFresh(
+        SharedWritePreparationRequest request,
+        HashSet<ulong> newOverlayPages,
+        Dictionary<ulong, byte[]> workingPages,
+        out RebaseConflict? conflict,
+        out string? failure)
+    {
+        conflict = null;
+        failure = null;
+        IReadOnlyCollection<ulong> changedPages = request.Overlay.ChangedPages;
+        if (changedPages.Count == 0)
+        {
+            return true;
+        }
+
+        var acceptedDataPages = new Dictionary<ulong, (bool HasReplacesPage, HashSet<IPageDelta> Deltas)>();
+        var acceptedAllocOrIndexPages = new HashSet<ulong>();
+        foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+        {
+            if (delta.PageDeltas.Count > 0)
+            {
+                if (!acceptedDataPages.TryGetValue(delta.DataPage, out (bool HasReplacesPage, HashSet<IPageDelta> Deltas) info))
+                {
+                    info = (false, new HashSet<IPageDelta>(ReferenceEqualityComparer.Instance));
+                }
+                bool hasReplaces = info.HasReplacesPage;
+                foreach (IPageDelta pd in delta.PageDeltas)
+                {
+                    info.Deltas.Add(pd);
+                    if (pd.ReplacesPage)
+                    {
+                        hasReplaces = true;
+                    }
+                }
+                acceptedDataPages[delta.DataPage] = (hasReplaces, info.Deltas);
+            }
+            if (delta.AllocationReservations.Count > 0)
+            {
+                acceptedAllocOrIndexPages.Add(delta.GlobalMapPage);
+                acceptedAllocOrIndexPages.Add(delta.OwnerMapPage);
+            }
+            foreach (IndexClosureDelta idx in delta.IndexDeltas)
+            {
+                // Avoid double-applying an index leaf edit from Overlay when Step 8 applies idx (even under TraverseFromRoot).
+                if (idx.TargetLeafPage != 0)
+                {
+                    acceptedAllocOrIndexPages.Add(idx.TargetLeafPage);
+                }
+            }
+        }
+
+        foreach (ulong p in changedPages)
+        {
+            bool isNew = newOverlayPages.Contains(p);
+            if (acceptedDataPages.TryGetValue(p, out (bool HasReplacesPage, HashSet<IPageDelta> Deltas) acceptedInfo))
+            {
+                if (!isNew || acceptedInfo.HasReplacesPage)
+                {
+                    continue;
+                }
+                if (!request.Cache.TryRebaseOverlayPageInto(
+                        request.Overlay,
+                        p,
+                        workingPages[p],
+                        out conflict,
+                        out failure,
+                        skipDeltas: acceptedInfo.Deltas,
+                        checkFootprints: false))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (!isNew && acceptedAllocOrIndexPages.Contains(p))
+            {
+                continue;
+            }
+            bool crossDomainCipher = !isNew
+                && request.PageCodec is { } codec
+                && codec.Transforms(p)
+                && !request.Cache.Codec.Transforms(p);
+            bool checkFootprints = !isNew && !crossDomainCipher;
+            if (!request.Cache.TryRebaseOverlayPageInto(
+                    request.Overlay,
+                    p,
+                    workingPages[p],
+                    out conflict,
+                    out failure,
+                    checkFootprints: checkFootprints,
+                    failIfRebasedWithoutFootprints: crossDomainCipher))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool ApplyPageDeltasOntoFresh(

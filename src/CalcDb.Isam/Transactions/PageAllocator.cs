@@ -597,7 +597,9 @@ public sealed class PageAllocator
         _pendingBitmaps[bitmapPage] = bmpBytes;
         PromotedOrExtendedGlobalMap = true;
         edits.Add(new PageEdit(bitmapPage, new WholePage(bmpBytes.ToArray()), PageRole.Map));
-        edits.Add(new PageEdit(m.GlobalMapPage, new WholePage(newPage1.ToArray()), PageRole.Map));
+        // BUG-CRB-018 (II-03 §3, II-09 §§23-24): emit a rebase-checked delta (ReplacesPage == false, WholePage footprint)
+        // on Page 1 so concurrent Page-1 bit commits trigger RebaseConflict instead of being silently overwritten.
+        edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, newDecl, _d), PageRole.Map));
         _handedOut.Add(allocPage);
         _handedOut.Add(bitmapPage);
         ExtentPages = Math.Max(ExtentPages, bitmapPage + 1UL);
@@ -666,7 +668,9 @@ public sealed class PageAllocator
         _pendingBitmaps[bitmapPage] = bmpBytes;
         PromotedOrExtendedGlobalMap = true;
         edits.Add(new PageEdit(bitmapPage, new WholePage(bmpBytes.ToArray()), PageRole.Map));
-        edits.Add(new PageEdit(m.GlobalMapPage, new WholePage(newPage1.ToArray()), PageRole.Map));
+        // BUG-CRB-018 (II-03 §3, II-09 §§23-24): emit a rebase-checked delta (ReplacesPage == false, WholePage footprint)
+        // on Page 1 so concurrent Page-1 bit commits trigger RebaseConflict instead of being silently overwritten.
+        edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, newDecl, _d), PageRole.Map));
         _handedOut.Add(allocPage);
         _handedOut.Add(bitmapPage);
         ExtentPages = Math.Max(ExtentPages, bitmapPage + 1UL);

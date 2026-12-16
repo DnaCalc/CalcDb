@@ -227,6 +227,7 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
         var discovered = new List<ExternalResourceTarget>();
         if (!page.IsLeaf)
         {
+            var seenChildren = new HashSet<uint>();
             for (int i = 0; i < page.Count; i++)
             {
                 IndexEntryView entry = page.Entry(i);
@@ -235,6 +236,15 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
                     if (!IsPageInBounds(child, context.MaximumPageNumber))
                     {
                         return Fail($"Interior index page {target.PageNumber} child {child} is out of file bounds.");
+                    }
+                    // BUG-CRB-018 (II-09 §21, T-LOCK-35): reject 1-hop self-cycles and duplicate child pointers on an interior page.
+                    if (child == target.PageNumber)
+                    {
+                        return Fail($"Interior index page {target.PageNumber} forms a self-cycle.");
+                    }
+                    if (!seenChildren.Add(child))
+                    {
+                        return Fail($"Interior index page {target.PageNumber} references child page {child} more than once.");
                     }
                     discovered.Add(new ExternalResourceTarget(
                         ExternalReferenceKind.IndexPage,
@@ -251,6 +261,14 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
                 if (!IsPageInBounds(page.TailChild, context.MaximumPageNumber))
                 {
                     return Fail($"Interior index page {target.PageNumber} tail child {page.TailChild} is out of file bounds.");
+                }
+                if (page.TailChild == target.PageNumber)
+                {
+                    return Fail($"Interior index page {target.PageNumber} tail child forms a self-cycle.");
+                }
+                if (!seenChildren.Add(page.TailChild))
+                {
+                    return Fail($"Interior index page {target.PageNumber} tail child references page {page.TailChild} more than once.");
                 }
                 discovered.Add(new ExternalResourceTarget(
                     ExternalReferenceKind.IndexPage,
