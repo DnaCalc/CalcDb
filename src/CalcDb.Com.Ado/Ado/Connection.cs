@@ -3554,12 +3554,18 @@ internal sealed unsafe class ConnectionObject : AdoObject
         // adCmdUnknown / adCmdUnspecified: bare local table or saved query name.
         if (cmdType is AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified)
         {
+            session.Sql.ClearLastLinkedError();
             if (session.Sql.Table(effectiveText) is not null)
             {
                 EmitWillExec();
                 return isAsyncExecute
                     ? ExecuteRowReturningAsync(session, commandText, effectiveText, cmdType, recordsAffectedArg)
                     : ExecuteRowReturning(session, callerName, commandText, effectiveText, cmdType, noRecords, recordsAffectedArg, explicitCommand, commandParameters);
+            }
+            if (session.Sql.LastLinkedError is not null
+                && session.TryLinkedTargetRefusal(SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(effectiveText)), out Failure? bareLinkedRefusal))
+            {
+                return CallResult.Fail(bareLinkedRefusal!);
             }
             if (session.FindSavedQuery(effectiveText) is { } saved)
             {
@@ -3862,6 +3868,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             RenderedSql rendered = QuerySql.Render(query);
             if (rendered.Text is { } sql)
             {
+                session.Sql.ClearLastLinkedError();
                 using BoundAction? plan = BoundAction.Prepare(sql, session.Sql, out _);
                 if (plan is not null && plan.Parameters.Count > (commandParameters?.Count ?? 0))
                 {
@@ -4233,6 +4240,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 {
                     while (true)
                     {
+                        session.Sql.ClearLastLinkedError();
                         outcome = ActionExecutor.Execute(
                             plan,
                             session.Sql,
@@ -4266,6 +4274,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             // Connection.Execute / Command.Execute wait ~2.15s on row/page lock (3188/3218) regardless of CommandTimeout.
             while (true)
             {
+                session.Sql.ClearLastLinkedError();
                 outcome = ActionExecutor.Execute(
                     effectiveSql,
                     session.Sql,

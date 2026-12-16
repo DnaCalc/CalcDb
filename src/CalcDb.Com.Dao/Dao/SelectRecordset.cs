@@ -2425,9 +2425,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult MoveCursorToOrdinal(int target)
     {
+        Database.Sql.ClearLastLinkedError();
         MoveOutcome m = Cursor.MoveFirst();
         if (Cursor.FetchFailure is { } fetch1)
         {
+            if (SelectRoute.TryLinkedTargetFailure(Database, fetch1, this) is { } linked1)
+            {
+                return linked1;
+            }
             return CallResult.Fail(fetch1.IsNotModelled ? Failure.NotModelled(fetch1.NotModelled!, fetch1.Message) : Failure.Dao(fetch1.Number, Source, fetch1.Message));
         }
         if (m is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
@@ -2436,9 +2441,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (target > 0)
         {
+            Database.Sql.ClearLastLinkedError();
             m = Cursor.Move(target);
             if (Cursor.FetchFailure is { } fetch2)
             {
+                if (SelectRoute.TryLinkedTargetFailure(Database, fetch2, this) is { } linked2)
+                {
+                    return linked2;
+                }
                 return CallResult.Fail(fetch2.IsNotModelled ? Failure.NotModelled(fetch2.NotModelled!, fetch2.Message) : Failure.Dao(fetch2.Number, Source, fetch2.Message));
             }
             if (m is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
@@ -7986,7 +7996,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             : recordset.Cursor.Read(ordinal, out value, out failure);
         if (!readOk)
         {
-            if (SelectRoute.TryLinkedTargetFailure(recordset.Database, failure!, fromCollect ? (DaoObject)recordset : recordset.Database) is { } linkedReadFail)
+            if (SelectRoute.TryLinkedTargetFailure(
+                recordset.Database,
+                failure!,
+                caller: fromCollect ? recordset : null,
+                sourceOverride: fromCollect ? null : "DAO.Field",
+                publishesErrorInfo: !fromCollect) is { } linkedReadFail)
             {
                 return linkedReadFail;
             }

@@ -244,7 +244,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     internal string ComplexColumnName => _info.ColumnName;
     public bool Bof => _rows.Count == 0 || _pos < 0;
     public bool Eof => _rows.Count == 0 || _pos >= _rows.Count;
-    private bool IsOnDeletedSlot => _pos >= 0 && _pos < _rows.Count && _rows[_pos].RowId is null;
+    internal bool IsOnDeletedSlot => _pos >= 0 && _pos < _rows.Count && _rows[_pos].RowId is null;
     public int VisibleCount => _visibleColumns.Length;
     public CollectionNames VisibleNames => _visibleNames;
     public ColumnDescriptor VisibleColumn(int ordinal) => _visibleColumns[ordinal];
@@ -346,24 +346,40 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private CallResult AbsolutePosition()
     {
         // II-12 / W-08 / R-COMPLEX-1: evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 calls 53-55):
-        // 0-based live row index (MoveLast on 2-row child -> RecordCount 2, AbsolutePosition 1); -1 at BOF/EOF/deleted slot.
+        // 0-based row index on a live complex child row without deleted slots (MoveLast on 2-row child -> 1).
         if (Bof || Eof || IsOnDeletedSlot)
         {
-            return Int32(-1);
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildAbsolutePositionNoCurrent",
+                "Complex child Recordset2.AbsolutePosition at BOF/EOF/empty or on a deleted slot is not recorded"));
         }
-        return Int32(LiveCountUpTo(_pos) - 1);
+        if (LiveCount() != _rows.Count)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildAbsolutePositionDeleted",
+                "Complex child Recordset2.AbsolutePosition after child row deletion is not recorded"));
+        }
+        return Int32(_pos);
     }
 
     private CallResult PercentPosition()
     {
         // II-12 / W-08 / R-COMPLEX-1: evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 calls 53-57):
-        // VT_R4 percentage (100.0 * liveIndex / RecordCount); after MoveLast + MoveFirst -> 0.0f.
+        // VT_R4 percentage on a populated live complex child row without deleted slots (MoveLast + MoveFirst -> 0.0f).
         if (Bof || Eof || IsOnDeletedSlot || _seenCount <= 0)
         {
-            return Fail(3021, DaoErrors.NoCurrentRecord);
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildPercentPositionNoCurrent",
+                "Complex child Recordset2.PercentPosition at BOF/EOF/empty or on a deleted slot is not recorded"));
         }
-        int liveIndex = LiveCountUpTo(_pos) - 1;
-        float pct = (float)(100.0 * liveIndex / _seenCount);
+        int live = LiveCount();
+        if (live != _rows.Count || _seenCount != live)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildPercentPositionState",
+                "Complex child Recordset2.PercentPosition on an unpopulated or partially-deleted child is not recorded"));
+        }
+        float pct = (float)(100.0 * _pos / _seenCount);
         return CallResult.OfScalar(VarType.R4, BitConverter.SingleToUInt32Bits(pct));
     }
 
@@ -1787,46 +1803,48 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
         }
         if (_owner.Closed)
         {
-            return Fail(3420, DaoErrors.ObjectInvalid);
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetChunkClosed",
+                $"Field.GetChunk on closed complex child field {Column.Name} is not recorded"));
         }
         if (ColumnFacts.DaoType(Column) is not int type)
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.GetChunk of {Column.Name}"));
         }
-        if (type is not (11 or 12))
+        if (_owner.Info.DaoComplexType != 101 || type != 11 || !string.Equals(Column.Name, "FileData", StringComparison.OrdinalIgnoreCase))
         {
-            return type is 4 or 8 or 10
-                ? Fail(3259, DaoErrors.InvalidFieldType)
-                : CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.ComplexChildGetChunkType",
-                    $"Field.GetChunk of complex child field {Column.Name} (type {type}) is not recorded"));
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetChunkType",
+                $"Field.GetChunk of complex child field {Column.Name} (complex type {_owner.Info.DaoComplexType}, DAO type {type}) is not recorded"));
         }
         bool inEdit = _owner.Frame is { Mode: not EditMode.None };
+        if (!inEdit && (_owner.Bof || _owner.Eof || _owner.IsOnDeletedSlot))
+        {
+            return offset < 0 || bytes < 0
+                ? CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetChunkNegativeState",
+                    "Field.GetChunk with a negative argument at BOF/EOF/empty or on a deleted complex child slot is not recorded"))
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildGetChunkNoCurrent",
+                    $"Field.GetChunk on complex child field {Column.Name} without a current live row is not recorded"));
+        }
         if (offset < 0 || bytes < 0)
         {
-            if (!inEdit && (_owner.Bof || _owner.Eof))
-            {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.GetChunkNegativeState",
-                    "Field.GetChunk with a negative argument at BOF/EOF or on an empty complex child recordset (precedence between 3001 and 3021 is not recorded)"));
-            }
-            return Fail(3001, DaoErrors.InvalidArgument);
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildGetChunkNegativeArg",
+                $"Field.GetChunk with negative argument (offset={offset}, bytes={bytes}) on complex child field {Column.Name} is not recorded"));
         }
         CallResult read = _owner.ReadField(Column);
         try
         {
             if (read.Failure is { } readFail)
             {
-                return readFail.Kind == FailureKind.Dao && readFail.Number == 3021
-                    ? Fail(3021, DaoErrors.NoCurrentRecord)
-                    : CallResult.Fail(readFail);
+                return CallResult.Fail(readFail);
             }
             NativeVariant val = read.HasScalar ? read.Scalar : *read.Value!.Pointer;
             return (VarType)val.Vt switch
             {
-                VarType.Null => CallResult.OfScalar(VarType.Null, 0),
-                VarType.Array | VarType.UI1 when type == 11 => DaoLongValueChunks.OleChunk(val.Pointer, offset, bytes),
-                VarType.Bstr when type == 12 => DaoLongValueChunks.MemoChunk(val.Pointer, offset, bytes),
+                VarType.Array | VarType.UI1 => DaoLongValueChunks.OleChunk(val.Pointer, offset, bytes),
                 var other => CallResult.Fail(Failure.NotModelled(
                     "NotModelled.ComplexChildGetChunkValue",
                     $"Field.GetChunk of {other} on complex child field {Column.Name} (type {type}) is not recorded")),

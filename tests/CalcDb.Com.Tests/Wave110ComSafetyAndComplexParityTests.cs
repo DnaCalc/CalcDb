@@ -278,13 +278,18 @@ public sealed unsafe class Wave110ComSafetyAndComplexParityTests : ComManagedTes
         AssertDaoError(Method(hostDao, "OpenRecordset", "SELECT DLookup('V', 'LK') AS X", DbOpenSnapshot), 3024, "Could not find file");
         AssertDaoError(Method(hostDao, "OpenRecordset", "SELECT ID, DLookup('V', 'LK') AS X FROM HostT", DbOpenSnapshot), 3024, "Could not find file");
         AssertDaoError(Method(hostDao, "Execute", "DELETE FROM LK", 128), 3024, "Could not find file");
-        // Row-fetch DLookup over local table (succeeds on row 1, fails 3024 on row 2 instead of 3078).
+        // Row-fetch DLookup over local table (succeeds on row 1, fails 3024 from DAO.Field with IErrorInfo on row 2 instead of 3078).
         DispatchObject rowFetchRs = Recover<DispatchObject>(Ok(Method(hostDao, "OpenRecordset", "SELECT ID, IIf(ID = 2, DLookup('V', 'LK'), 'ok') AS X FROM HostT ORDER BY ID", DbOpenSnapshot)));
         DispatchObject rfFields = Recover<DispatchObject>(Ok(Get(rowFetchRs, "Fields")));
         DispatchObject rfX = Recover<DispatchObject>(Ok(Get(rfFields, "Item", "X")));
         Assert.Equal("ok", TextValue(Ok(Get(rfX, "Value"))));
         Ok(Method(rowFetchRs, "MoveNext"));
-        AssertDaoError(Get(rfX, "Value"), 3024, "Could not find file");
+        Failure rfFail = Fail(Get(rfX, "Value"));
+        Assert.Equal(FailureKind.Dao, rfFail.Kind);
+        Assert.Equal(3024, rfFail.Number);
+        Assert.Equal("DAO.Field", rfFail.Source);
+        Assert.True(rfFail.PublishesErrorInfo);
+        Assert.Contains("Could not find file", rfFail.Description, StringComparison.OrdinalIgnoreCase);
         Ok(Method(rowFetchRs, "Close"));
 
         // Stale error clearing: truly missing table still reports 3078!
@@ -320,12 +325,19 @@ public sealed unsafe class Wave110ComSafetyAndComplexParityTests : ComManagedTes
         // --- Test ADO linked-table error surfacing (never falsely 3078) ---
         AdoConnectionObject adoCn = OpenAceConnection(hostPath, mode: 3);
 
-        // State A: Missing target -> NotModelled.AdoLinkedTargetError naming 3024.
+        // State A: Missing target -> NotModelled.AdoLinkedTargetError naming 3024 across every ADO route (never 3078 or 3129).
         File.Delete(targetPath);
         AssertAdoLinkedRefusal(Method(adoCn, "Execute", "SELECT * FROM LK"), "3024");
         AssertAdoLinkedRefusal(Method(adoCn, "Execute", "DELETE FROM LK"), "3024");
+        AssertAdoLinkedRefusal(Method(adoCn, "Execute", "LK"), "3024");
         AdoRecordsetObject adoRsMissing = CreateAdoRecordset();
         AssertAdoLinkedRefusal(Method(adoRsMissing, "Open", "SELECT * FROM LK", adoCn, 0, 1, 1), "3024");
+        AdoRecordsetObject adoRsActionMissing = CreateAdoRecordset();
+        AssertAdoLinkedRefusal(Method(adoRsActionMissing, "Open", "DELETE FROM LK", adoCn, 0, 1, 1), "3024");
+        AdoRecordsetObject adoRsTableMissing = CreateAdoRecordset();
+        AssertAdoLinkedRefusal(Method(adoRsTableMissing, "Open", "LK", adoCn, 0, 1, 2), "3024"); // adCmdTable
+        AdoRecordsetObject adoRsBareMissing = CreateAdoRecordset();
+        AssertAdoLinkedRefusal(Method(adoRsBareMissing, "Open", "LK", adoCn, 0, 1, 8), "3024");
         AdoRecordsetObject adoRsDomainMissing = CreateAdoRecordset();
         AssertAdoLinkedRefusal(Method(adoRsDomainMissing, "Open", "SELECT DLookup('V', 'LK') AS X", adoCn, 0, 1, 1), "3024");
         AdoCommandObject adoCmdMissing = CreateAdoCommand();
@@ -514,11 +526,15 @@ public sealed unsafe class Wave110ComSafetyAndComplexParityTests : ComManagedTes
         }
         Assert.Equal(["alpha", "beta"], values);
 
-        // At EOF: AbsolutePosition == -1, PercentPosition fails 3021.
-        Assert.Equal(-1, Int32Value(Ok(Get(ch, "AbsolutePosition"))));
-        AssertDaoError(Get(ch, "PercentPosition"), 3021);
+        // At EOF (unrecorded on complex child): refuse honestly by name instead of guessing.
+        Failure eofAbs = Fail(Get(ch, "AbsolutePosition"));
+        Assert.Equal(FailureKind.NotModelled, eofAbs.Kind);
+        Assert.StartsWith("NotModelled.ComplexChildAbsolutePositionNoCurrent:", eofAbs.Description, StringComparison.Ordinal);
+        Failure eofPct = Fail(Get(ch, "PercentPosition"));
+        Assert.Equal(FailureKind.NotModelled, eofPct.Kind);
+        Assert.StartsWith("NotModelled.ComplexChildPercentPositionNoCurrent:", eofPct.Description, StringComparison.Ordinal);
 
-        // After Close: AbsolutePosition / PercentPosition fail 3420, ParentRecordset fails 3219.
+        // After Close: AbsolutePosition / PercentPosition fail 3420 via Live(), ParentRecordset fails 3219.
         Ok(Method(ch, "Close"));
         AssertDaoError(Get(ch, "AbsolutePosition"), 3420);
         AssertDaoError(Get(ch, "PercentPosition"), 3420);
@@ -564,24 +580,34 @@ public sealed unsafe class Wave110ComSafetyAndComplexParityTests : ComManagedTes
         string exportP4 = Path.Combine(workDir, "export-p4.bin");
         AssertAttachChunkAndExport(eng, db, "p4", moveNextCount: 0, expectedFieldSize: 20020, expectedBinPrefix, exportP4, 20000, "979f9d1a5af2");
 
-        // GetChunk edge guards on ComplexChildFieldObject:
-        // (1) Non-LV FileName (Text type 10) -> 3259; (2) negative offset on live row -> 3001; (3) closed child -> 3420.
+        // GetChunk unrecorded edge guards on ComplexChildFieldObject refuse honestly by name:
+        // (1) Non-FileData field -> NotModelled.ComplexChildGetChunkType;
+        // (2) negative offset -> NotModelled.ComplexChildGetChunkNegativeArg;
+        // (3) closed child -> NotModelled.ComplexChildGetChunkClosed;
+        // (4) empty attachment child (p3) -> NotModelled.ComplexChildGetChunkNoCurrent.
         DispatchObject rsEdge = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT * FROM T WHERE Name = 'p1'", DbOpenDynaset)));
         DispatchObject chEdge = Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(rsEdge, "Fields"))), "Item", "Att"))), "Value")));
         DispatchObject edgeFields = Recover<DispatchObject>(Ok(Get(chEdge, "Fields")));
         DispatchObject fileNameField = Recover<DispatchObject>(Ok(Get(edgeFields, "Item", "FileName")));
         DispatchObject fileDataField = Recover<DispatchObject>(Ok(Get(edgeFields, "Item", "FileData")));
-        AssertDaoError(Method(fileNameField, "GetChunk", 0, 4), 3259);
-        AssertDaoError(Method(fileDataField, "GetChunk", -1, 4), 3001);
+        Failure nonFileData = Fail(Method(fileNameField, "GetChunk", 0, 4));
+        Assert.Equal(FailureKind.NotModelled, nonFileData.Kind);
+        Assert.StartsWith("NotModelled.ComplexChildGetChunkType:", nonFileData.Description, StringComparison.Ordinal);
+        Failure negArg = Fail(Method(fileDataField, "GetChunk", -1, 4));
+        Assert.Equal(FailureKind.NotModelled, negArg.Kind);
+        Assert.StartsWith("NotModelled.ComplexChildGetChunkNegativeArg:", negArg.Description, StringComparison.Ordinal);
         Ok(Method(chEdge, "Close"));
-        AssertDaoError(Method(fileDataField, "GetChunk", 0, 4), 3420);
+        Failure closedChunk = Fail(Method(fileDataField, "GetChunk", 0, 4));
+        Assert.Equal(FailureKind.NotModelled, closedChunk.Kind);
+        Assert.StartsWith("NotModelled.ComplexChildGetChunkClosed:", closedChunk.Description, StringComparison.Ordinal);
         Ok(Method(rsEdge, "Close"));
 
-        // (4) Empty attachment child (p3) -> 3021.
         DispatchObject rsEmpty = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT * FROM T WHERE Name = 'p3'", DbOpenDynaset)));
         DispatchObject chEmpty = Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(rsEmpty, "Fields"))), "Item", "Att"))), "Value")));
         DispatchObject emptyData = Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(chEmpty, "Fields"))), "Item", "FileData")));
-        AssertDaoError(Method(emptyData, "GetChunk", 0, 16), 3021);
+        Failure emptyChunk = Fail(Method(emptyData, "GetChunk", 0, 16));
+        Assert.Equal(FailureKind.NotModelled, emptyChunk.Kind);
+        Assert.StartsWith("NotModelled.ComplexChildGetChunkNoCurrent:", emptyChunk.Description, StringComparison.Ordinal);
         Ok(Method(chEmpty, "Close"));
         Ok(Method(rsEmpty, "Close"));
 

@@ -169,15 +169,25 @@ public sealed class LinkedTargetSession : IDisposable
             FormatDescriptor format = profile.Descriptor;
             if (!DatabaseProtection.TryAuthenticate(headerBytes, password, out DatabaseProtectionInfo? protInfo, out IFormatPageCipher cipher, out _, format))
             {
-                if (protInfo?.Kind == DatabaseProtectionKind.UnsupportedProvider)
+                if (protInfo is null)
+                {
+                    error = LinkedTargetError.UnrecognizedFormat;
+                    detail = $"linked database '{fullPath}' has an unrecognized database header";
+                }
+                else if (protInfo.Kind == DatabaseProtectionKind.UnsupportedProvider)
                 {
                     error = LinkedTargetError.ReadFailure;
                     detail = protInfo.FailureDetail ?? $"linked database '{fullPath}' uses an unsupported encryption provider";
                 }
-                else
+                else if (protInfo.Kind is DatabaseProtectionKind.Jet4PasswordOnly or DatabaseProtectionKind.Jet4Encrypted or DatabaseProtectionKind.AccdbAgileEncrypted)
                 {
                     error = LinkedTargetError.InvalidPassword;
                     detail = "Not a valid password.";
+                }
+                else
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    detail = protInfo.FailureDetail ?? $"linked database '{fullPath}' could not be authenticated ({protInfo.Kind})";
                 }
                 return null;
             }
@@ -304,6 +314,10 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     public (LinkedTargetError Error, string FullPath, string? Detail)? LastLinkedError => _lastLinkedError;
 
+    /// <summary>
+    /// Reset transient linked-target errors and drop cached failed linked-table lookups before a new statement
+    /// binds or executes (single-active-operation STA invariant shared with <see cref="ComSqlDatabase"/>).
+    /// </summary>
     public void ClearLastLinkedError()
     {
         _lastLinkedError = null;

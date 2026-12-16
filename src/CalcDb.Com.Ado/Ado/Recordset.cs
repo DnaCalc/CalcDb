@@ -632,6 +632,10 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 
         _session.Sql.ClearLastLinkedError();
         bool ok = _cursor.Read(ordinal, out NativeVariant sqlVal, out SqlFailure? sqlFail);
+        if (!ok && _session.TryLinkedTargetRefusal(sqlFail!, out failure))
+        {
+            return null;
+        }
 
         // Base table Guid, Precision-38 Decimal, or Complex columns: SelectCursor.Read already stood
         // on the row before evaluating BoundExpression, so read directly through the positioned IRecordCursor.
@@ -671,10 +675,6 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 
         if (!ok)
         {
-            if (_session.TryLinkedTargetRefusal(sqlFail!, out failure))
-            {
-                return null;
-            }
             if (sqlFail is { Number: 3021 })
             {
                 failure = AdoObject.AdoFailure(AdoErrors.NoCurrentRecord, "ADODB.Field", AdoTypes.Field.Iid);
@@ -942,9 +942,15 @@ internal sealed class TableRowSource : IAdoRowSource
     {
         providerError = null;
         refusal = null;
+        session.Sql.ClearLastLinkedError();
         TableDefinition? table = session.Sql.Table(tableName);
         if (table is null)
         {
+            if (session.Sql.LastLinkedError is not null
+                && session.TryLinkedTargetRefusal(SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(tableName)), out refusal))
+            {
+                return null;
+            }
             providerError = AdoSqlErrors.TableOrQueryNotFound(tableName);
             return null;
         }
@@ -7133,24 +7139,34 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             using ActionSyntax? actionSyntax = ActionParser.Parse(_source, out _);
             session.Core.RefreshTableBeforeWrite(actionSyntax?.TargetName);
+            session.Sql.ClearLastLinkedError();
             ActionOutcome actionProbe = ActionExecutor.Execute(
                 _source,
                 session.Sql,
                 options: 128,
                 parameters: null,
                 source: ActionErrorSource.Ado,
-                acceptsFailure: f => !f.IsNotModelled && AdoSqlErrors.TryMap(f, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core) is not null,
+                acceptsFailure: f => !f.IsNotModelled
+                    && !session.TryLinkedTargetRefusal(f, out _)
+                    && AdoSqlErrors.TryMap(f, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core) is not null,
                 abortOnSuccess: true);
-            if (actionProbe.Failure is { } af && !af.IsNotModelled)
+            if (actionProbe.Failure is { } af)
             {
-                MappedProviderError? mapped = AdoSqlErrors.TryMap(af, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core);
-                if (mapped is { } pe)
+                if (session.TryLinkedTargetRefusal(af, out Failure? linkedProbeRefusal))
                 {
-                    _activeConnection.EmitWillExecute(originalSource, _requestedCursorType, _requestedLockType, rawOptions, sourceCommand, this);
-                    FieldsCollection.RecordFailedOpen(null);
-                    ReportProviderError(pe);
-                    _activeConnection.EmitExecuteComplete(0, _activeConnection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, this);
-                    return CallResult.Fail(pe.ComFailure);
+                    return CallResult.Fail(linkedProbeRefusal!);
+                }
+                if (!af.IsNotModelled)
+                {
+                    MappedProviderError? mapped = AdoSqlErrors.TryMap(af, isSavedQuery: false, out _, _source, isConnectionExecuteAction: false, session: session.Core);
+                    if (mapped is { } pe)
+                    {
+                        _activeConnection.EmitWillExecute(originalSource, _requestedCursorType, _requestedLockType, rawOptions, sourceCommand, this);
+                        FieldsCollection.RecordFailedOpen(null);
+                        ReportProviderError(pe);
+                        _activeConnection.EmitExecuteComplete(0, _activeConnection.FirstErrorObject, AdoEventStatus.ErrorsOccurred, sourceCommand, this);
+                        return CallResult.Fail(pe.ComFailure);
+                    }
                 }
             }
             return CallResult.Fail(Failure.NotModelled(
@@ -7609,6 +7625,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (cmdType is AdoSqlText.AdCmdUnknown or AdoSqlText.AdCmdUnspecified && !AdoSqlText.IsSelect(parseProbeSource))
         {
             // r-ado-1b/rs-source-kinds #15: bare local table opens directly via TableCursor/KeysetRowSource (preserving OLE/binary columns).
+            session.Sql.ClearLastLinkedError();
             if (session.Sql.Table(effectiveSource) is not null)
             {
                 if (preferClientBatch)
@@ -7619,6 +7636,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return preferKeyset
                     ? KeysetRowSource.TryOpenTable(session, effectiveSource, updatableKeyset, lockPessimistic, out providerError, out refusal)
                     : TableRowSource.Open(session, effectiveSource, out providerError, out refusal);
+            }
+            if (session.Sql.LastLinkedError is not null
+                && session.TryLinkedTargetRefusal(SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(effectiveSource)), out refusal))
+            {
+                return null;
             }
             if (session.FindSavedQuery(effectiveSource) is { } saved)
             {

@@ -452,7 +452,7 @@ internal static unsafe class SelectRoute
         BoundSelect? plan = BoundSelect.Bind(syntax, database.Sql, out failure, hostContext: database.EffectiveHostContext);
         if (plan is null)
         {
-            return TryLinkedTargetFailure(database, failure!) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
+            return TryLinkedTargetFailure(database, failure!, caller) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
         }
         int unprojectedColumnParams = source.ParentSql is null && source.ProjectedColumns is { } projectedSet && plan.Sources.Count == 1 && plan.Sources[0].Table is { } baseTable
             ? CountUnprojectedBaseColumns(syntax, plan.Sources[0].TableName, baseTable, projectedSet, plan.Parameters)
@@ -940,23 +940,31 @@ internal static unsafe class SelectRoute
         return null;
     }
 
-    internal static CallResult? TryLinkedTargetFailure(DatabaseObject database, SqlFailure failure, DaoObject? caller = null)
+    internal static CallResult? TryLinkedTargetFailure(
+        DatabaseObject database,
+        SqlFailure failure,
+        DaoObject? caller = null,
+        string? sourceOverride = null,
+        bool publishesErrorInfo = false)
     {
         if (failure.Number != 3078 || database.Sql.LastLinkedError is not { } linked)
         {
             return null;
         }
         DaoObject owner = caller ?? database;
+        CallResult DaoError(int number, string description) => sourceOverride is not null
+            ? CallResult.Fail(Failure.Dao(number, sourceOverride, description) with { PublishesErrorInfo = publishesErrorInfo })
+            : owner.Fail(number, description, publishesErrorInfo: publishesErrorInfo);
         return linked.Error switch
         {
             // evidence/r-q65-ready-gate/linked-tabledef-errors-and-isolate-txn-accdb (c13d226060.a1)
-            LinkedTargetError.UnrecognizedFormat => owner.Fail(3343, $"Unrecognized database format '{linked.FullPath}'."),
+            LinkedTargetError.UnrecognizedFormat => DaoError(3343, $"Unrecognized database format '{linked.FullPath}'."),
             // evidence/r-enc-link/relink-bad-targets (ea64a21dcb.a1 call 11)
-            LinkedTargetError.FileNotFound => owner.Fail(3024, DaoErrors.FileNotFound(linked.FullPath)),
+            LinkedTargetError.FileNotFound => DaoError(3024, DaoErrors.FileNotFound(linked.FullPath)),
             // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source (1280b0fb68.a1), evidence/r-err-1b/lock-native-sharenone-open
-            LinkedTargetError.LockedExclusively => owner.Fail(3045, DaoErrors.FileAlreadyInUse(linked.FullPath)),
+            LinkedTargetError.LockedExclusively => DaoError(3045, DaoErrors.FileAlreadyInUse(linked.FullPath)),
             // evidence/r-enc-link/link-credentials (08abb7d03d.a1 calls 12, 28)
-            LinkedTargetError.InvalidPassword => owner.Fail(3031, "Not a valid password."),
+            LinkedTargetError.InvalidPassword => DaoError(3031, "Not a valid password."),
             LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTargetExclusiveConflict",
                 $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded")),
@@ -1534,6 +1542,14 @@ internal static class ActionRoute
     /// <summary>A bind failure of a QueryDef's action plan, published as Execute would publish it.</summary>
     public static CallResult Failed(DatabaseObject database, DaoObject caller, SqlFailure failure, ref int recordsAffected)
     {
+        if (SelectRoute.TryLinkedTargetFailure(database, failure, caller) is { } linkedRefusal)
+        {
+            if (linkedRefusal.Failure?.Kind != FailureKind.NotModelled)
+            {
+                recordsAffected = 0;
+            }
+            return linkedRefusal;
+        }
         RecordsAffectedState state = default;
         CallResult result = Published(database, caller, ActionOutcome.Fail(failure), ActionErrorSource.QueryDef, options: 0, isInsertValues: false, ref state);
         if (result.Failure?.Kind != FailureKind.NotModelled)
