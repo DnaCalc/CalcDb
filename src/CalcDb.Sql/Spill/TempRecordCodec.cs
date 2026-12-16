@@ -833,16 +833,24 @@ public static unsafe class TempRecordCodec
         BinaryPrimitives.WriteUInt32LittleEndian(hdr[24..], flags);
         BinaryPrimitives.WriteUInt32LittleEndian(hdr[28..], 0u);
 
+        List<TempOwnerHandle>? registeredHandles = null;
         for (int i = 0; i < cells.Length; i++)
         {
-            if (!TryEncodeCell(cells[i], destination, context, cancellation, out failure))
+            if (!TryEncodeCell(cells[i], destination, context, cancellation, out TempOwnerHandle? registeredHandle, out failure))
             {
+                ReleaseRegisteredHandles(context, registeredHandles);
                 CollectionsMarshal.SetCount(destination, startPos);
                 return false;
+            }
+            if (registeredHandle is { } handle)
+            {
+                registeredHandles ??= [];
+                registeredHandles.Add(handle);
             }
             int currentFrameLen = destination.Count - startPos;
             if (currentFrameLen > maxFrame)
             {
+                ReleaseRegisteredHandles(context, registeredHandles);
                 CollectionsMarshal.SetCount(destination, startPos);
                 failure = SqlFailure.ResourceExceeded(
                     SqlPhase.Open,
@@ -885,13 +893,27 @@ public static unsafe class TempRecordCodec
         return CollectionsMarshal.AsSpan(destination).Slice(offset, byteCount);
     }
 
+    private static void ReleaseRegisteredHandles(TempCodecContext? context, List<TempOwnerHandle>? handles)
+    {
+        if (handles is null || context?.OwnerTable is null)
+        {
+            return;
+        }
+        for (int i = handles.Count - 1; i >= 0; i--)
+        {
+            _ = context.OwnerTable.TryRelease(handles[i], out _);
+        }
+    }
+
     private static bool TryEncodeCell(
         in NativeVariant cell,
         List<byte> destination,
         TempCodecContext? context,
         CancellationToken cancellation,
+        out TempOwnerHandle? registeredHandle,
         out SqlFailure? failure)
     {
+        registeredHandle = null;
         failure = null;
         ushort tag = cell.Vt;
         VarType vt = (VarType)tag;
@@ -1043,10 +1065,22 @@ public static unsafe class TempRecordCodec
                         $"non-spillable {vt} value requires a TempOwnerTable");
                     return false;
                 }
-                if (!context.OwnerTable.TryRegister(vt, cell.Pointer, null, chargedBytes: 256, releaseCallback: null, out TempOwnerHandle handle, out failure))
+                // I-02 / D-VALUE-1 / K-VALUE / T-SQL-55 (BUG-CRB-015): retain an independent COM reference owned by
+                // TempOwnerTable and release it on table entry release/dispose or registration failure.
+                _ = SelectValues.AddRefUnknown(cell.Pointer);
+                if (!context.OwnerTable.TryRegister(
+                        vt,
+                        cell.Pointer,
+                        null,
+                        chargedBytes: 256,
+                        releaseCallback: static p => _ = SelectValues.ReleaseUnknown(p),
+                        out TempOwnerHandle handle,
+                        out failure))
                 {
+                    _ = SelectValues.ReleaseUnknown(cell.Pointer);
                     return false;
                 }
+                registeredHandle = handle;
                 Span<byte> span = AppendSpan(destination, CellHeaderBytes + TempOwnerHandle.EncodedBytes);
                 WriteCellHeader(span, tag, TempCellPayloadKind.OwnerTableHandle, TempOwnerHandle.EncodedBytes);
                 handle.Write(span[CellHeaderBytes..]);
@@ -1412,6 +1446,11 @@ public static unsafe class TempRecordCodec
                 {
                     failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.OwnerTypeMismatch", $"owner table holds {owned.VarType}, record expected {vt}");
                     return false;
+                }
+                if (owned.NativePointer != 0)
+                {
+                    // I-02 / D-VALUE-1 / K-VALUE / T-SQL-55 (BUG-CRB-015): decoded VARIANT owns its own COM reference.
+                    _ = SelectValues.AddRefUnknown(owned.NativePointer);
                 }
                 value = new NativeVariant { Vt = (ushort)vt, Pointer = owned.NativePointer };
                 return true;

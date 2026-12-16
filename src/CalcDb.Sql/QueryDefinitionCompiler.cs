@@ -925,7 +925,7 @@ public static class QueryDefinitionCompiler
         ReadOnlySpan<char> span = (nul >= 0 ? sql.AsSpan(0, nul) : sql.AsSpan()).TrimStart();
         if (StartsWithKeyword(span, "PARAMETERS"))
         {
-            int semi = span.IndexOf(';');
+            int semi = SqlParser.FindTopLevelSemicolon(span);
             if (semi < 0)
             {
                 // Incomplete PARAMETERS clause: let SqlParser report ACE's 3139.

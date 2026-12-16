@@ -427,6 +427,56 @@ public static class SqlParser
         return true;
     }
 
+    /// <summary>
+    /// Scans <paramref name="text"/> for the first top-level <c>;</c> outside single/double-quoted strings (with doubled
+    /// escapes), <c>[...]</c> bracketed identifiers, <c>`...`</c> backtick identifiers, and <c>#...#</c> date literals
+    /// (II-11, R-SQL-1, R-SQL-2, BUG-CRB-023).
+    /// </summary>
+    internal static int FindTopLevelSemicolon(ReadOnlySpan<char> text)
+    {
+        int i = 0;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (c is '\'' or '"')
+            {
+                i++;
+                while (i < text.Length)
+                {
+                    if (text[i] == c)
+                    {
+                        i++;
+                        if (i < text.Length && text[i] == c)
+                        {
+                            i++;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (c is '[' or '`' or '#')
+            {
+                char close = c == '[' ? ']' : c;
+                int end = text[(i + 1)..].IndexOf(close);
+                if (end < 0)
+                {
+                    return -1;
+                }
+                i += 1 + end + 1;
+                continue;
+            }
+            if (c == ';')
+            {
+                return i;
+            }
+            i++;
+        }
+        return -1;
+    }
+
     internal static SqlFailure? ParseLeadingParameters(string source, ref int position, List<ParameterDeclaration> parameters)
     {
         var p = new Parser(source, position);
@@ -735,6 +785,7 @@ public static class SqlParser
             ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, start, ParseSubquery, out int end);
             if (syntax.Failure is { } f)
             {
+                syntax.Dispose();
                 fragment = null;
                 if (!f.IsNotModelled && Depth(start, s.Length) >= 31)
                 {
@@ -863,7 +914,37 @@ public static class SqlParser
             int depth = 0, deepest = 0;
             for (int i = start; i < end; i++)
             {
-                depth += s[i] == '(' ? 1 : s[i] == ')' ? -1 : 0;
+                char c = s[i];
+                if (c is '\'' or '"')
+                {
+                    i++;
+                    while (i < end)
+                    {
+                        if (s[i] == c)
+                        {
+                            if (i + 1 < end && s[i + 1] == c)
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        i++;
+                    }
+                    continue;
+                }
+                if (c is '[' or '`' or '#')
+                {
+                    char close = c == '[' ? ']' : c;
+                    int closePos = s.IndexOf(close, i + 1, end - (i + 1));
+                    if (closePos < 0)
+                    {
+                        break;
+                    }
+                    i = closePos;
+                    continue;
+                }
+                depth += c == '(' ? 1 : c == ')' ? -1 : 0;
                 deepest = Math.Max(deepest, depth);
             }
             return deepest;
@@ -926,10 +1007,9 @@ public static class SqlParser
                 }
             }
             int depth = 0, deepest = 0, ands = 0, spanIdx = 0;
-            char quote = '\0';
             for (int i = fragment.Start; i < fragment.End; i++)
             {
-                if (quote == '\0' && subSpans is not null)
+                if (subSpans is not null)
                 {
                     while (spanIdx < subSpans.Count && subSpans[spanIdx].End < i)
                     {
@@ -942,24 +1022,47 @@ public static class SqlParser
                     }
                 }
                 char c = s[i];
-                if (quote != '\0')
+                // II-11 / R-SQL-1 (BUG-CRB-023): skip string literals, bracket/backtick identifiers, and #date# literals
+                // so characters like '(' in [Amount (USD)] or AND inside identifiers/literals do not corrupt complexity counts.
+                if (c is '\'' or '"')
                 {
-                    quote = c == quote ? '\0' : quote;
+                    i++;
+                    while (i < fragment.End)
+                    {
+                        if (s[i] == c)
+                        {
+                            if (i + 1 < fragment.End && s[i + 1] == c)
+                            {
+                                i += 2;
+                                continue;
+                            }
+                            break;
+                        }
+                        i++;
+                    }
+                    continue;
+                }
+                if (c is '[' or '`' or '#')
+                {
+                    char close = c == '[' ? ']' : c;
+                    int closePos = s.IndexOf(close, i + 1, fragment.End - (i + 1));
+                    if (closePos < 0)
+                    {
+                        break;
+                    }
+                    i = closePos;
                     continue;
                 }
                 switch (c)
                 {
-                    case '\'' or '"':
-                        quote = c;
-                        break;
                     case '(':
                         deepest = Math.Max(deepest, ++depth);
                         break;
                     case ')':
                         depth--;
                         break;
-                    case 'A' or 'a' when i + 3 <= s.Length && s.AsSpan(i, 3).Equals("AND", StringComparison.OrdinalIgnoreCase)
-                        && (i == 0 || !char.IsLetterOrDigit(s[i - 1])) && (i + 3 == s.Length || !char.IsLetterOrDigit(s[i + 3])):
+                    case 'A' or 'a' when i + 3 <= fragment.End && s.AsSpan(i, 3).Equals("AND", StringComparison.OrdinalIgnoreCase)
+                        && (i == 0 || !IsWordPart(s[i - 1])) && (i + 3 == s.Length || !IsWordPart(s[i + 3])):
                         ands++;
                         break;
                 }
@@ -1211,32 +1314,45 @@ public static class SqlParser
             }
             string pivotSlice = s[..inOffset];
             ExpressionSyntax pivotSyntax = ExpressionSyntax.ParseFragment(pivotSlice, pivotStart, ParseSubquery, out int pivotEnd);
-            if (pivotSyntax.Failure is { } pf)
+            // II-11 / R-SQL-1 (BUG-CRB-023): dispose pivotSyntax on every early exit before ownership transfers to statement.Fragments.
+            bool pivotAdopted = false;
+            try
             {
-                if (!pf.IsNotModelled && Depth(pivotStart, inOffset) >= 31)
+                if (pivotSyntax.Failure is { } pf)
                 {
-                    return new SqlFailure(SqlPhase.Parse, 3075, $"Expression too complex{SqlFailure.QueryExpression}{s[pivotStart..inOffset].TrimEnd()}'.") { ExcerptExact = false };
+                    if (!pf.IsNotModelled && Depth(pivotStart, inOffset) >= 31)
+                    {
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"Expression too complex{SqlFailure.QueryExpression}{s[pivotStart..inOffset].TrimEnd()}'.") { ExcerptExact = false };
+                    }
+                    return SqlFailure.Of(pf, SqlPhase.Parse, s, pivotStart, inOffset);
                 }
-                return SqlFailure.Of(pf, SqlPhase.Parse, s, pivotStart, inOffset);
-            }
-            int trimmedEnd = inOffset;
-            while (trimmedEnd > pivotStart && char.IsWhiteSpace(s[trimmedEnd - 1]))
-            {
-                trimmedEnd--;
-            }
-            if (pivotEnd < trimmedEnd)
-            {
-                _p = pivotEnd;
-                Skip();
-                if (IsSymbol(','))
+                int trimmedEnd = inOffset;
+                while (trimmedEnd > pivotStart && char.IsWhiteSpace(s[trimmedEnd - 1]))
                 {
-                    int commaStop = ScanPivotTailEnd(pivotStart);
-                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (comma){SqlFailure.QueryExpression}{s[pivotStart..commaStop]}'.") { ExcerptExact = false };
+                    trimmedEnd--;
                 }
-                return MissingOperator(pivotStart);
+                if (pivotEnd < trimmedEnd)
+                {
+                    _p = pivotEnd;
+                    Skip();
+                    if (IsSymbol(','))
+                    {
+                        int commaStop = ScanPivotTailEnd(pivotStart);
+                        return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error (comma){SqlFailure.QueryExpression}{s[pivotStart..commaStop]}'.") { ExcerptExact = false };
+                    }
+                    return MissingOperator(pivotStart);
+                }
+                pivot = new Fragment(pivotSyntax, pivotStart, pivotEnd);
+                statement.Fragments.Add(pivot);
+                pivotAdopted = true;
             }
-            pivot = new Fragment(pivotSyntax, pivotStart, pivotEnd);
-            statement.Fragments.Add(pivot);
+            finally
+            {
+                if (!pivotAdopted)
+                {
+                    pivotSyntax.Dispose();
+                }
+            }
             if (Complexity(pivot) is { } complexFailure)
             {
                 return complexFailure;

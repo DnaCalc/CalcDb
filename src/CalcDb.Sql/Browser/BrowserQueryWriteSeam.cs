@@ -603,10 +603,13 @@ internal sealed class BrowserWorkspaceSession : IBrowserWorkspaceSession, IPubli
         {
             return fault;
         }
-        MutationError? err = Coordinator.BeginTrans();
-        return err is { } e
-            ? PortableDaoErrorBridge.MakeDaoFailure(e.Number, WorkspaceErrorSource, e.Describe())
-            : null;
+        // II-08 (BUG-CRB-037): surface deferred-close flush refusals cleanly as PortableServiceFailure instead of throwing.
+        MutationError? err = Coordinator.BeginTrans(out MutationOpen open, out string? reason);
+        if (err is not null || open != MutationOpen.None)
+        {
+            return BrowserSqlVariantBridge.FromMutationOutcome(err, open, reason, WorkspaceErrorSource);
+        }
+        return null;
     }
 
     public PortableServiceFailure? CommitTrans(int options = 0)
@@ -813,12 +816,14 @@ internal sealed class BrowserSqlDatabaseSession : ISqlSchemaDatabase, IBrowserDa
             _workspace.RegisterDatabaseTarget(_cache, reader.CacheSession.File);
         }
 
-        _catalog = CatalogBootstrap.Open(_cache, _d, _pageCount, out _, readProperties: true, overlay: _workspace.Coordinator.OverlayOf(_cache))
+        PrivateOverlay? initialOverlay = _workspace.Coordinator.OverlayOf(_cache);
+        ulong initialExtent = PageCount;
+        _catalog = CatalogBootstrap.Open(_cache, _d, initialExtent, out _, readProperties: true, overlay: initialOverlay)
             ?? reader.Catalog.Snapshot;
-        _queries = QueryCatalog.Read(_cache, _d, _catalog, _pageCount, out _);
-        _relationships = RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out _, _workspace.Coordinator.OverlayOf(_cache)) ?? [];
-        _checkConstraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, _pageCount, out _, _workspace.Coordinator.OverlayOf(_cache)) ?? [];
-        _relationshipContext = new CatalogRelationshipContext(_cache, _d, _relationships, _pageCount, name => EditContext(name, out _));
+        _queries = QueryCatalog.Read(_cache, _d, _catalog, initialExtent, out _, initialOverlay);
+        _relationships = RelationshipCatalog.Read(_cache, _d, _catalog, initialExtent, out _, initialOverlay) ?? [];
+        _checkConstraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, initialExtent, out _, initialOverlay) ?? [];
+        _relationshipContext = new CatalogRelationshipContext(_cache, _d, _relationships, initialExtent, name => EditContext(name, out _));
     }
 
     public bool ReadOnly { get; }
@@ -1774,7 +1779,7 @@ internal sealed class BrowserSqlDatabaseSession : ISqlSchemaDatabase, IBrowserDa
         {
             _catalog = freshCatalog;
         }
-        _queries = QueryCatalog.Read(_cache, _d, _catalog, extent, out _);
+        _queries = QueryCatalog.Read(_cache, _d, _catalog, extent, out _, overlay);
         _relationships = RelationshipCatalog.Read(_cache, _d, _catalog, extent, out _, overlay) ?? [];
         _checkConstraints = CheckConstraintCatalog.Read(_cache, _d, _catalog, extent, out _, overlay) ?? [];
         _relationshipContext = new CatalogRelationshipContext(_cache, _d, _relationships, extent, name => EditContext(name, out _));

@@ -1,3 +1,4 @@
+using System.Numerics;
 using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Foundation;
@@ -86,15 +87,44 @@ public static unsafe class RelationalOrder
             order = Math.Sign(cmp);
             return true;
         }
-        if (Integral(a, out long x) && Integral(b, out long y))
+        if (Integral(a, out long x))
         {
-            order = x.CompareTo(y);
-            return true;
+            if (Integral(b, out long y))
+            {
+                order = x.CompareTo(y);
+                return true;
+            }
+            if (b.Vt == (ushort)VarType.Currency)
+            {
+                // II-11 §§10-13 / T-SQL-31 / T-SQL-35 (BUG-CRB-015): exact Int128 comparison between Integral and Currency.
+                order = ((Int128)x * 10_000).CompareTo((Int128)b.Int64);
+                return true;
+            }
+            if (FloatDouble(b, out double qd))
+            {
+                order = CompareInt64ToDouble(x, qd);
+                return true;
+            }
+            return false;
         }
-        if (a.Vt == (ushort)VarType.Currency && b.Vt == (ushort)VarType.Currency)
+        if (a.Vt == (ushort)VarType.Currency)
         {
-            order = a.Int64.CompareTo(b.Int64);
-            return true;
+            if (b.Vt == (ushort)VarType.Currency)
+            {
+                order = a.Int64.CompareTo(b.Int64);
+                return true;
+            }
+            if (Integral(b, out long y))
+            {
+                order = ((Int128)a.Int64).CompareTo((Int128)y * 10_000);
+                return true;
+            }
+            if (FloatDouble(b, out double qd))
+            {
+                order = CompareCurrencyToDouble(a.Int64, qd);
+                return true;
+            }
+            return false;
         }
         if (a.Vt == (ushort)VarType.Decimal && b.Vt == (ushort)VarType.Decimal)
         {
@@ -128,21 +158,35 @@ public static unsafe class RelationalOrder
             order = Math.Sign(spanA.SequenceCompareTo(spanB));
             return true;
         }
-        if (!Number(a, out double p) || !Number(b, out double q))
+        if (FloatDouble(a, out double p))
         {
-            return false;
-        }
-        if (double.IsNaN(p) || double.IsNaN(q))
-        {
-            ulong bp = BitConverter.DoubleToUInt64Bits(p);
-            ulong bq = BitConverter.DoubleToUInt64Bits(q);
-            ulong kp = (bp & 0x8000_0000_0000_0000ul) != 0 ? ~bp : bp ^ 0x8000_0000_0000_0000ul;
-            ulong kq = (bq & 0x8000_0000_0000_0000ul) != 0 ? ~bq : bq ^ 0x8000_0000_0000_0000ul;
-            order = kp.CompareTo(kq);
+            if (Integral(b, out long y))
+            {
+                order = -CompareInt64ToDouble(y, p);
+                return true;
+            }
+            if (b.Vt == (ushort)VarType.Currency)
+            {
+                order = -CompareCurrencyToDouble(b.Int64, p);
+                return true;
+            }
+            if (!FloatDouble(b, out double q))
+            {
+                return false;
+            }
+            if (double.IsNaN(p) || double.IsNaN(q))
+            {
+                ulong bp = BitConverter.DoubleToUInt64Bits(p);
+                ulong bq = BitConverter.DoubleToUInt64Bits(q);
+                ulong kp = (bp & 0x8000_0000_0000_0000ul) != 0 ? ~bp : bp ^ 0x8000_0000_0000_0000ul;
+                ulong kq = (bq & 0x8000_0000_0000_0000ul) != 0 ? ~bq : bq ^ 0x8000_0000_0000_0000ul;
+                order = kp.CompareTo(kq);
+                return true;
+            }
+            order = p < q ? -1 : p > q ? 1 : p == 0 ? (double.IsNegative(q) ? 1 : 0) - (double.IsNegative(p) ? 1 : 0) : 0;
             return true;
         }
-        order = p < q ? -1 : p > q ? 1 : p == 0 ? (double.IsNegative(q) ? 1 : 0) - (double.IsNegative(p) ? 1 : 0) : 0;
-        return true;
+        return false;
     }
 
     /// <summary>
@@ -179,7 +223,7 @@ public static unsafe class RelationalOrder
         return TryCompare(a, b, collation, out order);
     }
 
-    private static bool Integral(in NativeVariant v, out long value)
+    internal static bool Integral(in NativeVariant v, out long value)
     {
         switch ((VarType)v.Vt)
         {
@@ -199,6 +243,162 @@ public static unsafe class RelationalOrder
                 value = 0;
                 return false;
         }
+    }
+
+    internal static bool FloatDouble(in NativeVariant v, out double value)
+    {
+        switch ((VarType)v.Vt)
+        {
+            case VarType.R4:
+                value = BitConverter.Int32BitsToSingle((int)v.Int64);
+                return true;
+            case VarType.R8 or VarType.Date:
+                value = v.Double;
+                return true;
+            default:
+                value = 0;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Exact mathematical comparison of an <see cref="long"/> against an IEEE 754 <see cref="double"/> without lossy
+    /// 53-bit narrowing, preserving <c>negNaN &lt; -Inf &lt; -0.0 &lt; 0 == +0.0 &lt; +Inf &lt; posNaN</c> (II-11 §§10–20, BUG-CRB-015).
+    /// </summary>
+    internal static int CompareInt64ToDouble(long n, double d)
+    {
+        if (double.IsNaN(d))
+        {
+            return double.IsNegative(d) ? 1 : -1;
+        }
+        if (double.IsInfinity(d))
+        {
+            return double.IsNegativeInfinity(d) ? 1 : -1;
+        }
+        if (d == 0.0)
+        {
+            if (n < 0)
+            {
+                return -1;
+            }
+            if (n > 0)
+            {
+                return 1;
+            }
+            return double.IsNegative(d) ? 1 : 0;
+        }
+        if (n <= 0 && d > 0.0)
+        {
+            return -1;
+        }
+        if (n >= 0 && d < 0.0)
+        {
+            return 1;
+        }
+        const double TwoPow63 = 9223372036854775808.0;
+        const double NegTwoPow63 = -9223372036854775808.0;
+        if (d >= TwoPow63)
+        {
+            return -1;
+        }
+        if (d < NegTwoPow63)
+        {
+            return 1;
+        }
+        if (d == NegTwoPow63)
+        {
+            return n == long.MinValue ? 0 : 1;
+        }
+        double t = double.Truncate(d);
+        long td = (long)t;
+        if (n < td)
+        {
+            return -1;
+        }
+        if (n > td)
+        {
+            return 1;
+        }
+        double frac = d - t;
+        return frac > 0.0 ? -1 : frac < 0.0 ? 1 : 0;
+    }
+
+    /// <summary>
+    /// Exact mathematical comparison of a Currency value (<paramref name="cyScaled"/> / 10,000) against an IEEE 754
+    /// <see cref="double"/> using exact dyadic decomposition, preserving <c>negNaN &lt; -Inf &lt; -0.0 &lt; 0 == +0.0 &lt; +Inf &lt; posNaN</c>
+    /// (II-11 §§10–20, BUG-CRB-015).
+    /// </summary>
+    internal static int CompareCurrencyToDouble(long cyScaled, double d)
+    {
+        if (double.IsNaN(d))
+        {
+            return double.IsNegative(d) ? 1 : -1;
+        }
+        if (double.IsInfinity(d))
+        {
+            return double.IsNegativeInfinity(d) ? 1 : -1;
+        }
+        if (d == 0.0)
+        {
+            if (cyScaled < 0)
+            {
+                return -1;
+            }
+            if (cyScaled > 0)
+            {
+                return 1;
+            }
+            return double.IsNegative(d) ? 1 : 0;
+        }
+
+        ulong bits = BitConverter.DoubleToUInt64Bits(d);
+        bool neg = (bits >> 63) != 0;
+        if (cyScaled <= 0 && !neg)
+        {
+            return -1;
+        }
+        if (cyScaled >= 0 && neg)
+        {
+            return 1;
+        }
+
+        int biasedExp = (int)((bits >> 52) & 0x7FF);
+        ulong frac = bits & 0x000F_FFFF_FFFF_FFFFul;
+        ulong m;
+        int e;
+        if (biasedExp == 0)
+        {
+            m = frac;
+            e = -1074;
+        }
+        else
+        {
+            m = frac | (1ul << 52);
+            e = biasedExp - 1075;
+        }
+
+        ulong absCy = cyScaled == long.MinValue ? (1ul << 63) : (ulong)Math.Abs(cyScaled);
+        UInt128 scaledM = (UInt128)m * 10_000u; // < 2^67
+        int magCmp;
+        if (e >= 0)
+        {
+            magCmp = e >= 61 ? -1 : ((UInt128)absCy).CompareTo(scaledM << e);
+        }
+        else
+        {
+            int shift = -e;
+            int cyBits = 64 - BitOperations.LeadingZeroCount(absCy);
+            if (cyBits + shift >= 68)
+            {
+                // absCy * 2^shift >= 2^67 > scaledM
+                magCmp = 1;
+            }
+            else
+            {
+                magCmp = (((UInt128)absCy) << shift).CompareTo(scaledM);
+            }
+        }
+        return neg ? -magCmp : magCmp;
     }
 
     /// <summary>A numeric value as a double (integers, Single, Double, Date, Currency); false for other types.</summary>

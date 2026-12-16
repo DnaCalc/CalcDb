@@ -1462,16 +1462,18 @@ public static class DdlParser
             while (_p < s.Length && depth > 0)
             {
                 char ch = s[_p];
-                if (ch == '\'')
+                if (ch is '\'' or '"')
                 {
+                    // II-11 / R-SQL-1 / R-SQL-2 (BUG-CRB-023): Access SQL permits both '...' ('' escape) and "..." ("" escape) string literals inside CHECK expressions.
+                    char delim = ch;
                     _p++;
                     bool closed = false;
                     while (_p < s.Length)
                     {
-                        if (s[_p] == '\'')
+                        if (s[_p] == delim)
                         {
                             _p++;
-                            if (_p < s.Length && s[_p] == '\'')
+                            if (_p < s.Length && s[_p] == delim)
                             {
                                 _p++;
                                 continue;

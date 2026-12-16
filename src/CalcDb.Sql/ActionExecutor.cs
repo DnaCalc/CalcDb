@@ -893,9 +893,9 @@ public static unsafe class ActionExecutor
                 bool txnStarted = false;
                 if (wrapStmtTxn)
                 {
-                    if (database.Workspace.BeginTrans() is { } beginErr)
+                    if (!TryBeginStatementTrans(database.Workspace, out SqlFailure? beginFail))
                     {
-                        return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, beginErr.Number, beginErr.Describe()));
+                        return ActionOutcome.Fail(beginFail!);
                     }
                     txnStarted = true;
                 }
@@ -1873,9 +1873,9 @@ public static unsafe class ActionExecutor
             bool txnStarted = false;
             if (wrapStmtTxn)
             {
-                if (database.Workspace.BeginTrans() is { } beginErr)
+                if (!TryBeginStatementTrans(database.Workspace, out SqlFailure? beginFail))
                 {
-                    return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, beginErr.Number, beginErr.Describe()));
+                    return ActionOutcome.Fail(beginFail!);
                 }
                 txnStarted = true;
             }
@@ -2767,6 +2767,29 @@ public static unsafe class ActionExecutor
             return false;
         }
         failure = SqlFailure.Ace(SqlPhase.Execute, err.Number, err.Describe());
+        return true;
+    }
+
+    /// <summary>
+    /// Starts a statement-level transaction without throwing on deferred-close flush refusals (II-08, BUG-CRB-037).
+    /// </summary>
+    private static bool TryBeginStatementTrans(TransactionCoordinator workspace, out SqlFailure? failure)
+    {
+        if (workspace.BeginTrans(out MutationOpen open, out string? reason) is { } beginErr)
+        {
+            failure = SqlFailure.Ace(SqlPhase.Execute, beginErr.Number, beginErr.Describe());
+            return false;
+        }
+        if (open != MutationOpen.None)
+        {
+            string detail = reason ?? open.ToString();
+            string name = detail.StartsWith("NotModelled.", StringComparison.Ordinal)
+                ? detail.Split(':')[0].Trim()
+                : "NotModelled.BeginTrans." + open;
+            failure = SqlFailure.Open(SqlPhase.Execute, name, detail);
+            return false;
+        }
+        failure = null;
         return true;
     }
 

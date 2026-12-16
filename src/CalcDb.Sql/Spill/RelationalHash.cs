@@ -217,10 +217,46 @@ public static unsafe class RelationalHash
             hash = HashBytes(buf, seed ^ 0x1D8E4E27C47D124FUL);
             return true;
         }
-        if (RelationalOrder.Number(value, out double num))
+        if (RelationalOrder.Integral(value, out long intVal))
         {
-            // BitConverter.DoubleToInt64Bits preserves -0.0 distinct from +0.0 and maps all equal numeric
-            // values (e.g. I4 1, R8 1.0, Currency 1.0000) to the exact same 64-bit IEEE representation.
+            // II-11 §20 / T-SQL-31 (BUG-CRB-015): any Integral exactly representable as IEEE-754 double (which includes
+            // every integer representable in Currency, since |Currency| < 2^50 < 2^53) hashes in the exact double
+            // domain; higher-precision VT_I8 values cannot equal any double or Currency and hash in their own domain.
+            double asDouble = intVal;
+            if (RelationalOrder.CompareInt64ToDouble(intVal, asDouble) == 0)
+            {
+                ulong bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(asDouble));
+                hash = Mix64(seed ^ bits ^ 0x2D358DCCAA6C78A5UL);
+            }
+            else
+            {
+                hash = Mix64(seed ^ unchecked((ulong)intVal) ^ 0x4B8F9A21C3E7D605UL);
+            }
+            return true;
+        }
+        if (vt == VarType.Currency)
+        {
+            // II-11 §20 / T-SQL-31 (BUG-CRB-015): Currency (cyScaled / 10,000) is an exact dyadic rational iff
+            // cyScaled % 625 == 0; when exact as double (which covers every integer Currency and exact binary fractions),
+            // hash in the exact double domain so equal Integral/Currency/Double values share one hash.
+            long cyScaled = value.Int64;
+            if (cyScaled % 625 == 0)
+            {
+                double asDouble = (cyScaled / 625) / 16.0;
+                if (RelationalOrder.CompareCurrencyToDouble(cyScaled, asDouble) == 0)
+                {
+                    ulong bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(asDouble));
+                    hash = Mix64(seed ^ bits ^ 0x2D358DCCAA6C78A5UL);
+                    return true;
+                }
+            }
+            hash = Mix64(seed ^ unchecked((ulong)cyScaled) ^ 0x7F3A1C9E5B2D8411UL);
+            return true;
+        }
+        if (RelationalOrder.FloatDouble(value, out double num))
+        {
+            // BitConverter.DoubleToInt64Bits preserves -0.0 distinct from +0.0 and maps all exact-double equal
+            // numeric values (e.g. I4/I8 1, R8 1.0, Currency 1.0000) to the exact same 64-bit IEEE representation.
             ulong bits = unchecked((ulong)BitConverter.DoubleToInt64Bits(num));
             hash = Mix64(seed ^ bits ^ 0x2D358DCCAA6C78A5UL);
             return true;
