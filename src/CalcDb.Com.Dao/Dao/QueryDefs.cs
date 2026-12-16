@@ -829,7 +829,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
             Plan();
             IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
-            result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues);
+            result = SelectRoute.Open(Database, _rawSql, type, options.Value, openValues, fromTempQueryDef: _mode == QueryDefMode.Temporary);
         }
         else
         {

@@ -105,8 +105,8 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
         /// <summary>An open recordset of this Database (or a peer sharing its session) locks the table (<see cref="TableHold.Locked"/>; ACE's 3211).</summary>
         public bool IsTableInUse(string tableName) => database.SharedHold(tableName) == TableHold.Locked;
 
-        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath) =>
-            database.AcquireLinkedSession(databasePath, out error, out failure, out fullPath);
+        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null) =>
+            database.AcquireLinkedSession(databasePath, out error, out failure, out fullPath, password: DatabaseObject.ExtractPasswordFromConnect(connect));
     }
 }
 
@@ -127,7 +127,7 @@ internal static unsafe class SelectRoute
     /// <paramref name="values"/> are a QueryDef's parameter values, one per parameter of the statement in its order, null
     /// where none was assigned (SelectCursor.Open fails 3061 then); the cursor keeps copies.
     /// </summary>
-    public static CallResult Open(DatabaseObject database, string sql, int? type, int options, IReadOnlyList<NativeVariant?>? values = null, string? name = null, bool pessimistic = true, CatalogEntry? queryEntry = null)
+    public static CallResult Open(DatabaseObject database, string sql, int? type, int options, IReadOnlyList<NativeVariant?>? values = null, string? name = null, bool pessimistic = true, CatalogEntry? queryEntry = null, bool fromTempQueryDef = false)
     {
         if (database.PendingDeferredTableDefRefusal("NotModelled.OpenRecordsetWithPendingDeferredTableDef", "OpenRecordset") is { } deferredRefusal)
         {
@@ -226,7 +226,8 @@ internal static unsafe class SelectRoute
                     ? BuildSubqueryDerivedSpec(plan, sql)
                     : null;
             string? resolvedName = name ?? (sql.Length <= 256 ? sql : null);
-            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, initialParameterValues: values);
+            bool hasFixedCrosstabPivotIn = plan.IsCrosstab && HasFixedCrosstabPivotIn(sql);
+            var recordset = new SelectRecordsetObject(database, plan, cursor, recordsetType, singleTableRowSelect, hasOrderBy, snapshotView, snapshotOverlay, options, database.Engine.NextSequence(), joinKeys, hasGroupBy, derivedSpec, name: resolvedName, pessimistic: pessimistic, queryEntry: queryEntry, initialParameterValues: values, fromTempQueryDef: fromTempQueryDef, hasFixedCrosstabPivotIn: hasFixedCrosstabPivotIn);
             if (recordsetType == 4)
             {
                 database.Workspace.Transactions.EndLazyBurst(recordset.PrimarySession.Cache);
@@ -917,9 +918,109 @@ internal static unsafe class SelectRoute
         };
     }
 
+    /// <summary>
+    /// True when a crosstab SQL statement contains a top-level <c>IN (</c> fixed heading list after its top-level
+    /// <c>PIVOT</c> keyword (r-sql-1/b-in-contexts calls 28 &amp; 38).
+    /// </summary>
+    private static bool HasFixedCrosstabPivotIn(string sql)
+    {
+        int i = 0;
+        int depth = 0;
+        bool afterPivot = false;
+        while (i < sql.Length)
+        {
+            char c = sql[i];
+            if (c == '\0')
+            {
+                break;
+            }
+            if (c is '\'' or '"')
+            {
+                char quote = c;
+                i++;
+                while (i < sql.Length)
+                {
+                    if (sql[i] == quote)
+                    {
+                        i++;
+                        if (i < sql.Length && sql[i] == quote)
+                        {
+                            i++;
+                            continue;
+                        }
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if (c == '[')
+            {
+                i++;
+                while (i < sql.Length && sql[i] != ']')
+                {
+                    i++;
+                }
+                if (i < sql.Length)
+                {
+                    i++;
+                }
+                continue;
+            }
+            if (c == '(')
+            {
+                depth++;
+                i++;
+                continue;
+            }
+            if (c == ')')
+            {
+                if (depth > 0)
+                {
+                    depth--;
+                }
+                i++;
+                continue;
+            }
+            if (depth == 0 && (char.IsLetter(c) || c == '_'))
+            {
+                int start = i;
+                while (i < sql.Length && (char.IsLetterOrDigit(sql[i]) || sql[i] == '_'))
+                {
+                    i++;
+                }
+                ReadOnlySpan<char> word = sql.AsSpan(start, i - start);
+                if (!afterPivot)
+                {
+                    if (word.Equals("PIVOT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        afterPivot = true;
+                    }
+                }
+                else if (word.Equals("IN", StringComparison.OrdinalIgnoreCase))
+                {
+                    int j = i;
+                    while (j < sql.Length && char.IsWhiteSpace(sql[j]))
+                    {
+                        j++;
+                    }
+                    if (j < sql.Length && sql[j] == '(')
+                    {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+        return false;
+    }
+
     private static CallResult Published(DatabaseObject database, SqlFailure failure) => failure.IsNotModelled
         ? CallResult.Fail(Failure.NotModelled(failure.NotModelled!, failure.Message))
-        : failure.Number == 3146
+        : failure.Number == 3035 && failure.Phase == SqlPhase.Parse
+            ? CallResult.Fail(Failure.Dao(3035, database.Source, failure.Message) with { HelpFile = null, HelpContext = unchecked((int)0xFFFFFFFF) })
+            : failure.Number == 3146
             ? CallResult.Fail(Failure.Dao(3146, database.Source, failure.Message) with
             {
                 Preceding = new Failure(
@@ -1068,6 +1169,10 @@ internal static class ActionRoute
             {
                 syntax.Dispose();
                 recordsAffected.Fail();
+                if (ReferenceEquals(caller, database))
+                {
+                    database.ClearDdlRecordsAffectedOverride();
+                }
                 return lockRefusal;
             }
             database.Sql.ClearLastLinkedError();
@@ -1083,6 +1188,10 @@ internal static class ActionRoute
                     if (DenyPlanLockRefusal(database, caller, plan) is { } boundLockRefusal)
                     {
                         recordsAffected.Fail();
+                        if (ReferenceEquals(caller, database))
+                        {
+                            database.ClearDdlRecordsAffectedOverride();
+                        }
                         return boundLockRefusal;
                     }
                     if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } dmlDeferredOpen)
@@ -1113,6 +1222,7 @@ internal static class ActionRoute
             // r-str-ado-act/str-schema-change call 9: single-column ALTER TABLE ADD COLUMN on ACCDB depth 0 (options 0)
             // while a SELECT dynaset on the table is open fails 3211 from DAO.Database without IErrorInfo.
             recordsAffected.Fail();
+            database.ClearDdlRecordsAffectedOverride();
             return caller.Fail(3211, SqlMessages.TableInUse(alterAdd.TableName));
         }
         if (source == ActionErrorSource.Database
@@ -1123,11 +1233,16 @@ internal static class ActionRoute
             // r-err-1b/arg-execute-options-99999 calls 7, 15: Database.Execute with Options bits outside
             // DAO.RecordsetOptionEnum (0x0FFF) fails DAO 3001 ("Invalid argument.") from DAO.Database without IErrorInfo.
             recordsAffected.Fail();
+            database.ClearDdlRecordsAffectedOverride();
             return caller.Fail(3001, DaoErrors.InvalidArgument);
         }
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {
             recordsAffected.Fail();
+            if (ReferenceEquals(caller, database))
+            {
+                database.ClearDdlRecordsAffectedOverride();
+            }
             return linkedRefusal;
         }
         return Published(database, caller, outcome, source, options, isRecordedInsertValuesAlone, ref recordsAffected);
@@ -1288,6 +1403,10 @@ internal static class ActionRoute
                 return deferredRefusal;
             }
             recordsAffected.Fail();
+            if (ReferenceEquals(caller, database))
+            {
+                database.ClearDdlRecordsAffectedOverride();
+            }
             return caller.Fail(3065, SelectRoute.CannotExecuteSelect);
         }
         if (query.Family is not { } family || family == QueryFamily.PassThrough)
@@ -1365,6 +1484,14 @@ internal static class ActionRoute
         if (outcome.Failure is not { } failure)
         {
             recordsAffected.Apply(outcome);
+            if (ReferenceEquals(caller, database))
+            {
+                database.OnDatabaseExecuteSucceeded(outcome);
+            }
+            else if (source == ActionErrorSource.QueryDef && !outcome.PreservesRecordsAffected)
+            {
+                database.RememberQueryDefDmlAffected(outcome.RecordsAffected);
+            }
             if (outcome.LastIdentity is long id)
             {
                 database.RecordLastIdentity((int)id);
@@ -1394,11 +1521,19 @@ internal static class ActionRoute
                         && IsRecordedReadOnlyAloneMode(database.Exclusive, options, isInsertValues)))
             {
                 recordsAffected.Fail();
+                if (ReferenceEquals(caller, database))
+                {
+                    database.ClearDdlRecordsAffectedOverride();
+                }
                 return caller.Fail(readOnlyInfo.Number, readOnlyInfo.Message);
             }
             return CallResult.Fail(Failure.NotModelled(failure.NotModelled!, failure.Message));
         }
         recordsAffected.Apply(outcome); // SQL-ACT-FAIL: RecordsAffected reads 0 after every failure without clearing last DML.
+        if (ReferenceEquals(caller, database))
+        {
+            database.ClearDdlRecordsAffectedOverride();
+        }
         if (failure.Number == MutationError.LockedBySession && database.TryResolveCrossEngineLock(out string adoUser))
         {
             // evidence/r-q50-jk44-ddl-vis/vis-cross-conflict-accdb and vis-cross-conflict-mdb calls 87, 91:

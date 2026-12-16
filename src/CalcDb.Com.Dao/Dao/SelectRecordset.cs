@@ -338,7 +338,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CatalogEntry? queryEntry = null,
         object? selectFamily = null,
         object? planRef = null,
-        IReadOnlyList<NativeVariant?>? initialParameterValues = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        IReadOnlyList<NativeVariant?>? initialParameterValues = null,
+        bool fromTempQueryDef = false,
+        bool hasFixedCrosstabPivotIn = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -383,14 +385,29 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _isSingleTableRowSelect = singleTableRowSelect;
         _hasOrderBy = hasOrderBy;
         _isMaterializedSnapshot = recordsetType == 4 && IsMaterializedPlan(plan);
+        bool isSingleTableUnorderedExprSnapshot = !singleTableRowSelect
+            && plan.Sources.Count == 1
+            && plan.Sources[0].Table is not null
+            && !plan.IsUnion
+            && !plan.IsCrosstab
+            && !hasGroupBy
+            && !plan.Columns.Any(static c => c.Origin is ColumnOrigin.GroupKey or ColumnOrigin.Aggregate || c.IsScalarSubquery)
+            && !plan.ChildSelects().Any()
+            && plan.Predicate is SelectPredicate.All or SelectPredicate.DistinctRow
+            && plan.Top is null;
+        // r-q-expr-sql/bind-param-fresh-open call 41: a single-table unordered ACCDB snapshot projecting only
+        // expressions (e.g. PARAMETERS pl Long; SELECT pl + 1 AS v FROM One) keeps its open-time row values across
+        // subsequent catalog writes (QueryDef.SQL put) so MoveFirst succeeds.
         _isLazyUnorderedSnapshot = recordsetType == 4
-            && singleTableRowSelect
+            && (singleTableRowSelect || isSingleTableUnorderedExprSnapshot)
             && !hasOrderBy
             && !isDerived
             && !IsMdb
             && _openLevels.Length == 0
             && _openOverlay is null
             && !SelectRoute.ProjectsMemoOrOle(plan);
+        FromTempQueryDef = fromTempQueryDef;
+        HasFixedCrosstabPivotIn = hasFixedCrosstabPivotIn;
         _snapshotRows = _isLazyUnorderedSnapshot ? [] : null;
         bool candidateJoin = !singleTableRowSelect
             && recordsetType == 2
@@ -450,6 +467,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     public string RecordsetName => _name;
 
     internal bool HasGroupBy { get; }
+
+    internal bool FromTempQueryDef { get; }
+
+    internal bool HasFixedCrosstabPivotIn { get; }
+
+    internal bool IsInvalidatedByRollback => !Closed && _afterRollback == SelectAfterRollback.Invalid;
 
     internal bool IsAppendOnly => _appendOnly;
 
@@ -3351,12 +3374,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 // from DAO.Recordset while keeping the cursor on the prior matching row.
                 return Fail(3071, DaoErrors.ExpressionTooComplex);
             }
-            if (fromMoveNext && !_isDerived && RecordsetType == 4 && !fetch.IsNotModelled && fetch.Phase == SqlPhase.Fetch && fetch.Number == 3464)
+            if (fromMoveNext && !_isDerived && RecordsetType == 4 && !fetch.IsNotModelled && fetch.Phase == SqlPhase.Fetch && fetch.Number is 3464 or 11)
             {
-                // r-sql-1/demand-conversion #54[1].3-#54[3], r-sql-13b/sub-in-list-null-forms #49[0].3-#49[3]:
-                // mid-scan WHERE conversion/comparison failure (SqlPhase.Fetch 3464) on an ad-hoc Snapshot MoveNext
-                // surfaces DAO 3071 from DAO.Recordset without IErrorInfo and enters a temporary "No current record." (3021)
-                // state on Field.Value (with EOF still False) until the next MoveNext() advances past the bad row.
+                // r-sql-1/demand-conversion #54[1].3-#54[3], r-sql-13b/sub-in-list-null-forms #49[0].3-#49[3],
+                // r-q-expr-sql/demand-saved-querydefs #35[1].3: mid-scan WHERE conversion/comparison/division-by-zero
+                // failure (SqlPhase.Fetch 3464 or 11) on an ad-hoc or saved Snapshot MoveNext surfaces DAO 3071 from
+                // DAO.Recordset without IErrorInfo and enters a temporary "No current record." (3021) state on
+                // Field.Value (with EOF still False) until the next MoveNext() advances past the bad row.
                 _lostCurrentAfterWhereFailure = true;
                 return Fail(3071, DaoErrors.ExpressionTooComplex);
             }
@@ -7150,8 +7174,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             && Column.SourceField is { Length: > 0 };
         bool isSnapshotMeta = Recordset.RecordsetType == 4 && (
             isBase
+            || isSingleColumnExpr
             || (Column.Origin == ColumnOrigin.Expression && Column.IsScalarSubquery)
-            || (Column.Origin == ColumnOrigin.GroupKey && Column.SourceColumn is not null)
+            || (Column.Origin == ColumnOrigin.GroupKey && !Column.IsGroupExpressionKey)
+            || (Column.Origin == ColumnOrigin.DerivedColumn && Column.SourceTable == "" && Column.SourceField == "")
             || Column.Origin == ColumnOrigin.Aggregate
             || Column.Origin == ColumnOrigin.Union);
         if (Recordset.RecordsetType == 2 ? (!isBase && !isSingleColumnExpr) : !isSnapshotMeta)
@@ -7173,7 +7199,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 return refused;
             }
         }
-        else if (Recordset.RecordsetType == 2 && HasStoredColumnProperties(Column.SourceTable!, Column.SourceField!) is { } refused)
+        else if (isSingleColumnExpr && HasStoredColumnProperties(Column.SourceTable!, Column.SourceField!) is { } refused)
         {
             return refused;
         }
@@ -7388,11 +7414,31 @@ internal sealed unsafe class SelectFieldObject : DaoObject
 
     private CallResult PropertyPrecision(short fieldType)
     {
+        if (Column.IsCrosstabPivot && Recordset.RecordsetType == 4)
+        {
+            if (!Recordset.HasFixedCrosstabPivotIn)
+            {
+                // r-sql-1/b-in-contexts call 38 (in4): dynamic PIVOT columns (no fixed IN list) fail DAO 3018
+                // ("Could not find field.") from DAO.Field without IErrorInfo on Precision.Value.
+                return Fail(3018, "Could not find field.");
+            }
+            // r-sql-1/b-in-contexts call 28 (in3): fixed PIVOT IN(...) columns report Precision=1033 (non-Decimal).
+            if (fieldType != 20 && PropertyCollatingOrder(fieldType) == 1033)
+            {
+                return Int16(1033);
+            }
+        }
         if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
         {
-            return Recordset.RecordsetType == 4
-                ? Fail(3021, DaoErrors.NoCurrentRecord)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Precision", $"Field.Properties(\"Precision\") of ungrouped aggregate {Column.Name} on type {Recordset.RecordsetType} SELECT (not recorded)"));
+            if (Recordset.RecordsetType == 4)
+            {
+                // r-sql-1/agg-arg-kinds call 63 (akqrs): ungrouped aggregate snapshot opened from a temporary QueryDef
+                // fails DAO 3078 naming '#Temporary QueryDef#' on Precision.Value.
+                return Recordset.FromTempQueryDef
+                    ? Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"))
+                    : Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Precision", $"Field.Properties(\"Precision\") of ungrouped aggregate {Column.Name} on type {Recordset.RecordsetType} SELECT (not recorded)"));
         }
         if (fieldType == 20
             && Recordset.RecordsetType == 4
@@ -7408,9 +7454,19 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             };
         }
         if (fieldType == 20
-            && Column.Origin == ColumnOrigin.BaseColumn
+            && Recordset.RecordsetType == 4
+            && (Column.Origin == ColumnOrigin.Union || (Column.Origin == ColumnOrigin.GroupKey && !Column.IsGroupExpressionKey))
+            && Column.DecimalPrecision is byte decPrec)
+        {
+            // r-fix-expr-sql/union-types-decimal calls 34, 49, 64, 79 & r-fix-expr-sql/eq-decimal-bigint-groups call 103:
+            // Decimal UNION and GROUP BY over derived Decimal UNION report Precision (22).
+            return Int16(decPrec);
+        }
+        if (fieldType == 20
+            && (Column.Origin == ColumnOrigin.BaseColumn || (Column.Origin == ColumnOrigin.GroupKey && Recordset.RecordsetType == 4))
             && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } baseDecCol)
         {
+            // r-fix-expr-sql/eq-decimal-bigint-groups call 49: snapshot GroupKey over stored Decimal(18,4) reports Precision=18.
             return Int16(baseDecCol.NumericPrecision);
         }
         // evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, -mdb:
@@ -7424,11 +7480,30 @@ internal sealed unsafe class SelectFieldObject : DaoObject
 
     private CallResult PropertyScale(short fieldType)
     {
+        if (Column.IsCrosstabPivot && Recordset.RecordsetType == 4)
+        {
+            if (!Recordset.HasFixedCrosstabPivotIn)
+            {
+                // r-sql-1/b-in-contexts call 38 (in4): dynamic PIVOT columns (no fixed IN list) fail DAO 3018
+                // ("Could not find field.") from DAO.Field without IErrorInfo on Scale.Value.
+                return Fail(3018, "Could not find field.");
+            }
+            if (fieldType != 20)
+            {
+                return Int16(0);
+            }
+        }
         if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
         {
-            return Recordset.RecordsetType == 4
-                ? Fail(3021, DaoErrors.NoCurrentRecord)
-                : CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Scale", $"Field.Properties(\"Scale\") of ungrouped aggregate {Column.Name} on type {Recordset.RecordsetType} SELECT (not recorded)"));
+            if (Recordset.RecordsetType == 4)
+            {
+                // r-sql-1/agg-arg-kinds call 63 (akqrs): ungrouped aggregate snapshot opened from a temporary QueryDef
+                // fails DAO 3078 naming '#Temporary QueryDef#' on Scale.Value.
+                return Recordset.FromTempQueryDef
+                    ? Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"))
+                    : Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Scale", $"Field.Properties(\"Scale\") of ungrouped aggregate {Column.Name} on type {Recordset.RecordsetType} SELECT (not recorded)"));
         }
         if (fieldType == 20
             && Recordset.RecordsetType == 4
@@ -7440,9 +7515,19 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             return Int16(decCol.NumericScale);
         }
         if (fieldType == 20
-            && Column.Origin == ColumnOrigin.BaseColumn
+            && Recordset.RecordsetType == 4
+            && (Column.Origin == ColumnOrigin.Union || (Column.Origin == ColumnOrigin.GroupKey && !Column.IsGroupExpressionKey))
+            && Column.DecimalScale is byte decScale)
+        {
+            // r-fix-expr-sql/union-types-decimal calls 34, 49, 64, 79 & r-fix-expr-sql/eq-decimal-bigint-groups call 103:
+            // Decimal UNION and GROUP BY over derived Decimal UNION report Scale (4).
+            return Int16(decScale);
+        }
+        if (fieldType == 20
+            && (Column.Origin == ColumnOrigin.BaseColumn || (Column.Origin == ColumnOrigin.GroupKey && Recordset.RecordsetType == 4))
             && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } baseDecCol)
         {
+            // r-fix-expr-sql/eq-decimal-bigint-groups call 49: snapshot GroupKey over stored Decimal(18,4) reports Scale=4.
             return Int16(baseDecCol.NumericScale);
         }
         return fieldType != 20

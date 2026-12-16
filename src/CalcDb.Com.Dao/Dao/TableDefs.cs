@@ -496,6 +496,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     private string? _sessionConnect;
     private string? _pendingConnect;
     private List<string>? _sessionFieldOrder;
+    private bool _relistFieldsFromCache;
     private DefinitionCollection? _fields;
     private DefinitionCollection? _indexes;
     private PropertiesObject? _properties;
@@ -620,6 +621,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             _owner.Database.InvalidateTableDefRowCount(_entry.Id);
             _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
+            _owner.Database.InvalidateTableDefFields(_entry.Id);
             Refresh();
             _fields?.Relist();
             _indexes?.Relist();
@@ -638,6 +640,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             {
                 _owner.Database.InvalidateTableDefRowCount(_entry.Id);
                 _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
+                _owner.Database.InvalidateTableDefFields(_entry.Id);
                 Refresh();
                 _sessionAttributesOverride = null;
                 _sessionConnect = null;
@@ -921,7 +924,7 @@ internal sealed unsafe class TableDefObject : DaoObject
             {
                 ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-q-wire/retain-tabledef-after-db-close call 19)
                 EmptyNameSource = "DAO.TableDef", // r-dao-1-err-1/coll-name-variants: Item("") of a TableDef's Fields
-                Membership = () => FieldsMembership(reload: true),
+                Membership = () => FieldsMembership(reload: !_relistFieldsFromCache),
                 Refreshed = (_, _) => RefreshHeldFieldsFromDefinition(),
                 PreserveHeldByName = true,
                 Appender = (c, arg) => c.Database.AppendField(this, c, arg),
@@ -937,6 +940,23 @@ internal sealed unsafe class TableDefObject : DaoObject
             };
         }
         return null;
+    }
+
+    internal void RelistFieldsFromCache((string OldName, string NewName)? renamed = null)
+    {
+        if (_fields is null)
+        {
+            return;
+        }
+        _relistFieldsFromCache = true;
+        try
+        {
+            _fields.Relist(renamed: renamed);
+        }
+        finally
+        {
+            _relistFieldsFromCache = false;
+        }
     }
 
     internal void NotifyFieldRenamed(string oldName, string newName)
@@ -1013,6 +1033,16 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), null);
         }
+        // r-cplx-rebuild/calc-schema-change calls 69, 84, 99, 127: TableDef.Fields stays cached in the Database
+        // session across SQL ALTER TABLE DROP COLUMN until TableDef.Fields.Refresh() or TableDefs.Refresh(), while
+        // DAO Field.Name put, Fields.Append, and Fields.Delete update that cached membership in place.
+        if (!reload && !IsLinked && !DroppedByPeer
+            && _owner.Database.TryGetCachedTableDefFields(_entry.Id) is { } cachedEntries)
+        {
+            (ColumnDescriptor Column, PropertyBlob? Blob)[] cached = [.. cachedEntries];
+            _sessionFieldOrder = [.. cached.Select(c => c.Column.Name)];
+            return ([.. cached.Select(c => c.Column.Name)], (c, i) => new DefinitionFieldObject(c, this, cached[i].Column, null, i, cachedBlob: cached[i].Blob), null);
+        }
         ColumnDescriptor[] visibleColumns = [.. d.Columns.Where(IsVisibleTableDefColumn)];
         // Keep the TableDef.Fields collection in its initial session order across Field.OrdinalPosition puts and
         // Fields.Refresh() (r-dao-1b/coll-fields-ordinalposition #20-21, r-q58-ready-gate/coll-fields-ordinalposition-accdb #39-40),
@@ -1046,7 +1076,11 @@ internal sealed unsafe class TableDefObject : DaoObject
             string colName = _sessionFieldOrder[i];
             ordered[i] = visibleColumns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
         }
-        return ([.. ordered.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i], null, i), null);
+        if (!IsLinked && !DroppedByPeer)
+        {
+            _owner.Database.CacheTableDefFields(_entry.Id, ordered, Blob);
+        }
+        return ([.. ordered.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i], null, i, cachedBlob: Blob), null);
     }
 
     private CallResult IndexesCollection() => InitializeIndexesCollection() ?? Object(_indexes!);
@@ -1577,6 +1611,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private ColumnDescriptor _column;
     private readonly IndexColumn? _indexColumn;
     private readonly int _ordinal;
+    private readonly PropertyBlob? _cachedBlob;
     private PropertiesObject? _properties;
     private bool _validationRuleRead;
     private string? _validationRuleOverride;
@@ -1601,7 +1636,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     internal void ClearRenamedValidationRule() => _validationRuleOverride = "";
 
     /// <param name="table">The TableDef of a TableDef field; null for an index field or a ComplexType sub-field, whose further members are not yet built.</param>
-    public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal, bool isComplexSubField = false) : base(Decl, Vtable, owner.Engine, "DAO.Field")
+    public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal, bool isComplexSubField = false, PropertyBlob? cachedBlob = null) : base(Decl, Vtable, owner.Engine, "DAO.Field")
     {
         _owner = owner;
         _table = table;
@@ -1609,6 +1644,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         _column = column;
         _indexColumn = indexColumn;
         _ordinal = ordinal;
+        _cachedBlob = cachedBlob;
         owner.AddRef();
         table?.AddRef();
     }
@@ -1700,10 +1736,15 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private CallResult OfColumnOrTable(Func<TableDefObject?, CallResult> op) =>
         _table is { } t ? op(t) : _isComplexSubField ? op(null) : Fail(3219, DaoErrors.InvalidOperation);
 
-    /// <summary>The column's stored map in the table's blob (CAT-P), by the column's exact name.</summary>
-    private PropertyMap? ColumnMap(TableDefObject t) => t.Blob?.Map(PropertySectionKind.ColumnValues, _column.Name);
+    private PropertyBlob? EffectiveBlob(TableDefObject t) =>
+        t.Definition?.Columns.Any(c => string.Equals(c.Name, _column.Name, StringComparison.OrdinalIgnoreCase)) == true
+            ? t.Blob
+            : (_cachedBlob ?? t.Blob);
 
-    private CallResult Stored(string name, CallResult unset) => OfTable(t => ColumnFacts.Stored(t.Blob, _column, name, unset));
+    /// <summary>The column's stored map in the table's blob (CAT-P), by the column's exact name.</summary>
+    private PropertyMap? ColumnMap(TableDefObject t) => EffectiveBlob(t)?.Map(PropertySectionKind.ColumnValues, _column.Name);
+
+    private CallResult Stored(string name, CallResult unset) => OfTable(t => ColumnFacts.Stored(EffectiveBlob(t), _column, name, unset));
 
     /// <summary>
     /// <c>Field.ValidationRule</c> get: a read on a <see cref="DefinitionFieldObject"/> that has not yet been read returns
@@ -1719,7 +1760,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private CallResult GetValidationRule() => OfTable(t =>
     {
         _validationRuleRead = true;
-        return _validationRuleOverride is not null ? Text(_validationRuleOverride) : ColumnFacts.Stored(t.Blob, _column, "ValidationRule", Text(""));
+        return _validationRuleOverride is not null ? Text(_validationRuleOverride) : ColumnFacts.Stored(EffectiveBlob(t), _column, "ValidationRule", Text(""));
     });
 
     private CallResult PutExpression(nint valueArg) => OfTable(_ =>

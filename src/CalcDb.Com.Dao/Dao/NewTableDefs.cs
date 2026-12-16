@@ -634,6 +634,16 @@ internal sealed unsafe class NewFieldObject : DaoObject
         {
             fieldName = Args.Text(name) ?? "";
         }
+        if (fieldName.Length > 64)
+        {
+            // r-q-cat-txn-lock/cat-b-names-fields-indexes-relations call 114: attached ACCDB TableDef.CreateField with a
+            // >64-character name fails DAO 3001 ("Invalid argument.") from DAO.TableDef without IErrorInfo.
+            return forAttachedTable && !isJet4
+                ? CallResult.Fail(Failure.Dao(3001, "DAO.TableDef", DaoErrors.InvalidArgument))
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.DaoCreateFieldNameOver64",
+                    $"CreateField with a >64-character name ({(forAttachedTable ? "attached" : "draft")}, {(isJet4 ? "Jet 4 MDB" : "ACCDB")}) is not recorded"));
+        }
 
         bool typeOmitted = type == 0 || TypedCall.IsMissing(Args.Cell(type));
         int? fieldType;

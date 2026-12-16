@@ -48,7 +48,7 @@ public interface ISqlSessionHost
 
     TextSortOrder? SortOrder => null;
 
-    ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath)
+    ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null)
     {
         error = LinkedTargetError.None;
         failure = null;
@@ -299,7 +299,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             && !string.IsNullOrWhiteSpace(linkedEntry.Database)
             && !string.IsNullOrWhiteSpace(linkedEntry.ForeignName))
         {
-            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out string? hostDetail, out string hostFullPath) is { } pooledSession)
+            if (host.AcquireLinkedSession(linkedEntry.Database, out LinkedTargetError hostErr, out string? hostDetail, out string hostFullPath, linkedEntry.Connect) is { } pooledSession)
             {
                 CatalogEntry? targetEntry = pooledSession.Catalog.LocalTables(pooledSession.Format)
                     .FirstOrDefault(e => string.Equals(e.Name, linkedEntry.ForeignName, StringComparison.OrdinalIgnoreCase));
