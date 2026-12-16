@@ -209,7 +209,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             if (!_queriesLoaded)
             {
                 _queriesLoaded = true;
-                _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _);
+                _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _, HasActiveOverlaySchema ? Transactions.OverlayOf(Cache) : null);
             }
             return _queries;
         }
@@ -412,7 +412,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         {
             return null;
         }
-        if (_session.CheckConstraints(out failure) is not { } checkConstraints)
+        if (_session.CheckConstraints(out failure, Transactions.OverlayOf(Cache), Catalog, PageCount) is not { } checkConstraints)
         {
             return null;
         }
@@ -555,7 +555,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         failure = null;
         if (_overlayRelationships is null)
         {
-            _overlayRelationships = RelationshipCatalog.Read(Cache, Format, Catalog, PageCount, out failure);
+            _overlayRelationships = RelationshipCatalog.Read(Cache, Format, Catalog, PageCount, out failure, Transactions.OverlayOf(Cache));
             if (_overlayRelationships is null)
             {
                 failure = "MSysRelationships cannot be read: " + failure;

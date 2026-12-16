@@ -1,7 +1,6 @@
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
 using CalcDb.Foundation;
-using CalcDb.Foundation.Diagnostics;
 using CalcDb.Values;
 
 namespace CalcDb.Com.Ado;
@@ -238,14 +237,12 @@ internal abstract class AdoObject : DispatchObject
     protected AdoObject(InterfaceDecl declaration, nint vtable, string source) : base(declaration, vtable)
     {
         Source = source;
-        CostCounters.Current.WrappersCreated++;
     }
 
     protected AdoObject(InterfaceDecl declaration, nint vtable, string source, ConnectionPointHub connectionPoints)
         : base(declaration, vtable, connectionPoints)
     {
         Source = source;
-        CostCounters.Current.WrappersCreated++;
     }
 
     public string Source { get; }
@@ -371,14 +368,26 @@ internal static unsafe class AdoArgs
     public static T? ObjectOf<T>(nint arg) where T : ComObject => Args.ObjectOf<T>(arg);
 
     /// <summary>Whether an argument is an object reference (of any implementation, or Nothing).</summary>
-    public static bool IsObject(nint arg) => arg != 0 && ((VarType)Args.Cell(arg)->Vt & ~VarType.ByRef) is VarType.Dispatch or VarType.Unknown;
-
-
+    public static bool IsObject(nint arg)
+    {
+        if (arg == 0)
+        {
+            return false;
+        }
+        NativeVariant* raw = Args.Cell(arg);
+        if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return ((VarType)raw->Vt & ~VarType.ByRef) is VarType.Dispatch or VarType.Unknown;
+        }
+        NativeVariant deref = ByRefValues.Dereference(raw);
+        return ((VarType)deref.Vt & ~VarType.ByRef) is VarType.Dispatch or VarType.Unknown;
+    }
 }
 
 /// <summary>
-/// ADO collection lookup by a VARIANT index (II-12 §28): an I2 or I4 ordinal, or a name compared exactly. Only these
-/// were asked; any other index form, and a name that matches only in another case, is a named gap, never a guess.
+/// ADO collection lookup by a VARIANT index (II-12 §28): an I2 or I4 ordinal, or a name compared exactly (by value,
+/// typed ByRef, or one-level VT_BYREF|VT_VARIANT; BUG-CRB-031). Only these were asked; any other index form, and a
+/// name that matches only in another case, is a named gap, never a guess.
 /// </summary>
 internal static unsafe class AdoLookup
 {
@@ -396,12 +405,17 @@ internal static unsafe class AdoLookup
         {
             return Outcome.NotAsked;
         }
-        NativeVariant* v = Args.Cell(index);
-        switch ((VarType)v->Vt)
+        NativeVariant* raw = Args.Cell(index);
+        if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return Outcome.NotAsked;
+        }
+        NativeVariant deref = ByRefValues.Dereference(raw);
+        switch ((VarType)deref.Vt)
         {
             case VarType.I2:
             case VarType.I4:
-                long i = (VarType)v->Vt == VarType.I2 ? (short)v->Int64 : (int)v->Int64;
+                long i = (VarType)deref.Vt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
                 if (i < 0 || i >= names.Count)
                 {
                     return Outcome.NotFound;
@@ -409,7 +423,7 @@ internal static unsafe class AdoLookup
                 ordinal = (int)i;
                 return Outcome.Found;
             case VarType.Bstr:
-                string name = Args.Text(index) ?? "";
+                string name = deref.Pointer == 0 ? "" : System.Runtime.InteropServices.Marshal.PtrToStringBSTR(deref.Pointer);
                 for (int k = 0; k < names.Count; k++)
                 {
                     if (string.Equals(names[k], name, StringComparison.Ordinal))

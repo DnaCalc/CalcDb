@@ -161,6 +161,22 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
     }
 
+    /// <summary>
+    /// Reads saved queries (<c>MSysQueries</c>) over an optional transaction <paramref name="overlay"/> without mutating
+    /// the committed session cache (BUG-CRB-037).
+    /// </summary>
+    public QueryCatalog? ReadQueries(out string? failure, PrivateOverlay? overlay = null, CatalogSnapshot? catalog = null, ulong? pageCount = null)
+    {
+        if (overlay is null && catalog is null && pageCount is null)
+        {
+            QueryCatalog? cached = Queries;
+            failure = _queriesFailure;
+            return cached;
+        }
+        ulong extent = pageCount ?? (overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay));
+        return QueryCatalog.Read(Cache, Format, catalog ?? Catalog, extent, out failure, overlay);
+    }
+
     /// <summary>The reason <see cref="Queries"/> could not be read, or null.</summary>
     public string? QueriesFailure => _queriesFailure;
 
@@ -712,10 +728,24 @@ public sealed class ComDatabaseSession : IPublicationTarget
         return _relationships;
     }
 
-    /// <summary>MSysObjects Type 9 SQL CHECK constraints, read once per session at first use; null with the reason when unreadable.</summary>
-    public IReadOnlyList<CheckConstraintCatalogEntry>? CheckConstraints(out string? failure)
+    /// <summary>MSysObjects Type 9 SQL CHECK constraints, read once per session at first use (or on demand over <paramref name="overlay"/>); null with the reason when unreadable.</summary>
+    public IReadOnlyList<CheckConstraintCatalogEntry>? CheckConstraints(
+        out string? failure,
+        PrivateOverlay? overlay = null,
+        CatalogSnapshot? catalog = null,
+        ulong? pageCount = null)
     {
         failure = null;
+        if (overlay is not null || catalog is not null || pageCount is not null)
+        {
+            ulong extent = pageCount ?? (overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay));
+            IReadOnlyList<CheckConstraintCatalogEntry>? read = CheckConstraintCatalog.Read(Cache, Format, catalog ?? Catalog, extent, out failure, overlay);
+            if (read is null)
+            {
+                failure = "MSysObjects CHECK constraints cannot be read: " + failure;
+            }
+            return read;
+        }
         if (_checkConstraints is null)
         {
             _checkConstraints = CheckConstraintCatalog.Read(Cache, Format, Catalog, PageCount, out failure);
@@ -798,10 +828,15 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
-    /// A SchemaWriter over this session's cache, catalog and extent, the one route of TableDefs.Append and SQL DDL
-    /// (W-07/native-metadata-write). Null with the reason when a prior catalog reload failed.
+    /// A SchemaWriter over this session's cache, catalog, extent, and optional transaction <paramref name="overlay"/>,
+    /// the one route of TableDefs.Append and SQL DDL (W-07/native-metadata-write). Null with the reason when a prior
+    /// catalog reload failed.
     /// </summary>
-    public SchemaWriter? OpenSchemaWriter(out string? failure)
+    public SchemaWriter? OpenSchemaWriter(
+        out string? failure,
+        PrivateOverlay? overlay = null,
+        CatalogSnapshot? catalog = null,
+        ulong? pageCount = null)
     {
         if (_schemaFailure is { } stale)
         {
@@ -809,7 +844,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
             return null;
         }
         failure = null;
-        return new SchemaWriter(Cache, Format, Catalog, PageCount, Header.SortOrder);
+        ulong extent = pageCount ?? (overlay is null ? PageCount : PageAllocator.ExtentOf(Cache, PageCount, overlay));
+        return new SchemaWriter(Cache, Format, catalog ?? Catalog, extent, Header.SortOrder, overlay);
     }
 
     /// <summary>

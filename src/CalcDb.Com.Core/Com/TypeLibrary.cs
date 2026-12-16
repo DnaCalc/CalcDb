@@ -104,11 +104,19 @@ public static unsafe partial class TypeLibrary
                 failure = cached.Failure;
                 return cached.Library;
             }
+            bool isCompanion = !DeclarationIndex.Libraries.Contains(decl);
             string path = Path.Combine(ImageDirectory, ImageFile(decl));
             int hr = OleAut.LoadTypeLibEx(path, 2 /* REGKIND_NONE */, out nint library);
+            if ((hr < 0 || library == 0) && isCompanion)
+            {
+                hr = LoadOrBuildCompanion(decl, out library);
+            }
             if (hr < 0 || library == 0)
             {
-                BuildFailureStep = $"LoadTypeLibEx {path} failed with 0x{hr:X8}";
+                if (!isCompanion)
+                {
+                    BuildFailureStep = $"LoadTypeLibEx {path} failed with 0x{hr:X8}";
+                }
                 failure = hr < 0 ? hr : HResults.E_UNEXPECTED;
                 return 0;
             }
@@ -116,6 +124,40 @@ public static unsafe partial class TypeLibrary
             failure = hr;
             return library;
         }
+    }
+
+    /// <summary>
+    /// Materializes a companion library (e.g. ADOX; BUG-CRB-031, II-13 §11) into a process-scoped temporary image and
+    /// loads it via <c>LoadTypeLibEx</c> (falling back to the built in-memory <c>ITypeLib</c> if reload fails) without
+    /// modifying <see cref="BuildFailureStep"/> or the primary deployment directory.
+    /// </summary>
+    private static int LoadOrBuildCompanion(LibraryDecl decl, out nint library)
+    {
+        library = 0;
+        string tempDir = Path.Combine(Path.GetTempPath(), "calcdb-companion-" + Environment.ProcessId);
+        string tempPath = Path.Combine(tempDir, ImageFile(decl));
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+        }
+        catch (Exception)
+        {
+            tempPath = Path.Combine(Path.GetTempPath(), $"CalcDb.{decl.Name}.{Environment.ProcessId}.tlb");
+        }
+        int hr = Build(decl, tempPath, out nint built, recordFailureStep: false, fallbackMissingTypesToDispatch: true);
+        if (hr < 0 || built == 0)
+        {
+            return hr < 0 ? hr : HResults.E_UNEXPECTED;
+        }
+        int loadHr = OleAut.LoadTypeLibEx(tempPath, 2 /* REGKIND_NONE */, out nint loaded);
+        if (loadHr >= 0 && loaded != 0)
+        {
+            Release(built);
+            library = loaded;
+            return loadHr;
+        }
+        library = built;
+        return HResults.S_OK;
     }
 
     /// <summary>The directory of the native CalcDb.dll; under a managed host, the application's base directory.</summary>
@@ -135,7 +177,15 @@ public static unsafe partial class TypeLibrary
     /// Build a library from its declarations in its captured system kind and save it to <paramref name="saveAs"/>. The
     /// result is the in-memory library, whose offsets are in that kind's units: callers use the loaded image.
     /// </summary>
-    internal static int Build(LibraryDecl decl, string saveAs, out nint library)
+    internal static int Build(LibraryDecl decl, string saveAs, out nint library) =>
+        Build(decl, saveAs, out library, recordFailureStep: true, fallbackMissingTypesToDispatch: false);
+
+    private static int Build(
+        LibraryDecl decl,
+        string saveAs,
+        out nint library,
+        bool recordFailureStep,
+        bool fallbackMissingTypesToDispatch)
     {
         library = 0;
         nint create = 0;
@@ -219,7 +269,7 @@ public static unsafe partial class TypeLibrary
                         nint block = (nint)NativeMemory.AllocZeroed((nuint)bytes);
                         arena.Add(block);
                         return block;
-                    });
+                    }, fallbackMissingTypesToDispatch);
                     Check(((delegate* unmanaged<nint, TypeDesc*, int>)Vt(ti)[17])(ti, &target), a.Name + " SetTypeDescAlias");
                 }
                 finally
@@ -253,7 +303,7 @@ public static unsafe partial class TypeLibrary
                 Check(((delegate* unmanaged<nint, uint, uint, int>)Vt(ti)[10])(ti, 0, baseRef), $"{i.Name} AddImplType");
                 for (int k = 0; k < i.Entries.Count; k++)
                 {
-                    AddFunction(ti, k, i.Entries[k], infos, i.Name, pointerBytes, 1 /* FUNC_PUREVIRTUAL */);
+                    AddFunction(ti, k, i.Entries[k], infos, i.Name, pointerBytes, 1 /* FUNC_PUREVIRTUAL */, fallbackMissingTypesToDispatch);
                 }
             }
             foreach (MetadataDecl m in decl.MetadataList)
@@ -263,7 +313,7 @@ public static unsafe partial class TypeLibrary
                 Check(((delegate* unmanaged<nint, uint, uint, int>)Vt(ti)[10])(ti, 0, baseRef), $"{m.Name} AddImplType");
                 for (int k = 0; k < m.Functions.Count; k++)
                 {
-                    AddFunction(ti, k, m.Functions[k], infos, m.Name, pointerBytes, m.Kind == 4 ? 4 /* FUNC_DISPATCH */ : 1);
+                    AddFunction(ti, k, m.Functions[k], infos, m.Name, pointerBytes, m.Kind == 4 ? 4 /* FUNC_DISPATCH */ : 1, fallbackMissingTypesToDispatch);
                 }
             }
             foreach (CoclassDecl c in decl.Coclasses)
@@ -311,7 +361,10 @@ public static unsafe partial class TypeLibrary
         }
         catch (TypeLibraryException e)
         {
-            BuildFailureStep = e.Message;
+            if (recordFailureStep)
+            {
+                BuildFailureStep = e.Message;
+            }
             return e.HResult;
         }
         finally
@@ -454,7 +507,7 @@ public static unsafe partial class TypeLibrary
         }
     }
 
-    private static void AddFunction(nint ti, int index, VtableEntryDecl entry, Dictionary<string, nint> infos, string owner, int pointerBytes, int funcKind)
+    private static void AddFunction(nint ti, int index, VtableEntryDecl entry, Dictionary<string, nint> infos, string owner, int pointerBytes, int funcKind, bool fallbackMissingTypesToDispatch)
     {
         var arena = new List<nint>();
         nint Alloc(int bytes)
@@ -472,7 +525,7 @@ public static unsafe partial class TypeLibrary
             for (int k = 0; k < count; k++)
             {
                 ParamDecl p = entry.Parameters[k];
-                parameters[k].Type = TypeOf(p.Type, ti, infos, Alloc);
+                parameters[k].Type = TypeOf(p.Type, ti, infos, Alloc, fallbackMissingTypesToDispatch);
                 parameters[k].Param.Flags = (ushort)p.Flags;
                 if (p.Default is { } d)
                 {
@@ -504,7 +557,7 @@ public static unsafe partial class TypeLibrary
             desc->ParameterCount = (short)count;
             desc->OptionalCount = (short)entry.OptionalCount;
             desc->VtableOffset = (short)(entry.VtableOffset / 8 * pointerBytes); // captured in x64 bytes
-            desc->Result.Type = TypeOf(entry.ReturnType, ti, infos, Alloc);
+            desc->Result.Type = TypeOf(entry.ReturnType, ti, infos, Alloc, fallbackMissingTypesToDispatch);
             desc->FuncFlags = (ushort)entry.FuncFlags;
             Check(((delegate* unmanaged<nint, uint, FuncDesc*, int>)Vt(ti)[9])(ti, (uint)index, desc), $"{owner}.{entry.Name} AddFuncDesc");
 
@@ -545,19 +598,27 @@ public static unsafe partial class TypeLibrary
     }
 
     /// <summary>A TYPEDESC for the captured type text: "PTR …", "SAFEARRAY …", "USERDEFINED name" or a VT name.</summary>
-    private static TypeDesc TypeOf(string text, nint ti, Dictionary<string, nint> infos, Func<int, nint> alloc)
+    private static TypeDesc TypeOf(string text, nint ti, Dictionary<string, nint> infos, Func<int, nint> alloc, bool fallbackMissingTypesToDispatch)
     {
         if (text.StartsWith("PTR ", StringComparison.Ordinal) || text.StartsWith("SAFEARRAY ", StringComparison.Ordinal))
         {
             bool pointer = text[0] == 'P';
             var inner = (TypeDesc*)alloc(sizeof(TypeDesc));
-            *inner = TypeOf(text[(pointer ? 4 : 10)..], ti, infos, alloc);
+            *inner = TypeOf(text[(pointer ? 4 : 10)..], ti, infos, alloc, fallbackMissingTypesToDispatch);
             return new TypeDesc { Inner = (nint)inner, Vt = (ushort)(pointer ? 26 : 27) };
         }
         if (text.StartsWith("USERDEFINED ", StringComparison.Ordinal))
         {
             string name = text[12..];
-            uint href = Reference(ti, infos.TryGetValue(name, out nint target) ? target : throw new TypeLibraryException("unknown type " + name, HResults.TYPE_E_ELEMENTNOTFOUND));
+            if (!infos.TryGetValue(name, out nint target))
+            {
+                if (!fallbackMissingTypesToDispatch)
+                {
+                    throw new TypeLibraryException("unknown type " + name, HResults.TYPE_E_ELEMENTNOTFOUND);
+                }
+                target = infos["IDispatch"];
+            }
+            uint href = Reference(ti, target);
             return new TypeDesc { Inner = (nint)href, Vt = 29 };
         }
         return new TypeDesc { Vt = VarTypeNamed(text) };

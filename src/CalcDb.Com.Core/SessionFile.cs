@@ -25,15 +25,19 @@ public sealed class SessionFile : IPositionedFile
     /// </summary>
     private sealed class SharedBacking
     {
+        private const int ErrorInvalidHandle = 6;
         private static readonly Lock RegistryGate = new();
         private static readonly Dictionary<string, SharedBacking> Active = new(StringComparer.OrdinalIgnoreCase);
 
         private readonly Lock _ioGate = new();
         private readonly string _fullPath;
         private readonly bool _registered;
-        private WindowsFile _handle;
+        private WindowsFile? _handle;
+        private volatile bool _poisoned;
+        private int? _poisonNativeError;
         private int _refs = 1;
         private DateTime _lastLocalWriteUtc;
+        internal Func<string, Admission, OpenResult>? ReopenOverride;
 
         private SharedBacking(string fullPath, WindowsFile handle, bool registered)
         {
@@ -74,27 +78,62 @@ public sealed class SessionFile : IPositionedFile
             }
         }
 
+        public bool IsPoisoned => _poisoned;
+
         public bool Writable
         {
             get
             {
                 lock (_ioGate)
                 {
-                    return _handle.Admission is Admission.Exclusive or Admission.SingleWriterShareRead;
+                    return _handle is { Admission: Admission.Exclusive or Admission.SingleWriterShareRead };
                 }
             }
         }
+
+        private bool MatchesIdentity(FileIdentity candidate) =>
+            candidate.VolumeSerial == Identity.VolumeSerial && candidate.FileId == Identity.FileId;
+
+        private OpenResult OpenHandle(string path, Admission admission) =>
+            ReopenOverride is { } custom ? custom(path, admission) : WindowsFile.Open(path, admission);
+
+        private void PoisonUnderLock(int? nativeError)
+        {
+            _handle = null;
+            _poisoned = true;
+            _poisonNativeError = nativeError is > 0 ? nativeError : ErrorInvalidHandle;
+        }
+
+        private TransferReceipt PoisonedTransfer(ulong offset, int length) => new()
+        {
+            FileIncarnation = Incarnation,
+            RequestId = 0,
+            RequestGeneration = 0,
+            Attempted = new ByteRange(offset, checked(offset + (ulong)length)),
+            Status = TransferStatus.Failed,
+            BackendReportedCount = null,
+            ProvenPrefixBytes = 0,
+            PossibleEffect = null,
+            NativeError = _poisonNativeError ?? ErrorInvalidHandle,
+        };
 
         public static SharedBacking? OpenOrJoinReader(string path, out OpenResult opened)
         {
             string full = Path.GetFullPath(path);
             lock (RegistryGate)
             {
-                if (Active.TryGetValue(full, out SharedBacking? existing) && existing._refs > 0)
+                if (Active.TryGetValue(full, out SharedBacking? existing) && existing._refs > 0 && !existing._poisoned)
                 {
-                    existing._refs++;
-                    opened = new OpenResult(existing._handle, 0, false);
-                    return existing;
+                    lock (existing._ioGate)
+                    {
+                        if (!existing._poisoned && existing._handle is { } currentHandle)
+                        {
+                            existing._refs++;
+                            opened = new OpenResult(currentHandle, 0, false);
+                            return existing;
+                        }
+                    }
+                    Active.Remove(full);
                 }
             }
             opened = WindowsFile.Open(full, Admission.ReaderOnly);
@@ -104,11 +143,18 @@ public sealed class SessionFile : IPositionedFile
             }
             lock (RegistryGate)
             {
-                if (Active.TryGetValue(full, out SharedBacking? raced) && raced._refs > 0)
+                if (Active.TryGetValue(full, out SharedBacking? raced) && raced._refs > 0 && !raced._poisoned)
                 {
-                    file.Dispose();
-                    raced._refs++;
-                    return raced;
+                    lock (raced._ioGate)
+                    {
+                        if (!raced._poisoned && raced._handle is not null)
+                        {
+                            file.Dispose();
+                            raced._refs++;
+                            return raced;
+                        }
+                    }
+                    Active.Remove(full);
                 }
                 var created = new SharedBacking(full, file, registered: true);
                 Active[full] = created;
@@ -127,6 +173,10 @@ public sealed class SessionFile : IPositionedFile
 
         public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, ref bool holderHasLease, IFormatPageCipher? cipher = null)
         {
+            if (_poisoned)
+            {
+                return "the session's file handle is no longer valid after a previous reopen failure";
+            }
             // Pin cached pages before taking _ioGate so an in-flight native load waiting on _ioGate in ReadAt cannot deadlock.
             ulong initialExtent = GetExtent();
             Dictionary<ulong, byte[]>? expectedPages = null;
@@ -148,6 +198,10 @@ public sealed class SessionFile : IPositionedFile
             }
             lock (_ioGate)
             {
+                if (_handle is null)
+                {
+                    return "the session's file handle is no longer valid after a previous reopen failure";
+                }
                 if (_handle.Admission is Admission.Exclusive or Admission.SingleWriterShareRead)
                 {
                     if (!holderHasLease)
@@ -158,7 +212,8 @@ public sealed class SessionFile : IPositionedFile
                     return null;
                 }
                 _handle.Dispose();
-                OpenResult writer = WindowsFile.Open(_fullPath, Admission.SingleWriterShareRead);
+                _handle = null;
+                OpenResult writer = OpenHandle(_fullPath, Admission.SingleWriterShareRead);
                 if (writer.File is not { } file)
                 {
                     string why = writer.SharingViolation
@@ -166,7 +221,7 @@ public sealed class SessionFile : IPositionedFile
                         : $"the file cannot be opened for writing (Win32 {writer.NativeError})";
                     return RestoreUnderLock(why);
                 }
-                if (file.Identity.VolumeSerial != Identity.VolumeSerial || file.Identity.FileId != Identity.FileId)
+                if (!MatchesIdentity(file.Identity))
                 {
                     file.Dispose();
                     return RestoreUnderLock("the path names another file object than the session's");
@@ -194,6 +249,7 @@ public sealed class SessionFile : IPositionedFile
                         || !expected.AsSpan().SequenceEqual(plainOnDisk))
                     {
                         _handle.Dispose();
+                        _handle = null;
                         return RestoreUnderLock($"page {page} changed in the file while the session held no lease");
                     }
                 }
@@ -208,12 +264,19 @@ public sealed class SessionFile : IPositionedFile
 
         private string RestoreUnderLock(string why)
         {
-            OpenResult reader = WindowsFile.Open(_fullPath, Admission.ReaderOnly);
+            OpenResult reader = OpenHandle(_fullPath, Admission.ReaderOnly);
             if (reader.File is { } file)
             {
-                _handle = file;
-                return why;
+                if (MatchesIdentity(file.Identity))
+                {
+                    _handle = file;
+                    return why;
+                }
+                file.Dispose();
+                PoisonUnderLock(nativeError: null);
+                return why + "; the path names another file object than the session's";
             }
+            PoisonUnderLock(reader.NativeError);
             return why + $"; the reader handle could not be reopened (Win32 {reader.NativeError})";
         }
 
@@ -221,7 +284,7 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                return _handle.ReadAt(offset, buffer, cancellation);
+                return _handle is { } handle ? handle.ReadAt(offset, buffer, cancellation) : PoisonedTransfer(offset, buffer.Length);
             }
         }
 
@@ -229,7 +292,11 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                TransferReceipt receipt = _handle.WriteAt(offset, buffer, cancellation);
+                if (_handle is not { } handle)
+                {
+                    return PoisonedTransfer(offset, buffer.Length);
+                }
+                TransferReceipt receipt = handle.WriteAt(offset, buffer, cancellation);
                 if (receipt.Status == TransferStatus.Complete)
                 {
                     DateTime utc = ReadLastWriteUtc(_fullPath);
@@ -246,7 +313,11 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                FileOperationResult result = _handle.Flush();
+                if (_handle is not { } handle)
+                {
+                    return new FileOperationResult(false, _poisonNativeError ?? ErrorInvalidHandle, "FlushFileBuffers");
+                }
+                FileOperationResult result = handle.Flush();
                 DateTime utc = ReadLastWriteUtc(_fullPath);
                 if (utc > _lastLocalWriteUtc)
                 {
@@ -260,7 +331,7 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                return _handle.GetExtent();
+                return _handle is { } handle ? handle.GetExtent() : 0UL;
             }
         }
 
@@ -268,7 +339,9 @@ public sealed class SessionFile : IPositionedFile
         {
             lock (_ioGate)
             {
-                return _handle.SetExtent(extent);
+                return _handle is { } handle
+                    ? handle.SetExtent(extent)
+                    : new FileOperationResult(false, _poisonNativeError ?? ErrorInvalidHandle, "SetFileInformationByHandle(FileEndOfFileInfo)");
             }
         }
 
@@ -291,7 +364,8 @@ public sealed class SessionFile : IPositionedFile
                 lock (_ioGate)
                 {
                     _writerLeases = 0;
-                    _handle.Dispose();
+                    _handle?.Dispose();
+                    _handle = null;
                 }
             }
             else if (heldWriterLease)
@@ -300,13 +374,26 @@ public sealed class SessionFile : IPositionedFile
                 // downgrade the shared OS handle back to Admission.ReaderOnly so external openers are not blocked.
                 lock (_ioGate)
                 {
-                    if (_writerLeases > 0 && --_writerLeases == 0 && _handle.Admission == Admission.SingleWriterShareRead)
+                    if (_writerLeases > 0 && --_writerLeases == 0 && _handle is { Admission: Admission.SingleWriterShareRead } current)
                     {
-                        _handle.Dispose();
-                        OpenResult reader = WindowsFile.Open(_fullPath, Admission.ReaderOnly);
+                        current.Dispose();
+                        _handle = null;
+                        OpenResult reader = OpenHandle(_fullPath, Admission.ReaderOnly);
                         if (reader.File is { } file)
                         {
-                            _handle = file;
+                            if (MatchesIdentity(file.Identity))
+                            {
+                                _handle = file;
+                            }
+                            else
+                            {
+                                file.Dispose();
+                                PoisonUnderLock(nativeError: null);
+                            }
+                        }
+                        else
+                        {
+                            PoisonUnderLock(reader.NativeError);
                         }
                     }
                 }
@@ -445,6 +532,16 @@ public sealed class SessionFile : IPositionedFile
 
     /// <summary>Whether the session holds the writer lease (Step 1).</summary>
     public bool Writable => _backing.Writable;
+
+    /// <summary>Whether the backing OS handle was poisoned after a failed or mismatched reopen (BUG-CRB-031).</summary>
+    internal bool IsPoisoned => _backing.IsPoisoned;
+
+    /// <summary>Test-only override for reopen handles on this backing instance.</summary>
+    internal Func<string, Admission, OpenResult>? ReopenForTest
+    {
+        get => _backing.ReopenOverride;
+        set => _backing.ReopenOverride = value;
+    }
 
     /// <summary>
     /// Take the writer lease, if the session does not hold it yet: close the reader handle, open Step 1 (RW + FILE_SHARE_READ),

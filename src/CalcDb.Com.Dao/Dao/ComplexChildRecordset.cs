@@ -1125,8 +1125,11 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             {
                 return CallResult.OfScalar(VarType.Null, 0);
             }
-            byte[] decoded = AttachmentBlobCodec.DecodeForDaoValue(stored);
-            return CallResult.Of(FieldObject.ByteArray(decoded));
+            if (!AttachmentBlobCodec.TryDecodeForDaoValue(stored, out byte[]? decoded, out string? decodeFailure))
+            {
+                return CallResult.Fail(AttachmentFailure(decodeFailure, "Attachment payload could not be decoded"));
+            }
+            return CallResult.Of(FieldObject.ByteArray(decoded!));
         }
         return FieldObject.Published(read, col);
     }
@@ -1351,11 +1354,14 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return CallResult.Fail(Failure.Dao(3219, "DAO.Field", DaoErrors.InvalidOperation));
         }
-        byte[] rawPayload = AttachmentBlobCodec.ExtractRawPayload(storedBytes);
+        if (!AttachmentBlobCodec.TryExtractRawPayload(storedBytes, out byte[]? rawPayload, out string? extractFailure))
+        {
+            return CallResult.Fail(AttachmentFailure(extractFailure, "Attachment payload could not be extracted"));
+        }
         try
         {
             using var fs = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            fs.Write(rawPayload, 0, rawPayload.Length);
+            fs.Write(rawPayload!, 0, rawPayload!.Length);
         }
         catch (IOException) when (File.Exists(filePath))
         {
@@ -1372,6 +1378,19 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"SaveToFile('{filePath}') failed with {ex.GetType().Name}: {ex.Message}"));
         }
         return CallResult.Nothing;
+    }
+
+    private static Failure AttachmentFailure(string? failure, string fallbackDetail)
+    {
+        if (failure is not null && failure.StartsWith("NotModelled.", StringComparison.Ordinal))
+        {
+            int colon = failure.IndexOf(':');
+            if (colon > "NotModelled.".Length)
+            {
+                return Failure.NotModelled(failure[..colon], failure[(colon + 1)..].TrimStart());
+            }
+        }
+        return Failure.NotModelled("NotModelled.AttachmentBlobCorrupt", failure ?? fallbackDetail);
     }
 
     private CallResult MapEditFailure(EditOutcome outcome, string? source = null, bool publishesErrorInfo = false)

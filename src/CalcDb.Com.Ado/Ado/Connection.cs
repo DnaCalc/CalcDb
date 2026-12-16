@@ -417,9 +417,7 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         {
             if (_queries is null && _queriesFailure is null)
             {
-                // Track 1 owns CalcDb.Catalog.QueryCatalog.Read (no PrivateOverlay overload in unowned Catalog yet);
-                // PageCount already incorporates OverlayExtentPages when HasActiveOverlaySchema holds.
-                _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _queriesFailure);
+                _queries = QueryCatalog.Read(Cache, Format, Catalog, PageCount, out _queriesFailure, HasActiveOverlaySchema ? Transactions.OverlayOf(Cache) : null);
             }
             return _queries;
         }
@@ -476,165 +474,13 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         failure = null;
         if (_overlayCheckConstraints is null)
         {
-            _overlayCheckConstraints = ReadOverlayCheckConstraints(out failure);
+            _overlayCheckConstraints = CheckConstraintCatalog.Read(Cache, Format, Catalog, PageCount, out failure, Transactions.OverlayOf(Cache));
             if (_overlayCheckConstraints is null)
             {
                 failure = "MSysObjects CHECK constraints cannot be read: " + failure;
             }
         }
         return _overlayCheckConstraints;
-    }
-
-    private IReadOnlyList<CheckConstraintCatalogEntry>? ReadOverlayCheckConstraints(out string? failure)
-    {
-        TableDefinition objectTable = Catalog.ObjectTable;
-        ColumnDescriptor? FindCol(string name, byte expectedType, out string? err)
-        {
-            ColumnDescriptor? col = objectTable.Columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (col is null)
-            {
-                err = $"MSysObjects lacks column '{name}'.";
-                return null;
-            }
-            if (col.TypeCode != expectedType)
-            {
-                err = $"MSysObjects.{col.Name} has native type {col.TypeCode}, expected {expectedType}.";
-                return null;
-            }
-            err = null;
-            return col;
-        }
-        if (FindCol("Id", NativeTypes.Long, out failure) is not { } idCol
-            || FindCol("ParentId", NativeTypes.Long, out failure) is not { } parentCol
-            || FindCol("Name", NativeTypes.Text, out failure) is not { } nameCol
-            || FindCol("Type", NativeTypes.Integer, out failure) is not { } typeCol
-            || FindCol("Flags", NativeTypes.Long, out failure) is not { } flagsCol
-            || FindCol("Connect", NativeTypes.Memo, out failure) is not { } connectCol
-            || FindCol("ForeignName", NativeTypes.Text, out failure) is not { } foreignNameCol)
-        {
-            return null;
-        }
-
-        var source = new PageSource(Cache, Transactions.OverlayOf(Cache));
-        using TableCursor? scan = TableCursor.Open(source, Format, objectTable, OverlayExtentPages, 0, out TraversalFailure? openFailure);
-        if (scan is null)
-        {
-            failure = $"object table open: {openFailure}";
-            return null;
-        }
-
-        static string? ReadMemoOrText(TableCursor cursor, ColumnDescriptor col, out CursorFailure? readFail)
-        {
-            if (col.TypeCode == NativeTypes.Memo)
-            {
-                TextFieldRead memo = cursor.ReadText(col);
-                if (memo.HasText)
-                {
-                    readFail = null;
-                    return string.Create(memo.Shape.Units, memo, static (dest, t) => t.DecodeInto(dest));
-                }
-                FieldResult r = memo.Result;
-                readFail = r.Succeeded ? null : r.Failure;
-                return r.Succeeded && r.Value.Kind == NativeKind.Text ? r.Value.Text : null;
-            }
-            FieldResult scalar = cursor.Read(col);
-            readFail = scalar.Succeeded ? null : scalar.Failure;
-            return scalar.Succeeded && scalar.Value.Kind == NativeKind.Text ? scalar.Value.Text : null;
-        }
-
-        var constraints = new List<CheckConstraintCatalogEntry>();
-        if (!scan.Eof)
-        {
-            do
-            {
-                FieldResult typeRes = scan.Read(typeCol);
-                if (!typeRes.Succeeded)
-                {
-                    failure = $"object table row {scan.CurrentRow} Type: {typeRes.Failure}";
-                    return null;
-                }
-                if (typeRes.Value.Kind != NativeKind.Integer || (short)typeRes.Value.Integer != CheckConstraintCatalog.ObjectType)
-                {
-                    continue;
-                }
-                if (scan.CurrentRow is not { } rowId)
-                {
-                    continue;
-                }
-                FieldResult idRes = scan.Read(idCol);
-                FieldResult parentRes = scan.Read(parentCol);
-                FieldResult nameRes = scan.Read(nameCol);
-                FieldResult flagsRes = scan.Read(flagsCol);
-                string? connectText = ReadMemoOrText(scan, connectCol, out CursorFailure? connectFail);
-                FieldResult foreignRes = scan.Read(foreignNameCol);
-                if (!idRes.Succeeded || !parentRes.Succeeded || !nameRes.Succeeded || !flagsRes.Succeeded || connectFail is not null || !foreignRes.Succeeded)
-                {
-                    failure = $"check constraint row {rowId} read failed";
-                    return null;
-                }
-
-                List<string>? reasons = null;
-                int idVal = idRes.Value.Kind == NativeKind.Long ? (int)idRes.Value.Integer : 0;
-                if (idRes.Value.Kind != NativeKind.Long)
-                {
-                    (reasons ??= []).Add($"Id has kind {idRes.Value.Kind}, expected Long");
-                }
-                int parentVal = 0;
-                if (parentRes.Value.Kind != NativeKind.Long)
-                {
-                    (reasons ??= []).Add($"ParentId has kind {parentRes.Value.Kind}, expected Long");
-                }
-                else
-                {
-                    parentVal = (int)parentRes.Value.Integer;
-                    if (parentVal != CheckConstraintCatalog.RecordedParentId)
-                    {
-                        (reasons ??= []).Add($"ParentId 0x{unchecked((uint)parentVal):X8} is not recorded (expected 0x{CheckConstraintCatalog.RecordedParentId:X8})");
-                    }
-                }
-                int flagsVal = 0;
-                if (flagsRes.Value.Kind != NativeKind.Long)
-                {
-                    (reasons ??= []).Add($"Flags has kind {flagsRes.Value.Kind}, expected Long");
-                }
-                else
-                {
-                    flagsVal = (int)flagsRes.Value.Integer;
-                    if (flagsVal != CheckConstraintCatalog.RecordedFlags)
-                    {
-                        (reasons ??= []).Add($"Flags 0x{unchecked((uint)flagsVal):X8} is not recorded (expected 0x{CheckConstraintCatalog.RecordedFlags:X8})");
-                    }
-                }
-                string nameVal = nameRes.Value.Kind == NativeKind.Text && !string.IsNullOrEmpty(nameRes.Value.Text) ? nameRes.Value.Text : "";
-                if (nameVal.Length == 0)
-                {
-                    (reasons ??= []).Add("Name is Null or empty");
-                }
-                string tableVal = foreignRes.Value.Kind == NativeKind.Text ? (foreignRes.Value.Text?.TrimEnd('\0') ?? "") : "";
-                if (tableVal.Length == 0)
-                {
-                    (reasons ??= []).Add("ForeignName is Null or empty");
-                }
-                string exprVal = connectText?.TrimEnd('\0') ?? "";
-                if (exprVal.Length == 0)
-                {
-                    (reasons ??= []).Add("Connect is Null or empty");
-                }
-                string? notAdmitted = reasons is null
-                    ? null
-                    : $"MSysObjects Type 9 row {rowId}{(nameVal.Length == 0 ? "" : $" '{nameVal}'")}{(tableVal.Length == 0 ? "" : $" on '{tableVal}'")}: {string.Join("; ", reasons)}";
-                constraints.Add(new CheckConstraintCatalogEntry(
-                    Id: idVal,
-                    ParentId: parentVal,
-                    Name: nameVal,
-                    TableName: tableVal,
-                    Expression: exprVal,
-                    Flags: flagsVal,
-                    Root: rowId,
-                    NotAdmitted: notAdmitted));
-            } while (scan.MoveNext() == MoveOutcome.Moved);
-        }
-        return constraints;
     }
 
     public TableEditContext? EditContext(CatalogEntry entry, out string? failure)
@@ -3058,7 +2904,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.BeginTrans beyond nesting depth 3 with Attributes=0 (only depths 1-3 are recorded)");
         }
-        if (_session.Transactions.BeginTrans() is { } mutErr)
+        if (_session.Transactions.BeginTrans(out MutationOpen beginOpen, out string? beginDetail) is { } mutErr)
         {
             MappedProviderError? mapped = AdoEditErrors.MapTxnError(mutErr, out Failure? unmodelled);
             if (mapped is { } pe)
@@ -3067,6 +2913,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return CallResult.Fail(pe.ComFailure);
             }
             return CallResult.Fail(unmodelled!);
+        }
+        if (beginOpen != MutationOpen.None)
+        {
+            return CallResult.Fail(AdoEditErrors.MapOpen(beginOpen, beginDetail));
         }
         ClearErrors();
         int depth = _session.Transactions.Depth;
@@ -3154,15 +3004,22 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _session.Core.NotifyTransactionSettled(tx.Locker);
         }
         _session.NotifyTransactionCommitted(tx.Depth);
-        if ((_attributes & 131072) != 0 && tx.BeginTrans() is { } retainErr)
+        if ((_attributes & 131072) != 0)
         {
-            MappedProviderError? mapped = AdoEditErrors.MapTxnError(retainErr, out Failure? unmodelled);
-            if (mapped is { } pe)
+            if (tx.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is { } retainErr)
             {
-                SetProviderError(pe.ErrorEntry);
-                return CallResult.Fail(pe.ComFailure);
+                MappedProviderError? mapped = AdoEditErrors.MapTxnError(retainErr, out Failure? unmodelled);
+                if (mapped is { } pe)
+                {
+                    SetProviderError(pe.ErrorEntry);
+                    return CallResult.Fail(pe.ComFailure);
+                }
+                return CallResult.Fail(unmodelled!);
             }
-            return CallResult.Fail(unmodelled!);
+            if (retainOpen != MutationOpen.None)
+            {
+                return CallResult.Fail(AdoEditErrors.MapOpen(retainOpen, retainDetail));
+            }
         }
         ClearErrors();
         AdoEvents.CommitTransComplete(_events, null, AdoEventStatus.Ok, this);
@@ -3239,15 +3096,22 @@ internal sealed unsafe class ConnectionObject : AdoObject
             _session.Core.NotifyTransactionSettled(tx.Locker);
         }
         _session.NotifyTransactionRolledBack(tx.Depth);
-        if (_attributes == (131072 | 262144) && tx.BeginTrans() is { } retainErr)
+        if (_attributes == (131072 | 262144))
         {
-            MappedProviderError? mapped = AdoEditErrors.MapTxnError(retainErr, out Failure? unmodelled);
-            if (mapped is { } pe)
+            if (tx.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is { } retainErr)
             {
-                SetProviderError(pe.ErrorEntry);
-                return CallResult.Fail(pe.ComFailure);
+                MappedProviderError? mapped = AdoEditErrors.MapTxnError(retainErr, out Failure? unmodelled);
+                if (mapped is { } pe)
+                {
+                    SetProviderError(pe.ErrorEntry);
+                    return CallResult.Fail(pe.ComFailure);
+                }
+                return CallResult.Fail(unmodelled!);
             }
-            return CallResult.Fail(unmodelled!);
+            if (retainOpen != MutationOpen.None)
+            {
+                return CallResult.Fail(AdoEditErrors.MapOpen(retainOpen, retainDetail));
+            }
         }
         // r-q2-cursor-dao/errnest-ado-connection-event-error #38-49: successful RollbackTrans preserves Connection.Errors.
         AdoEvents.RollbackTransComplete(_events, null, AdoEventStatus.Ok, this);

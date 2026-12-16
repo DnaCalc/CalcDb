@@ -392,6 +392,10 @@ public abstract unsafe class DispatchObject : ComObject
         {
             return HResults.S_OK;
         }
+        if (names is null || ids is null)
+        {
+            return HResults.E_POINTER;
+        }
         MemberDecl[] members = Declaration.MembersNamed(MemoryMarshal.CreateReadOnlySpanFromNullTerminated(names[0]));
         int hr = HResults.S_OK;
         ids[0] = members.Length == 0 ? -1 : LiveDispatchId(members[0]) ?? members[0].MemberId;
@@ -454,6 +458,10 @@ public abstract unsafe class DispatchObject : ComObject
         if (named > count)
         {
             return HResults.E_INVALIDARG;
+        }
+        if ((count > 0 && parameters->Args == 0) || (named > 0 && parameters->NamedArgs == 0))
+        {
+            return HResults.E_POINTER;
         }
         if (count > declared)
         {
@@ -825,8 +833,21 @@ public static unsafe class DualEntries
         {
             return HResults.E_POINTER;
         }
+        if (iid is null)
+        {
+            *result = 0;
+            return HResults.E_POINTER;
+        }
         CostCounters.Current.QueryInterfaces++;
-        return ComObject.Recover<ComObject>(self).QueryInterface(*iid, result);
+        try
+        {
+            return ComObject.Recover<ComObject>(self).QueryInterface(*iid, result);
+        }
+        catch (Exception)
+        {
+            *result = 0;
+            return HResults.E_UNEXPECTED;
+        }
     }
 
     [UnmanagedCallersOnly]
@@ -880,6 +901,10 @@ public static unsafe class DualEntries
     [UnmanagedCallersOnly]
     private static int GetIDsOfNames(nint self, Guid* iid, char** names, uint count, uint lcid, int* ids)
     {
+        if (count > 0 && (names is null || ids is null))
+        {
+            return HResults.E_POINTER;
+        }
         CostCounters.Current.DispatchNamesResolved += count;
         try
         {
@@ -916,16 +941,25 @@ public static unsafe class TypedCall
     public static int Run(nint self, InterfaceDecl declaration, int slot, ulong* raw, int count, nint retval)
     {
         CostCounters.Current.VtableEntries++;
-        MemberDecl? member = declaration.BySlot(slot);
-        if (member is not null && retval != 0)
-        {
-            Clear(DeclarationIndex.Scalar(declaration, member.ReturnType), retval);
-        }
         try
         {
+            MemberDecl? member = declaration.BySlot(slot);
             if (member is null)
             {
                 return ErrorPublication.ToErrorInfo(Failure.NotImplemented($"{declaration.Name} slot {slot}"), declaration.Iid);
+            }
+            string returnType = DeclarationIndex.Scalar(declaration, member.ReturnType);
+            if (returnType != "VT_VOID")
+            {
+                if (retval == 0)
+                {
+                    return HResults.E_POINTER;
+                }
+                Clear(returnType, retval);
+            }
+            if (count > 0 && raw is null)
+            {
+                return HResults.E_POINTER;
             }
             DispatchObject target = ComObject.Recover<DispatchObject>(self);
             NativeVariant* cells = stackalloc NativeVariant[Math.Max(count, 1)];
@@ -936,6 +970,10 @@ public static unsafe class TypedCall
                 string type = DeclarationIndex.Scalar(declaration, member.Parameters[k].Type);
                 if (type == "VT_VARIANT")
                 {
+                    if (raw[k] == 0)
+                    {
+                        return HResults.E_POINTER;
+                    }
                     args[k] = IsMissing((NativeVariant*)raw[k]) ? 0 : (nint)raw[k];
                     continue;
                 }
@@ -954,7 +992,7 @@ public static unsafe class TypedCall
             {
                 if (retval != 0)
                 {
-                    StoreScalar(declaration, DeclarationIndex.Scalar(declaration, member.ReturnType), outcome, retval);
+                    StoreScalar(declaration, returnType, outcome, retval);
                     CostCounters.Current.ResultValues++;
                 }
                 else
@@ -968,7 +1006,7 @@ public static unsafe class TypedCall
                 {
                     if (retval != 0)
                     {
-                        Store(declaration, DeclarationIndex.Scalar(declaration, member.ReturnType), value, retval);
+                        Store(declaration, returnType, value, retval);
                         CostCounters.Current.ResultValues++;
                     }
                 }

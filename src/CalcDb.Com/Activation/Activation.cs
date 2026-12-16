@@ -143,6 +143,7 @@ internal sealed unsafe class ClassFactory(ClassDescriptor descriptor, HostBindin
         }
         catch (Exception)
         {
+            *result = 0;
             return HResults.E_UNEXPECTED;
         }
     }

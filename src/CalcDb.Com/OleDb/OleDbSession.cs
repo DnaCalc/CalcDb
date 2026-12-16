@@ -46,7 +46,7 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
             : _database.Session.PageCount;
     public bool ReadOnly => _database.IsReadOnly;
     public TransactionCoordinator Transactions => _transactions;
-    public QueryCatalog? Queries => _database.Session.Queries;
+    public QueryCatalog? Queries => _database.Session.ReadQueries(out _, _transactions.OverlayOf(Cache));
     public TextSortOrder? SortOrder => _database.Header.SortOrder;
 
     public ExpressionContext CreateExpressionContext(ExpressionUse use) =>
@@ -59,7 +59,7 @@ internal sealed class OleDbSqlSessionHost : ISqlSessionHost
         _database.Session.EditContext(entry, out failure);
 
     public SchemaWriter? OpenSchemaWriter(out string? failure) =>
-        _database.Session.OpenSchemaWriter(out failure);
+        _database.Session.OpenSchemaWriter(out failure, _transactions.OverlayOf(Cache));
 
     public void SqlSchemaPublished(ulong extentPages) =>
         _database.Session.SqlSchemaPublished(extentPages, _isTableInUse, _onCatalogReloaded);
@@ -441,10 +441,16 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             return OleDbHResults.XACT_E_ISOLATIONLEVEL;
         }
 
-        MutationError? beginErr = _transactions.BeginTrans();
+        MutationError? beginErr = _transactions.BeginTrans(out MutationOpen beginOpen, out string? beginDetail);
         if (beginErr is { } err)
         {
             OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_NOTSUPPORTED, OleDbIids.ITransactionLocal, $"BeginTrans failed with error {err.Number}.", minor: (uint)err.Number, clsid: _dataSource.IdentityInfo.Clsid);
+            return OleDbHResults.XACT_E_NOTSUPPORTED;
+        }
+        if (beginOpen != MutationOpen.None)
+        {
+            LastRefusalReason = beginDetail ?? $"NotModelled.Edit.{beginOpen}";
+            OleDbErrorPublisher.PublishSingle(OleDbHResults.XACT_E_NOTSUPPORTED, OleDbIids.ITransactionLocal, LastRefusalReason, clsid: _dataSource.IdentityInfo.Clsid);
             return OleDbHResults.XACT_E_NOTSUPPORTED;
         }
 
@@ -497,7 +503,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
 
         if (fRetaining != 0)
         {
-            if (_transactions.BeginTrans() is null)
+            if (_transactions.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is null && retainOpen == MutationOpen.None)
             {
                 _activeTransactionLevel = 1;
                 _activeUow = Guid.NewGuid();
@@ -505,6 +511,10 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             }
             else
             {
+                if (retainOpen != MutationOpen.None)
+                {
+                    LastRefusalReason = retainDetail ?? $"NotModelled.Edit.{retainOpen}";
+                }
                 return OleDbHResults.XACT_E_CANTRETAIN;
             }
         }
@@ -539,7 +549,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             }
             if (fRetaining != 0)
             {
-                if (_transactions.BeginTrans() is null)
+                if (_transactions.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is null && retainOpen == MutationOpen.None)
                 {
                     _activeTransactionLevel = 1;
                     _activeUow = Guid.NewGuid();
@@ -547,6 +557,10 @@ internal sealed unsafe class OleDbSessionObject : ComObject
                 }
                 else
                 {
+                    if (retainOpen != MutationOpen.None)
+                    {
+                        LastRefusalReason = retainDetail ?? $"NotModelled.Edit.{retainOpen}";
+                    }
                     return OleDbHResults.XACT_E_CANTRETAIN;
                 }
             }
@@ -573,7 +587,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
 
         if (fRetaining != 0)
         {
-            if (_transactions.BeginTrans() is null)
+            if (_transactions.BeginTrans(out MutationOpen retainOpen, out string? retainDetail) is null && retainOpen == MutationOpen.None)
             {
                 _activeTransactionLevel = 1;
                 _activeUow = Guid.NewGuid();
@@ -581,6 +595,10 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             }
             else
             {
+                if (retainOpen != MutationOpen.None)
+                {
+                    LastRefusalReason = retainDetail ?? $"NotModelled.Edit.{retainOpen}";
+                }
                 return OleDbHResults.XACT_E_CANTRETAIN;
             }
         }
