@@ -169,14 +169,16 @@ internal static unsafe class SelectRoute
             }
             return database.Adopt(new IdentityRecordsetObject(database, identityColumn, hasAlias, database.LastIdentity));
         }
-        if (recordsetType == 4 && options == 0 && database.Profile.IsAce && !database.ReadOnly
-            && ExternalInClauseRoute.TryOpen(database, sql) is { } externalResult)
-        {
-            return externalResult;
-        }
         SelectSyntax? syntax = SqlParser.Parse(sql, out SqlFailure? failure);
         if (syntax is null)
         {
+            if (name is null && queryEntry is null && !fromTempQueryDef
+                && recordsetType == 4 && options == 0 && database.Profile.IsAce && !database.ReadOnly
+                && ((failure!.IsNotModelled && failure.NotModelled == "NotModelled.ExternalSource") || failure.Number == 3131)
+                && ExternalInClauseRoute.TryOpen(database, sql) is { } externalResult)
+            {
+                return externalResult;
+            }
             return Published(database, failure!);
         }
         bool hasOrderBy = syntax.OrderBy.Count > 0;
@@ -200,13 +202,6 @@ internal static unsafe class SelectRoute
         {
             plan.Dispose();
             return calcRefused;
-        }
-        if (recordsetType == 4 && database.Workspace.Transactions.Depth > TransactionCoordinator.MaxWriteDepth)
-        {
-            // evidence/r-fix-cat-txn/nest-depth-recordset-writes-fresh-witness (d2af9cf041.a1 calls 128, 148, 168, 176):
-            // opening a SELECT snapshot at workspace transaction depth 6 or 7 fails DAO 3003 from DAO.Database (no IErrorInfo).
-            plan.Dispose();
-            return database.Fail(MutationError.TooManyTransactions, "Could not start transaction; too many transactions already nested.");
         }
         ReadView? snapshotView = null;
         PrivateOverlay? snapshotOverlay = null;
@@ -894,8 +889,7 @@ internal static unsafe class SelectRoute
                     }
                     return CallResult.Fail(
                         Failure.Dao(MutationError.InvalidCalculatedExpression, "DAO.Database", "This calculated column contains an invalid expression.")
-                        with
-                        { HelpFile = null, HelpContext = -1 });
+                        with { HelpFile = null, HelpContext = -1 });
                 }
                 if (cs.CalculatedStatus == CalculatedBindStatus.NotModelled
                     && (hasUnboundParameters || plan.ReferencesSourceColumn(slot.Index, cs.Column)))
@@ -1611,7 +1605,10 @@ file static class ExternalInClauseRoute
     {
         if (TryParseInsertWithColumnsAndIn(sql, out string targetPath, out string sourcePath))
         {
-            if (TryOpenAceTarget(database, targetPath, out _, out _) && TryOpenAceTarget(database, sourcePath, out _, out _))
+            if (IsExternalAceTarget(database, targetPath, out _, out _, out _, out _, out _)
+                && IsExternalAceTarget(database, sourcePath, out _, out _, out _, out _, out _)
+                && TryOpenAceTarget(database, targetPath, out _, out _)
+                && TryOpenAceTarget(database, sourcePath, out _, out _))
             {
                 recordsAffected.Fail();
                 if (ReferenceEquals(caller, database))
@@ -1624,7 +1621,8 @@ file static class ExternalInClauseRoute
         }
         if (TryParseSelectIntoFromIn(sql, out string makeSourcePath))
         {
-            if (TryOpenAceTarget(database, makeSourcePath, out _, out _))
+            if (IsExternalAceTarget(database, makeSourcePath, out _, out _, out _, out _, out _)
+                && TryOpenAceTarget(database, makeSourcePath, out _, out _))
             {
                 recordsAffected.Fail();
                 if (ReferenceEquals(caller, database))
@@ -1640,17 +1638,88 @@ file static class ExternalInClauseRoute
 
     private static CallResult ResolveExternalTarget(DatabaseObject database, ExternalForm form, string path)
     {
-        if (TryOpenAceTarget(database, path, out LinkedTargetError err, out string fullPath))
+        bool isAce = IsExternalAceTarget(database, path, out bool validPath, out bool directoryExists, out bool isSelf, out bool fileExists, out string fullPath);
+        if (!isAce)
+        {
+            if (validPath && directoryExists && !isSelf && !fileExists && form == ExternalForm.InPath)
+            {
+                return database.Fail(3024, DaoErrors.FileNotFound(fullPath));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ExternalSource",
+                $"FROM external database '{path}' ({form}) is not recorded"));
+        }
+        if (TryOpenAceTarget(database, path, out LinkedTargetError err, out fullPath))
         {
             return database.Fail(3251, DaoErrors.NotSupportedForType);
-        }
-        if (err == LinkedTargetError.FileNotFound && form == ExternalForm.InPath)
-        {
-            return database.Fail(3024, DaoErrors.FileNotFound(fullPath));
         }
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.ExternalSource",
             $"FROM external database '{path}' ({form}, error={err}) is not recorded"));
+    }
+
+    private static bool IsExternalAceTarget(
+        DatabaseObject database,
+        string path,
+        out bool validPath,
+        out bool directoryExists,
+        out bool isSelf,
+        out bool fileExists,
+        out string fullPath)
+    {
+        validPath = false;
+        directoryExists = false;
+        isSelf = false;
+        fileExists = false;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            fullPath = path;
+            return false;
+        }
+        validPath = true;
+        string? dir = Path.GetDirectoryName(fullPath);
+        directoryExists = !string.IsNullOrEmpty(dir) && Directory.Exists(dir);
+        isSelf = string.Equals(fullPath, database.Name, StringComparison.OrdinalIgnoreCase);
+        if (!directoryExists || isSelf)
+        {
+            return false;
+        }
+        fileExists = File.Exists(fullPath);
+        if (!fileExists)
+        {
+            return false;
+        }
+        try
+        {
+            byte[] header = new byte[4096];
+            using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int totalRead = 0;
+            while (totalRead < header.Length)
+            {
+                int n = fs.Read(header, totalRead, header.Length - totalRead);
+                if (n <= 0)
+                {
+                    break;
+                }
+                totalRead += n;
+            }
+            if (totalRead < header.Length)
+            {
+                return false;
+            }
+            ProfileSelector.Select(header, out FileProfile? profile);
+            return profile is not null
+                && profile.IsAce
+                && DatabaseProtection.TryAuthenticate(header, null, out _, out _, out _, profile.Descriptor);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static bool TryOpenAceTarget(DatabaseObject database, string path, out LinkedTargetError error, out string fullPath)

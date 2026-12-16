@@ -104,6 +104,10 @@ public sealed class Wave101DaoOpenErrorsTests : ComManagedTestBase
         Failure unprobedDevice = Fail(Method(eng, "OpenDatabase", @"\\.\C:\fake.accdb", false, true));
         Assert.Equal(FailureKind.NotModelled, unprobedDevice.Kind);
         Assert.StartsWith("NotModelled.DeviceNamespacePathOpenDatabase:", unprobedDevice.Description, StringComparison.Ordinal);
+
+        Failure unprobedPwd = Fail(Method(eng, "OpenDatabase", extendedPath, false, true, ";pwd=secret"));
+        Assert.Equal(FailureKind.NotModelled, unprobedPwd.Kind);
+        Assert.StartsWith("NotModelled.ExtendedPathOpenDatabase:", unprobedPwd.Description, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -178,6 +182,32 @@ public sealed class Wave101DaoOpenErrorsTests : ComManagedTestBase
         Failure dynasetIn = Fail(Method(db, "OpenRecordset", $"SELECT * FROM T IN '{srcPath}' ORDER BY ID", DbOpenDynaset));
         Assert.Equal(FailureKind.NotModelled, dynasetIn.Kind);
         Assert.StartsWith("NotModelled.ExternalSource:", dynasetIn.Description, StringComparison.Ordinal);
+
+        // Refused neighbour: missing parent directory in IN 'path' must not map to 3024.
+        string missingDirPath = Path.Combine(dir, "no-such-dir", "missing.accdb");
+        Failure missingDirIn = Fail(Method(db, "OpenRecordset", $"SELECT * FROM T IN '{missingDirPath}'", DbOpenSnapshot));
+        Assert.Equal(FailureKind.NotModelled, missingDirIn.Kind);
+        Assert.StartsWith("NotModelled.ExternalSource:", missingDirIn.Description, StringComparison.Ordinal);
+
+        // Refused neighbour: MDB external target stays NotModelled.ExternalSource and creates no .ldb lockfile.
+        string mdbSrcPath = Path.Combine(dir, "ext-mdb-src.mdb");
+        DatabaseObject mdbSrc = CreateDaoDatabase(mdbSrcPath, options: DbVersion40, engine: eng);
+        Ok(Method(mdbSrc, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY)", 128));
+        Ok(Method(mdbSrc, "Close"));
+        string mdbLockPath = Path.ChangeExtension(mdbSrcPath, ".ldb");
+        Assert.False(File.Exists(mdbLockPath));
+        Failure mdbExternal = Fail(Method(db, "OpenRecordset", $"SELECT * FROM T IN '{mdbSrcPath}' ORDER BY ID", DbOpenSnapshot));
+        Assert.Equal(FailureKind.NotModelled, mdbExternal.Kind);
+        Assert.StartsWith("NotModelled.ExternalSource:", mdbExternal.Description, StringComparison.Ordinal);
+        Assert.False(File.Exists(mdbLockPath));
+
+        // Refused neighbour: self-referencing IN '<hostPath>' stays NotModelled.ExternalSource.
+        Failure selfIn = Fail(Method(db, "OpenRecordset", $"SELECT * FROM T IN '{hostPath}' ORDER BY ID", DbOpenSnapshot));
+        Assert.Equal(FailureKind.NotModelled, selfIn.Kind);
+        Assert.StartsWith("NotModelled.ExternalSource:", selfIn.Description, StringComparison.Ordinal);
+
+        // Refused neighbour: syntax error in SELECT projection is rejected by SqlParser (3075), never masked as 3251/3024.
+        AssertDaoError(Method(db, "OpenRecordset", $"SELECT 1, , 2 FROM T IN '{srcPath}'", DbOpenSnapshot), 3075);
     }
 
     [Fact]
@@ -236,6 +266,11 @@ public sealed class Wave101DaoOpenErrorsTests : ComManagedTestBase
             "DAO.Database",
             msg3003);
         AssertLastEngineError(eng, 3003, "DAO.Database", msg3003);
+
+        // Refused neighbour at depth 6: plain unordered non-aggregated SELECT snapshot stays NotModelled.NestedTransactionSelect.
+        Failure plainSnapDepth6 = Fail(Method(db, "OpenRecordset", "SELECT * FROM Lv", DbOpenSnapshot));
+        Assert.Equal(FailureKind.NotModelled, plainSnapDepth6.Kind);
+        Assert.StartsWith("NotModelled.NestedTransactionSelect:", plainSnapDepth6.Description, StringComparison.Ordinal);
 
         // Depth 7: BeginTrans succeeds (Errors retains 3003 from DAO.Database), Update and OpenRecordset fail 3003.
         Ok(Method(ws, "BeginTrans"));

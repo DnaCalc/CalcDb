@@ -396,7 +396,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // evidence/r-txn-1/nest-exhaustion (e3caea9337.a1 call 30 vs 38): db.OpenRecordset(SELECT ... ORDER BY ID, 4)
             // fails 3003 ("Could not start transaction; too many transactions already nested.") above MaxWriteDepth (5)
             // and succeeds once rolled back to depth 5.
-            if (kind == ResultKind.Snapshot && plan.Order.Count > 0)
+            // evidence/r-fix-cat-txn/nest-depth-recordset-writes-fresh-witness (d2af9cf041.a1 calls 128, 148, 168, 176):
+            // db.OpenRecordset(SELECT SUM(V)..., 4) also fails 3003 above MaxWriteDepth (5) and succeeds at depth 5.
+            if (kind == ResultKind.Snapshot && (plan.Order.Count > 0 || plan.Aggregates.Count > 0))
             {
                 failure = SqlFailure.Ace(SqlPhase.Open, MutationError.TooManyTransactions, new MutationError(MutationError.TooManyTransactions, MutationErrorSource.Database).Describe());
                 return null;

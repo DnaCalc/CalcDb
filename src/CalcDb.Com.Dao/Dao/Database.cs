@@ -783,7 +783,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 && char.IsAsciiLetter(name[4])
                 && name[5] == ':'
                 && name[6] == '\\';
-            if (isDriveExtended && (!exclusive || !readOnly))
+            if (isDriveExtended && (!exclusive || !readOnly) && password is null)
             {
                 // r-q2-cursor-dao/boot-alias-path-open-twice call 20 (False, False),
                 // r-lock-1-2/{accdb,mdb}-alias-inproc-extended calls 11 & 25 ((False, False) and (True, False)),
