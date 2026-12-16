@@ -4066,6 +4066,13 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE INDEX via ADO on a table with LVAL column(s) is not recorded (only DAO/SQL is recorded: evidence/r-q21-ddl-types/ix-on-table-with-memo, evidence/r-q43-schema-lval-index/ix-lval-*)"), default, _pageCount);
         }
+        if (index.Fields.Count == 2
+            && !hasNonDateTimeExtendedKeyType
+            && isExtendedKeyType
+            && table.RowCount > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX '{index.Name}' on populated 2-column (Text, DateTime DESC) table '{entry.Name}' is not recorded (r-cplx-rebuild/create-rb-rich2-* creates IX_Parent_Name_Born on an empty table)"), default, _pageCount);
+        }
         if (isJet4Mdb && table.RowCount > 0 && request.Route != SchemaRoute.Dao && !isExtendedKeyType
             && index.Descending is not null && index.Descending.Any(d => d)
             && (request.Route != SchemaRoute.Sql || index.Unique || index.PrimaryKey || index.DisallowNull || index.IgnoreNull))
@@ -4198,6 +4205,49 @@ public sealed partial class SchemaWriter
                     if (acceptsError is not null && !acceptsError(errNum))
                     {
                         return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: false);
+                    }
+                    if (!reserveExtent
+                        && failReserved.Count == 0
+                        && priorRolledBack.Count > 0
+                        && nullInDisallowOrPrimary
+                        && !index.Unique
+                        && !isJet4Mdb
+                        && !workspace.IsExclusiveSession(_cache)
+                        && workspace.Depth == 0
+                        && request.Route == SchemaRoute.Sql
+                        && !index.PrimaryKey
+                        && priorRolledBack.All(pg => pg < _pageCount))
+                    {
+                        // R-CURSOR-1 / R-FMT-2 (evidence/r-q78-dao-inproc-ready-gate/index-null-sorts-after-dup-uxd-pages
+                        // a1f032bc49.a1; evidence/r-q2-cursor-dao/index-null-sorts-after-duplicate call 44):
+                        // When all pages of the interior block have been consumed (e.g. UxA -> UxB -> UxC -> UxD),
+                        // UxD frees the final rolled-back page (+1 on 0xE02, restoring the block) and then re-reserves
+                        // the same interior block (+1 on 0xE02, consuming 1 rolled-back page) and marks an extra Close
+                        // commit (+2 total on Close when returning all block pages).
+                        AcceptOutcome freeStep = workspace.AcceptSchemaChange(
+                            _cache,
+                            ObjectSemantics,
+                            p => CompileRelationMismatch3368Rollback(p, priorRolledBack, [], reserveExtent: false, pagesToRollBack: 0, []));
+                        if (!Published(freeStep))
+                        {
+                            return new SchemaOutcome(null, freeStep, _pageCount);
+                        }
+                        workspace.RemoveReleasedAtClose(_cache, priorRolledBack);
+                        workspace.SetPendingRolledBackPages(_cache, []);
+                        workspace.ClearExhaustedExtentReservation(_cache);
+
+                        List<uint> reReservedRolledBack = [];
+                        AcceptOutcome reReserveStep = workspace.AcceptSchemaChange(
+                            _cache,
+                            ObjectSemantics,
+                            p => CompileRelationMismatch3368Rollback(p, [], [], reserveExtent: true, pagesToRollBack: 1, reReservedRolledBack));
+                        if (!Published(reReserveStep))
+                        {
+                            return new SchemaOutcome(null, reReserveStep, _pageCount, PublishedAny: true);
+                        }
+                        workspace.SetPendingRolledBackPages(_cache, reReservedRolledBack);
+                        workspace.MarkCloseCommitRequired(_cache);
+                        return new SchemaOutcome(new SchemaRefusal(errNum, null), reReserveStep, _pageCount, PublishedAny: true);
                     }
                     // evidence/r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-accdb, r-q54-excl-ddl-ix-cmd/ix-unique-dup-3022-bytes-mdb:
                     // SQL CREATE UNIQUE INDEX (3022, with or without dbFailOnError) and post-reservation WITH DISALLOW NULL (3058)
@@ -6663,10 +6713,66 @@ public sealed partial class SchemaWriter
             }
         }
         // r-q2-fmt-sort/calc-recompute-accdb call 207: renaming a base column on a table with calculated columns succeeds
-        // while leaving dependent calculated expressions stale; renaming a calculated column itself is not recorded.
-        if (table.Columns.Any(c => c.TypeCode == 0x12) || ScalarCodecs.IsCalculated(col, _d.Payload))
+        // while leaving dependent calculated expressions stale;
+        // r-q78-dao-inproc-ready-gate/cplx-calc-rename-pages (6ab1f9442f.a1 calls 59..66) & r-cplx-rebuild/desc-rename-drop:
+        // renaming a complex column (0x12) updates TDEF column name, MSysObjects.DateUpdate, and MSysComplexColumns.ColumnName;
+        // renaming a calculated column itself or a non-complex column on a table owning complex columns stays refused.
+        bool isComplexColumn = col.TypeCode == 0x12;
+        bool tableHasComplex = table.Columns.Any(c => c.TypeCode == 0x12);
+        if (ScalarCodecs.IsCalculated(col, _d.Payload) || (tableHasComplex && !isComplexColumn))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on table '{entry.Name}' with complex or calculated column '{col.Name}' is not recorded"), default, _pageCount);
+        }
+        TableDefinition? complexColsTable = null;
+        RowId? complexColRoot = null;
+        if (isComplexColumn)
+        {
+            if (workspace.IsExclusiveSession(_cache) || priorDeferred is not null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on complex column '{entry.Name}.{col.Name}' in exclusive mode or with pending deferred catalog commit is not recorded (r-q78-dao-inproc-ready-gate/cplx-calc-rename-pages)"), default, _pageCount);
+            }
+            if (SystemTable("MSysComplexColumns", out string? ccTableFail) is not { } ccTable)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, ccTableFail), default, _pageCount);
+            }
+            IReadOnlyList<SystemRow>? ccRows = SystemTables.Read(
+                _cache,
+                _d,
+                _catalog,
+                _pageCount,
+                "MSysComplexColumns",
+                [("ConceptualTableID", NativeTypes.Long), ("ColumnName", NativeTypes.Text)],
+                out string? ccReadFail,
+                _overlay);
+            if (ccRows is null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"MSysComplexColumns could not be read: {ccReadFail}"), default, _pageCount);
+            }
+            foreach (SystemRow ccRow in ccRows)
+            {
+                if ((int)ccRow[0].Integer != entry.Id)
+                {
+                    continue;
+                }
+                FieldNameClash ccClash = FieldNameLookupClashOf(ccRow[1].Text ?? "", col.Name, _sortOrder, out string? ccUndecided);
+                if (ccClash == FieldNameClash.Undecided)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, ccUndecided), default, _pageCount);
+                }
+                if (ccClash == FieldNameClash.Duplicate)
+                {
+                    if (complexColRoot is not null)
+                    {
+                        return new SchemaOutcome(new SchemaRefusal(null, $"multiple MSysComplexColumns rows match '{entry.Name}.{col.Name}'"), default, _pageCount);
+                    }
+                    complexColRoot = ccRow.Root;
+                }
+            }
+            if (complexColRoot is null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"no MSysComplexColumns row matches complex column '{entry.Name}.{col.Name}'"), default, _pageCount);
+            }
+            complexColsTable = ccTable;
         }
         if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
         {
@@ -6744,6 +6850,10 @@ public sealed partial class SchemaWriter
                 relUpdates.Add((r.Root, renameFk, renamePk));
             }
         }
+        if (isComplexColumn && (updatedLvMaps is not null || relUpdates.Count > 0))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameColumn on complex column '{entry.Name}.{col.Name}' with LvProp ColumnValues or MSysRelationships updates is not recorded (r-q78-dao-inproc-ready-gate/cplx-calc-rename-pages)"), default, _pageCount);
+        }
 
         List<ColumnSpec> newCols = [.. spec.Columns];
         newCols[colIdx] = newCols[colIdx] with { Name = request.NewName };
@@ -6771,6 +6881,8 @@ public sealed partial class SchemaWriter
                 updatedLvMaps,
                 relTable,
                 relUpdates,
+                complexColsTable,
+                complexColRoot,
                 request.NewName,
                 dateUpdateBits,
                 sessionReserved,
@@ -6781,6 +6893,16 @@ public sealed partial class SchemaWriter
         if (priorDeferred is not null && Published(accepted))
         {
             workspace.ClearDeferredCatalogCommit(_cache);
+        }
+        if (complexColRoot is not null && Published(accepted))
+        {
+            // r-q78-dao-inproc-ready-gate/cplx-calc-rename-pages (6ab1f9442f.a1 before-rename-close -> after-field-rename-close):
+            // complex column rename advances page 0 offset 3586 by +2 (TDEF/MSysObjects commit + MSysComplexColumns commit).
+            (MutationOpen counterOpen, string? counterDetail) = workspace.PublishCounterCommit(_cache);
+            if (counterOpen != MutationOpen.None)
+            {
+                return new SchemaOutcome(null, new AcceptOutcome(false, null, counterOpen, counterDetail), extent, PublishedAny: true);
+            }
         }
         return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
     }
@@ -6794,6 +6916,8 @@ public sealed partial class SchemaWriter
         PropertyMap[]? updatedLvMaps,
         TableDefinition relTable,
         IReadOnlyList<(RowId Root, bool RenameFkCol, bool RenamePkCol)> relUpdates,
+        TableDefinition? complexColsTable,
+        RowId? complexColRoot,
         string newColName,
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
@@ -6865,6 +6989,17 @@ public sealed partial class SchemaWriter
                 {
                     return work.NotWritten();
                 }
+            }
+        }
+        if (complexColsTable is not null && complexColRoot is { } ccRoot)
+        {
+            int colNameOrd = Ordinal(complexColsTable, "ColumnName");
+            if (!work.UpdateRow(this, complexColsTable, "MSysComplexColumns", ccRoot, values =>
+            {
+                values[colNameOrd] = new NativeValue(NativeKind.Text) { Text = newColName };
+            }))
+            {
+                return work.NotWritten();
             }
         }
         if (allocator.NewlyReservedExtentPages.Count > 0)
@@ -6963,6 +7098,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable '{entry.Name}' -> '{request.NewName}' to an existing/same table name is not recorded (error number not probed in r-q55)"), default, _pageCount);
         }
+        bool hasComplexOrCalculatedColumns = false;
         if (!isLinkedTable)
         {
             if (!TryReadTableLvProp(entry, out _, out _, out List<PropertyMap> lvMaps, out SchemaRefusal? lvRefusal))
@@ -6977,9 +7113,16 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
             }
+            // r-q78-dao-inproc-ready-gate/cplx-calc-rename-pages (6ab1f9442f.a1 calls 73..85) & r-cplx-rebuild/desc-rename-drop:
+            // renaming a shared ACCDB TableDef owning complex (0x12) and/or calculated columns updates only page 0, MSysObjects
+            // (Name/DateUpdate), and ParentIdName index, leaving TDEF, CalcCol.Expression, MSysComplexColumns, and f_* untouched.
             if (table.Columns.Any(c => c.TypeCode == 0x12 || ScalarCodecs.IsCalculated(c, _d.Payload)))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with complex columns is not recorded"), default, _pageCount);
+                if (isJet4Mdb || exclusiveAccdb || priorDeferred is not null || absorbedCloseEdits.Count > 0)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on '{entry.Name}' with complex/calculated columns in MDB, exclusive mode, or with pending deferred edits is not recorded (r-q78-dao-inproc-ready-gate/cplx-calc-rename-pages)"), default, _pageCount);
+                }
+                hasComplexOrCalculatedColumns = true;
             }
         }
         if (SystemTable(_d.Catalog.RelationshipTableName, out string? relTableFail) is not { } relTable)
@@ -7001,9 +7144,9 @@ public sealed partial class SchemaWriter
                 relUpdates.Add((r.Root, renameObj, renameRefObj));
             }
         }
-        if (isJet4Mdb && relUpdates.Count > 0)
+        if ((isJet4Mdb || hasComplexOrCalculatedColumns) && relUpdates.Count > 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on Jet 4 MDB table '{entry.Name}' with MSysRelationships rows is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on {(isJet4Mdb ? "Jet 4 MDB" : "complex/calculated")} table '{entry.Name}' with MSysRelationships rows is not recorded"), default, _pageCount);
         }
 
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
@@ -7314,11 +7457,19 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "SetTableAttributes while deferred catalog/delete counts are pending is not recorded"), _pageCount);
         }
-        if (request.Attributes is not (1 or unchecked((int)0x80000000)))
+        CatalogEntry? entry = FindTable(request.Table);
+        bool isLinkedClearSavePwd = entry is not null
+            && !exclusiveSession
+            && request.Attributes == 0
+            && entry.Type == AttachedTableObjectType
+            && !string.IsNullOrEmpty(entry.Connect)
+            && entry.Flags == LinkedClearSavePwdFlag
+            && workspace.PeekDeferredCloseEdits(_cache).Count == 0;
+        if (!isLinkedClearSavePwd && request.Attributes is not (1 or unchecked((int)0x80000000)))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"SetTableAttributes 0x{request.Attributes:X8} on '{request.Table}' is not recorded (only dbHiddenObject=1 and dbSystemObject=0x80000000 are recorded: r-q57-ready-gate/rename-index-and-tdef-attrs-accdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"SetTableAttributes 0x{request.Attributes:X8} on '{request.Table}' is not recorded (only dbHiddenObject=1, dbSystemObject=0x80000000, and linked-table 0 clearing MSysObjects.Flags=0x00200000 are recorded: r-q57-ready-gate/rename-index-and-tdef-attrs-accdb, r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages)"), default, _pageCount);
         }
-        if (FindTable(request.Table) is not { } entry || entry.Type != TableObjectType || (entry.Flags & unchecked((int)0x80000002)) != 0)
+        if (entry is null || (!isLinkedClearSavePwd && entry.Type != TableObjectType) || (entry.Flags & unchecked((int)0x80000002)) != 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"SetTableAttributes on '{request.Table}' (missing, system, or linked table) is not recorded"), default, _pageCount);
         }
@@ -7331,8 +7482,12 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"MSysObjects page {entry.Root.Page} could not be pinned"), default, _pageCount);
         }
-        int setFlagsMask = request.Attributes == 1 ? 1 : unchecked((int)0x80000002);
-        if (!TryBuildObjectRowUpdateEdit(entry, newLvPropField: null, newFlags: null, dateUpdateBits, effectiveObjPage, out PageEdit objEdit, out string? objFail, flagsOrMask: setFlagsMask))
+        // r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 after-attr0-open -> after-attr0-close):
+        // setting Attributes = 0 on an attached linked table with MSysObjects.Flags == 0x00200000 clears Flags to 0
+        // and updates DateUpdate on Close, leaving MSysObjects.Connect untouched.
+        int? newFlags = isLinkedClearSavePwd ? 0 : null;
+        int? setFlagsMask = isLinkedClearSavePwd ? null : (request.Attributes == 1 ? 1 : unchecked((int)0x80000002));
+        if (!TryBuildObjectRowUpdateEdit(entry, newLvPropField: null, newFlags: newFlags, dateUpdateBits, effectiveObjPage, out PageEdit objEdit, out string? objFail, flagsOrMask: setFlagsMask))
         {
             return new SchemaOutcome(new SchemaRefusal(null, objFail), default, _pageCount);
         }
@@ -15853,7 +16008,14 @@ public sealed partial class SchemaWriter
                             && keyCols.All(c => c.TypeCode is NativeTypes.Long or NativeTypes.Text))
                         || (!index.Unique && keySpecs.All(k => k.Ascending)
                             && ((keyCols.Length == 2 && keyCols[0].TypeCode == NativeTypes.Double && keyCols[1].TypeCode == NativeTypes.Text)
-                                || (keyCols.Length == 3 && keyCols[0].TypeCode == NativeTypes.Text && keyCols[1].TypeCode == NativeTypes.Long && keyCols[2].TypeCode == NativeTypes.Double)));
+                                || (keyCols.Length == 3 && keyCols[0].TypeCode == NativeTypes.Text && keyCols[1].TypeCode == NativeTypes.Long && keyCols[2].TypeCode == NativeTypes.Double)))
+                        // r-sql-1/create-accdb-main (#462) & r-sql-1/create-mdb-main (#462): IX_AGI_gd ON AGI (g, d DESC)
+                        // over populated 32-row table with 5 Null trailing d values (leading g always non-Null).
+                        || (!index.Unique
+                            && keyCols.Length == 2
+                            && keyCols[0].TypeCode == NativeTypes.Long && keySpecs[0].Ascending
+                            && keyCols[1].TypeCode == NativeTypes.Double && !keySpecs[1].Ascending
+                            && keyValues[0].Kind != NativeKind.Null);
                     if (!recordedNull)
                     {
                         failure = $"{index.Name}: existing Null row in non-IGNORE NULL index: bulk-built UniqueEntryCount for {(nullKeyRows > 0 ? "multiple" : keyCols.Length != 1 ? "multi-column" : !keySpecs[0].Ascending ? $"DESC 0x{keyCols[0].TypeCode:X2}" : index.Unique ? $"UNIQUE 0x{keyCols[0].TypeCode:X2}" : $"0x{keyCols[0].TypeCode:X2}")} Null keys is not recorded";
@@ -17411,13 +17573,20 @@ public sealed partial class SchemaWriter
                 bool allowedDoubleIgnoreNull = tc == NativeTypes.Double && index.IgnoreNull && !index.PrimaryKey && !index.DisallowNull && ascSingle
                     && (!index.Unique || route == SchemaRoute.Dao);
                 bool allowedMixedLongDouble = tc == NativeTypes.Double && index.Fields.Count == 2 && !index.PrimaryKey && !index.Unique && !index.DisallowNull && !index.IgnoreNull
-                    && index.Descending is { Count: 2 } && index.Descending[0] && !index.Descending[1]
+                    && index.Descending is { Count: 2 }
+                    && ((index.Descending[0] && !index.Descending[1])
+                        || (route == SchemaRoute.Sql && !index.Descending[0] && index.Descending[1]))
                     && matchedFields[0].TypeCode == NativeTypes.Long
                     && matchedFields[1].TypeCode == NativeTypes.Double;
+                bool allowedTextAscDateTimeDesc = tc == NativeTypes.DateTime && route == SchemaRoute.Sql
+                    && index.Fields.Count == 2 && !index.PrimaryKey && !index.Unique && !index.DisallowNull && !index.IgnoreNull
+                    && index.Descending is { Count: 2 } && !index.Descending[0] && index.Descending[1]
+                    && matchedFields[0].TypeCode == NativeTypes.Text
+                    && matchedFields[1].TypeCode == NativeTypes.DateTime;
                 bool allowedDoubleTextAsc = tc == NativeTypes.Double && index.Fields.Count == 2 && sqlNonUniqueAsc
                     && matchedFields[0].TypeCode == NativeTypes.Double
                     && matchedFields[1].TypeCode == NativeTypes.Text;
-                if (!allowedMixedLongDouble && !allowedDoubleTextAsc && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
+                if (!allowedMixedLongDouble && !allowedTextAscDateTimeDesc && !allowedDoubleTextAsc && !(tc == NativeTypes.Double && allowed3ColTextLongDouble)
                     && (index.Fields.Count != 1 || index.PrimaryKey || index.DisallowNull || (index.IgnoreNull && !allowedDoubleIgnoreNull)))
                 {
                     return new SchemaRefusal(null, $"index {index.Name} on field {fieldName} (0x{tc:X2}) with multi-column or PRIMARY/DISALLOW NULL/IGNORE NULL options is not recorded (r-q44/r-q47/r-q49/r-q51/r-q59/r-q61 record supported options only)");

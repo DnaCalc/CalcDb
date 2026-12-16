@@ -3479,18 +3479,18 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     throw WrongArity(node.Text!, n, node.Offset);
                 }
-                if (Query && hostContext is null && !node.Bracketed
-                    && node.Items[0] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 1 }
-                    && node.Items[1] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.I2 or (ushort)VarType.I4, Value.Int64: 2 })
+                if (!(Query && hostContext is null && !node.Bracketed))
                 {
-                    // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29):
-                    // SELECT CDec(1, 2) AS v FROM One succeeds with Field.Type 4 (Long), Value VT_I4 0 (unexplained;
-                    // no second 2-arg pair was probed, so other 2-arg CDec calls stay NotModelled.Function).
-                    Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
-                    Constants.Add(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 0 });
-                    return new Bound(StaticType.Value, OperandContract.FunctionResult, 1);
+                    throw Open("NotModelled.Function", "2-argument CDec outside standalone Query expressions without a VBA host is not recorded");
                 }
-                throw Open("NotModelled.Function", "2-argument CDec outside the recorded standalone Query CDec(1, 2) witness is not recorded");
+                if (node.Items[1].Kind != SyntaxKind.Literal)
+                {
+                    throw Open("NotModelled.Function", "2-argument CDec with non-literal second argument is not recorded (r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg)");
+                }
+                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29) &
+                // r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 88..99):
+                // standalone 2-arg SQL CDec(arg1, arg2) validates arg1 numeric (Null -> 94, non-numeric -> 3464),
+                // ignores arg2 of any type, and returns dbLong (Size 4) VT_I4 0.
             }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;

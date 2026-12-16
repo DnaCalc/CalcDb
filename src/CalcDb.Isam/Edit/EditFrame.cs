@@ -196,6 +196,7 @@ public sealed class EditFrame : IDisposable
     private GeneratedTicket? _ticket;
     private long? _counterBeforeAddNew;
     private bool _autoNumberPersisted;
+    private bool _deferredNonEmptyAttachmentAutoNumber;
     private bool _addedInExplicitTransaction;
     private bool _hadNotModelledRefusal;
     private int _deferredRowCount;
@@ -458,6 +459,7 @@ public sealed class EditFrame : IDisposable
         }
         GeneratedTicket? newTicket = null;
         long? counterBeforeAddNew = null;
+        bool deferredNonEmptyAttForNew = false;
         if (s.AutoNumber is not null && _table.Counter is { } counter)
         {
             if (counter.Increment != 1 && _table.Writer is { } formatWriter && !formatWriter.IsAccdb(_workspace.OverlayOf(formatWriter.File)))
@@ -485,7 +487,37 @@ public sealed class EditFrame : IDisposable
             // statement (InStatement), Update/EndStatement publishes 0x14..0x17 and bumps page 0 +3586 once
             // (evidence/r-q23-counter-step/sql-100-1-ins1). Under a non-1 increment, CancelUpdate is Open
             // (qualified.md R-CAT-1 CAT-X / R-FMT-2 Open), so disk write-back happens at Update (evidence/r-q23-counter-step/).
-            if (counter.Increment == 1 && !s.HasCheckConstraints && !_workspace.InStatement && _workspace.Depth == 0 && _table.Writer is { } writer && _workspace.Publisher is not null && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
+            bool deferNonEmptyAttachmentAutoNumber = false;
+            if (counter.Increment == 1
+                && !s.HasCheckConstraints
+                && !_workspace.InStatement
+                && _workspace.Depth == 0
+                && _table.Writer is { } attCheckWriter
+                && !_workspace.IsExclusiveSession(attCheckWriter.File)
+                && _workspace.SessionReservedPages(attCheckWriter.File).Count == 0
+                && _workspace.PeekDeferredCloseEdits(attCheckWriter.File).Count == 0
+                && s.Table.Columns.Any(c => (c.ExtendedFlags & 0x08) != 0)
+                && s.Table.Columns.Any(c => string.Equals(c.Name, "FileName", StringComparison.OrdinalIgnoreCase))
+                && s.Table.LogicalIndexes.Any(l => l.PhysicalNumber == 2
+                    && string.Equals(l.Name, "IdxFKPrimaryScalar", StringComparison.Ordinal)))
+            {
+                PrivateOverlay? attOverlay = _workspace.OverlayOf(attCheckWriter.File);
+                if (attCheckWriter.IsAccdb(attOverlay))
+                {
+                    using PagePin? attTdefPin = (attOverlay is not null
+                        ? new PageSource(attCheckWriter.File, attOverlay).Pin(s.Table.FirstPage)
+                        : attCheckWriter.File.Pin(s.Table.FirstPage)).Pin;
+                    ulong attLiveRows = attTdefPin is not null
+                        ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(attTdefPin.Bytes)
+                        : (ulong)s.Table.RowCount;
+                    // R-COMPLEX-1 / R-FMT-2 (evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages fce50923ad.a1):
+                    // AddNew on a non-empty shared ACCDB f_*_Att writes 0 bytes while open (before-s2-3058-open == after-s1-close);
+                    // Update flushes next_autonumber on success, or defers +0x14/+0x43 to Close on 3058.
+                    deferNonEmptyAttachmentAutoNumber = attLiveRows > 0;
+                    deferredNonEmptyAttForNew = deferNonEmptyAttachmentAutoNumber;
+                }
+            }
+            if (!deferNonEmptyAttachmentAutoNumber && counter.Increment == 1 && !s.HasCheckConstraints && !_workspace.InStatement && _workspace.Depth == 0 && _table.Writer is { } writer && _workspace.Publisher is not null && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
             {
                 CompiledChange advance = writer.CompileAutoNumberAdvance(unchecked((uint)(int)newTicket.Value), _workspace.OverlayOf(writer.File));
                 if (advance.Change is not { } compiled)
@@ -528,6 +560,7 @@ public sealed class EditFrame : IDisposable
         ReleaseTicket();
         _counterBeforeAddNew = counterBeforeAddNew;
         _autoNumberPersisted = false;
+        _deferredNonEmptyAttachmentAutoNumber = deferredNonEmptyAttForNew;
         _addedInExplicitTransaction = _workspace.InExplicitTransaction;
         _hadNotModelledRefusal = false;
         LastUpdatePersistedCheckAutoNumber = false;
@@ -1180,14 +1213,66 @@ public sealed class EditFrame : IDisposable
                     ulong liveRowCount = liveTdefPin is not null
                         ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(liveTdefPin.Bytes)
                         : (ulong)s.Table.RowCount;
+                    bool recordedNonEmptyAttachment3058 = liveRowCount > 0
+                        && recordedComplexFlatNullIndex
+                        && s.Table.Columns.Any(c => string.Equals(c.Name, "FileName", StringComparison.OrdinalIgnoreCase))
+                        && !_workspace.IsExclusiveSession(nullWriter.File)
+                        && !_workspace.InStatement
+                        && _workspace.Depth == 0
+                        && !_cells[nullAuto.Ordinal].Assigned
+                        && _table.Counter is { Increment: 1 }
+                        && nullWriter.IsAccdb(liveOverlay)
+                        && _workspace.SessionReservedPages(nullWriter.File).Count == 0
+                        && _workspace.PeekDeferredCloseEdits(nullWriter.File).Count == 0;
                     if (_workspace.Depth > 0
                         || (nullPhys != 0 && !recordedComplexFlatNullIndex)
                         || _cells[nullAuto.Ordinal].Assigned
                         || _table.Counter is not { Increment: 1 } nullCounter
                         || !nullWriter.IsAccdb(liveOverlay)
-                        || liveRowCount != 0)
+                        || (liveRowCount != 0 && !recordedNonEmptyAttachment3058))
                     {
                         return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on AutoNumber table {s.TableName} is not recorded (r-fix-fmt-sort/sort3b-nulls-refusals, r-q72-q5)");
+                    }
+                    if (recordedNonEmptyAttachment3058)
+                    {
+                        // R-COMPLEX-1 / R-FMT-2 (evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages fce50923ad.a1
+                        // s2/s3; evidence/r-fix-cat-txn/att-file-failures-reacquired e2ec85ed63.a1 call 100):
+                        // failed child Update (3058 Null FileName) on non-empty shared ACCDB f_*_Att writes 0 bytes while open
+                        // and flushes on Close only page 0 +3586 (+2) and f_*_Att TDEF +0x14 (next_autonumber +1) and +0x43
+                        // (T_Att PK entryCount +1), leaving row_count, _Att, _Att,FileName, and data/index pages unchanged.
+                        var attValues = new NativeValue[_cells.Length];
+                        for (int i = 0; i < attValues.Length; i++)
+                        {
+                            attValues[i] = CandidateValue(i);
+                        }
+                        if (attValues[nullAuto.Ordinal].Kind != NativeKind.Long)
+                        {
+                            return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on non-Long AutoNumber table {s.TableName} is not recorded (r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages)");
+                        }
+                        uint? attAutoFloor = AutoNumberFloor(attValues[nullAuto.Ordinal].Integer, reseed: false);
+                        CompiledChange attSide = nullWriter.CompileRefusedUniqueInsert(
+                            s,
+                            attValues,
+                            nullPhys,
+                            attAutoFloor,
+                            _workspace.OverlayOf(nullWriter.File),
+                            reseedAutoNumber: false);
+                        if (attSide.Change is not { } attCompiled)
+                        {
+                            return new UpdateOutcome(null, MutationOpen.Publication, attSide.NotWritten);
+                        }
+                        if (attCompiled.Edits.Count != 1
+                            || attCompiled.Edits[0].Delta is not TableDefCountsDelta attDelta
+                            || attDelta.IncrementUniqueEntryCounts.Count != 1
+                            || attDelta.IncrementUniqueEntryCounts[0] != 0)
+                        {
+                            return new UpdateOutcome(null, MutationOpen.CounterWrite, $"a 3058 Null-in-index refusal on non-empty attachment table {s.TableName} whose parent FK key is not yet indexed is not recorded (r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages)");
+                        }
+                        _workspace.AppendDeferredCloseEdits(nullWriter.File, attCompiled.Edits);
+                        _workspace.MarkCloseCommitRequired(nullWriter.File);
+                        nullCounter.Observe(attValues[nullAuto.Ordinal].Integer);
+                        _autoNumberPersisted = true;
+                        return new UpdateOutcome(failure.Error);
                     }
                     IReadOnlyList<uint> reservedPool = _workspace.SessionReservedPages(nullWriter.File);
                     bool exclusiveComplexFlatZeroPage = reservedPool.Count == 0
@@ -1608,6 +1693,17 @@ public sealed class EditFrame : IDisposable
                     bool explicitRefused = s.AutoNumber is { } refusedAutoCol && _cells[refusedAutoCol.Ordinal].Assigned;
                     _workspace.RecordConsumedAutoNumber(ticketWriter.File, s.Table.FirstPage, unchecked((uint)(int)refusedTicket.Value), ticketCounter.Increment, reseed: false, "a refused row", isExplicit: explicitRefused);
                 }
+            }
+            if (Mode == EditMode.AddNew
+                && _deferredNonEmptyAttachmentAutoNumber
+                && !_autoNumberPersisted
+                && failure.Error is { } deferredAttErr)
+            {
+                _hadNotModelledRefusal = true;
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.CounterWrite,
+                    $"refusal {deferredAttErr.Number} on non-empty attachment table {s.TableName} after deferred AddNew AutoNumber is not recorded (r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages)");
             }
             return failure;
         }
@@ -2352,6 +2448,17 @@ public sealed class EditFrame : IDisposable
             return EditOutcome.NotModelled(
                 MutationOpen.Rule,
                 $"CHECK constraint {DescribeCheckConstraints(_table.Semantics)} on {_table.Semantics.TableName}: CancelUpdate after AddNew without a CHECK-failing Update on AutoNumber column '{autoCol.Name}' is not recorded");
+        }
+        if (Mode == EditMode.AddNew
+            && _deferredNonEmptyAttachmentAutoNumber
+            && !_autoNumberPersisted
+            && _ticket is not null
+            && _table.Writer is not null)
+        {
+            _hadNotModelledRefusal = true;
+            return EditOutcome.NotModelled(
+                MutationOpen.CounterWrite,
+                $"CancelUpdate after AddNew without a recorded 3058 Update on non-empty attachment table {_table.Semantics.TableName} is not recorded (r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages)");
         }
         RestoreCounterAfterNotModelled();
         ReleaseTicket();
@@ -3302,7 +3409,7 @@ public sealed class EditFrame : IDisposable
     {
         if (_hadNotModelledRefusal
             && !_autoNumberPersisted
-            && _table.Semantics.HasCheckConstraints
+            && (_table.Semantics.HasCheckConstraints || _deferredNonEmptyAttachmentAutoNumber)
             && _counterBeforeAddNew is long savedBefore
             && _ticket is not null
             && _table.Counter is { Increment: 1 } ctr
@@ -3330,6 +3437,7 @@ public sealed class EditFrame : IDisposable
         _conflictReported = false;
         _counterBeforeAddNew = null;
         _autoNumberPersisted = false;
+        _deferredNonEmptyAttachmentAutoNumber = false;
         _addedInExplicitTransaction = false;
         _hadNotModelledRefusal = false;
         ReleaseEditLock();

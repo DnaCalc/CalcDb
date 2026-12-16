@@ -10,6 +10,7 @@ public sealed partial class SchemaWriter
 {
     private const short AttachedTableObjectType = 6;
     private const int AttachedSavePwdFlags = 0x20000000;
+    private const int LinkedClearSavePwdFlag = 0x00200000;
     private const int HiddenComplexTableFlags = unchecked((int)0x8000000A);
     private const int VersionHistoryComplexTypeFlags = unchecked((int)0x80000003);
     private const int ComplexTypeByteObjectId = 23;

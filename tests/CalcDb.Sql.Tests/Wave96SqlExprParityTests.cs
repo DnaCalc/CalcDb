@@ -176,9 +176,21 @@ public sealed unsafe class Wave96SqlExprParityTests
             Assert.Equal("Wrong number of arguments used with function in query expression 'CDec(pc'.", fail.Message);
         }
 
-        // Unprobed neighbours stay NotModelled.Function.
-        AssertBindNotModelled(db, "SELECT CDec(5, 3) AS v FROM One", "NotModelled.Function");
-        AssertBindNotModelled(db, "SELECT CDec('1', 2) AS v FROM One", "NotModelled.Function");
+        // Sealed in Wave 98 (evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg 1482e5369b.a1
+        // calls 88, 91): standalone 2-arg CDec(5, 3) and CDec('1', 2) return dbLong (Type 4) VT_I4 0.
+        foreach (string sql in new[] { "SELECT CDec(5, 3) AS v FROM One", "SELECT CDec('1', 2) AS v FROM One" })
+        {
+            using BoundSelect? cdecPlan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
+            Assert.Null(bindFail);
+            Assert.Equal(4, cdecPlan!.Columns[0].FieldType);
+            using SelectCursor? cdecRs = SelectCursor.Open(cdecPlan, db, ResultKind.Snapshot, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.True(cdecRs!.Read(0, out NativeVariant v, out SqlFailure? readFail), readFail?.ToString());
+            Assert.Equal((ushort)VarType.I4, v.Vt);
+            Assert.Equal(0L, v.Int64);
+        }
+
+        // Unprobed neighbour stays NotModelled.Function.
         AssertBindNotModelled(db, "SELECT [Len](1) AS v FROM One", "NotModelled.Function");
     }
 

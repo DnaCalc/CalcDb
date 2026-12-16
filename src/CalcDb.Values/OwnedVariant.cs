@@ -548,4 +548,87 @@ public readonly record struct DecimalValue(byte Scale, bool Negative, uint High3
         decimal.GetBits(value, bits);
         return new DecimalValue((byte)((bits[3] >> 16) & 0xFF), bits[3] < 0, (uint)bits[2], ((ulong)(uint)bits[1] << 32) | (uint)bits[0]);
     }
+
+    private static ReadOnlySpan<ulong> PowersOfTen =>
+    [
+        1UL,
+        10UL,
+        100UL,
+        1_000UL,
+        10_000UL,
+        100_000UL,
+        1_000_000UL,
+        10_000_000UL,
+        100_000_000UL,
+        1_000_000_000UL,
+        10_000_000_000UL,
+        100_000_000_000UL,
+        1_000_000_000_000UL,
+        10_000_000_000_000UL,
+        100_000_000_000_000UL,
+        1_000_000_000_000_000UL,
+        10_000_000_000_000_000UL,
+        100_000_000_000_000_000UL,
+        1_000_000_000_000_000_000UL,
+        10_000_000_000_000_000_000UL,
+    ];
+
+    /// <summary>
+    /// ACE <c>VT_DECIMAL -&gt; BIGINT</c> conversion (<c>r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg</c>
+    /// <c>1482e5369b.a1</c> calls 51..84; <c>r-fix-expr-sql/bigint-stored-arith</c> <c>39720af343.a1</c> calls 654, 1014,
+    /// 1374, 1734): requires <see cref="High32"/> == 0 (unscaled magnitude &lt; 2^64), divides <see cref="Low64"/> by
+    /// 10^<see cref="Scale"/> using round-half-to-even (banker's rounding), and accepts <c>[Int64.MinValue, Int64.MaxValue]</c>.
+    /// Returns <see langword="false"/> when <see cref="High32"/> != 0 or the rounded signed value overflows <see cref="long"/>
+    /// (ACE reports DAO 3464).
+    /// </summary>
+    public bool TryToAceBigInt(out long value)
+    {
+        if (High32 != 0)
+        {
+            value = 0;
+            return false;
+        }
+        ulong roundedMag;
+        if (Scale == 0)
+        {
+            roundedMag = Low64;
+        }
+        else if (Scale >= 20)
+        {
+            // Low64 <= 2^64 - 1 < 1.85e19 < 0.5 * 10^20, so banker's rounding always yields 0.
+            roundedMag = 0;
+        }
+        else
+        {
+            ulong divisor = PowersOfTen[Scale];
+            ulong quotient = Low64 / divisor;
+            ulong remainder = Low64 % divisor;
+            ulong half = divisor >> 1;
+            if (remainder > half || (remainder == half && (quotient & 1UL) != 0))
+            {
+                quotient++;
+            }
+            roundedMag = quotient;
+        }
+
+        if (!Negative)
+        {
+            if (roundedMag > (ulong)long.MaxValue)
+            {
+                value = 0;
+                return false;
+            }
+            value = (long)roundedMag;
+            return true;
+        }
+
+        const ulong absMin = (ulong)long.MaxValue + 1UL;
+        if (roundedMag > absMin)
+        {
+            value = 0;
+            return false;
+        }
+        value = roundedMag == absMin ? long.MinValue : -(long)roundedMag;
+        return true;
+    }
 }

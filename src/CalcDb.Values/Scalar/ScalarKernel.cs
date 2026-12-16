@@ -82,7 +82,7 @@ public static unsafe partial class ScalarKernel
         ScalarOperation.CDate => ToDate(d, a, c),
         ScalarOperation.CStr => ToText(d, a, c),
         ScalarOperation.CVar => Identity(d, a),
-        ScalarOperation.CDec => Fail(d, AceError.WrongArgumentCount),
+        ScalarOperation.CDec => TwoArgCDec(d, a, c),
         ScalarOperation.Int or ScalarOperation.Fix or ScalarOperation.Abs => Numeric(d, a),
         ScalarOperation.Sgn => Sign(d, a, c),
         ScalarOperation.Round => Round(d, a, b, c),
@@ -129,7 +129,17 @@ public static unsafe partial class ScalarKernel
         }
         if ((ta == VarType.I8 && tb == VarType.Decimal) || (ta == VarType.Decimal && tb == VarType.I8))
         {
-            return Open(d, NotModelledCase.BigIntWithDecimal);
+            // evidence/r-fix-expr-sql/bigint-stored-arith (39720af343.a1 calls 639..655, 999..1015, 1359..1375, 1719..1735) &
+            // evidence/r-expr-1/b-integer-widening (f50cf473da.a1 calls 349..378): BigInt + DecimalLiteral evaluates via
+            // oleaut32 VarAdd to exact VT_DECIMAL (VarType = 14); other operators or stored DECIMAL + BIGINT stay refused.
+            bool admittedBigIntPlusDecimalLiteral = d.Operation == ScalarOperation.Add
+                && ta == VarType.I8
+                && d.First.Origin != OperandOrigin.Parameter
+                && d.Second.Origin == OperandOrigin.Literal;
+            if (!admittedBigIntPlusDecimalLiteral)
+            {
+                return Open(d, NotModelledCase.BigIntWithDecimal);
+            }
         }
         NativeVariant r = default;
         int hr = d.Operation switch
@@ -862,6 +872,26 @@ public static unsafe partial class ScalarKernel
         NativeVariant r = default;
         int hr = OleAut.VariantChangeTypeEx(&r, a, c.Lcid, 0, (ushort)target);
         return hr < 0 ? Failure(d, hr) : ScalarOutcome.Of(r);
+    }
+
+    /// <summary>
+    /// 2-arg SQL <c>CDec(arg1, arg2)</c> without a VBA host (<c>r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg</c>
+    /// <c>1482e5369b.a1</c> calls 88..99; <c>r-fix-expr-sql/cdec-argument-forms</c> <c>952cd70a13.a1</c> call 29):
+    /// validates <paramref name="a"/> as numeric (<c>Null</c> -&gt; 94 <c>Invalid use of Null</c>, non-numeric -&gt; 3464
+    /// <c>Data type mismatch</c>), ignores the second argument of any type, and returns <c>VT_I4 0</c>.
+    /// </summary>
+    private static ScalarOutcome TwoArgCDec(in ScalarDescriptor d, NativeVariant* a, ExpressionContext c)
+    {
+        ScalarOutcome check = Convert(d, a, c, VarType.Decimal);
+        if (check.Succeeded)
+        {
+            return Long(0);
+        }
+        if (check.Failure.Kind == ScalarFailureKind.Failed && check.Failure.Number == AceError.Overflow)
+        {
+            return Open(d, NotModelledCase.UnmappedAutomationFailure);
+        }
+        return check;
     }
 
     /// <summary>CByte: Byte's range and rounding (<c>CByte(255.5)</c> and <c>CByte(-0.6)</c> fail 6), as an Integer value (CVar(CByte(1)) is Integer).</summary>

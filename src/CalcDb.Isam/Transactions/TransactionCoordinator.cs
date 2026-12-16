@@ -1375,6 +1375,21 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     }
 
     /// <summary>
+    /// Clear the active extent-reservation marker once every reserved page and rolled-back page of the prior
+    /// interior block has been freed, allowing a fresh block reservation (<c>r-q78-dao-inproc-ready-gate/index-null-sorts-after-dup-uxd-pages</c>
+    /// <c>a1f032bc49.a1</c> <c>UxD</c>).
+    /// </summary>
+    public void ClearExhaustedExtentReservation(PageCache cache)
+    {
+        if ((!_sessionReservedExtent.TryGetValue(cache, out List<uint>? pool) || pool.Count == 0)
+            && (!_pendingRolledBackPages.TryGetValue(cache, out List<uint>? rb) || rb.Count == 0)
+            && !SharedSessionExtent.HasActive(cache))
+        {
+            _reservedExtent.Remove(cache);
+        }
+    }
+
+    /// <summary>
     /// Consume <paramref name="consumedPages"/> from the session's reserved page-1 extent without writing to disk,
     /// queueing them in <see cref="PendingRolledBackPages"/> and recording catalog UniqueEntryCount increments to
     /// carry into the next depth-0 catalog edit (r-q58-ready-gate/ddl-create-table-in-txn-after-globalmap-accdb).
@@ -6645,9 +6660,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (_deferredCatalogCommit.TryGetValue(physical.File, out DeferredCatalogCommit? pendingDeferred))
                 {
                     // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 calls 76-82, 120-125):
-                    // non-transactional data write flushes pending QueryDef deferred catalog commit before writing.
-                    if (pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DaoDropColumn or DeferredCatalogCommitKind.QueryDef
-                        && _frames.Count == 0
+                    // non-transactional data write flushes pending QueryDef deferred catalog commit before writing;
+                    // evidence/r-q-expr-sql/act-owneraccess-routes (1e75ddae31.a1 calls 63, 131, 203, 271):
+                    // autocommit dbFailOnError multi-row INSERT ... SELECT (internal statement transaction, external depth 0)
+                    // likewise flushes a pending QueryDef deferred catalog commit before its first write.
+                    if (((pendingDeferred.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DaoDropColumn or DeferredCatalogCommitKind.QueryDef
+                            && _frames.Count == 0)
+                        || (pendingDeferred.Kind == DeferredCatalogCommitKind.QueryDef
+                            && InAutocommitFailOnErrorStatementLevel))
                         && !_participants.ContainsKey(physical.File))
                     {
                         (MutationOpen defOpen, string? defDetail) = FlushDeferredCatalogCommit(physical.File);
