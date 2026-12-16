@@ -3111,8 +3111,7 @@ public sealed class BoundSelect : IDisposable
                     }
                     if (inner!.ParametersFailure is { } subParamFailure)
                     {
-                        inner.Dispose();
-                        return subParamFailure;
+                        bound.ParametersFailure ??= subParamFailure;
                     }
                     int subIndex = bound.SourceList.Count;
                     bound.SourceList.Add(new SourceSlot(subIndex, sub.ScopeName, inner));

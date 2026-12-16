@@ -191,7 +191,8 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         Ok(Method(u0, "Close"));
 
         // Refused neighbours: non-UNION WHERE fetch failure (3071) stays refused at GetRows as NotModelled.GetRowsFetchFailure;
-        // non-Snapshot UNION ALL, distinct UNION, and ORDER BY open-time errors belong to unowned CalcDb.Sql and stay NotModelled.
+        // non-Snapshot UNION ALL stays NotModelled.UnionAllRowFailure, while distinct UNION (#27) and top-level
+        // single-column UNION ALL ... ORDER BY (#71, r-par-1/err-union-bad-late-arm) fail ACE 3464 at OpenRecordset.
         SelectRecordsetObject nonUnionFail = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
             "SELECT id FROM ER WHERE CLng(tx) > 0", DbOpenSnapshot)));
         using (OwnedVariant nu0 = TakeArray(Ok(Method(nonUnionFail, "GetRows", 30))))
@@ -207,8 +208,9 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         AssertDaoFailure(Method(db, "OpenRecordset",
             "SELECT id AS v FROM ER WHERE id < 50 UNION SELECT CLng(tx) AS v FROM ER", DbOpenSnapshot),
             3464, "DAO.Database", null, publishesErrorInfo: false);
-        Assert.Equal(FailureKind.NotModelled, Fail(Method(db, "OpenRecordset",
-            "SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER ORDER BY v", DbOpenSnapshot)).Kind);
+        AssertDaoFailure(Method(db, "OpenRecordset",
+            "SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER ORDER BY v", DbOpenSnapshot),
+            3464, "DAO.Database", null, publishesErrorInfo: false);
 
         // Calls 49..69: B UNION ALL A (failing arm first, bad at row 59): GetRows(30) -> 30, then 29, then Null + 29 ones.
         SelectRecordsetObject u2 = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",

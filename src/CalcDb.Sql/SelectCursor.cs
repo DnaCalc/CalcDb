@@ -5141,7 +5141,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     && !isDerivedTable
                                     && !isSubquery
                                     && plan.ArmAll.All(static all => all)
-                                    && plan.Order.Count > 0)
+                                    && plan.Order.Count > 0
+                                    && width == 1)
                                 {
                                     // r-par-1/err-union-bad-late-arm (#71): top-level UNION ALL with ORDER BY materializes
                                     // all arms eagerly at OpenRecordset and surfaces ACE 3464 ("Data type mismatch in criteria expression.").

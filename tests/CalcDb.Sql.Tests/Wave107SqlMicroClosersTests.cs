@@ -250,6 +250,15 @@ public sealed unsafe class Wave107SqlMicroClosersTests
         // Call 71 (u3): UNION ALL ... ORDER BY v materializes eagerly and fails Open with ACE 3464.
         AssertOpenAce3464(db, "SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER ORDER BY v");
 
+        // Refused neighbour: multi-column UNION ALL ... ORDER BY with a failing non-ORDER-BY projection stays NotModelled.UnionAllRowFailure.
+        using (BoundSelect multiCol = Prepare(db, "SELECT id AS k, id AS v FROM ER WHERE id < 50 UNION ALL SELECT id, CLng(tx) FROM ER ORDER BY k"))
+        using (SelectCursor? cur = SelectCursor.Open(multiCol, db, ResultKind.Snapshot, out SqlFailure? openFail))
+        {
+            Assert.Null(cur);
+            Assert.NotNull(openFail);
+            Assert.Equal("NotModelled.UnionAllRowFailure", openFail!.NotModelled);
+        }
+
         // Call 93 (u4): derived-table UNION ALL under outer TOP 5 keeps NotModelled.UnionAllRowFailure.
         using (BoundSelect u4 = Prepare(db, "SELECT TOP 5 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)"))
         using (SelectCursor? cur = SelectCursor.Open(u4, db, ResultKind.Snapshot, out SqlFailure? openFail))
