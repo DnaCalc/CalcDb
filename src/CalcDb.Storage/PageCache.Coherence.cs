@@ -2015,6 +2015,10 @@ public sealed partial class PageCache
     /// Replay the accepted deltas of <paramref name="overlay"/> for <paramref name="pageNumber"/> onto
     /// <paramref name="freshDecodedBase"/> using the same <see cref="IPageDelta.ReplacesPage"/> and
     /// <see cref="DeltaFootprint"/> rebase checks as <see cref="Prepare"/> (BUG-CRB-018, II-09 §§23–24).
+    /// When <paramref name="failIfRebasedWithoutFootprints"/> is true and <paramref name="checkFootprints"/> is false,
+    /// any concurrent commit (<c>rebased == true</c>) fails conservatively with a <see cref="RebaseConflict"/> so
+    /// cross-domain footprints (e.g. stored-ciphertext <c>seen</c> vs decoded plaintext base) cannot silently clobber
+    /// a sibling commit.
     /// </summary>
     public bool TryRebaseOverlayPageInto(
         PrivateOverlay overlay,
@@ -2023,7 +2027,8 @@ public sealed partial class PageCache
         out RebaseConflict? conflict,
         out string? failure,
         IReadOnlySet<IPageDelta>? skipDeltas = null,
-        bool checkFootprints = true)
+        bool checkFootprints = true,
+        bool failIfRebasedWithoutFootprints = false)
     {
         ArgumentNullException.ThrowIfNull(overlay);
         conflict = null;
@@ -2062,11 +2067,18 @@ public sealed partial class PageCache
         }
 
         int checkFrom = Array.FindLastIndex(deltas, static d => d.Delta.ReplacesPage);
-        if (checkFrom >= 0)
+        if (checkFrom >= 0 && (skipDeltas is null || !skipDeltas.Contains(deltas[checkFrom].Delta)))
         {
             freshDecodedBase.Clear();
         }
-        for (int i = Math.Max(checkFrom, 0); i < deltas.Length; i++)
+        int startIndex = Math.Max(checkFrom, 0);
+        if (!checkFootprints && failIfRebasedWithoutFootprints && rebased && checkFrom < 0)
+        {
+            conflict = new RebaseConflict(pageNumber, startIndex, DeltaFootprint.WholePage);
+            failure = $"Rebase conflict on encrypted overlay page {pageNumber}: page changed concurrently while overlay footprints were captured in stored-ciphertext domain.";
+            return false;
+        }
+        for (int i = startIndex; i < deltas.Length; i++)
         {
             (IPageDelta delta, byte[]? seen) = deltas[i];
             if (skipDeltas is not null && skipDeltas.Contains(delta))

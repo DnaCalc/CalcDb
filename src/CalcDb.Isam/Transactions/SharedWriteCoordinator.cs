@@ -1244,7 +1244,8 @@ public static class SharedWriteCoordinator
             }
             foreach (IndexClosureDelta idx in delta.IndexDeltas)
             {
-                if (!idx.TraverseFromRoot && idx.TargetLeafPage != 0)
+                // Avoid double-applying an index leaf edit from Overlay when Step 8 applies idx (even under TraverseFromRoot).
+                if (idx.TargetLeafPage != 0)
                 {
                     acceptedAllocOrIndexPages.Add(idx.TargetLeafPage);
                 }
@@ -1277,15 +1278,19 @@ public static class SharedWriteCoordinator
             {
                 continue;
             }
-            bool checkFootprints = !isNew
-                && !(request.PageCodec is { } codec && codec.Transforms(p) && !request.Cache.Codec.Transforms(p));
+            bool crossDomainCipher = !isNew
+                && request.PageCodec is { } codec
+                && codec.Transforms(p)
+                && !request.Cache.Codec.Transforms(p);
+            bool checkFootprints = !isNew && !crossDomainCipher;
             if (!request.Cache.TryRebaseOverlayPageInto(
                     request.Overlay,
                     p,
                     workingPages[p],
                     out conflict,
                     out failure,
-                    checkFootprints: checkFootprints))
+                    checkFootprints: checkFootprints,
+                    failIfRebasedWithoutFootprints: crossDomainCipher))
             {
                 return false;
             }

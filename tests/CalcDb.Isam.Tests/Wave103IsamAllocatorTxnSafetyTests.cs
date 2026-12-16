@@ -818,6 +818,256 @@ public sealed unsafe class Wave103IsamAllocatorTxnSafetyTests
         Assert.Equal(TransferStatus.EndOfFile, rEof.Status);
         Assert.Equal(30UL, rEof.ProvenPrefixBytes);
         Assert.Equal(plainPage2.AsSpan(PageSize - 30, 30).ToArray(), eofSlice.AsSpan(0, 30).ToArray());
+        Assert.Null(rEof.BackendReportedCount);
+
+        // 7. Unaligned read near ulong.MaxValue does not throw OverflowException.
+        var highOffsetInner = new HighOffsetEofReadFile(inner);
+        var highOffsetEnc = new EncryptedDatabaseFile(highOffsetInner, highOffsetInner, PageSize, cipher);
+        byte[] nearMax = new byte[10];
+        TransferReceipt rMax = highOffsetEnc.ReadAt(ulong.MaxValue - 10UL, nearMax);
+        Assert.Equal(TransferStatus.EndOfFile, rMax.Status);
+        Assert.Equal(0UL, rMax.ProvenPrefixBytes);
+
+        // 8. Aligned Failed read with partial ProvenPrefixBytes > 0 zeroes buffer and returns ProvenPrefixBytes == 0 (never raw ciphertext).
+        var failingInner = new PartialFailureReadFile(inner);
+        var failingEnc = new EncryptedDatabaseFile(failingInner, failingInner, PageSize, cipher);
+        byte[] failBuf = new byte[2 * PageSize];
+        failBuf.AsSpan().Fill(0xAA);
+        TransferReceipt rFail = failingEnc.ReadAt(1UL * PageSize, failBuf);
+        Assert.Equal(TransferStatus.Failed, rFail.Status);
+        Assert.Equal(0UL, rFail.ProvenPrefixBytes);
+        Assert.All(failBuf.AsSpan(0, PageSize).ToArray(), b => Assert.Equal((byte)0, b));
+    }
+
+    [Fact]
+    public void SharedWriteCoordinator_encrypted_auxiliary_page_refuses_concurrent_commit_and_traverse_from_root_does_not_double_apply()
+    {
+        // Part A (Gate 4 Finding 1): hybrid raw-ciphertext cache + PageCodec encrypted auxiliary page must refuse
+        // concurrent sibling commit with WriteConflict (3197) instead of silently overwriting it.
+        byte[] encImage = BuildAccdbHeaderImage(pageCount: 4);
+        IFormatPageCipher agileCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(encImage.AsSpan(0, PageSize), "g4-secret", D);
+        byte[] plain1 = new byte[PageSize];
+        byte[] plain2 = new byte[PageSize];
+        plain1.AsSpan().Fill(0x11);
+        plain2.AsSpan().Fill(0x22);
+        agileCipher.Encode(1, plain1, encImage.AsSpan(1 * PageSize, PageSize));
+        agileCipher.Encode(2, plain2, encImage.AsSpan(2 * PageSize, PageSize));
+
+        using var encFile = new MemoryDatabaseFile(encImage, PageSize);
+        var encCache = new PageCache(new FilePageSource(encFile, PageSize, 4, (ulong)encImage.Length), encFile.Incarnation, PageSize, 16);
+        encCache.NoteExtent(4);
+
+        using PrivateOverlay encOverlayA = encCache.CreateOverlay(LockerA);
+        Assert.True(encOverlayA.Edit(2, new BytePatch(64, [0xAA, 0xBB])).Succeeded);
+
+        // Sibling commits updated ciphertext on page 2.
+        byte[] siblingPlain2 = plain2.ToArray();
+        siblingPlain2[200] = 0xCC;
+        byte[] siblingCipher2 = new byte[PageSize];
+        agileCipher.Encode(2, siblingPlain2, siblingCipher2);
+        using (PrivateOverlay encOverlayB = encCache.CreateOverlay(LockerB))
+        {
+            Assert.True(encOverlayB.Edit(2, new WholePage(siblingCipher2)).Succeeded);
+            Assert.True(encCache.Publish(encOverlayB, encFile).Succeeded);
+        }
+
+        PrepareProgramResult encConflict = SharedWriteCoordinator.PreparePublicationProgram(new SharedWritePreparationRequest
+        {
+            AttemptSerial = 2001,
+            LockerId = LockerA,
+            OwnerIncarnation = 1,
+            Cache = encCache,
+            Overlay = encOverlayA,
+            Format = D,
+            Mode = SharedWriteMode.Local,
+            LocalLocks = new LocalLockManager(),
+            PublicationGate = new ExternalPublicationGate(),
+            LockBudget = new LockBudgetPolicy(),
+            Scheduler = new ImmediateScheduler(),
+            Receipts = new AcceptedSemanticReceipts(),
+            PageCodec = new FormatCipherPageCodecAdapter(agileCipher),
+            AcceptedDeltas = [],
+        });
+        Assert.Equal(PrepareProgramStatus.Failure, encConflict.Status);
+        Assert.Equal(MutationError.WriteConflict, encConflict.Error?.Number);
+
+        // Part B (Gate 4 Finding 2): IndexClosureDelta with TraverseFromRoot=true and TargetLeafPage!=0
+        // already present in Overlay must NOT double-apply onto the unique index leaf (which would falsely fail 3022).
+        const uint tdefPage = 1;
+        const uint leafPage = 2;
+        const uint dataPage = 3;
+        byte[] idxImage = BuildBaseDatabaseImage(pageCount: 4);
+        WriteTableDefPage(idxImage.AsSpan((int)tdefPage * PageSize, PageSize), nextPage: 0);
+        WriteLeafIndexPage(idxImage.AsSpan((int)leafPage * PageSize, PageSize), tdefPage, [(10, dataPage, 0)]);
+        WriteMinimalDataPage(idxImage.AsSpan((int)dataPage * PageSize, PageSize), tdefPage, [0x01, 0x00, 10, 0, 0, 0]);
+
+        using var idxFile = new MemoryDatabaseFile(idxImage, PageSize);
+        var idxCache = new PageCache(new FilePageSource(idxFile, PageSize, 4, (ulong)idxImage.Length), idxFile.Incarnation, PageSize, 16);
+        idxCache.NoteExtent(4);
+
+        byte[] newEntry = EncodeInt32LeafEntry(20, dataPage, 1);
+        byte[] newKey = newEntry[..5];
+        using PrivateOverlay idxOverlay = idxCache.CreateOverlay(LockerA);
+        Assert.True(idxOverlay.Edit(leafPage, new IndexEntryInsert(newEntry, D)).Succeeded);
+
+        var physIdx = new PhysicalIndex(0, [new IndexColumn(0, Ascending: true, Flags: 0)], new RowLocator(1, 0), leafPage, Flags: 0x01, UniqueEntryCount: 1);
+        PrepareProgramResult idxPrep = SharedWriteCoordinator.PreparePublicationProgram(new SharedWritePreparationRequest
+        {
+            AttemptSerial = 2002,
+            LockerId = LockerA,
+            OwnerIncarnation = 1,
+            Cache = idxCache,
+            Overlay = idxOverlay,
+            Format = D,
+            Mode = SharedWriteMode.Local,
+            LocalLocks = new LocalLockManager(),
+            PublicationGate = new ExternalPublicationGate(),
+            LockBudget = new LockBudgetPolicy(),
+            Scheduler = new ImmediateScheduler(),
+            Receipts = new AcceptedSemanticReceipts(),
+            AcceptedDeltas =
+            [
+                new AcceptedMutationDelta
+                {
+                    RowRoot = new RowId(dataPage, 1),
+                    DataPage = dataPage,
+                    IndexDeltas =
+                    [
+                        new IndexClosureDelta
+                        {
+                            PhysicalIndex = physIdx,
+                            TableDefPage = tdefPage,
+                            TargetLeafPage = leafPage,
+                            TraverseFromRoot = true,
+                            IsUnique = true,
+                            NewKeyBytes = newKey,
+                            NewEntry = newEntry,
+                        },
+                    ],
+                },
+            ],
+        });
+        Assert.Equal(PrepareProgramStatus.Prepared, idxPrep.Status);
+        idxPrep.Prepared!.Dispose();
+    }
+
+    [Fact]
+    public void TransactionCoordinator_baseline_rollback_does_not_rewind_real_disk_burst_ended_during_txn()
+    {
+        // Gate 4 Finding 3: if a real Immediate non-transactional disk write ends an active lazy burst while
+        // depth 1 is open over a baseline participant, rolling back 1 -> 0 must NOT resurrect the ended burst!
+        byte[] image = BuildAccdbHeaderImage(pageCount: 6);
+        WriteTableDefPage(image.AsSpan(2 * PageSize, PageSize), nextPage: 0);
+        image.AsSpan(3 * PageSize, PageSize).Fill(0x33);
+
+        using var file = new MemoryDatabaseFile(image, PageSize);
+        var cache = new PageCache(new FilePageSource(file, PageSize, 6, (ulong)image.Length), file.Incarnation, PageSize, 16);
+        TimeSpan now = TimeSpan.FromSeconds(30);
+        using var ws = new TransactionCoordinator(LockerA)
+        {
+            Publisher = new DirectPublisher(file, exclusive: true),
+            Clock = () => now,
+        };
+
+        // 1. Lazy write starts a burst at t = 30.0s (counter 0 -> 1).
+        Assert.Equal(MutationOpen.None, ws.PublishNonTransactional(
+            cache,
+            [new PageEdit(3, new BytePatch(16, [0x11]), PageRole.Data)],
+            [new LockResource(3, LockPurpose.DataPage)],
+            CommitMode.LazyBurst,
+            MutationErrorSource.Recordset,
+            out _).Open);
+        Assert.Equal(1UL, ReadExclusiveCommitCounter(cache));
+
+        // 2. Stage depth-0 participant and open depth 1.
+        Assert.Equal(MutationOpen.None, ws.RecordStatementSideEffect(
+            cache,
+            [new PageEdit(2, new TableDefCountsDelta(0, autoNumberFloor: 2, [], D), PageRole.Catalog)],
+            [new LockResource(2, LockPurpose.TableDef)],
+            MutationErrorSource.Database,
+            out _).Open);
+        Assert.Null(ws.BeginTrans());
+
+        // 3. Real Immediate non-transactional disk write ends the lazy burst (counter 1 -> 2).
+        now += TimeSpan.FromMilliseconds(50);
+        Assert.Equal(MutationOpen.None, ws.PublishNonTransactional(
+            cache,
+            [new PageEdit(4, new BytePatch(16, [0x22]), PageRole.Data)],
+            [new LockResource(4, LockPurpose.DataPage)],
+            CommitMode.Immediate,
+            MutationErrorSource.Recordset,
+            out _,
+            allowBesideParticipants: true,
+            useTransientOverlay: true).Open);
+        Assert.Equal(2UL, ReadExclusiveCommitCounter(cache));
+
+        // 4. Rollback 1 -> 0 over the surviving depth-0 participant MUST NOT resurrect the ended burst!
+        Assert.True(ws.Rollback().Succeeded);
+
+        // 5. Subsequent lazy write at t + 100ms MUST start a new burst (counter 2 -> 3), proving _lazyBursts was not rewound.
+        now += TimeSpan.FromMilliseconds(50);
+        Assert.Equal(MutationOpen.None, ws.PublishNonTransactional(
+            cache,
+            [new PageEdit(5, new BytePatch(16, [0x33]), PageRole.Data)],
+            [new LockResource(5, LockPurpose.DataPage)],
+            CommitMode.LazyBurst,
+            MutationErrorSource.Recordset,
+            out _,
+            allowBesideParticipants: true,
+            useTransientOverlay: true).Open);
+        Assert.Equal(3UL, ReadExclusiveCommitCounter(cache));
+    }
+
+    private sealed class HighOffsetEofReadFile(MemoryDatabaseFile inner) : IPositionedFile, IPageSource
+    {
+        public ulong Incarnation => inner.Incarnation;
+        public FileIdentity Identity => inner.Identity;
+        public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted) => inner.Load(image, frame, unwanted);
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default) => inner.WriteAt(offset, buffer, cancellation);
+        public FileOperationResult Flush() => inner.Flush();
+        public ulong GetExtent() => inner.GetExtent();
+        public FileOperationResult SetExtent(ulong extent) => inner.SetExtent(extent);
+        public void Dispose() { }
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default)
+        {
+            if (offset >= inner.GetExtent())
+            {
+                return new TransferReceipt
+                {
+                    FileIncarnation = Incarnation,
+                    RequestId = 1,
+                    RequestGeneration = 1,
+                    Attempted = new ByteRange(offset, offset + (ulong)buffer.Length),
+                    Status = TransferStatus.EndOfFile,
+                    BackendReportedCount = 0,
+                    ProvenPrefixBytes = 0,
+                };
+            }
+            return inner.ReadAt(offset, buffer, cancellation);
+        }
+    }
+
+    private sealed class PartialFailureReadFile(MemoryDatabaseFile inner) : IPositionedFile, IPageSource
+    {
+        public ulong Incarnation => inner.Incarnation;
+        public FileIdentity Identity => inner.Identity;
+        public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted) => inner.Load(image, frame, unwanted);
+        public TransferReceipt WriteAt(ulong offset, ReadOnlyMemory<byte> buffer, CancellationToken cancellation = default) => inner.WriteAt(offset, buffer, cancellation);
+        public FileOperationResult Flush() => inner.Flush();
+        public ulong GetExtent() => inner.GetExtent();
+        public FileOperationResult SetExtent(ulong extent) => inner.SetExtent(extent);
+        public void Dispose() { }
+
+        public TransferReceipt ReadAt(ulong offset, Memory<byte> buffer, CancellationToken cancellation = default)
+        {
+            TransferReceipt ok = inner.ReadAt(offset, buffer, cancellation);
+            return ok with
+            {
+                Status = TransferStatus.Failed,
+                ProvenPrefixBytes = Math.Min((ulong)PageSize, ok.ProvenPrefixBytes),
+            };
+        }
     }
 
     // -------------------------------------------------------------------------

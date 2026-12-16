@@ -111,11 +111,15 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
         ulong endPage = (endOffset - 1UL) / ps;
 
         bool anyTransformed = false;
-        for (ulong p = startPage; p <= endPage; p++)
+        for (ulong p = startPage; ; p++)
         {
             if (cipher.Transforms(p))
             {
                 anyTransformed = true;
+                break;
+            }
+            if (p == endPage)
+            {
                 break;
             }
         }
@@ -124,10 +128,20 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
             return _innerFile.ReadAt(offset, buffer, cancellation);
         }
 
+        // Fast path: page-aligned start and page-aligned length.
         if ((offset % ps) == 0 && ((ulong)buffer.Length % ps) == 0)
         {
             TransferReceipt receipt = _innerFile.ReadAt(offset, buffer, cancellation);
-            if (receipt.Status is TransferStatus.Failed or TransferStatus.Cancelled || receipt.ProvenPrefixBytes == 0)
+            if (receipt.Status is TransferStatus.Failed or TransferStatus.Cancelled)
+            {
+                if (receipt.ProvenPrefixBytes > 0)
+                {
+                    int clearLen = (int)Math.Min(receipt.ProvenPrefixBytes, (ulong)buffer.Length);
+                    buffer.Span[..clearLen].Clear();
+                }
+                return receipt with { ProvenPrefixBytes = 0 };
+            }
+            if (receipt.ProvenPrefixBytes == 0)
             {
                 return receipt;
             }
@@ -150,57 +164,98 @@ public sealed class EncryptedDatabaseFile : IPositionedFile, IPageSource
             return receipt;
         }
 
-        ulong alignedStart = startPage * ps;
-        ulong alignedEnd = checked((endPage + 1UL) * ps);
-        int alignedLen = checked((int)(alignedEnd - alignedStart));
-        int headSkip = (int)(offset - alignedStart);
-        byte[] rented = ArrayPool<byte>.Shared.Rent(alignedLen);
+        // General path: stream page-by-page using a bounded 2 * _pageSize scratch rental so arbitrary partial offsets
+        // and large spans cannot overflow alignedEnd or allocate oversized temporary buffers.
+        byte[] storedBuf = ArrayPool<byte>.Shared.Rent(_pageSize);
+        byte[] plainBuf = ArrayPool<byte>.Shared.Rent(_pageSize);
         try
         {
-            Memory<byte> alignedMem = rented.AsMemory(0, alignedLen);
-            TransferReceipt inner = _innerFile.ReadAt(alignedStart, alignedMem, cancellation);
-            if (inner.Status is TransferStatus.Failed or TransferStatus.Cancelled)
+            int written = 0;
+            int remaining = buffer.Length;
+            TransferReceipt? lastReceipt = null;
+            for (ulong p = startPage; remaining > 0; p++)
             {
-                return inner with
+                int sliceOffset = p == startPage ? (int)(offset % ps) : 0;
+                int sliceLen = Math.Min(_pageSize - sliceOffset, remaining);
+                ulong pageOffset = p * ps;
+
+                if (!cipher.Transforms(p))
                 {
-                    Attempted = new ByteRange(offset, endOffset),
-                    BackendReportedCount = null,
-                    ProvenPrefixBytes = 0,
-                };
+                    TransferReceipt plainRead = _innerFile.ReadAt(pageOffset + (ulong)sliceOffset, buffer.Slice(written, sliceLen), cancellation);
+                    lastReceipt = plainRead;
+                    if (plainRead.Status is TransferStatus.Failed or TransferStatus.Cancelled)
+                    {
+                        if (written == 0)
+                        {
+                            buffer.Span[..(int)Math.Min(plainRead.ProvenPrefixBytes, (ulong)sliceLen)].Clear();
+                        }
+                        return plainRead with
+                        {
+                            Attempted = new ByteRange(offset, endOffset),
+                            BackendReportedCount = null,
+                            ProvenPrefixBytes = (ulong)written,
+                        };
+                    }
+                    int got = (int)Math.Min(plainRead.ProvenPrefixBytes, (ulong)sliceLen);
+                    written += got;
+                    remaining -= got;
+                    if (got < sliceLen || p == endPage)
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                if (pageOffset > ulong.MaxValue - ps)
+                {
+                    // Full-page aligned read at the top 4 KiB of the 64-bit space would overflow pageOffset + ps.
+                    if (written == 0)
+                    {
+                        return _innerFile.ReadAt(offset, buffer, cancellation);
+                    }
+                    break;
+                }
+
+                TransferReceipt pageRead = _innerFile.ReadAt(pageOffset, storedBuf.AsMemory(0, _pageSize), cancellation);
+                lastReceipt = pageRead;
+                if (pageRead.Status is TransferStatus.Failed or TransferStatus.Cancelled)
+                {
+                    return pageRead with
+                    {
+                        Attempted = new ByteRange(offset, endOffset),
+                        BackendReportedCount = null,
+                        ProvenPrefixBytes = (ulong)written,
+                    };
+                }
+                if (pageRead.ProvenPrefixBytes < ps)
+                {
+                    // Missing or truncated encrypted page at EOF cannot be decoded.
+                    break;
+                }
+
+                cipher.Decode(p, storedBuf.AsSpan(0, _pageSize), plainBuf.AsSpan(0, _pageSize));
+                plainBuf.AsSpan(sliceOffset, sliceLen).CopyTo(buffer.Span.Slice(written, sliceLen));
+                written += sliceLen;
+                remaining -= sliceLen;
+                if (p == endPage)
+                {
+                    break;
+                }
             }
 
-            ulong availableBytes = inner.ProvenPrefixBytes;
-            ulong fullPages = availableBytes / ps;
-            ulong trailingBytes = availableBytes % ps;
-            ulong usableEnd = (trailingBytes != 0 && cipher.Transforms(startPage + fullPages))
-                ? checked(fullPages * ps)
-                : availableBytes;
-
-            if (usableEnd <= (ulong)headSkip)
-            {
-                return inner with
-                {
-                    Attempted = new ByteRange(offset, endOffset),
-                    Status = TransferStatus.EndOfFile,
-                    BackendReportedCount = 0,
-                    ProvenPrefixBytes = 0,
-                };
-            }
-
-            DecodeAlignedPagesInPlace(alignedMem.Span[..(int)(fullPages * ps)], startPage, (int)fullPages, cipher);
-            ulong copyCount = Math.Min((ulong)buffer.Length, usableEnd - (ulong)headSkip);
-            alignedMem.Span.Slice(headSkip, (int)copyCount).CopyTo(buffer.Span);
-            return inner with
+            TransferStatus finalStatus = written == buffer.Length ? TransferStatus.Complete : TransferStatus.EndOfFile;
+            return lastReceipt! with
             {
                 Attempted = new ByteRange(offset, endOffset),
-                Status = copyCount == (ulong)buffer.Length ? TransferStatus.Complete : TransferStatus.EndOfFile,
-                BackendReportedCount = copyCount,
-                ProvenPrefixBytes = copyCount,
+                Status = finalStatus,
+                BackendReportedCount = null,
+                ProvenPrefixBytes = (ulong)written,
             };
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            ArrayPool<byte>.Shared.Return(storedBuf);
+            ArrayPool<byte>.Shared.Return(plainBuf);
         }
     }
 
