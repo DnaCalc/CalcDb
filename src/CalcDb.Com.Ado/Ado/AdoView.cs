@@ -1080,22 +1080,29 @@ internal sealed unsafe class AdoSortSpec
     public bool SortIndices(List<int> indices, IReadOnlyList<MemoryCell[]> rows, out Failure? failure)
     {
         failure = null;
-        // Validate every non-null cell VarType up front so an unmodelled VarType or per-cell refusal sentinel is refused deterministically even on 1-row cursors.
+        if (indices.Count == 0 || Keys.Length == 0)
+        {
+            return true;
+        }
+        // BUG-CRB-020: validate every cell VarType and cross-row sort-family compatibility per key column
+        // up front before invoking List<T>.Sort (IntroSort), so mixed incompatible VarTypes return
+        // Failure.NotImplemented deterministically instead of breaking strict weak ordering / throwing ArgumentException.
+        var keyFamilies = new SortFamily[Keys.Length];
+        var keyFirstVarTypes = new VarType[Keys.Length];
         foreach (int rowIdx in indices)
         {
             MemoryCell[] row = rows[rowIdx];
-            foreach (AdoSortKey key in Keys)
+            for (int k = 0; k < Keys.Length; k++)
             {
-                MemoryCell cell = row[key.ColumnOrdinal];
+                MemoryCell cell = row[Keys[k].ColumnOrdinal];
                 if (cell.Refusal is { } refusal)
                 {
                     failure = refusal;
                     return false;
                 }
                 VarType vt = (VarType)cell.Value!.Pointer->Vt;
-                if (!IsSupportedSortVarType(vt))
+                if (!ValidateKeyCell(k, vt, keyFamilies, keyFirstVarTypes, out failure))
                 {
-                    failure = Failure.NotImplemented($"Recordset.Sort comparison of VarType {vt} (not recorded)");
                     return false;
                 }
             }
@@ -1117,14 +1124,16 @@ internal sealed unsafe class AdoSortSpec
         {
             return true;
         }
+        // BUG-CRB-020: validate every cell VarType and cross-row sort-family compatibility per key column up front.
+        var keyFamilies = new SortFamily[Keys.Length];
+        var keyFirstVarTypes = new VarType[Keys.Length];
         foreach (ClientRow row in rows)
         {
-            foreach (AdoSortKey key in Keys)
+            for (int k = 0; k < Keys.Length; k++)
             {
-                VarType vt = (VarType)row.Current[key.ColumnOrdinal].Pointer->Vt;
-                if (!IsSupportedSortVarType(vt))
+                VarType vt = (VarType)row.Current[Keys[k].ColumnOrdinal].Pointer->Vt;
+                if (!ValidateKeyCell(k, vt, keyFamilies, keyFirstVarTypes, out failure))
                 {
-                    failure = Failure.NotImplemented($"Recordset.Sort comparison of VarType {vt} (not recorded)");
                     return false;
                 }
             }
@@ -1161,9 +1170,76 @@ internal sealed unsafe class AdoSortSpec
         return Keys[^1].Descending ? indexB.CompareTo(indexA) : indexA.CompareTo(indexB);
     }
 
-    private static bool IsSupportedSortVarType(VarType vt) => vt is
-        VarType.Null or VarType.Empty or VarType.Bstr or VarType.Bool or VarType.Date or VarType.R8 or VarType.R4 or
-        VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.Currency or VarType.Decimal;
+    private enum SortFamily : byte
+    {
+        None = 0,
+        Bstr,
+        Bool,
+        Date,
+        R8,
+        R4,
+        ExactNumeric,
+    }
+
+    private static bool TryGetSortFamily(VarType vt, out SortFamily family)
+    {
+        switch (vt)
+        {
+            case VarType.Null or VarType.Empty:
+                family = SortFamily.None;
+                return true;
+            case VarType.Bstr:
+                family = SortFamily.Bstr;
+                return true;
+            case VarType.Bool:
+                family = SortFamily.Bool;
+                return true;
+            case VarType.Date:
+                family = SortFamily.Date;
+                return true;
+            case VarType.R8:
+                family = SortFamily.R8;
+                return true;
+            case VarType.R4:
+                family = SortFamily.R4;
+                return true;
+            case VarType.UI1 or VarType.I2 or VarType.I4 or VarType.I8 or VarType.Currency or VarType.Decimal:
+                family = SortFamily.ExactNumeric;
+                return true;
+            default:
+                family = SortFamily.None;
+                return false;
+        }
+    }
+
+    private static bool ValidateKeyCell(
+        int keyIndex,
+        VarType vt,
+        SortFamily[] keyFamilies,
+        VarType[] keyFirstVarTypes,
+        out Failure? failure)
+    {
+        if (!TryGetSortFamily(vt, out SortFamily family))
+        {
+            failure = Failure.NotImplemented($"Recordset.Sort comparison of VarType {vt} (not recorded)");
+            return false;
+        }
+        if (family != SortFamily.None)
+        {
+            if (keyFamilies[keyIndex] == SortFamily.None)
+            {
+                keyFamilies[keyIndex] = family;
+                keyFirstVarTypes[keyIndex] = vt;
+            }
+            else if (keyFamilies[keyIndex] != family)
+            {
+                failure = Failure.NotImplemented($"Recordset.Sort comparison of VarTypes ({keyFirstVarTypes[keyIndex]}, {vt}) (not recorded)");
+                return false;
+            }
+        }
+        failure = null;
+        return true;
+    }
 
     public int CompareRows(int indexA, MemoryCell[] rowA, int indexB, MemoryCell[] rowB, ref Failure? failure)
     {

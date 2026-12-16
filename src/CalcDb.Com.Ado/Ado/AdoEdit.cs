@@ -1166,14 +1166,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _readerOverlay = null;
     }
 
-    private RowReader EnsureLiveReader()
+    private RowReader? EnsureLiveReader(out string? openDetail)
     {
+        openDetail = null;
         PrivateOverlay? live = _session.Transactions.OverlayOf(_session.Cache);
         if (!ReferenceEquals(live, _readerOverlay) || _reader is null)
         {
             _reader?.Dispose();
+            _reader = null;
             _readerOverlay = live;
-            _reader = RowReader.Open(new PageSource(_session.Cache, live), _session.Format, _table, _session.PageCount, out _)!;
+            _reader = RowReader.Open(new PageSource(_session.Cache, live), _session.Format, _table, _session.PageCount, out TraversalFailure? fail);
+            if (_reader is null)
+            {
+                _readerOverlay = null;
+                openDetail = fail?.ToString() ?? "RowReader.Open returned null";
+            }
         }
         return _reader;
     }
@@ -1184,7 +1191,12 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             return new FieldResult(default, CursorFailure.NoCurrentRecord);
         }
-        RowReader reader = EnsureLiveReader();
+        // BUG-CRB-020: surface a structured cursor storage failure instead of NRE if RowReader.Open returns null.
+        RowReader? reader = EnsureLiveReader(out string? openDetail);
+        if (reader is null)
+        {
+            return new FieldResult(default, CursorFailure.Storage, openDetail);
+        }
         // Force a fresh page pin so external same-process writes or transaction commits/rollbacks are never stale.
         reader.Position(null);
         reader.Position(_rowIds[_currentIndex]);
