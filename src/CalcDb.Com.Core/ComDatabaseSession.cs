@@ -863,6 +863,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         Catalog = catalog;
         _fileCoordinator?.RecordCatalogChange(this, previous, catalog, Format);
+        _queries = null;
+        _queriesFailure = null;
         _relationships = null;
         _checkConstraints = null;
         _relationshipContext = null;

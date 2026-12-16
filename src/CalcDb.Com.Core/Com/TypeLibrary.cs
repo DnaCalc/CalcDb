@@ -147,6 +147,7 @@ public static unsafe partial class TypeLibrary
         int hr = Build(decl, tempPath, out nint built, recordFailureStep: false, fallbackMissingTypesToDispatch: true);
         if (hr < 0 || built == 0)
         {
+            TryDeleteFile(tempPath);
             return hr < 0 ? hr : HResults.E_UNEXPECTED;
         }
         int loadHr = OleAut.LoadTypeLibEx(tempPath, 2 /* REGKIND_NONE */, out nint loaded);

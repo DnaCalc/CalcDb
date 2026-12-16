@@ -301,9 +301,13 @@ public sealed unsafe class Wave105ComAbiAndW104WiringTests : ComManagedTestBase
             errors.Release();
         }
 
-        // Args.ObjectOf<T>: null ByRef never AVs; VT_BYREF|VT_VARIANT resolves; aggregated non-delegating IUnknown resolves; ComObject.Identity returns outer.
+        // Args.ObjectOf<T> & AdoArgs.IsObject: null ByRef never AVs; VT_BYREF|VT_VARIANT resolves; aggregated non-delegating IUnknown resolves; ComObject.Identity returns outer.
         NativeVariant nullByRefDisp = new() { Vt = (ushort)(VarType.ByRef | VarType.Dispatch), Pointer = 0 };
         Assert.Null(Args.ObjectOf<AdoConnectionObject>((nint)(&nullByRefDisp)));
+        Assert.True(CalcDb.Com.Ado.AdoArgs.IsObject((nint)(&nullByRefDisp)));
+
+        NativeVariant nullByRefVariant = new() { Vt = (ushort)(VarType.ByRef | VarType.Variant), Pointer = 0 };
+        Assert.False(CalcDb.Com.Ado.AdoArgs.IsObject((nint)(&nullByRefVariant)));
 
         var outer = new SyntheticOuterUnknown();
         nint innerUnk = 0;
@@ -320,6 +324,7 @@ public sealed unsafe class Wave105ComAbiAndW104WiringTests : ComManagedTestBase
             NativeVariant refToUnk = new() { Vt = (ushort)(VarType.ByRef | VarType.Variant), Pointer = (nint)(&unkVal) };
             AdoConnectionObject? recoveredByRefVar = Args.ObjectOf<AdoConnectionObject>((nint)(&refToUnk));
             Assert.Same(recoveredDirect, recoveredByRefVar);
+            Assert.True(CalcDb.Com.Ado.AdoArgs.IsObject((nint)(&refToUnk)));
 
             // Aggregated ComObject.Identity must return the controlling outer IUnknown, not internal _heads.
             Assert.Equal(outer.Head(0), recoveredDirect!.Identity);
@@ -367,15 +372,26 @@ public sealed unsafe class Wave105ComAbiAndW104WiringTests : ComManagedTestBase
             Assert.Equal(HResults.E_POINTER, TypedCall.Run(disp, DaoTypes.DBEngine, errorsProp.Slot, null, 0, 0));
             Assert.Equal(0, probe.SideEffectCount);
 
-            // 3d) TypedCall.Run: null raw[k] for VT_VARIANT param returns E_POINTER without AV!
+            // 3d) TypedCall.Run: null raw when count > 0, and null raw[k] for VT_VARIANT param return E_POINTER without AV!
             MemberDecl openDb = DaoTypes.DBEngine.Member("OpenDatabase", InvokeKind.Method);
+            nint dummyOut = 0;
+            Assert.Equal(HResults.E_POINTER, TypedCall.Run(disp, DaoTypes.DBEngine, openDb.Slot, null, 1, (nint)(&dummyOut)));
             ulong* rawWithNullVariant = stackalloc ulong[4];
             rawWithNullVariant[0] = 0; // Name (BSTR)
             rawWithNullVariant[1] = 0; // Options (VT_VARIANT -> null pointer!)
             rawWithNullVariant[2] = 0;
             rawWithNullVariant[3] = 0;
-            nint dummyOut = 0;
             Assert.Equal(HResults.E_POINTER, TypedCall.Run(disp, DaoTypes.DBEngine, openDb.Slot, rawWithNullVariant, 4, (nint)(&dummyOut)));
+            Assert.Equal(0, probe.SideEffectCount);
+
+            // 3d-2) DispatchObject.Invoke: null Args/NamedArgs when counts > 0 -> E_POINTER; NamedArgCount > ArgCount -> E_INVALIDARG.
+            DispParams nullArgsDp = new() { Args = 0, NamedArgs = 0, ArgCount = 1, NamedArgCount = 0 };
+            Assert.Equal(HResults.E_POINTER, probe.Invoke(openDb.MemberId, (ushort)InvokeKind.Method, &nullArgsDp, null, null, null));
+            NativeVariant dummyArg = default;
+            DispParams nullNamedDp = new() { Args = (nint)(&dummyArg), NamedArgs = 0, ArgCount = 1, NamedArgCount = 1 };
+            Assert.Equal(HResults.E_POINTER, probe.Invoke(openDb.MemberId, (ushort)InvokeKind.Method, &nullNamedDp, null, null, null));
+            DispParams tooManyNamedDp = new() { Args = 0, NamedArgs = 0, ArgCount = 0, NamedArgCount = 1 };
+            Assert.Equal(HResults.E_INVALIDARG, probe.Invoke(openDb.MemberId, (ushort)InvokeKind.Method, &tooManyNamedDp, null, null, null));
             Assert.Equal(0, probe.SideEffectCount);
         }
         finally
@@ -543,11 +559,13 @@ public sealed unsafe class Wave105ComAbiAndW104WiringTests : ComManagedTestBase
     [Fact]
     public void Item6a_OverlayQueriesAndCheckConstraints_VisibleBeforeCommitAcrossDaoAdoAndOdbc()
     {
-        // Seed one ACCDB with table T, CHECK constraint CK_POS (N > 0), and saved queries Q_DEL + Q_KEEP.
+        // Seed one ACCDB with table T, CHECK constraint CK_POS (N > 0), table T_DML (with 1 seeded row), and saved queries Q_DEL + Q_KEEP.
         string daoPath = TempPath(".accdb");
         {
             DatabaseObject seed = CreateDaoDatabase(daoPath);
             Ok(Method(seed, "Execute", "CREATE TABLE T (ID LONG, N LONG)", 128));
+            Ok(Method(seed, "Execute", "CREATE TABLE T_DML (ID LONG)", 128));
+            Ok(Method(seed, "Execute", "INSERT INTO T_DML (ID) VALUES (1)", 128));
             Ok(Method(seed, "Close"));
 
             AdoConnectionObject seedAdo = CreateAdoConnection();
@@ -601,6 +619,21 @@ public sealed unsafe class Wave105ComAbiAndW104WiringTests : ComManagedTestBase
 
         Ok(Method(eng, "Rollback"));
         Assert.Contains(db.Queries!.Queries, q => string.Equals(q.Name, "Q_DEL", StringComparison.OrdinalIgnoreCase));
+
+        // Gate 4 Finding 1 regression: DML preceding the first DDL inside BeginTrans creates a PrivateOverlay while
+        // HasActiveOverlaySchema is still false; DatabaseObject.OpenSchemaWriter must pass that active overlay so the
+        // first DDL sees uncommitted DML/extent rather than stale committed pages.
+        Ok(Method(eng, "BeginTrans"));
+        Ok(Method(db, "Execute", "INSERT INTO T_DML (ID) VALUES (77)", 128));
+        Assert.NotNull(db.Workspace.Transactions.OverlayOf(db.Cache));
+        SchemaWriter? writerAfterDml = db.OpenSchemaWriter(out string? dmlSwErr);
+        Assert.NotNull(writerAfterDml);
+        Assert.Null(dmlSwErr);
+        SchemaOutcome ddlAfterDml = writerAfterDml!.DeleteQueryDef(db.Workspace.Transactions, "Q_DEL", out _);
+        Assert.True(ddlAfterDml.Succeeded, ddlAfterDml.Refused?.NotWritten ?? ddlAfterDml.Accepted.Detail);
+        db.SqlSchemaPublished(ddlAfterDml.ExtentPages);
+        Assert.Empty(db.Queries!.Orphans);
+        Ok(Method(eng, "Rollback"));
         Ok(Method(db, "Close"));
 
         // 2) ADO: delete Q_DEL inside transaction overlay -> AdoOpenSession.Queries reads MSysQueries from overlay (zero OrphanRows)
