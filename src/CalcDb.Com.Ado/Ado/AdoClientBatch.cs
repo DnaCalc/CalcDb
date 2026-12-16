@@ -260,6 +260,10 @@ internal sealed unsafe class ClientRowBuffer
 
     public long Version => _version;
 
+    public bool HasSharedClones => _refCount > 1;
+
+    public int IndexOfRow(ClientRow row) => _rows.IndexOf(row);
+
     public void BumpVersion() => _version++;
 
     public void AddRef() => _refCount++;
@@ -2185,7 +2189,7 @@ internal sealed unsafe class ClientRowBuffer
     }
 
     /// <summary>Minimal single-row <see cref="IMutableCursor"/> adapter so client batch mutations reuse <see cref="EditFrame"/>.</summary>
-    private sealed class SingleRowBatchCursor(AdoOpenSession session, TableDefinition table, RowId? currentRow)
+    internal sealed class SingleRowBatchCursor(AdoOpenSession session, TableDefinition table, RowId? currentRow)
         : IRecordCursor, IRowPositioned, IMutableCursor
     {
         private RowId? _currentRow = currentRow;
@@ -2229,7 +2233,12 @@ internal sealed unsafe class ClientRowBuffer
             {
                 return new FieldResult(default, CursorFailure.NoCurrentRecord);
             }
-            RowReader reader = EnsureReader();
+            // BUG-CRB-020: surface a structured cursor storage failure instead of NRE if RowReader.Open returns null.
+            RowReader? reader = EnsureReader(out string? openDetail);
+            if (reader is null)
+            {
+                return new FieldResult(default, CursorFailure.Storage, openDetail);
+            }
             reader.Position(null);
             reader.Position(row);
             return reader.Read(column);
@@ -2252,14 +2261,21 @@ internal sealed unsafe class ClientRowBuffer
             _readerOverlay = null;
         }
 
-        private RowReader EnsureReader()
+        private RowReader? EnsureReader(out string? openDetail)
         {
+            openDetail = null;
             PrivateOverlay? live = session.Transactions.OverlayOf(session.Cache);
             if (!ReferenceEquals(live, _readerOverlay) || _reader is null)
             {
                 _reader?.Dispose();
+                _reader = null;
                 _readerOverlay = live;
-                _reader = RowReader.Open(new PageSource(session.Cache, live), session.Format, table, session.PageCount, out _)!;
+                _reader = RowReader.Open(new PageSource(session.Cache, live), session.Format, table, session.PageCount, out TraversalFailure? fail);
+                if (_reader is null)
+                {
+                    _readerOverlay = null;
+                    openDetail = fail?.ToString() ?? "RowReader.Open returned null";
+                }
             }
             return _reader;
         }
@@ -2673,9 +2689,44 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
     {
         EnsureViewSynced();
         _deletedCurrentRow = deletedRow;
-        _deletedSlotIndex = slotIndex;
+        _deletedSlotIndex = Math.Clamp(slotIndex, 0, _view.Count);
         _currentRow = null;
         _noCurrentAfterCancelAdd = false;
+    }
+
+    public void ClampDeletedSlotIndex(int clampedSlot)
+    {
+        if (_deletedCurrentRow is not null)
+        {
+            _deletedSlotIndex = Math.Clamp(clampedSlot, 0, _view.Count);
+        }
+    }
+
+    /// <summary>
+    /// Computes the view slot where a row deleted by a sibling <c>Clone</c> logically sits in the synced view,
+    /// accounting for any earlier rows also removed before this cursor re-synced (BUG-CRB-040).
+    /// </summary>
+    public int EstimateResumeSlot(ClientRow deletedRow, int fallbackSlot)
+    {
+        EnsureViewSynced();
+        if (_lastSortSpec is null || _lastSortSpec.Keys.Length == 0)
+        {
+            int bufIdx = _buffer.IndexOfRow(deletedRow);
+            if (bufIdx >= 0)
+            {
+                int before = 0;
+                foreach (ClientRow v in _view)
+                {
+                    int vi = _buffer.IndexOfRow(v);
+                    if (vi >= 0 && vi < bufIdx)
+                    {
+                        before++;
+                    }
+                }
+                return before;
+            }
+        }
+        return Math.Clamp(fallbackSlot, 0, _view.Count);
     }
 
     public void SetNoCurrentAfterCancelAdd()

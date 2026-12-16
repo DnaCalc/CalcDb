@@ -6,6 +6,7 @@ using System.Xml.Linq;
 using CalcDb.Com.Com;
 using CalcDb.Foundation;
 using CalcDb.Values;
+using System.Runtime.InteropServices;
 
 namespace CalcDb.Com.Ado;
 
@@ -741,87 +742,105 @@ internal static unsafe class AdoAdtgCodec
                 w.Write(BitConverter.DoubleToInt64Bits(val.Pointer->Double));
                 return true;
             case 72: // adGUID
-            {
-                string s = val.Pointer->Pointer != 0 ? Bstrs.Chars(val.Pointer->Pointer).ToString() : "";
-                w.Write(Guid.Parse(s).ToByteArray());
-                return true;
-            }
+                {
+                    string s = val.Pointer->Pointer != 0 ? Bstrs.Chars(val.Pointer->Pointer).ToString() : "";
+                    w.Write(Guid.Parse(s).ToByteArray());
+                    return true;
+                }
             case 131: // adNumeric (VT_DECIMAL)
-            {
-                DecimalValue d = ReadDecimalValue(val);
-                // r-str-ado-act/ado-persist #41[3].1[9].0: ADTG normalizes zero Decimal sign to 0x00.
-                bool neg = d.Negative && (d.High32 != 0 || d.Low64 != 0);
-                w.Write(d.Scale);
-                w.Write(neg ? (byte)0x80 : (byte)0x00);
-                w.Write(d.High32);
-                w.Write(d.Low64);
-                return true;
-            }
+                {
+                    DecimalValue d = ReadDecimalValue(val);
+                    // r-str-ado-act/ado-persist #41[3].1[9].0: ADTG normalizes zero Decimal sign to 0x00.
+                    bool neg = d.Negative && (d.High32 != 0 || d.Low64 != 0);
+                    w.Write(d.Scale);
+                    w.Write(neg ? (byte)0x80 : (byte)0x00);
+                    w.Write(d.High32);
+                    w.Write(d.Low64);
+                    return true;
+                }
             case 202: // adVarWChar
             case 203: // adLongVarWChar
-            {
-                string s = val.Pointer->Pointer != 0 ? Bstrs.Chars(val.Pointer->Pointer).ToString() : "";
-                byte[] utf16 = Encoding.Unicode.GetBytes(s);
-                if (col.AdoType == 202 && col.DefinedSize <= 127)
                 {
-                    if (utf16.Length > byte.MaxValue)
+                    // BUG-CRB-020: copy raw UTF-16LE code units directly from BSTR so lone surrogates
+                    // survive ADTG persistence without Encoding.Unicode U+FFFD replacement, and guard
+                    // the 1-byte length prefix against modulo-256 wrap.
+                    ReadOnlySpan<char> chars = val.Pointer->Pointer != 0 ? Bstrs.Chars(val.Pointer->Pointer) : ReadOnlySpan<char>.Empty;
+                    int byteLen = checked(chars.Length * 2);
+                    if (col.AdoType == 202 && col.DefinedSize <= 127)
                     {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoPersistAdtgVarWCharLength",
-                            $"ADTG persistence for adVarWChar column '{col.Name}' with DefinedSize={col.DefinedSize} and UTF-16 byte length {utf16.Length} > 255 is not recorded");
-                        return false;
+                        if (byteLen > byte.MaxValue)
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoPersistAdtgVarWCharLength",
+                                $"ADTG persistence for adVarWChar column '{col.Name}' with DefinedSize={col.DefinedSize} and UTF-16 byte length {byteLen} > 255 is not recorded");
+                            return false;
+                        }
+                        w.Write((byte)byteLen);
                     }
-                    w.Write((byte)utf16.Length);
+                    else
+                    {
+                        w.Write(byteLen);
+                    }
+                    if (byteLen > 0)
+                    {
+                        if (BitConverter.IsLittleEndian)
+                        {
+                            w.Write(MemoryMarshal.AsBytes(chars));
+                        }
+                        else
+                        {
+                            Span<byte> buf = byteLen <= 512 ? stackalloc byte[byteLen] : new byte[byteLen];
+                            for (int i = 0; i < chars.Length; i++)
+                            {
+                                BinaryPrimitives.WriteUInt16LittleEndian(buf.Slice(i * 2, 2), chars[i]);
+                            }
+                            w.Write(buf);
+                        }
+                    }
+                    return true;
                 }
-                else
-                {
-                    w.Write(utf16.Length);
-                }
-                w.Write(utf16);
-                return true;
-            }
             case 204: // adVarBinary
             case 205: // adLongVarBinary
-            {
-                nint psa = val.Pointer->Pointer;
-                int len = 0;
-                int lower = 0;
-                if (psa != 0)
                 {
-                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
-                    if (shape.Length != 1)
+                    nint psa = val.Pointer->Pointer;
+                    int len = 0;
+                    int lower = 0;
+                    if (psa != 0)
                     {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoPersistAdtgBinaryRank",
-                            $"ADTG persistence for multi-dimensional binary array on column '{col.Name}' is not recorded");
-                        return false;
+                        (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                        if (shape.Length != 1)
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoPersistAdtgBinaryRank",
+                                $"ADTG persistence for multi-dimensional binary array on column '{col.Name}' is not recorded");
+                            return false;
+                        }
+                        lower = shape[0].Lower;
+                        len = shape[0].Count;
                     }
-                    lower = shape[0].Lower;
-                    len = shape[0].Count;
-                }
-                if (col.AdoType == 204 && col.DefinedSize <= 255)
-                {
-                    if (len > byte.MaxValue)
+                    if (col.AdoType == 204 && col.DefinedSize <= 255)
                     {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoPersistAdtgVarBinaryLength",
-                            $"ADTG persistence for adVarBinary column '{col.Name}' with DefinedSize={col.DefinedSize} and length {len} > 255 is not recorded");
-                        return false;
+                        if (len > byte.MaxValue)
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoPersistAdtgVarBinaryLength",
+                                $"ADTG persistence for adVarBinary column '{col.Name}' with DefinedSize={col.DefinedSize} and length {len} > 255 is not recorded");
+                            return false;
+                        }
+                        w.Write((byte)len);
                     }
-                    w.Write((byte)len);
+                    else
+                    {
+                        w.Write(len);
+                    }
+                    if (len > 0)
+                    {
+                        byte[] raw = new byte[len];
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, lower), len).CopyTo(raw);
+                        w.Write(raw);
+                    }
+                    return true;
                 }
-                else
-                {
-                    w.Write(len);
-                }
-                if (len > 0)
-                {
-                    byte[] raw = new byte[len];
-                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, lower), len).CopyTo(raw);
-                    w.Write(raw);
-                }
-                return true;
-            }
             default:
                 refusal = Failure.NotModelled("NotModelled.AdoPersistAdtgValue", $"ADTG value encoding for ADO type {col.AdoType} ('{col.Name}') is not recorded");
                 return false;
@@ -950,50 +969,68 @@ internal static unsafe class AdoAdtgCodec
                 return true;
             case 202:
             case 203:
-            {
-                int byteLen;
-                if (col.AdoType == 202 && col.DefinedSize <= 127)
                 {
-                    if (pos + 1 > bytes.Length) return false;
-                    byteLen = bytes[pos++];
+                    int byteLen;
+                    if (col.AdoType == 202 && col.DefinedSize <= 127)
+                    {
+                        if (pos + 1 > bytes.Length) return false;
+                        byteLen = bytes[pos++];
+                    }
+                    else
+                    {
+                        if (pos + 4 > bytes.Length) return false;
+                        byteLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(pos, 4));
+                        pos += 4;
+                    }
+                    if (byteLen < 0 || (byteLen & 1) != 0 || pos + byteLen > bytes.Length) return false;
+                    ReadOnlySpan<byte> raw = bytes.Slice(pos, byteLen);
+                    pos += byteLen;
+                    // BUG-CRB-020: reconstruct BSTR from raw UTF-16LE code units so lone surrogates round-trip without U+FFFD replacement.
+                    if (byteLen == 0)
+                    {
+                        value = OwnedVariant.FromText(ReadOnlySpan<char>.Empty);
+                    }
+                    else if (BitConverter.IsLittleEndian)
+                    {
+                        value = OwnedVariant.FromText(MemoryMarshal.Cast<byte, char>(raw));
+                    }
+                    else
+                    {
+                        int charCount = byteLen / 2;
+                        char[] chars = new char[charCount];
+                        for (int i = 0; i < charCount; i++)
+                        {
+                            chars[i] = (char)BinaryPrimitives.ReadUInt16LittleEndian(raw.Slice(i * 2, 2));
+                        }
+                        value = OwnedVariant.FromText(chars);
+                    }
+                    return true;
                 }
-                else
-                {
-                    if (pos + 4 > bytes.Length) return false;
-                    byteLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(pos, 4));
-                    pos += 4;
-                }
-                if (byteLen < 0 || pos + byteLen > bytes.Length) return false;
-                string s = Encoding.Unicode.GetString(bytes.Slice(pos, byteLen));
-                pos += byteLen;
-                value = OwnedVariant.FromText(s);
-                return true;
-            }
             case 204:
             case 205:
-            {
-                int byteLen;
-                if (col.AdoType == 204 && col.DefinedSize <= 255)
                 {
-                    if (pos + 1 > bytes.Length) return false;
-                    byteLen = bytes[pos++];
+                    int byteLen;
+                    if (col.AdoType == 204 && col.DefinedSize <= 255)
+                    {
+                        if (pos + 1 > bytes.Length) return false;
+                        byteLen = bytes[pos++];
+                    }
+                    else
+                    {
+                        if (pos + 4 > bytes.Length) return false;
+                        byteLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(pos, 4));
+                        pos += 4;
+                    }
+                    if (byteLen < 0 || pos + byteLen > bytes.Length) return false;
+                    nint psa = SafeArrays.Create(VarType.UI1, (0, byteLen));
+                    if (byteLen > 0)
+                    {
+                        bytes.Slice(pos, byteLen).CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), byteLen));
+                    }
+                    pos += byteLen;
+                    value = OwnedVariant.TakeArray(psa, VarType.UI1);
+                    return true;
                 }
-                else
-                {
-                    if (pos + 4 > bytes.Length) return false;
-                    byteLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(pos, 4));
-                    pos += 4;
-                }
-                if (byteLen < 0 || pos + byteLen > bytes.Length) return false;
-                nint psa = SafeArrays.Create(VarType.UI1, (0, byteLen));
-                if (byteLen > 0)
-                {
-                    bytes.Slice(pos, byteLen).CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), byteLen));
-                }
-                pos += byteLen;
-                value = OwnedVariant.TakeArray(psa, VarType.UI1);
-                return true;
-            }
             default:
                 return false;
         }
@@ -1138,6 +1175,10 @@ internal static unsafe class AdoAdtgCodec
         {
             nint psa = v.Pointer->Pointer;
             (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+            if (shape.Length != 1)
+            {
+                return v.CopyPreservingReference();
+            }
             int len = shape[0].Count;
             nint copy = SafeArrays.Create(VarType.UI1, (0, len));
             if (len > 0)
@@ -1212,7 +1253,11 @@ internal static unsafe class AdoXmlPersistCodec
                 return "";
             }
             bool nullable = (col.Attributes & 32) != 0;
-            sb.Append("\t\t<s:AttributeType name='").Append(EscapeAttr(col.Name))
+            if (!TryEscapeAttr(col.Name, $"column name '{col.Name}'", out string escapedColName, out refusal))
+            {
+                return "";
+            }
+            sb.Append("\t\t<s:AttributeType name='").Append(escapedColName)
               .Append("' rs:number='").Append(i + 1).Append('\'');
             if (nullable)
             {
@@ -1226,11 +1271,19 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 if (!string.IsNullOrEmpty(col.BaseTableName))
                 {
-                    sb.Append(" rs:basetable='").Append(EscapeAttr(col.BaseTableName)).Append('\'');
+                    if (!TryEscapeAttr(col.BaseTableName, $"base table name '{col.BaseTableName}'", out string escapedBaseTable, out refusal))
+                    {
+                        return "";
+                    }
+                    sb.Append(" rs:basetable='").Append(escapedBaseTable).Append('\'');
                 }
                 if (!string.IsNullOrEmpty(col.BaseColumnName))
                 {
-                    sb.Append(" rs:basecolumn='").Append(EscapeAttr(col.BaseColumnName)).Append('\'');
+                    if (!TryEscapeAttr(col.BaseColumnName, $"base column name '{col.BaseColumnName}'", out string escapedBaseCol, out refusal))
+                    {
+                        return "";
+                    }
+                    sb.Append(" rs:basecolumn='").Append(escapedBaseCol).Append('\'');
                 }
                 if (col.IsKeyColumn)
                 {
@@ -1524,7 +1577,11 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 return false;
             }
-            sb.Append(' ').Append(columns[i].Name).Append("='").Append(EscapeAttr(formatted!)).Append('\'');
+            if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out string escaped, out refusal))
+            {
+                return false;
+            }
+            sb.Append(' ').Append(columns[i].Name).Append("='").Append(escaped).Append('\'');
         }
         sb.Append("/>");
         return true;
@@ -1558,12 +1615,12 @@ internal static unsafe class AdoXmlPersistCodec
                 formatted = (val.Pointer->Int64 / 10000m).ToString(CultureInfo.InvariantCulture);
                 return true;
             case 7:
-            {
-                double oa = val.Pointer->Double;
-                DateTime dt = DateTime.FromOADate(oa);
-                formatted = dt.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture).TrimEnd('0').TrimEnd('.');
-                return true;
-            }
+                {
+                    double oa = val.Pointer->Double;
+                    DateTime dt = DateTime.FromOADate(oa);
+                    formatted = dt.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture).TrimEnd('0').TrimEnd('.');
+                    return true;
+                }
             case 72:
                 formatted = val.Pointer->Pointer != 0 ? Bstrs.Chars(val.Pointer->Pointer).ToString() : "";
                 return true;
@@ -1576,19 +1633,31 @@ internal static unsafe class AdoXmlPersistCodec
                 return true;
             case 204:
             case 205:
-            {
-                nint psa = val.Pointer->Pointer;
-                (int Lower, int Count)[] shape = psa != 0 ? SafeArrays.Shape(psa) : [];
-                int len = shape.Length == 1 ? shape[0].Count : 0;
-                if (len == 0)
                 {
-                    formatted = "";
+                    nint psa = val.Pointer->Pointer;
+                    if (psa == 0)
+                    {
+                        formatted = "";
+                        return true;
+                    }
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                    if (shape.Length != 1)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistXmlBinaryRank",
+                            $"XML persistence for multi-dimensional binary array on column '{col.Name}' is not recorded");
+                        return false;
+                    }
+                    int len = shape[0].Count;
+                    if (len == 0)
+                    {
+                        formatted = "";
+                        return true;
+                    }
+                    ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(psa, shape[0].Lower), len);
+                    formatted = Convert.ToHexString(raw).ToLowerInvariant();
                     return true;
                 }
-                ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(psa, shape[0].Lower), len);
-                formatted = Convert.ToHexString(raw).ToLowerInvariant();
-                return true;
-            }
             default:
                 refusal = Failure.NotModelled("NotModelled.AdoPersistXmlValue", $"XML value encoding for ADO type {col.AdoType} ('{col.Name}') is not recorded");
                 return false;
@@ -1765,20 +1834,43 @@ internal static unsafe class AdoXmlPersistCodec
 
     private static bool BytesEqual(nint pa, nint pb)
     {
-        int la = pa != 0 ? SafeArrays.Shape(pa)[0].Count : 0;
-        int lb = pb != 0 ? SafeArrays.Shape(pb)[0].Count : 0;
-        if (la != lb) return false;
-        if (la == 0) return true;
-        return new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pa, 0), la)
-            .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pb, 0), lb));
+        if (pa == 0 || pb == 0)
+        {
+            nint nonNull = pa != 0 ? pa : pb;
+            if (nonNull == 0)
+            {
+                return true;
+            }
+            (int Lower, int Count)[] singleShape = SafeArrays.Shape(nonNull);
+            return singleShape.Length == 1 && singleShape[0].Count == 0;
+        }
+        (int Lower, int Count)[] shapeA = SafeArrays.Shape(pa);
+        (int Lower, int Count)[] shapeB = SafeArrays.Shape(pb);
+        if (shapeA.Length != 1 || shapeB.Length != 1 || shapeA[0].Count != shapeB[0].Count)
+        {
+            return false;
+        }
+        int len = shapeA[0].Count;
+        if (len == 0)
+        {
+            return true;
+        }
+        return new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pa, shapeA[0].Lower), len)
+            .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(pb, shapeB[0].Lower), len));
     }
 
-    /// <summary>Escape single-quoted XML attribute values matching MS-Persist (<c>&amp;apos;</c> rendered as <c>&amp;#x27;</c> in <c>r-ado-1b/persist-stream-roundtrip</c> row 6 <c>it&amp;#x27;s</c>).</summary>
-    private static string EscapeAttr(string value)
+    /// <summary>
+    /// Escape single-quoted XML attribute values matching MS-Persist (<c>&amp;apos;</c> rendered as <c>&amp;#x27;</c> in
+    /// <c>r-ado-1b/persist-stream-roundtrip</c> row 6 <c>it&amp;#x27;s</c>), refusing XML 1.0 illegal control characters
+    /// and unpaired surrogates so <c>Save</c> never emits XML that fails <c>XDocument.Parse</c> on reload (BUG-CRB-020).
+    /// </summary>
+    private static bool TryEscapeAttr(string value, string contextLabel, out string escaped, out Failure? refusal)
     {
+        refusal = null;
         var sb = new StringBuilder(value.Length);
-        foreach (char c in value)
+        for (int i = 0; i < value.Length; i++)
         {
+            char c = value[i];
             switch (c)
             {
                 case '&': sb.Append("&amp;"); break;
@@ -1789,9 +1881,34 @@ internal static unsafe class AdoXmlPersistCodec
                 case '\r': sb.Append("&#xD;"); break;
                 case '\n': sb.Append("&#xA;"); break;
                 case '\t': sb.Append("&#x9;"); break;
-                default: sb.Append(c); break;
+                default:
+                    if (char.IsHighSurrogate(c))
+                    {
+                        if (i + 1 < value.Length && char.IsLowSurrogate(value[i + 1]))
+                        {
+                            sb.Append(c);
+                            sb.Append(value[++i]);
+                            break;
+                        }
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistXmlControlChar",
+                            $"XML persistence for unpaired UTF-16 high surrogate U+{(int)c:X4} in {contextLabel} is not recorded");
+                        escaped = "";
+                        return false;
+                    }
+                    if (!XmlConvert.IsXmlChar(c))
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistXmlControlChar",
+                            $"XML persistence for XML 1.0 illegal character U+{(int)c:X4} in {contextLabel} is not recorded");
+                        escaped = "";
+                        return false;
+                    }
+                    sb.Append(c);
+                    break;
             }
         }
-        return sb.ToString();
+        escaped = sb.ToString();
+        return true;
     }
 }

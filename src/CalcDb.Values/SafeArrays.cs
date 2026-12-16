@@ -55,9 +55,32 @@ public static unsafe class SafeArrays
         return total;
     }
 
+    /// <summary>The array's dimension count through SafeArrayGetDim.</summary>
+    public static uint Dimensions(nint psa)
+    {
+        if (psa == 0)
+        {
+            throw new ArgumentException("SAFEARRAY pointer is null.", nameof(psa));
+        }
+        return OleAut.SafeArrayGetDim(psa);
+    }
+
     /// <summary>The element at API indices (leftmost first), through SafeArrayPtrOfIndex.</summary>
     public static void* ElementPointer(nint psa, params ReadOnlySpan<int> indices)
     {
+        // BUG-CRB-020: validate indices.Length against cDims before invoking SafeArrayPtrOfIndex
+        // so a multi-dimensional SAFEARRAY never reads past the caller's indices buffer.
+        uint dims = Dimensions(psa);
+        if (dims == 0)
+        {
+            throw new ArgumentException("SAFEARRAY has zero dimensions.", nameof(psa));
+        }
+        if ((uint)indices.Length != dims)
+        {
+            throw new ArgumentException(
+                $"SAFEARRAY has {dims} dimension(s), but {indices.Length} index value(s) were supplied.",
+                nameof(indices));
+        }
         fixed (int* p = indices)
         {
             void* element;
