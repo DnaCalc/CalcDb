@@ -374,7 +374,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         CancellationToken cancellationToken = default) =>
         OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, executionOptions: executionOptions, cancellationToken: cancellationToken);
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, CancellationToken cancellationToken = default)
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, CancellationToken cancellationToken = default)
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
@@ -509,7 +509,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 HashOperatorId = executionOptions.HashOperatorId,
             }
             : executionOptions;
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, cancellationToken);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -1819,6 +1819,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool derived,
         SqlExecutionOptions? executionOptions = null,
         bool elideOrderBy = false,
+        bool isDerivedTable = false,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
@@ -2916,7 +2917,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool anyReferenced = referenced.Any(r => r);
                 _derivedWidth = anyReferenced ? referenced.Length : 0;
                 bool elideInnerOrder = CanElideDerivedOrderForAggregate(plan);
-                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, null, referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, cancellationToken: cancellationToken);
+                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, cancellationToken: cancellationToken);
                 if (child is null)
                 {
                     return null;
@@ -4911,7 +4912,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return cached;
             }
             bool[] referenced = plan.Sources[sourceIndex].ReferencedColumns!;
-            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, null, referenced, out failure, executionOptions: executionOptions, cancellationToken: cancellationToken);
+            SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, isDerivedTable: true, cancellationToken: cancellationToken);
             if (child is null)
             {
                 return null;
@@ -5050,6 +5051,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private void Stand(ResultRow row) => SelectCursor.Stand(row, readers, _tuples, _nullExtended, ref _group, ref _derivedRow, _joinedDerivedRow);
 
+        private NativeVariant?[] CopyNullableParameters()
+        {
+            if (parameters.Length == 0)
+            {
+                return [];
+            }
+            var values = new NativeVariant?[parameters.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                values[i] = parameters[i];
+            }
+            return values;
+        }
+
         /// <summary>
         /// A union (II-11 §15; qualified.md SQL-UNION-01..04, PAR-ORDER, SQL-EQ representative): each arm is opened as a
         /// snapshot with the statement's parameter values and read in its own order, each value converted to its output
@@ -5071,16 +5086,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             List<BoundSelect> arms = plan.Arms!;
             int width = plan.ColumnList.Count;
             _slotWidth = width;
-            var values = new NativeVariant?[parameters.Length];
-            for (int i = 0; i < values.Length; i++)
-            {
-                values[i] = parameters[i];
-            }
+            NativeVariant?[] values = CopyNullableParameters();
             var current = new List<int>();
             var unordered = new List<(int Start, int Count)>();
             for (int a = 0; a < arms.Count; a++)
             {
-                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, cancellationToken: cancellationToken);
+                SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, isDerivedTable: isDerivedTable, cancellationToken: cancellationToken);
                 if (cursor is null)
                 {
                     return null;
@@ -5106,6 +5117,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     && read.Number == AceError.TypeMismatch
                                     && kind == ResultKind.Snapshot
                                     && observableColumns is null
+                                    && !isDerivedTable
                                     && !isSubquery
                                     && plan.ArmAll.All(static all => all)
                                     && plan.Order.Count == 0
@@ -5116,11 +5128,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     // a top-level pure UNION ALL (no ORDER BY) opens when a non-first row fails evaluation;
                                     // MoveNext into that row raises ACE 3071 (DAO.Recordset), then Value reads Null.
                                     // Derived-table / subquery UNION ALL keeps NotModelled.UnionAllRowFailure because outer
-                                    // TOP may stop before reaching a late failing arm (r-par-1/err-union-bad-late-arm #114).
+                                    // TOP may stop before reaching a late failing arm (r-par-1/err-union-bad-late-arm #93).
                                     _unionRowMoveFailures ??= [];
                                     _unionRowMoveFailures[current.Count] = SqlFailure.Ace(SqlPhase.Fetch, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
                                     _slots.Add(new NativeVariant { Vt = (ushort)VarType.Null });
                                     continue;
+                                }
+                                if (!read.IsNotModelled
+                                    && read.Number == AceError.TypeMismatch
+                                    && kind == ResultKind.Snapshot
+                                    && observableColumns is null
+                                    && !isDerivedTable
+                                    && !isSubquery
+                                    && plan.ArmAll.All(static all => all)
+                                    && plan.Order.Count > 0)
+                                {
+                                    // r-par-1/err-union-bad-late-arm (#71): top-level UNION ALL with ORDER BY materializes
+                                    // all arms eagerly at OpenRecordset and surfaces ACE 3464 ("Data type mismatch in criteria expression.").
+                                    failure = read with { Phase = SqlPhase.Open };
+                                    return null;
                                 }
                                 failure = read.IsNotModelled ? read with { Phase = SqlPhase.Open }
                                     : plan.ArmAll.Any(all => all) ? SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionAllRowFailure", $"a failing value in a UNION ALL arm ({read}): ACE raises 3071 at MoveNext and reads Null")
@@ -5405,7 +5431,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionConversion", $"a {vt} value to the union column's Decimal");
                 }
-                byte? targetScale = !derived && !isSubquery && plan.ArmAll.All(static all => all)
+                byte? targetScale = !derived && !isDerivedTable && !isSubquery && plan.ArmAll.All(static all => all)
                     ? to.TopLevelUnionAllDecimalScale ?? to.DecimalScale
                     : to.DecimalScale;
                 if (targetScale is byte ts && dv.Scale != ts)

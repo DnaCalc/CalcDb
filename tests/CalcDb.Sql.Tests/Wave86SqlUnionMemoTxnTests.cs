@@ -161,10 +161,10 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
             Assert.Equal(MoveOutcome.NotSupported, cur.Move(2));
             Assert.Equal("NotModelled.UnionAllRowFailure", cur.FetchFailure?.NotModelled);
         }
-        // (2) derived-table UNION ALL with a failing late arm (r-par-1/err-union-bad-late-arm #114);
+        // (2) derived-table UNION ALL with a failing late arm (r-par-1/err-union-bad-late-arm #93);
         AssertOpenNotModelled(db, "SELECT TOP 1 v FROM (SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX)", "NotModelled.UnionAllRowFailure");
-        // (3) UNION ALL with ORDER BY.
-        AssertOpenNotModelled(db, "SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX ORDER BY v", "NotModelled.UnionAllRowFailure");
+        // (3) UNION ALL with ORDER BY materializes all arms at open and fails ACE 3464 (r-par-1/err-union-bad-late-arm #71).
+        AssertOpenAceError(db, "SELECT id AS v FROM L UNION ALL SELECT CLng(t) FROM TX ORDER BY v", 3464);
     }
 
     [Fact]

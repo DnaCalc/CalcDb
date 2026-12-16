@@ -3102,15 +3102,17 @@ public sealed class BoundSelect : IDisposable
                     node = new TableNode(index);
                     return null;
                 case SubquerySource sub:
-                    BoundSelect? inner = Bind(sub.Query, database, ownsSyntax: false, parameters: [], out SqlFailure? subFailure, ansi92Like: _context.Ansi92Like, hostContext: _hostContext, bindContext: _bindContext.Nested());
+                    // r-sql-13b/params-positions (calls 245..265): propagate the outer query's parameter list into
+                    // derived tables so declared (and implicit) outer parameters resolve inside FROM (...).
+                    BoundSelect? inner = Bind(sub.Query, database, ownsSyntax: false, parameters: bound.ParameterList, out SqlFailure? subFailure, ansi92Like: _context.Ansi92Like, hostContext: _hostContext, bindContext: _bindContext.Nested());
                     if (subFailure is not null)
                     {
                         return subFailure;
                     }
-                    if (inner!.ParameterList.Count > 0)
+                    if (inner!.ParametersFailure is { } subParamFailure)
                     {
                         inner.Dispose();
-                        return Open("NotModelled.Subquery", "a derived table with parameters");
+                        return subParamFailure;
                     }
                     int subIndex = bound.SourceList.Count;
                     bound.SourceList.Add(new SourceSlot(subIndex, sub.ScopeName, inner));
