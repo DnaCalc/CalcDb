@@ -194,20 +194,16 @@ public sealed class BoundAction : IDisposable
             failure = SqlFailure.Ace(SqlPhase.Bind, 3125, SqlMessages.InvalidObjectName(bad));
             return null;
         }
-        // r-q52-ddl-make-domain/maketable-errors-dao-accdb, maketable-errors-dao-mdb calls 7, 12; maketable-ado-accdb, maketable-ado-mdb call 57:
-        // existing target table (exact or case-insensitive) -> 3010 with statement spelling.
-        if (database.Table(syntax.TargetName) is not null)
+        // r-q52-ddl-make-domain/maketable-errors-dao-accdb, maketable-errors-dao-mdb calls 7, 12; maketable-ado-accdb, maketable-ado-mdb call 57;
+        // r-cat-1/names (BUG-CRB-037): existing target TablesContainer object (local table, linked table, or saved QueryDef;
+        // exact or case-insensitive) -> 3010 with statement spelling before source SELECT binding/scan.
+        if (DdlBinder.FindTable(database, syntax.TargetName) is not null
+            || DdlBinder.IsLinked(database, syntax.TargetName)
+            || DdlBinder.IsQuery(database, syntax.TargetName))
         {
             string existing = syntax.TargetName;
             syntax.Dispose();
             failure = SqlFailure.Ace(SqlPhase.Bind, 3010, SqlMessages.TableAlreadyExists(existing));
-            return null;
-        }
-        if (database.IsQuery(syntax.TargetName))
-        {
-            string qname = syntax.TargetName;
-            syntax.Dispose();
-            failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.MakeTableTargetIsQuery", $"SELECT ... INTO target '{qname}' collides with a saved query name (not recorded)");
             return null;
         }
 

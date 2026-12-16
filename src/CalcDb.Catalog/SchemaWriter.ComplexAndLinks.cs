@@ -61,13 +61,17 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(3125, null), default, _pageCount);
         }
-        if (FindTable(request.Name) is not null)
+        if (FindTablesContainerEntry(request.Name) is not null)
         {
             return new SchemaOutcome(new SchemaRefusal(3010, null), default, _pageCount);
         }
         if (string.IsNullOrWhiteSpace(request.ForeignName) || string.IsNullOrWhiteSpace(request.DatabasePath))
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable requires non-empty ForeignName and DatabasePath"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "CreateLinkedTable while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (workspace.HasDeferredDeleteCounts(_cache))
         {
@@ -135,6 +139,10 @@ public sealed partial class SchemaWriter
         if (string.IsNullOrWhiteSpace(entry.ForeignName))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"linked table '{entry.Name}' has no ForeignName in MSysObjects"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "RefreshLink while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (workspace.HasDeferredDeleteCounts(_cache))
         {
@@ -500,6 +508,10 @@ public sealed partial class SchemaWriter
         if (workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "setting Field.AppendOnly inside BeginTrans is not recorded"), default, _pageCount);
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "setting Field.AppendOnly while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
         if (FlushPendingDaoDropColumn(workspace, out bool flushedAoDaoDrop, out CatalogSnapshot activeAoCatalog) is { } aoFlushFail)
         {

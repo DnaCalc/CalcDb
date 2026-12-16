@@ -217,6 +217,9 @@ public static class DdlBinder
     internal static bool IsLinked(ISqlDatabase database, string name) =>
         database is ISqlSchemaDatabase sd && (sd.IsLinkedTable(name) || sd.IsLinkedTable(NameKey(name)));
 
+    internal static bool IsQuery(ISqlDatabase database, string name) =>
+        database.IsQuery(name) || database.IsQuery(NameKey(name));
+
     // ---- CREATE TABLE ----------------------------------------------------------------------------------------------
 
     private static BoundDdl? BindCreateTable(CreateTableStatement stmt, ISqlDatabase database, out SqlFailure? failure, SchemaRoute route = SchemaRoute.Sql)
@@ -225,8 +228,11 @@ public static class DdlBinder
         {
             return Fail(BindAce(3125, SqlMessages.InvalidObjectName(stmt.TableName)), out failure);
         }
-        // r-q15-ddl-open/dup-create-sql, r-def-expr-sql/ddl-name-and-size-limits: duplicate table name is 3010 (not 3264).
-        if (FindTable(database, stmt.TableName) is not null || IsLinked(database, stmt.TableName))
+        // r-q15-ddl-open/dup-create-sql, r-def-expr-sql/ddl-name-and-size-limits, r-cat-1/names (BUG-CRB-037):
+        // duplicate TablesContainer object name (local table, linked table, or saved QueryDef) is 3010 (not 3264/3380).
+        if (FindTable(database, stmt.TableName) is not null
+            || IsLinked(database, stmt.TableName)
+            || IsQuery(database, stmt.TableName))
         {
             return Fail(BindAce(3010, SqlMessages.TableAlreadyExists(stmt.TableName)), out failure);
         }

@@ -247,6 +247,14 @@ public static class ComplexColumnsCatalog
 }
 
 /// <summary>
+/// Thrown by <see cref="AttachmentBlobCodec.DecodeForDaoValue"/> or <see cref="AttachmentBlobCodec.ExtractRawPayload"/>
+/// when a stored attachment ZLib payload is corrupt, truncated, overlong, or exceeds
+/// <see cref="AttachmentBlobCodec.MaxDecompressedBytes"/> (R-COMPLEX-1, R-MALFORMED-1, BUG-CRB-033).
+/// </summary>
+public sealed class AttachmentBlobCorruptionException(string message, Exception? innerException = null)
+    : IOException(message, innerException);
+
+/// <summary>
 /// ACCDB attachment FileData payload encoder and decoder (r-q63-ready-gate/complex-fields-and-column-history-accdb pg6
 /// and call 117[0].2; R-COMPLEX-1 CX-ATT):
 /// Uncompressed Field.Value bytes: [u32 headerLen][u32 flags=1][u32 extCharsWithNul][UTF-16LE ext\0][rawFileBytes].
@@ -254,6 +262,9 @@ public static class ComplexColumnsCatalog
 /// </summary>
 public static class AttachmentBlobCodec
 {
+    /// <summary>Strict upper bound (64 MiB) on decompressed attachment payloads (R-COMPLEX-1, R-MALFORMED-1, BUG-CRB-033).</summary>
+    public const int MaxDecompressedBytes = 64 * 1024 * 1024;
+
     public static byte[] EncodeFromFile(string filePath, out string fileName, out string fileType)
     {
         byte[] rawFile = File.ReadAllBytes(filePath);
@@ -285,42 +296,121 @@ public static class AttachmentBlobCodec
         return ms.ToArray();
     }
 
-    public static byte[] DecodeForDaoValue(ReadOnlySpan<byte> stored)
+    /// <summary>
+    /// Decodes a stored attachment <c>FileData</c> blob for DAO <c>Field.Value</c> with strict bounded ZLib
+    /// decompression (<c>&lt;= MaxDecompressedBytes</c> and <c>&lt;= expectedLength</c>) and corruption checks
+    /// (R-COMPLEX-1, R-MALFORMED-1, BUG-CRB-033).
+    /// </summary>
+    public static bool TryDecodeForDaoValue(ReadOnlySpan<byte> stored, out byte[]? data, out string? failure)
     {
+        data = null;
+        failure = null;
         if (stored.Length < 8)
         {
-            return stored.ToArray();
+            data = stored.ToArray();
+            return true;
         }
         uint compressedFlag = BinaryPrimitives.ReadUInt32LittleEndian(stored[..4]);
         if (compressedFlag == 0)
         {
-            return stored[4..].ToArray();
+            data = stored[4..].ToArray();
+            return true;
         }
         if (compressedFlag != 1)
         {
-            return stored.ToArray();
+            data = stored.ToArray();
+            return true;
         }
         uint expectedLength = BinaryPrimitives.ReadUInt32LittleEndian(stored[4..8]);
-        using var input = new MemoryStream(stored[8..].ToArray());
-        using var zlib = new ZLibStream(input, CompressionMode.Decompress);
-        using var output = new MemoryStream((int)Math.Min(expectedLength, 64 * 1024 * 1024));
-        zlib.CopyTo(output);
-        return output.ToArray();
+        if (expectedLength > MaxDecompressedBytes)
+        {
+            failure = $"NotModelled.AttachmentBlobTooLarge: declared uncompressed attachment length {expectedLength} exceeds maximum {MaxDecompressedBytes} bytes";
+            return false;
+        }
+
+        int maxLen = (int)expectedLength;
+        int initialCapacity = Math.Min(maxLen, 64 * 1024);
+        try
+        {
+            using var input = new MemoryStream(stored[8..].ToArray(), writable: false);
+            using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+            using var output = new MemoryStream(initialCapacity);
+            byte[] buffer = new byte[Math.Clamp(initialCapacity, 1, 8192)];
+            int totalRead = 0;
+            while (true)
+            {
+                int remaining = maxLen - totalRead;
+                int toRead = Math.Min(buffer.Length, remaining + 1);
+                int read = zlib.Read(buffer, 0, toRead);
+                if (read == 0)
+                {
+                    break;
+                }
+                if (read > remaining)
+                {
+                    failure = $"NotModelled.AttachmentBlobCorrupt: decompressed attachment payload exceeds declared uncompressed length {expectedLength}";
+                    return false;
+                }
+                output.Write(buffer, 0, read);
+                totalRead += read;
+            }
+            if (totalRead != maxLen)
+            {
+                failure = $"NotModelled.AttachmentBlobCorrupt: decompressed attachment payload truncated ({totalRead} bytes, expected {expectedLength})";
+                return false;
+            }
+            data = output.ToArray();
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
+        {
+            failure = $"NotModelled.AttachmentBlobCorrupt: invalid ZLib attachment stream ({ex.Message})";
+            return false;
+        }
+    }
+
+    public static byte[] DecodeForDaoValue(ReadOnlySpan<byte> stored)
+    {
+        if (!TryDecodeForDaoValue(stored, out byte[]? data, out string? failure))
+        {
+            throw new AttachmentBlobCorruptionException(failure ?? "NotModelled.AttachmentBlobCorrupt: attachment payload could not be decoded");
+        }
+        return data!;
+    }
+
+    /// <summary>
+    /// Decodes a stored attachment <c>FileData</c> blob and strips the leading Access attachment wrapper header,
+    /// returning <c>false</c> with a typed failure string on corrupt or oversized ZLib streams (R-COMPLEX-1, R-MALFORMED-1, BUG-CRB-033).
+    /// </summary>
+    public static bool TryExtractRawPayload(ReadOnlySpan<byte> stored, out byte[]? data, out string? failure)
+    {
+        data = null;
+        if (!TryDecodeForDaoValue(stored, out byte[]? uncompressed, out failure))
+        {
+            return false;
+        }
+        if (uncompressed!.Length < 4)
+        {
+            data = uncompressed;
+            return true;
+        }
+        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(uncompressed.AsSpan(0, 4));
+        if (headerLen > (uint)uncompressed.Length)
+        {
+            data = uncompressed;
+            return true;
+        }
+        data = uncompressed.AsSpan((int)headerLen).ToArray();
+        return true;
     }
 
     public static byte[] ExtractRawPayload(ReadOnlySpan<byte> stored)
     {
-        byte[] uncompressed = DecodeForDaoValue(stored);
-        if (uncompressed.Length < 4)
+        if (!TryExtractRawPayload(stored, out byte[]? data, out string? failure))
         {
-            return uncompressed;
+            throw new AttachmentBlobCorruptionException(failure ?? "NotModelled.AttachmentBlobCorrupt: attachment payload could not be extracted");
         }
-        uint headerLen = BinaryPrimitives.ReadUInt32LittleEndian(uncompressed.AsSpan(0, 4));
-        if (headerLen > uncompressed.Length)
-        {
-            return uncompressed;
-        }
-        return uncompressed.AsSpan((int)headerLen).ToArray();
+        return data!;
     }
 }
 
