@@ -101,15 +101,21 @@ public sealed class CostCounters
 
     /// <summary>
     /// The values in <see cref="Declarations"/> order; <paramref name="liveCache"/> adds the live caches' work
-    /// (probes, hits, misses, loads) that has not been folded in yet.
+    /// (probes, hits, misses, loads) that has not been folded in yet. When <paramref name="allocatedBytesBefore"/>
+    /// is supplied (captured before any snapshot helper allocation, II-15 §28), <c>managed.allocated-bytes</c>
+    /// uses it directly so counter reads never self-contaminate.
     /// </summary>
-    public long[] Snapshot((long Probes, long Hits, long Misses, long Loads) liveCache = default) =>
-    [
-        VtableEntries, DispatchInvokes, DispatchNamesResolved, QueryInterfaces, AddRefs, Releases,
-        CollectionLookups, CollectionNameProbes, WrappersCreated,
-        RowBinds, FieldDecodes, TextDecodedUnits, LongValuePayloadBytes, BstrAllocations, BstrPayloadBytes, ResultValues,
-        SortOrderTextSeekRefusals, SortOrderTextKeyWriteRefusals, AdoProviderRefusals,
-        CacheProbes + liveCache.Probes, CacheHits + liveCache.Hits, CacheMisses + liveCache.Misses, CacheLoads + liveCache.Loads,
-        GC.GetAllocatedBytesForCurrentThread() - DiagnosticAllocatedBytes,
-    ];
+    public long[] Snapshot((long Probes, long Hits, long Misses, long Loads) liveCache = default, long? allocatedBytesBefore = null)
+    {
+        long allocated = (allocatedBytesBefore ?? GC.GetAllocatedBytesForCurrentThread()) - DiagnosticAllocatedBytes;
+        return
+        [
+            VtableEntries, DispatchInvokes, DispatchNamesResolved, QueryInterfaces, AddRefs, Releases,
+            CollectionLookups, CollectionNameProbes, WrappersCreated,
+            RowBinds, FieldDecodes, TextDecodedUnits, LongValuePayloadBytes, BstrAllocations, BstrPayloadBytes, ResultValues,
+            SortOrderTextSeekRefusals, SortOrderTextKeyWriteRefusals, AdoProviderRefusals,
+            CacheProbes + liveCache.Probes, CacheHits + liveCache.Hits, CacheMisses + liveCache.Misses, CacheLoads + liveCache.Loads,
+            allocated,
+        ];
+    }
 }

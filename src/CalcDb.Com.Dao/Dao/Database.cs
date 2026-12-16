@@ -273,6 +273,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private CatalogSnapshot? _overlayCatalog;
     private CatalogSnapshot? _pendingDeferredCatalog;
     private IReadOnlyList<Relationship>? _overlayRelationships;
+    private IReadOnlyList<CheckConstraintCatalogEntry>? _overlayCheckConstraints;
     private Dictionary<int, TableEditContext>? _overlayEditContexts;
     private CatalogRelationshipContext? _overlayRelationshipContext;
     private ExpressionRuleBinder? _overlayRuleBinder;
@@ -353,6 +354,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _overlayCatalog = null;
         _pendingDeferredCatalog = null;
         _overlayRelationships = null;
+        _overlayCheckConstraints = null;
         _queries = null;
         _queriesFailure = null;
         if (_overlayEditContexts is not null)
@@ -1225,7 +1227,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return null;
         }
-        if (_session.CheckConstraints(out failure) is not { } checkConstraints)
+        if (OverlayCheckConstraints(out failure) is not { } checkConstraints)
         {
             return null;
         }
@@ -1267,6 +1269,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => CatalogRelationshipContext.NamesEqual(e.Name, tableName));
         return entry is null ? null : EditContext(entry, out _);
+    }
+
+    /// <summary>MSysObjects Type 9 SQL CHECK constraints read over this Workspace's overlay when depth-1 DDL is active; null with the reason when unreadable.</summary>
+    private IReadOnlyList<CheckConstraintCatalogEntry>? OverlayCheckConstraints(out string? failure)
+    {
+        failure = null;
+        if (_overlayCheckConstraints is null)
+        {
+            _overlayCheckConstraints = _session.CheckConstraints(out failure, _workspace.Transactions.OverlayOf(Cache), Catalog, OverlayExtentPages);
+        }
+        return _overlayCheckConstraints;
     }
 
     /// <summary>MSysRelationships, read once per Database at first use (or from this Workspace's overlay when depth-1 DDL is active); null with the reason when it cannot be read.</summary>
@@ -2056,23 +2069,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
-    /// A SchemaWriter over this Database's cache, catalog and extent, the one route of TableDefs.Append and SQL DDL
+    /// A SchemaWriter over this Database's cache, catalog, extent, and active transaction overlay (when any overlay
+    /// exists, including DML preceding the first DDL), the one route of TableDefs.Append and SQL DDL
     /// (W-07/native-metadata-write). Null with the reason when the session cannot write.
     /// </summary>
-    public SchemaWriter? OpenSchemaWriter(out string? failure)
-    {
-        if (!HasActiveOverlaySchema)
-        {
-            return _session.OpenSchemaWriter(out failure);
-        }
-        if (SchemaFailure is not null)
-        {
-            failure = SchemaFailure;
-            return null;
-        }
-        failure = null;
-        return new SchemaWriter(Cache, Format, Catalog, OverlayExtentPages, Header.SortOrder, _workspace.Transactions.OverlayOf(Cache));
-    }
+    public SchemaWriter? OpenSchemaWriter(out string? failure) =>
+        _workspace.Transactions.OverlayOf(Cache) is { } overlay
+            ? _session.OpenSchemaWriter(out failure, overlay, Catalog, OverlayExtentPages)
+            : _session.OpenSchemaWriter(out failure);
 
     /// <summary>
     /// A SQL DDL statement's catalog change was published (<see cref="DatabaseSql.OnSchemaPublished"/>). Inside an
@@ -4969,8 +4973,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             if (_queries is null && _queriesFailure is null)
             {
+                PrivateOverlay? overlay = HasActiveOverlaySchema ? _workspace.Transactions.OverlayOf(Cache) : null;
                 ulong extent = HasActiveOverlaySchema ? OverlayExtentPages : PageCount;
-                QueryCatalog? read = QueryCatalog.Read(Cache, Format, Catalog, extent, out _queriesFailure);
+                QueryCatalog? read = QueryCatalog.Read(Cache, Format, Catalog, extent, out _queriesFailure, overlay);
                 if (read is not null
                     && _workspace.Transactions.TryPeekDeferredCatalogCommit(Cache, out DeferredCatalogCommit? pending)
                     && pending is { Kind: DeferredCatalogCommitKind.QueryDef, PendingQueryObjectId: int pendingId, PendingQueryFlags: int pendingFlags })

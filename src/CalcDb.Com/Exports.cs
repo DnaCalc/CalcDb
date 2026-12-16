@@ -170,9 +170,9 @@ internal static class CostCounterExport
 {
     public static byte[] Json()
     {
-        Foundation.Diagnostics.CostCounters counters = Foundation.Diagnostics.CostCounters.Current;
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
-        long[] values = counters.Snapshot(Dao.DatabaseObject.LiveCacheWork());
+        Foundation.Diagnostics.CostCounters counters = Foundation.Diagnostics.CostCounters.Current;
+        long[] values = counters.Snapshot(Dao.DatabaseObject.LiveCacheWork(), allocatedBefore);
         var buffer = new System.Buffers.ArrayBufferWriter<byte>();
         using (var w = new System.Text.Json.Utf8JsonWriter(buffer))
         {

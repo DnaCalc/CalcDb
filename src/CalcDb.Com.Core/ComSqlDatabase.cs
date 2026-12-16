@@ -404,11 +404,27 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         return null;
     }
 
-    /// <summary>A saved query of that name; when MSysQueries cannot be read, any name is taken as one, so the source is named rather than answered 3078.</summary>
-    public bool IsQuery(string name) =>
-        !IsLinkedTable(name)
-        && (host.Queries is not { } catalog
-            || catalog.Queries.Any(q => string.Equals(q.Name, name, StringComparison.OrdinalIgnoreCase)));
+    /// <summary>
+    /// Whether <paramref name="name"/> names a saved query (MSysObjects Type 5 under TablesContainer, compared with
+    /// <see cref="SchemaWriter.TablesContainerNamesEqual"/>; BUG-CRB-037). Falls back to <see cref="ISqlSessionHost.Catalog"/>
+    /// when <see cref="ISqlSessionHost.Queries"/> is unavailable instead of treating every unknown name as a query.
+    /// </summary>
+    public bool IsQuery(string name)
+    {
+        if (IsLinkedTable(name))
+        {
+            return false;
+        }
+        if (host.Queries is { } catalog)
+        {
+            return catalog.Queries.Any(q => SchemaWriter.TablesContainerNamesEqual(q.Name, name));
+        }
+        return host.Catalog.TablesContainer is int container
+            && host.Catalog.Entries.Any(e =>
+                e.ParentId == container
+                && e.Type == host.Format.Catalog.QueryObjectType
+                && SchemaWriter.TablesContainerNamesEqual(e.Name, name));
+    }
 
     /// <summary>
     /// SQL text of a parameterless saved SELECT query without <c>WITH OWNERACCESS OPTION</c>, used when expanding

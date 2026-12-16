@@ -47,15 +47,7 @@ internal static class AdoxRegistration
         return raw.Type is VarType.Dispatch or VarType.Unknown && raw.Pointer == 0;
     }
 
-    internal static unsafe T? ObjectOf<T>(nint arg) where T : ComObject
-    {
-        if (arg == 0)
-        {
-            return null;
-        }
-        NativeVariant raw = ByRefValues.Dereference(Args.Cell(arg));
-        return Args.ObjectOf<T>((nint)(&raw));
-    }
+    internal static T? ObjectOf<T>(nint arg) where T : ComObject => Args.ObjectOf<T>(arg);
 
     internal static CallResult ItemNotFound(string source) =>
         CallResult.Fail(new Failure(

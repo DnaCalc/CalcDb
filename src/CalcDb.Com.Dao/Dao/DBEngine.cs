@@ -1453,9 +1453,13 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                 }
             }
         }
-        if (Transactions.BeginTrans() is { } refused)
+        if (Transactions.BeginTrans(out MutationOpen beginOpen, out string? beginDetail) is { } refused)
         {
             return EditPublication.Published(refused);
+        }
+        if (beginOpen != MutationOpen.None)
+        {
+            return EditPublication.Open(beginOpen, beginDetail);
         }
         _frameBeginSeq[Transactions.Frames[^1]] = Engine.NextSequence();
         return CallResult.Nothing;

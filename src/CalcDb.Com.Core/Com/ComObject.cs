@@ -107,8 +107,11 @@ public abstract unsafe class ComObject
         }
     }
 
-    /// <summary>The controlling IUnknown.</summary>
-    public nint Identity => (nint)_heads;
+    /// <summary>The controlling IUnknown: the outer when aggregated, otherwise head 0 (II-13 §4, BUG-CRB-031).</summary>
+    public nint Identity => _outer != 0 ? _outer : (nint)_heads;
+
+    /// <summary>The QueryInterface entry of an aggregated wrapper's nondelegating IUnknown vtable.</summary>
+    internal static nint NonDelegatingQueryInterfaceEntry => NonDelegating.QueryInterfacePointer;
 
     public nint Head(int index) => (nint)(_heads + index);
 
@@ -210,20 +213,40 @@ public abstract unsafe class ComObject
 
     private static class NonDelegating
     {
+        public static readonly nint QueryInterfacePointer = (nint)(delegate* unmanaged<nint, Guid*, nint*, int>)&QueryInterfaceEntry;
         public static readonly nint Vtable = Build();
 
         private static nint Build()
         {
             nint* table = (nint*)NativeMemory.AllocZeroed(3, (nuint)sizeof(nint));
-            table[0] = (nint)(delegate* unmanaged<nint, Guid*, nint*, int>)&QueryInterfaceEntry;
+            table[0] = QueryInterfacePointer;
             table[1] = (nint)(delegate* unmanaged<nint, uint>)&AddRefEntry;
             table[2] = (nint)(delegate* unmanaged<nint, uint>)&ReleaseEntry;
             return (nint)table;
         }
 
         [UnmanagedCallersOnly]
-        private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result) =>
-            result is null ? HResults.E_POINTER : Recover<ComObject>(self).InnerQueryInterface(*iid, result);
+        private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result)
+        {
+            if (result is null)
+            {
+                return HResults.E_POINTER;
+            }
+            if (iid is null)
+            {
+                *result = 0;
+                return HResults.E_POINTER;
+            }
+            try
+            {
+                return Recover<ComObject>(self).InnerQueryInterface(*iid, result);
+            }
+            catch (Exception)
+            {
+                *result = 0;
+                return HResults.E_UNEXPECTED;
+            }
+        }
 
         [UnmanagedCallersOnly]
         private static uint AddRefEntry(nint self) => (uint)Interlocked.Increment(ref Recover<ComObject>(self)._references);

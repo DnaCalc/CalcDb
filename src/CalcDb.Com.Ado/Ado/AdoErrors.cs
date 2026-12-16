@@ -102,12 +102,17 @@ internal sealed unsafe class AdoErrorsObject : AdoObject
         {
             return NotImplemented("Errors.Item with Missing index (not asked)");
         }
-        NativeVariant* v = Args.Cell(index);
-        switch ((VarType)v->Vt)
+        NativeVariant* raw = Args.Cell(index);
+        if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return NotImplemented("Errors.Item with null ByRef index (not asked)");
+        }
+        NativeVariant deref = ByRefValues.Dereference(raw);
+        switch ((VarType)deref.Vt)
         {
             case VarType.I2:
             case VarType.I4:
-                long i = (VarType)v->Vt == VarType.I2 ? (short)v->Int64 : (int)v->Int64;
+                long i = (VarType)deref.Vt == VarType.I2 ? (short)deref.Int64 : (int)deref.Int64;
                 if (i < 0 || i >= _entries.Length)
                 {
                     return Fail(AdoErrors.ItemNotFound);

@@ -210,7 +210,13 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
         {
             return null;
         }
-        if (Args.TypeOf(index) == Foundation.VarType.Bstr && !HasAlias)
+        Values.NativeVariant* raw = Args.Cell(index);
+        if (((Foundation.VarType)raw->Vt & Foundation.VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return null;
+        }
+        Values.NativeVariant deref = ByRefValues.Dereference(raw);
+        if ((Foundation.VarType)deref.Vt == Foundation.VarType.Bstr && !HasAlias)
         {
             return null;
         }

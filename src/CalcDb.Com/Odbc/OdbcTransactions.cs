@@ -76,9 +76,16 @@ internal static class OdbcTransactionManager
             return false;
         }
 
-        if (db.Transactions.BeginTrans() is { } mutErr)
+        if (db.Transactions.BeginTrans(out MutationOpen beginOpen, out string? beginDetail) is { } mutErr)
         {
             diagnosticTarget.Diagnostics.PostError("HY000", mutErr.Number, mutErr.Describe());
+            return false;
+        }
+        if (beginOpen != MutationOpen.None)
+        {
+            string reason = beginDetail ?? $"NotModelled.Edit.{beginOpen}";
+            dbc.LastRefusalReason = reason;
+            diagnosticTarget.Diagnostics.PostError("HY000", 0, reason);
             return false;
         }
 

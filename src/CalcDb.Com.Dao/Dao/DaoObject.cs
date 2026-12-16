@@ -409,8 +409,18 @@ internal static unsafe class CollectionLookup
         {
             return null;
         }
-        NativeVariant* v = Args.Cell(index);
-        VarType vt = (VarType)v->Vt & ~VarType.ByRef;
+        NativeVariant* raw = Args.Cell(index);
+        if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return null;
+        }
+        NativeVariant deref = ByRefValues.Dereference(raw);
+        NativeVariant* v = &deref;
+        VarType vt = (VarType)v->Vt;
+        if ((vt & VarType.ByRef) != 0)
+        {
+            return null;
+        }
         if ((vt & VarType.TypeMask) is VarType.Dispatch or VarType.Unknown)
         {
             objectIndex = true;
@@ -419,18 +429,13 @@ internal static unsafe class CollectionLookup
         if (vt == VarType.Bstr)
         {
             counters.CollectionNameProbes++;
-            if (Args.TypeOf(index) == VarType.Bstr)
-            {
-                // The BSTR's characters, borrowed for the call (embedded NUL kept); a null BSTR names nothing.
-                nint bstr = v->Pointer;
-                return bstr == 0 ? null : names.Find(Bstrs.Chars(bstr));
-            }
-            string? name = Args.Text(index);
-            return name is null ? null : names.Find(name);
+            // The BSTR's characters, borrowed for the call (embedded NUL kept); a null BSTR names nothing.
+            nint bstr = v->Pointer;
+            return bstr == 0 ? null : names.Find(Bstrs.Chars(bstr));
         }
         if (vt == VarType.Bool)
         {
-            return (short)Value(v) == 0 && count > 0 ? 0 : null;
+            return (short)v->Int64 == 0 && count > 0 ? 0 : null;
         }
         if (vt is VarType.Null or VarType.Empty or VarType.Error)
         {
@@ -451,16 +456,25 @@ internal static unsafe class CollectionLookup
     public static int? FindWithBracketFallback(nint index, CollectionNames names, out bool objectIndex)
     {
         int? ordinal = Find(index, names, out objectIndex);
-        if (ordinal is null && !objectIndex && index != 0
-            && ((VarType)Args.Cell(index)->Vt & ~VarType.ByRef) == VarType.Bstr
-            && Args.Text(index) is ['[', .. string inner, ']'])
+        if (ordinal is null && !objectIndex && index != 0)
         {
-            ordinal = names.Find(inner);
+            NativeVariant* raw = Args.Cell(index);
+            if (((VarType)raw->Vt & VarType.ByRef) != 0 && raw->Pointer == 0)
+            {
+                return null;
+            }
+            NativeVariant deref = ByRefValues.Dereference(raw);
+            if ((VarType)deref.Vt == VarType.Bstr && deref.Pointer != 0)
+            {
+                ReadOnlySpan<char> chars = Bstrs.Chars(deref.Pointer);
+                if (chars.Length >= 2 && chars[0] == '[' && chars[^1] == ']')
+                {
+                    ordinal = names.Find(chars[1..^1]);
+                }
+            }
         }
         return ordinal;
     }
-
-    private static long Value(NativeVariant* v) => ((VarType)v->Vt & VarType.ByRef) != 0 ? *(short*)v->Pointer : v->Int64;
 }
 
 /// <summary>A DAO collection enumerable through <see cref="DaoEnumVariant"/> (<c>_NewEnum</c>).</summary>
