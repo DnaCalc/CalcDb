@@ -236,7 +236,18 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     protected override Operation? Find(MemberDecl member)
     {
-        if ((_rolledBackInvalid || _rolledBackNotRecorded) && !Invalid && member.Name is not ("Close" or "OpenRecordset"))
+        if (_rolledBackInvalid && !Invalid)
+        {
+            if (member.Name is "Close" or "OpenRecordset" or "Execute"
+                || (member.Kind == InvokeKind.PropertyGet && member.Name is "SQL" or "Name" or "RecordsAffected"))
+            {
+                return base.Find(member);
+            }
+            return (self, args) => CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Txn.TempQueryDefAfterRollback",
+                $"QueryDef.{member.Name} on a temporary QueryDef after its creating transaction level rolled back (not recorded)"));
+        }
+        if (_rolledBackNotRecorded && !Invalid && member.Name is not ("Close" or "OpenRecordset"))
         {
             return (self, args) => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.Txn.TempQueryDefAfterRollback",
@@ -1298,6 +1309,19 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// </summary>
     private CallResult Execute(nint optionsArg)
     {
+        if (_rolledBackInvalid)
+        {
+            // r-txn-1b/temp-querydef-execute-rollback call 22 & temp-querydef-parameter-rollback call 23:
+            // Execute(128) on an UPDATE temporary QueryDef after depth-1 rollback clears RecordsAffected to 0 and fails 3420 from DAO.QueryDef.
+            if (EffectiveFamily == QueryFamily.Update && optionsArg != 0 && Args.Int32(optionsArg, omitted: null) == 128)
+            {
+                _recordsAffected = 0;
+                return Fail(3420, DaoErrors.ObjectInvalid);
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Txn.TempQueryDefAfterRollback",
+                "QueryDef.Execute with unrecorded arguments or query family on a temporary QueryDef after rollback"));
+        }
         QueryFamily? family = EffectiveFamily;
         if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union
             || (family == QueryFamily.PassThrough && _mode == QueryDefMode.Saved))

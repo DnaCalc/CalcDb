@@ -1602,18 +1602,22 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         .Put("Expression", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutExpression(value)); })
         // Field.Precision (evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb, field-meta-and-lockwait-mdb,
         // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb,
-        // evidence/r-q59-ready-gate/calc-field-expression-accdb call 113[4], r-q-fmt-sort/calc-types-accdb call 727):
+        // evidence/r-q59-ready-gate/calc-field-expression-accdb call 113[4], r-q-fmt-sort/calc-types-accdb call 727,
+        // evidence/r-cplx-rebuild/{read-cx-attach,read-cx-mv-text,read-cx-types} calls 18[*].15[22].2):
         // VT_I2 declared precision on Decimal (e.g. 18 on DECIMAL(18,4), 38 on DAO dbDecimal), VT_I2 0 on calculated Decimal,
-        // VT_I2 1033 on other types with General (1033) collating order, VT_I2 0 on Neutral (1024) collating order.
+        // VT_I2 1033 on other types with General (1033) collating order, VT_I2 0 on Neutral (1024) collating order,
+        // VT_I2 1 on complex columns with CollatingOrder 1.
         .Get("Precision", (self, args) => Live(self, f => f.OfTable(t => f._column.CalculatedResultType == NativeTypes.Numeric
             ? Int16(0)
             : f._column.TypeCode == NativeTypes.Numeric
                 ? Int16(f._column.NumericPrecision)
-                : ColumnFacts.CollatingOrder(f._column) == 1033
-                    ? Int16(1033)
-                    : ColumnFacts.CollatingOrder(f._column) == 1024
-                        ? Int16(0)
-                        : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with CollatingOrder {ColumnFacts.CollatingOrder(f._column)} (only 1024 and 1033 are recorded)")))))
+                : ColumnFacts.CollatingOrder(f._column) switch
+                {
+                    1033 => Int16(1033),
+                    1024 => Int16(0),
+                    1 => Int16(1),
+                    var co => CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with CollatingOrder {co} (only 1, 1024 and 1033 are recorded)")),
+                })))
         .Get("Scale", (self, args) => Live(self, f => f.OfTable(t => f._column.CalculatedResultType == NativeTypes.Numeric ? Int16(0) : f._column.TypeCode == NativeTypes.Numeric ? Int16(f._column.NumericScale) : Int16(0))))
         // r-fix-cursor-dao/updatable-members-rw call 69[0..13].1: TableDef Field.DataUpdatable is False on writable open too.
         .Get("DataUpdatable", (self, args) => Live(self, f => f.OfTable(_ => Bool(false))))
