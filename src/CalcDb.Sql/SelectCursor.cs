@@ -2228,6 +2228,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.IsCrosstab)
             {
+                if (plan.Predicate != SelectPredicate.All)
+                {
+                    return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.CrosstabDistinct", "RecordCount on TRANSFORM crosstab with DISTINCT or DISTINCTROW is not recorded (CUR-POP)");
+                }
                 // r-def-cursor-dao/pos-query-crosstab calls 5..9, 24, 67..86: dynaset and snapshot crosstab recordsets
                 // report 1 at open (0 when empty) and full RecordCount after MoveLast/EOF.
                 return (PopulationMode.LazyOpenAndComplete, "NotModelled.QueryRecordCount.CrosstabPartialMove", "RecordCount after a partial move before MoveLast/EOF on TRANSFORM crosstab is not recorded (CUR-POP)");

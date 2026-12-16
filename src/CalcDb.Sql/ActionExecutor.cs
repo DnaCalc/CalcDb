@@ -902,6 +902,11 @@ public static unsafe class ActionExecutor
 
                 int affected = 0;
                 long? beforeCounter = editContext!.Counter?.Last;
+                bool[] sourceHasBigInt = new bool[plan.InsertColumns.Count];
+                for (int c = 0; c < sourceHasBigInt.Length && c < plan.SourceSelect.ColumnList.Count; c++)
+                {
+                    sourceHasBigInt[c] = plan.SourceSelect.ColumnList[c].Program.Fields.Any(static f => f.Column.TypeCode == NativeTypes.BigInt);
+                }
                 var converted = new NativeVariant[plan.InsertColumns.Count];
                 try
                 {
@@ -911,7 +916,7 @@ public static unsafe class ActionExecutor
                         bool rowHadError = sourceRowHadError[r];
                         for (int c = 0; c < rawRow.Length; c++)
                         {
-                            if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowGuidLiteralText: sourceIsGuid[r][c]))
+                            if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, r8OverflowAs6: sourceHasBigInt[c], allowGuidLiteralText: sourceIsGuid[r][c]))
                             {
                                 ClearAll(converted);
                                 if (!convFail!.IsNotModelled

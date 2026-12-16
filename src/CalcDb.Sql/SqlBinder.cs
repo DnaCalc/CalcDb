@@ -70,6 +70,13 @@ public interface ISqlDatabase
         failure = null;
         return null;
     }
+
+    /// <summary>
+    /// Resolves an ACE error (for example 3024, 3343, 3045, or 3031) or named <c>NotModelled.LinkedTable*</c> failure
+    /// when <paramref name="name"/> is a linked table whose backing table could not be opened locally, or null when
+    /// <paramref name="name"/> is not a linked table (II-14 §18, R-LINK-1, BUG-CRB-042).
+    /// </summary>
+    SqlFailure? TryResolveLinkedTableFailure(string name) => null;
 }
 
 /// <summary>One FROM source occurrence (II-11 §2: each occurrence is its own slot, even for one table twice).</summary>
@@ -2834,6 +2841,21 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private SqlFailure? Distinct()
         {
+            if (bound.IsCrosstab)
+            {
+                // evidence/r-def-expr-sql/crosstab-syntax-errors (d13571b02d.a1 call 133):
+                // TRANSFORM Count(*) SELECT DISTINCT G FROM Dm GROUP BY G PIVOT S succeeds when every GROUP BY key is
+                // directly projected (groups are already pairwise distinct). Crosstab SELECT DISTINCT with an unprojected
+                // GROUP BY key has no retained ACE record and is refused by name instead of silently emitting duplicates
+                // (II-11, R-SQL-2, BUG-CRB-035).
+                for (int k = 0; k < bound.Keys.Count; k++)
+                {
+                    if (!bound.ColumnList.Any(c => c.Program.BareSlot == k))
+                    {
+                        return Open("NotModelled.CrosstabDistinct", "TRANSFORM ... SELECT DISTINCT with unprojected GROUP BY keys is not recorded (only projected-key DISTINCT is recorded in r-def-expr-sql/crosstab-syntax-errors #133)");
+                    }
+                }
+            }
             foreach (ResultColumn c in bound.ColumnList)
             {
                 if (c.Program.BareField is { } g)
@@ -3088,6 +3110,10 @@ public sealed class BoundSelect : IDisposable
                                 }
                             }
                             return Open("NotModelled.QuerySource", $"saved query {named.Name} as a source (W-07/saved-definition reads it)");
+                        }
+                        if (database.TryResolveLinkedTableFailure(named.Name) is { } linkedFailure)
+                        {
+                            return linkedFailure;
                         }
                         return SqlFailure.Ace(SqlPhase.Bind, 3078, SqlMessages.NoInputTable(named.Name));
                     }
@@ -4690,17 +4716,23 @@ public sealed class BoundSelect : IDisposable
         private StaticTypeResult StaticTypeOf(SyntaxNode root, GroupScope? group) => root switch
         {
             { Kind: SyntaxKind.Literal } => StaticLiteral(root),
-            { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal or ScalarOperation.NotEqual or ScalarOperation.Less or ScalarOperation.LessOrEqual
+            {
+                Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal or ScalarOperation.NotEqual or ScalarOperation.Less or ScalarOperation.LessOrEqual
                 or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual or ScalarOperation.And
-                or ScalarOperation.Or or ScalarOperation.Xor or ScalarOperation.Eqv or ScalarOperation.Imp } => new(OperandKind.Integer, 3, true),
+                or ScalarOperation.Or or ScalarOperation.Xor or ScalarOperation.Eqv or ScalarOperation.Imp
+            } => new(OperandKind.Integer, 3, true),
             { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Not } => new(OperandKind.Integer, 3, true),
-            { Kind: SyntaxKind.Like or SyntaxKind.IsNull or SyntaxKind.In or SyntaxKind.Between
-                or SyntaxKind.Exists or SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison } => new(OperandKind.Integer, 3, true),
+            {
+                Kind: SyntaxKind.Like or SyntaxKind.IsNull or SyntaxKind.In or SyntaxKind.Between
+                or SyntaxKind.Exists or SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison
+            } => new(OperandKind.Integer, 3, true),
             { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Concatenate } => new(OperandKind.Text, 10, true),
             { Kind: SyntaxKind.Call } => StaticCall(root, group),
             { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Negate } => StaticNegate(root, group),
-            { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
-                or ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power } => StaticArithmetic(root, group),
+            {
+                Kind: SyntaxKind.Binary, Operation: ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
+                or ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power
+            } => StaticArithmetic(root, group),
             { Kind: SyntaxKind.Subquery } => StaticSubquery(root),
             _ => StaticTypeResult.Unknown,
         };
@@ -5858,19 +5890,19 @@ public sealed class BoundSelect : IDisposable
         private static StaticTypeResult ParameterOperand(QueryParameter parameter) => !parameter.Declared
             ? new(OperandKind.UndeclaredParameter, null, false)
             : parameter.DaoType switch
-        {
-            2 => new(OperandKind.Byte, null, true),
-            3 => new(OperandKind.Integer, null, true),
-            4 => new(OperandKind.Long, null, true),
-            5 => new(OperandKind.Currency, null, true),
-            6 => new(OperandKind.Single, null, true),
-            7 => new(OperandKind.Double, null, true),
-            8 => new(OperandKind.Date, null, true),
-            10 => new(OperandKind.Text, null, true),
-            12 => new(OperandKind.Memo, null, true),
-            19 => new(OperandKind.BigInt, null, true),
-            _ => StaticTypeResult.Unknown,
-        };
+            {
+                2 => new(OperandKind.Byte, null, true),
+                3 => new(OperandKind.Integer, null, true),
+                4 => new(OperandKind.Long, null, true),
+                5 => new(OperandKind.Currency, null, true),
+                6 => new(OperandKind.Single, null, true),
+                7 => new(OperandKind.Double, null, true),
+                8 => new(OperandKind.Date, null, true),
+                10 => new(OperandKind.Text, null, true),
+                12 => new(OperandKind.Memo, null, true),
+                19 => new(OperandKind.BigInt, null, true),
+                _ => StaticTypeResult.Unknown,
+            };
 
         private static StaticTypeResult AggregateOperand(AggregateSpec aggregate) => aggregate.FieldType switch
         {

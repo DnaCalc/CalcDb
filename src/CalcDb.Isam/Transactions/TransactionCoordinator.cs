@@ -878,8 +878,11 @@ public sealed class StatementScope : IDisposable
         _owner.AbortStatement();
     }
 
-    /// <summary>End the statement as <see cref="Complete"/> does; a caller that reports the publication's outcome calls that.</summary>
-    public void Dispose() => Complete();
+    /// <summary>
+    /// Abort the statement cleanly if neither <see cref="Complete"/> nor <see cref="Abort"/> was called, so unhandled
+    /// exceptions unwinding mid-statement never publish partial multi-row or multi-table edits (II-08, R-TXN-1, BUG-CRB-035).
+    /// </summary>
+    public void Dispose() => Abort();
 }
 
 /// <summary>

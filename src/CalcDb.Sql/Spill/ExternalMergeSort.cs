@@ -45,8 +45,8 @@ public sealed class ExternalMergeSort : IDisposable
 {
     private const long RunDirectoryEntryBytes = 32;
     private const long RecordOverheadBytes = 40;
-    internal const long PerInputMergeBytes = 128L;
-    private const long OutputMergeStagingBytes = 128L;
+    internal const long PerInputMergeBytes = 80L;
+    private const long OutputMergeStagingBytes = 32L;
 
     private readonly SqlKeyComparer _comparer;
     private readonly SqlExecutionBudget _budget;
@@ -67,6 +67,7 @@ public sealed class ExternalMergeSort : IDisposable
     private readonly SqlExecutionBudget.OperatorScope _operatorScope;
     private BudgetLease _cleanupLease;
     private BudgetLease _stagingLease;
+    private long _maxObservedFrameBytes = PerInputMergeBytes;
     private uint _nextRunId = 1;
     private bool _finished;
     private bool _codecHandedOff;
@@ -480,6 +481,7 @@ public sealed class ExternalMergeSort : IDisposable
             Entry e = _resident[i];
             e.Keys.CopyTo(combined, 0);
             e.Payload.CopyTo(combined, _keyCount);
+            int recStart = payloadBuffer.Count;
             if (!TempRecordCodec.TryEncode(
                     combined,
                     e.OrderToken,
@@ -494,6 +496,11 @@ public sealed class ExternalMergeSort : IDisposable
                 manifest.Abandon(_tempStore);
                 _budget.Release(ref dirLease);
                 return false;
+            }
+            long recBytes = payloadBuffer.Count - recStart;
+            if (recBytes > _maxObservedFrameBytes)
+            {
+                _maxObservedFrameBytes = recBytes;
             }
         }
 
@@ -548,10 +555,11 @@ public sealed class ExternalMergeSort : IDisposable
         _resident.Clear();
 
         // Enforce directory bound or maintain merge headroom AFTER resident memory is released.
-        const long MergeFloorBytes = OutputMergeStagingBytes + (2L * PerInputMergeBytes) + (2L * RunDirectoryEntryBytes);
+        long transientExtra = Math.Max(0L, _maxObservedFrameBytes - PerInputMergeBytes);
+        long mergeFloorBytes = OutputMergeStagingBytes + transientExtra + (2L * PerInputMergeBytes) + (2L * RunDirectoryEntryBytes);
         if (_publishedRuns.Count >= 2
             && (_publishedRuns.Count >= _options.MaxDirectoryEntries
-                || (_publishedRuns.Count >= 3 && _budget.OrdinaryRemainingBytes < MergeFloorBytes)))
+                || _budget.OrdinaryRemainingBytes < mergeFloorBytes))
         {
             _budget.Release(ref _stagingLease);
             if (!ComputeMergeFanIn(needsOutputRun: true, out int fanIn, out failure))
@@ -665,6 +673,7 @@ public sealed class ExternalMergeSort : IDisposable
                 {
                     rec.KeyCells.CopyTo(combined, 0);
                     rec.PayloadCells.CopyTo(combined, _keyCount);
+                    int recStart = payloadBuffer.Count;
                     if (!TempRecordCodec.TryEncode(
                             combined,
                             rec.OrderToken,
@@ -681,6 +690,11 @@ public sealed class ExternalMergeSort : IDisposable
                         _budget.Release(ref outDirLease);
                         mergeReader.DetachRunsWithoutRetiring();
                         return false;
+                    }
+                    long recBytes = payloadBuffer.Count - recStart;
+                    if (recBytes > _maxObservedFrameBytes)
+                    {
+                        _maxObservedFrameBytes = recBytes;
                     }
                     writtenCount++;
                 }
@@ -756,18 +770,27 @@ public sealed class ExternalMergeSort : IDisposable
     private bool ComputeMergeFanIn(bool needsOutputRun, out int fanIn, out SqlFailure? failure)
     {
         failure = null;
-        // Real per-input reservation: reader staging + frontier heap entry + active decoded record.
-        long fixedOverhead = OutputMergeStagingBytes + (needsOutputRun ? RunDirectoryEntryBytes : 0L);
+        // Real per-input reservation: base header buffer per open RunCursor plus transient growth for one active frame.
+        long transientExtra = Math.Max(0L, _maxObservedFrameBytes - PerInputMergeBytes);
+        long fixedOverhead = OutputMergeStagingBytes + (needsOutputRun ? RunDirectoryEntryBytes : 0L) + transientExtra;
 
         long available = _budget.OrdinaryRemainingBytes;
         if (available < fixedOverhead + (2L * PerInputMergeBytes))
         {
-            fanIn = 0;
-            failure = SqlFailure.ResourceExceeded(
-                SqlPhase.Open,
-                "Resource.TwoWayMergeCannotFit",
-                $"2-way merge cannot fit in remaining execution budget ({available} bytes remaining, requires {fixedOverhead + (2L * PerInputMergeBytes)})");
-            return false;
+            // When transient frame headroom exceeds a tiny stress budget, still check whether base 2-way merge fits;
+            // RunCursor.TryAdvance enforces the exact per-frame TryResize against SqlExecutionBudget.
+            long baseOverhead = OutputMergeStagingBytes + (needsOutputRun ? RunDirectoryEntryBytes : 0L);
+            if (available < baseOverhead + (2L * PerInputMergeBytes))
+            {
+                fanIn = 0;
+                failure = SqlFailure.ResourceExceeded(
+                    SqlPhase.Open,
+                    "Resource.TwoWayMergeCannotFit",
+                    $"2-way merge cannot fit in remaining execution budget ({available} bytes remaining, requires {baseOverhead + (2L * PerInputMergeBytes)})");
+                return false;
+            }
+            fanIn = 2;
+            return true;
         }
 
         long maxByBudget = (available - fixedOverhead) / PerInputMergeBytes;
@@ -1338,7 +1361,7 @@ public sealed class SortMergeCursor : IDisposable
             _payloadEnd = payloadEnd;
             _expectedPayloadCrc = expectedPayloadCrc;
             _fileOffset = payloadStart;
-            _frameBuffer = new byte[Math.Max(256, TempRecordCodec.HeaderBytes)];
+            _frameBuffer = new byte[Math.Max((int)ExternalMergeSort.PerInputMergeBytes, TempRecordCodec.HeaderBytes)];
             _bufferLease = bufferLease;
         }
 
@@ -1484,66 +1507,86 @@ public sealed class SortMergeCursor : IDisposable
                 return false;
             }
 
+            byte[] readBuf = _frameBuffer;
+            bool grewLease = false;
             if ((int)totalLength > _frameBuffer.Length)
             {
-                byte[] newBuf = new byte[(int)totalLength];
-                _frameBuffer.AsSpan(0, TempRecordCodec.HeaderBytes).CopyTo(newBuf);
-                _frameBuffer = newBuf;
-            }
-
-            int bodyBytes = (int)totalLength - TempRecordCodec.HeaderBytes;
-            if (bodyBytes > 0 && !TempStoreIo.TryReadExact(
-                    _store,
-                    _manifest.FileOwner,
-                    checked(_fileOffset + TempRecordCodec.HeaderBytes),
-                    _frameBuffer.AsMemory(TempRecordCodec.HeaderBytes, bodyBytes),
-                    _cancellation,
-                    out failure))
-            {
-                return false;
-            }
-
-            ReadOnlySpan<byte> frame = _frameBuffer.AsSpan(0, (int)totalLength);
-            _runningCrc = TempCrc32.Update(_runningCrc, frame);
-
-            if (!TempRecordCodec.TryDecode(
-                    frame,
-                    out TempRecordHeader recHdr,
-                    out NativeVariant[] allCells,
-                    out int consumed,
-                    out failure,
-                    expectedKeyDescriptorId: _keyDescriptorId,
-                    expectedCellCount: _keyCount + _payloadCount,
-                    context: _codecContext))
-            {
-                return false;
-            }
-            if (consumed != (int)totalLength)
-            {
-                // I-02 / II-11 §18 (BUG-CRB-015): release decoded owned cells before failing on frame mismatch.
-                for (int i = 0; i < allCells.Length; i++)
+                if (!_budget.TryResize(ref _bufferLease, (long)totalLength))
                 {
-                    SelectValues.Clear(ref allCells[i]);
+                    failure = SqlFailure.ResourceExceeded(
+                        SqlPhase.Open,
+                        "Resource.SortMergeFrameBudget",
+                        $"sort merge frame buffer ({totalLength} bytes) exceeds ordinary execution budget");
+                    return false;
                 }
-                failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.FrameLengthMismatch", $"decoded {consumed} bytes, expected {totalLength}");
-                return false;
+                grewLease = true;
+                readBuf = new byte[(int)totalLength];
+                _frameBuffer.AsSpan(0, TempRecordCodec.HeaderBytes).CopyTo(readBuf);
             }
 
-            _fileOffset = checked(_fileOffset + totalLength);
-            _recordsRead++;
-            var keys = new NativeVariant[_keyCount];
-            var payload = new NativeVariant[_payloadCount];
-            Array.Copy(allCells, 0, keys, 0, _keyCount);
-            Array.Copy(allCells, _keyCount, payload, 0, _payloadCount);
-            _current = new SortSpillRecord
+            try
             {
-                KeyCells = keys,
-                PayloadCells = payload,
-                OrderToken = recHdr.OrderToken,
-                ProvenanceHandle = recHdr.ProvenanceHandle,
-            };
-            _hasCurrent = true;
-            return true;
+                int bodyBytes = (int)totalLength - TempRecordCodec.HeaderBytes;
+                if (bodyBytes > 0 && !TempStoreIo.TryReadExact(
+                        _store,
+                        _manifest.FileOwner,
+                        checked(_fileOffset + TempRecordCodec.HeaderBytes),
+                        readBuf.AsMemory(TempRecordCodec.HeaderBytes, bodyBytes),
+                        _cancellation,
+                        out failure))
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> frame = readBuf.AsSpan(0, (int)totalLength);
+                _runningCrc = TempCrc32.Update(_runningCrc, frame);
+
+                if (!TempRecordCodec.TryDecode(
+                        frame,
+                        out TempRecordHeader recHdr,
+                        out NativeVariant[] allCells,
+                        out int consumed,
+                        out failure,
+                        expectedKeyDescriptorId: _keyDescriptorId,
+                        expectedCellCount: _keyCount + _payloadCount,
+                        context: _codecContext))
+                {
+                    return false;
+                }
+                if (consumed != (int)totalLength)
+                {
+                    // I-02 / II-11 §18 (BUG-CRB-015): release decoded owned cells before failing on frame mismatch.
+                    for (int i = 0; i < allCells.Length; i++)
+                    {
+                        SelectValues.Clear(ref allCells[i]);
+                    }
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.FrameLengthMismatch", $"decoded {consumed} bytes, expected {totalLength}");
+                    return false;
+                }
+
+                _fileOffset = checked(_fileOffset + totalLength);
+                _recordsRead++;
+                var keys = new NativeVariant[_keyCount];
+                var payload = new NativeVariant[_payloadCount];
+                Array.Copy(allCells, 0, keys, 0, _keyCount);
+                Array.Copy(allCells, _keyCount, payload, 0, _payloadCount);
+                _current = new SortSpillRecord
+                {
+                    KeyCells = keys,
+                    PayloadCells = payload,
+                    OrderToken = recHdr.OrderToken,
+                    ProvenanceHandle = recHdr.ProvenanceHandle,
+                };
+                _hasCurrent = true;
+                return true;
+            }
+            finally
+            {
+                if (grewLease)
+                {
+                    _ = _budget.TryResize(ref _bufferLease, _frameBuffer.Length);
+                }
+            }
         }
 
         public void Dispose()
