@@ -841,7 +841,6 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
 
             // evidence/r-wire/ado-getrows-tags #133-#140: client-cursor FDec (precision 38/scale 0) succeeds and
             // shifts 96-bit payloads left by 32 bits (1304 -> 79228162514264337589248983040, 1306 -> 0, 1309 -> 30064771072).
-            // Server-cursor non-Lo32 precision-38 Decimal stays refused by name (NotModelled.AdoPrecision38Decimal).
             nint sqlDecRs = New(OwnRecordset);
             Assert.Null(Put(sqlDecRs, "CursorLocation", 3).Failure);
             Assert.Null(Call(sqlDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID BETWEEN 1300 AND 1399 ORDER BY ID", new Dispatch(wCn), 3, 1, 1).Failure);
@@ -855,11 +854,15 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             Assert.Null(Call(sqlDecRs, "Close").Failure);
             Release(sqlDecRs);
 
+            // evidence/r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 204-205, 207 / 115-116, 118):
+            // server-cursor 96-bit Precision-38 Scale-0 Decimal succeeds, keeping High32 and shifting Lo32 into Mid32
+            // (row 1304 = 2^96-1 -> 79228162514264337589248983040).
             nint srvDecRs = New(OwnRecordset);
             Assert.Null(Put(srvDecRs, "CursorLocation", 2).Failure);
-            Outcome srvOpen = Call(srvDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID = 1304", new Dispatch(wCn), 3, 1, 1);
-            Assert.Equal(HResults.E_NOTIMPL, srvOpen.Failure!.Value.Scode);
-            Assert.Contains("NotModelled.AdoPrecision38Decimal", srvOpen.Failure!.Value.Description);
+            Assert.Null(Call(srvDecRs, "Open", "SELECT ID, FDec FROM W WHERE ID = 1304", new Dispatch(wCn), 3, 1, 1).Failure);
+            object[,] srvDecGrid = (object[,])Call(srvDecRs, "GetRows", -1).Value!;
+            Assert.Equal(79228162514264337589248983040m, (decimal)srvDecGrid[1, 0]!);
+            Assert.Null(Call(srvDecRs, "Close").Failure);
             Release(srvDecRs);
         }
         finally

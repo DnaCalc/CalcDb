@@ -515,13 +515,16 @@ internal static unsafe class AdoFieldValues
                 bool negative = d.Negative && (outHi32 != 0 || outLow64 != 0);
                 return OwnedVariant.FromDecimal(new DecimalValue(0, negative, outHi32, outLow64));
             }
-            if (!isClientCursor && d.High32 == 0 && (d.Low64 >> 32) == 0)
+            if (!isClientCursor && (d.Magnitude >> 96) == UInt128.Zero)
             {
-                return OwnedVariant.FromDecimal(new DecimalValue(0, d.Negative, 0, (d.Low64 & 0xFFFF_FFFFUL) << 32));
+                // evidence/r-dec-read/{accdb,mdb}-daofield-{dao-put,sql-literal} (calls 204-205, 207 / 115-116, 118):
+                // server cursor Precision-38 Scale-0 Decimal preserves High32 and negative sign (including -0), shifts
+                // Lo32 into Mid32, and zeroes Lo32 (dropping Mid32).
+                return OwnedVariant.FromDecimal(new DecimalValue(0, d.Negative, d.High32, (d.Low64 & 0xFFFF_FFFFUL) << 32));
             }
             refusal = Failure.NotModelled(
                 "NotModelled.AdoPrecision38Decimal",
-                $"ADO Field.Value of Precision-38 Decimal with High32={d.High32} Mid32={d.Low64 >> 32} (server cursor non-Lo32 and >96-bit magnitudes are not recorded)");
+                $"ADO Field.Value of Precision-38 Decimal exceeding 96 bits (Magnitude={d.Magnitude}) is not recorded");
             return null;
         }
         if (desc.IsBaseTableColumn && desc.BaseColumn is { CalculatedResultType: null, NumericPrecision: > 28 })

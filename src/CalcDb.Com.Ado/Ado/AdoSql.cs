@@ -430,6 +430,29 @@ internal static class AdoSqlErrors
         AdoObject.ProviderFailure(AdoObject.HResultErrorsOccurred, AdoObject.MultipleStepDescription, iid),
         new AdoErrorEntry(AdoObject.HResultErrorsOccurred, AdoObject.ProviderSource, AdoObject.MultipleStepDescription, "", AdoObject.ProviderHelpContext, "", AdoObject.HResultErrorsOccurred));
 
+    /// <summary>ACE engine decimal precision overflow on ADO server-cursor Field.Value put (3761; r-dec-read/{accdb,mdb}-ado-put call 75).</summary>
+    public static MappedProviderError DecimalPrecisionTooSmall() => Make(
+        AdoObject.HResultErrorsOccurred,
+        "The decimal field's precision is too small to accept the numeric you attempted to add.",
+        5003761,
+        "3761",
+        null,
+        AdoObject.IidRowset);
+
+    /// <summary>Provider Unspecified error (0x80004005) on Field.Value put after a poisoned AddNew Numeric put was read back (r-dec-read/{accdb,mdb}-{ado-put,daofield-ado-put} calls 79/47+).</summary>
+    public static MappedProviderError UnspecifiedErrorOn(in Guid iid) => new(
+        AdoObject.ProviderFailure(AdoObject.HResultFail, "Unspecified error", iid),
+        new AdoErrorEntry(AdoObject.HResultFail, AdoObject.ProviderSource, "Unspecified error", "", AdoObject.ProviderHelpContext, "", AdoObject.HResultFail));
+
+    /// <summary>ACE engine Unspecified error (0x80004005 on IID_IRowset) on Field.Value get after a poisoned AddNew Numeric put was read back (r-dec-read/{accdb,mdb}-{ado-put,daofield-ado-put} calls 80/48+).</summary>
+    public static MappedProviderError AceUnspecifiedErrorOnRowset() => Make(
+        AdoObject.HResultFail,
+        "Unspecified error",
+        5000000,
+        null,
+        null,
+        AdoObject.IidRowset);
+
     /// <summary>Operation must use an updateable query (3073; r-str-ado-act/ado-execute-results #125-134, r-ado-1b/rs-readonly-mode-edit #117-126).</summary>
     public static MappedProviderError ReadOnlyAction() => Make(
         AdoObject.HResultFail,

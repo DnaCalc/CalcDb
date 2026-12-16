@@ -174,7 +174,8 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         string? gap = null,
         (int Number, string Text)? countDenied = null,
         string? itemGap = null,
-        (int Number, string Text)? denied = null)
+        (int Number, string Text)? denied = null,
+        Func<string, int?>? alternateNameLookup = null)
     {
         _names = names;
         _lookup = new CollectionNames(names, _normalizeComposed);
@@ -183,6 +184,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         CountDenied = countDenied;
         ItemGap = itemGap;
         Denied = denied;
+        AlternateNameLookup = alternateNameLookup;
         _held.Clear();
         if (preservedHeld is not null)
         {
@@ -269,6 +271,13 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     /// <summary>A named gap of Item alone, when Count answers (or fails as ACE does) and Item is not recorded.</summary>
     public string? ItemGap { get; set; }
 
+    /// <summary>
+    /// Optional fallback string-name lookup when <see cref="CollectionLookup.Find"/> does not match <see cref="_lookup"/>
+    /// (e.g. DAO <c>Parameters.Item("[p]")</c> matching the exact bracketed parameter name in addition to unbracketed <c>"p"</c>;
+    /// evidence/r-fix-expr-sql/parameters-values-set call 26).
+    /// </summary>
+    public Func<string, int?>? AlternateNameLookup { get; set; }
+
     public override bool Invalid => _database.Closed || (IsOwnerInvalid?.Invoke() ?? false);
 
     public DatabaseObject Database => _database;
@@ -354,6 +363,10 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         if (ordinal is null && NameEndsAtNul && index != 0 && Args.TypeOf(index) == Foundation.VarType.Bstr && Args.Text(index) is { } text && text.IndexOf('\0') is int nul and >= 0)
         {
             ordinal = _lookup.Find(text.AsSpan(0, nul));
+        }
+        if (ordinal is null && AlternateNameLookup is { } altLookup && index != 0 && Args.TypeOf(index) == Foundation.VarType.Bstr && Args.Text(index) is { } altText)
+        {
+            ordinal = altLookup(altText);
         }
         if (ordinal is not int i)
         {

@@ -404,6 +404,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
 
         List<string> newNames = new(newBound.Count);
+        List<string> exactNames = new(newBound.Count);
         List<Sql.QueryParameter> effectiveParams = new(newBound.Count);
         List<int> boundIndices = new(newBound.Count);
         Dictionary<int, DaoObject> preserved = [];
@@ -415,6 +416,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             {
                 int collectionOrdinal = newNames.Count;
                 newNames.Add(oldName);
+                exactNames.Add(newBound[newBoundIndex].Name);
                 effectiveParams.Add(param.ParameterInfo);
                 boundIndices.Add(newBoundIndex);
                 param.Rebind(newBoundIndex);
@@ -440,6 +442,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             {
                 string paramName = Unbracketed(newBound[b].Name);
                 newNames.Add(paramName);
+                exactNames.Add(newBound[b].Name);
                 effectiveParams.Add(newBound[b]);
                 boundIndices.Add(b);
                 if (priorValuesByName.Remove(paramName, out (NativeVariant Value, int DaoType) carried))
@@ -456,13 +459,15 @@ internal sealed unsafe class QueryDefObject : DaoObject
         ReleasePriorValues(priorValuesByName);
 
         SqlFailure? declarations = _plan?.ParametersFailure ?? _action?.ParametersFailure;
+        var exactParamNames = new CollectionNames(exactNames);
         _parameters.Rebind(
             newNames,
             (c, i) => new ParameterObject(c, this, effectiveParams[i], boundIndices[i]),
             preservedHeld: preserved,
             gap: declarations is { IsNotModelled: true } open ? $"{open.NotModelled}: {open.Message}" : null,
             countDenied: declarations is { IsNotModelled: false } ace ? (ace.Number, ace.Message) : null,
-            itemGap: declarations is { IsNotModelled: false } ? "Parameters.Item of a statement declaring one name with two types (Count fails 3060; Item is not recorded)" : null);
+            itemGap: declarations is { IsNotModelled: false } ? "Parameters.Item of a statement declaring one name with two types (Count fails 3060; Item is not recorded)" : null,
+            alternateNameLookup: name => exactParamNames.Find(name));
     }
 
     private static void InvalidatePriorParameters(
@@ -1107,6 +1112,30 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     internal IReadOnlyList<ResultColumn>? PreOpenFieldColumns => _preOpenFieldColumns;
 
+    /// <summary>
+    /// Re-bind cached QueryDef.Fields metadata after an explicit <c>QueryDef.Fields.Refresh()</c>
+    /// (evidence/r-fix-expr-sql/parameter-lifecycle-no-requery-argument calls 98-100: after <c>ALTER TABLE One ADD COLUMN X LONG</c>,
+    /// <c>q.Fields.Refresh()</c> updates <c>Count</c> from 1 to 2).
+    /// </summary>
+    internal void RefreshFieldsSnapshot()
+    {
+        _preOpenFieldColumns = null;
+        _preOpenDataUpdatable = null;
+        if (!Opened && Plan() is { IsCrosstab: false, Parameters.Count: 0 } plan)
+        {
+            _preOpenFieldColumns = [.. plan.Columns];
+            if (plan.Sources.Count == 1)
+            {
+                var flags = new bool[plan.Columns.Count];
+                for (int i = 0; i < flags.Length; i++)
+                {
+                    flags[i] = plan.TryColumnDataUpdatable(i, ResultKind.Dynaset, out _) == true;
+                }
+                _preOpenDataUpdatable = flags;
+            }
+        }
+    }
+
     internal bool PreOpenColumnDataUpdatable(int ordinal) =>
         _preOpenDataUpdatable is { } flags && (uint)ordinal < (uint)flags.Length && flags[ordinal];
 
@@ -1367,11 +1396,15 @@ internal sealed unsafe class QueryDefObject : DaoObject
             };
         }
         SqlFailure? declarations = _plan?.ParametersFailure ?? _action?.ParametersFailure;
+        var exactParamNames = new CollectionNames([.. parameters.Select(p => p.Name)]);
         _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [.. parameters.Select(p => Unbracketed(p.Name))],
             (c, i) => new ParameterObject(c, this, parameters[i], i))
         {
             ClosedSource = "DAO.QueryDef", // 3420 after Close from the owner (r-dao-1-err-1/life-database-workspace-close)
             IsOwnerInvalid = () => Invalid,
+            // evidence/r-fix-expr-sql/parameters-values-set call 26 & d131660665.a1 calls 72-74:
+            // implicit bracketed parameter "[p]" resolves both by "[p]" and by unbracketed "p".
+            AlternateNameLookup = name => exactParamNames.Find(name),
             Gap = declarations is { IsNotModelled: true } open ? $"{open.NotModelled}: {open.Message}" : null,
             CountDenied = declarations is { IsNotModelled: false } ace ? (ace.Number, ace.Message) : null,
             ItemGap = declarations is { IsNotModelled: false } ? "Parameters.Item of a statement declaring one name with two types (Count fails 3060; Item is not recorded)" : null,
@@ -1694,7 +1727,7 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         .Get("Count", (self, args) => Live(self, f => Int16(f.ColumnCount)))
         .Get("Item", (self, args) => { nint index = args[0]; return Live(self, f => f.Item(index)); })
         .Method("Delete", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable))) // r-dao-1b/coll-append-delete-unsupported call 38
-        .Method("Refresh", (self, args) => Live(self, f => CallResult.Nothing));
+        .Method("Refresh", (self, args) => Live(self, f => f.Refresh()));
 
     private IReadOnlyList<ResultColumn>? _namesFor;
     private IReadOnlyList<QueryDefObject.UnresolvedQueryColumn>? _unresolvedNamesFor;
@@ -1748,6 +1781,18 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
     {
         var f = (QueryFieldsObject)self;
         return Live(f, op, f.Query);
+    }
+
+    private CallResult Refresh()
+    {
+        Query.RefreshFieldsSnapshot();
+        _heldGeneration = Query.SqlGeneration;
+        _heldSchemaGeneration = Query.Database.SqlSchemaGeneration;
+        _namesFor = null;
+        _unresolvedNamesFor = null;
+        _names = null;
+        _held.Clear();
+        return CallResult.Nothing;
     }
 
     private void SyncSchemaAndRefreshHeld()

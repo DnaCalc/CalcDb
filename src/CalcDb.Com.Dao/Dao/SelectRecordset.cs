@@ -230,8 +230,48 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
     private int _childRowToken;
     private int _childBookmarkEpoch;
+    private bool _hadComplexChildMutationInEdit;
+    private List<Action>? _complexChildUndoActions;
     internal int ChildRowToken => _childRowToken;
     internal int ChildBookmarkEpoch => _childBookmarkEpoch;
+
+    internal void OnComplexChildMutationInParentEdit(Action? undoAction)
+    {
+        _hadComplexChildMutationInEdit = true;
+        if (undoAction is not null)
+        {
+            (_complexChildUndoActions ??= []).Add(undoAction);
+        }
+    }
+
+    private bool CommitComplexChildMutationOnParentUpdate()
+    {
+        _complexChildUndoActions?.Clear();
+        if (_hadComplexChildMutationInEdit)
+        {
+            _hadComplexChildMutationInEdit = false;
+            if (_openLevels.Length == 0 && Database.Workspace.Transactions.Depth > 0)
+            {
+                Database.Workspace.AbortTransactionsForComplexParentUpdate(_selectFamily?.Root ?? this);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void RollbackComplexChildMutationsIfAny()
+    {
+        _hadComplexChildMutationInEdit = false;
+        if (_complexChildUndoActions is { Count: > 0 } actions)
+        {
+            Action[] copy = [.. actions];
+            actions.Clear();
+            for (int i = copy.Length - 1; i >= 0; i--)
+            {
+                copy[i]();
+            }
+        }
+    }
     private readonly int _options;
     private readonly JoinKeys? _joinKeys;
     private readonly bool _isUpdatableJoin;
@@ -683,6 +723,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _frame?.Discard();
             _pendingEditSurvivedCommit = false;
+            _hadComplexChildMutationInEdit = false;
+            _complexChildUndoActions?.Clear();
         }
         // W-08 / R-TXN-1 (evidence/r-def-cat-txn/txn-close-original-recordset-while-clone-holds-level 376ee07e15.a1
         // calls 11-14, 18-19, 31-32): discard appended keyset slots inserted inside the rolled-back level so a
@@ -4641,6 +4683,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (invalidateChild)
         {
+            RollbackComplexChildMutationsIfAny();
             _childRowToken++;
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
@@ -5240,6 +5283,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
+            _hadComplexChildMutationInEdit = false;
+            _complexChildUndoActions?.Clear();
             ClearChunkAppends();
         }
         return editRes;
@@ -5324,6 +5369,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
+            _hadComplexChildMutationInEdit = false;
+            _complexChildUndoActions?.Clear();
             ClearChunkAppends();
         }
         return addResult;
@@ -5899,58 +5946,62 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
-            if (mode == EditMode.AddNew && _appendOnly)
+            bool abortedTransactions = CommitComplexChildMutationOnParentUpdate();
+            if (!abortedTransactions)
             {
-                if (outcome.Change?.Inserted is { } insertedRow)
+                if (mode == EditMode.AddNew && _appendOnly)
                 {
-                    _appendOnlyRows!.Add(insertedRow);
+                    if (outcome.Change?.Inserted is { } insertedRow)
+                    {
+                        _appendOnlyRows!.Add(insertedRow);
+                    }
+                    if (_appendOnlyIndex < 0)
+                    {
+                        _appendOnlyBof = false;
+                        _appendOnlyEof = true;
+                    }
                 }
-                if (_appendOnlyIndex < 0)
+                else if (mode == EditMode.AddNew && _isSingleTableRowSelect && outcome.Change?.Inserted is { } addedRow)
                 {
-                    _appendOnlyBof = false;
-                    _appendOnlyEof = true;
-                }
-            }
-            else if (mode == EditMode.AddNew && _isSingleTableRowSelect && outcome.Change?.Inserted is { } addedRow)
-            {
-                // Populate full cursor count so LastModified bookmark matches ACE's appended keyset ordinal
-                // (select-dynaset-edit-accdb, -mdb call 96: 03020000), while keeping the current position unchanged.
-                if (PopulateCursorCountPreservingPosition() is { } popFail)
-                {
-                    return popFail;
-                }
-                ExplicitFrame? addedFrame = Database.Workspace.Transactions.Depth > 0 ? Database.Workspace.Transactions.Frames[^1] : null;
-                int slotIndex = _keyset.AppendInserted(addedRow, addedInFrame: addedFrame);
-                _emptyAllDeleted = false;
-                _selectBeforeAndAfter = false;
-                int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;
-                _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, appendedOrdinal);
-            }
-            else if (mode == EditMode.Edit && _isSingleTableRowSelect && _selectOrdinal >= 0)
-            {
-                _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, _selectOrdinal);
-                if (Database.Workspace.Transactions.Depth == 1)
-                {
-                    _editedInFrame = Database.Workspace.Transactions.Frames[0];
-                }
-                if (_pendingEditSurvivedCommit && Database.Workspace.Transactions.Depth == 0)
-                {
-                    // r-txn-1b/rs-pending-edit-across-commit (#22, #30): Update after a pending Edit survived
-                    // CommitTrans publishes at depth 0 and leaves the keyset fully populated (RecordCount = 8).
-                    _pendingEditSurvivedCommit = false;
+                    // Populate full cursor count so LastModified bookmark matches ACE's appended keyset ordinal
+                    // (select-dynaset-edit-accdb, -mdb call 96: 03020000), while keeping the current position unchanged.
                     if (PopulateCursorCountPreservingPosition() is { } popFail)
                     {
                         return popFail;
                     }
+                    ExplicitFrame? addedFrame = Database.Workspace.Transactions.Depth > 0 ? Database.Workspace.Transactions.Frames[^1] : null;
+                    int slotIndex = _keyset.AppendInserted(addedRow, addedInFrame: addedFrame);
+                    _emptyAllDeleted = false;
+                    _selectBeforeAndAfter = false;
+                    int appendedOrdinal = (int)Cursor.RecordCount + slotIndex;
+                    _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, appendedOrdinal);
                 }
-            }
-            if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
-            {
-                Database.Engine.Changes.MarkPublished([change]);
-            }
-            if (mode == EditMode.AddNew)
-            {
-                Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
+                else if (mode == EditMode.Edit && _isSingleTableRowSelect && _selectOrdinal >= 0)
+                {
+                    _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, _selectOrdinal);
+                    if (Database.Workspace.Transactions.Depth == 1)
+                    {
+                        _editedInFrame = Database.Workspace.Transactions.Frames[0];
+                    }
+                    if (_pendingEditSurvivedCommit && Database.Workspace.Transactions.Depth == 0)
+                    {
+                        // r-txn-1b/rs-pending-edit-across-commit (#22, #30): Update after a pending Edit survived
+                        // CommitTrans publishes at depth 0 and leaves the keyset fully populated (RecordCount = 8).
+                        _pendingEditSurvivedCommit = false;
+                        if (PopulateCursorCountPreservingPosition() is { } popFail)
+                        {
+                            return popFail;
+                        }
+                    }
+                }
+                if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
+                {
+                    Database.Engine.Changes.MarkPublished([change]);
+                }
+                if (mode == EditMode.AddNew)
+                {
+                    Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
+                }
             }
             _editReader?.Position(null);
             if (((IExpressionRow)Cursor).Source(0) is RowReader sourceReader)
@@ -6052,6 +6103,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(frame.CancelUpdate());
         if (result.Failure is null)
         {
+            RollbackComplexChildMutationsIfAny();
             _pendingEditSurvivedCommit = false;
             _editReader?.Position(null);
             _childRowToken++;
@@ -6210,6 +6262,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult Close()
     {
+        RollbackComplexChildMutationsIfAny();
         int depth = Database.Workspace.Transactions.Depth, openDepth = _openLevels.Length;
         if (depth > openDepth)
         {
@@ -6235,6 +6288,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (!Closed)
         {
+            RollbackComplexChildMutationsIfAny();
             _frame?.Dispose();
             _frame = null;
             ClearChunkAppends();
@@ -7786,7 +7840,9 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     && !(recordset.RecordsetType == 2 && recordset.IsKnownNonUpdatable)
                     && recordset.RecordsetType != 4,
                 recordset.ChildBookmarkEpoch,
-                out _);
+                out _,
+                parentRecordset: recordset,
+                onChildMutationInParentEdit: recordset.OnComplexChildMutationInParentEdit);
         }
         if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc }
             && recordset.FrameForSourceIfEditing(sc.SourceIndex) is { } frame)

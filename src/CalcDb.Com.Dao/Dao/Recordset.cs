@@ -338,13 +338,54 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private ulong _seeChangesSerial;
     private int _childRowToken;
     private int _childBookmarkEpoch;
+    private bool _hadComplexChildMutationInEdit;
+    private List<Action>? _complexChildUndoActions;
     internal int ChildRowToken => _childRowToken;
     internal int ChildBookmarkEpoch => _childBookmarkEpoch;
+
+    internal void OnComplexChildMutationInParentEdit(Action? undoAction)
+    {
+        _hadComplexChildMutationInEdit = true;
+        if (undoAction is not null)
+        {
+            (_complexChildUndoActions ??= []).Add(undoAction);
+        }
+    }
+
+    private bool CommitComplexChildMutationOnParentUpdate()
+    {
+        _complexChildUndoActions?.Clear();
+        if (_hadComplexChildMutationInEdit)
+        {
+            _hadComplexChildMutationInEdit = false;
+            if (_openLevels.Length == 0 && Database.Workspace.Transactions.Depth > 0)
+            {
+                Database.Workspace.AbortTransactionsForComplexParentUpdate(_family.Root);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void RollbackComplexChildMutationsIfAny()
+    {
+        _hadComplexChildMutationInEdit = false;
+        if (_complexChildUndoActions is { Count: > 0 } actions)
+        {
+            Action[] copy = [.. actions];
+            actions.Clear();
+            for (int i = copy.Length - 1; i >= 0; i--)
+            {
+                copy[i]();
+            }
+        }
+    }
 
     private void CaptureSeeChangesRow(bool invalidateChild = true)
     {
         if (invalidateChild)
         {
+            RollbackComplexChildMutationsIfAny();
             _childRowToken++;
         }
         if (RecordsetType != 2 || !RecordsetOptions.HasSeeChanges(_options) || Closed || Cursor.Bof || Cursor.Eof
@@ -1640,6 +1681,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (editResult.Failure is null)
         {
             _readsNullAfterAddNewMoveZero = false;
+            _hadComplexChildMutationInEdit = false;
+            _complexChildUndoActions?.Clear();
             ClearChunkAppends();
         }
         return editResult;
@@ -1669,6 +1712,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (addResult.Failure is null)
         {
             _readsNullAfterAddNewMoveZero = false;
+            _hadComplexChildMutationInEdit = false;
+            _complexChildUndoActions?.Clear();
             _noCurrentAfterDeletedBookmark = false;
             ClearChunkAppends();
         }
@@ -1702,47 +1747,51 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
+            bool abortedTransactions = CommitComplexChildMutationOnParentUpdate();
             _readsNullAfterAddNewMoveZero = false;
-            if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
+            if (!abortedTransactions)
             {
-                Database.Engine.Changes.MarkPublished([change]);
-            }
-            else if (Database.Workspace.Transactions.Depth > 0)
-            {
-                ExplicitFrame outermostFrame = Database.Workspace.Transactions.Frames[0];
+                if (outcome.Change is { } change && Database.Workspace.Transactions.Depth == 0)
+                {
+                    Database.Engine.Changes.MarkPublished([change]);
+                }
+                else if (Database.Workspace.Transactions.Depth > 0)
+                {
+                    ExplicitFrame outermostFrame = Database.Workspace.Transactions.Frames[0];
+                    if (mode == EditMode.AddNew)
+                    {
+                        _family.AddedInFrame = outermostFrame;
+                    }
+                    else if (mode == EditMode.Edit)
+                    {
+                        if (!ReferenceEquals(_family.EditedInFrame, outermostFrame))
+                        {
+                            _family.ResetEditTracking(outermostFrame);
+                        }
+                        _family.EditCountInFrame++;
+                        if (Database.Workspace.Transactions.Depth > 1)
+                        {
+                            _family.EditedAtInnerLevel = true;
+                            (_family.EditedInnerFrames ??= []).Add(Database.Workspace.Transactions.Frames[^1]);
+                        }
+                        if (_family.EditCountInFrame == 1)
+                        {
+                            _family.EditorInFrame = this;
+                            _family.EditedFirstRowOnly = Cursor is PopulationCursor editPop
+                                && editPop.PositionTag == PositionTag.At
+                                && editPop.Ordinal == 0;
+                        }
+                        else
+                        {
+                            _family.EditedFirstRowOnly = false;
+                        }
+                    }
+                }
+                Modified(mode, outcome);
                 if (mode == EditMode.AddNew)
                 {
-                    _family.AddedInFrame = outermostFrame;
+                    Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
                 }
-                else if (mode == EditMode.Edit)
-                {
-                    if (!ReferenceEquals(_family.EditedInFrame, outermostFrame))
-                    {
-                        _family.ResetEditTracking(outermostFrame);
-                    }
-                    _family.EditCountInFrame++;
-                    if (Database.Workspace.Transactions.Depth > 1)
-                    {
-                        _family.EditedAtInnerLevel = true;
-                        (_family.EditedInnerFrames ??= []).Add(Database.Workspace.Transactions.Frames[^1]);
-                    }
-                    if (_family.EditCountInFrame == 1)
-                    {
-                        _family.EditorInFrame = this;
-                        _family.EditedFirstRowOnly = Cursor is PopulationCursor editPop
-                            && editPop.PositionTag == PositionTag.At
-                            && editPop.Ordinal == 0;
-                    }
-                    else
-                    {
-                        _family.EditedFirstRowOnly = false;
-                    }
-                }
-            }
-            Modified(mode, outcome);
-            if (mode == EditMode.AddNew)
-            {
-                Database.RecordInsertedIdentity(frame, outcome, _explicitAutoNumberInAddNew);
             }
             CaptureSeeChangesRow(invalidateChild: true);
             ClearChunkAppends();
@@ -1925,6 +1974,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (Closed || _afterRollback is RecordsetAfterRollback.Invalid or RecordsetAfterRollback.NotRecorded)
         {
             return;
+        }
+        if (outermost)
+        {
+            _hadComplexChildMutationInEdit = false;
+            _complexChildUndoActions?.Clear();
         }
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
@@ -2244,6 +2298,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (r.Failure is null)
         {
+            RollbackComplexChildMutationsIfAny();
             _childRowToken++;
             ClearChunkAppends();
         }
@@ -2893,6 +2948,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult Close()
     {
+        RollbackComplexChildMutationsIfAny();
         int depth = Database.Workspace.Transactions.Depth, openDepth = _openLevels.Length;
         if (depth > openDepth)
         {
@@ -2932,6 +2988,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (!Closed)
         {
+            RollbackComplexChildMutationsIfAny();
             _staleEditModeAfterCloneCloseAbort = false;
             _readsNullAfterAddNewMoveZero = false;
             _frame?.Dispose();
@@ -3453,7 +3510,9 @@ internal sealed unsafe class FieldObject : DaoObject
                 () => !recordset.Closed && recordset.Updatable,
                 () => !recordset.Closed && recordset.Updatable && recordset.FrameIfMade is { Mode: not EditMode.None },
                 recordset.ChildBookmarkEpoch,
-                out _);
+                out _,
+                parentRecordset: recordset,
+                onChildMutationInParentEdit: recordset.OnComplexChildMutationInParentEdit);
         }
         if (recordset.FrameIfMade is { Mode: not EditMode.None } frame)
         {

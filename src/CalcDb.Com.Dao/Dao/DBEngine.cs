@@ -1669,6 +1669,42 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     }
 
     /// <summary>
+    /// Abort all active Workspace transaction levels when a pre-transaction parent recordset (<c>_openLevels.Length == 0</c>)
+    /// calls <c>Update()</c> after a complex child edit inside an active transaction
+    /// (<c>evidence/r-cplx-rebuild/edit-workspace-transactions</c> calls 20-31, 67-71;
+    /// <c>evidence/r-fix-cat-txn/edit-workspace-transactions-with-parent-update</c> calls 21-31).
+    /// Leaves <paramref name="survivingParent"/> live and open while dropping the transaction levels so subsequent
+    /// <c>Rollback</c>/<c>CommitTrans</c> fails DAO 3034 and the child edit is not persisted.
+    /// </summary>
+    internal void AbortTransactionsForComplexParentUpdate(IDatabaseRecordset survivingParent)
+    {
+        IDatabaseRecordset? previous = _skipRollbackFor;
+        _skipRollbackFor = survivingParent;
+        try
+        {
+            while (Transactions.Depth > 0)
+            {
+                ExplicitFrame level = Transactions.Frames[^1];
+                ResolutionOutcome outcome = Transactions.Rollback();
+                if (!outcome.Succeeded)
+                {
+                    break;
+                }
+                _frameBeginSeq.Remove(level);
+                foreach (DatabaseObject d in _databases.ToArray())
+                {
+                    d.RolledBack(level, outermost: level.Level == 1);
+                }
+            }
+        }
+        finally
+        {
+            _skipRollbackFor = previous;
+            SettleClosedTransactionSessions();
+        }
+    }
+
+    /// <summary>
     /// OpenDatabase(Name, Options, ReadOnly, Connect): the shared operation of DBEngine and Workspace (source
     /// DAO.Workspace). ReadOnly counts only when Options is given (R-ORACLE-1 OR-WIRE: with Options Missing every
     /// ReadOnly form opens updatable).

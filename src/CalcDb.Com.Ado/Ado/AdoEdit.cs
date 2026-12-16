@@ -42,8 +42,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private bool _failedAddPut;
     private int _failedAddPutOrdinal = -1;
     private bool _failedAddPutRead;
+    private bool _failedAddPutIsNumeric;
 
     internal bool IsFailedAddPutUnconsumed => _failedAddPut && !_failedAddPutRead;
+    internal bool IsFailedAddPutNumericRead => _failedAddPut && _failedAddPutRead && _failedAddPutIsNumeric;
     private bool _failedDelete;
     private bool _hasPendingDateTime2BstrPut;
     private bool _hasKeysetShapeMutated;
@@ -383,11 +385,23 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             failure = AdoSqlErrors.SelfDeletedRow().ComFailure;
             return null;
         }
-        if (_failedAddPut && ordinal == _failedAddPutOrdinal && _frame is { Mode: EditMode.AddNew })
+        if (_failedAddPut && _frame is { Mode: EditMode.AddNew })
         {
-            // r-fix-wire-ado/ado-write-values-text-binary #381, #420, #491, #978: reading back a field whose ACE put failed inside AddNew returns VT_EMPTY.
-            _failedAddPutRead = true;
-            return OwnedVariant.Empty();
+            if (_failedAddPutRead && _failedAddPutIsNumeric)
+            {
+                // evidence/r-dec-read/{accdb,mdb}-{ado-put,daofield-ado-put} (calls 80/89/93/102/106, 48/57/61/...):
+                // reading any field after a poisoned Numeric AddNew put was read back fails ACE 0x80004005 on IID_IRowset.
+                failure = AdoSqlErrors.AceUnspecifiedErrorOnRowset().ComFailure;
+                return null;
+            }
+            if (ordinal == _failedAddPutOrdinal)
+            {
+                // r-fix-wire-ado/ado-write-values-text-binary #381, #420, #491, #978;
+                // evidence/r-dec-read/{accdb,mdb}-{ado-put,daofield-ado-put} (calls 76 / 44):
+                // reading back a field whose put poisoned AddNew returns VT_EMPTY.
+                _failedAddPutRead = true;
+                return OwnedVariant.Empty();
+            }
         }
         AdoFieldDescriptor desc = _columns[ordinal];
         if (desc.MetadataRefusal is { } metaRefusal)
@@ -500,6 +514,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             if (_failedAddPutRead)
             {
+                if (_failedAddPutIsNumeric)
+                {
+                    // evidence/r-dec-read/{accdb,mdb}-{ado-put,daofield-ado-put} (calls 79/85/88/92/98/101/105, 47/53/56/60/...):
+                    // writing any field after a poisoned Numeric AddNew put was read back fails Provider 0x80004005.
+                    providerError = AdoSqlErrors.UnspecifiedErrorOn(errorIid);
+                    return false;
+                }
                 refusal = Failure.NotModelled(
                     "NotModelled.AdoPoisonedAddPutAfterRead",
                     $"Field.Value put on '{col.Name}' after reading back a poisoned AddNew field has no retained ADO record");
@@ -589,6 +610,84 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 effective = *tempConverted!.Pointer;
             }
         }
+        else if (col.TypeCode == NativeTypes.Numeric
+            && col.NumericPrecision is > 0 and <= 28
+            && col.NumericScale <= col.NumericPrecision
+            && incoming.Type is VarType.Bstr or VarType.Currency)
+        {
+            // evidence/r-dec-read/{accdb,mdb}-ado-put (calls 23/27/36/40/49/53/62/66/75):
+            // ADO server-cursor Field.Value accepts VT_BSTR and VT_CY on DECIMAL(p, s) (p <= 28), coercing to
+            // VT_DECIMAL and failing ACE 3761 (0x80040E21, IID_IRowset) with AddNew poisoning on precision overflow.
+            NativeVariant copy = incoming;
+            tempConverted = OwnedVariant.ChangeType(&copy, VarType.Decimal, SessionLocale.Lcid, flags: 0, out _);
+            if (tempConverted is not null)
+            {
+                DecimalValue dv = tempConverted.AsDecimal();
+                UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+                byte scale = dv.Scale;
+                if (magnitude == 0)
+                {
+                    scale = col.NumericScale;
+                }
+                else
+                {
+                    while (scale > col.NumericScale && magnitude % 10 == 0)
+                    {
+                        magnitude /= 10;
+                        scale--;
+                    }
+                }
+                if (scale > col.NumericScale)
+                {
+                    tempConverted.Dispose();
+                    if (startedImplicitEdit)
+                    {
+                        _frame.Discard();
+                        DisposeOriginalSnapshot();
+                    }
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoNumericScale",
+                        $"Server cursor adNumeric(131) assignment with fractional scale {scale} exceeding column NumericScale {col.NumericScale} (Precision {col.NumericPrecision}) is not recorded");
+                    return false;
+                }
+                UInt128 limit = UInt128.One;
+                for (int i = 0; i < col.NumericPrecision; i++)
+                {
+                    limit *= 10;
+                }
+                UInt128 maxBeforeScale = (limit - UInt128.One) / 10;
+                bool overflow = false;
+                while (scale < col.NumericScale)
+                {
+                    if (magnitude > maxBeforeScale)
+                    {
+                        overflow = true;
+                        break;
+                    }
+                    magnitude *= 10;
+                    scale++;
+                }
+                if (overflow || magnitude >= limit)
+                {
+                    tempConverted.Dispose();
+                    if (startedImplicitEdit)
+                    {
+                        _frame.Discard();
+                        DisposeOriginalSnapshot();
+                    }
+                    providerError = AdoSqlErrors.DecimalPrecisionTooSmall();
+                    if (!startedImplicitEdit && _frame.Mode == EditMode.AddNew)
+                    {
+                        _failedAddPut = true;
+                        _failedAddPutOrdinal = ordinal;
+                        _failedAddPutRead = false;
+                        _failedAddPutIsNumeric = true;
+                    }
+                    return false;
+                }
+                effective = *tempConverted.Pointer;
+            }
+        }
         else if (col.TypeCode is NativeTypes.Binary or NativeTypes.Ole && incoming.Type == VarType.Bstr)
         {
             if (TryCoerceToBinaryVariant(col.TypeCode, in incoming, out tempConverted))
@@ -625,14 +724,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             {
                 refusal = AdoEditErrors.MapOpen(assignRes.Open, assignRes.Detail);
             }
-            // Finding #1 (r-oledb-odbc/update-errors #257-276; r-fix-wire-ado/ado-write-values-text-binary #490-493):
-            // An ACE engine put failure (e.g. 3163) inside AddNew poisons the pending add buffer so a subsequent Update()
-            // fails instead of inserting the row, whereas a Provider conversion error leaves the column Null and Update() succeeds.
-            if (!startedImplicitEdit && _frame.Mode == EditMode.AddNew && providerError is { ErrorEntry.Source: AdoObject.AceEngineSource })
+            // Finding #1 (r-oledb-odbc/update-errors #257-276; r-fix-wire-ado/ado-write-values-text-binary #490-493;
+            // evidence/r-dec-read/{accdb,mdb}-daofield-ado-put calls 43-115):
+            // An ACE engine put failure (e.g. 3163) or a Provider 0x80040E21 write failure on a Precision-38 Decimal
+            // column inside AddNew poisons the pending add buffer so reading back returns VT_EMPTY and Update() fails.
+            bool isNumericDraftAddPutFailure = col.TypeCode == NativeTypes.Numeric
+                && col.NumericPrecision == 38
+                && col.NumericScale == 0
+                && providerError is { ErrorEntry.Number: AdoObject.HResultErrorsOccurred };
+            if (!startedImplicitEdit && _frame.Mode == EditMode.AddNew
+                && (providerError is { ErrorEntry.Source: AdoObject.AceEngineSource } || isNumericDraftAddPutFailure))
             {
                 _failedAddPut = true;
                 _failedAddPutOrdinal = ordinal;
                 _failedAddPutRead = false;
+                _failedAddPutIsNumeric = isNumericDraftAddPutFailure;
             }
             return false;
         }
@@ -810,6 +916,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _failedAddPut = false;
         _failedAddPutOrdinal = -1;
         _failedAddPutRead = false;
+        _failedAddPutIsNumeric = false;
         _failedDelete = false;
         _hasPendingDateTime2BstrPut = false;
         _recordStatus = 0;
@@ -903,6 +1010,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _failedAddPut = false;
         _failedAddPutOrdinal = -1;
         _failedAddPutRead = false;
+        _failedAddPutIsNumeric = false;
         _failedDelete = false;
 
         if (wasAddNew)
@@ -944,6 +1052,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _failedAddPut = false;
         _failedAddPutOrdinal = -1;
         _failedAddPutRead = false;
+        _failedAddPutIsNumeric = false;
         _failedDelete = false;
         _hasPendingDateTime2BstrPut = false;
         _recordStatus = 0;
@@ -1028,6 +1137,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             _failedAddPut = false;
             _failedAddPutOrdinal = -1;
             _failedAddPutRead = false;
+            _failedAddPutIsNumeric = false;
             _failedDelete = false;
             if (!_deletedCurrent)
             {

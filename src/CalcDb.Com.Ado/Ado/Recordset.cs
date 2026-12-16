@@ -3155,6 +3155,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 ReportProviderError(addErr);
                 return CallResult.Fail(addErr.ComFailure);
             }
+            if (fieldMissing && ks is { IsFailedAddPutNumericRead: true })
+            {
+                // evidence/r-dec-read/{accdb,mdb}-{ado-put,daofield-ado-put} (calls 83/96, 51/64/...):
+                // calling AddNew() after reading back a poisoned AddNew field fails Provider 0x80040E21 on Recordset IID.
+                MappedProviderError addErr = AdoSqlErrors.MultipleStepOn(Decl.Iid);
+                ReportProviderError(addErr);
+                return CallResult.Fail(addErr.ComFailure);
+            }
             return NotImplemented($"Recordset.AddNew while EditMode={ks!.EditModeValue} (implicit Update on AddNew is not recorded)");
         }
 

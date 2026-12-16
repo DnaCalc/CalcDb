@@ -119,20 +119,25 @@ internal static class BuiltInProperties
 
     /// <summary>
     /// A TableDef field's 24 built-ins (r-dao-1b/field-properties-enumerated). Value, Precision and Scale take the
-    /// field's own DAO type as their property Type (Long field: 4, Text: 10, Memo: 12 in that record), a subtle ACE
-    /// rule kept here as <paramref name="fieldType"/>.
+    /// field's own DAO type as their property Type (Long field: 4, Text: 10, Memo: 12 in that record), except complex
+    /// fields (101..109) which report 18 (evidence/r-cplx-rebuild/{read-cx-attach,read-cx-mv-text,read-cx-types}
+    /// calls 18[*].15[0,22,23].1).
     /// </summary>
-    public static PropertySpec[] TableDefField(short fieldType) =>
-    [
-        PropertySpec.BuiltIn("Value", fieldType), PropertySpec.BuiltIn("Attributes", Long), PropertySpec.BuiltIn("CollatingOrder", Integer),
-        PropertySpec.BuiltIn("Type", Integer), PropertySpec.BuiltIn("Name", Memo), PropertySpec.BuiltIn("OrdinalPosition", Integer),
-        PropertySpec.BuiltIn("Size", Long), PropertySpec.BuiltIn("SourceField", Memo), PropertySpec.BuiltIn("SourceTable", Memo),
-        PropertySpec.BuiltIn("ValidateOnSet", Boolean), PropertySpec.BuiltIn("DataUpdatable", Boolean), PropertySpec.BuiltIn("ForeignName", Memo),
-        PropertySpec.BuiltIn("DefaultValue", Memo), PropertySpec.BuiltIn("ValidationRule", Memo), PropertySpec.BuiltIn("ValidationText", Memo),
-        PropertySpec.BuiltIn("Required", Boolean), PropertySpec.BuiltIn("AllowZeroLength", Boolean), PropertySpec.BuiltIn("AppendOnly", Boolean),
-        PropertySpec.BuiltIn("Expression", Memo), PropertySpec.BuiltIn("FieldSize", Long), PropertySpec.BuiltIn("OriginalValue", Long),
-        PropertySpec.BuiltIn("VisibleValue", Long), PropertySpec.BuiltIn("Precision", fieldType), PropertySpec.BuiltIn("Scale", fieldType),
-    ];
+    public static PropertySpec[] TableDefField(short fieldType)
+    {
+        short valueType = fieldType is >= 101 and <= 109 ? (short)18 : fieldType;
+        return
+        [
+            PropertySpec.BuiltIn("Value", valueType), PropertySpec.BuiltIn("Attributes", Long), PropertySpec.BuiltIn("CollatingOrder", Integer),
+            PropertySpec.BuiltIn("Type", Integer), PropertySpec.BuiltIn("Name", Memo), PropertySpec.BuiltIn("OrdinalPosition", Integer),
+            PropertySpec.BuiltIn("Size", Long), PropertySpec.BuiltIn("SourceField", Memo), PropertySpec.BuiltIn("SourceTable", Memo),
+            PropertySpec.BuiltIn("ValidateOnSet", Boolean), PropertySpec.BuiltIn("DataUpdatable", Boolean), PropertySpec.BuiltIn("ForeignName", Memo),
+            PropertySpec.BuiltIn("DefaultValue", Memo), PropertySpec.BuiltIn("ValidationRule", Memo), PropertySpec.BuiltIn("ValidationText", Memo),
+            PropertySpec.BuiltIn("Required", Boolean), PropertySpec.BuiltIn("AllowZeroLength", Boolean), PropertySpec.BuiltIn("AppendOnly", Boolean),
+            PropertySpec.BuiltIn("Expression", Memo), PropertySpec.BuiltIn("FieldSize", Long), PropertySpec.BuiltIn("OriginalValue", Long),
+            PropertySpec.BuiltIn("VisibleValue", Long), PropertySpec.BuiltIn("Precision", valueType), PropertySpec.BuiltIn("Scale", valueType),
+        ];
+    }
 
     /// <summary>A Recordset's 32 built-ins, the same list on table-type and dynaset (r-dao-1b/recordset-properties-table, -dynaset).</summary>
     public static readonly PropertySpec[] Recordset =

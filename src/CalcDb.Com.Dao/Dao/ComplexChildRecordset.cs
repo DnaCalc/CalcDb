@@ -34,6 +34,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Get("Bookmark", (self, args) => Live(self, r => r.GetBookmark()))
         .Put("Bookmark", (self, args) => { nint valueArg = args.Length > 0 ? args[^1] : 0; return Live(self, r => r.SetBookmark(valueArg)); })
         .Get("Fields", (self, args) => ((ComplexChildRecordsetObject)self).FieldsResult())
+        .Get("ParentRecordset", (self, args) => ((ComplexChildRecordsetObject)self).ParentRecordsetResult())
+        .Method("Clone", (self, args) => Live(self, r => r.Clone()))
         .Method("MoveFirst", (self, args) => Live(self, r => r.MoveFirst()))
         .Method("MoveLast", (self, args) => Live(self, r => r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
@@ -54,16 +56,25 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private readonly ColumnDescriptor _fkCol;
     private readonly ColumnDescriptor[] _visibleColumns;
     private readonly CollectionNames _visibleNames;
+    private readonly WeakReference<DaoObject>? _parentWeak;
     private readonly Func<bool> _isParentClosed;
     private readonly Func<bool> _isParentUpdatable;
     private readonly Func<bool> _isParentEditing;
+    private readonly Action<Action?>? _onChildMutationInParentEdit;
+    private readonly int _childBookmarkEpoch;
     private readonly uint _bookmarkBase;
+    private sealed class RowSlot(RowId? rowId)
+    {
+        public RowId? RowId = rowId;
+    }
+
     private readonly int? _parentFkId;
-    private readonly List<RowId> _rows = [];
+    private readonly List<RowSlot> _rows = [];
     private int _pos = -1;
     private int _seenCount;
     private bool _childAddNewDirty;
-    private bool _closed;
+    private bool _directlyClosed;
+    private bool _closedFromDatabase;
     private ComplexChildFieldsObject? _fields;
     private EditFrame? _frame;
     private TableCursor? _cursor;
@@ -76,11 +87,14 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         ComplexColumnInfo info,
         ColumnDescriptor fkCol,
         ColumnDescriptor[] visibleColumns,
+        WeakReference<DaoObject>? parentWeak,
         Func<bool> isParentClosed,
         Func<bool> isParentUpdatable,
         Func<bool> isParentEditing,
+        Action<Action?>? onChildMutationInParentEdit,
         int childBookmarkEpoch,
-        int? parentFkId)
+        int? parentFkId,
+        List<RowSlot>? clonedRows = null)
         : base(Decl, Vtable, database.Engine, "DAO.Recordset")
     {
         _database = database;
@@ -91,14 +105,26 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         _fkCol = fkCol;
         _visibleColumns = visibleColumns;
         _visibleNames = new CollectionNames([.. visibleColumns.Select(c => c.Name)]);
+        _parentWeak = parentWeak;
         _isParentClosed = isParentClosed;
         _isParentUpdatable = isParentUpdatable;
         _isParentEditing = isParentEditing;
+        _onChildMutationInParentEdit = onChildMutationInParentEdit;
+        _childBookmarkEpoch = childBookmarkEpoch;
         _bookmarkBase = KeysetBookmark.SnapshotBaseForSlot(childBookmarkEpoch);
         _parentFkId = parentFkId;
         _database.AddRef();
         _database.RegisterComplexChild(this);
-        RefreshRows(preserveRow: null);
+        if (clonedRows is not null)
+        {
+            _rows.AddRange(clonedRows);
+            _pos = FirstLiveIndex();
+            _seenCount = _pos >= 0 ? 1 : 0;
+        }
+        else
+        {
+            RefreshRows(preserveRow: null);
+        }
     }
 
     public static CallResult Open(
@@ -111,7 +137,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         Func<bool> isParentUpdatable,
         Func<bool> isParentEditing,
         int childBookmarkEpoch,
-        out Failure? failure)
+        out Failure? failure,
+        DaoObject? parentRecordset = null,
+        Action<Action?>? onChildMutationInParentEdit = null)
     {
         failure = null;
         PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
@@ -174,9 +202,11 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             info,
             fkCol,
             visible,
+            parentRecordset is not null ? new WeakReference<DaoObject>(parentRecordset) : null,
             isParentClosed,
             isParentUpdatable,
             isParentEditing,
+            onChildMutationInParentEdit,
             childBookmarkEpoch,
             parentFkId);
         CallResult result = Object(rs);
@@ -188,23 +218,142 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
 
-    public bool Closed => _closed || _isParentClosed();
+    public bool Closed => _directlyClosed || _closedFromDatabase || _isParentClosed();
     internal string FlatTableName => _flatEntry.Name;
     internal ComDatabaseSession TargetSession => _targetSession;
     public bool Bof => _rows.Count == 0 || _pos < 0;
     public bool Eof => _rows.Count == 0 || _pos >= _rows.Count;
+    private bool IsOnDeletedSlot => _pos >= 0 && _pos < _rows.Count && _rows[_pos].RowId is null;
     public int VisibleCount => _visibleColumns.Length;
     public CollectionNames VisibleNames => _visibleNames;
     public ColumnDescriptor VisibleColumn(int ordinal) => _visibleColumns[ordinal];
     public ComplexColumnInfo Info => _info;
     public EditFrame? Frame => _frame;
 
+    private int LiveCount()
+    {
+        int count = 0;
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            if (_rows[i].RowId is not null)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private int LiveCountUpTo(int index)
+    {
+        int count = 0;
+        int limit = Math.Min(index, _rows.Count - 1);
+        for (int i = 0; i <= limit; i++)
+        {
+            if (_rows[i].RowId is not null)
+            {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private int FirstLiveIndex()
+    {
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            if (_rows[i].RowId is not null)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int LastLiveIndex()
+    {
+        for (int i = _rows.Count - 1; i >= 0; i--)
+        {
+            if (_rows[i].RowId is not null)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private bool ContainsRow(RowId rowId)
+    {
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            if (_rows[i].RowId == rowId)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int IndexOfRow(RowId rowId)
+    {
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            if (_rows[i].RowId == rowId)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private CallResult ParentRecordsetResult()
+    {
+        if (Closed)
+        {
+            // evidence/r-cplx-rebuild/hold-parent-requery-delete-close call 92 &
+            // hold-surfaces-parent-movement calls 53, 90, 127, 164:
+            // ParentRecordset on an invalidated/closed child fails 3219 (0x800A0C93, "Invalid operation.") without IErrorInfo.
+            return Fail(3219, DaoErrors.InvalidOperation);
+        }
+        if (_parentWeak is not null && _parentWeak.TryGetTarget(out DaoObject? parent))
+        {
+            // evidence/r-cplx-rebuild/read-cx-mv-text calls 58-60: live ParentRecordset returns the parent Recordset2.
+            return Object(parent);
+        }
+        return Fail(3219, DaoErrors.InvalidOperation);
+    }
+
+    private CallResult Clone()
+    {
+        // evidence/r-cplx-rebuild/hold-surfaces-parent-movement calls 16-39:
+        // Clone returns an independent child cursor over the same parent row that invalidates with the parent.
+        var clone = new ComplexChildRecordsetObject(
+            _database,
+            _targetSession,
+            _flatEntry,
+            _flatTable,
+            _info,
+            _fkCol,
+            _visibleColumns,
+            _parentWeak,
+            _isParentClosed,
+            _isParentUpdatable,
+            _isParentEditing,
+            _onChildMutationInParentEdit,
+            _childBookmarkEpoch,
+            _parentFkId,
+            clonedRows: [.. _rows.Select(static s => new RowSlot(s.RowId))]);
+        CallResult res = Object(clone);
+        clone.Release();
+        return res;
+    }
+
     private CallResult FieldsResult()
     {
-        if (_closed)
+        if (_directlyClosed)
         {
             // BugCrb131: after direct child.Close(), child.Fields fails 3420;
-            // after parent Update/CancelUpdate without direct child.Close() (edit-parent-update-vs-cancel seq 36-37),
+            // after parent Update/CancelUpdate/Close or Database.Close without direct child.Close()
+            // (hold-release-orders call 58, hold-parent-requery-delete-close calls 89/99, edit-parent-update-vs-cancel seq 36-37),
             // child.Fields returns S_OK and subsequent Fields.Count/Item fails 3420 from DAO.Recordset.
             return Fail(3420, DaoErrors.ObjectInvalid);
         }
@@ -267,7 +416,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 {
                     if (scan.CurrentRow is { } rowId)
                     {
-                        _rows.Add(rowId);
+                        _rows.Add(new RowSlot(rowId));
                     }
                 }
             } while (scan.MoveNext() == MoveOutcome.Moved);
@@ -276,7 +425,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             if (preserveRow is { } target)
             {
-                int found = _rows.IndexOf(target);
+                int found = IndexOfRow(target);
                 _pos = found >= 0 ? found : 0;
             }
             else
@@ -330,10 +479,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private CallResult MoveFirst()
     {
         DiscardEdit();
-        _pos = _rows.Count > 0 ? 0 : -1;
-        if (_rows.Count > 0)
+        _pos = FirstLiveIndex();
+        if (_pos >= 0)
         {
-            _seenCount = Math.Max(_seenCount, 1);
+            _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
         }
         return CallResult.Nothing;
     }
@@ -341,8 +490,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private CallResult MoveLast()
     {
         DiscardEdit();
-        _pos = _rows.Count > 0 ? _rows.Count - 1 : -1;
-        _seenCount = _rows.Count;
+        _pos = LastLiveIndex();
+        _seenCount = LiveCount();
         return CallResult.Nothing;
     }
 
@@ -353,14 +502,19 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        _pos++;
+        int next = _pos + 1;
+        while (next < _rows.Count && _rows[next].RowId is null)
+        {
+            next++;
+        }
+        _pos = next;
         if (_pos >= _rows.Count)
         {
-            _seenCount = _rows.Count;
+            _seenCount = LiveCount();
         }
         else if (_pos >= 0)
         {
-            _seenCount = Math.Max(_seenCount, _pos + 1);
+            _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
         }
         return CallResult.Nothing;
     }
@@ -372,10 +526,15 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        _pos--;
+        int prev = _pos - 1;
+        while (prev >= 0 && _rows[prev].RowId is null)
+        {
+            prev--;
+        }
+        _pos = prev;
         if (_pos >= 0 && _pos < _rows.Count)
         {
-            _seenCount = Math.Max(_seenCount, _pos + 1);
+            _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
         }
         return CallResult.Nothing;
     }
@@ -396,26 +555,50 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         int delta = (int)coercedRows.Pointer->Int64;
         DiscardEdit();
         if (_rows.Count == 0
-            || (delta == 0 && (Bof || Eof))
+            || (delta == 0 && (Bof || Eof || IsOnDeletedSlot))
             || (delta > 0 && Eof)
             || (delta < 0 && Bof))
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        long next = (long)_pos + delta;
-        if (next < 0)
+        if (delta > 0)
         {
-            _pos = -1;
+            int cur = _pos;
+            for (int step = 0; step < delta; step++)
+            {
+                cur++;
+                while (cur < _rows.Count && _rows[cur].RowId is null)
+                {
+                    cur++;
+                }
+                if (cur >= _rows.Count)
+                {
+                    _pos = _rows.Count;
+                    _seenCount = LiveCount();
+                    return CallResult.Nothing;
+                }
+            }
+            _pos = cur;
+            _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
         }
-        else if (next >= _rows.Count)
+        else if (delta < 0)
         {
-            _pos = _rows.Count;
-            _seenCount = _rows.Count;
-        }
-        else
-        {
-            _pos = (int)next;
-            _seenCount = Math.Max(_seenCount, _pos + 1);
+            int cur = _pos;
+            for (int step = 0; step < -delta; step++)
+            {
+                cur--;
+                while (cur >= 0 && _rows[cur].RowId is null)
+                {
+                    cur--;
+                }
+                if (cur < 0)
+                {
+                    _pos = -1;
+                    return CallResult.Nothing;
+                }
+            }
+            _pos = cur;
+            _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
         }
         return CallResult.Nothing;
     }
@@ -465,7 +648,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         _childAddNewDirty = false;
         _frame?.Discard();
         _pos = target;
-        _seenCount = Math.Max(_seenCount, _pos + 1);
+        _seenCount = Math.Max(_seenCount, LiveCountUpTo(_pos));
         return CallResult.Nothing;
     }
 
@@ -520,7 +703,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return ParentNotInEditModeFailure();
         }
-        if (Bof || Eof)
+        if (Bof || Eof || IsOnDeletedSlot)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
@@ -528,7 +711,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return initFail;
         }
-        RowId current = _rows[_pos];
+        RowId current = _rows[_pos].RowId!.Value;
         if (_cursor!.SetBookmark(TableBookmark.Encode(current)) is { } bmFail)
         {
             return CallResult.Fail(Failure.NotImplemented($"Complex child bookmark failed: {bmFail}"));
@@ -552,25 +735,266 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return ParentNotInEditModeFailure();
         }
         bool wasAdd = _frame.Mode == EditMode.AddNew;
-        if (wasAdd && !_childAddNewDirty)
+        if (wasAdd && _info.DaoComplexType == 101 && !_childAddNewDirty)
         {
             // r-cplx-rebuild/att-file-failures call 34 & r-fix-cat-txn/att-file-failures-reacquired call 50:
-            // Update() on an unmodified AddNew child buffer (e.g. after LoadFromFile failed 3024 before modifying any field)
-            // exits edit mode silently, inserts no row, and preserves Engine.Errors.
+            // Update() on an unmodified Attachment AddNew buffer exits edit mode silently, inserts no row, and preserves Engine.Errors.
             _frame.Discard();
             return CallResult.Nothing;
         }
-        // r-cplx-rebuild/edit-parent-update-vs-cancel seq 12-25, 44-57:
-        // Update() after AddNew preserves the pre-AddNew current row/Bookmark while exposing the updated RecordCount.
-        RowId? before = _pos >= 0 && _pos < _rows.Count ? _rows[_pos] : null;
+        if (_info.DaoComplexType != 101 && _visibleColumns.Length == 1)
+        {
+            // evidence/r-cplx-rebuild/edit-child-admission calls 46, 53, 60, 66:
+            // Update() on a multi-valued scalar field whose Value is Null or unset fails DAO 3058 (0x800A0BF2).
+            FieldResult valRead = _frame.Read(_visibleColumns[0]);
+            if (!valRead.Succeeded || valRead.Value.Kind == NativeKind.Null)
+            {
+                return Fail(MutationError.NullInIndex, "Index or primary key cannot contain a Null value.");
+            }
+        }
+        bool wasAtEof = Eof;
+        bool recordUndo = _database.Workspace.Transactions.Depth == 0;
+        RowSlot? editSlot = !wasAdd && _pos >= 0 && _pos < _rows.Count ? _rows[_pos] : null;
+        NativeValue[]? priorValues = editSlot is { RowId: { } editRowId } && recordUndo
+            ? SnapshotFlatRow(editRowId)
+            : null;
         UpdateOutcome outcome = _frame.Update();
         if (!outcome.Succeeded)
         {
             return MapUpdateFailure(outcome);
         }
         _childAddNewDirty = false;
-        RefreshRows(before, markAllSeen: wasAdd || _seenCount >= _rows.Count);
+        if (wasAdd)
+        {
+            RowSlot? insertedSlot = null;
+            if (outcome.Change?.Inserted is { } insertedRow)
+            {
+                int existingIdx = IndexOfRow(insertedRow);
+                if (existingIdx >= 0)
+                {
+                    insertedSlot = _rows[existingIdx];
+                }
+                else
+                {
+                    insertedSlot = new RowSlot(insertedRow);
+                    _rows.Add(insertedSlot);
+                }
+            }
+            else
+            {
+                insertedSlot = AppendNewRowFromScan();
+            }
+            _onChildMutationInParentEdit?.Invoke(
+                recordUndo && insertedSlot is not null
+                    ? () => UndoDeleteInsertedFlatRow(_database, _targetSession, _flatEntry, _flatTable, insertedSlot)
+                    : null);
+            _seenCount = LiveCount();
+            // evidence/r-cplx-rebuild/edit-parent-addnew-counter calls 22-27:
+            // AddNew + Update from an empty/EOF child leaves cursor at EOF (BOF=0, EOF=-1, RecordCount=1).
+            // evidence/r-cplx-rebuild/edit-parent-update-vs-cancel calls 15-20, 41-46:
+            // AddNew + Update from a live row keeps the pre-AddNew row/Bookmark while exposing the updated RecordCount.
+            if (wasAtEof)
+            {
+                _pos = _rows.Count;
+            }
+        }
+        else
+        {
+            if (outcome.Change?.Inserted is { } movedRow && editSlot is not null)
+            {
+                // evidence/r-cplx-rebuild/edit-child-edit-delete calls 12-20:
+                // Edit + Update keeps the edited row in its existing keyset slot without re-sorting.
+                editSlot.RowId = movedRow;
+            }
+            _onChildMutationInParentEdit?.Invoke(
+                priorValues is not null && editSlot is not null
+                    ? () => UndoRestoreFlatRow(_database, _targetSession, _flatEntry, _flatTable, editSlot, priorValues)
+                    : null);
+        }
         return CallResult.Nothing;
+    }
+
+    private RowSlot? AppendNewRowFromScan()
+    {
+        if (_parentFkId is not int fkId)
+        {
+            return null;
+        }
+        using TableCursor? scan = TableCursor.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), 0, out _);
+        if (scan is null || scan.Eof)
+        {
+            return null;
+        }
+        RowSlot? added = null;
+        do
+        {
+            FieldResult read = scan.Read(_fkCol);
+            if (read.Succeeded && read.Value.Kind == NativeKind.Long && (int)read.Value.Integer == fkId
+                && scan.CurrentRow is { } rowId && !ContainsRow(rowId))
+            {
+                added = new RowSlot(rowId);
+                _rows.Add(added);
+            }
+        } while (scan.MoveNext() == MoveOutcome.Moved);
+        return added;
+    }
+
+    private NativeValue[]? SnapshotFlatRow(RowId rowId)
+    {
+        using RowReader? reader = RowReader.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), out _);
+        if (reader is null)
+        {
+            return null;
+        }
+        reader.Position(rowId);
+        IReadOnlyList<ColumnDescriptor> cols = _flatTable.Columns;
+        var values = new NativeValue[cols.Count];
+        for (int i = 0; i < cols.Count; i++)
+        {
+            FieldResult r = reader.Read(cols[i]);
+            if (!r.Succeeded)
+            {
+                return null;
+            }
+            values[i] = r.Value;
+        }
+        return values;
+    }
+
+    private static void UndoDeleteInsertedFlatRow(
+        DatabaseObject database,
+        ComDatabaseSession targetSession,
+        CatalogEntry flatEntry,
+        TableDefinition flatTable,
+        RowSlot slot)
+    {
+        if (database.Closed || targetSession.Closed || slot.RowId is not { } rowId)
+        {
+            return;
+        }
+        TableEditContext? ctx = ReferenceEquals(targetSession, database.Session)
+            ? database.EditContext(flatEntry, out _)
+            : targetSession.EditContext(flatEntry, out _);
+        if (ctx is null)
+        {
+            return;
+        }
+        PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
+        ulong extent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(new PageSource(targetSession.Cache, overlay), targetSession.Format, flatTable, extent, 0, out _);
+        if (cursor is null || cursor.SetBookmark(TableBookmark.Encode(rowId)) is not null)
+        {
+            return;
+        }
+        using var frame = new EditFrame(ctx, cursor, database.Workspace.Transactions, updatable: true)
+        {
+            ConflictSource = MutationErrorSource.Recordset,
+            DeferInsertTableDefCounts = false,
+        };
+        if (frame.Delete().Succeeded)
+        {
+            slot.RowId = null;
+        }
+    }
+
+    private static void UndoRestoreFlatRow(
+        DatabaseObject database,
+        ComDatabaseSession targetSession,
+        CatalogEntry flatEntry,
+        TableDefinition flatTable,
+        RowSlot slot,
+        NativeValue[] priorValues)
+    {
+        if (database.Closed || targetSession.Closed || slot.RowId is not { } rowId)
+        {
+            return;
+        }
+        TableEditContext? ctx = ReferenceEquals(targetSession, database.Session)
+            ? database.EditContext(flatEntry, out _)
+            : targetSession.EditContext(flatEntry, out _);
+        if (ctx is null)
+        {
+            return;
+        }
+        PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
+        ulong extent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(new PageSource(targetSession.Cache, overlay), targetSession.Format, flatTable, extent, 0, out _);
+        if (cursor is null || cursor.SetBookmark(TableBookmark.Encode(rowId)) is not null)
+        {
+            return;
+        }
+        using var frame = new EditFrame(ctx, cursor, database.Workspace.Transactions, updatable: true)
+        {
+            ConflictSource = MutationErrorSource.Recordset,
+            DeferInsertTableDefCounts = false,
+        };
+        if (!frame.Edit().Succeeded)
+        {
+            return;
+        }
+        IReadOnlyList<ColumnDescriptor> cols = flatTable.Columns;
+        for (int i = 0; i < cols.Count && i < priorValues.Length; i++)
+        {
+            if (!cols[i].IsAutoNumber)
+            {
+                _ = frame.AssignNative(cols[i], priorValues[i]);
+            }
+        }
+        UpdateOutcome undoOutcome = frame.Update();
+        if (undoOutcome.Succeeded && undoOutcome.Change?.Inserted is { } movedRow)
+        {
+            slot.RowId = movedRow;
+        }
+    }
+
+    private static void UndoReinsertFlatRow(
+        DatabaseObject database,
+        ComDatabaseSession targetSession,
+        CatalogEntry flatEntry,
+        TableDefinition flatTable,
+        RowSlot slot,
+        NativeValue[] priorValues)
+    {
+        if (database.Closed || targetSession.Closed)
+        {
+            return;
+        }
+        TableEditContext? ctx = ReferenceEquals(targetSession, database.Session)
+            ? database.EditContext(flatEntry, out _)
+            : targetSession.EditContext(flatEntry, out _);
+        if (ctx is null)
+        {
+            return;
+        }
+        PrivateOverlay? overlay = database.Workspace.Transactions.OverlayOf(targetSession.Cache);
+        ulong extent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(new PageSource(targetSession.Cache, overlay), targetSession.Format, flatTable, extent, 0, out _);
+        if (cursor is null)
+        {
+            return;
+        }
+        using var frame = new EditFrame(ctx, cursor, database.Workspace.Transactions, updatable: true)
+        {
+            ConflictSource = MutationErrorSource.Recordset,
+            DeferInsertTableDefCounts = false,
+        };
+        if (!frame.AddNew().Succeeded)
+        {
+            return;
+        }
+        IReadOnlyList<ColumnDescriptor> cols = flatTable.Columns;
+        for (int i = 0; i < cols.Count && i < priorValues.Length; i++)
+        {
+            if (!cols[i].IsAutoNumber)
+            {
+                _ = frame.AssignNative(cols[i], priorValues[i]);
+            }
+        }
+        UpdateOutcome undoOutcome = frame.Update();
+        if (undoOutcome.Succeeded && undoOutcome.Change?.Inserted is { } reinsertedRow)
+        {
+            slot.RowId = reinsertedRow;
+        }
     }
 
     private CallResult CancelUpdate()
@@ -590,11 +1014,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(MutationError.ReadOnly, "Cannot update. Database or object is read-only.");
         }
-        if (!_isParentEditing())
-        {
-            return ParentNotInEditModeFailure();
-        }
-        if (Bof || Eof)
+        // evidence/r-cplx-rebuild/edit-child-edit-delete call 71: child Delete succeeds even without parent Edit.
+        if (Bof || Eof || IsOnDeletedSlot)
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
@@ -603,23 +1024,31 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return initFail;
         }
         DiscardEdit();
-        RowId current = _rows[_pos];
+        RowSlot slot = _rows[_pos];
+        RowId current = slot.RowId!.Value;
         if (_cursor!.SetBookmark(TableBookmark.Encode(current)) is { } bmFail)
         {
             return CallResult.Fail(Failure.NotImplemented($"Complex child delete bookmark failed: {bmFail}"));
         }
+        bool inParentEdit = _isParentEditing();
+        NativeValue[]? priorValues = inParentEdit && _database.Workspace.Transactions.Depth == 0
+            ? SnapshotFlatRow(current)
+            : null;
         UpdateOutcome outcome = _frame!.Delete();
         if (!outcome.Succeeded)
         {
             return MapUpdateFailure(outcome);
         }
-        int prevPos = _pos;
-        int prevSeen = _seenCount;
-        RefreshRows(null);
-        if (_rows.Count > 0)
+        // evidence/r-cplx-rebuild/edit-child-edit-delete calls 20-29 & 71-80:
+        // Delete marks the current keyset slot deleted (RecordCount decremented, BOF=0, EOF=0, Bookmark preserved, Value -> 3021).
+        slot.RowId = null;
+        _seenCount = Math.Max(0, _seenCount - 1);
+        if (inParentEdit)
         {
-            _pos = Math.Min(prevPos, _rows.Count - 1);
-            _seenCount = Math.Clamp(Math.Max(prevSeen - 1, _pos + 1), 1, _rows.Count);
+            _onChildMutationInParentEdit?.Invoke(
+                priorValues is not null
+                    ? () => UndoReinsertFlatRow(_database, _targetSession, _flatEntry, _flatTable, slot, priorValues)
+                    : null);
         }
         return CallResult.Nothing;
     }
@@ -631,11 +1060,11 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             FieldResult buffered = f.Read(col);
             return FormatComplexFieldValue(buffered, col);
         }
-        if (Bof || Eof)
+        if (Bof || Eof || IsOnDeletedSlot)
         {
             return CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
         }
-        RowId rowId = _rows[_pos];
+        RowId rowId = _rows[_pos].RowId!.Value;
         using RowReader? reader = RowReader.Open(LiveSource(), _targetSession.Format, _flatTable, LiveExtent(), out TraversalFailure? openFail);
         if (reader is null)
         {
@@ -690,15 +1119,21 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             // direct Value put on Attachment.FileData fails DAO 3001 ("Invalid argument.") from DAO.Field with IErrorInfo.
             return CallResult.Fail(Failure.Dao(3001, "DAO.Field", DaoErrors.InvalidArgument) with { PublishesErrorInfo = true });
         }
-        if (_frame.Mode == EditMode.AddNew)
-        {
-            _childAddNewDirty = true;
-        }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(valueArg));
+        if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo && incoming.Type == (VarType.Array | VarType.UI1))
+        {
+            // evidence/r-cplx-rebuild/edit-child-admission call 59:
+            // assigning a byte array into a multi-valued Text field fails DAO 3421 from DAO.Field with IErrorInfo.
+            return CallResult.Fail(Failure.Dao(3421, "DAO.Field", DaoErrors.ConversionError) with { PublishesErrorInfo = true });
+        }
         EditOutcome outcome = _frame.Assign(col, incoming, ExtendedDateTimeWriteMode.DaoTable, allowDaoConversions: true);
         if (!outcome.Succeeded)
         {
             return MapEditFailure(outcome, "DAO.Field", publishesErrorInfo: true);
+        }
+        if (_frame.Mode == EditMode.AddNew)
+        {
+            _childAddNewDirty = true;
         }
         if (_info.DaoComplexType == 101 && string.Equals(col.Name, "FileName", StringComparison.OrdinalIgnoreCase))
         {
@@ -829,7 +1264,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         else
         {
-            if (Bof || Eof)
+            if (Bof || Eof || IsOnDeletedSlot)
             {
                 // r-cplx-rebuild/att-file-failures call 47 & r-fix-cat-txn/att-file-failures-reacquired call 73:
                 // SaveToFile on empty/EOF attachment child fails DAO 3021 from DAO.Field without IErrorInfo.
@@ -840,7 +1275,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented($"Complex child row open failed: {openFail?.Predicate}"));
             }
-            reader.Position(_rows[_pos]);
+            reader.Position(_rows[_pos].RowId!.Value);
             FieldResult read = reader.Read(col);
             if (!read.Succeeded)
             {
@@ -924,10 +1359,23 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult Close(bool allowWhenParentInvalidated = false)
     {
-        if (!allowWhenParentInvalidated && !_closed && _isParentClosed())
+        if (allowWhenParentInvalidated)
         {
-            // r-fix-cat-txn/att-file-failures-reacquired calls 60, 110:
-            // calling Close() on a child Recordset2 invalidated by parent CancelUpdate/Update fails DAO 3420,
+            if (!_closedFromDatabase)
+            {
+                _closedFromDatabase = true;
+                _database.UnregisterComplexChild(this);
+                _frame?.Dispose();
+                _frame = null;
+                _cursor?.Dispose();
+                _cursor = null;
+            }
+            return CallResult.Nothing;
+        }
+        if (!_directlyClosed && (_closedFromDatabase || _isParentClosed()))
+        {
+            // r-cplx-rebuild/hold-release-orders call 61 & r-fix-cat-txn/att-file-failures-reacquired calls 60, 110:
+            // calling Close() on a child Recordset2 invalidated by parent/Database Close or CancelUpdate/Update fails DAO 3420,
             // while still releasing underlying edit/cursor resources immediately.
             _database.UnregisterComplexChild(this);
             _frame?.Dispose();
@@ -936,9 +1384,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             _cursor = null;
             return Fail(3420, DaoErrors.ObjectInvalid);
         }
-        if (!_closed)
+        if (!_directlyClosed)
         {
-            _closed = true;
+            _directlyClosed = true;
             _database.UnregisterComplexChild(this);
             _frame?.Dispose();
             _frame = null;
@@ -952,9 +1400,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         _fields = null;
         _database.UnregisterComplexChild(this);
-        if (!_closed)
+        if (!_directlyClosed)
         {
-            _closed = true;
+            _directlyClosed = true;
             _frame?.Dispose();
             _frame = null;
             _cursor?.Dispose();
