@@ -107,8 +107,29 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
 
         public string? HostDatabasePath => database.Name;
 
-        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null) =>
-            database.AcquireLinkedSession(databasePath, out error, out failure, out fullPath, password: DatabaseObject.ExtractPasswordFromConnect(connect));
+        public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null)
+        {
+            ComDatabaseSession? session = database.AcquireLinkedSession(
+                databasePath,
+                out error,
+                out failure,
+                out fullPath,
+                out bool invalidPassword,
+                password: DatabaseObject.ExtractPasswordFromConnect(connect),
+                allowUnambiguousStoredFallback: true);
+            if (session is null)
+            {
+                if (invalidPassword)
+                {
+                    error = LinkedTargetError.InvalidPassword;
+                }
+                else if (error == LinkedTargetError.ReadFailure && failure is not null && failure.Contains("(Win32 32)", StringComparison.Ordinal))
+                {
+                    error = LinkedTargetError.LockedExclusively;
+                }
+            }
+            return session;
+        }
     }
 }
 
@@ -221,10 +242,11 @@ internal static unsafe class SelectRoute
                 && plan.Sources[0].Table is not null
                 && plan.Sources[1].Table is not null
                 && plan.TryUpdatable(ResultKind.Dynaset, out _) == true;
+            database.Sql.ClearLastLinkedError();
             cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values, out snapshotView, out snapshotOverlay, out failure, out CallResult? viewRefusal, dynamicJoinOverlay: isUpdatableJoin);
             if (cursor is null)
             {
-                return viewRefusal ?? Published(database, failure!);
+                return viewRefusal ?? TryLinkedTargetFailure(database, failure!) ?? Published(database, failure!);
             }
             string? pkAscOrderCol = singleTableRowSelect && syntax.Where is null && recordsetType == 2 && hasOrderBy
                 ? TryMatchSingleColumnAscPrimaryKey(database, plan, syntax.OrderBy, sql)
@@ -467,13 +489,18 @@ internal static unsafe class SelectRoute
         {
             database.EnsureReadOnlyFirstView();
             bool singleTableRowSelect = IsSingleTableRowSelect(plan);
+            database.Sql.ClearLastLinkedError();
             cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values: null, out snapshotView, out snapshotOverlay, out failure, out CallResult? viewRefusal, derived: true);
             if (cursor is null)
             {
-                return viewRefusal ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
+                return viewRefusal ?? TryLinkedTargetFailure(database, failure!, caller) ?? PublishedDerived(caller, failure!, trimmedFilter, trimmedSort);
             }
             if (cursor.FetchFailure is { } initFetch)
             {
+                if (TryLinkedTargetFailure(database, initFetch, caller) is { } linkedInitFail)
+                {
+                    return linkedInitFail;
+                }
                 if (initFetch.IsNotModelled)
                 {
                     return CallResult.Fail(Failure.NotModelled(initFetch.NotModelled!, initFetch.Message));
@@ -922,11 +949,20 @@ internal static unsafe class SelectRoute
         DaoObject owner = caller ?? database;
         return linked.Error switch
         {
+            // evidence/r-q65-ready-gate/linked-tabledef-errors-and-isolate-txn-accdb (c13d226060.a1)
             LinkedTargetError.UnrecognizedFormat => owner.Fail(3343, $"Unrecognized database format '{linked.FullPath}'."),
+            // evidence/r-enc-link/relink-bad-targets (ea64a21dcb.a1 call 11)
             LinkedTargetError.FileNotFound => owner.Fail(3024, DaoErrors.FileNotFound(linked.FullPath)),
+            // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source (1280b0fb68.a1), evidence/r-err-1b/lock-native-sharenone-open
+            LinkedTargetError.LockedExclusively => owner.Fail(3045, DaoErrors.FileAlreadyInUse(linked.FullPath)),
+            // evidence/r-enc-link/link-credentials (08abb7d03d.a1 calls 12, 28)
+            LinkedTargetError.InvalidPassword => owner.Fail(3031, "Not a valid password."),
             LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
                 "NotModelled.LinkedTargetExclusiveConflict",
                 $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded")),
+            LinkedTargetError.OdbcLinkedTable => CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LinkedTable",
+                linked.Detail ?? "ODBC linked table is not modelled")),
             _ => null,
         };
     }
@@ -1400,7 +1436,13 @@ internal static class ActionRoute
             recordsAffected = 0;
             return denied;
         }
+        database.Sql.ClearLastLinkedError();
         ActionOutcome outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef);
+        if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
+        {
+            recordsAffected = 0;
+            return linkedRefusal;
+        }
         RecordsAffectedState state = default;
         CallResult result = Published(database, caller, outcome, ActionErrorSource.QueryDef, options, isInsertValues: false, ref state);
         if (result.Failure?.Kind != FailureKind.NotModelled)

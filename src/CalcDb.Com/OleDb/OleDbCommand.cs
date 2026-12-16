@@ -1252,6 +1252,19 @@ internal sealed unsafe class OleDbCommandObject : ComObject
                     if (ch == ']') break;
                 }
             }
+            else if (c == '`')
+            {
+                // II-11 / W-09 / R-ADO-1: backtick-quoted identifiers preserve literal '?' just like [...],
+                // matching AdoSqlText.RewriteQuestionMarkParameters.
+                sb.Append(c);
+                i++;
+                while (i < sql.Length)
+                {
+                    char ch = sql[i++];
+                    sb.Append(ch);
+                    if (ch == '`') break;
+                }
+            }
             else if (c == '#')
             {
                 sb.Append(c);

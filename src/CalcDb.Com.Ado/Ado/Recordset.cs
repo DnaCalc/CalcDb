@@ -206,7 +206,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         BoundSelect? plan = BoundSelect.Prepare(effectiveSql, session.SqlWithViews, out SqlFailure? failure, ansi92Like: true);
         if (plan is null)
         {
-            if (AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, failure!, out refusal))
+            if (session.TryLinkedTargetRefusal(failure!, out refusal))
             {
                 return null;
             }
@@ -246,6 +246,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         SelectCursor? cursor;
         try
         {
+            session.Sql.ClearLastLinkedError();
             cursor = SelectCursor.Open(plan, session.Sql, ResultKind.Snapshot, boundParams, cancellationToken, out failure);
         }
         finally
@@ -254,6 +255,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         }
         if (cursor is null)
         {
+            if (session.TryLinkedTargetRefusal(failure!, out refusal))
+            {
+                plan.Dispose();
+                return null;
+            }
             if (failure is { IsNotModelled: false } f && (f.FromDomainFunction || f.Number is 3354 or 6))
             {
                 // r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-* (3354, Overflow 6), r-q52-ddl-make-domain/domain-ado-* (3078, 3061, 3075):
@@ -530,6 +536,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return true;
         }
         MoveOutcome outcome;
+        _session.Sql.ClearLastLinkedError();
         if (index == 0)
         {
             outcome = _cursor.MoveFirst();
@@ -550,7 +557,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         {
             MappedProviderError? mapped = null;
             Failure? unmodelled = null;
-            if (fetch.Number == 11 && !_isSavedQuery)
+            if (_session.TryLinkedTargetRefusal(fetch, out unmodelled))
+            {
+                // Keep mapped null so unmodelled refusal surfaces instead of 3078.
+            }
+            else if (fetch.Number == 11 && !_isSavedQuery)
             {
                 if (_context.CursorLocation == 2)
                 {
@@ -619,6 +630,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
+        _session.Sql.ClearLastLinkedError();
         bool ok = _cursor.Read(ordinal, out NativeVariant sqlVal, out SqlFailure? sqlFail);
 
         // Base table Guid, Precision-38 Decimal, or Complex columns: SelectCursor.Read already stood
@@ -659,6 +671,10 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
 
         if (!ok)
         {
+            if (_session.TryLinkedTargetRefusal(sqlFail!, out failure))
+            {
+                return null;
+            }
             if (sqlFail is { Number: 3021 })
             {
                 failure = AdoObject.AdoFailure(AdoErrors.NoCurrentRecord, "ADODB.Field", AdoTypes.Field.Iid);

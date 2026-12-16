@@ -30,6 +30,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Get("Transactions", (self, args) => Live(self, r => r.TransactionsResult()))
         .Get("Bookmarkable", (self, args) => Live(self, _ => Bool(true)))
         .Get("RecordCount", (self, args) => Live(self, r => Int32(r._seenCount)))
+        .Get("AbsolutePosition", (self, args) => Live(self, r => r.AbsolutePosition()))
+        .Get("PercentPosition", (self, args) => Live(self, r => r.PercentPosition()))
         .Get("BOF", (self, args) => Live(self, r => Bool(r.Bof)))
         .Get("EOF", (self, args) => Live(self, r => Bool(r.Eof)))
         .Get("NoMatch", (self, args) => Live(self, r => Bool(false)))
@@ -339,6 +341,30 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return Object(parent);
         }
         return Fail(3219, DaoErrors.InvalidOperation);
+    }
+
+    private CallResult AbsolutePosition()
+    {
+        // II-12 / W-08 / R-COMPLEX-1: evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 calls 53-55):
+        // 0-based live row index (MoveLast on 2-row child -> RecordCount 2, AbsolutePosition 1); -1 at BOF/EOF/deleted slot.
+        if (Bof || Eof || IsOnDeletedSlot)
+        {
+            return Int32(-1);
+        }
+        return Int32(LiveCountUpTo(_pos) - 1);
+    }
+
+    private CallResult PercentPosition()
+    {
+        // II-12 / W-08 / R-COMPLEX-1: evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 calls 53-57):
+        // VT_R4 percentage (100.0 * liveIndex / RecordCount); after MoveLast + MoveFirst -> 0.0f.
+        if (Bof || Eof || IsOnDeletedSlot || _seenCount <= 0)
+        {
+            return Fail(3021, DaoErrors.NoCurrentRecord);
+        }
+        int liveIndex = LiveCountUpTo(_pos) - 1;
+        float pct = (float)(100.0 * liveIndex / _seenCount);
+        return CallResult.OfScalar(VarType.R4, BitConverter.SingleToUInt32Bits(pct));
     }
 
     private CallResult Clone()
@@ -1655,6 +1681,7 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
         .Get("Properties", (self, args) => Live(self, f => f.PropertiesCollection()))
         .Get("Value", (self, args) => ((ComplexChildFieldObject)self).Value())
         .Put("Value", (self, args) => ((ComplexChildFieldObject)self).Assign(args[^1]))
+        .Method("GetChunk", (self, args) => ((ComplexChildFieldObject)self).GetChunk(args[0], args[1]))
         .Method("LoadFromFile", (self, args) => ((ComplexChildFieldObject)self).LoadFromFile(args[0]))
         .Method("SaveToFile", (self, args) => ((ComplexChildFieldObject)self).SaveToFile(args[0]));
 
@@ -1743,6 +1770,73 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
             : CallResult.Fail(Failure.NotModelled(
                 "NotModelled.ComplexChildFieldAttributes",
                 $"Field.Attributes of complex child field {Column.Name} is not recorded"));
+    }
+
+    private CallResult GetChunk(nint offsetArg, nint bytesArg)
+    {
+        // II-12 / W-08 / R-COMPLEX-1: evidence/r-cplx-rebuild/read-cx-attach (5350cdaed9.a1 calls 133, 153, 174, 194):
+        // Attachment FileData.GetChunk(offset, numBytes) returns the exact byte slice of the decoded attachment payload.
+        if (offsetArg == 0 || bytesArg == 0)
+        {
+            return Fail(3001, DaoErrors.InvalidArgument, publishesErrorInfo: true);
+        }
+        if (!DaoLongValueChunks.TryParseChunkArg(this, SessionLocale.Lcid, 0, offsetArg, out int offset, out CallResult argError)
+            || !DaoLongValueChunks.TryParseChunkArg(this, SessionLocale.Lcid, 1, bytesArg, out int bytes, out argError))
+        {
+            return argError;
+        }
+        if (_owner.Closed)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        if (ColumnFacts.DaoType(Column) is not int type)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.GetChunk of {Column.Name}"));
+        }
+        if (type is not (11 or 12))
+        {
+            return type is 4 or 8 or 10
+                ? Fail(3259, DaoErrors.InvalidFieldType)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildGetChunkType",
+                    $"Field.GetChunk of complex child field {Column.Name} (type {type}) is not recorded"));
+        }
+        bool inEdit = _owner.Frame is { Mode: not EditMode.None };
+        if (offset < 0 || bytes < 0)
+        {
+            if (!inEdit && (_owner.Bof || _owner.Eof))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.GetChunkNegativeState",
+                    "Field.GetChunk with a negative argument at BOF/EOF or on an empty complex child recordset (precedence between 3001 and 3021 is not recorded)"));
+            }
+            return Fail(3001, DaoErrors.InvalidArgument);
+        }
+        CallResult read = _owner.ReadField(Column);
+        try
+        {
+            if (read.Failure is { } readFail)
+            {
+                return readFail.Kind == FailureKind.Dao && readFail.Number == 3021
+                    ? Fail(3021, DaoErrors.NoCurrentRecord)
+                    : CallResult.Fail(readFail);
+            }
+            NativeVariant val = read.HasScalar ? read.Scalar : *read.Value!.Pointer;
+            return (VarType)val.Vt switch
+            {
+                VarType.Null => CallResult.OfScalar(VarType.Null, 0),
+                VarType.Array | VarType.UI1 when type == 11 => DaoLongValueChunks.OleChunk(val.Pointer, offset, bytes),
+                VarType.Bstr when type == 12 => DaoLongValueChunks.MemoChunk(val.Pointer, offset, bytes),
+                var other => CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildGetChunkValue",
+                    $"Field.GetChunk of {other} on complex child field {Column.Name} (type {type}) is not recorded")),
+            };
+        }
+        finally
+        {
+            read.ReleaseUntaken();
+            read.Value?.Dispose();
+        }
     }
 
     private CallResult FieldSize()

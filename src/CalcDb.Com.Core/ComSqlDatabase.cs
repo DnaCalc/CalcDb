@@ -68,6 +68,9 @@ public enum LinkedTargetError : byte
     UnrecognizedFormat,
     ReadFailure,
     FileInUse,
+    LockedExclusively,
+    InvalidPassword,
+    OdbcLinkedTable,
 }
 
 /// <summary>
@@ -77,6 +80,7 @@ public enum LinkedTargetError : byte
 public sealed class LinkedTargetSession : IDisposable
 {
     private SessionFile? _file;
+    private EncryptedDatabaseFile? _encryptedFile;
 
     internal LinkedTargetSession(
         SessionFile file,
@@ -84,9 +88,11 @@ public sealed class LinkedTargetSession : IDisposable
         FormatDescriptor format,
         DatabaseHeader header,
         ulong pageCount,
-        CatalogSnapshot catalog)
+        CatalogSnapshot catalog,
+        EncryptedDatabaseFile? encryptedFile = null)
     {
         _file = file;
+        _encryptedFile = encryptedFile;
         Cache = cache;
         Format = format;
         Header = header;
@@ -110,7 +116,8 @@ public sealed class LinkedTargetSession : IDisposable
     public static LinkedTargetSession? Open(
         string fullPath,
         out LinkedTargetError error,
-        out string? detail)
+        out string? detail,
+        string? password = null)
     {
         error = LinkedTargetError.None;
         detail = null;
@@ -131,11 +138,18 @@ public sealed class LinkedTargetSession : IDisposable
         }
         if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
         {
-            error = LinkedTargetError.ReadFailure;
-            detail = $"cannot open linked database '{fullPath}' for reading (Win32 {opened.NativeError})";
+            error = opened.PathNotFound
+                ? LinkedTargetError.FileNotFound
+                : opened.SharingViolation
+                    ? LinkedTargetError.LockedExclusively
+                    : LinkedTargetError.ReadFailure;
+            detail = opened.SharingViolation
+                ? $"Could not use '{fullPath}'; file already in use."
+                : $"cannot open linked database '{fullPath}' for reading (Win32 {opened.NativeError})";
             return null;
         }
         bool kept = false;
+        EncryptedDatabaseFile? encryptedFile = null;
         try
         {
             byte[] headerBytes = new byte[4096];
@@ -153,8 +167,22 @@ public sealed class LinkedTargetSession : IDisposable
                 return null;
             }
             FormatDescriptor format = profile.Descriptor;
+            if (!DatabaseProtection.TryAuthenticate(headerBytes, password, out DatabaseProtectionInfo? protInfo, out IFormatPageCipher cipher, out _, format))
+            {
+                if (protInfo?.Kind == DatabaseProtectionKind.UnsupportedProvider)
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    detail = protInfo.FailureDetail ?? $"linked database '{fullPath}' uses an unsupported encryption provider";
+                }
+                else
+                {
+                    error = LinkedTargetError.InvalidPassword;
+                    detail = "Not a valid password.";
+                }
+                return null;
+            }
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
-            var cache = file.CreateCache(format.PageSize, 256);
+            PageCache cache = file.CreateCache(format.PageSize, 256, locks: null, cipher, out encryptedFile);
             CatalogSnapshot? catalog = CatalogBootstrap.Open(cache, format, pageCount, out CatalogFailure? catFail, readProperties: true);
             if (catalog is null)
             {
@@ -172,12 +200,13 @@ public sealed class LinkedTargetSession : IDisposable
                 return null;
             }
             kept = true;
-            return new LinkedTargetSession(file, cache, format, DatabaseHeader.Decode(headerBytes, format), pageCount, catalog);
+            return new LinkedTargetSession(file, cache, format, DatabaseHeader.Decode(headerBytes, format), pageCount, catalog, encryptedFile);
         }
         finally
         {
             if (!kept)
             {
+                encryptedFile?.Dispose();
                 file.Dispose();
             }
         }
@@ -235,6 +264,8 @@ public sealed class LinkedTargetSession : IDisposable
 
     public void Dispose()
     {
+        _encryptedFile?.Dispose();
+        _encryptedFile = null;
         _file?.Dispose();
         _file = null;
     }
@@ -248,16 +279,43 @@ public sealed class LinkedTargetSession : IDisposable
 /// </summary>
 public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposable
 {
+    private readonly record struct LinkedTargetKey(string FullPath, string? Password);
+
+    private sealed class LinkedTargetKeyComparer : IEqualityComparer<LinkedTargetKey>
+    {
+        public static readonly LinkedTargetKeyComparer Instance = new();
+
+        public bool Equals(LinkedTargetKey x, LinkedTargetKey y) =>
+            string.Equals(x.FullPath, y.FullPath, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(x.Password, y.Password, StringComparison.Ordinal);
+
+        public int GetHashCode(LinkedTargetKey obj) =>
+            HashCode.Combine(
+                StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FullPath),
+                obj.Password is null ? 0 : StringComparer.Ordinal.GetHashCode(obj.Password));
+    }
+
     private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (LinkedTargetError Error, string FullPath, string? Detail)> _linkedErrors = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, LinkedTargetSession> _linkedTargets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<LinkedTargetKey, LinkedTargetSession> _linkedTargets = new(LinkedTargetKeyComparer.Instance);
     private readonly Dictionary<TableDefinition, LinkedTargetSession> _linkedTableTargets = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<TableDefinition, (ComDatabaseSession Session, CatalogEntry Entry)> _linkedTableSessions = new(ReferenceEqualityComparer.Instance);
     private (LinkedTargetError Error, string FullPath, string? Detail)? _lastLinkedError;
 
     public (LinkedTargetError Error, string FullPath, string? Detail)? LastLinkedError => _lastLinkedError;
 
-    public void ClearLastLinkedError() => _lastLinkedError = null;
+    public void ClearLastLinkedError()
+    {
+        _lastLinkedError = null;
+        if (_linkedErrors.Count > 0)
+        {
+            foreach (string failedTable in _linkedErrors.Keys)
+            {
+                _tables.Remove(failedTable);
+            }
+            _linkedErrors.Clear();
+        }
+    }
 
     public bool TryGetLinkedTarget(TableDefinition table, out ComDatabaseSession? session, out CatalogEntry? entry)
     {
@@ -337,7 +395,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             {
                 var errInfo = (hostErr, hostFullPath, hostDetail);
                 _lastLinkedError = errInfo;
-                if (hostErr != LinkedTargetError.FileInUse)
+                if (hostErr is not (LinkedTargetError.FileInUse or LinkedTargetError.LockedExclusively))
                 {
                     _linkedErrors[name] = errInfo;
                     _tables[name] = null;
@@ -369,16 +427,18 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                 _tables[name] = null;
                 return null;
             }
-            if (!_linkedTargets.TryGetValue(fullPath, out LinkedTargetSession? target))
+            string? connectPassword = ExtractPasswordFromConnect(linkedEntry.Connect);
+            var targetKey = new LinkedTargetKey(fullPath, connectPassword);
+            if (!_linkedTargets.TryGetValue(targetKey, out LinkedTargetSession? target))
             {
-                target = LinkedTargetSession.Open(fullPath, out LinkedTargetError openErr, out string? openDetail);
+                target = LinkedTargetSession.Open(fullPath, out LinkedTargetError openErr, out string? openDetail, connectPassword);
                 if (target is null)
                 {
                     if (openErr != LinkedTargetError.None)
                     {
                         var errInfo = (openErr, fullPath, openDetail);
                         _lastLinkedError = errInfo;
-                        if (openErr != LinkedTargetError.FileInUse)
+                        if (openErr is not (LinkedTargetError.FileInUse or LinkedTargetError.LockedExclusively))
                         {
                             _linkedErrors[name] = errInfo;
                             _tables[name] = null;
@@ -390,7 +450,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                     }
                     return null;
                 }
-                _linkedTargets[fullPath] = target;
+                _linkedTargets[targetKey] = target;
             }
             if (target.TryResolveTable(linkedEntry.ForeignName, out _, out TableDefinition? targetDef, out _, out _)
                 && targetDef is not null)
@@ -399,6 +459,16 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                 _linkedTableTargets[targetDef] = target;
                 return targetDef;
             }
+        }
+        if (LinkedOdbcTable(name) is { } odbcEntry)
+        {
+            // W-08 / R-LINK-1 (BUG-CRB-042): ODBC linked tables (MSysObjects Type = 4) must not fall through
+            // as missing-table 3078; record OdbcLinkedTable so DAO and ADO refuse honestly as NotModelled.LinkedTable.
+            var odbcErr = (LinkedTargetError.OdbcLinkedTable, odbcEntry.Connect ?? "", $"ODBC linked table '{odbcEntry.Name}' is not modelled");
+            _linkedErrors[name] = odbcErr;
+            _lastLinkedError = odbcErr;
+            _tables[name] = null;
+            return null;
         }
         _tables[name] = null;
         return null;
@@ -608,6 +678,28 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         host.Catalog.TablesContainer is int container
             ? host.Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 6 && NamesEqual(e.Name, name))
             : null;
+
+    private CatalogEntry? LinkedOdbcTable(string name) =>
+        host.Catalog.TablesContainer is int container
+            ? host.Catalog.Entries.FirstOrDefault(e => e.ParentId == container && e.Type == 4 && NamesEqual(e.Name, name))
+            : null;
+
+    private static string? ExtractPasswordFromConnect(string? connect)
+    {
+        if (string.IsNullOrWhiteSpace(connect))
+        {
+            return null;
+        }
+        foreach (string segment in connect.Split(';'))
+        {
+            int eq = segment.IndexOf('=');
+            if (eq > 0 && segment.AsSpan(0, eq).Trim().Equals("PWD", StringComparison.OrdinalIgnoreCase))
+            {
+                return segment[(eq + 1)..];
+            }
+        }
+        return null;
+    }
 
     private static bool NamesEqual(string a, string b) =>
         string.Equals(a.Normalize(NormalizationForm.FormC), b.Normalize(NormalizationForm.FormC), StringComparison.OrdinalIgnoreCase);

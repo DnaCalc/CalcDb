@@ -735,13 +735,15 @@ internal static unsafe class AdoFieldValues
                         cloned = OwnedVariant.Null();
                         return true;
                     }
-                    if (count == 0)
+                    // II-12 / W-09 / R-ADO-1 (BUG-CRB-035): preserve valid 0-element VT_ARRAY|VT_UI1
+                    // (including lower bound) instead of collapsing empty binary payloads to VT_NULL.
+                    nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
+                    if (count > 0)
                     {
-                        cloned = ByteArray([]);
-                        return true;
+                        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, lower), count)
+                            .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
                     }
-                    byte[] copy = new Span<byte>(SafeArrays.ElementPointer(psa, lower), count).ToArray();
-                    cloned = ByteArray(copy);
+                    cloned = OwnedVariant.TakeArray(copy, VarType.UI1);
                     return true;
                 }
             default:

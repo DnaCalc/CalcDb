@@ -795,7 +795,7 @@ internal sealed class ParametersObject : AdoObject
         if (AdoSqlText.IsSelect(rewritten))
         {
             using CalcDb.Sql.BoundSelect? plan = CalcDb.Sql.BoundSelect.Prepare(rewritten, session.SqlWithViews, out CalcDb.Sql.SqlFailure? sqlFail, ansi92Like: true);
-            if (sqlFail is not null && AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, sqlFail, out Failure? linkedRefusal))
+            if (sqlFail is not null && session.TryLinkedTargetRefusal(sqlFail, out Failure? linkedRefusal))
             {
                 return CallResult.Fail(linkedRefusal!);
             }
@@ -814,7 +814,7 @@ internal sealed class ParametersObject : AdoObject
         else if (CalcDb.Sql.ActionParser.IsAction(rewritten))
         {
             using CalcDb.Sql.BoundAction? plan = CalcDb.Sql.BoundAction.Prepare(rewritten, session.Sql, out CalcDb.Sql.SqlFailure? sqlFail);
-            if (sqlFail is not null && AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, sqlFail, out Failure? linkedRefusal))
+            if (sqlFail is not null && session.TryLinkedTargetRefusal(sqlFail, out Failure? linkedRefusal))
             {
                 return CallResult.Fail(linkedRefusal!);
             }

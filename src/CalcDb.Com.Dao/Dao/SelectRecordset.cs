@@ -1811,9 +1811,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (_keyset.LastLiveIndex() is int lastAdded)
         {
+            Database.Sql.ClearLastLinkedError();
             MoveOutcome lastCursor = Cursor.MoveLast();
             if (Cursor.FetchFailure is { } fetch)
             {
+                if (SelectRoute.TryLinkedTargetFailure(Database, fetch, this) is { } linkedFetch)
+                {
+                    return linkedFetch;
+                }
                 return CallResult.Fail(fetch.IsNotModelled ? Failure.NotModelled(fetch.NotModelled!, fetch.Message) : Failure.Dao(fetch.Number, Source, fetch.Message));
             }
             if (lastCursor == MoveOutcome.NotSupported && RecordsetType == 8)
@@ -2113,12 +2118,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorFirstNonDeleted(out int rawOrdinal)
     {
+        Database.Sql.ClearLastLinkedError();
         rawOrdinal = 0;
         MoveOutcome outcome = Cursor.MoveFirst();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
             && IsDeletedSingleTableCursorRow(rawOrdinal))
         {
+            Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MoveNext();
             rawOrdinal++;
         }
@@ -2127,12 +2134,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorLastNonDeleted(out int rawOrdinal)
     {
+        Database.Sql.ClearLastLinkedError();
         MoveOutcome outcome = Cursor.MoveLast();
         rawOrdinal = (int)Math.Max(0, Cursor.RecordCount - 1);
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
             && IsDeletedSingleTableCursorRow(rawOrdinal))
         {
+            Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MovePrevious();
             rawOrdinal--;
         }
@@ -2141,11 +2150,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorNextNonDeleted(ref int rawOrdinal)
     {
+        Database.Sql.ClearLastLinkedError();
         MoveOutcome outcome = Cursor.MoveNext();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
             && IsDeletedSingleTableCursorRow(rawOrdinal))
         {
+            Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MoveNext();
             rawOrdinal++;
         }
@@ -2154,11 +2165,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private MoveOutcome StepCursorPreviousNonDeleted(ref int rawOrdinal)
     {
+        Database.Sql.ClearLastLinkedError();
         MoveOutcome outcome = Cursor.MovePrevious();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
             && IsDeletedSingleTableCursorRow(rawOrdinal))
         {
+            Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MovePrevious();
             rawOrdinal--;
         }
@@ -3419,6 +3432,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _readsNullAfterAddNewRollback = false;
         if (Cursor.FetchFailure is { } fetch)
         {
+            if (SelectRoute.TryLinkedTargetFailure(Database, fetch, this) is { } linkedFetch)
+            {
+                return linkedFetch;
+            }
             if (_isDerived && !fetch.IsNotModelled && fetch.Phase == SqlPhase.Fetch && fetch.Number is 13 or 94 or 3464)
             {
                 // r-expr-1b/route-recordset-filter-sort #47[0].3, #47[1].3, #47[2].3:
@@ -3653,6 +3670,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     CaptureSeeChangesRow();
                     return CallResult.Nothing;
                 }
+                Database.Sql.ClearLastLinkedError();
                 return Moved(Cursor.Move(0));
             }
             if (rows.Value > 0)
@@ -3694,6 +3712,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         int prevOrdinal = _selectOrdinal;
         bool wasBof = Cursor.Bof;
         bool wasEof = Cursor.Eof;
+        Database.Sql.ClearLastLinkedError();
         CallResult result = Moved(Cursor.Move(rows.Value));
         if (result.Failure is null)
         {
@@ -7961,11 +7980,16 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         NativeVariant value;
         SqlFailure? failure;
+        recordset.Database.Sql.ClearLastLinkedError();
         bool readOk = recordset.TryReadLazySnapshotCell(ordinal, out value, out failure)
             ? failure is null
             : recordset.Cursor.Read(ordinal, out value, out failure);
         if (!readOk)
         {
+            if (SelectRoute.TryLinkedTargetFailure(recordset.Database, failure!, fromCollect ? (DaoObject)recordset : recordset.Database) is { } linkedReadFail)
+            {
+                return linkedReadFail;
+            }
             if (failure!.IsNotModelled)
             {
                 if (failure.NotModelled == "NotModelled.FieldType"

@@ -403,6 +403,43 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public ComSqlDatabase Sql => _sql ??= new ComSqlDatabase(this);
 
+    /// <summary>
+    /// Map a linked-table bind/open/execute failure (recorded in <see cref="ComSqlDatabase.LastLinkedError"/>)
+    /// to an honest refusal so ADO never falsely reports 3078 ("cannot find input table") for broken Access links
+    /// or ODBC linked tables (W-08 / R-LINK-1 / BUG-CRB-042).
+    /// </summary>
+    internal bool TryLinkedTargetRefusal(SqlFailure failure, out Failure? refusal)
+    {
+        if (failure.Number == 3078 && Sql.LastLinkedError is { } linked)
+        {
+            refusal = linked.Error switch
+            {
+                LinkedTargetError.FileInUse => Failure.NotModelled(
+                    "NotModelled.LinkedTargetExclusiveConflict",
+                    $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded"),
+                LinkedTargetError.OdbcLinkedTable => Failure.NotModelled(
+                    "NotModelled.LinkedTable",
+                    linked.Detail ?? "ODBC linked table is not modelled"),
+                LinkedTargetError.FileNotFound => Failure.NotModelled(
+                    "NotModelled.AdoLinkedTargetError",
+                    $"ADO SQL linked-table target error 3024 (Could not find file '{linked.FullPath}') has no retained ACE OLE DB record"),
+                LinkedTargetError.UnrecognizedFormat => Failure.NotModelled(
+                    "NotModelled.AdoLinkedTargetError",
+                    $"ADO SQL linked-table target error 3343 (Unrecognized database format '{linked.FullPath}') has no retained ACE OLE DB record"),
+                LinkedTargetError.LockedExclusively => Failure.NotModelled(
+                    "NotModelled.AdoLinkedTargetError",
+                    $"ADO SQL linked-table target error 3045 (Could not use '{linked.FullPath}'; file already in use) has no retained ACE OLE DB record"),
+                LinkedTargetError.InvalidPassword => Failure.NotModelled(
+                    "NotModelled.AdoLinkedTargetError",
+                    $"ADO SQL linked-table target error 3031 (Not a valid password for '{linked.FullPath}') has no retained ACE OLE DB record"),
+                _ => null,
+            };
+            return refusal is not null;
+        }
+        refusal = null;
+        return false;
+    }
+
     /// <summary><see cref="ISqlDatabase"/> view over <see cref="Sql"/> that also exposes saved SELECT views for <c>SELECT ... FROM V1</c> (r-q50-jk44-ddl-vis/ddl-view-create-drop-*).</summary>
     public ISqlDatabase SqlWithViews => _sqlWithViews ??= new AdoSqlViewDatabase(this);
 
@@ -3844,9 +3881,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.AdoSavedActionQuery", $"Connection.Execute of saved UPDATE query '{query.Name}': {rendered.NotModelled}"));
             }
+            session.Sql.ClearLastLinkedError();
             using BoundAction? plan = BoundAction.Prepare(sql, session.Sql, out SqlFailure? prepFail);
             if (plan is null)
             {
+                if (session.TryLinkedTargetRefusal(prepFail!, out Failure? linkedPrepRefusal))
+                {
+                    return CallResult.Fail(linkedPrepRefusal!);
+                }
                 MappedProviderError? mapped = AdoSqlErrors.TryMap(prepFail!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: true);
                 if (mapped is null)
                 {
@@ -3879,6 +3921,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             ActionOutcome outcome;
             try
             {
+                session.Sql.ClearLastLinkedError();
                 outcome = ActionExecutor.Execute(
                     plan,
                     session.Sql,
@@ -3892,6 +3935,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
             }
             if (!outcome.Succeeded)
             {
+                if (session.TryLinkedTargetRefusal(outcome.Failure!, out Failure? linkedExecRefusal))
+                {
+                    return CallResult.Fail(linkedExecRefusal!);
+                }
                 MappedProviderError? mapped = AdoSqlErrors.TryMap(outcome.Failure!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: true, session: session.Core);
                 if (mapped is null)
                 {
@@ -4007,6 +4054,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             ActionOutcome outcome;
             while (true)
             {
+                session.Sql.ClearLastLinkedError();
                 outcome = ActionExecutor.Execute(
                     effectiveSql,
                     session.Sql,
@@ -4044,6 +4092,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
         failure = null;
         if (outcome.Failure is { } sqlFailure)
         {
+            if (session.TryLinkedTargetRefusal(sqlFailure, out Failure? linkedAsyncRefusal))
+            {
+                failure = linkedAsyncRefusal!;
+                return false;
+            }
             if (sqlFailure.IsNotModelled && sqlFailure.NotModelled != "NotModelled.ReadOnlyAction")
             {
                 failure = Failure.NotModelled(sqlFailure.NotModelled!, sqlFailure.Message);
@@ -4233,7 +4286,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (outcome.Failure is { } sqlFailure)
         {
-            if (AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, sqlFailure, out Failure? linkedRefusal))
+            if (session.TryLinkedTargetRefusal(sqlFailure, out Failure? linkedRefusal))
             {
                 return CallResult.Fail(linkedRefusal!);
             }
