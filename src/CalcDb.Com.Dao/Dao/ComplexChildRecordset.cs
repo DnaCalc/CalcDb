@@ -26,6 +26,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Type", (self, args) => Live(self, r => Int16(2)))
         .Get("Name", (self, args) => Live(self, r => Text(r._info.ColumnName)))
+        .Get("Updatable", (self, args) => Live(self, r => r.UpdatableResult()))
+        .Get("Transactions", (self, args) => Live(self, r => r.TransactionsResult()))
+        .Get("Bookmarkable", (self, args) => Live(self, _ => Bool(true)))
         .Get("RecordCount", (self, args) => Live(self, r => Int32(r._seenCount)))
         .Get("BOF", (self, args) => Live(self, r => Bool(r.Bof)))
         .Get("EOF", (self, args) => Live(self, r => Bool(r.Eof)))
@@ -50,6 +53,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private readonly DatabaseObject _database;
     private readonly ComDatabaseSession _targetSession;
+    private readonly string _parentTableName;
     private readonly CatalogEntry _flatEntry;
     private readonly TableDefinition _flatTable;
     private readonly ComplexColumnInfo _info;
@@ -83,6 +87,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private ComplexChildRecordsetObject(
         DatabaseObject database,
         ComDatabaseSession targetSession,
+        string parentTableName,
         CatalogEntry flatEntry,
         TableDefinition flatTable,
         ComplexColumnInfo info,
@@ -100,6 +105,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     {
         _database = database;
         _targetSession = targetSession;
+        _parentTableName = parentTableName;
         _flatEntry = flatEntry;
         _flatTable = flatTable;
         _info = info;
@@ -171,6 +177,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 $"Complex field '{parentComplexCol.Name}' (type {info?.DaoComplexType}) is not recorded");
             return CallResult.Fail(failure);
         }
+        CatalogEntry? parentEntry = catalog.Entries.FirstOrDefault(e => e.Id == parentTableId);
+        if (parentEntry is null)
+        {
+            failure = Failure.NotImplemented($"Parent table ({parentTableId}) not found in catalog");
+            return CallResult.Fail(failure);
+        }
         CatalogEntry? flatEntry = catalog.Entries.FirstOrDefault(e => e.Id == info.FlatTableId);
         if (flatEntry is null)
         {
@@ -198,6 +210,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         var rs = new ComplexChildRecordsetObject(
             database,
             targetSession,
+            parentEntry.Name,
             flatEntry,
             flatTable,
             info,
@@ -224,6 +237,9 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     public bool Closed => _directlyClosed || _closedFromDatabase || _isParentClosed();
     internal string FlatTableName => _flatEntry.Name;
     internal ComDatabaseSession TargetSession => _targetSession;
+    internal bool IsParentUpdatable => _isParentUpdatable();
+    internal string ParentTableName => _parentTableName;
+    internal string ComplexColumnName => _info.ColumnName;
     public bool Bof => _rows.Count == 0 || _pos < 0;
     public bool Eof => _rows.Count == 0 || _pos >= _rows.Count;
     private bool IsOnDeletedSlot => _pos >= 0 && _pos < _rows.Count && _rows[_pos].RowId is null;
@@ -332,6 +348,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         var clone = new ComplexChildRecordsetObject(
             _database,
             _targetSession,
+            _parentTableName,
             _flatEntry,
             _flatTable,
             _info,
@@ -378,6 +395,20 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             _fields = null;
         }
     }
+
+    private CallResult UpdatableResult() => !_isParentUpdatable()
+        // evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 call 44): Updatable is False when parent is read-only/snapshot.
+        ? Bool(false)
+        : CallResult.Fail(Failure.NotModelled(
+            "NotModelled.ComplexChildUpdatable",
+            "Complex child Recordset2.Updatable on an updatable parent recordset is not recorded"));
+
+    private CallResult TransactionsResult() => !_isParentUpdatable()
+        // evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 call 45): Transactions is False when parent is read-only/snapshot.
+        ? Bool(false)
+        : CallResult.Fail(Failure.NotModelled(
+            "NotModelled.ComplexChildTransactions",
+            "Complex child Recordset2.Transactions on an updatable parent recordset is not recorded"));
 
     private static CallResult Live(ComObject self, Func<ComplexChildRecordsetObject, CallResult> op)
     {
@@ -1595,9 +1626,33 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
         .Get("Name", (self, args) => Live(self, f => Text(f.Column.Name)))
         .Get("Type", (self, args) => Live(self, f => ColumnFacts.DaoType(f.Column) is int t ? Int16(t) : CallResult.Fail(Failure.NotImplemented($"Field.Type of {f.Column.Name}"))))
         .Get("Size", (self, args) => Live(self, f => ColumnFacts.Size(f.Column) is int s ? Int32(s) : Int32(0)))
+        .Get("Attributes", (self, args) => Live(self, f => f.Attributes()))
         .Get("OrdinalPosition", (self, args) => Live(self, f => Int16(f._ordinal)))
+        .Get("Required", (self, args) => Live(self, _ => Bool(false)))
+        .Get("AllowZeroLength", (self, args) => Live(self, _ => Bool(false)))
+        .Get("DataUpdatable", (self, args) => Live(self, f => !f._owner.IsParentUpdatable
+            ? Bool(false)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.ComplexChildFieldUpdatable", $"Field.DataUpdatable of complex child field {f.Column.Name} on an updatable parent recordset is not recorded"))))
+        .Get("SourceTable", (self, args) => Live(self, f => Text($"{f._owner.ParentTableName}.{f._owner.ComplexColumnName}")))
+        .Get("SourceField", (self, args) => Live(self, f => Text(f.Column.Name)))
         .Get("CollectionIndex", (self, args) => Live(self, f => Int16(f._ordinal)))
+        .Get("CollatingOrder", (self, args) => Live(self, f => Int32(ColumnFacts.CollatingOrder(f.Column))))
+        .Get("ValidateOnSet", (self, args) => Live(self, f => !f._owner.IsParentUpdatable
+            ? Bool(false)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.ComplexChildFieldValidateOnSet", $"Field.ValidateOnSet of complex child field {f.Column.Name} on an updatable parent recordset is not recorded"))))
+        .Get("ForeignName", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("IsComplex", (self, args) => Live(self, f => Bool(false)))
+        .Get("Expression", (self, args) => Live(self, _ => Text("")))
+        .Get("ValidationRule", (self, args) => Live(self, _ => Text("")))
+        .Get("ValidationText", (self, args) => Live(self, _ => Text("")))
+        .Get("DefaultValue", (self, args) => Live(self, _ => Text("")))
+        .Get("AppendOnly", (self, args) => Live(self, _ => Bool(false)))
+        .Get("FieldSize", (self, args) => Live(self, f => f.FieldSize()))
+        .Get("OriginalValue", (self, args) => Live(self, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
+        .Get("VisibleValue", (self, args) => Live(self, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
+        .Get("Precision", (self, args) => Live(self, f => f.PrecisionOrScale(isPrecision: true)))
+        .Get("Scale", (self, args) => Live(self, f => f.PrecisionOrScale(isPrecision: false)))
+        .Get("Properties", (self, args) => Live(self, f => f.PropertiesCollection()))
         .Get("Value", (self, args) => ((ComplexChildFieldObject)self).Value())
         .Put("Value", (self, args) => ((ComplexChildFieldObject)self).Assign(args[^1]))
         .Method("LoadFromFile", (self, args) => ((ComplexChildFieldObject)self).LoadFromFile(args[0]))
@@ -1606,6 +1661,7 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
     private readonly ComplexChildFieldsObject _fields;
     private readonly ComplexChildRecordsetObject _owner;
     private readonly int _ordinal;
+    private PropertiesObject? _properties;
 
     public ComplexChildFieldObject(ComplexChildFieldsObject fields, ComplexChildRecordsetObject owner, int ordinal)
         : base(Decl, Vtable, owner.Engine, "DAO.Field")
@@ -1674,8 +1730,95 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
         return _owner.SaveToFile(Column, path);
     }
 
+    private CallResult Attributes()
+    {
+        if (_owner.IsParentUpdatable)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildFieldUpdatable",
+                $"Field.Attributes of complex child field {Column.Name} on an updatable parent recordset is not recorded"));
+        }
+        return ColumnFacts.Attributes(Column, updatable: false) is int a
+            ? Int32(a)
+            : CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ComplexChildFieldAttributes",
+                $"Field.Attributes of complex child field {Column.Name} is not recorded"));
+    }
+
+    private CallResult FieldSize()
+    {
+        if (ColumnFacts.DaoType(Column) is not int type)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.FieldSize of {Column.Name}"));
+        }
+        if (type is not (11 or 12))
+        {
+            return type is 4 or 8 or 10
+                ? Fail(3259, DaoErrors.InvalidFieldType)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildFieldSizeType",
+                    $"Field.FieldSize of complex child field {Column.Name} (type {type}) is not recorded"));
+        }
+        CallResult read = _owner.ReadField(Column);
+        try
+        {
+            if (read.Failure is { } readFail)
+            {
+                return readFail.Kind == FailureKind.Dao && readFail.Number == 3021
+                    ? Fail(3021, DaoErrors.NoCurrentRecord)
+                    : CallResult.Fail(readFail);
+            }
+            NativeVariant val = read.HasScalar ? read.Scalar : *read.Value!.Pointer;
+            return (VarType)val.Vt switch
+            {
+                VarType.Null => Int32(0),
+                VarType.Bstr when type == 12 => Int32(Bstrs.Chars(val.Pointer).Length * 2),
+                VarType.Array | VarType.UI1 when type == 11 && val.Pointer != 0 =>
+                    SafeArrays.Shape(val.Pointer) is [{ Lower: 0 } dim]
+                        ? Int32(dim.Count)
+                        : CallResult.Fail(Failure.NotModelled("NotModelled.ComplexChildFieldSizeOle", $"Field.FieldSize of complex OLE array shape on {Column.Name} is not recorded")),
+                var other => CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ComplexChildFieldSizeValue",
+                    $"Field.FieldSize of {other} on complex child field {Column.Name} (type {type}) is not recorded")),
+            };
+        }
+        finally
+        {
+            read.ReleaseUntaken();
+            read.Value?.Dispose();
+        }
+    }
+
+    private CallResult PrecisionOrScale(bool isPrecision)
+    {
+        if (ColumnFacts.DaoType(Column) is int type
+            && _owner.Info.DaoComplexType is 101 or 109
+            && type is 4 or 8 or 10 or 11 or 12)
+        {
+            // evidence/r-cplx-rebuild/read-cx-attach (5350cdaed9.a1 calls 43[0..5].15[22,23].2) &
+            // evidence/r-cplx-rebuild/read-cx-mv-text (833023e918.a1 call 51[0].15[22,23].2):
+            // Precision and Scale on child fields fail 3078 naming the complex column ('Att' / 'Tags') without IErrorInfo.
+            return Fail(3078, CalcDb.Sql.SqlMessages.NoInputTable(_owner.ComplexColumnName));
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            isPrecision ? "NotModelled.ComplexChildFieldPrecision" : "NotModelled.ComplexChildFieldScale",
+            $"Field.{(isPrecision ? "Precision" : "Scale")} of complex child field {Column.Name} (complex type {_owner.Info.DaoComplexType}) is not recorded"));
+    }
+
+    private CallResult PropertiesCollection()
+    {
+        if (ColumnFacts.DaoType(Column) is not int type)
+        {
+            return CallResult.Fail(Failure.NotImplemented($"Field.Properties of {Column.Name}"));
+        }
+        _properties ??= new PropertiesObject(this, BuiltInProperties.TableDefField((short)type));
+        return Object(_properties);
+    }
+
     protected override void OnFinalRelease()
     {
+        _properties?.Release();
+        _properties = null;
         _fields.Released(_ordinal);
         _fields.Release();
     }
