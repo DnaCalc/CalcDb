@@ -413,19 +413,45 @@ public sealed partial class PageCache
             int length = inPlace.Length;
             byte[]? scratch = null;
             byte[]? seenInPlace;
+            bool leaseReturned = false;
             try
             {
                 scratch = ArrayPool<byte>.Shared.Rent(length);
                 Span<byte> scratchSpan = scratch.AsSpan(0, length);
                 inPlace.Span.CopyTo(scratchSpan);
                 seenInPlace = AcceptDelta(pageNumber, scratchSpan, delta);
-                scratchSpan.CopyTo(inPlace.Span);
-            }
-            catch
-            {
                 lock (_latch)
                 {
                     ReturnLease(leasedImage);
+                    leaseReturned = true;
+                    if (_closed)
+                    {
+                        return new EditResult(null, PinFailureKind.SessionClosed);
+                    }
+                    if (overlay.Disposed)
+                    {
+                        ObjectDisposedException.ThrowIf(true, overlay);
+                    }
+                    if (overlay.Publishing || overlay.PublicationEpoch != publicationEpoch)
+                    {
+                        throw new InvalidOperationException("The overlay is in a publication attempt.");
+                    }
+                    // Commit mutated bytes into the live MutablePrivate frame only after all state guards pass
+                    // under _latch so a rejected concurrent edit never mutates the frame without updating Deltas.
+                    scratchSpan.CopyTo(inPlace.Span);
+                    OverlayPage page = overlay.Pages[pageNumber];
+                    page.Deltas.Add((delta, seenInPlace));
+                    return new EditResult(page.Current, null);
+                }
+            }
+            catch
+            {
+                if (!leaseReturned)
+                {
+                    lock (_latch)
+                    {
+                        ReturnLease(leasedImage);
+                    }
                 }
                 throw;
             }
@@ -435,25 +461,6 @@ public sealed partial class PageCache
                 {
                     ArrayPool<byte>.Shared.Return(scratch);
                 }
-            }
-            lock (_latch)
-            {
-                ReturnLease(leasedImage);
-                if (_closed)
-                {
-                    return new EditResult(null, PinFailureKind.SessionClosed);
-                }
-                if (overlay.Disposed)
-                {
-                    ObjectDisposedException.ThrowIf(true, overlay);
-                }
-                if (overlay.Publishing || overlay.PublicationEpoch != publicationEpoch)
-                {
-                    throw new InvalidOperationException("The overlay is in a publication attempt.");
-                }
-                OverlayPage page = overlay.Pages[pageNumber];
-                page.Deltas.Add((delta, seenInPlace));
-                return new EditResult(page.Current, null);
             }
         }
 

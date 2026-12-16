@@ -341,13 +341,10 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
                     }
 
                     // Honest settlement: never hide a kernel lock whose cleanup unlock failed (II-09 §8).
+                    NativeGrant? borrowedToRelease = matchedAliasResult.Granted ? matchedAliasResult.Grant : null;
                     NativeGrant retainedGrant;
                     lock (_latch)
                     {
-                        if (matchedAliasResult.Granted && matchedAliasResult.Grant is { } borrowed)
-                        {
-                            borrowed.RemoveBorrower(request.LogicalOwnerId);
-                        }
                         retainedGrant = new NativeGrant
                         {
                             GrantId = ++_nextGrantId,
@@ -366,6 +363,12 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
                         var failedEntry = new GrantEntry(retainedGrant, file, receipt);
                         _active.Add(failedEntry);
                         _entriesByGrant.Add(retainedGrant, failedEntry);
+                    }
+                    // Release our borrower claim via Release() outside _latch so that if other borrowers already
+                    // left while TryUnlockSafe ran, the borrowed OS lock is properly unlocked rather than orphaned.
+                    if (borrowedToRelease is not null)
+                    {
+                        _ = Release(borrowedToRelease, request.LogicalOwnerId);
                     }
                     request.Outcome = NativeRangeOutcome.Failed;
                     request.FailureError = unlockErr ?? ErrorInvalidHandle;

@@ -469,7 +469,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
 
         // On an overlapped handle, UnlockFileEx may settle asynchronously via ERROR_IO_PENDING; wait for settlement
         // via GetOverlappedResult before recycling the OVERLAPPED slot (II-03 §2.4, T-LOCK-13, BUG-CRB-052).
-        if (ok || error == Kernel32.ErrorIoPending)
+        if (!ok && error == Kernel32.ErrorIoPending)
         {
             if (UnlockGetOverlappedResultForTest is { } testWait)
             {

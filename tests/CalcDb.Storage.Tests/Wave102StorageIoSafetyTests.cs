@@ -323,6 +323,12 @@ public sealed class Wave102StorageIoSafetyTests : IDisposable
             release.Set();
             await Assert.ThrowsAsync<InvalidOperationException>(() => inPlaceTask.WaitAsync(TimeSpan.FromSeconds(5)));
             attempt.Dispose();
+            // Rejected in-place edit must NOT have mutated the live MutablePrivate frame bytes (byte 0 stays Marker(3), byte 10 stays 0xCC).
+            using (PagePin afterRejected = overlay.Pin(3).Pin!)
+            {
+                Assert.Equal(ControlledFile.Marker(3), afterRejected.Bytes[0]);
+                Assert.Equal((byte)0xCC, afterRejected.Bytes[10]);
+            }
             // Conservation verifies frame.IoReferences == 0 (ReturnLease ran) and zero leaked owners.
             Conservation.Conserved(cache);
         }

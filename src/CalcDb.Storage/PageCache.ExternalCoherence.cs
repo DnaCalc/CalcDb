@@ -247,7 +247,9 @@ public sealed partial class PageCache
                 if (hasLiveCert
                     && protectedCertificate!.ProtectsPage(pageNumber)
                     && (protectedCertificate.HasCapturedImage(CurrentImageUnderLatch(pageNumber))
-                        || (!_pages.ContainsKey(pageNumber) && !_directory.ContainsKey(DefaultImage(pageNumber)))))
+                        || (!protectedCertificate.CapturedPageImages.ContainsKey(pageNumber)
+                            && !_pages.ContainsKey(pageNumber)
+                            && !_directory.ContainsKey(DefaultImage(pageNumber)))))
                 {
                     protectedPages.Add(pageNumber);
                     protectedSet?.Add(pageNumber);
@@ -305,11 +307,13 @@ public sealed partial class PageCache
                 }
                 foreach (ExternalReferenceLink link in protectedCertificate.ProtectedReferenceSet)
                 {
-                    if (invalidatedSet is null || !invalidatedSet.Contains(link.SourcePage))
+                    if ((invalidatedSet is null || !invalidatedSet.Contains(link.SourcePage))
+                        && !protectedCertificate.CapturedPageImages.ContainsKey(link.SourcePage))
                     {
                         exemptOrBacked?.Add(link.SourcePage);
                     }
-                    if (invalidatedSet is null || !invalidatedSet.Contains(link.TargetPage))
+                    if ((invalidatedSet is null || !invalidatedSet.Contains(link.TargetPage))
+                        && !protectedCertificate.CapturedPageImages.ContainsKey(link.TargetPage))
                     {
                         exemptOrBacked?.Add(link.TargetPage);
                     }

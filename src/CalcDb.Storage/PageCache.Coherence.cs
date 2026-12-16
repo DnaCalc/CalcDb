@@ -241,7 +241,13 @@ public sealed class PublicationAttempt : IDisposable
         {
             RetainBeforeImages = true;
         }
-        CancellationToken drainCancellation = cancellation.CanBeCanceled ? cancellation : options.Cancellation;
+        using CancellationTokenSource? linkedDrainCts = cancellation.CanBeCanceled
+            && options.Cancellation.CanBeCanceled
+            && cancellation != options.Cancellation
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellation, options.Cancellation)
+            : null;
+        CancellationToken drainCancellation = linkedDrainCts?.Token
+            ?? (cancellation.CanBeCanceled ? cancellation : options.Cancellation);
         PublicationOutcome outcome = PublicationOutcome.Ok;
         while (outcome.Succeeded && Step < PublicationStep.Published)
         {
