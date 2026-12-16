@@ -222,19 +222,23 @@ public static class ActionParser
             }
             if (depth == 0 && IsWordStart(c))
             {
+                bool qualified = i > 0 && text[i - 1] is '.' or '!';
                 int q = i;
                 while (q < text.Length && IsWordPart(text[q]))
                 {
                     q++;
                 }
-                ReadOnlySpan<char> w = text[i..q];
-                if (w.Equals("INTO", StringComparison.OrdinalIgnoreCase))
+                if (!qualified)
                 {
-                    return true;
-                }
-                if (w.Equals("FROM", StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
+                    ReadOnlySpan<char> w = text[i..q];
+                    if (w.Equals("INTO", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    if (w.Equals("FROM", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
                 }
                 i = q;
                 continue;

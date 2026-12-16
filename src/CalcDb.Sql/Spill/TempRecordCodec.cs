@@ -834,35 +834,39 @@ public static unsafe class TempRecordCodec
         BinaryPrimitives.WriteUInt32LittleEndian(hdr[28..], 0u);
 
         List<TempOwnerHandle>? registeredHandles = null;
-        for (int i = 0; i < cells.Length; i++)
+        bool committed = false;
+        try
         {
-            if (!TryEncodeCell(cells[i], destination, context, cancellation, out TempOwnerHandle? registeredHandle, out failure))
+            for (int i = 0; i < cells.Length; i++)
+            {
+                if (!TryEncodeCell(cells[i], destination, context, cancellation, ref registeredHandles, out failure))
+                {
+                    return false;
+                }
+                int currentFrameLen = destination.Count - startPos;
+                if (currentFrameLen > maxFrame)
+                {
+                    failure = SqlFailure.ResourceExceeded(
+                        SqlPhase.Open,
+                        "Resource.TempRecordFrameTooLarge",
+                        $"encoded temporary record length {currentFrameLen} exceeds limit {maxFrame}");
+                    return false;
+                }
+            }
+
+            uint totalLength = checked((uint)(destination.Count - startPos));
+            BinaryPrimitives.WriteUInt32LittleEndian(CollectionsMarshal.AsSpan(destination)[startPos..], totalLength);
+            committed = true;
+            return true;
+        }
+        finally
+        {
+            if (!committed)
             {
                 ReleaseRegisteredHandles(context, registeredHandles);
                 CollectionsMarshal.SetCount(destination, startPos);
-                return false;
-            }
-            if (registeredHandle is { } handle)
-            {
-                registeredHandles ??= [];
-                registeredHandles.Add(handle);
-            }
-            int currentFrameLen = destination.Count - startPos;
-            if (currentFrameLen > maxFrame)
-            {
-                ReleaseRegisteredHandles(context, registeredHandles);
-                CollectionsMarshal.SetCount(destination, startPos);
-                failure = SqlFailure.ResourceExceeded(
-                    SqlPhase.Open,
-                    "Resource.TempRecordFrameTooLarge",
-                    $"encoded temporary record length {currentFrameLen} exceeds limit {maxFrame}");
-                return false;
             }
         }
-
-        uint totalLength = checked((uint)(destination.Count - startPos));
-        BinaryPrimitives.WriteUInt32LittleEndian(CollectionsMarshal.AsSpan(destination)[startPos..], totalLength);
-        return true;
     }
 
     public static bool TryEncode(
@@ -910,10 +914,9 @@ public static unsafe class TempRecordCodec
         List<byte> destination,
         TempCodecContext? context,
         CancellationToken cancellation,
-        out TempOwnerHandle? registeredHandle,
+        ref List<TempOwnerHandle>? registeredHandles,
         out SqlFailure? failure)
     {
-        registeredHandle = null;
         failure = null;
         ushort tag = cell.Vt;
         VarType vt = (VarType)tag;
@@ -1065,8 +1068,15 @@ public static unsafe class TempRecordCodec
                         $"non-spillable {vt} value requires a TempOwnerTable");
                     return false;
                 }
-                // I-02 / D-VALUE-1 / K-VALUE / T-SQL-55 (BUG-CRB-015): retain an independent COM reference owned by
-                // TempOwnerTable and release it on table entry release/dispose or registration failure.
+                // I-02 / D-VALUE-1 / K-VALUE / T-SQL-55 (BUG-CRB-015): grow destination and tracking list BEFORE
+                // retaining the COM reference / registering in TempOwnerTable so OOM or OverflowException cannot
+                // strand an active handle or COM refcount.
+                int cellBytes = CellHeaderBytes + TempOwnerHandle.EncodedBytes;
+                int cellOffset = destination.Count;
+                CollectionsMarshal.SetCount(destination, checked(cellOffset + cellBytes));
+                registeredHandles ??= [];
+                registeredHandles.EnsureCapacity(registeredHandles.Count + 1);
+
                 _ = SelectValues.AddRefUnknown(cell.Pointer);
                 if (!context.OwnerTable.TryRegister(
                         vt,
@@ -1078,10 +1088,11 @@ public static unsafe class TempRecordCodec
                         out failure))
                 {
                     _ = SelectValues.ReleaseUnknown(cell.Pointer);
+                    CollectionsMarshal.SetCount(destination, cellOffset);
                     return false;
                 }
-                registeredHandle = handle;
-                Span<byte> span = AppendSpan(destination, CellHeaderBytes + TempOwnerHandle.EncodedBytes);
+                registeredHandles.Add(handle);
+                Span<byte> span = CollectionsMarshal.AsSpan(destination).Slice(cellOffset, cellBytes);
                 WriteCellHeader(span, tag, TempCellPayloadKind.OwnerTableHandle, TempOwnerHandle.EncodedBytes);
                 handle.Write(span[CellHeaderBytes..]);
                 return true;

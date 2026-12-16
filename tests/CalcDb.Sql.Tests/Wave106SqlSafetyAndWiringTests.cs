@@ -238,21 +238,34 @@ public sealed unsafe class Wave106SqlSafetyAndWiringTests
             new() { Vt = (ushort)VarType.R8, Double = -1.5 },
             new() { Vt = (ushort)VarType.Currency, Int64 = -15000 },                                                             // -1.5000
             new() { Vt = (ushort)VarType.I4, Int64 = -1 },
+            new() { Vt = (ushort)VarType.I2, Int64 = -1 },
+            new() { Vt = (ushort)VarType.Bool, Int64 = -1 },
+            new() { Vt = (ushort)VarType.R8, Double = -double.Epsilon },                                                         // negative subnormal
             new() { Vt = (ushort)VarType.R8, Double = -0.0 },
             new() { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToInt32Bits(-0.0f) },
             new() { Vt = (ushort)VarType.R8, Double = +0.0 },
             new() { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToInt32Bits(+0.0f) },
+            new() { Vt = (ushort)VarType.Date, Double = 0.0 },
             new() { Vt = (ushort)VarType.I8, Int64 = 0 },
             new() { Vt = (ushort)VarType.I4, Int64 = 0 },
+            new() { Vt = (ushort)VarType.UI1, Int64 = 0 },
+            new() { Vt = (ushort)VarType.Bool, Int64 = 0 },
             new() { Vt = (ushort)VarType.Currency, Int64 = 0 },
+            new() { Vt = (ushort)VarType.R8, Double = double.Epsilon },                                                          // positive subnormal
             new() { Vt = (ushort)VarType.Currency, Int64 = 1 },                                                                  // 0.0001 exact
             new() { Vt = (ushort)VarType.R8, Double = 0.0001 },                                                                  // binary64 > 1/10000
             new() { Vt = (ushort)VarType.Currency, Int64 = 2500 },                                                               // 0.2500 exact
             new() { Vt = (ushort)VarType.R8, Double = 0.25 },
             new() { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToInt32Bits(0.25f) },
+            new() { Vt = (ushort)VarType.UI1, Int64 = 1 },
+            new() { Vt = (ushort)VarType.I2, Int64 = 1 },
             new() { Vt = (ushort)VarType.I8, Int64 = 1 },
             new() { Vt = (ushort)VarType.Currency, Int64 = 10000 },
             new() { Vt = (ushort)VarType.R8, Double = 1.0 },
+            new() { Vt = (ushort)VarType.Date, Double = 1.0 },
+            new() { Vt = (ushort)VarType.Currency, Int64 = 625L * ((1L << 53) + 1) },                                            // 54-bit odd dyadic Currency (non-exact-double)
+            new() { Vt = (ushort)VarType.Currency, Int64 = 625L * ((1L << 53) + 2) },                                            // exact-double dyadic Currency (2^49 + 0.125)
+            new() { Vt = (ushort)VarType.R8, Double = (double)(1L << 49) + 0.125 },                                              // 2^49 + 0.125 exact
             new() { Vt = (ushort)VarType.Currency, Int64 = 9223372036854770000L },                                               // 922337203685477.0000
             new() { Vt = (ushort)VarType.I8, Int64 = 922337203685477L },
             new() { Vt = (ushort)VarType.R8, Double = 922337203685477.0 },
@@ -450,6 +463,11 @@ public sealed unsafe class Wave106SqlSafetyAndWiringTests
 
         Assert.True(ActionParser.HasTopLevelIntoBeforeFrom(selectDateInto));
         Assert.True(ActionParser.IsMakeTable(selectDateInto));
+
+        // Dot/bang-qualified INTO/FROM column names must not be misclassified as top-level keywords.
+        Assert.False(ActionParser.HasTopLevelIntoBeforeFrom("SELECT T.INTO FROM T"));
+        Assert.True(ActionParser.HasTopLevelIntoBeforeFrom("SELECT T.FROM, ID INTO OutT FROM T"));
+        Assert.False(ActionParser.HasTopLevelIntoBeforeFrom("SELECT T!INTO FROM T"));
     }
 
     [Fact]
@@ -497,6 +515,18 @@ public sealed unsafe class Wave106SqlSafetyAndWiringTests
         Assert.Null(stmtUnterm);
         Assert.NotNull(fUnterm);
         Assert.Equal("NotModelled.DdlCheckSyntax", fUnterm!.NotModelled);
+
+        // Date literals (#...#) are also skipped consistently with other SQL lexical scanners.
+        DdlStatement? stmtDate = DdlParser.Parse("CREATE TABLE T (D DATETIME, CONSTRAINT CK_D CHECK (D >= #2025-01-01#))", out SqlFailure? fDate, allowAdoCheck: true);
+        Assert.Null(fDate);
+        var ctDate = Assert.IsType<CreateTableStatement>(stmtDate);
+        DdlTableConstraint ckDate = Assert.Single(ctDate.TableConstraints, c => c.Kind == DdlConstraintKind.Check);
+        Assert.Equal("D >= #2025-01-01#", ckDate.CheckExpression);
+
+        DdlStatement? stmtUntermDate = DdlParser.Parse("CREATE TABLE T (D DATETIME, CONSTRAINT CK_D CHECK (D >= #2025-01-01))", out SqlFailure? fUntermDate, allowAdoCheck: true);
+        Assert.Null(stmtUntermDate);
+        Assert.NotNull(fUntermDate);
+        Assert.Equal("NotModelled.DdlCheckSyntax", fUntermDate!.NotModelled);
     }
 
     // =================================================================================================================

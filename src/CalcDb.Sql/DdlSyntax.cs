@@ -1512,6 +1512,17 @@ public static class DdlParser
                     _p = close + 1;
                     continue;
                 }
+                if (ch == '#')
+                {
+                    int close = s.IndexOf('#', _p + 1);
+                    if (close < 0)
+                    {
+                        failure = Open("NotModelled.DdlCheckSyntax", "unterminated date literal in CHECK expression");
+                        return false;
+                    }
+                    _p = close + 1;
+                    continue;
+                }
                 if (ch == '(')
                 {
                     depth++;
