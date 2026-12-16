@@ -1290,8 +1290,17 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         && index.Physical.Columns.All(static c => c.Ascending)
         && index.Columns.All(static c => c.TypeCode is NativeTypes.Long or NativeTypes.Text);
 
-    public CompiledChange CompileDelete(MutationSemantics semantics, RowId root, PrivateOverlay? seen = null, bool deferTableDefCounts = false, bool tableCursorDelete = false, bool catalogDelete = false)
+    private static bool HasComplexOrAppendOnlyBacking(MutationSemantics semantics, TableDefinition table) =>
+        semantics.HasAppendOnlyColumns
+        || table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex)
+        || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
+
+    public CompiledChange CompileDelete(MutationSemantics semantics, RowId root, PrivateOverlay? seen = null, bool deferTableDefCounts = false, bool tableCursorDelete = false, bool catalogDelete = false, bool allowChainedCatalogOleReleaseAtClose = false)
     {
+        if (!catalogDelete && HasComplexOrAppendOnlyBacking(semantics, _table))
+        {
+            return NotWritten($"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
+        }
         if (_pageCount == 0)
         {
             return NotWritten("file page count is not supplied for delete usage-map check");
@@ -1351,7 +1360,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 // lv-op-delete-row-chain; evidence/r-q22-lv-open/lv-free-timing-delete-chain) and R-CAT-1 CAT-Q r-q39
                 // (evidence/r-q39-querydef-bytes/delete-querydef-*, sql-put-*): DELETE removes a single LVAL row from its
                 // page (or retires an emptied catalog LVAL page to Close), or clears a chain's pages from the LV owned map.
-                if (!RemoveLongValue(c, row.Body[lvRead.Start..lvRead.End], allocator, seen, lvEdits, clearedFreeLvalPages: null, out string? lvFailure, catalogDelete: catalogDelete, releasedAtClose: lvReleasedAtClose))
+                if (!RemoveLongValue(c, row.Body[lvRead.Start..lvRead.End], allocator, seen, lvEdits, clearedFreeLvalPages: null, out string? lvFailure, catalogDelete: catalogDelete, releasedAtClose: lvReleasedAtClose, allowChainedCatalogOleReleaseAtClose: allowChainedCatalogOleReleaseAtClose))
                 {
                     return NotWritten($"field {c.Name} of row {root}: {lvFailure}");
                 }
@@ -1598,6 +1607,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     public CompiledChange CompileRelease(MutationSemantics semantics, out int rows, PrivateOverlay? seen = null)
     {
         rows = 0;
+        if (HasComplexOrAppendOnlyBacking(semantics, _table))
+        {
+            return NotWritten($"NotModelled.Edit.ComplexRowDelete: releasing pages of table '{semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
+        }
         if (_pageCount == 0)
         {
             return NotWritten("file page count is not supplied for the owned-map traversal");
@@ -3191,7 +3204,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         HashSet<uint>? clearedFreeLvalPages,
         out string? failure,
         bool catalogDelete = false,
-        List<uint>? releasedAtClose = null)
+        List<uint>? releasedAtClose = null,
+        bool allowChainedCatalogOleReleaseAtClose = false)
     {
         if (LongValuePlan.Inspect(storedField, out failure) is not { } plan)
         {
@@ -3300,7 +3314,16 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (plan.Form == LongValueForm.Chain)
         {
-            if (c.TypeCode != NativeTypes.Memo && c.CalculatedResultType != NativeTypes.Memo)
+            // R-LINK-1 / R-FMT-2 (evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages 0509ce8de5.a1):
+            // RefreshLink on an attached linked table with a chained MSysObjects.Lv OLE value clears the chain pages
+            // from MSysObjects.Lv's owned map immediately (page 6 offset 3486: 3c -> 0c) and releases them in page 1
+            // at Database.Close (page 1 offset 4038: c0 -> f0). Non-RefreshLink OLE chain deletes stay refused by name.
+            bool isRecordedCatalogOleChainRelease = catalogDelete
+                && allowChainedCatalogOleReleaseAtClose
+                && releasedAtClose is not null
+                && c.TypeCode == NativeTypes.Ole
+                && IsAccdb(seen);
+            if (c.TypeCode != NativeTypes.Memo && c.CalculatedResultType != NativeTypes.Memo && !isRecordedCatalogOleChainRelease)
             {
                 failure = "freeing a chained Long Binary (OLE) long value is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open; all lv-op-* and lv-free-timing-* records use Memo)";
                 return false;
@@ -3345,7 +3368,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
                     return false;
                 }
-                edits.Add(freeGlobal);
+                if (isRecordedCatalogOleChainRelease)
+                {
+                    releasedAtClose!.Add(chainPage);
+                }
+                else
+                {
+                    edits.Add(freeGlobal);
+                }
             }
             failure = null;
             return true;

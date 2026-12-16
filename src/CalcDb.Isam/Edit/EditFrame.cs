@@ -166,7 +166,7 @@ public sealed class TableEditContext(
     /// <summary>Whether this table is the parent side of at least one enforced relationship.</summary>
     public bool HasEnforcedParentRelations => Relationships?.HasEnforcedParentRelations ?? false;
 
-    /// <summary>Optional catalog-supplied post-mutation hook (e.g., AppendOnly VersionHistory insert) invoked after an insert or modify is accepted.</summary>
+    /// <summary>Optional catalog-supplied companion hook (e.g., AppendOnly VersionHistory insert) invoked inside the parent's atomic AcceptBatch before Clear/cursor notifications (BUG-CRB-038; II-08).</summary>
     public Func<TransactionCoordinator, RowChangeKind, IReadOnlyList<NativeValue>, IReadOnlyList<NativeValue>?, UpdateOutcome?>? AfterRowMutation { get; set; }
 }
 
@@ -182,6 +182,27 @@ public sealed class TableEditContext(
 /// </summary>
 public sealed class EditFrame : IDisposable
 {
+    private sealed class ActiveCompanionBatch(
+        TransactionCoordinator workspace,
+        Func<AcceptedRowChange, AcceptOutcome> apply,
+        List<LockResource> footprint,
+        LockLifetime held)
+    {
+        public TransactionCoordinator Workspace { get; } = workspace;
+
+        public Func<AcceptedRowChange, AcceptOutcome> Apply { get; } = apply;
+
+        public List<LockResource> Footprint { get; } = footprint;
+
+        public LockLifetime Held { get; } = held;
+    }
+
+    [ThreadStatic]
+    private static ActiveCompanionBatch? t_activeCompanionBatch;
+
+    private static bool HasComplexOrAppendOnlyBacking(MutationSemantics semantics) =>
+        semantics.HasAppendOnlyColumns
+        || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
     private readonly TableEditContext _table;
     private readonly IRecordCursor _cursor;
     private readonly TransactionCoordinator _workspace;
@@ -517,7 +538,9 @@ public sealed class EditFrame : IDisposable
                     deferredNonEmptyAttForNew = deferNonEmptyAttachmentAutoNumber;
                 }
             }
-            if (!deferNonEmptyAttachmentAutoNumber && counter.Increment == 1 && !s.HasCheckConstraints && !_workspace.InStatement && _workspace.Depth == 0 && _table.Writer is { } writer && _workspace.Publisher is not null && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
+            bool inCompanionBatch = t_activeCompanionBatch is { } activeAddBatch
+                && ReferenceEquals(activeAddBatch.Workspace, _workspace);
+            if (!inCompanionBatch && !deferNonEmptyAttachmentAutoNumber && counter.Increment == 1 && !s.HasCheckConstraints && !_workspace.InStatement && _workspace.Depth == 0 && _table.Writer is { } writer && _workspace.Publisher is not null && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
             {
                 CompiledChange advance = writer.CompileAutoNumberAdvance(unchecked((uint)(int)newTicket.Value), _workspace.OverlayOf(writer.File));
                 if (advance.Change is not { } compiled)
@@ -551,7 +574,7 @@ public sealed class EditFrame : IDisposable
             // recordset AddNew remains unrecorded and refused on Rollback (MutationOpen.AutoNumberIncrement).
             // On a CHECK table, defer recording until Update confirms CheckStage won with 3317
             // (evidence/r-q31-sql-check-2/autonum-rs-viol-txn-rollback) so unrecorded cases leave no side effect.
-            if (_workspace.Depth > 0 && !_workspace.InStatement && !s.HasCheckConstraints && _table.Writer is { } txnWriter && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
+            if (!inCompanionBatch && _workspace.Depth > 0 && !_workspace.InStatement && !s.HasCheckConstraints && _table.Writer is { } txnWriter && newTicket!.Value is >= int.MinValue and <= int.MaxValue)
             {
                 string? unrecorded = counter.Increment == 1 ? null : $"increment {counter.Increment} on recordset AddNew";
                 _workspace.RecordConsumedAutoNumber(txnWriter.File, s.Table.FirstPage, unchecked((uint)(int)newTicket.Value), counter.Increment, reseed: false, unrecorded);
@@ -1847,17 +1870,40 @@ public sealed class EditFrame : IDisposable
                 MutationOpen.AutoNumberReseed,
                 $"explicit AutoNumber value below counter taking a new data page on {s.TableName} is not recorded (qualified.md R-TXN-1 TXN-STMT Open)");
         }
-        if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held) is { } refusedClosure)
+        ActiveCompanionBatch? activeBatch = t_activeCompanionBatch is { } currentBatch
+            && ReferenceEquals(currentBatch.Workspace, _workspace)
+            ? currentBatch
+            : null;
+        if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held, activeBatch: activeBatch) is { } refusedClosure)
         {
             return refusedClosure;
         }
+        RowChangeKind changeKind = mode == EditMode.AddNew ? RowChangeKind.Insert : RowChangeKind.Modify;
+        NativeValue[]? priorOriginals = mode == EditMode.Edit ? _originals : null;
         AcceptedRowChange change;
         AcceptOutcome accepted;
-        if (cascades is { Count: > 0 })
+        if (activeBatch is not null)
+        {
+            if (cascades is { Count: > 0 })
+            {
+                return new UpdateOutcome(null, MutationOpen.Relationship, "cascading update inside a companion mutation batch is not recorded");
+            }
+            if (_table.AfterRowMutation is not null)
+            {
+                return new UpdateOutcome(null, MutationOpen.Publication, "nested companion row mutation inside an active companion batch is not recorded");
+            }
+            change = new AcceptedRowChange(s, changeKind, _original, values, assigned, used, physical);
+            accepted = activeBatch.Apply(change);
+            if (!accepted.Accepted)
+            {
+                return new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+            }
+        }
+        else if (cascades is { Count: > 0 })
         {
             UpdateOutcome cascadeOutcome = AcceptWithCascades(
                 s,
-                mode == EditMode.AddNew ? RowChangeKind.Insert : RowChangeKind.Modify,
+                changeKind,
                 _original,
                 values,
                 assigned,
@@ -1866,16 +1912,39 @@ public sealed class EditFrame : IDisposable
                 cascades,
                 ref footprint,
                 held,
-                out accepted);
+                out accepted,
+                afterRowMutation: _table.AfterRowMutation,
+                priorOriginals: priorOriginals);
             if (!accepted.Accepted)
             {
                 return cascadeOutcome;
             }
             change = cascadeOutcome.Change!;
         }
+        else if (_table.AfterRowMutation is { } companionHook)
+        {
+            UpdateOutcome companionOutcome = AcceptWithCompanionHook(
+                s,
+                changeKind,
+                _original,
+                values,
+                assigned,
+                used,
+                physical,
+                companionHook,
+                priorOriginals,
+                ref footprint,
+                held,
+                out accepted);
+            if (!accepted.Accepted)
+            {
+                return companionOutcome;
+            }
+            change = companionOutcome.Change!;
+        }
         else
         {
-            change = new AcceptedRowChange(s, mode == EditMode.AddNew ? RowChangeKind.Insert : RowChangeKind.Modify, _original, values, assigned, used, physical);
+            change = new AcceptedRowChange(s, changeKind, _original, values, assigned, used, physical);
             accepted = _workspace.Accept(change);
             if (!accepted.Accepted)
             {
@@ -1937,14 +2006,6 @@ public sealed class EditFrame : IDisposable
             }
             _workspace.AppendDeferredCloseEdits(deferWriter.File, countsCommit.Change.Edits);
         }
-        NativeValue[]? priorOriginals = mode == EditMode.Edit ? _originals : null;
-        UpdateOutcome? afterOutcome = accepted.Open == MutationOpen.None
-            ? _table.AfterRowMutation?.Invoke(
-                _workspace,
-                mode == EditMode.AddNew ? RowChangeKind.Insert : RowChangeKind.Modify,
-                values,
-                priorOriginals)
-            : null;
         Clear();
         if (mode == EditMode.Edit && _cursor is IMutableCursor updatedCursor)
         {
@@ -1958,10 +2019,6 @@ public sealed class EditFrame : IDisposable
             && _cursor is IMutableCursor mutable)
         {
             insertedOrdinal = mutable.OnRowInserted(insertedRow);
-        }
-        if (afterOutcome is { Succeeded: false } failedAfter)
-        {
-            return failedAfter;
         }
         // An automatic operation that could not be published is accepted and named (the change set keeps it).
         return new UpdateOutcome(null, accepted.Open, accepted.Detail, change, insertedOrdinal);
@@ -2070,6 +2127,13 @@ public sealed class EditFrame : IDisposable
         if (s.HasCheckConstraints)
         {
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
+        }
+        if (HasComplexOrAppendOnlyBacking(s))
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
         }
         if (_workspace.HasAcceptedChange(s, row)
             && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && !_workspace.InStatement && !_table.HasRelationships && _table.Relationships is null))
@@ -2216,6 +2280,13 @@ public sealed class EditFrame : IDisposable
         if (s.HasCheckConstraints)
         {
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
+        }
+        if (HasComplexOrAppendOnlyBacking(s))
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: deleting rows from table '{s.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
         }
         if (_workspace.HasAcceptedChanges(s))
         {
@@ -2383,14 +2454,16 @@ public sealed class EditFrame : IDisposable
     }
 
     /// <summary>Lock the pages of the physical closure the footprint does not hold yet (II-09 §24); null when granted.</summary>
-    private UpdateOutcome? LockClosure(PhysicalChange compiled, ref LockResource[] footprint, LockLifetime lifetime, bool reportLockedBySession = false)
+    private UpdateOutcome? LockClosure(PhysicalChange compiled, ref LockResource[] footprint, LockLifetime lifetime, bool reportLockedBySession = false, ActiveCompanionBatch? activeBatch = null)
     {
         if (_table.Footprints is not { } fp)
         {
             return null;
         }
         LockResource[] held = footprint;
-        LockResource[] extra = [.. compiled.Footprint.Where(r => !held.Contains(r))];
+        LockResource[] extra = activeBatch is not null
+            ? [.. compiled.Footprint.Where(r => !held.Contains(r) && !activeBatch.Footprint.Contains(r))]
+            : [.. compiled.Footprint.Where(r => !held.Contains(r))];
         if (extra.Length == 0)
         {
             return null;
@@ -2398,11 +2471,21 @@ public sealed class EditFrame : IDisposable
         LockAcquisition got = _workspace.Lock(fp.File, extra, lifetime);
         if (got.Conflict is { } conflict)
         {
-            UnlockFootprint(footprint, lifetime);
-            footprint = [];
+            if (activeBatch is null)
+            {
+                UnlockFootprint(footprint, lifetime);
+                footprint = [];
+            }
             return ConflictOutcome(conflict, reportLockedBySession);
         }
-        footprint = [.. footprint, .. extra];
+        if (activeBatch is not null)
+        {
+            activeBatch.Footprint.AddRange(extra);
+        }
+        else
+        {
+            footprint = [.. footprint, .. extra];
+        }
         return null;
     }
 
@@ -2534,15 +2617,34 @@ public sealed class EditFrame : IDisposable
             }
         }
         footprint = [.. pages];
+        ActiveCompanionBatch? activeBatch = t_activeCompanionBatch is { } currentBatch
+            && ReferenceEquals(currentBatch.Workspace, _workspace)
+            ? currentBatch
+            : null;
+        LockResource[] toLock = activeBatch is not null
+            ? [.. pages.Where(r => !activeBatch.Footprint.Contains(r))]
+            : footprint;
         LockLifetime lifetime = _workspace.ChangeLifetime;
         fp.File.LastConflictHolder = null;
-        LockAcquisition got = _workspace.Lock(fp.File, footprint, lifetime);
-        if (got.Conflict is { } conflict)
+        if (toLock.Length > 0)
+        {
+            LockAcquisition got = _workspace.Lock(fp.File, toLock, lifetime);
+            if (got.Conflict is { } conflict)
+            {
+                footprint = [];
+                return ConflictOutcome(conflict);
+            }
+            if (activeBatch is not null)
+            {
+                activeBatch.Footprint.AddRange(toLock);
+                footprint = [];
+            }
+            fp.File.OnWriteLockAcquired?.Invoke(fp.File, toLock);
+        }
+        else if (activeBatch is not null)
         {
             footprint = [];
-            return ConflictOutcome(conflict);
         }
-        fp.File.OnWriteLockAcquired?.Invoke(fp.File, footprint);
         if (!LockEdits && !StoredRowUnchanged(out string? unread, out bool deleted))
         {
             if (deleted)
@@ -3256,6 +3358,68 @@ public sealed class EditFrame : IDisposable
     /// cascaded child row atomically (and rolls back or commits together inside an explicit BeginTrans:
     /// <c>r-def-cat-txn/txn-cascade-delete-rollback-and-commit</c>).
     /// </summary>
+    private UpdateOutcome AcceptWithCompanionHook(
+        MutationSemantics parentSemantics,
+        RowChangeKind parentKind,
+        RowId? parentOriginal,
+        NativeValue[] parentValues,
+        bool[] parentAssigned,
+        GeneratedTicket? parentTicket,
+        CompiledChange parentCompiled,
+        Func<TransactionCoordinator, RowChangeKind, IReadOnlyList<NativeValue>, IReadOnlyList<NativeValue>?, UpdateOutcome?> companionHook,
+        NativeValue[]? priorOriginals,
+        ref LockResource[] footprint,
+        LockLifetime held,
+        out AcceptOutcome accepted)
+    {
+        var parentChange = new AcceptedRowChange(parentSemantics, parentKind, parentOriginal, parentValues, parentAssigned, parentTicket, parentCompiled);
+        List<LockResource> batchFootprint = [.. footprint];
+        UpdateOutcome? companionFailure = null;
+        try
+        {
+            accepted = _workspace.AcceptBatch(apply =>
+            {
+                AcceptOutcome parentResult = apply(parentChange);
+                if (!parentResult.Accepted)
+                {
+                    return parentResult;
+                }
+                ActiveCompanionBatch? previous = t_activeCompanionBatch;
+                t_activeCompanionBatch = new ActiveCompanionBatch(_workspace, apply, batchFootprint, held);
+                try
+                {
+                    UpdateOutcome? afterOutcome = companionHook(_workspace, parentKind, parentValues, priorOriginals);
+                    if (afterOutcome is { Succeeded: false } failedAfter)
+                    {
+                        companionFailure = failedAfter;
+                        return new AcceptOutcome(false, failedAfter.Error, failedAfter.Open, failedAfter.Detail);
+                    }
+                    return new AcceptOutcome(true);
+                }
+                finally
+                {
+                    t_activeCompanionBatch = previous;
+                }
+            });
+        }
+        catch
+        {
+            footprint = [.. batchFootprint];
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            throw;
+        }
+
+        footprint = [.. batchFootprint];
+        if (!accepted.Accepted)
+        {
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            return companionFailure ?? new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+        }
+        return new UpdateOutcome(null, accepted.Open, accepted.Detail, parentChange);
+    }
+
     private UpdateOutcome AcceptWithCascades(
         MutationSemantics parentSemantics,
         RowChangeKind parentKind,
@@ -3267,7 +3431,9 @@ public sealed class EditFrame : IDisposable
         IReadOnlyList<CascadeStep> cascades,
         ref LockResource[] footprint,
         LockLifetime held,
-        out AcceptOutcome accepted)
+        out AcceptOutcome accepted,
+        Func<TransactionCoordinator, RowChangeKind, IReadOnlyList<NativeValue>, IReadOnlyList<NativeValue>?, UpdateOutcome?>? afterRowMutation = null,
+        NativeValue[]? priorOriginals = null)
     {
         accepted = default;
         if (!_workspace.InStatement)
@@ -3307,6 +3473,24 @@ public sealed class EditFrame : IDisposable
                     MutationOpen.Rule,
                     $"CHECK constraint {DescribeCheckConstraints(targetCtx.Semantics)} on {targetCtx.Semantics.TableName}: cascading write onto a table with a CHECK constraint is not recorded");
             }
+            if (cascades[i].Kind == RowChangeKind.Modify && targetCtx.Semantics.HasCalculatedColumns)
+            {
+                UnlockFootprint(footprint, held);
+                footprint = [];
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.Relationship,
+                    $"update cascade into child table '{targetCtx.Semantics.TableName}' with calculated column(s) is not recorded (BUG-CRB-038)");
+            }
+            if (cascades[i].Kind == RowChangeKind.Delete && HasComplexOrAppendOnlyBacking(targetCtx.Semantics))
+            {
+                UnlockFootprint(footprint, held);
+                footprint = [];
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.Relationship,
+                    $"delete cascade into child table '{targetCtx.Semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
+            }
         }
         // Acquire initial row locks on every cascade target before opening the OperationFrame.
         // In-process lock conflict on a cascade child row is not recorded (only cross-process is:
@@ -3334,65 +3518,94 @@ public sealed class EditFrame : IDisposable
 
         var parentChange = new AcceptedRowChange(parentSemantics, parentKind, parentOriginal, parentValues, parentAssigned, parentTicket, parentCompiled);
         List<LockResource> batchFootprint = [.. footprint];
-        accepted = _workspace.AcceptBatch(apply =>
+        UpdateOutcome? companionFailure = null;
+        try
         {
-            AcceptOutcome parentResult = apply(parentChange);
-            if (!parentResult.Accepted)
+            accepted = _workspace.AcceptBatch(apply =>
             {
-                return parentResult;
-            }
-            foreach (CascadeStep step in cascades)
-            {
-                TableEditContext childCtx = step.TargetContext;
-                SameWidthWriter childWriter = childCtx.Writer!;
-                CompiledChange childCompiled = step.Kind == RowChangeKind.Delete
-                    ? childWriter.CompileDelete(childCtx.Semantics, step.TargetRow, _workspace.OverlayOf(file), deferTableDefCounts: false, tableCursorDelete: false)
-                    : childWriter.Compile(
-                        childCtx.Semantics,
-                        step.TargetRow,
-                        step.NewValues!,
-                        _workspace.OverlayOf(file),
-                        inStatement: _workspace.InStatement,
-                        inExplicitTransaction: _workspace.Depth > 0,
-                        hasPriorGlobalMapActivity: _workspace.HasGlobalMapActivity(file));
-                if (childCompiled.Change is not { } childPhysical)
+                AcceptOutcome parentResult = apply(parentChange);
+                if (!parentResult.Accepted)
                 {
-                    return new AcceptOutcome(false, null, MutationOpen.Publication, $"cascade {step.Kind} on {childCtx.Semantics.TableName} row {step.TargetRow}: {childCompiled.NotWritten}");
+                    return parentResult;
                 }
-                LockResource[] extra = [.. childPhysical.Footprint.Where(r => !batchFootprint.Contains(r))];
-                if (extra.Length > 0)
+                foreach (CascadeStep step in cascades)
                 {
-                    LockAcquisition got = _workspace.Lock(file, extra, held);
-                    if (got.Conflict is { } conflict)
+                    TableEditContext childCtx = step.TargetContext;
+                    SameWidthWriter childWriter = childCtx.Writer!;
+                    CompiledChange childCompiled = step.Kind == RowChangeKind.Delete
+                        ? childWriter.CompileDelete(childCtx.Semantics, step.TargetRow, _workspace.OverlayOf(file), deferTableDefCounts: false, tableCursorDelete: false)
+                        : childWriter.Compile(
+                            childCtx.Semantics,
+                            step.TargetRow,
+                            step.NewValues!,
+                            _workspace.OverlayOf(file),
+                            inStatement: _workspace.InStatement,
+                            inExplicitTransaction: _workspace.Depth > 0,
+                            hasPriorGlobalMapActivity: _workspace.HasGlobalMapActivity(file));
+                    if (childCompiled.Change is not { } childPhysical)
                     {
-                        return new AcceptOutcome(false, null, MutationOpen.Conflict, $"in-process lock conflict on cascade child page {conflict.Resource.Page} ({conflict.Resource.Purpose}) held by locker {conflict.Holder.Value} is not recorded");
+                        return new AcceptOutcome(false, null, MutationOpen.Publication, $"cascade {step.Kind} on {childCtx.Semantics.TableName} row {step.TargetRow}: {childCompiled.NotWritten}");
                     }
-                    batchFootprint.AddRange(extra);
+                    LockResource[] extra = [.. childPhysical.Footprint.Where(r => !batchFootprint.Contains(r))];
+                    if (extra.Length > 0)
+                    {
+                        LockAcquisition got = _workspace.Lock(file, extra, held);
+                        if (got.Conflict is { } conflict)
+                        {
+                            return new AcceptOutcome(false, null, MutationOpen.Conflict, $"in-process lock conflict on cascade child page {conflict.Resource.Page} ({conflict.Resource.Purpose}) held by locker {conflict.Holder.Value} is not recorded");
+                        }
+                        batchFootprint.AddRange(extra);
+                    }
+                    NativeValue[] childValues = step.NewValues ?? [];
+                    var childChange = new AcceptedRowChange(
+                        childCtx.Semantics,
+                        step.Kind,
+                        step.TargetRow,
+                        childValues,
+                        new bool[childValues.Length],
+                        null,
+                        childCompiled);
+                    AcceptOutcome childResult = apply(childChange);
+                    if (!childResult.Accepted)
+                    {
+                        return childResult;
+                    }
                 }
-                NativeValue[] childValues = step.NewValues ?? [];
-                var childChange = new AcceptedRowChange(
-                    childCtx.Semantics,
-                    step.Kind,
-                    step.TargetRow,
-                    childValues,
-                    new bool[childValues.Length],
-                    null,
-                    childCompiled);
-                AcceptOutcome childResult = apply(childChange);
-                if (!childResult.Accepted)
+                if (afterRowMutation is not null)
                 {
-                    return childResult;
+                    ActiveCompanionBatch? previous = t_activeCompanionBatch;
+                    t_activeCompanionBatch = new ActiveCompanionBatch(_workspace, apply, batchFootprint, held);
+                    try
+                    {
+                        UpdateOutcome? afterOutcome = afterRowMutation(_workspace, parentKind, parentValues, priorOriginals);
+                        if (afterOutcome is { Succeeded: false } failedAfter)
+                        {
+                            companionFailure = failedAfter;
+                            return new AcceptOutcome(false, failedAfter.Error, failedAfter.Open, failedAfter.Detail);
+                        }
+                    }
+                    finally
+                    {
+                        t_activeCompanionBatch = previous;
+                    }
                 }
-            }
-            return new AcceptOutcome(true);
-        });
+                return new AcceptOutcome(true);
+            });
+        }
+        catch
+        {
+            footprint = [.. batchFootprint];
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            throw;
+        }
 
         footprint = [.. batchFootprint];
         if (!accepted.Accepted)
         {
             UnlockFootprint(footprint, held);
             footprint = [];
-            return new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+            return companionFailure ?? new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
         }
         return new UpdateOutcome(null, accepted.Open, accepted.Detail, parentChange);
     }

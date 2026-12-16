@@ -133,6 +133,12 @@ internal sealed class CatalogRelationshipProbe(
         return null;
     }
 
+    private readonly record struct ChildFailure(string ParentTable, Relationship Relation, bool IsPartialNull);
+
+    private static bool HasComplexOrAppendOnlyBacking(MutationSemantics semantics) =>
+        semantics.HasAppendOnlyColumns
+        || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
+
     public RelationshipOutcome CheckUpdate(
         ReadOnlySpan<NativeValue> candidate,
         ReadOnlySpan<NativeValue> originals,
@@ -140,7 +146,7 @@ internal sealed class CatalogRelationshipProbe(
         RowId? self,
         TransactionCoordinator workspace)
     {
-        List<string> childFailures = [];
+        List<ChildFailure> childFailures = [];
         List<string> parentFailures = [];
         List<string> cascadingTables = [];
         List<CascadeStep>? cascades = null;
@@ -210,7 +216,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             if (nullCount > 0)
             {
-                AddDistinct(childFailures, r.Table);
+                AddDistinctChildFailure(childFailures, r, isPartialNull: true);
                 continue;
             }
             if (!AllLongValues(fkValues, out NativeKind badFkKind))
@@ -274,7 +280,7 @@ internal sealed class CatalogRelationshipProbe(
             }
             if (matches.Count == 0)
             {
-                AddDistinct(childFailures, r.Table);
+                AddDistinctChildFailure(childFailures, r, isPartialNull: false);
             }
         }
 
@@ -401,7 +407,7 @@ internal sealed class CatalogRelationshipProbe(
             }
         }
 
-        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades);
+        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades, isEdit: isEdit);
     }
 
     public RelationshipOutcome CheckDelete(
@@ -574,6 +580,11 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"update cascade into shared foreign-key column '{childName}.{fkCol.Name}' is not recorded";
             return false;
         }
+        if (childCtx.Semantics.HasCalculatedColumns)
+        {
+            openDetail = $"update cascade into child table '{childName}' with calculated column(s) is not recorded (BUG-CRB-038)";
+            return false;
+        }
         if (childCtx.Semantics.TableRule is not null || childCtx.Semantics.Columns[fkCol.Ordinal].Rule is not null)
         {
             openDetail = $"update cascade into child table '{childName}' with validation rules is not recorded";
@@ -638,6 +649,11 @@ internal sealed class CatalogRelationshipProbe(
     {
         openDetail = null;
         string childName = childCtx.Semantics.TableName;
+        if (HasComplexOrAppendOnlyBacking(childCtx.Semantics))
+        {
+            openDetail = $"delete cascade into child table '{childName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)";
+            return false;
+        }
         if (!workspace.InStatement)
         {
             openDetail = $"delete cascade on '{r.Name}' outside a SQL action statement (recordset Delete) is not recorded";
@@ -706,6 +722,11 @@ internal sealed class CatalogRelationshipProbe(
         {
             (TableEditContext curCtx, RowId curRow) = queue.Dequeue();
             string curName = curCtx.Semantics.TableName;
+            if (HasComplexOrAppendOnlyBacking(curCtx.Semantics))
+            {
+                openDetail = $"delete cascade into table '{curName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)";
+                return false;
+            }
             if (workspace.HasAcceptedChange(curCtx.Semantics, curRow))
             {
                 openDetail = $"delete cascade on '{r.Name}' meets child row {curRow} already changed by this Workspace";
@@ -1062,21 +1083,52 @@ internal sealed class CatalogRelationshipProbe(
         }
     }
 
+    private static void AddDistinctChildFailure(List<ChildFailure> list, Relationship relation, bool isPartialNull)
+    {
+        if (!list.Any(existing => CatalogRelationshipContext.NamesEqual(existing.ParentTable, relation.Table)))
+        {
+            list.Add(new ChildFailure(relation.Table, relation, isPartialNull));
+        }
+    }
+
     private static RelationshipOutcome CombineOutcome(
-        List<string> childFailures,
+        List<ChildFailure> childFailures,
         List<string> parentFailures,
         List<string> cascadingTables,
         string? openDetail,
         List<CascadeStep>? cascades,
-        bool isDelete = false)
+        bool isDelete = false,
+        bool isEdit = false)
     {
         if (childFailures.Count > 0 && parentFailures.Count > 0)
         {
-            return RelationshipOutcome.AmbiguousOrder($"both child (3201: {string.Join(", ", childFailures)}) and parent (3200: {string.Join(", ", parentFailures)}) referential checks failed on the same row");
+            return RelationshipOutcome.AmbiguousOrder($"both child (3201: {string.Join(", ", childFailures.Select(static f => f.ParentTable))}) and parent (3200: {string.Join(", ", parentFailures)}) referential checks failed on the same row");
         }
         if (childFailures.Count > 1)
         {
-            return RelationshipOutcome.AmbiguousOrder($"multiple enforced relationships failed 3201 ({string.Join(", ", childFailures)}): reporting order is open (qualified.md CAT-D Open)");
+            // R-CAT-1 CAT-D (evidence/r-q-cat-txn-lock/cat-d-two-relations-shared-fk-columns 9659b7f177.a1 call 78):
+            // on INSERT into a child table with two enforced single-column LONG relations (Attributes == 0, non-self-ref)
+            // sharing the same FK column where both miss their parent PK and MSysRelationships encounter order agrees with
+            // relation-name and parent-table-name order, ACE reports 3201 naming the first parent table. Every other
+            // multi-FK conflict (distinct FK columns, UPDATE, order disagreement, partial-Null, 3+ relations) stays refused.
+            bool isRecordedSharedFkInsertOrder = !isEdit
+                && !isDelete
+                && childFailures.Count == 2
+                && !childFailures[0].IsPartialNull
+                && !childFailures[1].IsPartialNull
+                && childFailures[0].Relation.Attributes == 0
+                && childFailures[1].Relation.Attributes == 0
+                && childFailures[0].Relation.Columns.Count == 1
+                && childFailures[1].Relation.Columns.Count == 1
+                && !CatalogRelationshipContext.NamesEqual(childFailures[0].Relation.Table, childFailures[0].Relation.ForeignTable)
+                && !CatalogRelationshipContext.NamesEqual(childFailures[1].Relation.Table, childFailures[1].Relation.ForeignTable)
+                && CatalogRelationshipContext.NamesEqual(childFailures[0].Relation.Columns[0].Foreign, childFailures[1].Relation.Columns[0].Foreign)
+                && StringComparer.OrdinalIgnoreCase.Compare(childFailures[0].Relation.Name, childFailures[1].Relation.Name) <= 0
+                && StringComparer.OrdinalIgnoreCase.Compare(childFailures[0].ParentTable, childFailures[1].ParentTable) <= 0;
+            if (!isRecordedSharedFkInsertOrder)
+            {
+                return RelationshipOutcome.AmbiguousOrder($"multiple enforced relationships failed 3201 ({string.Join(", ", childFailures.Select(static f => f.ParentTable))}): reporting order is open (qualified.md CAT-D Open)");
+            }
         }
         if (!isDelete && parentFailures.Count > 1)
         {
@@ -1094,9 +1146,9 @@ internal sealed class CatalogRelationshipProbe(
         {
             return RelationshipOutcome.NotModelled(openDetail);
         }
-        if (childFailures.Count == 1)
+        if (childFailures.Count >= 1)
         {
-            return RelationshipOutcome.MissingParent(childFailures[0]);
+            return RelationshipOutcome.MissingParent(childFailures[0].ParentTable);
         }
         if (parentFailures.Count >= 1)
         {

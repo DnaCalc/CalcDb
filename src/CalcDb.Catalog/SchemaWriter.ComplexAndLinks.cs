@@ -284,11 +284,15 @@ public sealed partial class SchemaWriter
         }
         byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
         List<uint> releasedAtClose = [];
-        if (!DeleteLinkedObjectAndAces(work, aces, entry, releasedAtClose))
+        // R-LINK-1 (evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages 0509ce8de5.a1):
+        // RefreshLink deletes the old MSysObjects row (clearing any chained Lv OLE pages from MSysObjects.Lv's owned
+        // map immediately and releasing them in page 1 at Database.Close) and writes MSysObjects.Flags = 0x00200000
+        // (LinkedClearSavePwdFlag) when dbAttachSavePWD is active.
+        if (!DeleteLinkedObjectAndAces(work, p, aces, entry, releasedAtClose, allowChainedCatalogOleReleaseAtClose: true))
         {
             return work.NotWritten();
         }
-        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, connect, savePassword, dateCreateBits, dateUpdateBits))
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, connect, savePassword, dateCreateBits, dateUpdateBits, savePasswordFlags: LinkedClearSavePwdFlag))
         {
             return work.NotWritten();
         }
@@ -299,14 +303,20 @@ public sealed partial class SchemaWriter
     {
         var work = new Work(p);
         List<uint> releasedAtClose = [];
-        if (!DeleteLinkedObjectAndAces(work, aces, entry, releasedAtClose))
+        if (!DeleteLinkedObjectAndAces(work, p, aces, entry, releasedAtClose, allowChainedCatalogOleReleaseAtClose: false))
         {
             return work.NotWritten();
         }
         return work.Change(_cache, releasedAtClose);
     }
 
-    private bool DeleteLinkedObjectAndAces(Work work, TableDefinition aces, CatalogEntry entry, List<uint> releasedAtClose)
+    private bool DeleteLinkedObjectAndAces(
+        Work work,
+        FileParticipant participant,
+        TableDefinition aces,
+        CatalogEntry entry,
+        List<uint> releasedAtClose,
+        bool allowChainedCatalogOleReleaseAtClose)
     {
         IReadOnlyList<SystemRow>? aceRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysACEs", [("ObjectId", NativeTypes.Long)], out string? readFailure, _overlay);
         if (aceRows is null)
@@ -314,7 +324,33 @@ public sealed partial class SchemaWriter
             work.Fail("MSysACEs: " + readFailure);
             return false;
         }
-        if (!work.Delete(this, _catalog.ObjectTable, entry.Root, catalogDelete: true, releasedAtClose: releasedAtClose))
+        if (allowChainedCatalogOleReleaseAtClose)
+        {
+            using MutationSemantics objSemantics = MutationSemantics.Compile(_catalog.ObjectTable.FirstPage.ToString(), _catalog.ObjectTable, null, NoRules.Instance, _d.IndexDescriptor);
+            CompiledChange compiled = Writer(_catalog.ObjectTable).CompileDelete(
+                objSemantics,
+                entry.Root,
+                participant.Overlay,
+                catalogDelete: true,
+                allowChainedCatalogOleReleaseAtClose: true);
+            if (compiled.Change is not { } change)
+            {
+                work.Fail($"row {entry.Root} of TableDef {_catalog.ObjectTable.FirstPage}: {compiled.NotWritten}");
+                return false;
+            }
+            foreach (PageEdit e in change.Edits)
+            {
+                if (!work.Apply(e))
+                {
+                    return false;
+                }
+            }
+            if (change.ReleasedAtClose.Count > 0)
+            {
+                releasedAtClose.AddRange(change.ReleasedAtClose);
+            }
+        }
+        else if (!work.Delete(this, _catalog.ObjectTable, entry.Root, catalogDelete: true, releasedAtClose: releasedAtClose))
         {
             return false;
         }
@@ -341,7 +377,8 @@ public sealed partial class SchemaWriter
         string? connect,
         bool savePassword,
         ulong dateCreateBits,
-        ulong dateUpdateBits)
+        ulong dateUpdateBits,
+        int savePasswordFlags = AttachedSavePwdFlags)
     {
         TableDefinition objects = _catalog.ObjectTable;
         NativeValue[] row = new NativeValue[objects.Columns.Count];
@@ -350,8 +387,9 @@ public sealed partial class SchemaWriter
         Set(objects, row, "ParentId", Long(parentId));
         Set(objects, row, "Name", new NativeValue(NativeKind.Text) { Text = name });
         Set(objects, row, "Type", new NativeValue(NativeKind.Integer) { Integer = AttachedTableObjectType });
-        // r-enc-link/create-linked (71871f1208ea): dbAttachSavePWD sets Flags bit 0x20000000 and Connect="MS Access;PWD=...;".
-        Set(objects, row, "Flags", Long(NewTableFlags | (savePassword ? AttachedSavePwdFlags : 0)));
+        // r-enc-link/create-linked (71871f1208ea): CreateLinkedTable with dbAttachSavePWD sets 0x20000000 and Connect="MS Access;PWD=...;";
+        // r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1): RefreshLink writes 0x00200000 (LinkedClearSavePwdFlag).
+        Set(objects, row, "Flags", Long(NewTableFlags | (savePassword ? savePasswordFlags : 0)));
         Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
         Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
         Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });

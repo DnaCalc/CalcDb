@@ -439,7 +439,8 @@ public static class ComplexVersionHistory
         TransactionCoordinator workspace,
         RowChangeKind kind,
         IReadOnlyList<NativeValue> newValues,
-        IReadOnlyList<NativeValue>? oldValues)
+        IReadOnlyList<NativeValue>? oldValues,
+        Func<ulong>? nowDateBits = null)
     {
         if (!parentSemantics.HasAppendOnlyColumns)
         {
@@ -534,7 +535,9 @@ public static class ComplexVersionHistory
         ColumnDescriptor? modCol = flatTable.Columns.FirstOrDefault(c => c.Name.StartsWith("Modified_", StringComparison.OrdinalIgnoreCase) && c.TypeCode == NativeTypes.DateTime);
         if (modCol is not null)
         {
-            ulong dateBits = BitConverter.DoubleToUInt64Bits(DateTime.Now.ToOADate());
+            ulong dateBits = nowDateBits is not null
+                ? nowDateBits()
+                : BitConverter.DoubleToUInt64Bits(DateTime.Now.ToOADate());
             EditOutcome modAssign = vhFrame.AssignNative(modCol, new NativeValue(NativeKind.DateTime) { Bits = dateBits });
             if (!modAssign.Succeeded)
             {
