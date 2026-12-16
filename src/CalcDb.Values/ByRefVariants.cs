@@ -398,10 +398,28 @@ public static unsafe class ByRefVariants
 
         VarType targetType = targetRef->Type & ~VarType.ByRef;
         nint targetPtr = targetRef->Pointer;
+        nint sourceAddr = (nint)newValue.Pointer;
 
         if (targetType == VarType.Variant && !VarTypes.IsByRef(newValue.Type))
         {
             NativeVariant* dest = (NativeVariant*)targetPtr;
+            bool overlapsCell = targetPtr == sourceAddr
+                || (nuint)(targetPtr - sourceAddr) < (nuint)sizeof(NativeVariant)
+                || (nuint)(sourceAddr - targetPtr) < (nuint)sizeof(NativeVariant);
+            bool sameNonRefCountedHandle = !overlapsCell
+                && dest->Type == newValue.Type
+                && (dest->Type == VarType.Bstr || VarTypes.IsArray(dest->Type))
+                && dest->Pointer != 0
+                && dest->Pointer == newValue.Pointer->Pointer;
+            if (overlapsCell || sameNonRefCountedHandle)
+            {
+                // Detach into a stack temporary before writing back so self-aliased cells/handles are never freed.
+                NativeVariant moved;
+                newValue.TransferTo(&moved);
+                *dest = moved;
+                hresult = OleAut.S_OK;
+                return true;
+            }
             int clearHr = OleAut.VariantClear(dest);
             if (clearHr != OleAut.S_OK)
             {
@@ -415,20 +433,24 @@ public static unsafe class ByRefVariants
 
         if (targetType == VarType.Bstr && newValue.Type == VarType.Bstr)
         {
+            bool selfCell = (nuint)(targetPtr - sourceAddr) < (nuint)sizeof(NativeVariant);
             nint oldBstr = *(nint*)targetPtr;
-            if (oldBstr != 0)
+            nint movedBstr = newValue.TransferBstr();
+            if (!selfCell && oldBstr != 0 && oldBstr != movedBstr)
             {
                 OleAut.SysFreeString(oldBstr);
             }
-            *(nint*)targetPtr = newValue.TransferBstr();
+            *(nint*)targetPtr = movedBstr;
             hresult = OleAut.S_OK;
             return true;
         }
 
         if (VarTypes.IsArray(targetType) && newValue.Type == targetType)
         {
+            bool selfCell = (nuint)(targetPtr - sourceAddr) < (nuint)sizeof(NativeVariant);
             nint oldPsa = *(nint*)targetPtr;
-            if (oldPsa != 0)
+            nint newPsa = newValue.Pointer->Pointer;
+            if (!selfCell && oldPsa != 0 && oldPsa != newPsa)
             {
                 int destroyHr = OleAut.SafeArrayDestroy(oldPsa);
                 if (destroyHr != OleAut.S_OK)
@@ -446,14 +468,18 @@ public static unsafe class ByRefVariants
 
         if (VarTypes.IsObject(targetType) && newValue.Type == targetType)
         {
+            // COM interface pointers are reference-counted: when targetPtr aliases newValue's own cell there is
+            // only one reference (in-place no-release transfer), whereas a distinct target slot owns its own
+            // reference that must be released when overwritten even if it points to the same COM object.
+            bool selfCell = (nuint)(targetPtr - sourceAddr) < (nuint)sizeof(NativeVariant);
+            nint oldObj = *(nint*)targetPtr;
             NativeVariant moved;
             newValue.TransferTo(&moved);
-            nint oldObj = *(nint*)targetPtr;
-            if (oldObj != 0)
+            *(nint*)targetPtr = moved.Pointer;
+            if (!selfCell && oldObj != 0)
             {
                 _ = OleAut.Release(oldObj);
             }
-            *(nint*)targetPtr = moved.Pointer;
             hresult = OleAut.S_OK;
             return true;
         }

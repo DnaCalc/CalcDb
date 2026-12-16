@@ -380,9 +380,14 @@ public static class RowEncoder
         }
         int newC = newTable.MaxColumns;
         int newV = newTable.VariableColumns;
-        if (newC <= 0 || oldEnvelope.ColumnCount > newC || newColumn.PhysicalNumber < 0 || newColumn.PhysicalNumber >= newC)
+        if (newC <= 0 || newC > ushort.MaxValue || oldEnvelope.ColumnCount > newC || newColumn.PhysicalNumber < 0 || newColumn.PhysicalNumber >= newC)
         {
             failure = $"invalid ALTER COLUMN physical layout (oldC={oldEnvelope.ColumnCount}, newC={newC}, newPhys={newColumn.PhysicalNumber})";
+            return false;
+        }
+        if (newV < 0 || newV > newC)
+        {
+            failure = $"invalid ALTER COLUMN variable column count (newV={newV}, newC={newC})";
             return false;
         }
         int oldColCount = oldEnvelope.ColumnCount;
@@ -425,28 +430,26 @@ public static class RowEncoder
         int newFixedEnd = Math.Max(oldFixedAreaEnd, newTable.KnownFixedEnd(newC, d));
         int varShift = oldV > 0 && newFixedEnd > oldFixedAreaEnd ? newFixedEnd - oldFixedAreaEnd : 0;
 
-        // Preserve ACE's reused scratch buffer: overwrite only [0..oldBody.Length), leaving bytes past oldBody.Length
-        // from earlier rows in the same scan intact (alt-long-double-text-rows-accdb-dao after-ddl-1 slot 1).
-        oldBody.CopyTo(workBuffer);
-        d.Row.ColumnCount.Write(workBuffer, (ulong)newC);
-
+        int fixedWidth = 0;
+        int fixedDestOffset = 0;
+        byte[]? fixedBytesToWrite = null;
         if (newColumn.IsFixed)
         {
-            int width = NativeTypes.FixedWidth(newColumn.TypeCode) ?? newColumn.Length;
-            int destOffset = d.Row.FixedBase + newColumn.FixedOffset;
-            if (destOffset + width > newFixedEnd)
+            fixedWidth = NativeTypes.FixedWidth(newColumn.TypeCode) ?? newColumn.Length;
+            fixedDestOffset = d.Row.FixedBase + newColumn.FixedOffset;
+            if (fixedWidth < 0 || fixedDestOffset < d.Row.FixedBase || (long)fixedDestOffset + fixedWidth > newFixedEnd)
             {
-                failure = $"altered fixed column {newColumn.Name} [{destOffset}, {destOffset + width}) runs past fixedEnd {newFixedEnd}";
+                failure = $"altered fixed column {newColumn.Name} [{fixedDestOffset}, {(long)fixedDestOffset + fixedWidth}) runs past fixedEnd {newFixedEnd}";
                 return false;
             }
             if (!newValue.IsNull)
             {
-                if (newValue.Bytes is not { } fixedBytes || fixedBytes.Length != width)
+                if (newValue.Bytes is not { } fixedBytes || fixedBytes.Length != fixedWidth)
                 {
-                    failure = $"altered fixed column {newColumn.Name} expects {width} bytes, got {newValue.Bytes?.Length ?? 0}";
+                    failure = $"altered fixed column {newColumn.Name} expects {fixedWidth} bytes, got {newValue.Bytes?.Length ?? 0}";
                     return false;
                 }
-                fixedBytes.CopyTo(workBuffer.Slice(destOffset, width));
+                fixedBytesToWrite = fixedBytes;
             }
         }
         else if (newColumn.VariableIndex < oldV || newColumn.VariableIndex >= newV)
@@ -456,17 +459,33 @@ public static class RowEncoder
         }
 
         int maskBytes = (newC + 7) / 8;
+        long initialVarPos = oldV > 0 ? (long)oldVarEnd + varShift : newFixedEnd;
+        int newVarBytes = !newColumn.IsFixed && !newValue.IsNull ? (newValue.Bytes?.Length ?? 0) : 0;
+        long expectedEod = newV == 0
+            ? Math.Max((long)newFixedEnd, d.Row.FixedBase + 2)
+            : initialVarPos + newVarBytes;
+        long expectedTrailerLen = newV == 0 ? 0L : 4L + (2L * newV);
+        long total = expectedEod + expectedTrailerLen + maskBytes;
+        if (expectedEod < d.Row.FixedBase || total > MaxOrdinaryRowBytes || expectedEod > ushort.MaxValue || total > workBuffer.Length)
+        {
+            failure = $"altered row of {total} bytes exceeds the {MaxOrdinaryRowBytes}-byte ordinary row limit";
+            return false;
+        }
+
+        // Preserve ACE's reused scratch buffer: overwrite only [0..oldBody.Length), leaving bytes past oldBody.Length
+        // from earlier rows in the same scan intact (alt-long-double-text-rows-accdb-dao after-ddl-1 slot 1).
+        oldBody.CopyTo(workBuffer);
+        d.Row.ColumnCount.Write(workBuffer, (ulong)newC);
+
+        if (fixedBytesToWrite is not null)
+        {
+            fixedBytesToWrite.CopyTo(workBuffer.Slice(fixedDestOffset, fixedWidth));
+        }
+
         int maskStart;
         if (newV == 0)
         {
-            long eod = Math.Max(newFixedEnd, d.Row.FixedBase + 2);
-            long total = eod + maskBytes;
-            if (total > MaxOrdinaryRowBytes || eod > ushort.MaxValue)
-            {
-                failure = $"altered row of {total} bytes exceeds the {MaxOrdinaryRowBytes}-byte ordinary row limit";
-                return false;
-            }
-            maskStart = (int)eod;
+            maskStart = (int)expectedEod;
         }
         else
         {
@@ -480,16 +499,7 @@ public static class RowEncoder
             {
                 oldBody.Slice(oldFixedAreaEnd, oldVarEnd - oldFixedAreaEnd).CopyTo(workBuffer.Slice(newFixedEnd));
             }
-            int pos = oldV > 0 ? oldVarEnd + varShift : newFixedEnd;
-            int newVarBytes = !newColumn.IsFixed && !newValue.IsNull ? (newValue.Bytes?.Length ?? 0) : 0;
-            long eod = (long)pos + newVarBytes;
-            long trailerLen = 4L + (2L * newV);
-            long total = eod + trailerLen + maskBytes;
-            if (total > MaxOrdinaryRowBytes || eod > ushort.MaxValue)
-            {
-                failure = $"altered row of {total} bytes exceeds the {MaxOrdinaryRowBytes}-byte ordinary row limit";
-                return false;
-            }
+            int pos = (int)initialVarPos;
             for (int j = oldV; j < newV; j++)
             {
                 starts[j] = pos;

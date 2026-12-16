@@ -61,6 +61,14 @@ public static unsafe class ScalarFormat
 
     private static uint ResolveEffectiveLcid(uint lcid) => lcid != 0 ? lcid : OleAut.GetUserDefaultLCID();
 
+    private static bool TryAllocEmptyBstr(out nint bstr)
+    {
+        // Pass a non-null dummy byte pointer for len == 0 so oleaut32 allocates a non-null empty BSTR (matching Bstrs.FromUnits).
+        byte one = 0;
+        bstr = OleAut.SysAllocStringByteLen(&one, 0);
+        return bstr != 0;
+    }
+
     private static ScalarOutcome? GuardFormatLcid(in ScalarDescriptor d, uint lcid)
     {
         if (lcid == 0)
@@ -271,7 +279,8 @@ public static unsafe class ScalarFormat
         if (conversion == 0)
         {
             uint rawLen = OleAut.SysStringByteLen(bstrInput);
-            nint copy = OleAut.SysAllocStringByteLen((byte*)bstrInput, rawLen);
+            byte one = 0;
+            nint copy = OleAut.SysAllocStringByteLen(rawLen == 0 ? &one : (byte*)bstrInput, rawLen);
             if (copy == 0)
             {
                 return MapHResult(d, OleAut.E_OUTOFMEMORY);
@@ -286,8 +295,7 @@ public static unsafe class ScalarFormat
             uint byteLen = OleAut.SysStringByteLen(bstrInput);
             if (byteLen == 0)
             {
-                nint empty = OleAut.SysAllocStringByteLen(null, 0);
-                if (empty == 0)
+                if (!TryAllocEmptyBstr(out nint empty))
                 {
                     return MapHResult(d, OleAut.E_OUTOFMEMORY);
                 }
@@ -314,8 +322,7 @@ public static unsafe class ScalarFormat
         ReadOnlySpan<char> chars = Bstrs.Chars(bstrInput);
         if (chars.Length == 0)
         {
-            nint empty = OleAut.SysAllocStringByteLen(null, 0);
-            if (empty == 0)
+            if (!TryAllocEmptyBstr(out nint empty))
             {
                 return MapHResult(d, OleAut.E_OUTOFMEMORY);
             }
@@ -464,8 +471,7 @@ public static unsafe class ScalarFormat
         }
         if (units.IsEmpty)
         {
-            nint empty = OleAut.SysAllocStringByteLen(null, 0);
-            if (empty == 0)
+            if (!TryAllocEmptyBstr(out nint empty))
             {
                 return false;
             }

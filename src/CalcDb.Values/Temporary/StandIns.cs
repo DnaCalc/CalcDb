@@ -341,19 +341,24 @@ internal static unsafe partial class StandIns
     private static nint Create(VarType vt, uint dims, SafeArrayBound* bounds)
     {
         int size = ElementSize(vt);
-        if (dims == 0 || bounds is null || size == 0 || vt is VarType.Empty or VarType.Null or VarType.Record)
+        if (dims == 0 || dims > ushort.MaxValue || bounds is null || size == 0 || vt is VarType.Empty or VarType.Null or VarType.Record)
         {
             return 0;
         }
-        long count = 1;
+        UInt128 count = 1;
         for (uint i = 0; i < dims; i++)
         {
+            if (bounds[i].Count > int.MaxValue)
+            {
+                return 0;
+            }
             count *= bounds[i].Count;
-            if (count * size > int.MaxValue)
+            if (count > (UInt128)int.MaxValue || count * (uint)size > (UInt128)int.MaxValue)
             {
                 return 0;
             }
         }
+        long totalBytes = (long)(count * (uint)size);
         byte* block = (byte*)NativeMemory.AllocZeroed((nuint)(Hidden + 24 + (dims * 8)));
         nint psa = (nint)(block + Hidden);
         Dims(psa) = (ushort)dims;
@@ -380,7 +385,7 @@ internal static unsafe partial class StandIns
         {
             Bounds(psa)[dims - 1 - i] = bounds[i];
         }
-        Data(psa) = (nint)NativeMemory.AllocZeroed((nuint)Math.Max(1, count * size));
+        Data(psa) = (nint)NativeMemory.AllocZeroed((nuint)Math.Max(1L, totalBytes));
         return psa;
     }
 
@@ -691,11 +696,11 @@ internal static unsafe partial class StandIns
         }
         else if (from == VarType.Bstr)
         {
-            if (!DigitsOnly(src->Pointer, out long whole, out bool overflow))
+            if (!TryGetDigitsOnlyText(src->Pointer, out ReadOnlySpan<char> digitsText))
             {
                 return OleAut.NotAvailableOnPlatform;
             }
-            hr = overflow ? OleAut.DISP_E_OVERFLOW : FromDouble(whole, target, &result);
+            hr = FromDigitsOnlyText(digitsText, target, &result);
         }
         else if (from == VarType.Empty)
         {
@@ -768,13 +773,21 @@ internal static unsafe partial class StandIns
         }
     }
 
-    private static bool DigitsOnly(nint bstr, out long value, out bool overflow)
+    private static bool TryGetDigitsOnlyText(nint bstr, out ReadOnlySpan<char> text)
     {
-        value = 0;
-        overflow = false;
-        ReadOnlySpan<char> text = bstr == 0 ? default : new ReadOnlySpan<char>((void*)bstr, (int)(ByteLen(bstr) / 2));
-        bool negative = text.Length > 0 && text[0] == '-';
-        ReadOnlySpan<char> digits = negative ? text[1..] : text;
+        text = default;
+        if (bstr == 0)
+        {
+            return false;
+        }
+        uint byteLen = ByteLen(bstr);
+        if ((byteLen & 1) != 0)
+        {
+            return false;
+        }
+        ReadOnlySpan<char> chars = new((void*)bstr, (int)(byteLen / 2));
+        bool negative = chars.Length > 0 && chars[0] == '-';
+        ReadOnlySpan<char> digits = negative ? chars[1..] : chars;
         if (digits.Length == 0)
         {
             return false;
@@ -785,14 +798,58 @@ internal static unsafe partial class StandIns
             {
                 return false;
             }
-            if (!overflow)
-            {
-                value = (value * 10) + (c - '0');
-                overflow = value > int.MaxValue + 1L;
-            }
         }
-        value = negative ? -value : value;
+        text = chars;
         return true;
+    }
+
+    private static int FromDigitsOnlyText(ReadOnlySpan<char> text, VarType target, NativeVariant* result)
+    {
+        const System.Globalization.NumberStyles style = System.Globalization.NumberStyles.AllowLeadingSign;
+        System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
+        switch (target)
+        {
+            case VarType.I2:
+                if (!short.TryParse(text, style, inv, out short i2))
+                {
+                    return OleAut.DISP_E_OVERFLOW;
+                }
+                *(short*)&result->Int64 = i2;
+                return OleAut.S_OK;
+            case VarType.I4:
+                if (!int.TryParse(text, style, inv, out int i4))
+                {
+                    return OleAut.DISP_E_OVERFLOW;
+                }
+                *(int*)&result->Int64 = i4;
+                return OleAut.S_OK;
+            case VarType.UI1:
+                if (!long.TryParse(text, style, inv, out long ui1) || ui1 is < byte.MinValue or > byte.MaxValue)
+                {
+                    return OleAut.DISP_E_OVERFLOW;
+                }
+                *(byte*)&result->Int64 = (byte)ui1;
+                return OleAut.S_OK;
+            case VarType.Currency:
+                if (!long.TryParse(text, style, inv, out long whole)
+                    || whole < long.MinValue / 10000L
+                    || whole > long.MaxValue / 10000L)
+                {
+                    return OleAut.DISP_E_OVERFLOW;
+                }
+                result->Int64 = whole * 10000L;
+                return OleAut.S_OK;
+            case VarType.R8:
+            case VarType.R4:
+            case VarType.Bool:
+                if (!double.TryParse(text, style, inv, out double parsed) || !double.IsFinite(parsed))
+                {
+                    return OleAut.DISP_E_OVERFLOW;
+                }
+                return FromDouble(parsed, target, result);
+            default:
+                return OleAut.NotAvailableOnPlatform;
+        }
     }
 
     /// <summary>A Double into a numeric type: integer targets round half to even (oleaut32's rule), overflow is an error.</summary>
