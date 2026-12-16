@@ -23,7 +23,8 @@ namespace CalcDb.Sql.Tests;
 ///     representative spelling while keeping <c>GROUP BY</c> first-seen at <c>N = 16</c>.</item>
 ///   <item><c>r-q-expr-sql/act-owneraccess-routes</c> (<c>1e75ddae31.a1</c> calls 41..64, 181..204): multi-row
 ///     <c>dbFailOnError</c> <c>INSERT ... SELECT</c> flushes a pending <c>QueryDef</c> deferred catalog commit.</item>
-///   <item><c>r-cplx-rebuild/create-rb-rich2-{accdb,mdb}</c> (#10) &amp; <c>r-sql-1/create-{accdb,mdb}-main</c> (#462):
+///   <item><c>r-cplx-rebuild/create-rb-rich2-accdb</c>, <c>r-cplx-rebuild/create-rb-rich2-mdb</c> (#10) &amp;
+///     <c>r-sql-1/create-accdb-main</c>, <c>r-sql-1/create-mdb-main</c> (#462):
 ///     multi-column <c>CREATE INDEX ... (Name, Born DESC)</c> and <c>(g, d DESC)</c> matching frozen ACE fixtures.</item>
 /// </list>
 /// </summary>

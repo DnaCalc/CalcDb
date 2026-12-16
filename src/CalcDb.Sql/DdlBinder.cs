@@ -1398,8 +1398,8 @@ public static class DdlBinder
         {
             return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58/r-q64 record 3-column Long and IX_FKN3)"), out failure);
         }
-        // r-cplx-rebuild/create-rb-rich2-{accdb,mdb} (#10 IX_Parent_Name_Born: Text ASC, DateTime DESC),
-        // r-sql-1/create-{accdb,mdb}-main (#462 IX_AGI_gd: Long ASC, Double DESC),
+        // r-cplx-rebuild/create-rb-rich2-accdb, r-cplx-rebuild/create-rb-rich2-mdb (#10 IX_Parent_Name_Born: Text ASC, DateTime DESC),
+        // r-sql-1/create-accdb-main, r-sql-1/create-mdb-main (#462 IX_AGI_gd: Long ASC, Double DESC),
         // b3dde04c73.a1 / sort3-fr-*: (Long DESC, Double ASC) & (Double ASC, Text ASC).
         bool hasExtendedTwoColMix = stmt.Columns.Count == 2
             && !stmt.Unique
