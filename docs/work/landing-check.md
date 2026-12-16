@@ -26,15 +26,18 @@ persistent check worktree and gave code writers worktrees of their own.
    posts `@coordinator` on the swarm board when in `/swarm`).
 4. **Review.** Every rule against a record that shows the very case it names, every new refusal against the records of
    the case it refuses (a refused recorded case is a regression), and every changed test assertion against its record,
-   in a session other than the writer's. The writer spawns the reviewer itself via `invoke_subagent`
-   (`calcdb-reviewer` with `EnableMCPTools: true`, `Workspace: "inherit"`, strictly read-only on the writer's worktree —
-   or `swarm add` `gemini-4-neon-high` when in `/swarm`) once its self-check passes, applies or declines each finding,
-   and reports the dispositions; the organizer checks them. The reviewer traces the callers of every changed member with
-   `roslynskills` MCP (`roslyn_context`, `roslyn_nav_invocations`, `roslyn_nav_implementations`,
-   `roslyn_nav_call_hierarchy` with `workspace_path`) or `roscli` (`nav.find_invocations --symbol Type.Member` or at the
-   member's position, `nav.find_implementations` for an interface, `nav.call_hierarchy` kept shallow), so a rule that
-   reaches further than the brief shows, and lists each MCP/`roscli` call with what it decided. A stretch under about 300
-   lines has the organizer's review only.
+   in a session other than the writer's. Per **The Plan §4.1**, a deep-lane (`Model: "inherit"`, Neon High) writer
+   spawns the reviewer itself via `invoke_subagent` (`calcdb-reviewer` with `EnableMCPTools: true`,
+   `Workspace: "inherit"`, strictly read-only on the writer's worktree — or `swarm add` `gemini-4-neon-high` when in
+   `/swarm`) once its self-check passes; a fast-lane (`Model: "flash"`) writer commits after self-check, leaves its
+   canonical `.slnf` Roslyn daemon warm, and returns to the Neon High organizer so the organizer spawns `calcdb-reviewer`
+   (`Model: "inherit"`) on that same warm daemon and sends any fix pass back via `send_message`. The writer applies or
+   declines each finding and reports the dispositions; the organizer checks them. The reviewer traces the callers of
+   every changed member with `roslynskills` MCP (`roslyn_context`, `roslyn_nav_invocations`,
+   `roslyn_nav_implementations`, `roslyn_nav_call_hierarchy` with the same canonical `workspace_path`) or `roscli`
+   (`nav.find_invocations --symbol Type.Member` or at the member's position, `nav.find_implementations` for an
+   interface, `nav.call_hierarchy` kept shallow), so a rule that reaches further than the brief shows, and lists each
+   MCP/`roscli` call with what it decided. A stretch under about 300 lines has the organizer's review only.
 5. **Land.** The landing check below, then the merge, the push, and the organizer's bookkeeping.
 6. **Compare.** The core compare set in the background after the landing; the wide set once a day. A probe round that
    adds a folder adds it to `probes/compare-set-wide.json` in the organizer's bookkeeping commit after its landing:
@@ -85,18 +88,22 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
   ByRef Move and Seek that r-q2-cursor-dao/byref-dao-move-seek records and qualified.md states; its reviewer and the
   organizer checked only what it admitted).
 - One of everything: extend the writer, reader or helper that exists; never add a second one.
-- Use `roslynskills` MCP (`AGENTS.md`, C# navigation and edits) with `<worktree>\CalcDb.slnx` as `workspace_path` for C#
-  exploration, semantic refactoring/edits, and fast compile checks; stop any bound daemon (`daemon.stop`) before finishing.
+- Use `roslynskills` MCP (`AGENTS.md`, C# navigation and edits) with the canonical `<worktree>\CalcDb.<Area>.slnf` (or
+  `<worktree>\CalcDb.slnx` when tracing across areas) as `workspace_path` for C# exploration, semantic
+  refactoring/edits, and fast compile checks; batch any `calcdb-oracle show` inspections into one command up front (The
+  Plan §4.1).
 - Do not touch the bookkeeping files (register.md, qualified.md, book-proposals.md, compare-baseline*.tsv,
   process-log.md): give their lines in the report.
 - Commit on your branch with `git commit -F <unique message file in $TEMP>`, the message starting with the book ID and
   the task id and ending with your model's Co-Authored-By line. No shell heredocs (`$TEMP\msg-*.txt` via file tools).
   Do not push, merge or land.
-- Review as gate 4 says: over about 300 lines, spawn your own read-only reviewer (`calcdb-reviewer` via
-  `invoke_subagent` with `EnableMCPTools: true`, `Workspace: "inherit"` strictly read-only at your worktree — or
-  `swarm add` `gemini-4-neon-high` when coordinating in `/swarm`); under it, the organizer's review only.
-- Stop your Roslyn daemon (`roslyn_run` `daemon.stop` with `workspace_path`, or `roscli daemon.stop`) and let background
-  tasks finish before returning your final report (or posting `@coordinator [done] ...` on the swarm board).
+- Review as gate 4 says (The Plan §4.1): over about 300 lines, a deep-lane (`Model: "inherit"`) writer spawns its own
+  read-only `calcdb-reviewer` (`invoke_subagent`, `EnableMCPTools: true`, `Workspace: "inherit"`); a fast-lane
+  (`Model: "flash"`) writer leaves its Roslyn daemon warm and returns to the Neon High organizer for Gate 4 review; under
+  about 300 lines, the organizer's review only.
+- Stop your Roslyn daemon (`roslyn_run` `daemon.stop` with `workspace_path`, or `roscli daemon.stop`) when your stretch
+  is completely finished (after any Gate 4 fix pass) or on pause, and let background tasks finish before returning your
+  final report (or posting `@coordinator [done] ...` on the swarm board).
 
 The solution filters `CalcDb.Isam.slnf`, `CalcDb.Sql.slnf`, `CalcDb.Com.slnf` and `CalcDb.Oracle.slnf` each hold an
 area's projects, everything they reference and the area's tests: a child builds, and loads into an editor or a Roslyn

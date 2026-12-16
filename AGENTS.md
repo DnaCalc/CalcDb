@@ -75,11 +75,13 @@ scope or design, the book wins.
 - Launch writers and Gate 4 reviewers via `define_subagent(EnableMCPTools: true)` + `invoke_subagent` (`calcdb-writer`
   and `calcdb-reviewer`) by default so workers receive `call_mcp_tool` / `roslynskills` MCP (`mcp-p8`); empirically
   (2026-11-27 `@mcp-probe`), `swarm add` workers do not receive `<mcp_servers>` or `call_mcp_tool` and therefore fall back
-  to `roscli` via `run_command` or `rg`. Under `invoke_subagent`, pick `Model` (`inherit`, `flash`, `pro`) appropriately
-  and keep stretches to one deliverable each. When running under `/swarm` explicitly (`swarm add`), use `swarm models`
-  (`gemini-4-neon-medium` for focused slices/probes, `gemini-4-neon-high` for standard writers/reviews/tooling,
-  `gemini-4-neon-xhigh` for complex multi-layer slices; balance Claude when available and switch with `swarm model` on
-  429 rather than killing/re-spawning).
+  to `roscli` via `run_command` or `rg`. Follow **The Plan §4.1** for brief sizing (`3–5` targets, `1–2` projects,
+  batched `calcdb-oracle show` pre-digestion), tiered routing (`Model: "flash"` fast-lane writers for localized rules vs
+  `Model: "inherit"` Neon High deep-lane writers for byte-exact storage/schema/locking/ABI work), and shared warm `.slnf`
+  Roslyn daemons across Writer → Gate 4 Reviewer → Fix handoffs. When running under `/swarm` explicitly (`swarm add`),
+  use `swarm models` (`gemini-4-neon-medium` for focused slices/probes, `gemini-4-neon-high` for standard
+  writers/reviews/tooling, `gemini-4-neon-xhigh` for complex multi-layer slices; balance Claude when available and
+  switch with `swarm model` on 429 rather than killing/re-spawning).
 - A child ends with the fixed report of landing-check.md returned directly to the parent (or posted to `@coordinator`
   if in `/swarm`): change, rules as a domain table (rule, the record that shows its case, the tuple it admits, the
   neighbours it refuses by name), tests, review, bookkeeping lines, open branches. Because MCP-enabled subagents receive
@@ -87,16 +89,20 @@ scope or design, the book wins.
   `roslynskills` MCP parameter shapes inline.
 - One review layer per landing: check every rule the child wrote against a record that shows the very case the rule
   names, not a neighbouring one, and every test assertion a child changed against its record. Expect one
-  generalization beyond the records in a larger task; a Neon stretch of about 3,400 lines had eleven. A code writer
-  starts this reviewer itself via `invoke_subagent` (`calcdb-reviewer`, `EnableMCPTools: true`, `Workspace: "inherit"`,
-  strictly read-only on the writer's worktree — or `swarm add` when in `/swarm`) once its self-check passes; it applies
-  the findings it agrees with, declines the others with a reason, and reports each with its disposition. A fix commit
-  of more than about 1,000 lines gets a second pass. The organizer checks the dispositions, the scope, the landing check
-  and the compare (vpfd trial, 2026-11-23: about 6 organizer calls for the landing against about 25 when the organizer
-  ran the review round; process log). A stretch under about 300 lines, a probe round or a bookkeeping change has the
-  organizer's review only. When a lower-layer slice (`Isam`/`Catalog`/`Sql`/`Expressions`) resolves a refusal
-  previously asserted by a negative test in `CalcDb.Com.Tests`, Gate 4 checks `tests/CalcDb.Com.Tests/` for that refusal
-  name and flags the assertion sync cleanly before `-Snapshot -Land`.
+  generalization beyond the records in a larger task; a Neon stretch of about 3,400 lines had eleven. A deep-lane
+  (`Model: "inherit"`, Neon High) code writer starts this reviewer itself via `invoke_subagent` (`calcdb-reviewer`,
+  `EnableMCPTools: true`, `Workspace: "inherit"`, strictly read-only on the writer's worktree — or `swarm add` when in
+  `/swarm`) once its self-check passes; it applies the findings it agrees with, declines the others with a reason, and
+  reports each with its disposition. A fast-lane (`Model: "flash"`) writer **never** self-spawns `inherit` (which would
+  run on `flash`): per **The Plan §4.1**, it commits after self-check, leaves its canonical `.slnf` Roslyn daemon warm,
+  and returns to the Neon High organizer, who launches `calcdb-reviewer` (`Model: "inherit"`) against the same warm
+  daemon and sends any fix pass back to the writer via `send_message`. A fix commit of more than about 1,000 lines gets
+  a second pass. The organizer checks the dispositions, the scope, the landing check and the compare (vpfd trial,
+  2026-11-23: about 6 organizer calls for the landing against about 25 when the organizer ran the review round; process
+  log). A stretch under about 300 lines, a probe round or a bookkeeping change has the organizer's review only. When a
+  lower-layer slice (`Isam`/`Catalog`/`Sql`/`Expressions`) resolves a refusal previously asserted by a negative test in
+  `CalcDb.Com.Tests`, Gate 4 checks `tests/CalcDb.Com.Tests/` for that refusal name and flags the assertion sync cleanly
+  before `-Snapshot -Land`.
 - When coordinating subagents or landing jobs asynchronously, let reactive notifications wake you (no polling); if in
   `/swarm`, steer idle workers with `post_message` `@name` and sleep on `swarm_wait`.
 

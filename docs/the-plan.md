@@ -1,8 +1,8 @@
 # The Plan
 ## Implementation companion to *The Book of CalcDb* v1.1
 
-**Working draft v0.5 — 30 November 2026**  
-**Status:** working implementation approach, revised after review of Sections 1–4; v0.3 added §3.2 from the first measured optimization; v0.4 isolates concurrent writers (§2.1) and replaces the standing improvement budget with indicators and triggered reviews (§4); v0.5 generalizes agent-harness references from CodeAlta to "the coding harness" (initially CodeAlta, currently Antigravity running a Neon 4 orchestrator). Further refinements may follow.  
+**Working draft v0.6 — 16 December 2026**  
+**Status:** working implementation approach, revised after review of Sections 1–4; v0.3 added §3.2 from the first measured optimization; v0.4 isolates concurrent writers (§2.1) and replaces the standing improvement budget with indicators and triggered reviews (§4); v0.5 generalizes agent-harness references from CodeAlta to "the coding harness" (initially CodeAlta, currently Antigravity running a Neon 4 orchestrator); v0.6 adds §4.1 on brief sizing, batched pre-digestion, tiered model execution (`flash` fast-lane + Neon High Gate 4), and shared warm Roslyn daemons from measured Waves 98–101 trajectories. Further refinements may follow.  
 **Authority:** *The Book of CalcDb* v1.1 remains authoritative for product scope, behavioral requirements, architecture, experimental questions, and acceptance obligations. This companion describes how we intend to undertake the work. It is not a replacement for the Book or a claim that its planned experiments have been performed.
 
 ## 1. Purpose and operating principles
@@ -116,6 +116,19 @@ Where feasible match task, model, initial code state, acceptance tests, and envi
 A tooling improvement should earn continued investment by reliably helping meaningful task classes, improving correctness or safety, or reducing overall effort. Retire or narrow integrations and skills that increase discovery, instruction, or context overhead without compensating benefit. **Use the measurements to improve the tools and skills, then measure again**; do not stop at a comparison report. Improvements may result in RoslynSkills, the coding harness, or other upstream contributions, but delivering CalcDb remains the primary objective.
 
 Keep **development-process measurements** lightweight and separate from the **curated Access-behavior evidence** in Section 2.4. We need enough information to learn whether a workflow improvement helped; we do not need to turn those trials into another permanent evidence-management product.
+
+### 4.1 Prompting, brief allocation, and tiered execution
+
+Measured trajectory analysis of Waves 98–101 (process log, Entry 89) showed that serial LLM turns—not local builds, tests, or `roslynskills` MCP calls—account for roughly 70–75% of wall-clock time on large slices (Wave 98 mega-briefs of 9–15 targets took 60–80 min and 175–273 turns; tightening briefs to 3–5 targets cut Neon High end-to-end time to 26–34 min; pairing a `flash` fast-lane writer with an organizer-spawned Neon High Gate 4 reviewer cut Wave 101 to 22.2 min active agent time with zero blocking findings and a first-run green landing). Apply these allocation and execution rules by default:
+
+1. **Tight brief sizing (`3–5` targets, `1–2` projects):** Keep every writer brief to one coherent cluster of 3–5 related targets within 1–2 adjacent projects (`~50–90` turns). Split cross-layer work at project boundaries rather than packing 10–15 unrelated stops into one serial session.
+2. **Batched pre-digestion (no one-per-turn oracle polling):** Give writers exact file paths, symbol/method anchors, and verbatim sealed oracle snippets (or instruct one batched PowerShell command running all `calcdb-oracle show` / `rg` queries up front) instead of letting a writer spend 30–40 serial turns running one `calcdb-oracle show` per turn.
+3. **Tiered model routing via `invoke_subagent` (`EnableMCPTools: true`):** Keep MCP-enabled subagents as the default execution lane (over `/swarm` workers, which empirically do not receive `<mcp_servers>`):
+   - **Fast-Lane Writer (`Model: "flash"`):** Use for well-evidenced, localized rules (DAO/ADO/COM error and property mappings, surgical `SqlBinder`/expression rules, straightforward bug fixes, and test expansions).
+   - **Deep-Lane Writer (`Model: "inherit"`, Neon High):** Use for byte-exact `SchemaWriter`/page-layout work, `EditFrame`/`TransactionCoordinator`/rollback/locking state machines, multi-layer invariant refactors, and `oleaut32`/ABI edge semantics.
+   - **Independent Gate 4 Reviewer (always Neon High):** Because `Model: "inherit"` inherits the *immediate parent's* model, a `flash` writer **must not** spawn its own `inherit` Gate 4 reviewer (which would also run on `flash`). Instead, a `flash` writer commits after self-check, leaves its Roslyn daemon warm, and returns to the Neon High organizer, who spawns `calcdb-reviewer` (`Model: "inherit"`) on the same worktree and routes any fix pass back to the still-warm writer via `send_message`. A Neon High deep-lane writer may still self-spawn `calcdb-reviewer` (`Model: "inherit"`).
+4. **Shared warm `WorkspaceHost` Roslyn daemon across tiers:** Pin the exact canonical `workspace_path` (preferring the area's `.slnf` such as `CalcDb.Com.slnf`, `CalcDb.Sql.slnf`, or `CalcDb.Isam.slnf`, ~794 MB RAM vs ~1.7 GB for `CalcDb.slnx`) across the entire handoff chain (Writer → Gate 4 Reviewer → Fix pass). Different model tiers connect to the same live `WorkspaceHost` process in ~100–400 ms with zero solution reload; stop the daemon (`daemon.stop`) only when the stretch finishes or pauses.
+5. **Quality gate for fast-lane promotion:** Track Gate 4 findings per 1,000 changed lines (target `<= ~3–4` Major/1kLOC, `0` Blocking after fix pass) and `0` unexplained compare losses. Escalate any task class that exceeds those thresholds to the deep lane.
 
 ## 5. Lightweight work tracking and traceability
 
