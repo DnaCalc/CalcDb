@@ -1445,7 +1445,8 @@ internal static class AdoSqlText
 
     /// <summary>
     /// Rewrite positional <c>?</c> parameter markers outside single/double-quoted strings, date literals (<c>#...#</c>),
-    /// and bracketed identifiers (<c>[...]</c>) into synthetic bracketed identifiers <c>[__ado_p1]</c>, <c>[__ado_p2]</c>, ...
+    /// bracketed identifiers (<c>[...]</c>), and backtick-quoted identifiers (<c>`...`</c>, r-q3-sql/backtick-names) into
+    /// synthetic bracketed identifiers <c>[__ado_p1]</c>, <c>[__ado_p2]</c>, ...
     /// so <see cref="CalcDb.Sql"/> binds them in exact left-to-right positional order.
     /// </summary>
     public static string RewriteQuestionMarkParameters(string sql, out int markerCount)
@@ -1494,10 +1495,11 @@ internal static class AdoSqlText
                 sb?.Append(sql, start, i - start);
                 continue;
             }
-            if (c == '[')
+            if (c is '[' or '`')
             {
+                char close = c == '[' ? ']' : '`';
                 int start = i++;
-                while (i < sql.Length && sql[i] != ']')
+                while (i < sql.Length && sql[i] != close)
                 {
                     i++;
                 }

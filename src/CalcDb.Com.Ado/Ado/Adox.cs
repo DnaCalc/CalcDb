@@ -486,12 +486,14 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
         // BUG-HRV-165 (r-q77-lab-ready-gate 5b8e327f08.a1 seq 138-156): ADOX.Table.Columns on a catalog-bound
         // table enumerates visible columns sorted alphabetically by column name ("DeptId", "EmpId", "EName"),
         // matching OLE DB DBSCHEMA_COLUMNS (AdoSchema.cs) while keeping draft Columns.Append order until Refresh.
+        PropertyBlob? blob = session.Blob(target.Entry, out _);
         foreach (ColumnDescriptor col in def.Columns
             .Where(IsVisibleTableColumn)
             .OrderBy(static c => c.Name, StringComparer.OrdinalIgnoreCase))
         {
             byte effectiveType = col.CalculatedResultType ?? col.TypeCode;
-            bool nullable = (col.Flags & 0x02) != 0;
+            (_, _, bool lvPropRequired, _) = AdoSchema.ReadColumnProps(blob, col.Name);
+            bool nullable = (col.Flags & 0x02) != 0 && effectiveType != NativeTypes.Boolean && !col.IsAutoNumber && !lvPropRequired;
             if (MapNativeTypeToDataType(effectiveType) is not int dataType)
             {
                 table.PopulateExistingColumn(
@@ -1499,20 +1501,20 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
                     Required: requiredOther,
                     ImplicitDecimalPrecision: _precision == 0);
             case 202: // adVarWChar
-            {
-                int size = _definedSize > 0 ? _definedSize : 255;
-                notModelled = null;
-                return new NewField(_name, NewFieldType.Text, Size: size, Required: required, UnicodeCompression: unicodeCompression);
-            }
+                {
+                    int size = _definedSize > 0 ? _definedSize : 255;
+                    notModelled = null;
+                    return new NewField(_name, NewFieldType.Text, Size: size, Required: required, UnicodeCompression: unicodeCompression);
+                }
             case 203: // adLongVarWChar
                 notModelled = null;
                 return new NewField(_name, NewFieldType.Memo, Required: required, UnicodeCompression: unicodeCompression);
             case 204: // adVarBinary
-            {
-                int binSize = _definedSize > 0 ? _definedSize : 510;
-                notModelled = null;
-                return new NewField(_name, NewFieldType.VarBinary, Size: binSize, Required: requiredOther);
-            }
+                {
+                    int binSize = _definedSize > 0 ? _definedSize : 510;
+                    notModelled = null;
+                    return new NewField(_name, NewFieldType.VarBinary, Size: binSize, Required: requiredOther);
+                }
             case 205: // adLongVarBinary
                 notModelled = null;
                 return new NewField(_name, NewFieldType.Ole, Required: requiredOther);

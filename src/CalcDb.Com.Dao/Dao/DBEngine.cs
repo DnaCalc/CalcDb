@@ -1082,41 +1082,41 @@ internal sealed unsafe class DBEngineObject : DaoObject
             case MaxLocksPerFileOption:
             case LockDelayOption:
             case RecycleLvsOption:
-            {
-                if (!TryCoerceSetOptionInt32(valueArg, out int value))
                 {
-                    return Fail(3421, DaoErrors.ConversionError);
+                    if (!TryCoerceSetOptionInt32(valueArg, out int value))
+                    {
+                        return Fail(3421, DaoErrors.ConversionError);
+                    }
+                    if (option.Value == LockRetryOption)
+                    {
+                        Engine.SetLockWait(Engine.LockWait with { Retries = Math.Max(0, value) });
+                    }
+                    else if (option.Value == LockDelayOption)
+                    {
+                        Engine.SetLockWait(Engine.LockWait with { Delay = TimeSpan.FromMilliseconds(Math.Max(0, value)) });
+                    }
+                    return CallResult.Nothing;
                 }
-                if (option.Value == LockRetryOption)
-                {
-                    Engine.SetLockWait(Engine.LockWait with { Retries = Math.Max(0, value) });
-                }
-                else if (option.Value == LockDelayOption)
-                {
-                    Engine.SetLockWait(Engine.LockWait with { Delay = TimeSpan.FromMilliseconds(Math.Max(0, value)) });
-                }
-                return CallResult.Nothing;
-            }
 
             case UserCommitSyncOption:
             case ImplicitCommitSyncOption:
-            {
-                if (valueArg == 0)
                 {
-                    return Fail(3001, DaoErrors.InvalidArgument);
+                    if (valueArg == 0)
+                    {
+                        return Fail(3001, DaoErrors.InvalidArgument);
+                    }
+                    var cell = Args.Cell(valueArg);
+                    if ((VarType)cell->Vt != VarType.Bstr)
+                    {
+                        return Fail(3001, DaoErrors.InvalidArgument);
+                    }
+                    string s = ReadBstrOrEmpty(valueArg) ?? "";
+                    if (!s.Equals("Yes", StringComparison.OrdinalIgnoreCase) && !s.Equals("No", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Fail(3001, DaoErrors.InvalidArgument);
+                    }
+                    return CallResult.Nothing;
                 }
-                var cell = Args.Cell(valueArg);
-                if ((VarType)cell->Vt != VarType.Bstr)
-                {
-                    return Fail(3001, DaoErrors.InvalidArgument);
-                }
-                string s = ReadBstrOrEmpty(valueArg) ?? "";
-                if (!s.Equals("Yes", StringComparison.OrdinalIgnoreCase) && !s.Equals("No", StringComparison.OrdinalIgnoreCase))
-                {
-                    return Fail(3001, DaoErrors.InvalidArgument);
-                }
-                return CallResult.Nothing;
-            }
 
             // Valid SetOptionEnum codes whose value domain is not yet recorded in evidence.
             case 60 or 61 or 66 or 70 or 80 or 81 or 82:
@@ -1163,30 +1163,30 @@ internal sealed unsafe class DBEngineObject : DaoObject
                 value = (short)cell->Int64;
                 return true;
             case VarType.R4:
-            {
-                float f = BitConverter.Int32BitsToSingle((int)cell->Int64);
-                if (!float.IsFinite(f) || f < int.MinValue || f > int.MaxValue)
                 {
-                    return false;
+                    float f = BitConverter.Int32BitsToSingle((int)cell->Int64);
+                    if (!float.IsFinite(f) || f < int.MinValue || f > int.MaxValue)
+                    {
+                        return false;
+                    }
+                    value = (int)Math.Round(f, MidpointRounding.ToEven);
+                    return true;
                 }
-                value = (int)Math.Round(f, MidpointRounding.ToEven);
-                return true;
-            }
             case VarType.R8:
-            {
-                double d = BitConverter.Int64BitsToDouble(cell->Int64);
-                if (!double.IsFinite(d) || d < int.MinValue || d > int.MaxValue)
                 {
-                    return false;
+                    double d = BitConverter.Int64BitsToDouble(cell->Int64);
+                    if (!double.IsFinite(d) || d < int.MinValue || d > int.MaxValue)
+                    {
+                        return false;
+                    }
+                    value = (int)Math.Round(d, MidpointRounding.ToEven);
+                    return true;
                 }
-                value = (int)Math.Round(d, MidpointRounding.ToEven);
-                return true;
-            }
             case VarType.Bstr:
-            {
-                string? s = ReadBstrOrEmpty(valueArg);
-                return s is not null && int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
-            }
+                {
+                    string? s = ReadBstrOrEmpty(valueArg);
+                    return s is not null && int.TryParse(s.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+                }
             default:
                 return false;
         }
@@ -1227,9 +1227,12 @@ internal sealed unsafe class DBEngineObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         _apartment.Live.Remove(Engine.Binding.Identity);
         _workspaces?.Release();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         Engine.DecrementLiveEngines();
     }
 }
@@ -2286,6 +2289,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     /// <summary>Releasing a Workspace without Close also rolls back (TXN-CLOSE, wsrelease-no-close-depth-1).</summary>
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         Engine.Appended.RemoveAll(w => ReferenceEquals(w, this)); // it leaves Workspaces (ENGINE-IDENTITY)
         Transactions.Close();
         SettleClosedTransactionSessions();
@@ -2293,7 +2297,9 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         _databasesCollection?.Release();
         _users?.Release();
         _groups?.Release();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
     }
 }
 

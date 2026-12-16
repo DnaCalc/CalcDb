@@ -6401,7 +6401,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CloseCursor();
             Database.Forget(this);
         }
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _fields?.Release();
         Database.Release();
     }
@@ -8068,7 +8071,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _fields.Released(_ordinal);
         _fields.Release();
     }

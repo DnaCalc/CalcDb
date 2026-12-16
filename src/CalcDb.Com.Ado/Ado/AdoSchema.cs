@@ -227,7 +227,7 @@ internal static class AdoSchema
         return val.Failure is null ? val.Text : null;
     }
 
-    private static (bool HasDefault, string? DefaultText, bool Required, string? Description) ReadColumnProps(
+    internal static (bool HasDefault, string? DefaultText, bool Required, string? Description) ReadColumnProps(
         PropertyBlob? blob,
         string columnName)
     {
@@ -412,14 +412,21 @@ internal static class AdoSchema
                 return null;
             }
             PropertyBlob? blob = session.Blob(entry, out _);
+            int ordinalOneBased = 0;
             for (int i = 0; i < def.Columns.Count; i++)
             {
                 ColumnDescriptor col = def.Columns[i];
+                if (col.TypeCode == NativeTypes.Complex && (col.ExtendedFlags & 0x20) != 0)
+                {
+                    // Skip hidden internal complex version-history backing columns (matching TableDefObject.IsVisibleTableDefColumn / AdoxTablesObject.IsVisibleTableColumn).
+                    continue;
+                }
+                ordinalOneBased++;
                 (bool hasDefault, string? defaultText, bool required, string? descr) = ReadColumnProps(blob, col.Name);
                 MemoryCell[]? row = BuildColumnRow(
                     entry.Name,
                     col.Name,
-                    ordinalOneBased: i + 1,
+                    ordinalOneBased: ordinalOneBased,
                     col,
                     isView: false,
                     hasDefault,

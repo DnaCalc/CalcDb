@@ -111,8 +111,11 @@ internal sealed unsafe class ContainerObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         _documents?.Release();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _owner.Released(this);
         _owner.Release();
     }
@@ -198,7 +201,10 @@ internal sealed unsafe class DocumentObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _container.Release();
         _owner.Released(this);
         _owner.Release();
@@ -255,8 +261,11 @@ internal sealed unsafe class RelationObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         _fields?.Release();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _owner.Released(this);
         _owner.Release();
     }
@@ -319,7 +328,10 @@ internal sealed unsafe class RelationFieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _owner.Released(this);
         _owner.Release();
     }

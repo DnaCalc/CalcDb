@@ -716,11 +716,50 @@ internal sealed unsafe class QueryDefObject : DaoObject
         return false;
     }
 
-    private void ResetPlan()
+    private List<(string Name, ParameterObject Param)> SnapshotHeldParameters()
+    {
+        if (_parameters is null)
+        {
+            return [];
+        }
+        IReadOnlyList<(string Name, DaoObject Wrapper)> held = _parameters.SnapshotHeld();
+        List<(string Name, ParameterObject Param)> result = new(held.Count);
+        foreach ((string name, DaoObject wrapper) in held)
+        {
+            if (wrapper is ParameterObject param)
+            {
+                result.Add((name, param));
+            }
+        }
+        return result;
+    }
+
+    private void DetachAndInvalidateParametersCollection()
+    {
+        if (_parameters is null)
+        {
+            return;
+        }
+        foreach ((_, ParameterObject param) in SnapshotHeldParameters())
+        {
+            param.Invalidate();
+        }
+        _parameters.Release();
+        _parameters = null;
+    }
+
+    private void ResetPlan(bool detachParameters = false)
     {
         _sqlGeneration++;
-        _parameters?.Release();
-        _parameters = null;
+        List<(string Name, ParameterObject Param)>? priorParams = null;
+        if (detachParameters)
+        {
+            DetachAndInvalidateParametersCollection();
+        }
+        else if (_parameters is not null)
+        {
+            priorParams = SnapshotHeldParameters();
+        }
         for (int i = 0; i < _values.Length; i++)
         {
             if (_values[i] is { } value)
@@ -741,6 +780,15 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _planFailure = null;
         _planMade = false;
         _planHostContext = null;
+
+        if (!detachParameters && _parameters is not null)
+        {
+            if (EffectiveFamily is not (QueryFamily.PassThrough or QueryFamily.DataDefinition))
+            {
+                PlanCore();
+            }
+            RebindParametersAfterPlan(priorParams ?? []);
+        }
     }
 
     private bool HasParameterTypeMismatch()
@@ -877,6 +925,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
     {
         if (_planMade && (_planGeneration != Database.SqlSchemaGeneration || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext)))
         {
+            bool hostContextChanged = !ReferenceEquals(_planHostContext, Database.EffectiveHostContext);
+            List<(string Name, ParameterObject Param)>? priorParams = _parameters is not null
+                ? SnapshotHeldParameters()
+                : null;
             Dictionary<string, (NativeVariant Value, bool TypeMismatch, bool UnusableText)>? preserved = null;
             if (BoundParameters is { } oldBound)
             {
@@ -907,11 +959,8 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     _values[i] = null;
                 }
             }
-            bool hostContextChanged = !ReferenceEquals(_planHostContext, Database.EffectiveHostContext);
             if (hostContextChanged)
             {
-                _parameters?.Release();
-                _parameters = null;
                 _preOpenFieldColumns = null;
                 _preOpenDataUpdatable = null;
             }
@@ -948,9 +997,103 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     SqlParameters.Release(ref copy);
                 }
             }
+            if (_parameters is not null)
+            {
+                RebindParametersAfterPlan(priorParams ?? []);
+            }
             return rebound;
         }
         return PlanCore();
+    }
+
+    private void RebindParametersAfterPlan(List<(string Name, ParameterObject Param)> priorParams)
+    {
+        if (_parameters is null)
+        {
+            return;
+        }
+        QueryFamily? family = EffectiveFamily;
+        if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition)
+        {
+            foreach ((_, ParameterObject param) in priorParams)
+            {
+                param.Invalidate();
+            }
+            _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"));
+            return;
+        }
+        if (BoundParameters is not { } newBound)
+        {
+            foreach ((_, ParameterObject param) in priorParams)
+            {
+                param.Invalidate();
+            }
+            bool deny = family is QueryFamily.Crosstab or QueryFamily.Select && _planFailure is { IsNotModelled: false };
+            string? gap = deny ? null : _planFailure is { } f
+                ? $"the Parameters of '{CurrentName}' whose SQL does not bind here: {f.NotModelled ?? f.Number.ToString(System.Globalization.CultureInfo.InvariantCulture)} {f.Message}"
+                : $"the Parameters of a {family?.ToString() ?? "unclassified"} query (the binder reads SELECT; W-07/actions)";
+            (int Number, string Text)? denied = deny ? (_planFailure!.Number, _planFailure.Message) : null;
+            _parameters.Rebind([], static (_, _) => throw new InvalidOperationException("no parameters"), gap: gap, denied: denied);
+            return;
+        }
+
+        Dictionary<string, int> newByName = new(newBound.Count, StringComparer.OrdinalIgnoreCase);
+        for (int b = 0; b < newBound.Count; b++)
+        {
+            newByName.TryAdd(Unbracketed(newBound[b].Name), b);
+        }
+
+        List<string> newNames = new(newBound.Count);
+        List<string> exactNames = new(newBound.Count);
+        List<Sql.QueryParameter> effectiveParams = new(newBound.Count);
+        List<int> boundIndices = new(newBound.Count);
+        Dictionary<int, DaoObject> preserved = [];
+        HashSet<int> usedNewBound = [];
+
+        foreach ((string oldName, ParameterObject param) in priorParams)
+        {
+            if (newByName.TryGetValue(oldName, out int newBoundIndex) && usedNewBound.Add(newBoundIndex))
+            {
+                int collectionOrdinal = newNames.Count;
+                newNames.Add(oldName);
+                exactNames.Add(newBound[newBoundIndex].Name);
+                effectiveParams.Add(param.ParameterInfo);
+                boundIndices.Add(newBoundIndex);
+                param.Rebind(newBoundIndex);
+                preserved[collectionOrdinal] = param;
+                if (param.ParameterInfo.DaoType != newBound[newBoundIndex].DaoType)
+                {
+                    _parameterTypeMismatch[newBoundIndex] = true;
+                }
+            }
+            else
+            {
+                param.Invalidate();
+            }
+        }
+
+        for (int b = 0; b < newBound.Count; b++)
+        {
+            if (usedNewBound.Add(b))
+            {
+                string paramName = Unbracketed(newBound[b].Name);
+                newNames.Add(paramName);
+                exactNames.Add(newBound[b].Name);
+                effectiveParams.Add(newBound[b]);
+                boundIndices.Add(b);
+            }
+        }
+
+        SqlFailure? declarations = _plan?.ParametersFailure ?? _action?.ParametersFailure;
+        var exactParamNames = new CollectionNames(exactNames);
+        _parameters.Rebind(
+            newNames,
+            (c, i) => new ParameterObject(c, this, effectiveParams[i], boundIndices[i]),
+            preservedHeld: preserved,
+            gap: declarations is { IsNotModelled: true } open ? $"{open.NotModelled}: {open.Message}" : null,
+            countDenied: declarations is { IsNotModelled: false } ace ? (ace.Number, ace.Message) : null,
+            itemGap: declarations is { IsNotModelled: false } ? "Parameters.Item of a statement declaring one name with two types (Count fails 3060; Item is not recorded)" : null,
+            alternateNameLookup: name => exactParamNames.Find(name));
     }
 
     private BoundSelect? PlanCore()
@@ -1165,12 +1308,26 @@ internal sealed unsafe class QueryDefObject : DaoObject
         return BoundParameters![index];
     }
 
-    /// <summary>The value assigned to parameter <paramref name="index"/>, or null (DAO-QUERY: an untouched Parameter reads Empty).</summary>
-    public NativeVariant? ParameterValue(int index) => _values[index];
-
-    /// <summary>Keep an adapted value (owned by this QueryDef), freeing the one it replaces.</summary>
-    public void SetParameterValue(int index, NativeVariant adapted, bool unusableTextValue = false)
+    /// <summary>The value assigned to parameter <paramref name="index"/>, or false if <paramref name="index"/> is out of range (DAO-QUERY: an untouched Parameter reads Empty).</summary>
+    public bool TryGetParameterValue(int index, out NativeVariant? value)
     {
+        if ((uint)index >= (uint)_values.Length)
+        {
+            value = null;
+            return false;
+        }
+        value = _values[index];
+        return true;
+    }
+
+    /// <summary>Keep an adapted value (owned by this QueryDef), freeing the one it replaces; releases <paramref name="adapted"/> and returns false if <paramref name="index"/> is out of range.</summary>
+    public bool TrySetParameterValue(int index, NativeVariant adapted, bool unusableTextValue = false)
+    {
+        if ((uint)index >= (uint)_values.Length)
+        {
+            SqlParameters.Release(ref adapted);
+            return false;
+        }
         if (_values[index] is { } old)
         {
             SqlParameters.Release(ref old);
@@ -1180,6 +1337,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             _unusableTextParameter[index] = unusableTextValue;
         }
+        return true;
     }
 
     private IReadOnlyList<NativeVariant?> EffectiveParameterValues()
@@ -1385,13 +1543,12 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// </summary>
     private DefinitionCollection ParametersCollection()
     {
-        if (_parameters is not null && _planMade && !ReferenceEquals(_planHostContext, Database.EffectiveHostContext))
-        {
-            _parameters.Release();
-            _parameters = null;
-        }
         if (_parameters is not null)
         {
+            if (_planMade && (_planGeneration != Database.SqlSchemaGeneration || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext)))
+            {
+                Plan();
+            }
             return _parameters;
         }
         QueryFamily? family = EffectiveFamily;
@@ -1484,11 +1641,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         _released = true;
         _emptyFields?.Release();
         _emptyFields = null;
+        _properties?.DetachOwner();
         _properties?.Release();
-        ResetPlan();
+        _properties = null;
+        ResetPlan(detachParameters: true);
         if (_owner is not null)
         {
             _owner.Released(this);
@@ -1525,7 +1685,9 @@ internal sealed unsafe class ParameterObject : DaoObject
         .Get("Type", (self, args) => Live(self, p => Int16(p._parameter.DaoType)))
         // r-q77-lab-ready-gate/...d131660665.a1 calls 60, 65, 70: implicit bracketed parameters also report Direction = 1 (dbParamInput).
         .Get("Direction", (self, args) => Live(self, p => Int16(1)))
-        .Get("Value", (self, args) => Live(self, p => p._query.ParameterValue(p._boundIndex) is { } value ? SqlResults.Of(value, "Parameter.Value") : CallResult.OfScalar(VarType.Empty, 0)))
+        .Get("Value", (self, args) => Live(self, p => !p._query.TryGetParameterValue(p._boundIndex, out NativeVariant? value)
+            ? p.Fail(3420, DaoErrors.ObjectInvalid)
+            : value is { } existing ? SqlResults.Of(existing, "Parameter.Value") : CallResult.OfScalar(VarType.Empty, 0)))
         .Put("Value", (self, args) => { nint value = args[^1]; return Live(self, p => p.Assign(value)); })
         .Get("Properties", (self, args) => Live(self, p => Object(p._properties ??= new PropertiesObject(p, BuiltInProperties.Parameter((short)p._parameter.DaoType)))));
 
@@ -1594,8 +1756,9 @@ internal sealed unsafe class ParameterObject : DaoObject
                 SqlParameters.Release(ref textValue);
                 return Fail(3271, DaoErrors.InvalidPropertyValue);
             }
-            _query.SetParameterValue(_boundIndex, textValue, unusableTextValue: false);
-            return CallResult.Nothing;
+            return _query.TrySetParameterValue(_boundIndex, textValue, unusableTextValue: false)
+                ? CallResult.Nothing
+                : Fail(3420, DaoErrors.ObjectInvalid);
         }
         bool unusableTextForSelect = false;
         if (_parameter.DaoType is 10 or 12 && incoming.Type == VarType.Bstr)
@@ -1619,16 +1782,18 @@ internal sealed unsafe class ParameterObject : DaoObject
         {
             return refused.IsNotModelled ? CallResult.Fail(Failure.NotModelled(refused.NotModelled!, refused.Message)) : Fail(refused.Number, refused.Message);
         }
-        _query.SetParameterValue(_boundIndex, adapted, unusableTextForSelect);
-        return CallResult.Nothing;
+        return _query.TrySetParameterValue(_boundIndex, adapted, unusableTextForSelect)
+            ? CallResult.Nothing
+            : Fail(3420, DaoErrors.ObjectInvalid);
     }
 
     private CallResult AssignMissing()
     {
         if (_parameter.DaoType is 4 or 10)
         {
-            _query.SetParameterValue(_boundIndex, new NativeVariant { Vt = (ushort)VarType.Null }, unusableTextValue: false);
-            return CallResult.Nothing;
+            return _query.TrySetParameterValue(_boundIndex, new NativeVariant { Vt = (ushort)VarType.Null }, unusableTextValue: false)
+                ? CallResult.Nothing
+                : Fail(3420, DaoErrors.ObjectInvalid);
         }
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.ParameterValue",
@@ -1731,7 +1896,10 @@ internal sealed unsafe class ParameterObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _owner.Released(this);
         _owner.Release();
         _query.Release();
@@ -2157,7 +2325,10 @@ internal sealed unsafe class QueryFieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _fields.Released(_ordinal, this);
         _fields.Release();
     }

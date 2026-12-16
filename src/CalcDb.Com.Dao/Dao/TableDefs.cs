@@ -681,6 +681,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 _sessionConnect = null;
                 _pendingConnect = null;
                 _fields?.Relist();
+                RefreshHeldFieldsFromDefinition();
                 _indexes?.Relist();
             }
             else
@@ -689,25 +690,12 @@ internal sealed unsafe class TableDefObject : DaoObject
                 _sessionAttributesOverride = null;
                 _sessionConnect = null;
                 _pendingConnect = null;
-                if (!IsLinked)
-                {
-                    Definition = _owner.Database.Definition(_entry, out _definitionFailure);
-                    if (Definition is { } refreshedDef && _indexes is not null)
-                    {
-                        foreach (LogicalIndex li in refreshedDef.LogicalIndexes)
-                        {
-                            DaoObject? held = _indexes.FindHeld(li.Name);
-                            if (held is IndexObject ix)
-                            {
-                                ix.Rebind(refreshedDef, li);
-                            }
-                            else if (held is NewIndexObject nix)
-                            {
-                                nix.Rebind(refreshedDef, li);
-                            }
-                        }
-                    }
-                }
+                LoadLinkedOrLocalMetadata();
+                _properties?.Release();
+                _properties = null;
+                _fields?.Relist();
+                RefreshHeldFieldsFromDefinition();
+                _indexes?.Relist();
             }
         }
         else if (!IsLinked)
@@ -1034,6 +1022,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 if (match is not null)
                 {
                     field.UpdateColumn(match);
+                    field.InvalidateProperties();
                 }
                 else
                 {
@@ -1279,9 +1268,12 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         _fields?.Release();
         _indexes?.Release();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _owner.Database.UntrackTableDef(this);
         _owner.Released(this);
         _owner.Release();
@@ -1599,8 +1591,11 @@ internal sealed unsafe class IndexObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
         _fields?.Release();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _owner.Released(this);
         _owner.Release();
         _tableDef.Release();
@@ -2022,7 +2017,10 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         _table?.Release();
         _owner.Released(this);
         _owner.Release();

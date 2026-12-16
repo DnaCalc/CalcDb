@@ -1817,6 +1817,8 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
         _properties = null;
         _fields.Released(_ordinal);

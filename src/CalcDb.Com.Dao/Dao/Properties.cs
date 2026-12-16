@@ -232,11 +232,11 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         .Method("Delete", (self, args) => { nint name = args[0]; return Live(self, p => p.Delete(name)); })
         .Method("Refresh", (self, args) => Live(self, p => CallResult.Nothing));
 
-    private readonly DaoObject _owner;
+    private DaoObject? _owner;
     private readonly List<PropertySpec> _specs;
     private CollectionNames _names;
     private readonly Dictionary<int, PropertyObject> _held = [];
-    private readonly PropertyMutationHost? _host;
+    private PropertyMutationHost? _host;
 
     private readonly string? _entriesNotRecorded;
 
@@ -257,11 +257,20 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         _entriesNotRecorded = entriesNotRecorded;
     }
 
-    public DaoObject Owner => _owner;
+    public DaoObject? Owner => _owner;
+
+    public bool IsOwnerInvalid => _owner is null || _owner.IsFinalReleased || _owner.Invalid;
+
+    /// <summary>Detach this collection from its owning DAO COM object during the owner's <c>OnFinalRelease</c> (II-12, BUG-CRB-045).</summary>
+    internal void DetachOwner()
+    {
+        _owner = null;
+        _host = null;
+    }
 
     protected override OperationTable Table => Operations;
 
-    bool IDaoEnumerableCollection.IsEnumInvalid => _owner.Invalid;
+    bool IDaoEnumerableCollection.IsEnumInvalid => IsOwnerInvalid;
     string IDaoEnumerableCollection.EnumClosedSource => Source;
     int IDaoEnumerableCollection.EnumCount => _specs.Count;
     void IDaoEnumerableCollection.AddRefCollection() => AddRef();
@@ -285,7 +294,7 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
     private static CallResult Live(ComObject self, Func<PropertiesObject, CallResult> op)
     {
         var p = (PropertiesObject)self;
-        return p._owner.Invalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(p);
+        return p.IsOwnerInvalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(p);
     }
 
     private CallResult Item(nint index)
@@ -326,9 +335,13 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     private CallResult Append(nint objArg)
     {
+        if (_owner is not { } owner || IsOwnerInvalid)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
         if (_host is null)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesAppend", $"Properties.Append on {_owner.Declaration.Name} is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesAppend", $"Properties.Append on {owner.Declaration.Name} is not recorded"));
         }
         if (_host.DetachedAppendErrorSource is { } detachedSource)
         {
@@ -338,7 +351,7 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         }
         if (_host.Append is null)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesAppend", $"Properties.Append on {_owner.Declaration.Name} is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesAppend", $"Properties.Append on {owner.Declaration.Name} is not recorded"));
         }
         if (Args.ObjectOf<PropertyObject>(objArg) is not { } prop)
         {
@@ -390,9 +403,13 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     private CallResult Delete(nint nameArg)
     {
+        if (_owner is not { } owner || IsOwnerInvalid)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
         if (_host?.Delete is null)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesDelete", $"Properties.Delete on {_owner.Declaration.Name} is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertiesDelete", $"Properties.Delete on {owner.Declaration.Name} is not recorded"));
         }
         string? name = Args.Text(nameArg);
         if (name is null)
@@ -409,7 +426,7 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         PropertySpec target = _specs[i];
         if (target.Inherited)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.InheritedPropertyDelete", $"Properties.Delete on inherited property '{target.Name}' of {_owner.Declaration.Name} is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.InheritedPropertyDelete", $"Properties.Delete on inherited property '{target.Name}' of {owner.Declaration.Name} is not recorded"));
         }
         if (target.Stored is null)
         {
@@ -454,9 +471,13 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     internal CallResult UpdateUserProperty(int index, PropertyObject prop, StoredProperty updated)
     {
+        if (_owner is not { } owner || IsOwnerInvalid)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
         if (_host?.Update is null)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertyValuePut", $"Property.Value put on {_owner.Declaration.Name} is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.PropertyValuePut", $"Property.Value put on {owner.Declaration.Name} is not recorded"));
         }
         CallResult persisted = _host.Update(updated);
         if (persisted.Failure is not null)
@@ -523,7 +544,7 @@ internal sealed unsafe class PropertyObject : DaoObject
 
     public bool IsAttached => _owner is not null;
 
-    public bool IsInvalid => _deleted || (_owner is not null && _owner.Owner.Invalid);
+    public bool IsInvalid => _deleted || (_owner is not null && _owner.IsOwnerInvalid);
 
     public bool HasValue => _spec is not null || _draftPayload is not null;
 
@@ -570,7 +591,7 @@ internal sealed unsafe class PropertyObject : DaoObject
     /// <summary>
     /// <c>CreateProperty([Name], [Type], [Value], [DDL])</c> (R-DAO-1 DAO-PROP;
     /// <c>evidence/r-q51-codecs-props-compact/prop-db-lifecycle-accdb</c>, <c>prop-tdf-lifecycle-accdb</c>,
-/// <c>prop-fld-lifecycle-accdb</c>, <c>prop-errors-accdb</c>, and Jet 4 MDB twins).
+    /// <c>prop-fld-lifecycle-accdb</c>, <c>prop-errors-accdb</c>, and Jet 4 MDB twins).
     /// Rejects Null or empty-string Value with 3385 from <c>DAO.Property</c>.
     /// </summary>
     public static CallResult CreateDraft(EngineState engine, string ownerSource, nint nameArg, nint typeArg, nint valueArg, nint ddlArg)
@@ -717,9 +738,14 @@ internal sealed unsafe class PropertyObject : DaoObject
             return CallResult.Nothing;
         }
 
+        if (_owner?.Owner is not { } owner || _owner.IsOwnerInvalid)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+
         if (_spec!.Inherited)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.InheritedPropertyValuePut", $"Property.Value put on inherited property '{_spec.Name}' of {_owner!.Owner.Declaration.Name} is not recorded"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.InheritedPropertyValuePut", $"Property.Value put on inherited property '{_spec.Name}' of {owner.Declaration.Name} is not recorded"));
         }
 
         if (_spec!.Stored is { } stored)
@@ -733,12 +759,12 @@ internal sealed unsafe class PropertyObject : DaoObject
         }
 
         if (string.Equals(_spec!.Name, "AppendOnly", StringComparison.OrdinalIgnoreCase)
-            && _owner!.Owner is DefinitionFieldObject attachedField)
+            && owner is DefinitionFieldObject attachedField)
         {
             return attachedField.PutAppendOnly(arg);
         }
 
-        return CallResult.Fail(Failure.NotModelled("NotModelled.BuiltInPropertyValuePut", $"Property.Value put on built-in property '{_spec.Name}' of {_owner!.Owner.Declaration.Name} is not recorded"));
+        return CallResult.Fail(Failure.NotModelled("NotModelled.BuiltInPropertyValuePut", $"Property.Value put on built-in property '{_spec.Name}' of {owner.Declaration.Name} is not recorded"));
     }
 
     private CallResult GetValue()
@@ -756,7 +782,10 @@ internal sealed unsafe class PropertyObject : DaoObject
         {
             return StoredValue(stored);
         }
-        DaoObject owner = _owner!.Owner;
+        if (_owner?.Owner is not { } owner || _owner.IsOwnerInvalid)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
         if (_spec.WriteOnly)
         {
             return owner.Fail(3251, DaoErrors.NotSupportedForType);
@@ -922,55 +951,55 @@ internal sealed unsafe class PropertyObject : DaoObject
                 return true;
 
             case NativeTypes.Binary or NativeTypes.Ole:
-            {
-                NativeVariant incoming = ByRefValues.Dereference(Args.Cell(arg));
-                if (incoming.Type != (VarType.Array | VarType.UI1))
                 {
+                    NativeVariant incoming = ByRefValues.Dereference(Args.Cell(arg));
+                    if (incoming.Type != (VarType.Array | VarType.UI1))
+                    {
+                        failure = Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError);
+                        return false;
+                    }
+                    if (incoming.Pointer == 0)
+                    {
+                        failure = Failure.Dao(3385, "DAO.Property", DaoErrors.UserPropertyNoNull);
+                        return false;
+                    }
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
+                    if (shape.Length != 1)
+                    {
+                        failure = Failure.NotModelled("NotModelled.PropertyBinaryRank", $"CreateProperty Binary/Ole with {shape.Length}D SAFEARRAY is not recorded");
+                        return false;
+                    }
+                    int count = shape[0].Count;
+                    if (count == 0)
+                    {
+                        // evidence/r-cat-1/property-inputs call 25: 0-byte SafeArray fails 3385 from DAO.Property.
+                        failure = Failure.Dao(3385, "DAO.Property", DaoErrors.UserPropertyNoNull);
+                        return false;
+                    }
+                    payload = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count).ToArray();
+                    return true;
+                }
+
+            case NativeTypes.Guid:
+                {
+                    // r-cat-1/create-accdb-properties #98 accepts GUID BSTR "{...}" (or "{guid {...}}");
+                    // r-dao-1b/property-append-all-types #137 refuses VT_ARRAY|VT_UI1 with 3421 from DAO.Property.
+                    if (Args.Text(arg) is { } guidText)
+                    {
+                        ReadOnlySpan<char> span = guidText.AsSpan().Trim();
+                        if (span.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) && span.EndsWith("}"))
+                        {
+                            span = span[6..^1].Trim();
+                        }
+                        if (Guid.TryParseExact(span, "B", out Guid g))
+                        {
+                            payload = g.ToByteArray();
+                            return true;
+                        }
+                    }
                     failure = Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError);
                     return false;
                 }
-                if (incoming.Pointer == 0)
-                {
-                    failure = Failure.Dao(3385, "DAO.Property", DaoErrors.UserPropertyNoNull);
-                    return false;
-                }
-                (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
-                if (shape.Length != 1)
-                {
-                    failure = Failure.NotModelled("NotModelled.PropertyBinaryRank", $"CreateProperty Binary/Ole with {shape.Length}D SAFEARRAY is not recorded");
-                    return false;
-                }
-                int count = shape[0].Count;
-                if (count == 0)
-                {
-                    // evidence/r-cat-1/property-inputs call 25: 0-byte SafeArray fails 3385 from DAO.Property.
-                    failure = Failure.Dao(3385, "DAO.Property", DaoErrors.UserPropertyNoNull);
-                    return false;
-                }
-                payload = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), count).ToArray();
-                return true;
-            }
-
-            case NativeTypes.Guid:
-            {
-                // r-cat-1/create-accdb-properties #98 accepts GUID BSTR "{...}" (or "{guid {...}}");
-                // r-dao-1b/property-append-all-types #137 refuses VT_ARRAY|VT_UI1 with 3421 from DAO.Property.
-                if (Args.Text(arg) is { } guidText)
-                {
-                    ReadOnlySpan<char> span = guidText.AsSpan().Trim();
-                    if (span.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) && span.EndsWith("}"))
-                    {
-                        span = span[6..^1].Trim();
-                    }
-                    if (Guid.TryParseExact(span, "B", out Guid g))
-                    {
-                        payload = g.ToByteArray();
-                        return true;
-                    }
-                }
-                failure = Failure.Dao(3421, "DAO.Property", DaoErrors.ConversionError);
-                return false;
-            }
 
             case DaoDecimalType:
                 // evidence/r-q57-ready-gate/prop-decimal-codec-accdb, r-dao-1b/property-append-all-types #159:

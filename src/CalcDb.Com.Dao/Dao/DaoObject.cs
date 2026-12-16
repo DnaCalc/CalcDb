@@ -269,6 +269,11 @@ internal abstract unsafe class DaoObject : DispatchObject
     /// <summary>True when every member answers 3420 (a closed Database or Recordset, or a child of one: R-ACT-1 ACT-RETAIN).</summary>
     public virtual bool Invalid => false;
 
+    /// <summary>True once <see cref="ComObject.OnFinalRelease"/> has executed on this DAO wrapper (II-12, II-13, BUG-CRB-045).</summary>
+    internal bool IsFinalReleased { get; private set; }
+
+    internal void MarkFinalReleased() => IsFinalReleased = true;
+
     protected override Operation? Find(MemberDecl member) => Table.Find(member);
 
     /// <summary>

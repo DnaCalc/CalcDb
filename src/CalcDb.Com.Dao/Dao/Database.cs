@@ -6258,8 +6258,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _containers = null;
         _relations?.Release();
         _relations = null;
+        _recordsetsCollection?.DetachOwner(fromFinalRelease: IsFinalReleased);
         _recordsetsCollection?.Release();
         _recordsetsCollection = null;
+        _properties?.DetachOwner();
         _properties?.Release();
         _properties = null;
         _hostContext = null;
@@ -6342,6 +6344,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>The last Release frees the file (R-DAO-1 DAO-LIFE).</summary>
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _recordsetsCollection?.DetachOwner(fromFinalRelease: true);
+        _properties?.DetachOwner();
         if (!Closed)
         {
             Close();
@@ -6570,25 +6575,36 @@ internal sealed unsafe class RecordsetsObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Recordsets;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, r => Int16(r._database.OpenRecordsets.Count)))
+        .Get("Count", (self, args) => Live(self, r => Int16(r._database!.OpenRecordsets.Count)))
         .Get("Item", (self, args) => Live(self, _ => CallResult.Fail(Failure.NotModelled("NotModelled.RecordsetsItem", "Database.Recordsets.Item is not recorded (r-dao-1b/db-members-* and querydef-state-after-execute only read Count)"))))
         .Method("Refresh", (self, args) => Live(self, _ => CallResult.Fail(Failure.NotModelled("NotModelled.RecordsetsRefresh", "Database.Recordsets.Refresh is not recorded"))));
 
-    private readonly DatabaseObject _database;
+    private DatabaseObject? _database;
+    private bool _ownerReleased;
 
     public RecordsetsObject(DatabaseObject database) : base(Decl, Vtable, database.Engine, "DAO.Recordsets")
     {
         _database = database;
     }
 
-    public override bool Invalid => _database.Closed;
+    internal void DetachOwner(bool fromFinalRelease = false)
+    {
+        _database = null;
+        _ownerReleased |= fromFinalRelease;
+    }
+
+    public override bool Invalid => _ownerReleased || _database is null || _database.Closed;
 
     protected override OperationTable Table => Operations;
 
     private static CallResult Live(ComObject self, Func<RecordsetsObject, CallResult> op)
     {
         var r = (RecordsetsObject)self;
-        return r.Invalid
+        if (r._ownerReleased)
+        {
+            return r.Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        return r._database is null || r._database.Closed
             ? CallResult.Fail(Failure.NotModelled("NotModelled.RecordsetsClosed", "Database.Recordsets after Database.Close is not recorded"))
             : op(r);
     }

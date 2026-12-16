@@ -653,55 +653,96 @@ internal static unsafe class AdoFieldValues
     /// <summary>Deep-copy an <see cref="OwnedVariant"/> so a materialized client snapshot or returned Value owns its own payload.</summary>
     public static OwnedVariant Clone(OwnedVariant source)
     {
+        if (!TryClone(source, out OwnedVariant? cloned, out Failure? refusal))
+        {
+            throw new InvalidOperationException(refusal!.Description);
+        }
+        return cloned!;
+    }
+
+    /// <summary>
+    /// Deep-copy an <see cref="OwnedVariant"/>, refusing non-1D <c>VT_ARRAY | VT_UI1</c> payloads with
+    /// <c>NotModelled.AdoFieldBinaryRank</c> instead of indexing <c>shape[0]</c> blindly (II-02, II-12 §18).
+    /// </summary>
+    public static bool TryClone(OwnedVariant source, out OwnedVariant? cloned, out Failure? refusal)
+    {
+        refusal = null;
         NativeVariant* cell = source.Pointer;
         switch ((VarType)cell->Vt)
         {
             case VarType.Empty:
-                return OwnedVariant.Empty();
+                cloned = OwnedVariant.Empty();
+                return true;
             case VarType.Null:
-                return OwnedVariant.Null();
+                cloned = OwnedVariant.Null();
+                return true;
             case VarType.Bool:
-                return OwnedVariant.FromBoolean((short)cell->Int64 != 0);
+                cloned = OwnedVariant.FromBoolean((short)cell->Int64 != 0);
+                return true;
             case VarType.UI1:
-                return OwnedVariant.FromByte((byte)cell->Int64);
+                cloned = OwnedVariant.FromByte((byte)cell->Int64);
+                return true;
             case VarType.I2:
-                return OwnedVariant.FromInt16((short)cell->Int64);
+                cloned = OwnedVariant.FromInt16((short)cell->Int64);
+                return true;
             case VarType.I4:
-                return OwnedVariant.FromInt32((int)cell->Int64);
+                cloned = OwnedVariant.FromInt32((int)cell->Int64);
+                return true;
             case VarType.UI4:
-                return source.CopyPreservingReference();
+                cloned = source.CopyPreservingReference();
+                return true;
             case VarType.I8:
-                return OwnedVariant.FromInt64(cell->Int64);
+                cloned = OwnedVariant.FromInt64(cell->Int64);
+                return true;
             case VarType.Currency:
-                return OwnedVariant.FromCurrency(cell->Int64);
+                cloned = OwnedVariant.FromCurrency(cell->Int64);
+                return true;
             case VarType.R4:
-                return OwnedVariant.FromSingle(BitConverter.Int32BitsToSingle((int)cell->Int64));
+                cloned = OwnedVariant.FromSingle(BitConverter.Int32BitsToSingle((int)cell->Int64));
+                return true;
             case VarType.R8:
-                return OwnedVariant.FromDouble(cell->Double);
+                cloned = OwnedVariant.FromDouble(cell->Double);
+                return true;
             case VarType.Date:
-                return OwnedVariant.FromDate(cell->Double);
+                cloned = OwnedVariant.FromDate(cell->Double);
+                return true;
             case VarType.Decimal:
-                return OwnedVariant.FromDecimal(source.AsDecimal());
+                cloned = OwnedVariant.FromDecimal(source.AsDecimal());
+                return true;
             case VarType.Bstr:
-                return cell->Pointer == 0 ? OwnedVariant.NullBstr() : OwnedVariant.FromText(Bstrs.Chars(cell->Pointer));
+                cloned = cell->Pointer == 0 ? OwnedVariant.NullBstr() : OwnedVariant.FromText(Bstrs.Chars(cell->Pointer));
+                return true;
             case VarType.Array | VarType.UI1:
                 {
                     nint psa = cell->Pointer;
                     if (psa == 0)
                     {
-                        return OwnedVariant.Null();
+                        cloned = OwnedVariant.Null();
+                        return true;
                     }
-                    (int lower, int count) = SafeArrays.Shape(psa)[0];
+                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+                    if (shape.Length != 1)
+                    {
+                        cloned = null;
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoFieldBinaryRank",
+                            $"ADO binary field clone with {shape.Length}-dimensional byte SAFEARRAY is not recorded");
+                        return false;
+                    }
+                    (int lower, int count) = shape[0];
                     if (count < 0)
                     {
-                        return OwnedVariant.Null();
+                        cloned = OwnedVariant.Null();
+                        return true;
                     }
                     if (count == 0)
                     {
-                        return ByteArray([]);
+                        cloned = ByteArray([]);
+                        return true;
                     }
                     byte[] copy = new Span<byte>(SafeArrays.ElementPointer(psa, lower), count).ToArray();
-                    return ByteArray(copy);
+                    cloned = ByteArray(copy);
+                    return true;
                 }
             default:
                 throw new InvalidOperationException($"Unsupported cloned ADO variant type {(VarType)cell->Vt}.");
@@ -717,12 +758,46 @@ internal static unsafe class AdoFieldValues
     /// </summary>
     public static int ActualSizeOf(OwnedVariant value, AdoFieldDescriptor desc, bool isClientCursor)
     {
+        if (!TryActualSizeOf(value, desc, isClientCursor, out int actualSize, out Failure? refusal))
+        {
+            throw new InvalidOperationException(refusal!.Description);
+        }
+        return actualSize;
+    }
+
+    /// <summary>
+    /// Compute <c>Field.ActualSize</c> for <paramref name="value"/>, refusing non-1D <c>VT_ARRAY | VT_UI1</c> payloads
+    /// with <c>NotModelled.AdoFieldBinaryRank</c> instead of indexing <c>shape[0]</c> blindly (II-02, II-12 §18).
+    /// </summary>
+    public static bool TryActualSizeOf(OwnedVariant value, AdoFieldDescriptor desc, bool isClientCursor, out int actualSize, out Failure? refusal)
+    {
+        refusal = null;
         VarType vt = value.Type;
         if (vt is VarType.Null or VarType.Empty)
         {
-            return 0;
+            actualSize = 0;
+            return true;
         }
-        return desc.AdoType switch
+        if (desc.AdoType is 204 or 205)
+        {
+            if (vt != (VarType.Array | VarType.UI1) || value.Pointer->Pointer == 0)
+            {
+                actualSize = 0;
+                return true;
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(value.Pointer->Pointer);
+            if (shape.Length != 1)
+            {
+                actualSize = 0;
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoFieldBinaryRank",
+                    $"ADO Field.ActualSize on '{desc.Name}' with {shape.Length}-dimensional byte SAFEARRAY is not recorded");
+                return false;
+            }
+            actualSize = shape[0].Count;
+            return true;
+        }
+        actualSize = desc.AdoType switch
         {
             11 => 2,  // adBoolean
             17 => 1,  // adUnsignedTinyInt
@@ -737,9 +812,9 @@ internal static unsafe class AdoFieldValues
             131 => (isClientCursor || desc.DecimalActualSize19OnServer) ? 19 : 16, // adNumeric (fields-meta-expressions, fields-meta-decimal-expressions)
             135 => isClientCursor ? 16 : 42, // adDBTimeStamp
             202 or 203 => vt == VarType.Bstr && value.Pointer->Pointer != 0 ? checked((int)OleAut.SysStringByteLen(value.Pointer->Pointer)) : 0,
-            204 or 205 => vt == (VarType.Array | VarType.UI1) && value.Pointer->Pointer != 0 ? SafeArrays.Shape(value.Pointer->Pointer)[0].Count : 0,
             _ => 0,
         };
+        return true;
     }
 
     private static OwnedVariant ByteArray(byte[] bytes)

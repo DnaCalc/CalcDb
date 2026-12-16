@@ -729,6 +729,68 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         return closing;
     }
 
+    /// <summary>
+    /// Final-release teardown for an open <see cref="ConnectionObject"/> (II-08, II-12 §16, R-ADO-1, R-TXN-1, BUG-CRB-046):
+    /// physically rolls back any live uncommitted <c>BeginTrans</c> frames, flushes any pending closing commit once depth
+    /// reaches 0, drives any unresolved rollback receipt before releasing locks and file handles, and never throws across COM.
+    /// </summary>
+    public void CloseOnFinalRelease()
+    {
+        if (_released)
+        {
+            return;
+        }
+        try
+        {
+            foreach (RecordsetObject rs in _openRecordsets.ToArray())
+            {
+                rs.CloseFromConnection();
+            }
+            _openRecordsets.Clear();
+            foreach (CommandObject cmd in _boundCommands.ToArray())
+            {
+                cmd.OnConnectionClosed();
+            }
+            _boundCommands.Clear();
+
+            if (!ReadOnly)
+            {
+                bool rolledBack = false;
+                while (Transactions.Depth > 0)
+                {
+                    ResolutionOutcome rb = Transactions.Rollback();
+                    rolledBack = true;
+                    if (rb.Error is not null || rb.Open != MutationOpen.None)
+                    {
+                        break;
+                    }
+                }
+                if (rolledBack)
+                {
+                    ClearOverlaySchemaCache();
+                    if (Transactions.Depth == 0)
+                    {
+                        _shared.Core.NotifyTransactionSettled(Transactions.Locker);
+                    }
+                }
+                if (Transactions.Depth == 0)
+                {
+                    _shared.Core.RefreshBeforeWrite(allPages: false);
+                    _ = _shared.Core.CloseCommit(Transactions);
+                }
+            }
+            _ = Transactions.CloseWithResolution();
+        }
+        catch
+        {
+            // OnFinalRelease is invoked across [UnmanagedCallersOnly] IUnknown::Release and must never throw.
+        }
+        finally
+        {
+            ReleaseResources();
+        }
+    }
+
     public void ReleaseResources()
     {
         if (_released)
@@ -4806,7 +4868,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 DisposeValues(pendingConnect.Request.InitValues);
             }
         }
-        _session?.ReleaseResources();
+        _session?.CloseOnFinalRelease();
         _session = null;
         _errors?.Release();
         _properties?.Release();

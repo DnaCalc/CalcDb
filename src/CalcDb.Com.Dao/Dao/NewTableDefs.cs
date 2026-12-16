@@ -277,7 +277,10 @@ internal sealed unsafe class NewTableDefObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         Fields.Release();
         Indexes.Release();
         _attachedTableDef?.Release();
@@ -1169,7 +1172,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
+        _properties = null;
         if (_attachedOwner is not null)
         {
             _attachedOwner.Released(this);

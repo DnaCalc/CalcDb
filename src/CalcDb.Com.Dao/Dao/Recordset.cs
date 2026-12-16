@@ -1078,17 +1078,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         switch (type)
         {
             case NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long:
-            {
-                double d = x->Double;
-                double floor = Math.Floor(d);
-                (long min, long max) = type switch { NativeTypes.Byte => (0L, 255L), NativeTypes.Integer => (short.MinValue, short.MaxValue), _ => (int.MinValue, int.MaxValue) };
-                if (double.IsNaN(d) || floor < min || floor > max)
                 {
-                    failure = KeyArgumentFailure.Conversion;
-                    return null;
+                    double d = x->Double;
+                    double floor = Math.Floor(d);
+                    (long min, long max) = type switch { NativeTypes.Byte => (0L, 255L), NativeTypes.Integer => (short.MinValue, short.MaxValue), _ => (int.MinValue, int.MaxValue) };
+                    if (double.IsNaN(d) || floor < min || floor > max)
+                    {
+                        failure = KeyArgumentFailure.Conversion;
+                        return null;
+                    }
+                    return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (long)floor), InexactAbove: floor != d);
                 }
-                return new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: (long)floor), InexactAbove: floor != d);
-            }
             case NativeTypes.Double or NativeTypes.DateTime:
                 return new SeekKey(new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)x->Int64));
             case NativeTypes.Single:
@@ -3059,6 +3059,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 Database.Forget(_family.Root);
             }
         }
+        MarkFinalReleased();
+        _properties?.DetachOwner();
         _properties?.Release();
         _properties = null;
         _fields?.Release();
@@ -3401,7 +3403,7 @@ internal sealed unsafe class FieldObject : DaoObject
     }
 
     private CallResult CalculatedNamed(string member) =>
-        CallResult.Fail(Failure.NotModelled("NotModelled.FieldKindMember",$"Field.{member} of the column {Column.Name} (native type {Column.TypeCode}) on a recordset: its kind is not recorded"));
+        CallResult.Fail(Failure.NotModelled("NotModelled.FieldKindMember", $"Field.{member} of the column {Column.Name} (native type {Column.TypeCode}) on a recordset: its kind is not recorded"));
 
     private PropertiesObject? _properties;
 
@@ -3958,6 +3960,7 @@ internal sealed unsafe class FieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
+        _properties?.DetachOwner();
         _properties?.Release();
         _properties = null;
         _fields.Released(_ordinal);

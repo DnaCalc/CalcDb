@@ -194,7 +194,7 @@ internal sealed unsafe class CommandObject : AdoObject
         _activeConnection?.Release();
         _activeConnection = cn;
         _activeConnection?.OpenSession?.RegisterCommand(this);
-        _parameters?.ResetBoolExecutionState();
+        _parameters?.OnActiveConnectionChanged();
     }
 
     /// <summary>
@@ -630,10 +630,14 @@ internal sealed unsafe class CommandObject : AdoObject
         _activeConnection?.OpenSession?.UnregisterCommand(this);
         _lastScalarParam?.Dispose();
         _lastScalarParam = null;
+        _parameters?.DetachOwner();
         _parameters?.Release();
+        _parameters = null;
         _properties?.Invalidate();
         _properties?.Release();
+        _properties = null;
         _activeConnection?.Release();
+        _activeConnection = null;
     }
 }
 
@@ -664,7 +668,7 @@ internal sealed class ParametersObject : AdoObject
         ManualOrCleared,
     }
 
-    private readonly CommandObject _owner;
+    private CommandObject? _owner;
     private readonly List<ParameterObject> _items = [];
     private DerivationState _state = DerivationState.Pending;
     private bool _executedSinceDerive;
@@ -674,6 +678,13 @@ internal sealed class ParametersObject : AdoObject
     public int Count => _items.Count;
 
     internal IReadOnlyList<ParameterObject> Items => _items;
+
+    /// <summary>Detach from the owning <see cref="CommandObject"/> during its <c>OnFinalRelease</c> (II-12 §17, BUG-CRB-046).</summary>
+    internal void DetachOwner()
+    {
+        ClearAll();
+        _owner = null;
+    }
 
     internal void ClearAll()
     {
@@ -708,6 +719,13 @@ internal sealed class ParametersObject : AdoObject
         ResetBoolExecutionState();
     }
 
+    /// <summary>
+    /// Changing <c>Command.ActiveConnection</c> clears previously derived parameters so the next <c>Count</c>/<c>Item</c>/<c>Refresh</c>
+    /// re-derives against the new connection (evidence/r-ado-1b/param-connection-change calls 31-35: fresh parameter wrapper after switch),
+    /// while preserving manually appended parameters and resetting their boolean reuse state (II-12 §17, BUG-CRB-046).
+    /// </summary>
+    internal void OnActiveConnectionChanged() => OnCommandDefinitionChanged();
+
     internal void ResetBoolExecutionState()
     {
         foreach (ParameterObject p in _items)
@@ -722,24 +740,28 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult? EnsureDerivedIfPending()
     {
+        if (_owner is not { } owner)
+        {
+            return Fail(AdoErrors.ObjectNoLongerValid);
+        }
         if (_state != DerivationState.Pending)
         {
             return null;
         }
-        if (_owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        if (owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
         {
             return connRes;
         }
-        if (_owner.ActiveConnectionObject is not { IsOpen: true, IsPersistenceOpen: false, OpenSession: { } session })
+        if (owner.ActiveConnectionObject is not { IsOpen: true, IsPersistenceOpen: false, OpenSession: { } session })
         {
             return null;
         }
-        string text = _owner.CommandTextValue;
+        string text = owner.CommandTextValue;
         if (text.Length == 0)
         {
             return null;
         }
-        if (_owner.CommandTypeValue == AdoSqlText.AdCmdStoredProc)
+        if (owner.CommandTypeValue == AdoSqlText.AdCmdStoredProc)
         {
             // r-ado-1b/param-refresh-after-text-change #37-#46, r-fix-wire-ado/ado-params-saved-query #17-#27,
             // r-q-ado-misc/param-saved-declared-order #17: adCmdStoredProc exposes 0 derived parameters.
@@ -747,9 +769,9 @@ internal sealed class ParametersObject : AdoObject
             _executedSinceDerive = false;
             return null;
         }
-        if (_owner.CommandTypeValue is not (AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown))
+        if (owner.CommandTypeValue is not (AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown))
         {
-            return NotImplemented($"Parameters derivation for CommandType {_owner.CommandTypeValue} (not recorded)");
+            return NotImplemented($"Parameters derivation for CommandType {owner.CommandTypeValue} (not recorded)");
         }
         if (DeriveQuestionMarkParameters(session, text) is { } err)
         {
@@ -830,6 +852,10 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult GetCount()
     {
+        if (_owner is null)
+        {
+            return Fail(AdoErrors.ObjectNoLongerValid);
+        }
         if (EnsureDerivedIfPending() is { } err)
         {
             return err;
@@ -839,11 +865,15 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult Refresh()
     {
-        if (_owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        if (_owner is not { } owner)
+        {
+            return Fail(AdoErrors.ObjectNoLongerValid);
+        }
+        if (owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
         {
             return connRes!.Value;
         }
-        if (_owner.ActiveConnectionObject is not { IsOpen: true } cn)
+        if (owner.ActiveConnectionObject is not { IsOpen: true } cn)
         {
             // r-ado-1b/cmd-before-connection #13, #19: Refresh without an open connection succeeds and leaves Parameters unchanged.
             return CallResult.Nothing;
@@ -854,7 +884,7 @@ internal sealed class ParametersObject : AdoObject
                 "NotModelled.AdoMsPersistCommand",
                 "Parameters.Refresh on an MSPersist Connection is not recorded"));
         }
-        if (_owner.CommandTypeValue == AdoSqlText.AdCmdStoredProc)
+        if (owner.CommandTypeValue == AdoSqlText.AdCmdStoredProc)
         {
             // r-fix-wire-ado/ado-params-saved-query #19, r-ado-1b/param-refresh-after-text-change #44/#79,
             // r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb #43, r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb #41:
@@ -864,9 +894,9 @@ internal sealed class ParametersObject : AdoObject
             _executedSinceDerive = false;
             return CallResult.Nothing;
         }
-        if (_owner.CommandTypeValue is not (AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown))
+        if (owner.CommandTypeValue is not (AdoSqlText.AdCmdText or AdoSqlText.AdCmdUnknown))
         {
-            return NotImplemented($"Parameters.Refresh for CommandType {_owner.CommandTypeValue} (not recorded)");
+            return NotImplemented($"Parameters.Refresh for CommandType {owner.CommandTypeValue} (not recorded)");
         }
         if (_state == DerivationState.Derived && !_executedSinceDerive)
         {
@@ -899,6 +929,10 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult Item(nint index)
     {
+        if (_owner is null)
+        {
+            return Fail(AdoErrors.ObjectNoLongerValid);
+        }
         if (EnsureDerivedIfPending() is { } err)
         {
             return err;
@@ -913,6 +947,10 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult Append(nint arg)
     {
+        if (_owner is null)
+        {
+            return Fail(AdoErrors.ObjectNoLongerValid);
+        }
         if (AdoArgs.ObjectOf<ParameterObject>(arg) is not { } parameter)
         {
             return NotImplemented("Parameters.Append of an object that is not a CalcDb Parameter");
@@ -944,6 +982,10 @@ internal sealed class ParametersObject : AdoObject
 
     private CallResult Delete(nint index)
     {
+        if (_owner is null)
+        {
+            return Fail(AdoErrors.ObjectNoLongerValid);
+        }
         if (EnsureDerivedIfPending() is { } err)
         {
             return err;
@@ -966,10 +1008,8 @@ internal sealed class ParametersObject : AdoObject
 
     protected override void OnFinalRelease()
     {
-        foreach (ParameterObject p in _items)
-        {
-            p.Release();
-        }
+        ClearAll();
+        _owner = null;
     }
 }
 
