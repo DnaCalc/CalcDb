@@ -315,7 +315,11 @@ public static class DatabaseProtection
 
         if (!profile.IsAce)
         {
-            string? pwd = ReadJet4Password(decoded, out bool hasAnyNonEmptyBytes);
+            string? pwd = ReadJet4Password(decoded, out bool hasAnyNonEmptyBytes, out string? creationDateFailure);
+            if (creationDateFailure is not null)
+            {
+                return new DatabaseProtectionInfo(profile, DatabaseProtectionKind.UnsupportedProvider, FailureDetail: creationDateFailure);
+            }
             if (!hasEncKey && !hasAnyNonEmptyBytes)
             {
                 return new DatabaseProtectionInfo(profile, DatabaseProtectionKind.None);
@@ -332,7 +336,15 @@ public static class DatabaseProtection
         ushort cryptoLen = BinaryPrimitives.ReadUInt16LittleEndian(storedPage0[CryptoInfoLengthOffset..]);
         if (cryptoLen == 0)
         {
-            if (hasEncKey || HasNonZeroPasswordBytes(decoded))
+            if (hasEncKey)
+            {
+                return new DatabaseProtectionInfo(profile, DatabaseProtectionKind.UnsupportedProvider, FailureDetail: "ACCDB has header key/password bytes without crypto descriptor");
+            }
+            if (!TryHasNonZeroPasswordBytes(decoded, out bool hasPasswordBytes))
+            {
+                return new DatabaseProtectionInfo(profile, DatabaseProtectionKind.UnsupportedProvider, FailureDetail: "page 0 creation DATE is not a finite day number");
+            }
+            if (hasPasswordBytes)
             {
                 return new DatabaseProtectionInfo(profile, DatabaseProtectionKind.UnsupportedProvider, FailureDetail: "ACCDB has header key/password bytes without crypto descriptor");
             }
@@ -457,7 +469,10 @@ public static class DatabaseProtection
         }
 
         Span<byte> dayMask = stackalloc byte[4];
-        GetCreationDayMask(decoded, dayMask);
+        if (!TryGetCreationDayMask(decoded, dayMask))
+        {
+            throw new ArgumentException("Page 0 creation DATE is not a finite day number.", nameof(storedPage0));
+        }
         Span<byte> pwRaw = stackalloc byte[DatabaseHeaderEncoder.PasswordBytes];
         pwRaw.Clear();
         if (password is { Length: > 0 })
@@ -487,14 +502,17 @@ public static class DatabaseProtection
             throw new ArgumentException("Invalid ACCDB password.", nameof(newPassword));
         }
 
-        // Protecting or clearing an ACCDB sets format version 03 01 (dbVersion140 / Agile) and preserves it on clear
-        // (a68320f3ea.a1: after-accdb-newpwd-close, after-accdb-newpwd-clear-close, after-accdb-compact-clear).
-        d.Header.Version.Write(storedPage0, 3u);
-        storedPage0[d.Header.Version.Offset + 1] = 0x01;
-
         byte[] decoded = HeaderMask.Decode(storedPage0, d);
         Span<byte> dayMask = stackalloc byte[4];
-        GetCreationDayMask(decoded, dayMask);
+        if (!TryGetCreationDayMask(decoded, dayMask))
+        {
+            throw new ArgumentException("Page 0 creation DATE is not a finite day number.", nameof(storedPage0));
+        }
+
+        // Protecting or clearing an ACCDB sets format version 03 01 (dbVersion140 / Agile) and preserves it on clear
+        // (a68320f3ea.a1: after-accdb-newpwd-close, after-accdb-newpwd-clear-close, after-accdb-compact-clear).
+        d.Header.Version.Write(decoded, 3u);
+        decoded[d.Header.Version.Offset + 1] = 0x01;
 
         if (string.IsNullOrEmpty(newPassword))
         {
@@ -768,31 +786,49 @@ public static class DatabaseProtection
         return output;
     }
 
-    private static void GetCreationDayMask(ReadOnlySpan<byte> decodedHeader, Span<byte> dayMask)
+    private static bool TryGetCreationDayMask(ReadOnlySpan<byte> decodedHeader, Span<byte> dayMask)
     {
         ulong dateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedHeader[DatabaseHeaderEncoder.CreationDateOffset..]);
-        uint creationDay = unchecked((uint)(int)BitConverter.UInt64BitsToDouble(dateBits));
+        double date = BitConverter.UInt64BitsToDouble(dateBits);
+        if (!double.IsFinite(date) || date < int.MinValue || date > int.MaxValue)
+        {
+            dayMask.Clear();
+            return false;
+        }
+        uint creationDay = unchecked((uint)(int)date);
         BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
+        return true;
     }
 
-    private static bool HasNonZeroPasswordBytes(ReadOnlySpan<byte> decodedHeader)
+    private static bool TryHasNonZeroPasswordBytes(ReadOnlySpan<byte> decodedHeader, out bool hasNonZeroBytes)
     {
+        hasNonZeroBytes = false;
         Span<byte> dayMask = stackalloc byte[4];
-        GetCreationDayMask(decodedHeader, dayMask);
+        if (!TryGetCreationDayMask(decodedHeader, dayMask))
+        {
+            return false;
+        }
         for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
         {
             if ((decodedHeader[DatabaseHeaderEncoder.PasswordOffset + i] ^ dayMask[i & 3]) != 0)
             {
+                hasNonZeroBytes = true;
                 return true;
             }
         }
-        return false;
+        return true;
     }
 
-    private static string? ReadJet4Password(ReadOnlySpan<byte> decodedHeader, out bool hasAnyNonEmptyBytes)
+    private static string? ReadJet4Password(ReadOnlySpan<byte> decodedHeader, out bool hasAnyNonEmptyBytes, out string? creationDateFailure)
     {
+        creationDateFailure = null;
         Span<byte> dayMask = stackalloc byte[4];
-        GetCreationDayMask(decodedHeader, dayMask);
+        if (!TryGetCreationDayMask(decodedHeader, dayMask))
+        {
+            hasAnyNonEmptyBytes = true;
+            creationDateFailure = "page 0 creation DATE is not a finite day number";
+            return null;
+        }
         Span<byte> raw = stackalloc byte[DatabaseHeaderEncoder.PasswordBytes];
         for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
         {

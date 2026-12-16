@@ -805,6 +805,18 @@ internal static class TextKeys
     /// <summary>The bit set on every position (II-05 §5.2: 0x8000 | (7 + 4 × offset)).</summary>
     private const int PositionBase = 0x8000 | 7;
 
+    /// <summary>
+    /// Largest positional offset encoded in the native 2-byte form (0x8007 + 4 * 8189 = 0xFFFB &lt; 0xFFFF).
+    /// Stored index keys (IndexedPrefix, at most 255 units) always stay well below this bound; whole-string
+    /// comparisons beyond 8,189 primary positions use the 0xFFFF sentinel plus a 4-byte big-endian offset so
+    /// positional weights never wrap modulo 65,536 while preserving exact lexicographical order (II-05 §5.2, R-SORT-3).
+    /// </summary>
+    private const int MaxInlinePositionOffset = ((0xFFFF - PositionBase) / 4) - 1;
+
+    private const ushort WidePositionSentinel = 0xFFFF;
+    private const int InlinePositionalHeaderBytes = 3;
+    private const int WidePositionalHeaderBytes = 7;
+
     /// <summary>Two-bit later flags per packed byte, and the high bits 10 every packed byte carries (II-05 §5).</summary>
     private const int FlagsPerByte = 3;
 
@@ -838,11 +850,17 @@ internal static class TextKeys
         }
         int flagged = (units + FlagsPerByte - 1) / FlagsPerByte;
         int suffix = 3 + (2 * ((units + FlagsPerSuffixUnit - 1) / FlagsPerSuffixUnit));
-        return (units * (sort.MaxInlineBytes + SecondaryPerUnit(sort) + 3 + sort.MaxUnprintableBytes)) + flagged + suffix + 8;
+        return (units * (sort.MaxInlineBytes + SecondaryPerUnit(sort) + PositionalEntryBytes(sort, units))) + flagged + suffix + 8;
     }
 
     /// <summary>The most secondary bytes one unit writes: its own secondary, or one placeholder per primary weight.</summary>
     private static int SecondaryPerUnit(SortDescriptor sort) => Math.Max(Math.Max(sort.MaxExtraBytes, sort.MaxInlineBytes), 1);
+
+    /// <summary>The most positional bytes one unprintable unit can write for a string of <paramref name="units"/> UTF-16 code units.</summary>
+    private static int PositionalEntryBytes(SortDescriptor sort, int units) =>
+        (((long)units * Math.Max(sort.MaxInlineBytes, 1)) > MaxInlinePositionOffset
+            ? WidePositionalHeaderBytes
+            : InlinePositionalHeaderBytes) + sort.MaxUnprintableBytes;
 
     /// <summary>
     /// Write the payload of <paramref name="text"/> (after the field marker) at the start of <paramref name="dest"/>, at
@@ -870,7 +888,7 @@ internal static class TextKeys
     /// </summary>
     private static int EncodeGeneral(SortDescriptor sort, ReadOnlySpan<char> units, bool ascending, Span<byte> dest, TextSortOrder? localeOrder = null)
     {
-        int secondaryBytes = units.Length * SecondaryPerUnit(sort), positionalBytes = units.Length * (3 + sort.MaxUnprintableBytes);
+        int secondaryBytes = units.Length * SecondaryPerUnit(sort), positionalBytes = units.Length * PositionalEntryBytes(sort, units.Length);
         int scratchBytes = secondaryBytes + units.Length + positionalBytes;
         byte[]? rented = scratchBytes > StackScratchBytes ? ArrayPool<byte>.Shared.Rent(scratchBytes) : null;
         Span<byte> scratch = rented is null ? stackalloc byte[scratchBytes] : rented.AsSpan(0, scratchBytes);
@@ -1015,10 +1033,21 @@ internal static class TextKeys
                     }
                     break;
                 case TextRecordClass.Unprintable:
-                    BinaryPrimitives.WriteUInt16BigEndian(positional[u..], (ushort)(PositionBase + (4 * offset)));
-                    positional[u + 2] = PositionalScript;
-                    sort.Payload(r.UnprintableStart, r.UnprintableLength).CopyTo(positional[(u + 3)..]);
-                    u += 3 + r.UnprintableLength;
+                    if (offset <= MaxInlinePositionOffset)
+                    {
+                        BinaryPrimitives.WriteUInt16BigEndian(positional[u..], (ushort)(PositionBase + (4 * offset)));
+                        positional[u + 2] = PositionalScript;
+                        sort.Payload(r.UnprintableStart, r.UnprintableLength).CopyTo(positional[(u + 3)..]);
+                        u += InlinePositionalHeaderBytes + r.UnprintableLength;
+                    }
+                    else
+                    {
+                        BinaryPrimitives.WriteUInt16BigEndian(positional[u..], WidePositionSentinel);
+                        BinaryPrimitives.WriteUInt32BigEndian(positional[(u + 2)..], (uint)offset);
+                        positional[u + 6] = PositionalScript;
+                        sort.Payload(r.UnprintableStart, r.UnprintableLength).CopyTo(positional[(u + 7)..]);
+                        u += WidePositionalHeaderBytes + r.UnprintableLength;
+                    }
                     break;
             }
         }

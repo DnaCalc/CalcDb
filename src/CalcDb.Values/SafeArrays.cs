@@ -33,23 +33,96 @@ public static unsafe class SafeArrays
     /// <summary>The array's shape through the API: (lower, count) per dimension, leftmost first.</summary>
     public static (int Lower, int Count)[] Shape(nint psa)
     {
+        if (psa == 0)
+        {
+            throw new ArgumentException("SAFEARRAY pointer is null.", nameof(psa));
+        }
         uint dims = OleAut.SafeArrayGetDim(psa);
         var shape = new (int, int)[dims];
         for (uint d = 1; d <= dims; d++)
         {
             Check(OleAut.SafeArrayGetLBound(psa, d, out int lower));
             Check(OleAut.SafeArrayGetUBound(psa, d, out int upper));
-            shape[d - 1] = (lower, checked(upper - lower + 1));
+            if (!TryComputeDimensionCount(lower, upper, out int count))
+            {
+                throw new OverflowException($"SAFEARRAY dimension {d} bounds [{lower}, {upper}] are out of Int32 element-count range.");
+            }
+            shape[d - 1] = (lower, count);
         }
         return shape;
+    }
+
+    /// <summary>
+    /// Query the array's shape through the API without throwing on null pointers, Automation errors, or
+    /// overflowing/wrapped bounds (cElements &gt; Int32.MaxValue).
+    /// </summary>
+    public static bool TryGetShape(nint psa, out (int Lower, int Count)[] shape, out int hresult, out string? failure)
+    {
+        shape = [];
+        hresult = OleAut.S_OK;
+        failure = null;
+        if (psa == 0)
+        {
+            hresult = OleAut.E_INVALIDARG;
+            failure = "SAFEARRAY pointer is null.";
+            return false;
+        }
+        uint dims = OleAut.SafeArrayGetDim(psa);
+        var result = new (int, int)[dims];
+        for (uint d = 1; d <= dims; d++)
+        {
+            int hrL = OleAut.SafeArrayGetLBound(psa, d, out int lower);
+            if (hrL != OleAut.S_OK)
+            {
+                hresult = hrL;
+                failure = $"SafeArrayGetLBound failed for dimension {d} with {OleAut.Hr(hrL)}.";
+                return false;
+            }
+            int hrU = OleAut.SafeArrayGetUBound(psa, d, out int upper);
+            if (hrU != OleAut.S_OK)
+            {
+                hresult = hrU;
+                failure = $"SafeArrayGetUBound failed for dimension {d} with {OleAut.Hr(hrU)}.";
+                return false;
+            }
+            if (!TryComputeDimensionCount(lower, upper, out int count))
+            {
+                hresult = OleAut.DISP_E_OVERFLOW;
+                failure = $"SAFEARRAY dimension {d} bounds [{lower}, {upper}] are out of Int32 element-count range.";
+                return false;
+            }
+            result[d - 1] = (lower, count);
+        }
+        shape = result;
+        return true;
+    }
+
+    internal static bool TryComputeDimensionCount(int lower, int upper, out int count)
+    {
+        long span = (long)upper - (long)lower + 1L;
+        if (span < 0 || span > int.MaxValue)
+        {
+            count = 0;
+            return false;
+        }
+        count = (int)span;
+        return true;
     }
 
     /// <summary>The total element count, with checked arithmetic (an overflow is a refusal, not a wrap).</summary>
     public static long ElementCount((int Lower, int Count)[] shape)
     {
+        if (shape.Length == 0)
+        {
+            return 0;
+        }
         long total = 1;
         foreach ((_, int count) in shape)
         {
+            if (count < 0)
+            {
+                throw new OverflowException($"SAFEARRAY dimension count {count} cannot be negative.");
+            }
             total = checked(total * count);
         }
         return total;

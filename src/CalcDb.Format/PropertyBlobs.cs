@@ -79,20 +79,78 @@ public sealed class PropertyBlob
     /// </summary>
     public static byte[] Encode(IReadOnlyList<string> names, IReadOnlyList<PropertyMap> maps)
     {
+        ArgumentNullException.ThrowIfNull(names);
+        ArgumentNullException.ThrowIfNull(maps);
+
+        const int maxNameChars = ushort.MaxValue / 2;
+        const int maxPayloadBytes = ushort.MaxValue - 8;
+
         List<string> dictionary = new(names.Count);
+        Dictionary<string, int> ordinals = new(names.Count, StringComparer.Ordinal);
         foreach (string name in names)
         {
-            if (!dictionary.Contains(name))
+            ArgumentNullException.ThrowIfNull(name);
+            if (name.Length > maxNameChars)
             {
+                throw new ArgumentOutOfRangeException(
+                    nameof(names),
+                    name.Length,
+                    $"MR2 property name length ({(long)name.Length * 2} UTF-16 bytes) exceeds {ushort.MaxValue} bytes.");
+            }
+            if (!ordinals.ContainsKey(name))
+            {
+                if (dictionary.Count > ushort.MaxValue)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(names),
+                        dictionary.Count,
+                        $"MR2 property name dictionary exceeds {ushort.MaxValue + 1} entries.");
+                }
+                ordinals[name] = dictionary.Count;
                 dictionary.Add(name);
             }
         }
         foreach (PropertyMap map in maps)
         {
+            ArgumentNullException.ThrowIfNull(map);
+            ArgumentNullException.ThrowIfNull(map.MapName);
+            ArgumentNullException.ThrowIfNull(map.Properties);
+            if (map.MapName.Length > maxNameChars)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(maps),
+                    map.MapName.Length,
+                    $"MR2 map name length ({(long)map.MapName.Length * 2} UTF-16 bytes) exceeds {ushort.MaxValue} bytes.");
+            }
             foreach (StoredProperty p in map.Properties)
             {
-                if (!dictionary.Contains(p.Name))
+                ArgumentNullException.ThrowIfNull(p);
+                ArgumentNullException.ThrowIfNull(p.Name);
+                ArgumentNullException.ThrowIfNull(p.Payload);
+                if (p.Name.Length > maxNameChars)
                 {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(maps),
+                        p.Name.Length,
+                        $"MR2 property name length ({(long)p.Name.Length * 2} UTF-16 bytes) exceeds {ushort.MaxValue} bytes.");
+                }
+                if (p.Payload.Length > maxPayloadBytes)
+                {
+                    throw new ArgumentOutOfRangeException(
+                        nameof(maps),
+                        p.Payload.Length,
+                        $"MR2 property '{p.Name}' payload of {p.Payload.Length} bytes exceeds the {maxPayloadBytes}-byte record limit.");
+                }
+                if (!ordinals.ContainsKey(p.Name))
+                {
+                    if (dictionary.Count > ushort.MaxValue)
+                    {
+                        throw new ArgumentOutOfRangeException(
+                            nameof(maps),
+                            dictionary.Count,
+                            $"MR2 property name dictionary exceeds {ushort.MaxValue + 1} entries.");
+                    }
+                    ordinals[p.Name] = dictionary.Count;
                     dictionary.Add(p.Name);
                 }
             }
@@ -108,15 +166,15 @@ public sealed class PropertyBlob
         {
             section.Clear();
             int nameBytes = map.MapName.Length * 2;
-            AppendU32(section, (uint)(6 + nameBytes));
+            AppendU32(section, checked((uint)(6L + nameBytes)));
             AppendName(section, map.MapName);
             foreach (StoredProperty p in map.Properties)
             {
-                AppendU16(section, (ushort)(8 + p.Payload.Length));
+                AppendU16(section, checked((ushort)(8 + p.Payload.Length)));
                 section.Add(p.Flags);
                 section.Add(p.NativeType);
-                AppendU16(section, (ushort)dictionary.IndexOf(p.Name));
-                AppendU16(section, (ushort)p.Payload.Length);
+                AppendU16(section, checked((ushort)ordinals[p.Name]));
+                AppendU16(section, checked((ushort)p.Payload.Length));
                 section.AddRange(p.Payload);
             }
             AppendSection(blob, map.Kind, section);
@@ -126,14 +184,22 @@ public sealed class PropertyBlob
 
     private static void AppendSection(List<byte> blob, PropertySectionKind kind, List<byte> body)
     {
-        AppendU32(blob, (uint)(6 + body.Count));
+        AppendU32(blob, checked((uint)(6L + body.Count)));
         AppendU16(blob, (ushort)kind);
         blob.AddRange(body);
     }
 
     private static void AppendName(List<byte> to, string name)
     {
-        AppendU16(to, (ushort)(name.Length * 2));
+        long byteLen = (long)name.Length * 2;
+        if (byteLen > ushort.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(name),
+                name.Length,
+                $"MR2 name length ({byteLen} UTF-16 bytes) exceeds {ushort.MaxValue} bytes.");
+        }
+        AppendU16(to, (ushort)byteLen);
         foreach (char c in name)
         {
             AppendU16(to, c);

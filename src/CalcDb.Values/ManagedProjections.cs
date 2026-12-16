@@ -347,7 +347,12 @@ public sealed unsafe class ManagedVariantProjection : IEquatable<ManagedVariantP
                 return true;
             }
             uint byteLen = OleAut.SysStringByteLen(bstr);
-            projection = FromBstr(BstrProjection.FromBytes(new ReadOnlySpan<byte>((void*)bstr, checked((int)byteLen))));
+            if (byteLen > int.MaxValue)
+            {
+                refusal = $"BSTR byte length {byteLen} exceeds Int32 range.";
+                return false;
+            }
+            projection = FromBstr(BstrProjection.FromBytes(new ReadOnlySpan<byte>((void*)bstr, (int)byteLen)));
             return true;
         }
         if (vt == (VarType.Array | VarType.UI1))
@@ -358,7 +363,11 @@ public sealed unsafe class ManagedVariantProjection : IEquatable<ManagedVariantP
                 projection = FromByteArray(ByteSafeArrayProjection.NullDescriptor);
                 return true;
             }
-            (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+            if (!SafeArrays.TryGetShape(psa, out (int Lower, int Count)[] shape, out int shapeHr, out string? shapeFailure))
+            {
+                refusal = shapeFailure ?? $"SafeArray metadata query failed with {OleAut.Hr(shapeHr)}.";
+                return false;
+            }
             if (shape.Length != 1)
             {
                 refusal = $"ByteSafeArrayProjection requires 1D array, got {shape.Length}D.";
@@ -379,6 +388,11 @@ public sealed unsafe class ManagedVariantProjection : IEquatable<ManagedVariantP
             }
             try
             {
+                if (data is null)
+                {
+                    refusal = "SafeArrayAccessData returned a null data pointer.";
+                    return false;
+                }
                 byte[] copy = new ReadOnlySpan<byte>(data, count).ToArray();
                 projection = FromByteArray(new ByteSafeArrayProjection(false, lower, copy));
                 return true;
