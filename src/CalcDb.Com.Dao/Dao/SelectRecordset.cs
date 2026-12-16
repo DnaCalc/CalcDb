@@ -7054,26 +7054,16 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         if (Column.Origin == ColumnOrigin.GroupKey
             && !Column.IsGroupExpressionKey
-            && Column.SourceColumn?.Column is { CalculatedResultType: null } grpCol)
+            && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: >= 1 and <= 28 } grpCol
+            && ColumnFacts.Size(grpCol) is int grpDecSize)
         {
-            // r-fix-expr-sql/eq-decimal-bigint-groups calls 40-68:
-            // non-expression GROUP BY key over stored Decimal (1..28 -> 16) or BigInt (8) on recorded cursor types (2/4/8).
-            if (grpCol.TypeCode == NativeTypes.Numeric && grpCol.NumericPrecision is >= 1 and <= 28 && ColumnFacts.Size(grpCol) is int grpDecSize)
-            {
-                return Recordset.RecordsetType is 2 or 4 or 8
-                    ? Int32(grpDecSize)
-                    : CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.FieldSize.DecimalCursorType",
-                        $"Field.Size of Decimal({grpCol.NumericPrecision}) GROUP BY column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
-            }
-            if (grpCol.TypeCode == NativeTypes.BigInt)
-            {
-                return Recordset.RecordsetType is 2 or 4 or 8
-                    ? Int32(8)
-                    : CallResult.Fail(Failure.NotModelled(
-                        "NotModelled.FieldSize.GroupKeyCursorType",
-                        $"Field.Size of BigInt GROUP BY column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
-            }
+            // r-fix-expr-sql/eq-decimal-bigint-groups calls 40-54:
+            // non-expression GROUP BY key over stored Decimal (1..28 -> 16) on ACCDB Snapshot (4).
+            return !Recordset.IsMdb && Recordset.RecordsetType == 4
+                ? Int32(grpDecSize)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.FieldSize.DecimalCursorType",
+                    $"Field.Size of Decimal({grpCol.NumericPrecision}) GROUP BY column {Column.Name} on {(Recordset.IsMdb ? "MDB" : "ACCDB")} cursor type {Recordset.RecordsetType} (only ACCDB snapshot 4 is recorded)"));
         }
         if (Column.Origin == ColumnOrigin.Expression || (Column.Origin == ColumnOrigin.GroupKey && Column.IsGroupExpressionKey))
         {

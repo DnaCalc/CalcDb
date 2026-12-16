@@ -1312,15 +1312,15 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (_rolledBackInvalid)
         {
             // r-txn-1b/temp-querydef-execute-rollback call 22 & temp-querydef-parameter-rollback call 23:
-            // Execute(128) on a temporary QueryDef after depth-1 rollback clears RecordsAffected to 0 and fails 3420 from DAO.QueryDef.
-            if (optionsArg != 0 && Args.Int32(optionsArg, omitted: null) == 128)
+            // Execute(128) on an UPDATE temporary QueryDef after depth-1 rollback clears RecordsAffected to 0 and fails 3420 from DAO.QueryDef.
+            if (EffectiveFamily == QueryFamily.Update && optionsArg != 0 && Args.Int32(optionsArg, omitted: null) == 128)
             {
                 _recordsAffected = 0;
                 return Fail(3420, DaoErrors.ObjectInvalid);
             }
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.Txn.TempQueryDefAfterRollback",
-                "QueryDef.Execute with unrecorded arguments on a temporary QueryDef after rollback"));
+                "QueryDef.Execute with unrecorded arguments or query family on a temporary QueryDef after rollback"));
         }
         QueryFamily? family = EffectiveFamily;
         if (family is QueryFamily.Select or QueryFamily.Crosstab or QueryFamily.Union

@@ -2,6 +2,7 @@ using CalcDb.Com.Com;
 using CalcDb.Com.Dao;
 using CalcDb.Foundation;
 using CalcDb.Values;
+using System.Runtime.InteropServices;
 
 using AdoConnectionObject = CalcDb.Com.Ado.ConnectionObject;
 
@@ -63,26 +64,23 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         string path = CopyFixture(FixExprSql1Accdb, ".accdb");
         DatabaseObject db = OpenDaoPath(path, readOnly: true);
 
-        foreach (int rsType in new[] { DbOpenDynaset, DbOpenSnapshot, DbOpenForwardOnly })
-        {
-            SelectRecordsetObject decRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
-                "SELECT x, Count(*) AS n FROM ND GROUP BY x", rsType)));
-            DispatchObject decFields = Recover<DispatchObject>(Ok(Get(decRs, "Fields")));
-            DispatchObject fX = Item(decFields, 0);
-            Assert.Equal((short)20, Int16Value(Ok(Get(fX, "Type"))));
-            Assert.Equal(16, Int32Value(Ok(Get(fX, "Size"))));
-            DispatchObject fN = Item(decFields, 1);
-            Assert.Equal(4, Int32Value(Ok(Get(fN, "Size"))));
-            Ok(Method(decRs, "Close"));
+        SelectRecordsetObject decRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
+            "SELECT x, Count(*) AS n FROM ND GROUP BY x", DbOpenSnapshot)));
+        DispatchObject decFields = Recover<DispatchObject>(Ok(Get(decRs, "Fields")));
+        DispatchObject fX = Item(decFields, 0);
+        Assert.Equal((short)20, Int16Value(Ok(Get(fX, "Type"))));
+        Assert.Equal(16, Int32Value(Ok(Get(fX, "Size"))));
+        DispatchObject fN = Item(decFields, 1);
+        Assert.Equal(4, Int32Value(Ok(Get(fN, "Size"))));
+        Ok(Method(decRs, "Close"));
 
-            SelectRecordsetObject bigRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
-                "SELECT v, Count(*) AS n FROM NB GROUP BY v", rsType)));
-            DispatchObject bigFields = Recover<DispatchObject>(Ok(Get(bigRs, "Fields")));
-            DispatchObject fV = Item(bigFields, 0);
-            Assert.Equal((short)16, Int16Value(Ok(Get(fV, "Type"))));
-            Assert.Equal(8, Int32Value(Ok(Get(fV, "Size"))));
-            Ok(Method(bigRs, "Close"));
-        }
+        SelectRecordsetObject bigRs = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
+            "SELECT v, Count(*) AS n FROM NB GROUP BY v", DbOpenSnapshot)));
+        DispatchObject bigFields = Recover<DispatchObject>(Ok(Get(bigRs, "Fields")));
+        DispatchObject fV = Item(bigFields, 0);
+        Assert.Equal((short)16, Int16Value(Ok(Get(fV, "Type"))));
+        Assert.Equal(8, Int32Value(Ok(Get(fV, "Size"))));
+        Ok(Method(bigRs, "Close"));
 
         // Calls 76..104: GROUP BY over UNION ALL of Currency + DECIMAL(18,4) -> Size 8 (Currency first) / 16 (Decimal first).
         SelectRecordsetObject uCurFirst = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
@@ -99,7 +97,16 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         Assert.Equal(16, Int32Value(Ok(Get(fUDec, "Size"))));
         Ok(Method(uDecFirst, "Close"));
 
-        // Refused neighbour: unrecorded GroupKey over stored Decimal(38) stays refused by name (precision 1..28 guard).
+        // Refused neighbours: unrecorded Dynaset (2) and ForwardOnly (8) GroupKey over Decimal(18,4) and stored Decimal(38) GroupKey stay refused by name.
+        foreach (int badCursor in new[] { DbOpenDynaset, DbOpenForwardOnly })
+        {
+            SelectRecordsetObject decBad = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset",
+                "SELECT x, Count(*) AS n FROM ND GROUP BY x", badCursor)));
+            DispatchObject decBadField = Item(Recover<DispatchObject>(Ok(Get(decBad, "Fields"))), 0);
+            AssertNotModelledCode(Get(decBadField, "Size"), "NotModelled.FieldSize.DecimalCursorType");
+            Ok(Method(decBad, "Close"));
+        }
+
         string dec38Path = CopyFixture(RQ32Accdb, ".accdb");
         DatabaseObject dec38Db = OpenDaoPath(dec38Path, readOnly: true);
         SelectRecordsetObject dec38Grp = Recover<SelectRecordsetObject>(Ok(Method(dec38Db, "OpenRecordset",
@@ -175,7 +182,9 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
             NativeVariant* cell1 = (NativeVariant*)SafeArrays.ElementPointer(resumed.Pointer->Pointer, 0, 1);
             NativeVariant* cell29 = (NativeVariant*)SafeArrays.ElementPointer(resumed.Pointer->Pointer, 0, 29);
             Assert.Equal(VarType.Null, (VarType)cell0->Vt);
+            Assert.Equal(VarType.I4, (VarType)cell1->Vt);
             Assert.Equal(1, (int)cell1->Int64);
+            Assert.Equal(VarType.I4, (VarType)cell29->Vt);
             Assert.Equal(1, (int)cell29->Int64);
         }
         Assert.False(BoolValue(Ok(Get(u0, "EOF"))));
@@ -270,52 +279,70 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
     {
         // evidence/r-q-cat-txn-lock/txn-support-ado-nesting (fb0463730a.a1 calls 10..46):
         string path = CopyFixture(LockAccdb, ".accdb");
-        AdoConnectionObject cn = OpenAceConnection(path);
-
-        Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Assert.Equal(2, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Assert.Equal(3, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Ok(Method(cn, "Execute", "UPDATE T SET V = V + 1 WHERE ID = 1"));
-        Assert.Equal(0, Int32Value(Ok(Get(cn, "Attributes"))));
-        Ok(Method(cn, "CommitTrans")); // depth 2
-        Ok(Method(cn, "CommitTrans")); // depth 1
-
-        // Calls 19..24: Attributes = 131072 mid-transaction, BeginTrans -> 2, CommitTrans retains depth 2, BeginTrans -> 3.
-        Ok(Put(cn, "Attributes", 131072));
-        Assert.Equal(131072, Int32Value(Ok(Get(cn, "Attributes"))));
-        Assert.Equal(2, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Ok(Method(cn, "Execute", "UPDATE T SET V = V + 131 WHERE ID = 2"));
-        Ok(Method(cn, "CommitTrans"));
-        Assert.Equal(3, Int32Value(Ok(Method(cn, "BeginTrans"))));
-
-        // Calls 27..32: Attributes = 262144 mid-transaction, BeginTrans -> 4, BeginTrans -> 5.
-        Ok(Put(cn, "Attributes", 262144));
-        Assert.Equal(262144, Int32Value(Ok(Get(cn, "Attributes"))));
-        Assert.Equal(4, Int32Value(Ok(Method(cn, "BeginTrans"))));
-        Ok(Method(cn, "Execute", "UPDATE T SET V = V + 262 WHERE ID = 2"));
-        Assert.Equal(5, Int32Value(Ok(Method(cn, "BeginTrans"))));
-
-        // Refused neighbours: unrecorded Attributes value, depth >= 5 BeginTrans, CommitTrans with 262144, RollbackTrans with 262144.
-        CallResult badAttr = Put(cn, "Attributes", 1);
-        Assert.Equal(HResults.E_NOTIMPL, badAttr.Failure!.Scode);
-        CallResult deepBegin = Method(cn, "BeginTrans");
-        Assert.Equal(HResults.E_NOTIMPL, deepBegin.Failure!.Scode);
-        CallResult commit262 = Method(cn, "CommitTrans");
-        Assert.Equal(HResults.E_NOTIMPL, commit262.Failure!.Scode);
-        CallResult rollback262 = Method(cn, "RollbackTrans");
-        Assert.Equal(HResults.E_NOTIMPL, rollback262.Failure!.Scode);
-
-        // Call 42: Close while in a transaction fails 0x800A0CAE.
-        CallResult closeInTxn = Method(cn, "Close");
-        Assert.Equal(unchecked((int)0x800A0CAE), closeInTxn.Failure!.Scode);
-
-        // Rollback remaining levels cleanly so Verify via DAO shows V == 0 on IDs 1 and 2.
-        Ok(Put(cn, "Attributes", 0));
-        for (int i = 0; i < 5; i++)
+        nint cnPtr = 0;
+        Assert.Equal(HResults.S_OK, AdoConnectionObject.Create(AdoBinding, 0, NativeRoute.IidIDispatch, &cnPtr));
+        try
         {
-            Ok(Method(cn, "RollbackTrans"));
+            AdoConnectionObject cn = ComObject.Recover<AdoConnectionObject>(cnPtr);
+            Ok(Put(cn, "Provider", AceProvider));
+            CallResult propsRes = Ok(Get(cn, "Properties"));
+            nint propsPtr = propsRes.Scalar.Pointer;
+            DispatchObject props = ComObject.Recover<DispatchObject>(propsPtr);
+            CallResult dsRes = Ok(Get(props, "Item", "Data Source"));
+            nint dsPtr = dsRes.Scalar.Pointer;
+            DispatchObject ds = ComObject.Recover<DispatchObject>(dsPtr);
+            Ok(Put(ds, "Value", path));
+            Marshal.Release(dsPtr);
+            Marshal.Release(propsPtr);
+            Ok(Method(cn, "Open"));
+
+            // Refused neighbour at depth 0: Attributes=262144 is not recorded outside a transaction.
+            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 262144).Failure!.Scode);
+
+            Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
+            Assert.Equal(2, Int32Value(Ok(Method(cn, "BeginTrans"))));
+            Assert.Equal(3, Int32Value(Ok(Method(cn, "BeginTrans"))));
+            Ok(Method(cn, "Execute", "UPDATE T SET V = V + 1 WHERE ID = 1"));
+            Assert.Equal(0, Int32Value(Ok(Get(cn, "Attributes"))));
+            Ok(Method(cn, "CommitTrans")); // depth 2
+            Ok(Method(cn, "CommitTrans")); // depth 1
+
+            // Calls 19..24: Attributes = 131072 mid-transaction, BeginTrans -> 2, CommitTrans retains depth 2, BeginTrans -> 3.
+            Ok(Put(cn, "Attributes", 131072));
+            Assert.Equal(131072, Int32Value(Ok(Get(cn, "Attributes"))));
+            Assert.Equal(2, Int32Value(Ok(Method(cn, "BeginTrans"))));
+            Ok(Method(cn, "Execute", "UPDATE T SET V = V + 131 WHERE ID = 2"));
+            Ok(Method(cn, "CommitTrans"));
+            Assert.Equal(3, Int32Value(Ok(Method(cn, "BeginTrans"))));
+            Assert.Equal(HResults.E_NOTIMPL, Method(cn, "BeginTrans").Failure!.Scode);
+
+            // Calls 27..32: Attributes = 262144 mid-transaction, BeginTrans -> 4, BeginTrans -> 5.
+            Ok(Put(cn, "Attributes", 262144));
+            Assert.Equal(262144, Int32Value(Ok(Get(cn, "Attributes"))));
+            Assert.Equal(4, Int32Value(Ok(Method(cn, "BeginTrans"))));
+            Ok(Method(cn, "Execute", "UPDATE T SET V = V + 262 WHERE ID = 2"));
+            Assert.Equal(5, Int32Value(Ok(Method(cn, "BeginTrans"))));
+
+            // Refused neighbours mid-transaction: Attributes=0, Attributes=393216, unsupported Attributes=1, depth 5 BeginTrans, CommitTrans/RollbackTrans with 262144.
+            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 0).Failure!.Scode);
+            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 393216).Failure!.Scode);
+            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 1).Failure!.Scode);
+            Assert.Equal(HResults.E_NOTIMPL, Method(cn, "BeginTrans").Failure!.Scode);
+            Assert.Equal(HResults.E_NOTIMPL, Method(cn, "CommitTrans").Failure!.Scode);
+            Assert.Equal(HResults.E_NOTIMPL, Method(cn, "RollbackTrans").Failure!.Scode);
+
+            // Call 42: Close while in a transaction fails 0x800A0CAE.
+            CallResult closeInTxn = Method(cn, "Close");
+            Assert.Equal(unchecked((int)0x800A0CAE), closeInTxn.Failure!.Scode);
         }
-        Ok(Method(cn, "Close"));
+        finally
+        {
+            if (cnPtr != 0)
+            {
+                // Call 43: Releasing Connection at depth 5 triggers implicit rollback of all uncommitted levels.
+                Marshal.Release(cnPtr);
+            }
+        }
 
         DatabaseObject verifyDb = OpenDaoPath(path, readOnly: true);
         SelectRecordsetObject verifyRs = Recover<SelectRecordsetObject>(Ok(Method(verifyDb, "OpenRecordset",
@@ -350,10 +377,16 @@ public sealed unsafe class Wave102ComFastParityTests : ComManagedTestBase
         AssertDaoFailure(Method(qt, "Execute", 128), 3420, "DAO.QueryDef", DaoErrors.ObjectInvalid, publishesErrorInfo: false);
         Assert.Equal(0, Int32Value(Ok(Get(qt, "RecordsAffected"))));
 
-        // Refused neighbours: omitted Execute() and unrecorded properties stay refused.
+        // Refused neighbours: omitted Execute(), non-UPDATE Execute(128), and unrecorded properties stay refused.
         AssertNotModelledCode(Method(qt, "Execute"), "NotModelled.Txn.TempQueryDefAfterRollback");
         AssertNotModelledCode(Get(qt, "Type"), "NotModelled.Txn.TempQueryDefAfterRollback");
         Ok(Method(qt, "Close"));
+
+        Ok(Method(ws, "BeginTrans"));
+        QueryDefObject qtSel = Recover<QueryDefObject>(Ok(Method(db, "CreateQueryDef", "", "SELECT ID, V FROM Lv ORDER BY ID")));
+        Ok(Method(ws, "Rollback"));
+        AssertNotModelledCode(Method(qtSel, "Execute", 128), "NotModelled.Txn.TempQueryDefAfterRollback");
+        Ok(Method(qtSel, "Close"));
 
         // Parameterized temp QueryDef after rollback: Parameter.Value readable & writable, Execute(128) fails 3420.
         Ok(Method(ws, "BeginTrans"));

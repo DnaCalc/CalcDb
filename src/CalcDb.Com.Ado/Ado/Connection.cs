@@ -1967,10 +1967,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
     }
 
     /// <summary>
-    /// Attributes: 0, 131072 (adXactCommitRetaining; r-ado-1b/conn-set-while-open, r-q-cat-txn-lock/txn-support-ado-nesting #19),
-    /// 262144 (adXactAbortRetaining; r-q-cat-txn-lock/txn-support-ado-nesting #27), or 393216 (adXactCommitRetaining |
-    /// adXactAbortRetaining; r-oledb-odbc/txn-held-rows #146-161). Mid-transaction mutation is recorded for 131072/262144
-    /// (and admitted for all four flags); MSPersist mutations and other values refuse by name.
+    /// Attributes: outside an active transaction, admits 0, 131072 (adXactCommitRetaining; r-ado-1b/conn-set-while-open),
+    /// or 393216 (adXactCommitRetaining | adXactAbortRetaining; r-oledb-odbc/txn-held-rows #146-161); inside an active
+    /// transaction, admits only 131072 (#19) or 262144 (adXactAbortRetaining; #27) per r-q-cat-txn-lock/txn-support-ado-nesting.
+    /// MSPersist mutations, 262144 outside a transaction, 0/393216 mid-transaction, and other values refuse by name.
     /// </summary>
     private CallResult PutAttributes(nint arg)
     {
@@ -1986,9 +1986,19 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.Attributes mutation on an open MSPersist connection (not recorded)");
         }
-        if (attrs is not (0 or 131072 or 262144 or (131072 | 262144)))
+        bool inTransaction = IsOpen && _session!.Transactions.Depth > 0;
+        if (inTransaction)
         {
-            return NotImplemented($"Connection.Attributes = {attrs} (only 0, 131072, 262144, and 393216 are recorded)");
+            // r-q-cat-txn-lock/txn-support-ado-nesting calls 19, 27: mid-transaction mutation is recorded only for 131072 and 262144.
+            if (attrs is not (131072 or 262144))
+            {
+                return NotImplemented($"Connection.Attributes = {attrs} while in a transaction (only 131072 and 262144 are recorded mid-transaction)");
+            }
+        }
+        else if (attrs is not (0 or 131072 or (131072 | 262144)))
+        {
+            // r-ado-1b/conn-set-while-open, r-oledb-odbc/txn-held-rows: depth 0 / closed accepts 0, 131072, or 393216 (262144 alone is not recorded at depth 0).
+            return NotImplemented($"Connection.Attributes = {attrs} outside a transaction (only 0, 131072, and 393216 are recorded)");
         }
         _attributes = attrs;
         return CallResult.Nothing;
@@ -3042,15 +3052,18 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.BeginTrans nested while Attributes=393216 (retaining is only recorded at depth 1)");
         }
-        if (_attributes is 131072 or 262144)
+        if (_attributes == 131072)
         {
-            if (_session.Transactions.Depth == 0)
+            if (_session.Transactions.Depth is not (1 or 2))
             {
-                return NotImplemented($"Connection.BeginTrans at depth 0 while Attributes={_attributes} (only nested depths 1..4 are recorded in r-q-cat-txn-lock/txn-support-ado-nesting)");
+                return NotImplemented($"Connection.BeginTrans at depth {_session.Transactions.Depth} while Attributes=131072 (only depths 1 and 2 are recorded in r-q-cat-txn-lock/txn-support-ado-nesting #21, #24)");
             }
-            if (_session.Transactions.Depth >= 5)
+        }
+        else if (_attributes == 262144)
+        {
+            if (_session.Transactions.Depth is not (3 or 4))
             {
-                return NotImplemented($"Connection.BeginTrans beyond nesting depth 5 while Attributes={_attributes} (only depths 1..5 are recorded)");
+                return NotImplemented($"Connection.BeginTrans at depth {_session.Transactions.Depth} while Attributes=262144 (only depths 3 and 4 are recorded in r-q-cat-txn-lock/txn-support-ado-nesting #29, #32)");
             }
         }
         else if (_attributes == 0 && _session.Transactions.Depth >= 3)
@@ -3074,8 +3087,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
     }
 
     /// <summary>
-    /// CommitTrans (R-ADO-1 ADO-TXN; r-str-ado-act/ado-txn, r-ado-1b/txn-nesting-three, r-oledb-odbc/txn-held-rows):
-    /// commits the innermost level; when <c>Attributes</c> is 393216 at depth 1, starts a new transaction immediately.
+    /// CommitTrans (R-ADO-1 ADO-TXN; r-str-ado-act/ado-txn, r-ado-1b/txn-nesting-three, r-oledb-odbc/txn-held-rows,
+    /// r-q-cat-txn-lock/txn-support-ado-nesting #23): commits the innermost level; when <c>Attributes</c> is 393216 at
+    /// depth 1 or 131072 at depth 2, starts a new transaction at that level immediately.
     /// </summary>
     private CallResult CommitTrans()
     {

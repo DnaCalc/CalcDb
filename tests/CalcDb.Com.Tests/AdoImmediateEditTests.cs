@@ -1102,16 +1102,13 @@ public sealed unsafe class AdoImmediateEditTests
             Assert.Null(Call(rsRo, "Close").Failure);
             Release(rsRo);
 
-            // Findings #16-#17: depth > 3 with Attributes=0, unrecorded Attributes (e.g. 1), and BeginTrans at depth 0 with single retaining flag refuse E_NOTIMPL.
-            // Note: r-q-cat-txn-lock/txn-support-ado-nesting admits Attributes=262144 and mid-transaction Attributes=131072/262144 (synced Wave 102).
-            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 1).Failure!.Value.Scode);
+            // Findings #16-#17: depth > 3, single retaining flags on txn / unrecorded Attributes, and mutating Attributes mid-txn refuse E_NOTIMPL.
+            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 262144).Failure!.Value.Scode);
             Assert.Null(Put(cn, "Attributes", 131072).Failure);
             Assert.Equal(HResults.E_NOTIMPL, Call(cn, "BeginTrans").Failure!.Value.Scode);
             Assert.Null(Put(cn, "Attributes", 0).Failure);
             Assert.Equal(1, Call(cn, "BeginTrans").Value);
-            Assert.Null(Put(cn, "Attributes", 393216).Failure);
-            Assert.Equal(HResults.E_NOTIMPL, Call(cn, "BeginTrans").Failure!.Value.Scode);
-            Assert.Null(Put(cn, "Attributes", 0).Failure);
+            Assert.Equal(HResults.E_NOTIMPL, Put(cn, "Attributes", 393216).Failure!.Value.Scode);
             Assert.Equal(2, Call(cn, "BeginTrans").Value);
             Assert.Equal(3, Call(cn, "BeginTrans").Value);
             Assert.Equal(HResults.E_NOTIMPL, Call(cn, "BeginTrans").Failure!.Value.Scode);
