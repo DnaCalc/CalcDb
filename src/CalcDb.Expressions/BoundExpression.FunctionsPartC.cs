@@ -383,68 +383,68 @@ public sealed unsafe partial class BoundExpression
                 case DateInterval.Year:
                 case DateInterval.Quarter:
                 case DateInterval.Month:
-                {
-                    long deltaMonths = interval switch
                     {
-                        DateInterval.Year => (long)amount * 12L,
-                        DateInterval.Quarter => (long)amount * 3L,
-                        _ => amount,
-                    };
-                    long totalMonths = ((long)ud.St.Year * 12L + (ud.St.Month - 1)) + deltaMonths;
-                    long newYear = Math.DivRem(totalMonths, 12L, out long newMonth0);
-                    if (newMonth0 < 0)
-                    {
-                        newMonth0 += 12;
-                        newYear--;
+                        long deltaMonths = interval switch
+                        {
+                            DateInterval.Year => (long)amount * 12L,
+                            DateInterval.Quarter => (long)amount * 3L,
+                            _ => amount,
+                        };
+                        long totalMonths = ((long)ud.St.Year * 12L + (ud.St.Month - 1)) + deltaMonths;
+                        long newYear = Math.DivRem(totalMonths, 12L, out long newMonth0);
+                        if (newMonth0 < 0)
+                        {
+                            newMonth0 += 12;
+                            newYear--;
+                        }
+                        if (newYear < 100 || newYear > 9999)
+                        {
+                            return FailAce(_descriptors[d], rangeError);
+                        }
+                        int y = (int)newYear;
+                        int m = (int)newMonth0 + 1;
+                        int day = Math.Min(ud.St.Day, DateTime.DaysInMonth(y, m));
+                        SplitOaDate(oaDate, out _, out double frac);
+                        long days = (long)(new DateTime(y, m, day) - new DateTime(1899, 12, 30)).Days;
+                        resultDate = CombineOaDate(days, frac);
+                        break;
                     }
-                    if (newYear < 100 || newYear > 9999)
-                    {
-                        return FailAce(_descriptors[d], rangeError);
-                    }
-                    int y = (int)newYear;
-                    int m = (int)newMonth0 + 1;
-                    int day = Math.Min(ud.St.Day, DateTime.DaysInMonth(y, m));
-                    SplitOaDate(oaDate, out _, out double frac);
-                    long days = (long)(new DateTime(y, m, day) - new DateTime(1899, 12, 30)).Days;
-                    resultDate = CombineOaDate(days, frac);
-                    break;
-                }
                 case DateInterval.Day:
                 case DateInterval.DayOfYear:
                 case DateInterval.Weekday:
                 case DateInterval.Week:
-                {
-                    long deltaDays = interval == DateInterval.Week ? (long)amount * 7L : amount;
-                    SplitOaDate(oaDate, out long days, out double frac);
-                    long newDays = days + deltaDays;
-                    if (newDays < MinOaDay || newDays > MaxOaDay)
                     {
-                        return FailAce(_descriptors[d], rangeError);
+                        long deltaDays = interval == DateInterval.Week ? (long)amount * 7L : amount;
+                        SplitOaDate(oaDate, out long days, out double frac);
+                        long newDays = days + deltaDays;
+                        if (newDays < MinOaDay || newDays > MaxOaDay)
+                        {
+                            return FailAce(_descriptors[d], rangeError);
+                        }
+                        resultDate = CombineOaDate(newDays, frac);
+                        break;
                     }
-                    resultDate = CombineOaDate(newDays, frac);
-                    break;
-                }
                 case DateInterval.Hour:
                 case DateInterval.Minute:
                 case DateInterval.Second:
-                {
-                    SplitOaDate(oaDate, out long days, out double frac);
-                    double deltaDays = interval switch
                     {
-                        DateInterval.Hour => amount / 24.0,
-                        DateInterval.Minute => amount / 1440.0,
-                        _ => amount / 86400.0,
-                    };
-                    double continuous = days + frac + deltaDays;
-                    long newDays = (long)Math.Floor(continuous);
-                    double newFrac = continuous - newDays;
-                    if (newDays < MinOaDay || newDays > MaxOaDay)
-                    {
-                        return FailAce(_descriptors[d], rangeError);
+                        SplitOaDate(oaDate, out long days, out double frac);
+                        double deltaDays = interval switch
+                        {
+                            DateInterval.Hour => amount / 24.0,
+                            DateInterval.Minute => amount / 1440.0,
+                            _ => amount / 86400.0,
+                        };
+                        double continuous = days + frac + deltaDays;
+                        long newDays = (long)Math.Floor(continuous);
+                        double newFrac = continuous - newDays;
+                        if (newDays < MinOaDay || newDays > MaxOaDay)
+                        {
+                            return FailAce(_descriptors[d], rangeError);
+                        }
+                        resultDate = CombineOaDate(newDays, newFrac);
+                        break;
                     }
-                    resultDate = CombineOaDate(newDays, newFrac);
-                    break;
-                }
                 default:
                     return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
             }
@@ -555,47 +555,47 @@ public sealed unsafe partial class BoundExpression
                     diff = (day2 - day1) / 7L;
                     break;
                 case DateInterval.Week:
-                {
-                    int effFdow = fdow == 0 ? ScalarFormat.GetSystemFirstDayOfWeek(_active.Lcid) : fdow;
-                    // Shift each day to the start of its week (effFdow: 1=Sun..7=Sat; u.St.DayOfWeek: 0=Sun..6=Sat -> +1 = 1..7).
-                    int off1 = ((u1.St.DayOfWeek + 1) - effFdow + 7) % 7;
-                    int off2 = ((u2.St.DayOfWeek + 1) - effFdow + 7) % 7;
-                    diff = ((day2 - off2) - (day1 - off1)) / 7L;
-                    break;
-                }
+                    {
+                        int effFdow = fdow == 0 ? ScalarFormat.GetSystemFirstDayOfWeek(_active.Lcid) : fdow;
+                        // Shift each day to the start of its week (effFdow: 1=Sun..7=Sat; u.St.DayOfWeek: 0=Sun..6=Sat -> +1 = 1..7).
+                        int off1 = ((u1.St.DayOfWeek + 1) - effFdow + 7) % 7;
+                        int off2 = ((u2.St.DayOfWeek + 1) - effFdow + 7) % 7;
+                        diff = ((day2 - off2) - (day1 - off1)) / 7L;
+                        break;
+                    }
                 case DateInterval.Hour:
                 case DateInterval.Minute:
                 case DateInterval.Second:
-                {
-                    if (isExtended)
                     {
-                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.UnsupportedOperandType, _descriptors[d].Site, _descriptors[d].Operation));
-                    }
-                    // r-expr-1/c-date-payloads (qd19): ACE adds a ~0.5 ms rounding nudge before splitting negative OA dates
-                    // into linear days and truncating toward zero (so DateDiff('h', -0.25, +0.25) = 1, (0, -0.25) = 5, (-1.5, -0.5) = 23).
-                    double unitsPerDay = interval switch
-                    {
-                        DateInterval.Hour => 24.0,
-                        DateInterval.Minute => 1440.0,
-                        _ => 86400.0,
-                    };
-                    static double LinearNudged(double oa)
-                    {
-                        // Split negative OA date into whole + |frac| before nudging so negative midnights (-1.0, -2.0)
-                        // do not cross an integer boundary into the next day, while preserving all r-expr-1/c-date-payloads (qd19) cases.
-                        const double eps = 0.5 / 86400000.0;
-                        if (oa < 0.0)
+                        if (isExtended)
                         {
-                            double w = Math.Truncate(oa);
-                            return w + Math.Abs(oa - w) - eps;
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.UnsupportedOperandType, _descriptors[d].Site, _descriptors[d].Operation));
                         }
-                        return oa + eps;
+                        // r-expr-1/c-date-payloads (qd19): ACE adds a ~0.5 ms rounding nudge before splitting negative OA dates
+                        // into linear days and truncating toward zero (so DateDiff('h', -0.25, +0.25) = 1, (0, -0.25) = 5, (-1.5, -0.5) = 23).
+                        double unitsPerDay = interval switch
+                        {
+                            DateInterval.Hour => 24.0,
+                            DateInterval.Minute => 1440.0,
+                            _ => 86400.0,
+                        };
+                        static double LinearNudged(double oa)
+                        {
+                            // Split negative OA date into whole + |frac| before nudging so negative midnights (-1.0, -2.0)
+                            // do not cross an integer boundary into the next day, while preserving all r-expr-1/c-date-payloads (qd19) cases.
+                            const double eps = 0.5 / 86400000.0;
+                            if (oa < 0.0)
+                            {
+                                double w = Math.Truncate(oa);
+                                return w + Math.Abs(oa - w) - eps;
+                            }
+                            return oa + eps;
+                        }
+                        long p1 = (long)(LinearNudged(oa1) * unitsPerDay);
+                        long p2 = (long)(LinearNudged(oa2) * unitsPerDay);
+                        diff = p2 - p1;
+                        break;
                     }
-                    long p1 = (long)(LinearNudged(oa1) * unitsPerDay);
-                    long p2 = (long)(LinearNudged(oa2) * unitsPerDay);
-                    diff = p2 - p1;
-                    break;
-                }
                 default:
                     return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
             }
@@ -1164,7 +1164,7 @@ public sealed unsafe partial class BoundExpression
         }
     }
 
-    /// <summary><c>Str(number)</c> and <c>Str$(number)</c> (r-expr-1b/meta-text-function-field-types, r-expr-1b/info-result-vartype-text-date #131).</summary>
+    /// <summary><c>Str(number)</c> and <c>Str$(number)</c> (r-expr-1b/conv-cstr-forms, r-expr-1b/meta-text-function-field-types, r-expr-1b/info-result-vartype-text-date #131, r-def-expr-sql/expr-bigint-stored-compare-convert).</summary>
     private ScalarOutcome EvalStr(ref int sp, Instruction ins, bool dollar = false)
     {
         int first = sp - 1;
@@ -1185,9 +1185,69 @@ public sealed unsafe partial class BoundExpression
                 string exact = iv.ToString(CultureInfo.InvariantCulture);
                 return MakeBstr(iv >= 0 ? " " + exact : exact);
             }
+            if (arg.Vt == (ushort)VarType.Decimal)
+            {
+                DecimalValue dec = OwnedVariant.ReadDecimal(arg);
+                if (dec.High32 == 0 && dec.Low64 == 0)
+                {
+                    return MakeBstr(" 0");
+                }
+                NativeVariant copy = arg;
+                using OwnedVariant? decBstr = OwnedVariant.ChangeType(&copy, VarType.Bstr, 0x0409, out int hr);
+                if (decBstr is not null && hr >= 0)
+                {
+                    string text = Bstrs.Chars(decBstr.Pointer->Pointer).ToString();
+                    return MakeBstr(text.StartsWith('-') ? text : " " + text);
+                }
+                decimal decVal = dec.ToDecimal();
+                string decText = decVal.ToString("G29", CultureInfo.InvariantCulture);
+                if (dec.Scale > 0 && decText.Contains('.'))
+                {
+                    decText = decText.TrimEnd('0').TrimEnd('.');
+                }
+                return MakeBstr(decText.StartsWith('-') ? decText : " " + decText);
+            }
+            if (arg.Vt == (ushort)VarType.Currency)
+            {
+                if (arg.Int64 == 0)
+                {
+                    return MakeBstr(" 0");
+                }
+                NativeVariant copy = arg;
+                using OwnedVariant? cyBstr = OwnedVariant.ChangeType(&copy, VarType.Bstr, 0x0409, out int hr);
+                if (cyBstr is not null && hr >= 0)
+                {
+                    string text = Bstrs.Chars(cyBstr.Pointer->Pointer).ToString();
+                    return MakeBstr(text.StartsWith('-') ? text : " " + text);
+                }
+                decimal cyVal = decimal.FromOACurrency(arg.Int64);
+                string cyText = (cyVal / 1.00000000000000000000000000000m).ToString("G29", CultureInfo.InvariantCulture);
+                return MakeBstr(cyText.StartsWith('-') ? cyText : " " + cyText);
+            }
+            if (arg.Vt == (ushort)VarType.R4)
+            {
+                float fval = BitConverter.Int32BitsToSingle(unchecked((int)arg.Int64));
+                if (fval == 0.0f)
+                {
+                    return MakeBstr(" 0");
+                }
+                NativeVariant copy = new() { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(fval) };
+                using OwnedVariant? r4Bstr = OwnedVariant.ChangeType(&copy, VarType.Bstr, 0x0409, out int hr);
+                if (r4Bstr is not null && hr >= 0)
+                {
+                    string text = Bstrs.Chars(r4Bstr.Pointer->Pointer).ToString();
+                    return MakeBstr(text.StartsWith('-') ? text : " " + text);
+                }
+                string r4Text = fval.ToString("G7", CultureInfo.InvariantCulture);
+                return MakeBstr(r4Text.StartsWith('-') ? r4Text : " " + r4Text);
+            }
             if (!TryConvertDouble(_descriptors[d], arg, _active, out double val, out ScalarOutcome fail))
             {
                 return fail;
+            }
+            if (val == 0.0)
+            {
+                val = 0.0;
             }
             string formatted = val.ToString("G15", CultureInfo.InvariantCulture);
             if (!formatted.StartsWith('-'))
@@ -1235,166 +1295,166 @@ public sealed unsafe partial class BoundExpression
             switch (ins.Function)
             {
                 case ExprFunction.Pmt:
-                {
-                    double rate = args[0];
-                    double nper = args[1];
-                    double pv = args[2];
-                    double fv = n >= 4 ? args[3] : 0.0;
-                    double due = n >= 5 ? args[4] : 0.0;
-                    if (nper == 0.0)
                     {
-                        return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
-                    }
-                    double pmt = ComputePmt(rate, nper, pv, fv, due);
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = pmt });
-                }
-                case ExprFunction.FV:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #165): FV(rate, nper, pmt[, pv[, type]]).
-                    double rate = args[0];
-                    double nper = args[1];
-                    double pmt = args[2];
-                    double pv = n >= 4 ? args[3] : 0.0;
-                    double due = n >= 5 ? args[4] : 0.0;
-                    if (rate <= -1.0)
-                    {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                    }
-                    double fv = ComputeFv(rate, nper, pmt, pv, due);
-                    if (!double.IsFinite(fv))
-                    {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                    }
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = fv });
-                }
-                case ExprFunction.PV:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #169): PV(rate, nper, pmt[, fv[, type]]).
-                    double rate = args[0];
-                    double nper = args[1];
-                    double pmt = args[2];
-                    double fv = n >= 4 ? args[3] : 0.0;
-                    double due = n >= 5 ? args[4] : 0.0;
-                    if (rate <= -1.0)
-                    {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                    }
-                    double pv = ComputePv(rate, nper, pmt, fv, due);
-                    if (!double.IsFinite(pv))
-                    {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                    }
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = pv });
-                }
-                case ExprFunction.NPer:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #173, #177): NPer(rate, pmt, pv[, fv[, type]]).
-                    double rate = args[0];
-                    double pmt = args[1];
-                    double pv = args[2];
-                    double fv = n >= 4 ? args[3] : 0.0;
-                    double due = n >= 5 ? args[4] : 0.0;
-                    if (rate <= -1.0)
-                    {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                    }
-                    double res;
-                    if (rate == 0.0)
-                    {
-                        if (pmt == 0.0)
+                        double rate = args[0];
+                        double nper = args[1];
+                        double pv = args[2];
+                        double fv = n >= 4 ? args[3] : 0.0;
+                        double due = n >= 5 ? args[4] : 0.0;
+                        if (nper == 0.0)
                         {
                             return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
                         }
-                        res = (-fv - pv) / pmt;
+                        double pmt = ComputePmt(rate, nper, pv, fv, due);
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = pmt });
                     }
-                    else
+                case ExprFunction.FV:
                     {
-                        double dFactor = due != 0.0 ? 1.0 + rate : 1.0;
-                        double pmtRate = pmt * dFactor / rate;
-                        double num = -fv + pmtRate;
-                        double den = pv + pmtRate;
-                        if (!((num > 0.0 && den > 0.0) || (num < 0.0 && den < 0.0)))
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #165): FV(rate, nper, pmt[, pv[, type]]).
+                        double rate = args[0];
+                        double nper = args[1];
+                        double pmt = args[2];
+                        double pv = n >= 4 ? args[3] : 0.0;
+                        double due = n >= 5 ? args[4] : 0.0;
+                        if (rate <= -1.0)
                         {
                             return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
                         }
-                        res = (Math.Log(Math.Abs(num)) - Math.Log(Math.Abs(den))) / Math.Log(1.0 + rate);
+                        double fv = ComputeFv(rate, nper, pmt, pv, due);
+                        if (!double.IsFinite(fv))
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = fv });
                     }
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                }
+                case ExprFunction.PV:
+                    {
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #169): PV(rate, nper, pmt[, fv[, type]]).
+                        double rate = args[0];
+                        double nper = args[1];
+                        double pmt = args[2];
+                        double fv = n >= 4 ? args[3] : 0.0;
+                        double due = n >= 5 ? args[4] : 0.0;
+                        if (rate <= -1.0)
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        double pv = ComputePv(rate, nper, pmt, fv, due);
+                        if (!double.IsFinite(pv))
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = pv });
+                    }
+                case ExprFunction.NPer:
+                    {
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #173, #177): NPer(rate, pmt, pv[, fv[, type]]).
+                        double rate = args[0];
+                        double pmt = args[1];
+                        double pv = args[2];
+                        double fv = n >= 4 ? args[3] : 0.0;
+                        double due = n >= 5 ? args[4] : 0.0;
+                        if (rate <= -1.0)
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        double res;
+                        if (rate == 0.0)
+                        {
+                            if (pmt == 0.0)
+                            {
+                                return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                            }
+                            res = (-fv - pv) / pmt;
+                        }
+                        else
+                        {
+                            double dFactor = due != 0.0 ? 1.0 + rate : 1.0;
+                            double pmtRate = pmt * dFactor / rate;
+                            double num = -fv + pmtRate;
+                            double den = pv + pmtRate;
+                            if (!((num > 0.0 && den > 0.0) || (num < 0.0 && den < 0.0)))
+                            {
+                                return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                            }
+                            res = (Math.Log(Math.Abs(num)) - Math.Log(Math.Abs(den))) / Math.Log(1.0 + rate);
+                        }
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
+                    }
                 case ExprFunction.Rate:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #181, #185): Rate(nper, pmt, pv[, fv[, type[, guess]]]).
-                    double nper = args[0];
-                    double pmt = args[1];
-                    double pv = args[2];
-                    double fv = n >= 4 ? args[3] : 0.0;
-                    double due = n >= 5 ? args[4] : 0.0;
-                    double guess = n >= 6 ? args[5] : 0.1;
-                    if (nper <= 0.0 || !TryComputeRate(nper, pmt, pv, fv, due, guess, out double rateResult))
                     {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #181, #185): Rate(nper, pmt, pv[, fv[, type[, guess]]]).
+                        double nper = args[0];
+                        double pmt = args[1];
+                        double pv = args[2];
+                        double fv = n >= 4 ? args[3] : 0.0;
+                        double due = n >= 5 ? args[4] : 0.0;
+                        double guess = n >= 6 ? args[5] : 0.1;
+                        if (nper <= 0.0 || !TryComputeRate(nper, pmt, pv, fv, due, guess, out double rateResult))
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = rateResult });
                     }
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = rateResult });
-                }
                 case ExprFunction.DDB:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #193): DDB(cost, salvage, life, period[, factor]).
-                    double cost = args[0];
-                    double salvage = args[1];
-                    double life = args[2];
-                    double period = args[3];
-                    double factor = n >= 5 ? args[4] : 2.0;
-                    if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life || factor <= 0.0)
                     {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #193): DDB(cost, salvage, life, period[, factor]).
+                        double cost = args[0];
+                        double salvage = args[1];
+                        double life = args[2];
+                        double period = args[3];
+                        double factor = n >= 5 ? args[4] : 2.0;
+                        if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life || factor <= 0.0)
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        double res = ComputeDdb(cost, salvage, life, period, factor);
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
                     }
-                    double res = ComputeDdb(cost, salvage, life, period, factor);
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                }
                 case ExprFunction.SLN:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #197): SLN(cost, salvage, life).
-                    double cost = args[0];
-                    double salvage = args[1];
-                    double life = args[2];
-                    if (life <= 0.0)
                     {
-                        return FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #197): SLN(cost, salvage, life).
+                        double cost = args[0];
+                        double salvage = args[1];
+                        double life = args[2];
+                        if (life <= 0.0)
+                        {
+                            return FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
+                        }
+                        double res = (cost - salvage) / life;
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
                     }
-                    double res = (cost - salvage) / life;
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                }
                 case ExprFunction.SYD:
-                {
-                    // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #201): SYD(cost, salvage, life, period).
-                    double cost = args[0];
-                    double salvage = args[1];
-                    double life = args[2];
-                    double period = args[3];
-                    if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life)
                     {
-                        return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #201): SYD(cost, salvage, life, period).
+                        double cost = args[0];
+                        double salvage = args[1];
+                        double life = args[2];
+                        double period = args[3];
+                        if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life)
+                        {
+                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                        }
+                        double res = (cost - salvage) * (life - period + 1.0) * 2.0 / (life * (life + 1.0));
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
                     }
-                    double res = (cost - salvage) * (life - period + 1.0) * 2.0 / (life * (life + 1.0));
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                }
                 default:
-                {
-                    double rate = args[0];
-                    double per = args[1];
-                    double nper = args[2];
-                    double pv = args[3];
-                    double fv = n >= 5 ? args[4] : 0.0;
-                    double due = n >= 6 ? args[5] : 0.0;
-                    if (nper <= 0.0 || per <= 0.0 || per >= nper + 1.0)
                     {
-                        return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                        double rate = args[0];
+                        double per = args[1];
+                        double nper = args[2];
+                        double pv = args[3];
+                        double fv = n >= 5 ? args[4] : 0.0;
+                        double due = n >= 6 ? args[5] : 0.0;
+                        if (nper <= 0.0 || per <= 0.0 || per >= nper + 1.0)
+                        {
+                            return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                        }
+                        double pmt = ComputePmt(rate, nper, pv, fv, due);
+                        double ipmt = ComputeIPmt(rate, per, pv, pmt, due);
+                        double res = ins.Function == ExprFunction.IPmt ? ipmt : pmt - ipmt;
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
                     }
-                    double pmt = ComputePmt(rate, nper, pv, fv, due);
-                    double ipmt = ComputeIPmt(rate, per, pv, pmt, due);
-                    double res = ins.Function == ExprFunction.IPmt ? ipmt : pmt - ipmt;
-                    return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                }
             }
         }
         finally
@@ -1587,11 +1647,37 @@ public sealed unsafe partial class BoundExpression
             {
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Null });
             }
-            if (!TryConvertDouble(_descriptors[d], numArg, _active, out double rawNum, out fail))
+            long n;
+            if (numArg.Vt == (ushort)VarType.I8)
             {
-                return fail;
+                n = numArg.Int64;
             }
-            long n = (long)Math.Round(rawNum, MidpointRounding.ToEven);
+            else if (numArg.Vt == (ushort)VarType.Decimal)
+            {
+                decimal decRounded = Math.Round(OwnedVariant.ReadDecimal(numArg).ToDecimal(), MidpointRounding.ToEven);
+                if (decRounded < long.MinValue || decRounded > long.MaxValue)
+                {
+                    return FailAce(_descriptors[d], AceError.Overflow);
+                }
+                n = (long)decRounded;
+            }
+            else if (numArg.Vt == (ushort)VarType.Currency)
+            {
+                n = (long)Math.Round(decimal.FromOACurrency(numArg.Int64), MidpointRounding.ToEven);
+            }
+            else
+            {
+                if (!TryConvertDouble(_descriptors[d], numArg, _active, out double rawNum, out fail))
+                {
+                    return fail;
+                }
+                double rounded = Math.Round(rawNum, MidpointRounding.ToEven);
+                if (double.IsNaN(rounded) || double.IsInfinity(rounded) || rounded < long.MinValue || rounded >= 9223372036854775808.0)
+                {
+                    return FailAce(_descriptors[d], AceError.Overflow);
+                }
+                n = (long)rounded;
+            }
             string stopPlusStr = ((long)stop + 1L).ToString(CultureInfo.InvariantCulture);
             string startMinusStr = ((long)start - 1L).ToString(CultureInfo.InvariantCulture);
             int width = Math.Max(stopPlusStr.Length, startMinusStr.Length);

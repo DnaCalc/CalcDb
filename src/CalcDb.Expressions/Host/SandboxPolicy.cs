@@ -82,8 +82,10 @@ public static class HostCapabilityIds
 /// </summary>
 public sealed class SandboxPolicy
 {
+    private const string BuiltinUnknownPrefix = "builtin.unknown.";
     private readonly HashSet<string> _allowedCapabilities;
     private readonly HashSet<string> _blockedCapabilities;
+    private readonly HashSet<string> _explicitLeafGrantOverrides;
 
     public SandboxPolicy(
         SandboxMode mode,
@@ -95,6 +97,31 @@ public sealed class SandboxPolicy
         bool allowDomainFunctions = true,
         bool allowAccessHostFunctions = false,
         bool allowOptInDnaHostFunctions = false)
+        : this(
+            mode,
+            profileId,
+            policyGeneration,
+            hostKind,
+            allowedCapabilities,
+            blockedCapabilities,
+            explicitLeafGrantOverrides: null,
+            allowDomainFunctions,
+            allowAccessHostFunctions,
+            allowOptInDnaHostFunctions)
+    {
+    }
+
+    private SandboxPolicy(
+        SandboxMode mode,
+        string profileId,
+        long policyGeneration,
+        HostKind hostKind,
+        IEnumerable<string>? allowedCapabilities,
+        IEnumerable<string>? blockedCapabilities,
+        IEnumerable<string>? explicitLeafGrantOverrides,
+        bool allowDomainFunctions,
+        bool allowAccessHostFunctions,
+        bool allowOptInDnaHostFunctions)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(profileId);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(policyGeneration);
@@ -114,6 +141,10 @@ public sealed class SandboxPolicy
         _blockedCapabilities = blockedCapabilities is null
             ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             : new HashSet<string>(blockedCapabilities, StringComparer.OrdinalIgnoreCase);
+
+        _explicitLeafGrantOverrides = explicitLeafGrantOverrides is null
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(explicitLeafGrantOverrides, StringComparer.OrdinalIgnoreCase);
     }
 
     public SandboxMode Mode { get; }
@@ -147,20 +178,28 @@ public sealed class SandboxPolicy
     };
 
     /// <summary>
-    /// Evaluate capability admission (II-10 §23): unknown/empty capability metadata is denied rather than granted;
-    /// explicit blocks (including family wildcards) take precedence over allowed capabilities.
+    /// Evaluate capability admission (II-10 §23): unknown/empty capability metadata (including <c>builtin.unknown.*</c>)
+    /// is denied rather than granted; exact leaf blocks win over everything; explicit leaf grants via
+    /// <see cref="WithGrantedCapability"/> override broader wildcard blocks; wildcard blocks override static/wildcard grants.
     /// </summary>
     public SandboxAdmissionCause EvaluateCapability(
         string? capabilityIdentity,
         FunctionSemanticFamily family,
         HostExpressionRoute route)
     {
-        if (string.IsNullOrWhiteSpace(capabilityIdentity))
+        if (string.IsNullOrWhiteSpace(capabilityIdentity)
+            || capabilityIdentity.StartsWith(BuiltinUnknownPrefix, StringComparison.OrdinalIgnoreCase))
         {
             return SandboxAdmissionCause.UnknownCapabilityMetadata;
         }
 
-        if (IsCapabilityListed(_blockedCapabilities, capabilityIdentity))
+        if (_blockedCapabilities.Contains(capabilityIdentity))
+        {
+            return SandboxAdmissionCause.PolicyDenied;
+        }
+
+        if (IsCapabilityListed(_blockedCapabilities, capabilityIdentity)
+            && !_explicitLeafGrantOverrides.Contains(capabilityIdentity))
         {
             return SandboxAdmissionCause.PolicyDenied;
         }
@@ -173,11 +212,13 @@ public sealed class SandboxPolicy
         switch (family)
         {
             case FunctionSemanticFamily.Builtin:
-                if (IsCapabilityListed(_allowedCapabilities, capabilityIdentity) || capabilityIdentity.StartsWith("builtin.", StringComparison.OrdinalIgnoreCase))
+                if (IsCapabilityListed(_allowedCapabilities, capabilityIdentity))
                 {
                     return SandboxAdmissionCause.Allowed;
                 }
-                return SandboxAdmissionCause.UnknownCapabilityMetadata;
+                return capabilityIdentity.StartsWith("builtin.", StringComparison.OrdinalIgnoreCase)
+                    ? SandboxAdmissionCause.PolicyDenied
+                    : SandboxAdmissionCause.UnknownCapabilityMetadata;
 
             case FunctionSemanticFamily.Database:
                 if (!AllowDomainFunctions)
@@ -250,35 +291,72 @@ public sealed class SandboxPolicy
         EvaluateCapability(capabilityIdentity, family, route) == SandboxAdmissionCause.Allowed;
 
     public SandboxPolicy WithGeneration(long generation) =>
-        new(Mode, ProfileId, generation, HostKind, _allowedCapabilities, _blockedCapabilities, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
+        new(Mode, ProfileId, generation, HostKind, _allowedCapabilities, _blockedCapabilities, _explicitLeafGrantOverrides, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
 
     public SandboxPolicy WithRevokedCapability(string capabilityIdentity, long generation)
     {
         var allowed = new HashSet<string>(_allowedCapabilities, StringComparer.OrdinalIgnoreCase);
-        allowed.Remove(capabilityIdentity);
+        var leafOverrides = new HashSet<string>(_explicitLeafGrantOverrides, StringComparer.OrdinalIgnoreCase);
+        RemoveMatchingCapabilities(allowed, capabilityIdentity);
+        RemoveMatchingCapabilities(leafOverrides, capabilityIdentity);
         var blocked = new HashSet<string>(_blockedCapabilities, StringComparer.OrdinalIgnoreCase) { capabilityIdentity };
-        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
+        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, leafOverrides, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
     }
 
     public SandboxPolicy WithGrantedCapability(string capabilityIdentity, long generation)
     {
         var allowed = new HashSet<string>(_allowedCapabilities, StringComparer.OrdinalIgnoreCase) { capabilityIdentity };
         var blocked = new HashSet<string>(_blockedCapabilities, StringComparer.OrdinalIgnoreCase);
+        var leafOverrides = new HashSet<string>(_explicitLeafGrantOverrides, StringComparer.OrdinalIgnoreCase);
         blocked.Remove(capabilityIdentity);
-        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
+        if (!IsWildcardPattern(capabilityIdentity) && IsCapabilityListed(blocked, capabilityIdentity))
+        {
+            leafOverrides.Add(capabilityIdentity);
+        }
+        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, leafOverrides, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
     }
 
     public SandboxPolicy WithGrantedCapabilities(IReadOnlyList<string> capabilityIdentities, long generation)
     {
         var allowed = new HashSet<string>(_allowedCapabilities, StringComparer.OrdinalIgnoreCase);
         var blocked = new HashSet<string>(_blockedCapabilities, StringComparer.OrdinalIgnoreCase);
+        var leafOverrides = new HashSet<string>(_explicitLeafGrantOverrides, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < capabilityIdentities.Count; i++)
         {
             string cap = capabilityIdentities[i];
             allowed.Add(cap);
             blocked.Remove(cap);
+            if (!IsWildcardPattern(cap) && IsCapabilityListed(blocked, cap))
+            {
+                leafOverrides.Add(cap);
+            }
         }
-        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
+        return new(Mode, ProfileId, generation, HostKind, allowed, blocked, leafOverrides, AllowDomainFunctions, AllowAccessHostFunctions, AllowOptInDnaHostFunctions);
+    }
+
+    private static bool IsWildcardPattern(string capabilityIdentity) =>
+        capabilityIdentity == "*" || capabilityIdentity.EndsWith(".*", StringComparison.Ordinal);
+
+    private static void RemoveMatchingCapabilities(HashSet<string> set, string pattern)
+    {
+        if (set.Count == 0)
+        {
+            return;
+        }
+        if (pattern == "*")
+        {
+            set.Clear();
+            return;
+        }
+        if (pattern.EndsWith(".*", StringComparison.Ordinal))
+        {
+            string prefix = pattern[..^1];
+            set.RemoveWhere(entry =>
+                entry.Equals(pattern, StringComparison.OrdinalIgnoreCase)
+                || entry.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+            return;
+        }
+        set.Remove(pattern);
     }
 
     public static SandboxPolicy CreateStandaloneDefault(SandboxMode mode = SandboxMode.Mode2, long generation = 1) =>
@@ -287,7 +365,7 @@ public sealed class SandboxPolicy
             profileId: $"standalone-mode{(int)mode}",
             policyGeneration: generation,
             hostKind: HostKind.Standalone,
-            allowedCapabilities: [HostCapabilityIds.BuiltinScalar, "domain.*"],
+            allowedCapabilities: ["builtin.*", "domain.*"],
             blockedCapabilities: null,
             allowDomainFunctions: true,
             allowAccessHostFunctions: false,
@@ -300,7 +378,7 @@ public sealed class SandboxPolicy
     {
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            HostCapabilityIds.BuiltinScalar,
+            "builtin.*",
             "domain.*",
             "access.host.*",
         };
@@ -332,7 +410,7 @@ public sealed class SandboxPolicy
         ArgumentNullException.ThrowIfNull(allowedCapabilities);
         var allowed = new HashSet<string>(allowedCapabilities, StringComparer.OrdinalIgnoreCase)
         {
-            HostCapabilityIds.BuiltinScalar,
+            "builtin.*",
             "domain.*",
         };
         return new(

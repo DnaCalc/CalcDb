@@ -250,11 +250,24 @@ public sealed unsafe partial class BoundExpression
                 result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 0 });
                 return true;
             case ExprFunction.IsMissing:
+                {
+                    booleanTag = true;
+                    NativeVariant v = _stack[sp - 1].Value;
+                    bool isMissing = v.Vt == (ushort)VarType.Error
+                        && unchecked((int)v.Int64) == AutomationErrorProjection.MissingSCode;
+                    ReleaseArgs(ref sp, sp - 1);
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = isMissing ? 0xFFFF : 0 });
+                    return true;
+                }
             case ExprFunction.IsObject:
-                booleanTag = true;
-                ReleaseArgs(ref sp, sp - 1);
-                result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = 0 });
-                return true;
+                {
+                    booleanTag = true;
+                    NativeVariant v = _stack[sp - 1].Value;
+                    bool isObject = VarTypes.IsObject((VarType)v.Vt) && !VarTypes.IsArray((VarType)v.Vt);
+                    ReleaseArgs(ref sp, sp - 1);
+                    result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.I2, Int64 = isObject ? 0xFFFF : 0 });
+                    return true;
+                }
             case ExprFunction.GenGUID:
                 result = MakeBstr(Guid.NewGuid().ToString("B").ToUpperInvariant());
                 return true;
@@ -505,7 +518,7 @@ public sealed unsafe partial class BoundExpression
             }
             double trunc = Math.Truncate(num.Value.Double);
             int choices = n - 1;
-            if (trunc < 1.0 || trunc > choices)
+            if (double.IsNaN(trunc) || trunc < 1.0 || trunc > choices)
             {
                 ReleaseArgs(ref sp, first);
                 _stack[sp] = new Slot { Value = new NativeVariant { Vt = (ushort)VarType.Null } };
@@ -1241,7 +1254,7 @@ public sealed unsafe partial class BoundExpression
     /// <summary>
     /// LeftB(s, n) and RightB(s, n) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/left-bounds, r-q4-values/bounds-2):
     /// Null text gives Null; Null count is NotModelledCase.NullArgument; count converts as Long (accepting up to int.MaxValue;
-    /// &lt; 0 fails 5); slices raw UTF-16LE bytes and drops a trailing odd byte.
+    /// &lt; 0 fails 5); slices raw BSTR bytes (preserving odd byte lengths inside expressions).
     /// </summary>
     private ScalarOutcome EdgeBytes(ref int sp, Instruction ins, bool fromRight)
     {
@@ -1280,7 +1293,7 @@ public sealed unsafe partial class BoundExpression
                 }
                 sVal = conv.Value;
             }
-            ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(Bstrs.Chars(sVal.Pointer));
+            ReadOnlySpan<byte> bytes = Bstrs.Bytes(sVal.Pointer);
             int take = Math.Min(count, bytes.Length);
             int offset = fromRight ? bytes.Length - take : 0;
             return SliceBytesToBstr(bytes.Slice(offset, take));
@@ -1295,7 +1308,7 @@ public sealed unsafe partial class BoundExpression
     /// <summary>
     /// MidB(s, start[, length]) (r-def-expr-sql/expr-bytes-instrb-rightb, r-q4-values/bounds-2):
     /// Null text gives Null; Null start/length is NotModelledCase.NullArgument; start &lt; 1 or length &lt; 0 fails 5;
-    /// accepts up to int.MaxValue; slices raw UTF-16LE bytes and drops a trailing odd byte.
+    /// accepts up to int.MaxValue; slices raw BSTR bytes (preserving odd byte lengths inside expressions).
     /// </summary>
     private ScalarOutcome MidBytes(ref int sp, Instruction ins)
     {
@@ -1344,7 +1357,7 @@ public sealed unsafe partial class BoundExpression
                 }
                 sVal = conv.Value;
             }
-            ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(Bstrs.Chars(sVal.Pointer));
+            ReadOnlySpan<byte> bytes = Bstrs.Bytes(sVal.Pointer);
             int offset = Math.Min(start - 1, bytes.Length);
             int take = Math.Min(length, bytes.Length - offset);
             return SliceBytesToBstr(bytes.Slice(offset, take));
@@ -1358,12 +1371,19 @@ public sealed unsafe partial class BoundExpression
 
     private static ScalarOutcome SliceBytesToBstr(ReadOnlySpan<byte> slice)
     {
-        int units = slice.Length / 2;
-        ReadOnlySpan<byte> even = slice[..(units * 2)];
+        if ((slice.Length & 1) == 0)
+        {
+            return ScalarOutcome.Of(new NativeVariant
+            {
+                Vt = (ushort)VarType.Bstr,
+                Pointer = Bstrs.FromUnits(slice.Length / 2, slice, static (dst, src) => src.CopyTo(MemoryMarshal.AsBytes(dst))),
+            });
+        }
+        using OwnedVariant owned = OwnedVariant.FromBstrBytes(slice);
         return ScalarOutcome.Of(new NativeVariant
         {
             Vt = (ushort)VarType.Bstr,
-            Pointer = Bstrs.FromUnits(units, even, static (dst, src) => src.CopyTo(MemoryMarshal.AsBytes(dst))),
+            Pointer = owned.TransferBstr(),
         });
     }
 
@@ -1444,8 +1464,8 @@ public sealed unsafe partial class BoundExpression
                 }
                 v2 = conv2.Value;
             }
-            ReadOnlySpan<byte> b1 = MemoryMarshal.AsBytes(Bstrs.Chars(v1.Pointer));
-            ReadOnlySpan<byte> b2 = MemoryMarshal.AsBytes(Bstrs.Chars(v2.Pointer));
+            ReadOnlySpan<byte> b1 = Bstrs.Bytes(v1.Pointer);
+            ReadOnlySpan<byte> b2 = Bstrs.Bytes(v2.Pointer);
             int pos;
             if (b1.Length == 0 || start > b1.Length)
             {

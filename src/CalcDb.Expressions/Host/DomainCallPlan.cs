@@ -176,10 +176,42 @@ public sealed class DomainCallPlan : IDisposable
 
     public static string NormalizeDomainName(string rawDomain)
     {
+        ArgumentNullException.ThrowIfNull(rawDomain);
         string trimmed = rawDomain.Trim();
-        return trimmed.Length >= 2 && trimmed[0] == '[' && trimmed[^1] == ']'
-            ? trimmed[1..^1]
-            : trimmed;
+        if (trimmed.Length >= 2 && trimmed[0] == '[' && trimmed[^1] == ']')
+        {
+            if (IsSingleDelimitedSegment(trimmed, ']'))
+            {
+                return trimmed[1..^1].Replace("]]", "]", StringComparison.Ordinal);
+            }
+            return trimmed;
+        }
+        if (trimmed.Length >= 2 && trimmed[0] == '`' && trimmed[^1] == '`')
+        {
+            if (IsSingleDelimitedSegment(trimmed, '`'))
+            {
+                return trimmed[1..^1].Replace("``", "`", StringComparison.Ordinal);
+            }
+            return trimmed;
+        }
+        return trimmed;
+    }
+
+    private static bool IsSingleDelimitedSegment(string delimited, char closeDelimiter)
+    {
+        for (int i = 1; i < delimited.Length - 1; i++)
+        {
+            if (delimited[i] == closeDelimiter)
+            {
+                if (i + 1 < delimited.Length - 1 && delimited[i + 1] == closeDelimiter)
+                {
+                    i++;
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>
@@ -473,6 +505,8 @@ public sealed class DomainCallPlan : IDisposable
         return true;
     }
 
+    private const int MaxEvalInspectionDepth = 8;
+
     internal static void InspectNode(
         SyntaxNode? node,
         string domainName,
@@ -481,7 +515,8 @@ public sealed class DomainCallPlan : IDisposable
         List<string> referencedFunctions,
         List<FunctionDescriptor> resolvedHostFunctions,
         List<string> hostNamespaces,
-        List<PortabilityDependency> dependencies)
+        List<PortabilityDependency> dependencies,
+        int evalDepth = 0)
     {
         if (node is null)
         {
@@ -495,7 +530,8 @@ public sealed class DomainCallPlan : IDisposable
 
             if (fnName.Equals("Eval", StringComparison.OrdinalIgnoreCase))
             {
-                // Dynamic Eval target (RQ-EXPR-03): if argument is non-literal, record UnresolvedDynamic without executing it.
+                // Dynamic Eval target (RQ-EXPR-03): if argument is non-literal, record UnresolvedDynamic without executing it;
+                // if argument is a string literal, parse and recursively inspect its expression tree with bounded depth.
                 bool isLiteral = node.Items.Count == 1 && node.Items[0] is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text };
                 if (!isLiteral)
                 {
@@ -506,11 +542,44 @@ public sealed class DomainCallPlan : IDisposable
                 }
                 else
                 {
+                    string? literalText = node.Items[0].Text;
                     dependencies.Add(PortabilityDependency.AccessHost(
                         "Access.Host",
                         HostCapabilityIds.AccessHost("eval"),
-                        PortabilityOrigin.DynamicEval(node.Items[0].Text ?? fnName, node.Offset),
+                        PortabilityOrigin.DynamicEval(literalText ?? fnName, node.Offset),
                         $"Eval inside domain '{domainName}'"));
+
+                    if (evalDepth >= MaxEvalInspectionDepth)
+                    {
+                        dependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                            PortabilityOrigin.DynamicEval(literalText ?? fnName, node.Offset),
+                            $"Nested Eval exceeded static inspection depth ({MaxEvalInspectionDepth}) inside domain '{domainName}'",
+                            "Access.Host"));
+                    }
+                    else if (!string.IsNullOrWhiteSpace(literalText))
+                    {
+                        using ExpressionSyntax innerSyntax = ExpressionSyntax.Parse(literalText);
+                        if (innerSyntax.Failure is not null || innerSyntax.Root is null)
+                        {
+                            dependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                                PortabilityOrigin.DynamicEval(literalText, node.Offset),
+                                $"Unparseable literal Eval expression inside domain '{domainName}'",
+                                "Access.Host"));
+                        }
+                        else
+                        {
+                            InspectNode(
+                                innerSyntax.Root,
+                                domainName,
+                                use,
+                                hostContext,
+                                referencedFunctions,
+                                resolvedHostFunctions,
+                                hostNamespaces,
+                                dependencies,
+                                evalDepth + 1);
+                        }
+                    }
                 }
             }
             bool resolvedInHost = false;
@@ -549,35 +618,62 @@ public sealed class DomainCallPlan : IDisposable
                     PortabilityOrigin.DomainCall($"{domainName}:{fnName}", node.Offset)));
             }
         }
-        else if (node.Kind == SyntaxKind.Name && !string.IsNullOrWhiteSpace(node.Text) && IsHostNamespaceReference(node.Text))
+        else if (node.Kind == SyntaxKind.Name
+            && !string.IsNullOrWhiteSpace(node.Text)
+            && TryGetHostNamespaceCapability(node.Text, out string namespaceCapability))
         {
             hostNamespaces.Add(node.Text);
             dependencies.Add(PortabilityDependency.AccessHost(
                 "Access.Host",
-                HostCapabilityIds.AccessHost("forms"),
+                HostCapabilityIds.AccessHost(namespaceCapability),
                 PortabilityOrigin.DomainCall($"{domainName}:{node.Text}", node.Offset),
                 $"Host namespace '{node.Text}'"));
         }
 
-        InspectNode(node.Left, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies);
-        InspectNode(node.Right, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies);
+        InspectNode(node.Left, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth);
+        InspectNode(node.Right, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth);
         for (int i = 0; i < node.Items.Count; i++)
         {
-            InspectNode(node.Items[i], domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies);
+            InspectNode(node.Items[i], domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth);
         }
     }
 
-    public static bool IsHostNamespaceReference(string name)
+    public static bool IsHostNamespaceReference(string name) =>
+        TryGetHostNamespaceCapability(name, out _);
+
+    public static bool TryGetHostNamespaceCapability(string? name, out string capabilityLeaf)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
+            capabilityLeaf = string.Empty;
             return false;
         }
-        return name.StartsWith("Forms!", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("Reports!", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("Screen!", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("Forms.", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("Reports.", StringComparison.OrdinalIgnoreCase);
+        if (name.StartsWith("Forms!", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Forms.", StringComparison.OrdinalIgnoreCase))
+        {
+            capabilityLeaf = "forms";
+            return true;
+        }
+        if (name.StartsWith("Reports!", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Reports.", StringComparison.OrdinalIgnoreCase))
+        {
+            capabilityLeaf = "reports";
+            return true;
+        }
+        if (name.StartsWith("Screen!", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Screen.", StringComparison.OrdinalIgnoreCase))
+        {
+            capabilityLeaf = "screen";
+            return true;
+        }
+        if (name.StartsWith("TempVars!", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("TempVars.", StringComparison.OrdinalIgnoreCase))
+        {
+            capabilityLeaf = "tempvars";
+            return true;
+        }
+        capabilityLeaf = string.Empty;
+        return false;
     }
 
     public void Dispose()
