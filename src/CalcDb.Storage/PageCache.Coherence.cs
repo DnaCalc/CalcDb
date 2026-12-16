@@ -1993,6 +1993,98 @@ public sealed partial class PageCache
         }
     }
 
+    /// <summary>
+    /// Whether <paramref name="overlay"/> holds a whole-page replacing delta (<see cref="IPageDelta.ReplacesPage"/>)
+    /// for <paramref name="pageNumber"/> so rebuilding the page does not require a committed backing image.
+    /// </summary>
+    public bool OverlayPageReplacesBase(PrivateOverlay overlay, ulong pageNumber)
+    {
+        ArgumentNullException.ThrowIfNull(overlay);
+        lock (_latch)
+        {
+            if (_closed || overlay.Disposed || !ReferenceEquals(overlay.Cache, this))
+            {
+                return false;
+            }
+            return overlay.Pages.TryGetValue(pageNumber, out OverlayPage? page)
+                && page.Deltas.Exists(static d => d.Delta.ReplacesPage);
+        }
+    }
+
+    /// <summary>
+    /// Replay the accepted deltas of <paramref name="overlay"/> for <paramref name="pageNumber"/> onto
+    /// <paramref name="freshDecodedBase"/> using the same <see cref="IPageDelta.ReplacesPage"/> and
+    /// <see cref="DeltaFootprint"/> rebase checks as <see cref="Prepare"/> (BUG-CRB-018, II-09 §§23–24).
+    /// </summary>
+    public bool TryRebaseOverlayPageInto(
+        PrivateOverlay overlay,
+        ulong pageNumber,
+        Span<byte> freshDecodedBase,
+        out RebaseConflict? conflict,
+        out string? failure,
+        IReadOnlySet<IPageDelta>? skipDeltas = null,
+        bool checkFootprints = true)
+    {
+        ArgumentNullException.ThrowIfNull(overlay);
+        conflict = null;
+        failure = null;
+        if (freshDecodedBase.Length != PageSize)
+        {
+            failure = $"Target buffer length {freshDecodedBase.Length} does not match page size {PageSize}.";
+            return false;
+        }
+
+        (IPageDelta Delta, byte[]? Seen)[] deltas;
+        bool rebased;
+        lock (_latch)
+        {
+            if (_closed)
+            {
+                failure = "PageCache session is closed.";
+                return false;
+            }
+            if (overlay.Disposed)
+            {
+                failure = "Private overlay is disposed.";
+                return false;
+            }
+            if (!ReferenceEquals(overlay.Cache, this))
+            {
+                failure = "Private overlay does not belong to this PageCache.";
+                return false;
+            }
+            if (!overlay.Pages.TryGetValue(pageNumber, out OverlayPage? overlayPage))
+            {
+                return true;
+            }
+            deltas = [.. overlayPage.Deltas];
+            rebased = overlayPage.Base != CurrentImageUnderLatch(pageNumber);
+        }
+
+        int checkFrom = Array.FindLastIndex(deltas, static d => d.Delta.ReplacesPage);
+        if (checkFrom >= 0)
+        {
+            freshDecodedBase.Clear();
+        }
+        for (int i = Math.Max(checkFrom, 0); i < deltas.Length; i++)
+        {
+            (IPageDelta delta, byte[]? seen) = deltas[i];
+            if (skipDeltas is not null && skipDeltas.Contains(delta))
+            {
+                continue;
+            }
+            DeltaFootprint fp = delta.Footprint;
+            if (checkFootprints && rebased && seen is not null && !fp.IsNone && !fp.Same(seen, freshDecodedBase))
+            {
+                conflict = new RebaseConflict(pageNumber, i, fp);
+                failure = $"Rebase conflict on overlay page {pageNumber}: delta {i} ({delta.GetType().Name}, footprint {fp}) was accepted over bytes another publication changed.";
+                return false;
+            }
+            delta.Apply(freshDecodedBase);
+        }
+        return true;
+    }
+
     private static void Expect(PublicationAttempt attempt, PublicationStep step)
     {
         if (attempt.Step != step)

@@ -126,8 +126,8 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
     /// <summary>3883 "This calculated column contains an invalid expression." (evidence/r-q59-ready-gate/calc-field-expression-accdb, call 97; r-cplx-rebuild/calc-schema-change).</summary>
     public const int InvalidCalculatedExpression = 3883;
 
-    /// <summary>The SCODE of the error (0x800A0000 | number).</summary>
-    public int Scode => unchecked((int)0x800A0000) | Number;
+    /// <summary>The SCODE of the error (<see cref="Number"/> directly when already a negative HRESULT such as <see cref="MissingArgument"/>, else <c>0x800A0000 | Number</c>).</summary>
+    public int Scode => Number < 0 ? Number : (unchecked((int)0x800A0000) | Number);
 
     /// <summary>The source as DAO reports it.</summary>
     public string SourceName => Source switch
@@ -163,6 +163,7 @@ public readonly record struct MutationError(int Number, MutationErrorSource Sour
         Conversion => "Data type conversion error.",
         DecimalScaleTruncation => "Scaling of decimal value resulted in data truncation.",
         DecimalPrecisionTooSmall => "The decimal field's precision is too small to accept the numeric you attempted to add.",
+        ExtendedDateTimeInvalid => "Type mismatch",
         RuleEvaluation => "Error evaluating  CHECK constraint. ",
         MissingField => $"Could not find field '{Argument}'.",
         RecordTooLarge => "Record is too large.",

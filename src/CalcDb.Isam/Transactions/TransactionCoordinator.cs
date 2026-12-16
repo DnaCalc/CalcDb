@@ -425,6 +425,12 @@ public sealed class ExplicitFrame
 
     internal List<FileParticipant>? BaselineScopedParticipants { get; set; }
 
+    internal Dictionary<(PageCache Cache, ulong Page), PageRole>? BaselineSideEffectRoles { get; set; }
+
+    internal HashSet<PageCache>? BaselinePendingCloseCommit { get; set; }
+
+    internal Dictionary<PageCache, TimeSpan>? BaselineLazyBursts { get; set; }
+
     internal HashSet<PageCache>? SchemaAllocatedCaches { get; private set; }
 
     internal Dictionary<PageCache, int>? SchemaCatalogAllocCounts { get; private set; }
@@ -985,6 +991,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private List<FileParticipant>? _statementScopedParticipants;
     private Dictionary<(PageCache Cache, ulong Page), PageRole>? _statementSavedSideEffectRoles;
     private HashSet<PageCache>? _statementSavedPendingCloseCommit;
+    private Dictionary<PageCache, TimeSpan>? _statementSavedLazyBursts;
     private Dictionary<(PageCache File, ulong Page, LockLifetime Lifetime), int>? _statementLocks;
     private Dictionary<AutoNumberCounter, long>? _statementInitialCounters;
     private int _unwrittenPendingCount;
@@ -2104,6 +2111,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             if (_participants.Count > 0)
             {
                 frame.BaselineScopedParticipants = [.. _participants.Values];
+                // BUG-CRB-034 (II-09 §25, W-05, R-TXN-1): snapshot depth-0 metadata alongside baseline participants
+                // so a 1->0 rollback/discard restores surviving depth-0 roles, close-commit flags, and lazy bursts.
+                frame.BaselineSideEffectRoles = _sideEffectRoles.Count > 0
+                    ? new Dictionary<(PageCache Cache, ulong Page), PageRole>(_sideEffectRoles)
+                    : null;
+                frame.BaselinePendingCloseCommit = _pendingCloseCommit.Count > 0
+                    ? [.. _pendingCloseCommit]
+                    : null;
+                frame.BaselineLazyBursts = _lazyBursts.Count > 0
+                    ? new Dictionary<PageCache, TimeSpan>(_lazyBursts)
+                    : null;
                 foreach (FileParticipant p in frame.BaselineScopedParticipants)
                 {
                     p.Overlay.BeginScope();
@@ -2149,8 +2167,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             ReleaseLocks(LockLifetime.Transaction);
             RestoreOrReleaseParticipants(top, _statementScopedParticipants);
-            _sideEffectRoles.Clear();
-            _pendingCloseCommit.Clear();
+            RestoreOrClearDepth0Metadata(top, clearLazyBurstsWhenNoBaseline: false);
         }
         NotifyRollbackObservers(top, _frames.Count);
         return new ResolutionOutcome(null, open, detail);
@@ -5022,9 +5039,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         ReleaseLocks(LockLifetime.Transaction);
         RestoreOrReleaseParticipants(top, _statementScopedParticipants);
         NotifyRollbackObservers(top, _frames.Count);
-        _sideEffectRoles.Clear();
-        _pendingCloseCommit.Clear();
-        _lazyBursts.Clear();
+        RestoreOrClearDepth0Metadata(top, clearLazyBurstsWhenNoBaseline: true);
         if (write is { } words)
         {
             return WriteRolledBackAutoNumbers(words, top.Changes.Count);
@@ -5609,8 +5624,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         ReleaseLocks(LockLifetime.Transaction);
         RestoreOrReleaseParticipants(top, _statementScopedParticipants);
-        _sideEffectRoles.Clear();
-        _pendingCloseCommit.Clear();
+        RestoreOrClearDepth0Metadata(top, clearLazyBurstsWhenNoBaseline: false);
         if (limitation is not null)
         {
             top.RestoreExplicitCounters();
@@ -6189,6 +6203,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementScopedParticipants = null;
         _statementSavedSideEffectRoles = null;
         _statementSavedPendingCloseCommit = null;
+        _statementSavedLazyBursts = null;
         _statementLocks = null;
         _statementInitialCounters = null;
         ReleaseLocks(LockLifetime.Transaction);
@@ -6264,6 +6279,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementScopedParticipants = null;
         _statementSavedSideEffectRoles = _sideEffectRoles.Count > 0 ? new Dictionary<(PageCache Cache, ulong Page), PageRole>(_sideEffectRoles) : null;
         _statementSavedPendingCloseCommit = _pendingCloseCommit.Count > 0 ? [.. _pendingCloseCommit] : null;
+        _statementSavedLazyBursts = _lazyBursts.Count > 0 ? new Dictionary<PageCache, TimeSpan>(_lazyBursts) : null;
         _statementLocks = null;
         _statementInitialCounters = null;
         if (_participants.Count > 0)
@@ -6308,6 +6324,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementScopedParticipants = null;
         _statementSavedSideEffectRoles = null;
         _statementSavedPendingCloseCommit = null;
+        _statementSavedLazyBursts = null;
         _statementLocks = null;
         _statementInitialCounters = null;
         PageCache? group2File = _statementRollbackGroup2File;
@@ -6340,7 +6357,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 // _releaseAtClose for Close to return. If Publish stopped before any native effect, release the staged
                 // Group 2 overlay and locks so PublishCloseCommit is not blocked by _participants.
                 _pendingGroup2AllocatedPages.Remove(group2File);
-                if (!_unresolved.Contains(group2File))
+                bool group2WasPreExisting = scopedParticipants is { Count: > 0 }
+                    && scopedParticipants.Exists(sp => ReferenceEquals(sp.Cache, group2File));
+                if (!_unresolved.Contains(group2File) && !group2WasPreExisting)
                 {
                     if (_participants.Remove(group2File, out FileParticipant? staged))
                     {
@@ -6383,6 +6402,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementSavedSideEffectRoles = null;
         HashSet<PageCache>? savedPendingCloseCommit = _statementSavedPendingCloseCommit;
         _statementSavedPendingCloseCommit = null;
+        Dictionary<PageCache, TimeSpan>? savedLazyBursts = _statementSavedLazyBursts;
+        _statementSavedLazyBursts = null;
         Dictionary<(PageCache File, ulong Page, LockLifetime Lifetime), int>? statementLocks = _statementLocks;
         _statementLocks = null;
         Dictionary<AutoNumberCounter, long>? initialCounters = _statementInitialCounters;
@@ -6454,6 +6475,17 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (savedPendingCloseCommit is not null)
         {
             _pendingCloseCommit.UnionWith(savedPendingCloseCommit);
+        }
+        if (scopedParticipants is { Count: > 0 })
+        {
+            _lazyBursts.Clear();
+            if (savedLazyBursts is not null)
+            {
+                foreach ((PageCache key, TimeSpan burstTime) in savedLazyBursts)
+                {
+                    _lazyBursts[key] = burstTime;
+                }
+            }
         }
 
         if (_frames.Count > 0)
@@ -7693,6 +7725,70 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         else
         {
             ReleaseParticipants();
+        }
+    }
+
+    /// <summary>
+    /// Restores snapshotted depth-0 metadata when surviving baseline or statement-scoped participants remain after a
+    /// depth 1 -> 0 rollback/discard, or clears it when no depth-0 participants remain (BUG-CRB-034, II-09 §25, W-05, R-TXN-1).
+    /// </summary>
+    private void RestoreOrClearDepth0Metadata(ExplicitFrame poppedFrame, bool clearLazyBurstsWhenNoBaseline)
+    {
+        if (poppedFrame.BaselineScopedParticipants is { Count: > 0 })
+        {
+            _sideEffectRoles.Clear();
+            if (poppedFrame.BaselineSideEffectRoles is { Count: > 0 } savedRoles)
+            {
+                foreach (((PageCache Cache, ulong Page) key, PageRole role) in savedRoles)
+                {
+                    _sideEffectRoles[key] = role;
+                }
+            }
+            _pendingCloseCommit.Clear();
+            if (poppedFrame.BaselinePendingCloseCommit is { Count: > 0 } savedClose)
+            {
+                _pendingCloseCommit.UnionWith(savedClose);
+            }
+            _lazyBursts.Clear();
+            if (poppedFrame.BaselineLazyBursts is { Count: > 0 } savedBursts)
+            {
+                foreach ((PageCache key, TimeSpan burstTime) in savedBursts)
+                {
+                    _lazyBursts[key] = burstTime;
+                }
+            }
+            return;
+        }
+        if (_statementScopedParticipants is { Count: > 0 })
+        {
+            _sideEffectRoles.Clear();
+            if (_statementSavedSideEffectRoles is { Count: > 0 } savedRoles)
+            {
+                foreach (((PageCache Cache, ulong Page) key, PageRole role) in savedRoles)
+                {
+                    _sideEffectRoles[key] = role;
+                }
+            }
+            _pendingCloseCommit.Clear();
+            if (_statementSavedPendingCloseCommit is { Count: > 0 } savedClose)
+            {
+                _pendingCloseCommit.UnionWith(savedClose);
+            }
+            _lazyBursts.Clear();
+            if (_statementSavedLazyBursts is { Count: > 0 } savedBursts)
+            {
+                foreach ((PageCache key, TimeSpan burstTime) in savedBursts)
+                {
+                    _lazyBursts[key] = burstTime;
+                }
+            }
+            return;
+        }
+        _sideEffectRoles.Clear();
+        _pendingCloseCommit.Clear();
+        if (clearLazyBurstsWhenNoBaseline)
+        {
+            _lazyBursts.Clear();
         }
     }
 

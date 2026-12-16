@@ -1092,6 +1092,8 @@ public static class ExternalInputCapture
         var validatedLinks = new List<ExternalReferenceLink>();
         var visitedTargets = new HashSet<(ExternalReferenceKind Kind, ulong Page, byte? Slot)>();
         var lvalChainNodes = new HashSet<(ulong Page, byte? Slot)>();
+        var tableDefChainPages = new HashSet<ulong>();
+        var indexTreePages = new HashSet<ulong>();
         var pending = new Queue<ExternalResourceTarget>();
         long usedOwnedBytes = 0;
         int hops = 0;
@@ -1139,6 +1141,14 @@ public static class ExternalInputCapture
                 if (initial.Kind is ExternalReferenceKind.BodyToLongValue or ExternalReferenceKind.LongValueContinuation)
                 {
                     lvalChainNodes.Add((initial.PageNumber, initial.Slot));
+                }
+                else if (initial.Kind == ExternalReferenceKind.TableDescriptor)
+                {
+                    tableDefChainPages.Add(initial.PageNumber);
+                }
+                else if (initial.Kind == ExternalReferenceKind.IndexPage)
+                {
+                    indexTreePages.Add(initial.PageNumber);
                 }
                 pending.Enqueue(initial);
             }
@@ -1224,11 +1234,29 @@ public static class ExternalInputCapture
                 {
                     foreach (ExternalResourceTarget child in discovered)
                     {
-                        if (child.Kind == ExternalReferenceKind.LongValueContinuation
+                        if (child.Kind == ExternalReferenceKind.BodyToLongValue)
+                        {
+                            lvalChainNodes.Add((child.PageNumber, child.Slot));
+                        }
+                        else if (child.Kind == ExternalReferenceKind.LongValueContinuation
                             && !lvalChainNodes.Add((child.PageNumber, child.Slot)))
                         {
                             return SettleAndFail(window, ExternalCaptureOutcomeKind.FailedBeforeEffect,
                                 $"Long-value continuation cycle detected at page {child.PageNumber} slot {child.Slot}.");
+                        }
+                        else if (child.Kind == ExternalReferenceKind.TableDescriptor
+                            && !tableDefChainPages.Add(child.PageNumber))
+                        {
+                            // BUG-CRB-018 (II-09 §21, T-LOCK-35): reject 1-hop and multi-hop TableDef continuation cycles.
+                            return SettleAndFail(window, ExternalCaptureOutcomeKind.FailedBeforeEffect,
+                                $"TableDef continuation cycle detected at page {child.PageNumber} (from page {target.PageNumber}).");
+                        }
+                        else if (child.Kind == ExternalReferenceKind.IndexPage
+                            && !indexTreePages.Add(child.PageNumber))
+                        {
+                            // BUG-CRB-018 (II-09 §21, T-LOCK-35): reject 1-hop/multi-hop Index B-tree cycles and shared-child diamonds.
+                            return SettleAndFail(window, ExternalCaptureOutcomeKind.FailedBeforeEffect,
+                                $"Index B-tree cycle or duplicate child reference detected at page {child.PageNumber} (from page {target.PageNumber}).");
                         }
                         pending.Enqueue(child);
                     }
