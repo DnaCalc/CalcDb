@@ -90,10 +90,16 @@ internal sealed class SourceHold(PageSource source) : IDisposable
 {
     private PageSource _source = source;
     private PageHold? _committed = source.IsDynamic || source.Overlay is not null ? null : new PageHold(source.Cache);
+    private PagePin? _committedPin;
+    private ulong _committedPage;
     private PagePin? _pin;
     private PrivateOverlay? _pinOverlay;
+    private long _generation = 1;
 
     public PageSource Source => _source;
+
+    /// <summary>Increments whenever the held pin is replaced or released so a borrower can detect invalidation.</summary>
+    public long Generation => _generation;
 
     /// <summary>Rebind this hold to a new page source, releasing any held pin.</summary>
     public void Rebind(PageSource source)
@@ -104,6 +110,36 @@ internal sealed class SourceHold(PageSource source) : IDisposable
             _committed = null;
             _source = source;
         }
+    }
+
+    /// <summary>
+    /// Borrow the already-pinned image of <paramref name="page"/> if this hold currently keeps its latest image pinned
+    /// (zero allocations, zero extra cache pin). The caller checks <see cref="Generation"/> before reusing the pin.
+    /// </summary>
+    public bool TryGetHeld(ulong page, out PagePin? pin, out long generation)
+    {
+        PrivateOverlay? overlay = _source.Overlay;
+        if (overlay is null)
+        {
+            if (_committedPin is { } held && _committedPage == page && held.Image == _source.Cache.CurrentImage(page))
+            {
+                pin = held;
+                generation = _generation;
+                return true;
+            }
+            pin = null;
+            generation = 0;
+            return false;
+        }
+        if (_pin is { } ovHeld && ReferenceEquals(overlay, _pinOverlay) && _source.CurrentImage(overlay, page) is { } current && ovHeld.Image == current)
+        {
+            pin = ovHeld;
+            generation = _generation;
+            return true;
+        }
+        pin = null;
+        generation = 0;
+        return false;
     }
 
     /// <summary>The page as the source shows it, pinned by this hold; or the failure, with nothing held.</summary>
@@ -117,26 +153,56 @@ internal sealed class SourceHold(PageSource source) : IDisposable
                 _pin.Dispose();
                 _pin = null;
                 _pinOverlay = null;
+                _generation++;
             }
-            return (_committed ??= new PageHold(_source.Cache)).Get(page, admission);
+            PageHold committed = _committed ??= new PageHold(_source.Cache);
+            long pinsBefore = committed.Pins;
+            PinResult res = committed.Get(page, admission);
+            if (committed.Pins != pinsBefore || !ReferenceEquals(res.Pin, _committedPin))
+            {
+                _generation++;
+                _committedPin = res.Pin;
+                _committedPage = res.Pin is not null ? page : 0;
+            }
+            return res;
         }
-        _committed?.Release();
+        if (_committedPin is not null)
+        {
+            _committed?.Release();
+            _committedPin = null;
+            _committedPage = 0;
+            _generation++;
+        }
         if (_pin is { } held && ReferenceEquals(overlay, _pinOverlay) && _source.CurrentImage(overlay, page) is { } current && held.Image == current)
         {
             return new PinResult(held, null);
         }
-        _pin?.Dispose();
-        _pin = null;
-        _pinOverlay = null;
+        if (_pin is not null)
+        {
+            _pin.Dispose();
+            _pin = null;
+            _pinOverlay = null;
+            _generation++;
+        }
         PinResult pinned = overlay.Pin(page, admission);
         _pin = pinned.Pin;
         _pinOverlay = pinned.Pin is not null ? overlay : null;
+        if (_pin is not null)
+        {
+            _generation++;
+        }
         return pinned;
     }
 
     public void Release()
     {
+        if (_committedPin is not null || _pin is not null)
+        {
+            _generation++;
+        }
         _committed?.Release();
+        _committedPin = null;
+        _committedPage = 0;
         _pin?.Dispose();
         _pin = null;
         _pinOverlay = null;

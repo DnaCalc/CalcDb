@@ -235,24 +235,57 @@ public sealed unsafe class StandInComparisonTests
     }
 
     [Fact]
-    public void The_scalar_kernels_entry_points_are_not_available_in_the_stand_ins()
+    public void Unimplemented_entry_points_and_unsupported_forms_return_not_available_in_the_stand_ins()
     {
-        // W-02/shared-scalar-services: locale-dependent VariantChangeTypeEx, GetUserDefaultLCID, and the Var* arithmetic and comparison have no stand-in yet.
-        NativeVariant a = default, b = default, r = default;
-        a.Vt = b.Vt = (ushort)VarType.I4;
+        // W-02/shared-scalar-services: locale-dependent VariantChangeTypeEx, GetUserDefaultLCID, VarFormat*,
+        // VarDateFromStr, CreateErrorInfo, and unsupported flags/ByRef/locales stay NotAvailableOnPlatform.
+        NativeVariant a = V(VarType.I4, 5), b = V(VarType.I4, 3), r = default;
         NativeVariant d = D(1.5);
         Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VariantChangeTypeEx(&r, &d, 7177, 0, (ushort)VarType.Bstr));
         Assert.Equal(0u, Stand.GetUserDefaultLCID());
-        foreach (nint f in new[] { (nint)Stand.VarAdd, (nint)Stand.VarSub, (nint)Stand.VarMul, (nint)Stand.VarDiv, (nint)Stand.VarIdiv, (nint)Stand.VarMod, (nint)Stand.VarPow })
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&a, &b, 0x0409, 0x0002)); // unsupported compare flag for BSTR/general
+        NativeVariant byRef = new() { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&a.Int64) };
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarAdd(&byRef, &b, &r));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarNeg(&byRef, &r));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarRound(&byRef, 0, &r));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&byRef, &b, 0x0409, 0));
+        byte* decBuf = stackalloc byte[16];
+        fixed (char* s = "1,5")
         {
-            Assert.Equal(OleAut.NotAvailableOnPlatform, ((delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)f)(&a, &b, &r));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDecFromStr(s, 1031, 0, decBuf));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDecFromStr(s, 0x0409, 1, decBuf));
         }
-        foreach (nint f in new[] { (nint)Stand.VarNeg, (nint)Stand.VarAbs, (nint)Stand.VarInt, (nint)Stand.VarFix })
+        nint bstr = 0;
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarBstrFromDec(decBuf, 1031, 0, &bstr));
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarBstrFromDec(decBuf, 0x0409, 1, &bstr));
+        NativeVariant bstrNul = MakeInTable(Stand, VarType.Bstr, 0, "\0");
+        NativeVariant bstrEmpty = MakeInTable(Stand, VarType.Bstr, 0, "");
+        NativeVariant bstrUmlaut = MakeInTable(Stand, VarType.Bstr, 0, "ä");
+        NativeVariant bstrA = MakeInTable(Stand, VarType.Bstr, 0, "a");
+        NativeVariant bstrComma = MakeInTable(Stand, VarType.Bstr, 0, "1,5");
+        NativeVariant decOne = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(1m));
+        try
         {
-            Assert.Equal(OleAut.NotAvailableOnPlatform, ((delegate* unmanaged<NativeVariant*, NativeVariant*, int>)f)(&a, &r));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&bstrNul, &bstrEmpty, 0x0409, 0));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&bstrEmpty, &bstrUmlaut, 1031, 0));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&bstrUmlaut, &bstrUmlaut, 1031, 0));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&bstrEmpty, &bstrA, 1031, 0));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&bstrEmpty, &bstrA, 0x0000, 0));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&bstrEmpty, &bstrA, 0x0400, 0));
+            Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarAdd(&decOne, &bstrComma, &r));
         }
-        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarRound(&a, 0, &r));
-        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarCmp(&a, &b, 7177, 0));
+        finally
+        {
+            _ = Stand.VariantClear(&bstrNul);
+            _ = Stand.VariantClear(&bstrEmpty);
+            _ = Stand.VariantClear(&bstrUmlaut);
+            _ = Stand.VariantClear(&bstrA);
+            _ = Stand.VariantClear(&bstrComma);
+        }
+        OleUDate ud = default;
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarUdateFromDate(45000.0, 1, &ud));
+        double dt = 0;
+        Assert.Equal(OleAut.NotAvailableOnPlatform, Stand.VarDateFromUdate(&ud, 1, &dt));
         Assert.Equal(VarType.Empty, (VarType)r.Vt);
     }
 
@@ -388,11 +421,1309 @@ public sealed unsafe class StandInComparisonTests
     {
         VarType.I2 or VarType.Bool => $"{v->Vt}:{*(short*)&v->Int64}",
         VarType.I4 => $"{v->Vt}:{*(int*)&v->Int64}",
+        VarType.I8 => $"{v->Vt}:{v->Int64}",
         VarType.UI1 => $"{v->Vt}:{*(byte*)&v->Int64}",
         VarType.R4 => $"{v->Vt}:{BitConverter.SingleToInt32Bits(*(float*)&v->Int64):X8}",
-        VarType.R8 => $"{v->Vt}:{v->Int64:X16}",
+        VarType.R8 or VarType.Date => $"{v->Vt}:{v->Int64:X16}",
         VarType.Currency => $"{v->Vt}:{v->Int64}",
-        VarType.Bstr => $"{v->Vt}:'{new string((char*)v->Pointer, 0, (int)t.SysStringLen(v->Pointer))}'",
+        VarType.Decimal => $"{v->Vt}:{Convert.ToHexString(new ReadOnlySpan<byte>(v, 16))}",
+        VarType.Bstr => v->Pointer == 0 ? $"{v->Vt}:null" : $"{v->Vt}:'{new string((char*)v->Pointer, 0, (int)t.SysStringLen(v->Pointer))}'",
         _ => $"{v->Vt}",
     };
+
+    private static string FullVariantImage(NativeVariant* v, OleAutTable t)
+    {
+        if ((VarType)v->Vt == VarType.Bstr)
+        {
+            string hex = v->Pointer == 0
+                ? "null"
+                : Convert.ToHexString(new ReadOnlySpan<byte>((byte*)v->Pointer - 4, 4 + (int)t.SysStringByteLen(v->Pointer) + 2));
+            NativeVariant zeroPtr = *v;
+            zeroPtr.Pointer = 0;
+            return Convert.ToHexString(new ReadOnlySpan<byte>(&zeroPtr, 24)) + " bstr=" + hex;
+        }
+        return Convert.ToHexString(new ReadOnlySpan<byte>(v, 24));
+    }
+
+    private static NativeVariant MakeInTable(OleAutTable t, VarType vt, long bits, string? text = null, DecimalValue? dec = null)
+    {
+        if (vt == VarType.Bstr)
+        {
+            if (text is null)
+            {
+                return new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = 0 };
+            }
+            byte[] bytes = MemoryMarshal.AsBytes(text.AsSpan()).ToArray();
+            byte one = 0;
+            nint b;
+            fixed (byte* p = bytes)
+            {
+                b = t.SysAllocStringByteLen(bytes.Length == 0 ? &one : p, (uint)bytes.Length);
+            }
+            return new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = b };
+        }
+        if (vt == VarType.Decimal)
+        {
+            return OwnedVariant.DecimalCell(dec!.Value);
+        }
+        return new NativeVariant { Vt = (ushort)vt, Int64 = bits };
+    }
+
+    private readonly record struct VariantSpec(string Name, VarType Vt, long Bits = 0, string? Text = null, DecimalValue? Dec = null)
+    {
+        public NativeVariant Build(OleAutTable t) => MakeInTable(t, Vt, Bits, Text, Dec);
+    }
+
+    private static VariantSpec[] MatrixOperands() =>
+    [
+        new("Empty", VarType.Empty),
+        new("Null", VarType.Null),
+        new("UI1(0)", VarType.UI1, 0),
+        new("UI1(5)", VarType.UI1, 5),
+        new("UI1(200)", VarType.UI1, 200),
+        new("I2(0)", VarType.I2, 0),
+        new("I2(-7)", VarType.I2, unchecked((ushort)-7)),
+        new("I2(30000)", VarType.I2, 30000),
+        new("I2(Min)", VarType.I2, unchecked((ushort)short.MinValue)),
+        new("I4(0)", VarType.I4, 0),
+        new("I4(-15)", VarType.I4, unchecked((uint)-15)),
+        new("I4(100000)", VarType.I4, 100000),
+        new("I4(Max)", VarType.I4, int.MaxValue),
+        new("I4(Min)", VarType.I4, unchecked((uint)int.MinValue)),
+        new("I8(0)", VarType.I8, 0),
+        new("I8(-9)", VarType.I8, -9),
+        new("I8(Max)", VarType.I8, long.MaxValue),
+        new("I8(Min)", VarType.I8, long.MinValue),
+        new("R4(0)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(0f)),
+        new("R4(2.5)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(2.5f)),
+        new("R4(-3.5)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(-3.5f)),
+        new("R4(3e38)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(3e38f)),
+        new("R8(0)", VarType.R8, BitConverter.DoubleToInt64Bits(0.0)),
+        new("R8(1.5)", VarType.R8, BitConverter.DoubleToInt64Bits(1.5)),
+        new("R8(-2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-2.5)),
+        new("CY(0)", VarType.Currency, 0),
+        new("CY(12.3456)", VarType.Currency, 123456),
+        new("CY(-2.5)", VarType.Currency, -25000),
+        new("Date(0)", VarType.Date, BitConverter.DoubleToInt64Bits(0.0)),
+        new("Date(45000.25)", VarType.Date, BitConverter.DoubleToInt64Bits(45000.25)),
+        new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)),
+        new("Bool(F)", VarType.Bool, 0),
+        new("Bool(T)", VarType.Bool, 0xFFFF),
+        new("Dec(0)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0m)),
+        new("Dec(12.50)", VarType.Decimal, Dec: DecimalValue.FromDecimal(12.50m)),
+        new("Dec(-3.25)", VarType.Decimal, Dec: DecimalValue.FromDecimal(-3.25m)),
+        new("Bstr('')", VarType.Bstr, Text: ""),
+        new("Bstr('12')", VarType.Bstr, Text: "12"),
+        new("Bstr('-3.5')", VarType.Bstr, Text: "-3.5"),
+        new("Bstr('abc')", VarType.Bstr, Text: "abc"),
+        new("Bstr(null)", VarType.Bstr, Text: null),
+    ];
+
+    private static VariantSpec[] TypeRepresentativeOperands() =>
+    [
+        new("Empty", VarType.Empty),
+        new("Null", VarType.Null),
+        new("UI1(7)", VarType.UI1, 7),
+        new("UI1(200)", VarType.UI1, 200),
+        new("I2(-5)", VarType.I2, unchecked((ushort)-5)),
+        new("I2(30000)", VarType.I2, 30000),
+        new("I4(13)", VarType.I4, 13),
+        new("I4(Max)", VarType.I4, int.MaxValue),
+        new("I8(17)", VarType.I8, 17),
+        new("I8(Max)", VarType.I8, long.MaxValue),
+        new("R4(2.5)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(2.5f)),
+        new("R4(3e38)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(3e38f)),
+        new("R8(3.5)", VarType.R8, BitConverter.DoubleToInt64Bits(3.5)),
+        new("R8(0)", VarType.R8, BitConverter.DoubleToInt64Bits(0.0)),
+        new("CY(2.5)", VarType.Currency, 25000),
+        new("Date(45000.5)", VarType.Date, BitConverter.DoubleToInt64Bits(45000.5)),
+        new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)),
+        new("Bool(T)", VarType.Bool, 0xFFFF),
+        new("Bool(F)", VarType.Bool, 0),
+        new("Dec(4.50)", VarType.Decimal, Dec: DecimalValue.FromDecimal(4.50m)),
+        new("Bstr('6')", VarType.Bstr, Text: "6"),
+        new("Bstr('abc')", VarType.Bstr, Text: "abc"),
+        new("Bstr(null)", VarType.Bstr, Text: null),
+    ];
+
+    [WindowsFact]
+    public void VarCmp_matches_oleaut32_across_all_types_and_flags()
+    {
+        OleAutTable real = Real();
+        VariantSpec[] ops = MatrixOperands();
+        int compared = 0, unavailable = 0;
+        List<string> diffs = [];
+        foreach (VariantSpec left in ops)
+        {
+            foreach (VariantSpec right in ops)
+            {
+                NativeVariant la = left.Build(real), ra = right.Build(real);
+                NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+                try
+                {
+                    int hb = Stand.VarCmp(&lb, &rb, 0x0409, 0);
+                    if (hb == OleAut.NotAvailableOnPlatform)
+                    {
+                        unavailable++;
+                        continue;
+                    }
+                    int ha = real.VarCmp(&la, &ra, 0x0409, 0);
+                    if (ha != hb)
+                    {
+                        diffs.Add($"VarCmp({left.Name}, {right.Name}, 0x0409, 0): real={OleAut.Hr(ha)} ({ha}) stand={OleAut.Hr(hb)} ({hb})");
+                    }
+                    compared++;
+                }
+                finally
+                {
+                    _ = real.VariantClear(&la);
+                    _ = real.VariantClear(&ra);
+                    _ = Stand.VariantClear(&lb);
+                    _ = Stand.VariantClear(&rb);
+                }
+            }
+        }
+
+        // BSTR flags=0 and NORM_IGNORECASE=1
+        string?[] strings = [null, "", "a", "A", "ab", "aB", "Ab", "AB", "abc", "ABC", "0", "9", "A1", "a1", "z9", "Z9", "hello", "HELLO", "hello1"];
+        foreach (uint flags in new uint[] { 0, 1 })
+        {
+            foreach (string? sa in strings)
+            {
+                foreach (string? sb in strings)
+                {
+                    NativeVariant la = MakeInTable(real, VarType.Bstr, 0, sa), ra = MakeInTable(real, VarType.Bstr, 0, sb);
+                    NativeVariant lb = MakeInTable(Stand, VarType.Bstr, 0, sa), rb = MakeInTable(Stand, VarType.Bstr, 0, sb);
+                    try
+                    {
+                        int hb = Stand.VarCmp(&lb, &rb, 0x0409, flags);
+                        if (hb == OleAut.NotAvailableOnPlatform)
+                        {
+                            unavailable++;
+                            continue;
+                        }
+                        int ha = real.VarCmp(&la, &ra, 0x0409, flags);
+                        if (ha != hb)
+                        {
+                            diffs.Add($"VarCmp(BSTR '{sa}', '{sb}', flags={flags}): real={ha} stand={hb}");
+                        }
+                        compared++;
+                    }
+                    finally
+                    {
+                        _ = real.VariantClear(&la);
+                        _ = real.VariantClear(&ra);
+                        _ = Stand.VariantClear(&lb);
+                        _ = Stand.VariantClear(&rb);
+                    }
+                }
+            }
+        }
+
+        // Precision boundaries: I8 max vs max-1, Decimal vs I8, R4 vs R8, invalid VARTYPE.
+        (VariantSpec L, VariantSpec R)[] extra =
+        [
+            (new("I8(Max)", VarType.I8, long.MaxValue), new("I8(Max-1)", VarType.I8, long.MaxValue - 1)),
+            (new("I8(Min)", VarType.I8, long.MinValue), new("I8(Min+1)", VarType.I8, long.MinValue + 1)),
+            (new("Dec(I8Max)", VarType.Decimal, Dec: DecimalValue.FromDecimal(long.MaxValue)), new("I8(Max-1)", VarType.I8, long.MaxValue - 1)),
+            (new("R4(0.1)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(0.1f)), new("R8(0.1)", VarType.R8, BitConverter.DoubleToInt64Bits(0.1))),
+            (new("R4(1.0)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1.0f)), new("R8(1e100)", VarType.R8, BitConverter.DoubleToInt64Bits(1e100))),
+            (new("R8(-1e100)", VarType.R8, BitConverter.DoubleToInt64Bits(-1e100)), new("R4(1.0)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1.0f))),
+            (new("R8(-0.0)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.0)), new("R8(+0.0)", VarType.R8, BitConverter.DoubleToInt64Bits(0.0))),
+            (new("UI1(255)", VarType.UI1, 255), new("Bool(T)", VarType.Bool, 0xFFFF)),
+            (new("Bool(T)", VarType.Bool, 0xFFFF), new("UI1(255)", VarType.UI1, 255)),
+            (new("BadVt", (VarType)0x00FF, 0), new("I4(1)", VarType.I4, 1)),
+        ];
+        foreach ((VariantSpec left, VariantSpec right) in extra)
+        {
+            NativeVariant la = left.Build(real), ra = right.Build(real);
+            NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+            try
+            {
+                int hb = Stand.VarCmp(&lb, &rb, 0x0409, 0);
+                if (hb == OleAut.NotAvailableOnPlatform)
+                {
+                    continue;
+                }
+                int ha = real.VarCmp(&la, &ra, 0x0409, 0);
+                if (ha != hb)
+                {
+                    diffs.Add($"VarCmp({left.Name}, {right.Name}): real={OleAut.Hr(ha)} ({ha}) stand={OleAut.Hr(hb)} ({hb})");
+                }
+                compared++;
+            }
+            finally
+            {
+                _ = real.VariantClear(&la);
+                _ = real.VariantClear(&ra);
+                _ = Stand.VariantClear(&lb);
+                _ = Stand.VariantClear(&rb);
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} VarCmp diffs (first 25):\n" + string.Join("\n", diffs.Take(25)));
+        Assert.True(compared >= 2000, $"compared={compared}, unavailable={unavailable}");
+    }
+
+    [WindowsFact]
+    public void Binary_arithmetic_matches_oleaut32_byte_for_byte()
+    {
+        OleAutTable real = Real();
+        VariantSpec[] ops = TypeRepresentativeOperands();
+        (string Name, nint RealFn, nint StandFn)[] fns =
+        [
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul),
+            ("VarDiv", (nint)real.VarDiv, (nint)Stand.VarDiv),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow),
+        ];
+
+        int compared = 0, unavailable = 0;
+        List<string> diffs = [];
+        foreach (var (name, realPtr, standPtr) in fns)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+            foreach (VariantSpec left in ops)
+            {
+                foreach (VariantSpec right in ops)
+                {
+                    NativeVariant la = left.Build(real), ra = right.Build(real);
+                    NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+                    NativeVariant outA = default, outB = default;
+                    try
+                    {
+                        int hb = standFn(&lb, &rb, &outB);
+                        if (hb == OleAut.NotAvailableOnPlatform)
+                        {
+                            unavailable++;
+                            continue;
+                        }
+                        int ha = realFn(&la, &ra, &outA);
+                        string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                        string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                        if (ha != hb || imgA != imgB)
+                        {
+                            diffs.Add($"{name}({left.Name}, {right.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)} | {imgA}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)} | {imgB}]");
+                        }
+                        compared++;
+                    }
+                    finally
+                    {
+                        _ = real.VariantClear(&la);
+                        _ = real.VariantClear(&ra);
+                        _ = real.VariantClear(&outA);
+                        _ = Stand.VariantClear(&lb);
+                        _ = Stand.VariantClear(&rb);
+                        _ = Stand.VariantClear(&outB);
+                    }
+                }
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} binary arithmetic diffs (first 80):\n" + string.Join("\n", diffs.Take(80)));
+        Assert.True(compared >= 3000, $"compared={compared}, unavailable={unavailable}");
+    }
+
+    [WindowsFact]
+    public void Unary_arithmetic_and_VarRound_match_oleaut32_byte_for_byte()
+    {
+        OleAutTable real = Real();
+        VariantSpec[] ops =
+        [
+            .. MatrixOperands(),
+            new("CY(Min)", VarType.Currency, long.MinValue),
+            new("CY(Max)", VarType.Currency, long.MaxValue),
+            new("CY(1.5000)", VarType.Currency, 15000),
+            new("CY(2.5000)", VarType.Currency, 25000),
+            new("CY(-1.5000)", VarType.Currency, -15000),
+            new("CY(-2.5000)", VarType.Currency, -25000),
+            new("CY(1.2345)", VarType.Currency, 12345),
+            new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5)),
+            new("R8(2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(2.5)),
+            new("R8(-0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-0.5)),
+            new("R8(-1.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-1.5)),
+            new("R8(1.2345678901234567)", VarType.R8, BitConverter.DoubleToInt64Bits(1.2345678901234567)),
+            new("Date(-0.5)", VarType.Date, BitConverter.DoubleToInt64Bits(-0.5)),
+            new("Date(1.5)", VarType.Date, BitConverter.DoubleToInt64Bits(1.5)),
+            new("Dec(-0.00)", VarType.Decimal, Dec: new DecimalValue(2, true, 0, 0)),
+            new("Dec(2.5)", VarType.Decimal, Dec: DecimalValue.FromDecimal(2.5m)),
+            new("Dec(-2.5)", VarType.Decimal, Dec: DecimalValue.FromDecimal(-2.5m)),
+            new("Dec(1.235)", VarType.Decimal, Dec: DecimalValue.FromDecimal(1.235m)),
+            new("Dec(1.245)", VarType.Decimal, Dec: DecimalValue.FromDecimal(1.245m)),
+            new("BadVt", (VarType)0x00FF, 0),
+        ];
+
+        (string Name, nint RealFn, nint StandFn)[] unary =
+        [
+            ("VarNeg", (nint)real.VarNeg, (nint)Stand.VarNeg),
+            ("VarAbs", (nint)real.VarAbs, (nint)Stand.VarAbs),
+            ("VarInt", (nint)real.VarInt, (nint)Stand.VarInt),
+            ("VarFix", (nint)real.VarFix, (nint)Stand.VarFix),
+        ];
+
+        int compared = 0;
+        List<string> diffs = [];
+        foreach (var (name, realPtr, standPtr) in unary)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, int>)standPtr;
+            foreach (VariantSpec op in ops)
+            {
+                NativeVariant a = op.Build(real), b = op.Build(Stand);
+                NativeVariant outA = default, outB = default;
+                try
+                {
+                    int hb = standFn(&b, &outB);
+                    if (hb == OleAut.NotAvailableOnPlatform)
+                    {
+                        continue;
+                    }
+                    int ha = realFn(&a, &outA);
+                    string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                    string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                    if (ha != hb || imgA != imgB)
+                    {
+                        diffs.Add($"{name}({op.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)} | {imgA}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)} | {imgB}]");
+                    }
+                    compared++;
+                }
+                finally
+                {
+                    _ = real.VariantClear(&a);
+                    _ = real.VariantClear(&outA);
+                    _ = Stand.VariantClear(&b);
+                    _ = Stand.VariantClear(&outB);
+                }
+            }
+        }
+
+        foreach (int digits in new[] { -1, 0, 1, 2, 3, 4, 15, 16, 21, 22, 23, 28 })
+        {
+            foreach (VariantSpec op in ops)
+            {
+                NativeVariant a = op.Build(real), b = op.Build(Stand);
+                NativeVariant outA = default, outB = default;
+                try
+                {
+                    int hb = Stand.VarRound(&b, digits, &outB);
+                    if (hb == OleAut.NotAvailableOnPlatform)
+                    {
+                        continue;
+                    }
+                    int ha = real.VarRound(&a, digits, &outA);
+                    string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                    string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                    if (ha != hb || imgA != imgB)
+                    {
+                        diffs.Add($"VarRound({op.Name}, {digits}): real={OleAut.Hr(ha)} [{Payload(&outA, real)} | {imgA}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)} | {imgB}]");
+                    }
+                    compared++;
+                }
+                finally
+                {
+                    _ = real.VariantClear(&a);
+                    _ = real.VariantClear(&outA);
+                    _ = Stand.VariantClear(&b);
+                    _ = Stand.VariantClear(&outB);
+                }
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} unary/round diffs (first 30):\n" + string.Join("\n", diffs.Take(30)));
+        Assert.True(compared >= 600, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void VarDecFromStr_and_VarBstrFromDec_match_oleaut32_byte_for_byte()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        string[] inputs =
+        [
+            "0", "-0", "+0", "0.0", "0.00", "-0.00", "1", "-1", "+42", "42-", "  123.450  ",
+            ".5", "5.", "-.25", "1,234,567.89", "1e5", "1.5E-3", "-2.5e+4",
+            "79228162514264337593543950335", "-79228162514264337593543950335",
+            "79228162514264337593543950336", "-79228162514264337593543950336",
+            "7922816251426433759354395033.5", "7922816251426433759354395033.6",
+            "0.0000000000000000000000000001", "0.00000000000000000000000000005",
+            "0.00000000000000000000000000015", "0.00000000000000000000000000025",
+            "", "   ", "abc", "1.2.3", "1e", "+", "-", ".",
+        ];
+
+        byte* decA = stackalloc byte[16];
+        byte* decB = stackalloc byte[16];
+        foreach (uint lcid in new uint[] { 0x0409, 0x007F })
+        {
+            foreach (string s in inputs)
+            {
+                new Span<byte>(decA, 16).Clear();
+                new Span<byte>(decB, 16).Clear();
+                fixed (char* p = s)
+                {
+                    int ha = real.VarDecFromStr(p, lcid, 0, decA);
+                    int hb = Stand.VarDecFromStr(p, lcid, 0, decB);
+                    string hexA = ha == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(decA, 16)) : "-";
+                    string hexB = hb == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(decB, 16)) : "-";
+                    if (ha != hb || hexA != hexB)
+                    {
+                        diffs.Add($"VarDecFromStr('{s}', 0x{lcid:X4}): real={OleAut.Hr(ha)} {hexA} stand={OleAut.Hr(hb)} {hexB}");
+                    }
+                    compared++;
+                }
+            }
+        }
+
+        DecimalValue[] decs =
+        [
+            new(0, false, 0, 0),
+            new(0, true, 0, 0),
+            new(2, false, 0, 0),
+            new(2, true, 0, 0),
+            new(2, false, 0, 120),
+            new(2, true, 0, 100),
+            new(1, false, 0, 5),
+            new(4, true, 0, 1),
+            DecimalValue.FromDecimal(123456.789m),
+            DecimalValue.FromDecimal(-79228162514264337593543.950335m),
+            DecimalValue.FromDecimal(decimal.MaxValue),
+            DecimalValue.FromDecimal(decimal.MinValue),
+            new(28, false, 0, 1),
+            new(29, false, 0, 1), // invalid scale
+        ];
+
+        byte* raw = stackalloc byte[16];
+        foreach (uint lcid in new uint[] { 0x0409, 0x007F })
+        {
+            foreach (DecimalValue dv in decs)
+            {
+                new Span<byte>(raw, 16).Clear();
+                raw[2] = dv.Scale;
+                raw[3] = dv.Negative ? (byte)0x80 : (byte)0;
+                *(uint*)(raw + 4) = dv.High32;
+                *(ulong*)(raw + 8) = dv.Low64;
+                nint ba = 0, bb = 0;
+                int ha = real.VarBstrFromDec(raw, lcid, 0, &ba);
+                int hb = Stand.VarBstrFromDec(raw, lcid, 0, &bb);
+                try
+                {
+                    string sa = ha == 0 && ba != 0 ? new string((char*)ba, 0, (int)real.SysStringLen(ba)) : "-";
+                    string sb = hb == 0 && bb != 0 ? new string((char*)bb, 0, (int)Stand.SysStringLen(bb)) : "-";
+                    if (ha != hb || sa != sb)
+                    {
+                        diffs.Add($"VarBstrFromDec({dv}, 0x{lcid:X4}): real={OleAut.Hr(ha)} '{sa}' stand={OleAut.Hr(hb)} '{sb}'");
+                    }
+                    compared++;
+                }
+                finally
+                {
+                    if (ba != 0)
+                    {
+                        real.SysFreeString(ba);
+                    }
+                    if (bb != 0)
+                    {
+                        Stand.SysFreeString(bb);
+                    }
+                }
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} VarDecFromStr/VarBstrFromDec diffs:\n" + string.Join("\n", diffs.Take(30)));
+        Assert.True(compared >= 90, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void VarUdateFromDate_and_VarDateFromUdate_match_oleaut32_byte_for_byte()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        double[] dates =
+        [
+            -657435.0, -657434.99999, -657434.5, -657434.0,
+            -366.5, -2.75, -1.75, -1.5, -1.25, -1.0,
+            -0.999994212962963, -0.75, -0.5, -0.25, -0.0, 0.0,
+            0.25, 0.5, 0.75, 0.9999884259259259, 0.999994212962963, 0.999999,
+            1.0, 2.0, 59.0, 60.0, 61.0, 36585.0, 45351.5,
+            2958465.0, 2958465.999988426, 2958465.999994213, 2958465.999999, 2958466.0,
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+        ];
+
+        foreach (double d in dates)
+        {
+            OleUDate ua = default, ub = default;
+            int hb = Stand.VarUdateFromDate(d, 0, &ub);
+            if (hb == OleAut.NotAvailableOnPlatform)
+            {
+                Assert.True(double.IsNaN(d));
+                continue;
+            }
+            int ha = real.VarUdateFromDate(d, 0, &ua);
+            string hexA = ha == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(&ua, sizeof(OleUDate))) : "-";
+            string hexB = hb == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(&ub, sizeof(OleUDate))) : "-";
+            if (ha != hb || hexA != hexB)
+            {
+                diffs.Add($"VarUdateFromDate({d:R}): real={OleAut.Hr(ha)} {ua.St.Year}-{ua.St.Month}-{ua.St.Day} {ua.St.Hour}:{ua.St.Minute}:{ua.St.Second}.{ua.St.Milliseconds} dow={ua.St.DayOfWeek} doy={ua.DayOfYear} [{hexA}] | stand={OleAut.Hr(hb)} {ub.St.Year}-{ub.St.Month}-{ub.St.Day} {ub.St.Hour}:{ub.St.Minute}:{ub.St.Second}.{ub.St.Milliseconds} dow={ub.St.DayOfWeek} doy={ub.DayOfYear} [{hexB}]");
+            }
+            compared++;
+        }
+
+        (ushort Y, ushort M, ushort D, ushort H, ushort Min, ushort S, ushort Ms)[] udates =
+        [
+            (100, 1, 1, 0, 0, 0, 0),
+            (100, 1, 1, 12, 0, 0, 0),
+            (1899, 12, 29, 6, 0, 0, 0),
+            (1899, 12, 29, 18, 30, 45, 0),
+            (1899, 12, 30, 0, 0, 0, 0),
+            (1899, 12, 30, 12, 0, 0, 0),
+            (1899, 12, 31, 0, 0, 0, 0),
+            (1900, 2, 28, 23, 59, 59, 0),
+            (1900, 3, 1, 0, 0, 0, 0),
+            (2000, 2, 29, 15, 45, 30, 0),
+            (2024, 2, 29, 0, 0, 0, 0),
+            (9999, 12, 31, 23, 59, 59, 0),
+            // Boundary/rollover cases:
+            (0, 1, 1, 0, 0, 0, 0),
+            (29, 1, 1, 0, 0, 0, 0),
+            (30, 1, 1, 0, 0, 0, 0),
+            (99, 1, 1, 0, 0, 0, 0),
+            (10000, 1, 1, 0, 0, 0, 0),
+            (1900, 2, 29, 0, 0, 0, 0),
+            (2024, 0, 1, 0, 0, 0, 0),
+            (2024, 13, 1, 0, 0, 0, 0),
+            (2024, 1, 0, 0, 0, 0, 0),
+            (2024, 1, 32, 0, 0, 0, 0),
+            (2024, 1, 1, 24, 0, 0, 0),
+            (2024, 1, 1, 0, 60, 0, 0),
+            (2024, 1, 1, 0, 0, 60, 0),
+            (2024, 1, 1, 12, 0, 0, 500),
+        ];
+
+        foreach (var (y, m, d, h, min, s, ms) in udates)
+        {
+            OleUDate ud = new() { St = new OleSystemTime { Year = y, Month = m, Day = d, Hour = h, Minute = min, Second = s, Milliseconds = ms } };
+            double da = 0, db = 0;
+            int hb = Stand.VarDateFromUdate(&ud, 0, &db);
+            if (hb == OleAut.NotAvailableOnPlatform)
+            {
+                Assert.True(y < 100);
+                continue;
+            }
+            int ha = real.VarDateFromUdate(&ud, 0, &da);
+            long bitsA = BitConverter.DoubleToInt64Bits(da);
+            long bitsB = BitConverter.DoubleToInt64Bits(db);
+            if (ha != hb || (ha == 0 && bitsA != bitsB))
+            {
+                diffs.Add($"VarDateFromUdate({y}-{m}-{d} {h}:{min}:{s}.{ms}): real={OleAut.Hr(ha)} {da:R} ({bitsA:X16}) stand={OleAut.Hr(hb)} {db:R} ({bitsB:X16})");
+            }
+            compared++;
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} VarUdate/VarDate diffs:\n" + string.Join("\n", diffs.Take(30)));
+        Assert.True(compared >= 55, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void Binary_and_unary_edge_cases_and_dirty_result_match_oleaut32()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        // 1. All zero / Empty, Empty / zero, and zero / zero combinations in VarDiv.
+        VariantSpec[] zeros =
+        [
+            new("Empty", VarType.Empty),
+            new("UI1(0)", VarType.UI1, 0),
+            new("I2(0)", VarType.I2, 0),
+            new("I4(0)", VarType.I4, 0),
+            new("I8(0)", VarType.I8, 0),
+            new("R4(0)", VarType.R4, 0),
+            new("R8(0)", VarType.R8, 0),
+            new("CY(0)", VarType.Currency, 0),
+            new("Date(0)", VarType.Date, 0),
+            new("Bool(F)", VarType.Bool, 0),
+            new("Dec(0)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0m)),
+            new("Bstr('0')", VarType.Bstr, Text: "0"),
+        ];
+        foreach (VariantSpec left in zeros)
+        {
+            foreach (VariantSpec right in zeros)
+            {
+                NativeVariant la = left.Build(real), ra = right.Build(real);
+                NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+                NativeVariant outA = default, outB = default;
+                try
+                {
+                    int ha = real.VarDiv(&la, &ra, &outA);
+                    int hb = Stand.VarDiv(&lb, &rb, &outB);
+                    if (ha != hb)
+                    {
+                        diffs.Add($"VarDiv({left.Name}, {right.Name}): real={OleAut.Hr(ha)} stand={OleAut.Hr(hb)}");
+                    }
+                    compared++;
+                }
+                finally
+                {
+                    _ = real.VariantClear(&la);
+                    _ = real.VariantClear(&ra);
+                    _ = real.VariantClear(&outA);
+                    _ = Stand.VariantClear(&lb);
+                    _ = Stand.VariantClear(&rb);
+                    _ = Stand.VariantClear(&outB);
+                }
+            }
+        }
+
+        // 2. Overflow promotion & boundary cases across Add/Sub/Mul/Idiv/Mod/Pow.
+        (string Op, nint RealPtr, nint StandPtr, VariantSpec L, VariantSpec R)[] cases =
+        [
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("UI1(255)", VarType.UI1, 255), new("UI1(1)", VarType.UI1, 1)),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub, new("UI1(0)", VarType.UI1, 0), new("UI1(1)", VarType.UI1, 1)),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("UI1(20)", VarType.UI1, 20), new("UI1(20)", VarType.UI1, 20)),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("UI1(200)", VarType.UI1, 200), new("UI1(200)", VarType.UI1, 200)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I2(Max)", VarType.I2, (ushort)short.MaxValue), new("I2(1)", VarType.I2, 1)),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub, new("I2(Min)", VarType.I2, unchecked((ushort)short.MinValue)), new("I2(1)", VarType.I2, 1)),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("I2(Max)", VarType.I2, (ushort)short.MaxValue), new("I2(Max)", VarType.I2, (ushort)short.MaxValue)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(Max)", VarType.I4, int.MaxValue), new("I4(1)", VarType.I4, 1)),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub, new("I4(Min)", VarType.I4, unchecked((uint)int.MinValue)), new("I4(1)", VarType.I4, 1)),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("I4(Max)", VarType.I4, int.MaxValue), new("I4(2)", VarType.I4, 2)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I8(Max)", VarType.I8, long.MaxValue), new("I8(1)", VarType.I8, 1)),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub, new("I8(Min)", VarType.I8, long.MinValue), new("I8(1)", VarType.I8, 1)),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("I8(Max)", VarType.I8, long.MaxValue), new("I8(2)", VarType.I8, 2)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("R4(Max)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(float.MaxValue)), new("R4(Max)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(float.MaxValue))),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("CY(Max)", VarType.Currency, long.MaxValue), new("CY(1)", VarType.Currency, 1)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("Dec(Max)", VarType.Decimal, Dec: DecimalValue.FromDecimal(decimal.MaxValue)), new("Dec(1)", VarType.Decimal, Dec: DecimalValue.FromDecimal(1m))),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("R8(1e308)", VarType.R8, BitConverter.DoubleToInt64Bits(1e308)), new("R8(10)", VarType.R8, BitConverter.DoubleToInt64Bits(10.0))),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("R8(2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(2.5)), new("I4(2)", VarType.I4, 2)),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("R8(3.5)", VarType.R8, BitConverter.DoubleToInt64Bits(3.5)), new("I4(2)", VarType.I4, 2)),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("R8(-2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-2.5)), new("I4(2)", VarType.I4, 2)),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("R8(-3.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-3.5)), new("I4(2)", VarType.I4, 2)),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("I2(Min)", VarType.I2, unchecked((ushort)short.MinValue)), new("I2(-1)", VarType.I2, unchecked((ushort)-1))),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("I4(Min)", VarType.I4, unchecked((uint)int.MinValue)), new("I4(-1)", VarType.I4, unchecked((uint)-1))),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("I8(Min)", VarType.I8, long.MinValue), new("I8(-1)", VarType.I8, -1)),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv, new("I4(0)", VarType.I4, 0), new("I4(0)", VarType.I4, 0)),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod, new("R8(2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(2.5)), new("I4(2)", VarType.I4, 2)),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod, new("R8(3.5)", VarType.R8, BitConverter.DoubleToInt64Bits(3.5)), new("I4(2)", VarType.I4, 2)),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod, new("I4(Min)", VarType.I4, unchecked((uint)int.MinValue)), new("I4(-1)", VarType.I4, unchecked((uint)-1))),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod, new("I8(Min)", VarType.I8, long.MinValue), new("I8(-1)", VarType.I8, -1)),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod, new("I4(0)", VarType.I4, 0), new("I4(0)", VarType.I4, 0)),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow, new("I4(0)", VarType.I4, 0), new("I4(0)", VarType.I4, 0)),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow, new("I4(0)", VarType.I4, 0), new("I4(-1)", VarType.I4, unchecked((uint)-1))),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow, new("I4(-2)", VarType.I4, unchecked((uint)-2)), new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5))),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow, new("I4(-2)", VarType.I4, unchecked((uint)-2)), new("I4(3)", VarType.I4, 3)),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow, new("I4(2)", VarType.I4, 2), new("I4(1024)", VarType.I4, 1024)),
+        ];
+        foreach (var (op, realPtr, standPtr, left, right) in cases)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+            NativeVariant la = left.Build(real), ra = right.Build(real);
+            NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+            NativeVariant outA = default, outB = default;
+            try
+            {
+                int ha = realFn(&la, &ra, &outA);
+                int hb = standFn(&lb, &rb, &outB);
+                string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                if (ha != hb || imgA != imgB)
+                {
+                    diffs.Add($"{op}({left.Name}, {right.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)} | {imgA}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)} | {imgB}]");
+                }
+                compared++;
+            }
+            finally
+            {
+                _ = real.VariantClear(&la);
+                _ = real.VariantClear(&ra);
+                _ = real.VariantClear(&outA);
+                _ = Stand.VariantClear(&lb);
+                _ = Stand.VariantClear(&rb);
+                _ = Stand.VariantClear(&outB);
+            }
+        }
+
+        // 3. Aliasing (result == left) for BSTR concat and scalar add.
+        {
+            NativeVariant la = MakeInTable(real, VarType.Bstr, 0, "ab"), ra = MakeInTable(real, VarType.Bstr, 0, "cd");
+            NativeVariant lb = MakeInTable(Stand, VarType.Bstr, 0, "ab"), rb = MakeInTable(Stand, VarType.Bstr, 0, "cd");
+            int ha = real.VarAdd(&la, &ra, &la);
+            int hb = Stand.VarAdd(&lb, &rb, &lb);
+            if (ha != hb || FullVariantImage(&la, real) != FullVariantImage(&lb, Stand))
+            {
+                diffs.Add($"VarAdd alias BSTR: real={OleAut.Hr(ha)} {FullVariantImage(&la, real)} stand={OleAut.Hr(hb)} {FullVariantImage(&lb, Stand)}");
+            }
+            _ = real.VariantClear(&la);
+            _ = real.VariantClear(&ra);
+            _ = Stand.VariantClear(&lb);
+            _ = Stand.VariantClear(&rb);
+            compared++;
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} edge-case diffs:\n" + string.Join("\n", diffs.Take(40)));
+        Assert.True(compared >= 180, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void Adversarial_edge_cases_match_oleaut32()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        // Trap 2: VarDecFromStr tricky strings + dirty output buffer.
+        byte* decA = stackalloc byte[16];
+        byte* decB = stackalloc byte[16];
+        string[] trickyDecs =
+        [
+            "100.00", "100.000", "0.00e2", "0e5", "1e-30", "1e30", "1.5e-28", "2.5e-28",
+            "123456789012345678901234567890", "1.2,3", "- 5", "(123.45)", "12345678901234567890123456789.5",
+        ];
+        foreach (string s in trickyDecs)
+        {
+            new Span<byte>(decA, 16).Fill(0xCD);
+            new Span<byte>(decB, 16).Fill(0xCD);
+            fixed (char* p = s)
+            {
+                int hb = Stand.VarDecFromStr(p, 0x0409, 0, decB);
+                if (hb == OleAut.NotAvailableOnPlatform)
+                {
+                    continue;
+                }
+                int ha = real.VarDecFromStr(p, 0x0409, 0, decA);
+                string hexA = ha == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(decA, 16)) : "-";
+                string hexB = hb == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(decB, 16)) : "-";
+                if (ha != hb || hexA != hexB)
+                {
+                    diffs.Add($"VarDecFromStr('{s}'): real={OleAut.Hr(ha)} {hexA} stand={OleAut.Hr(hb)} {hexB}");
+                }
+                compared++;
+            }
+        }
+
+        // Trap 3: VarCmp with negative dates, mixed-length/case BSTR, non-dot LCID on numbers, NORM_IGNORECASE on numbers.
+        (VariantSpec L, VariantSpec R, uint Lcid, uint Flags)[] cmpCases =
+        [
+            (new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)), new("Date(-1.5)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.5)), 0x0409, 0),
+            (new("Date(-0.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-0.25)), new("Date(0.25)", VarType.Date, BitConverter.DoubleToInt64Bits(0.25)), 0x0409, 0),
+            (new("Date(-0.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-0.25)), new("Date(0.0)", VarType.Date, BitConverter.DoubleToInt64Bits(0.0)), 0x0409, 0),
+            (new("I4(5)", VarType.I4, 5), new("I4(3)", VarType.I4, 3), 1031, 0),
+            (new("I4(5)", VarType.I4, 5), new("I4(3)", VarType.I4, 3), 7177, 0),
+            (new("I4(5)", VarType.I4, 5), new("I4(3)", VarType.I4, 3), 0x0409, 1),
+            (new("Bstr('a')", VarType.Bstr, Text: "a"), new("Bstr('ab')", VarType.Bstr, Text: "ab"), 0x0409, 0),
+            (new("Bstr('A')", VarType.Bstr, Text: "A"), new("Bstr('ab')", VarType.Bstr, Text: "ab"), 0x0409, 0),
+            (new("Bstr('Ab')", VarType.Bstr, Text: "Ab"), new("Bstr('aB')", VarType.Bstr, Text: "aB"), 0x0409, 0),
+            (new("Bstr('a1')", VarType.Bstr, Text: "a1"), new("Bstr('A2')", VarType.Bstr, Text: "A2"), 0x0409, 0),
+            (new("Bstr('A1')", VarType.Bstr, Text: "A1"), new("Bstr('a2')", VarType.Bstr, Text: "a2"), 0x0409, 0),
+            (new("Bstr('ab')", VarType.Bstr, Text: "ab"), new("Bstr('Abc')", VarType.Bstr, Text: "Abc"), 0x0409, 0),
+            (new("Bstr('Ab')", VarType.Bstr, Text: "Ab"), new("Bstr('abc')", VarType.Bstr, Text: "abc"), 0x0409, 0),
+        ];
+        foreach (var (left, right, lcid, flags) in cmpCases)
+        {
+            NativeVariant la = left.Build(real), ra = right.Build(real);
+            NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+            try
+            {
+                int hb = Stand.VarCmp(&lb, &rb, lcid, flags);
+                if (hb == OleAut.NotAvailableOnPlatform)
+                {
+                    continue;
+                }
+                int ha = real.VarCmp(&la, &ra, lcid, flags);
+                if (ha != hb)
+                {
+                    diffs.Add($"VarCmp({left.Name}, {right.Name}, 0x{lcid:X4}, {flags}): real={ha} stand={hb}");
+                }
+                compared++;
+            }
+            finally
+            {
+                _ = real.VariantClear(&la);
+                _ = real.VariantClear(&ra);
+                _ = Stand.VariantClear(&lb);
+                _ = Stand.VariantClear(&rb);
+            }
+        }
+
+        // Trap 4, 6, 7: Negative Date Add/Sub, R8/R4 non-dyadic & out-of-range + Decimal, CY fractional math.
+        (string Op, nint RealPtr, nint StandPtr, VariantSpec L, VariantSpec R)[] arithCases =
+        [
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)), new("I4(1)", VarType.I4, 1)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)), new("R8(0.5)", VarType.R8, BitConverter.DoubleToInt64Bits(0.5))),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub, new("Date(-1.25)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.25)), new("Date(-1.5)", VarType.Date, BitConverter.DoubleToInt64Bits(-1.5))),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("R8(0.1)", VarType.R8, BitConverter.DoubleToInt64Bits(0.1)), new("Dec(0.2)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.2m))),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("R4(0.1)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(0.1f)), new("Dec(0.2)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.2m))),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("R8(1e100)", VarType.R8, BitConverter.DoubleToInt64Bits(1e100)), new("Dec(0.2)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.2m))),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("CY(1.2345)", VarType.Currency, 12345), new("R8(0.123456)", VarType.R8, BitConverter.DoubleToInt64Bits(0.123456))),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul, new("CY(1.2345)", VarType.Currency, 12345), new("CY(2.3456)", VarType.Currency, 23456)),
+            ("VarDiv", (nint)real.VarDiv, (nint)Stand.VarDiv, new("CY(10.0)", VarType.Currency, 100000), new("CY(3.0)", VarType.Currency, 30000)),
+        ];
+        foreach (var (op, realPtr, standPtr, left, right) in arithCases)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+            NativeVariant la = left.Build(real), ra = right.Build(real);
+            NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+            NativeVariant outA = default, outB = default;
+            try
+            {
+                int hb = standFn(&lb, &rb, &outB);
+                if (hb == OleAut.NotAvailableOnPlatform)
+                {
+                    continue;
+                }
+                int ha = realFn(&la, &ra, &outA);
+                string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                if (ha != hb || imgA != imgB)
+                {
+                    diffs.Add($"{op}({left.Name}, {right.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+                }
+                compared++;
+            }
+            finally
+            {
+                _ = real.VariantClear(&la);
+                _ = real.VariantClear(&ra);
+                _ = real.VariantClear(&outA);
+                _ = Stand.VariantClear(&lb);
+                _ = Stand.VariantClear(&rb);
+                _ = Stand.VariantClear(&outB);
+            }
+        }
+
+        // Trap 5: Pre-populated valid result slot (holding a BSTR) passed to VarAdd (verify HRESULT and payload match).
+        {
+            NativeVariant la = V(VarType.I4, 10), ra = V(VarType.I4, 20);
+            NativeVariant outA = MakeInTable(real, VarType.Bstr, 0, "old");
+            NativeVariant outB = MakeInTable(Stand, VarType.Bstr, 0, "old");
+            int ha = real.VarAdd(&la, &ra, &outA);
+            int hb = Stand.VarAdd(&la, &ra, &outB);
+            if (ha != hb || Payload(&outA, real) != Payload(&outB, Stand))
+            {
+                diffs.Add($"VarAdd pre-populated BSTR result: real={OleAut.Hr(ha)} {Payload(&outA, real)} stand={OleAut.Hr(hb)} {Payload(&outB, Stand)}");
+            }
+            _ = real.VariantClear(&outA);
+            _ = Stand.VariantClear(&outB);
+            compared++;
+        }
+
+        // Trap 8: VarRound at 15, 16, 17, 22 digits on tricky doubles.
+        foreach (double x in new[] { 1.2345678901234567, 0.12345678901234567, 1e20, 1e-10, 1.005, 1.255 })
+        {
+            foreach (int dig in new[] { 0, 2, 15, 16, 17, 22 })
+            {
+                NativeVariant a = D(x), b = D(x), outA = default, outB = default;
+                int ha = real.VarRound(&a, dig, &outA);
+                int hb = Stand.VarRound(&b, dig, &outB);
+                string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                if (ha != hb || imgA != imgB)
+                {
+                    diffs.Add($"VarRound({x:R}, {dig}): real={OleAut.Hr(ha)} {outA.Double:R} ({outA.Int64:X16}) stand={OleAut.Hr(hb)} {outB.Double:R} ({outB.Int64:X16})");
+                }
+                compared++;
+            }
+        }
+
+        // Trap 9: VarUdateFromDate half-second boundaries & VarDateFromUdate overflow/underflow rollovers.
+        foreach (double d in new[] { 0.5 / 86400.0, 1.5 / 86400.0, 2.5 / 86400.0, -0.5 / 86400.0, -1.5 / 86400.0, -1.0 - (0.5 / 86400.0), -1.0 - (1.5 / 86400.0) })
+        {
+            OleUDate ua = default, ub = default;
+            int ha = real.VarUdateFromDate(d, 0, &ua);
+            int hb = Stand.VarUdateFromDate(d, 0, &ub);
+            string hexA = ha == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(&ua, sizeof(OleUDate))) : "-";
+            string hexB = hb == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(&ub, sizeof(OleUDate))) : "-";
+            if (ha != hb || hexA != hexB)
+            {
+                diffs.Add($"VarUdateFromDate({d:R}): real={OleAut.Hr(ha)} {ua.St.Year}-{ua.St.Month}-{ua.St.Day} {ua.St.Hour}:{ua.St.Minute}:{ua.St.Second} stand={OleAut.Hr(hb)} {ub.St.Year}-{ub.St.Month}-{ub.St.Day} {ub.St.Hour}:{ub.St.Minute}:{ub.St.Second}");
+            }
+            compared++;
+        }
+        foreach (var (y, m, d, h, min, s) in new (ushort, ushort, ushort, ushort, ushort, ushort)[]
+        {
+            (2024, 1, 1, 25, 0, 0),
+            (2024, 1, 1, 0, 125, 0),
+            (2024, 1, 1, 0, 0, 3661),
+            (2024, 1, 400, 0, 0, 0),
+            (2024, 25, 1, 0, 0, 0),
+            (9999, 12, 32, 0, 0, 0),
+            (100, 1, 0, 0, 0, 0),
+        })
+        {
+            OleUDate ud = new() { St = new OleSystemTime { Year = y, Month = m, Day = d, Hour = h, Minute = min, Second = s } };
+            double da = 0, db = 0;
+            int ha = real.VarDateFromUdate(&ud, 0, &da);
+            int hb = Stand.VarDateFromUdate(&ud, 0, &db);
+            if (ha != hb || (ha == 0 && BitConverter.DoubleToInt64Bits(da) != BitConverter.DoubleToInt64Bits(db)))
+            {
+                diffs.Add($"VarDateFromUdate({y}-{m}-{d} {h}:{min}:{s}): real={OleAut.Hr(ha)} {da:R} stand={OleAut.Hr(hb)} {db:R}");
+            }
+            compared++;
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} adversarial diffs:\n" + string.Join("\n", diffs.Take(40)));
+        Assert.True(compared >= 75, $"compared={compared}");
+    }
+
+    [WindowsFact]
+    public void Gate4_precision_signed_zero_nonfinite_and_boundary_cases_match_oleaut32()
+    {
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        // Finding 4: Signed-zero & Empty with R4(0), R4(-3.5), R8(-2.5), Bstr("-3.5") across all 7 binary ops.
+        VariantSpec[] signedOps =
+        [
+            new("Empty", VarType.Empty),
+            new("R4(0)", VarType.R4, 0),
+            new("R4(-3.5)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(-3.5f)),
+            new("R8(0)", VarType.R8, 0),
+            new("R8(-2.5)", VarType.R8, BitConverter.DoubleToInt64Bits(-2.5)),
+            new("Bstr('-3.5')", VarType.Bstr, Text: "-3.5"),
+            new("Bstr('0')", VarType.Bstr, Text: "0"),
+        ];
+        (string Name, nint RealPtr, nint StandPtr)[] binFns =
+        [
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub),
+            ("VarMul", (nint)real.VarMul, (nint)Stand.VarMul),
+            ("VarDiv", (nint)real.VarDiv, (nint)Stand.VarDiv),
+            ("VarIdiv", (nint)real.VarIdiv, (nint)Stand.VarIdiv),
+            ("VarMod", (nint)real.VarMod, (nint)Stand.VarMod),
+            ("VarPow", (nint)real.VarPow, (nint)Stand.VarPow),
+        ];
+        foreach (var (name, realPtr, standPtr) in binFns)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+            foreach (VariantSpec left in signedOps)
+            {
+                foreach (VariantSpec right in signedOps)
+                {
+                    NativeVariant la = left.Build(real), ra = right.Build(real);
+                    NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+                    NativeVariant outA = default, outB = default;
+                    try
+                    {
+                        int hb = standFn(&lb, &rb, &outB);
+                        if (hb == OleAut.NotAvailableOnPlatform)
+                        {
+                            continue;
+                        }
+                        int ha = realFn(&la, &ra, &outA);
+                        string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                        string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                        if (ha != hb || imgA != imgB)
+                        {
+                            diffs.Add($"{name}({left.Name}, {right.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+                        }
+                        compared++;
+                    }
+                    finally
+                    {
+                        _ = real.VariantClear(&la);
+                        _ = real.VariantClear(&ra);
+                        _ = real.VariantClear(&outA);
+                        _ = Stand.VariantClear(&lb);
+                        _ = Stand.VariantClear(&rb);
+                        _ = Stand.VariantClear(&outB);
+                    }
+                }
+            }
+        }
+
+        // Finding 5: Mixed-precision VarCmp & high-precision Currency + Bstr.
+        (VariantSpec L, VariantSpec R)[] mixedCmp =
+        [
+            (new("Dec(0.1)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.1m)), new("R4(0.1)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(0.1f))),
+            (new("Dec(0.1)", VarType.Decimal, Dec: DecimalValue.FromDecimal(0.1m)), new("R8(0.1)", VarType.R8, BitConverter.DoubleToInt64Bits(0.1))),
+            (new("CY(0.1)", VarType.Currency, 1000), new("R4(0.1)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(0.1f))),
+            (new("CY(0.1)", VarType.Currency, 1000), new("R8(0.1)", VarType.R8, BitConverter.DoubleToInt64Bits(0.1))),
+            (new("CY(0.1)", VarType.Currency, 1000), new("R8(0.10004)", VarType.R8, BitConverter.DoubleToInt64Bits(0.10004))),
+            (new("CY(12345678.1234)", VarType.Currency, 123456781234L), new("R4(12345678.0)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(12345678.0f))),
+            (new("CY(0.1)", VarType.Currency, 1000), new("R8(1e100)", VarType.R8, BitConverter.DoubleToInt64Bits(1e100))),
+            (new("CY(0.1)", VarType.Currency, 1000), new("R8(-1e100)", VarType.R8, BitConverter.DoubleToInt64Bits(-1e100))),
+            (new("I8(2^53+1)", VarType.I8, 9007199254740993L), new("R8(2^53)", VarType.R8, BitConverter.DoubleToInt64Bits(9007199254740992.0))),
+            (new("CY(Max)", VarType.Currency, long.MaxValue), new("R8(922337203685477.5807)", VarType.R8, BitConverter.DoubleToInt64Bits(922337203685477.5807))),
+        ];
+        foreach ((VariantSpec left, VariantSpec right) in mixedCmp)
+        {
+            NativeVariant la = left.Build(real), ra = right.Build(real);
+            NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+            try
+            {
+                int hb = Stand.VarCmp(&lb, &rb, 0x0409, 0);
+                if (hb != OleAut.NotAvailableOnPlatform)
+                {
+                    int ha = real.VarCmp(&la, &ra, 0x0409, 0);
+                    if (ha != hb)
+                    {
+                        diffs.Add($"VarCmp({left.Name}, {right.Name}): real={ha} stand={hb}");
+                    }
+                    compared++;
+                }
+            }
+            finally
+            {
+                _ = real.VariantClear(&la);
+                _ = real.VariantClear(&ra);
+                _ = Stand.VariantClear(&lb);
+                _ = Stand.VariantClear(&rb);
+            }
+        }
+
+        // Finding 5 & 7: High-precision CY+Bstr, Dec+Bstr, Date bounds, Bstr alpha/overflow/underflow.
+        (string Op, nint RealPtr, nint StandPtr, VariantSpec L, VariantSpec R)[] extraBin =
+        [
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("CY(0)", VarType.Currency, 0), new("Bstr('123456789012345.6789')", VarType.Bstr, Text: "123456789012345.6789")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("Dec(1)", VarType.Decimal, Dec: DecimalValue.FromDecimal(1m)), new("Bstr('-3.5')", VarType.Bstr, Text: "-3.5")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("Date(2958465.0)", VarType.Date, BitConverter.DoubleToInt64Bits(2958465.0)), new("I4(1)", VarType.I4, 1)),
+            ("VarSub", (nint)real.VarSub, (nint)Stand.VarSub, new("Date(-657434.0)", VarType.Date, BitConverter.DoubleToInt64Bits(-657434.0)), new("I4(1)", VarType.I4, 1)),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(1)", VarType.I4, 1), new("Bstr('True')", VarType.Bstr, Text: "True")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(1)", VarType.I4, 1), new("Bstr('False')", VarType.Bstr, Text: "False")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(1)", VarType.I4, 1), new("Bstr('NaN')", VarType.Bstr, Text: "NaN")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(1)", VarType.I4, 1), new("Bstr('Infinity')", VarType.Bstr, Text: "Infinity")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(1)", VarType.I4, 1), new("Bstr('1e400')", VarType.Bstr, Text: "1e400")),
+            ("VarAdd", (nint)real.VarAdd, (nint)Stand.VarAdd, new("I4(1)", VarType.I4, 1), new("Bstr('1e-400')", VarType.Bstr, Text: "1e-400")),
+        ];
+        foreach (var (op, realPtr, standPtr, left, right) in extraBin)
+        {
+            var realFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)realPtr;
+            var standFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, NativeVariant*, int>)standPtr;
+            NativeVariant la = left.Build(real), ra = right.Build(real);
+            NativeVariant lb = left.Build(Stand), rb = right.Build(Stand);
+            NativeVariant outA = default, outB = default;
+            try
+            {
+                int hb = standFn(&lb, &rb, &outB);
+                if (hb != OleAut.NotAvailableOnPlatform)
+                {
+                    int ha = realFn(&la, &ra, &outA);
+                    string imgA = ha == OleAut.S_OK ? FullVariantImage(&outA, real) : "-";
+                    string imgB = hb == OleAut.S_OK ? FullVariantImage(&outB, Stand) : "-";
+                    if (ha != hb || imgA != imgB)
+                    {
+                        diffs.Add($"{op}({left.Name}, {right.Name}): real={OleAut.Hr(ha)} [{Payload(&outA, real)}] stand={OleAut.Hr(hb)} [{Payload(&outB, Stand)}]");
+                    }
+                    compared++;
+                }
+            }
+            finally
+            {
+                _ = real.VariantClear(&la);
+                _ = real.VariantClear(&ra);
+                _ = real.VariantClear(&outA);
+                _ = Stand.VariantClear(&lb);
+                _ = Stand.VariantClear(&rb);
+                _ = Stand.VariantClear(&outB);
+            }
+        }
+
+        // Finding 6: Non-finite (NaN, +Inf, -Inf) across VarCmp, binary, unary, and VarRound.
+        VariantSpec[] nonFinite =
+        [
+            new("R4(NaN)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(float.NaN)),
+            new("R4(+Inf)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(float.PositiveInfinity)),
+            new("R4(-Inf)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(float.NegativeInfinity)),
+            new("R8(NaN)", VarType.R8, BitConverter.DoubleToInt64Bits(double.NaN)),
+            new("R8(+Inf)", VarType.R8, BitConverter.DoubleToInt64Bits(double.PositiveInfinity)),
+            new("R8(-Inf)", VarType.R8, BitConverter.DoubleToInt64Bits(double.NegativeInfinity)),
+        ];
+        VariantSpec one = new("I4(1)", VarType.I4, 1);
+        foreach (VariantSpec nf in nonFinite)
+        {
+            // VarCmp vs I4(1), itself, and Bstr("a")
+            foreach (VariantSpec other in new[] { one, nf, new VariantSpec("Bstr('a')", VarType.Bstr, Text: "a") })
+            {
+                NativeVariant la = nf.Build(real), ra = other.Build(real);
+                NativeVariant lb = nf.Build(Stand), rb = other.Build(Stand);
+                try
+                {
+                    int hb = Stand.VarCmp(&lb, &rb, 0x0409, 0);
+                    if (hb != OleAut.NotAvailableOnPlatform)
+                    {
+                        int ha = real.VarCmp(&la, &ra, 0x0409, 0);
+                        if (ha != hb)
+                        {
+                            diffs.Add($"VarCmp({nf.Name}, {other.Name}): real={OleAut.Hr(ha)} ({ha}) stand={OleAut.Hr(hb)} ({hb})");
+                        }
+                        compared++;
+                    }
+                }
+                finally
+                {
+                    _ = real.VariantClear(&la);
+                    _ = real.VariantClear(&ra);
+                    _ = Stand.VariantClear(&lb);
+                    _ = Stand.VariantClear(&rb);
+                }
+            }
+            // Unary ops + VarRound
+            foreach (var (uName, rPtr, sPtr) in new (string, nint, nint)[]
+            {
+                ("VarNeg", (nint)real.VarNeg, (nint)Stand.VarNeg),
+                ("VarAbs", (nint)real.VarAbs, (nint)Stand.VarAbs),
+                ("VarInt", (nint)real.VarInt, (nint)Stand.VarInt),
+                ("VarFix", (nint)real.VarFix, (nint)Stand.VarFix),
+            })
+            {
+                var rFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, int>)rPtr;
+                var sFn = (delegate* unmanaged<NativeVariant*, NativeVariant*, int>)sPtr;
+                NativeVariant a = nf.Build(real), b = nf.Build(Stand), outA = default, outB = default;
+                int hb = sFn(&b, &outB);
+                if (hb != OleAut.NotAvailableOnPlatform)
+                {
+                    int ha = rFn(&a, &outA);
+                    string imgA = ha == 0 ? FullVariantImage(&outA, real) : "-";
+                    string imgB = hb == 0 ? FullVariantImage(&outB, Stand) : "-";
+                    if (ha != hb || imgA != imgB)
+                    {
+                        diffs.Add($"{uName}({nf.Name}): real={OleAut.Hr(ha)} {Payload(&outA, real)} stand={OleAut.Hr(hb)} {Payload(&outB, Stand)}");
+                    }
+                    compared++;
+                }
+            }
+            {
+                NativeVariant a = nf.Build(real), b = nf.Build(Stand), outA = default, outB = default;
+                int hb = Stand.VarRound(&b, 2, &outB);
+                if (hb != OleAut.NotAvailableOnPlatform)
+                {
+                    int ha = real.VarRound(&a, 2, &outA);
+                    string imgA = ha == 0 ? FullVariantImage(&outA, real) : "-";
+                    string imgB = hb == 0 ? FullVariantImage(&outB, Stand) : "-";
+                    if (ha != hb || imgA != imgB)
+                    {
+                        diffs.Add($"VarRound({nf.Name}, 2): real={OleAut.Hr(ha)} {Payload(&outA, real)} stand={OleAut.Hr(hb)} {Payload(&outB, Stand)}");
+                    }
+                    compared++;
+                }
+            }
+        }
+
+        // Finding 7: VarNeg(Date(Max)), VarRound(R4, 16), VarRound(1e300, 10), VarRound(..., 29).
+        {
+            NativeVariant dtMax = new() { Vt = (ushort)VarType.Date, Double = 2958465.0 };
+            NativeVariant outA = default, outB = default;
+            int ha = real.VarNeg(&dtMax, &outA);
+            int hb = Stand.VarNeg(&dtMax, &outB);
+            if (ha != hb || (ha == 0 && FullVariantImage(&outA, real) != FullVariantImage(&outB, Stand)))
+            {
+                diffs.Add($"VarNeg(Date(2958465)): real={OleAut.Hr(ha)} {Payload(&outA, real)} stand={OleAut.Hr(hb)} {Payload(&outB, Stand)}");
+            }
+            compared++;
+        }
+        foreach ((VariantSpec spec, int dig) in new (VariantSpec, int)[]
+        {
+            (new("R4(1.234567)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1.234567f)), 16),
+            (new("R4(1e-18)", VarType.R4, (uint)BitConverter.SingleToInt32Bits(1e-18f)), 16),
+            (new("R8(1e300)", VarType.R8, BitConverter.DoubleToInt64Bits(1e300)), 10),
+            (new("Dec(1.5)", VarType.Decimal, Dec: DecimalValue.FromDecimal(1.5m)), 29),
+            (new("CY(1.5)", VarType.Currency, 15000), 29),
+            (new("I4(5)", VarType.I4, 5), 29),
+            (new("I8(5)", VarType.I8, 5), 29),
+        })
+        {
+            NativeVariant a = spec.Build(real), b = spec.Build(Stand), outA = default, outB = default;
+            int hb = Stand.VarRound(&b, dig, &outB);
+            if (hb != OleAut.NotAvailableOnPlatform)
+            {
+                int ha = real.VarRound(&a, dig, &outA);
+                string imgA = ha == 0 ? FullVariantImage(&outA, real) : "-";
+                string imgB = hb == 0 ? FullVariantImage(&outB, Stand) : "-";
+                if (ha != hb || imgA != imgB)
+                {
+                    diffs.Add($"VarRound({spec.Name}, {dig}): real={OleAut.Hr(ha)} {Payload(&outA, real)} stand={OleAut.Hr(hb)} {Payload(&outB, Stand)}");
+                }
+                compared++;
+            }
+        }
+
+        // Finding 7: VarDecFromStr carry-and-divide at max96, trailing/double commas, underflow forms.
+        byte* dA = stackalloc byte[16];
+        byte* dB = stackalloc byte[16];
+        foreach (string s in new[]
+        {
+            "7922816251426433759354395033.55",
+            "7922816251426433759354395033.54",
+            "1,", "1,,2", "-1e-30",
+            "0.000000000000000000000000000001",
+            "0.00000000000000000000000000006",
+            "0.000000000000000000000000000051",
+        })
+        {
+            new Span<byte>(dA, 16).Clear();
+            new Span<byte>(dB, 16).Clear();
+            fixed (char* p = s)
+            {
+                int hb = Stand.VarDecFromStr(p, 0x0409, 0, dB);
+                if (hb != OleAut.NotAvailableOnPlatform)
+                {
+                    int ha = real.VarDecFromStr(p, 0x0409, 0, dA);
+                    string hexA = ha == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(dA, 16)) : "-";
+                    string hexB = hb == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(dB, 16)) : "-";
+                    if (ha != hb || hexA != hexB)
+                    {
+                        diffs.Add($"VarDecFromStr('{s}'): real={OleAut.Hr(ha)} {hexA} stand={OleAut.Hr(hb)} {hexB}");
+                    }
+                    compared++;
+                }
+            }
+        }
+
+        // Finding 1: Verify 0x0000 / 0x0400 on VarDecFromStr & VarBstrFromDec for locale-invariant integer decimals.
+        foreach (uint lcid in new uint[] { 0x0000, 0x0400 })
+        {
+            new Span<byte>(dA, 16).Clear();
+            new Span<byte>(dB, 16).Clear();
+            fixed (char* p = "-123456")
+            {
+                int ha = real.VarDecFromStr(p, lcid, 0, dA);
+                int hb = Stand.VarDecFromStr(p, lcid, 0, dB);
+                string hexA = ha == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(dA, 16)) : "-";
+                string hexB = hb == 0 ? Convert.ToHexString(new ReadOnlySpan<byte>(dB, 16)) : "-";
+                if (ha != hb || hexA != hexB)
+                {
+                    diffs.Add($"VarDecFromStr('-123456', 0x{lcid:X4}): real={OleAut.Hr(ha)} {hexA} stand={OleAut.Hr(hb)} {hexB}");
+                }
+                compared++;
+            }
+            nint ba = 0, bb = 0;
+            int hba = real.VarBstrFromDec(dA, lcid, 0, &ba);
+            int hbb = Stand.VarBstrFromDec(dB, lcid, 0, &bb);
+            try
+            {
+                string sa = hba == 0 && ba != 0 ? new string((char*)ba, 0, (int)real.SysStringLen(ba)) : "-";
+                string sb = hbb == 0 && bb != 0 ? new string((char*)bb, 0, (int)Stand.SysStringLen(bb)) : "-";
+                if (hba != hbb || sa != sb)
+                {
+                    diffs.Add($"VarBstrFromDec(-123456, 0x{lcid:X4}): real={OleAut.Hr(hba)} '{sa}' stand={OleAut.Hr(hbb)} '{sb}'");
+                }
+                compared++;
+            }
+            finally
+            {
+                if (ba != 0)
+                {
+                    real.SysFreeString(ba);
+                }
+                if (bb != 0)
+                {
+                    Stand.SysFreeString(bb);
+                }
+            }
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} Gate4 diffs (first 40):\n" + string.Join("\n", diffs.Take(40)));
+        Assert.True(compared >= 350, $"compared={compared}");
+    }
 }
