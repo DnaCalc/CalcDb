@@ -972,6 +972,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly HashSet<PageCache> _reservedExtent = [];
     private readonly HashSet<PageCache> _reusableExtentSession = [];
     private readonly Dictionary<PageCache, List<uint>> _sessionReservedExtent = [];
+    private Func<PageCache, int>? _activeBatchConsumedReserved;
     private readonly HashSet<PageCache> _rollbackExtentPending = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingGroup2AllocatedPages = [];
     private readonly HashSet<PageCache> _closeCommitRequired = [];
@@ -1609,7 +1610,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return [];
         }
-        int alreadyConsumed = PendingConsumedReservedCount(cache);
+        int alreadyConsumed = PendingConsumedReservedCount(cache) + (_activeBatchConsumedReserved?.Invoke(cache) ?? 0);
         if (alreadyConsumed >= pages.Count)
         {
             return [];
@@ -6674,6 +6675,29 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return new AcceptOutcome(false, refused);
         }
         List<AcceptedRowChange>? accepted = null;
+        int CountInBatchConsumedReserved(PageCache file)
+        {
+            int count = 0;
+            if (op.DeferredSingle?.Physical is { } dp && ReferenceEquals(dp.File, file))
+            {
+                count += dp.ConsumedReservedPages.Count;
+            }
+            if (op.PromotedSingle?.Physical is { } pp && ReferenceEquals(pp.File, file))
+            {
+                count += pp.ConsumedReservedPages.Count;
+            }
+            if (accepted is not null)
+            {
+                for (int ai = 0; ai < accepted.Count; ai++)
+                {
+                    if (accepted[ai].Physical is { } ap && ReferenceEquals(ap.File, file))
+                    {
+                        count += ap.ConsumedReservedPages.Count;
+                    }
+                }
+            }
+            return count;
+        }
         AcceptOutcome ApplyOne(AcceptedRowChange change)
         {
             if (op.DeferredFailure is { } priorFailure)
@@ -6710,28 +6734,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         MutationOpen.Publication,
                         physical.File.HasOtherRollbackExtentOwner(Locker) ? OtherWorkspaceRollbackExtentDetail : PendingRollbackExtentWriteDetail);
                 }
-                int priorInBatch = 0;
-                if (physical.ConsumedReservedPages.Count > 0)
-                {
-                    if (op.DeferredSingle?.Physical is { } dp && ReferenceEquals(dp.File, physical.File))
-                    {
-                        priorInBatch += dp.ConsumedReservedPages.Count;
-                    }
-                    if (op.PromotedSingle?.Physical is { } pp && ReferenceEquals(pp.File, physical.File))
-                    {
-                        priorInBatch += pp.ConsumedReservedPages.Count;
-                    }
-                    if (accepted is not null)
-                    {
-                        for (int ai = 0; ai < accepted.Count; ai++)
-                        {
-                            if (accepted[ai].Physical is { } ap && ReferenceEquals(ap.File, physical.File))
-                            {
-                                priorInBatch += ap.ConsumedReservedPages.Count;
-                            }
-                        }
-                    }
-                }
+                int priorInBatch = physical.ConsumedReservedPages.Count > 0
+                    ? CountInBatchConsumedReserved(physical.File)
+                    : 0;
                 bool exhaustsPriorBlock = physical.ConsumedReservedPages.Count > 0
                     && ExhaustsSessionReservedExtent(physical.File, physical.ConsumedReservedPages, priorInBatch);
                 if (AllocatesGlobalMapPage(physical)
@@ -6819,6 +6824,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
 
         AcceptOutcome result;
+        Func<PageCache, int>? prevBatchConsumed = _activeBatchConsumedReserved;
+        _activeBatchConsumedReserved = CountInBatchConsumedReserved;
         try
         {
             result = run(ApplyOne);
@@ -6827,6 +6834,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             op.Abandon();
             throw;
+        }
+        finally
+        {
+            _activeBatchConsumedReserved = prevBatchConsumed;
         }
         if (op.DeferredFailure is { } failedDeferred)
         {
