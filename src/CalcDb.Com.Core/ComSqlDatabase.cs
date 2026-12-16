@@ -48,6 +48,8 @@ public interface ISqlSessionHost
 
     TextSortOrder? SortOrder => null;
 
+    string? HostDatabasePath => null;
+
     ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null)
     {
         error = LinkedTargetError.None;
@@ -118,6 +120,8 @@ public sealed class LinkedTargetSession : IDisposable
             detail = $"Could not find file '{fullPath}'.";
             return null;
         }
+        // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb, evidence/r-def-cat-txn/link-xproc-attach-exclusive-source:
+        // refuse opening a linked target file held exclusively in-process (DAO exclusive or ADO Mode=12) rather than bypassing exclusion.
         if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
             && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: true, out _, out _, out _, out _))
         {
@@ -158,6 +162,8 @@ public sealed class LinkedTargetSession : IDisposable
                 detail = $"linked database '{fullPath}' catalog cannot be read ({catFail})";
                 return null;
             }
+            // Re-check exclusive conflict under coordinator after opening in case a concurrent exclusive open completed mid-read
+            // (evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb, evidence/r-def-cat-txn/link-xproc-attach-exclusive-source).
             if (FileSessionPool.FindCoordinator(fullPath) is { } racedCoord
                 && racedCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: true, out _, out _, out _, out _))
             {
@@ -338,7 +344,31 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                 }
                 return null;
             }
-            string fullPath = Path.GetFullPath(linkedEntry.Database);
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(linkedEntry.Database);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                var errInfo = (LinkedTargetError.FileNotFound, linkedEntry.Database, (string?)ex.Message);
+                _linkedErrors[name] = errInfo;
+                _lastLinkedError = errInfo;
+                _tables[name] = null;
+                return null;
+            }
+            if (host.HostDatabasePath is { } hostPath
+                && string.Equals(fullPath, hostPath, StringComparison.OrdinalIgnoreCase))
+            {
+                CatalogEntry? selfEntry = LocalTable(linkedEntry.ForeignName);
+                if (selfEntry is not null && host.Definition(selfEntry, out _) is { } selfDef)
+                {
+                    _tables[name] = selfDef;
+                    return selfDef;
+                }
+                _tables[name] = null;
+                return null;
+            }
             if (!_linkedTargets.TryGetValue(fullPath, out LinkedTargetSession? target))
             {
                 target = LinkedTargetSession.Open(fullPath, out LinkedTargetError openErr, out string? openDetail);

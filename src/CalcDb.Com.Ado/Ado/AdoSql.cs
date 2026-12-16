@@ -17,6 +17,19 @@ internal readonly record struct MappedProviderError(Failure ComFailure, AdoError
 /// </summary>
 internal static class AdoSqlErrors
 {
+    public static bool TryLinkedTargetExclusiveConflict(AdoOpenSession session, SqlFailure failure, out Failure? refusal)
+    {
+        if (failure.Number == 3078 && session.Sql.LastLinkedError is { Error: LinkedTargetError.FileInUse } linked)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.LinkedTargetExclusiveConflict",
+                $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded");
+            return true;
+        }
+        refusal = null;
+        return false;
+    }
+
     /// <summary>Division by zero during row fetch on a server cursor (r-q2-expr-sql/demand-ado-events-failing-row #28[1].3).</summary>
     public static MappedProviderError DivisionByZeroOnRowset() => Make(
         AdoObject.HResultFail,

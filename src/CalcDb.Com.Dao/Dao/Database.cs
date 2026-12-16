@@ -2560,6 +2560,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = $"linked database '{fullPath}' was not found";
             return null;
         }
+        // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb (calls 166, 170),
+        // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source: do not attach onto a linked target held
+        // exclusively by another in-process engine/binding (DAO exclusive=True or ADO Mode=12).
         if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
             && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: ReadOnly, out _, out _, out _, out _))
         {
@@ -2644,6 +2647,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             },
             exclusive: false,
             encryptedFile: encryptedFile);
+        // Atomic conflict check + registration under coordinator._gate
+        // (evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb, evidence/r-def-cat-txn/link-xproc-attach-exclusive-source).
         if (!createdSession.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out _, out _, out _, out _))
         {
             createdSession.DisposeAll();
@@ -2713,7 +2718,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 LinkedTargetError.UnrecognizedFormat => Fail(3343, $"Unrecognized database format '{fullPath}'."),
                 LinkedTargetError.FileNotFound => Fail(3024, DaoErrors.FileNotFound(fullPath)),
-                LinkedTargetError.FileInUse => Fail(3045, DaoErrors.FileAlreadyInUse(fullPath)),
+                LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.LinkedTargetExclusiveConflict",
+                    $"OpenRecordset on linked table '{linkedEntry.Name}' while target '{fullPath}' is held exclusively in-process is not recorded")),
                 _ => CallResult.Fail(Failure.NotImplemented("OpenRecordset of linked table: " + openFail)),
             };
         }
@@ -2886,6 +2893,111 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return null;
     }
 
+    private bool TryInspectLinkedTarget(
+        string fullPath,
+        string? password,
+        string sourceTableName,
+        bool needDefinition,
+        out CatalogEntry? entry,
+        out TableDefinition? definition,
+        out PropertyBlob? blob,
+        out bool targetIsAce,
+        out LinkedTargetError error,
+        out bool invalidPassword,
+        out string? detail)
+    {
+        if (string.Equals(fullPath, Name, StringComparison.OrdinalIgnoreCase))
+        {
+            entry = null;
+            definition = null;
+            blob = null;
+            targetIsAce = Profile.IsAce;
+            error = LinkedTargetError.None;
+            invalidPassword = false;
+            detail = null;
+            if (!VerifyPooledSessionPassword(_session, password))
+            {
+                invalidPassword = true;
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' could not be authenticated";
+                return false;
+            }
+            entry = Catalog.LocalTables(Format).FirstOrDefault(e =>
+                string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
+            if (entry is null)
+            {
+                error = LinkedTargetError.ObjectNotFound;
+                detail = $"target table '{sourceTableName}' not found";
+                return false;
+            }
+            if (needDefinition)
+            {
+                definition = Definition(entry, out detail);
+                if (definition is null)
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    return false;
+                }
+                blob = Blob(entry, out _);
+            }
+            return true;
+        }
+        if (FileSessionPool.Find(fullPath, Engine.Binding.Identity) is { } pooled && !pooled.Session.Closed)
+        {
+            ComDatabaseSession s = pooled.Session;
+            entry = null;
+            definition = null;
+            blob = null;
+            targetIsAce = s.Profile.IsAce;
+            error = LinkedTargetError.None;
+            invalidPassword = false;
+            detail = null;
+            if (!VerifyPooledSessionPassword(s, password))
+            {
+                invalidPassword = true;
+                error = LinkedTargetError.ReadFailure;
+                detail = $"linked database '{fullPath}' could not be authenticated";
+                return false;
+            }
+            if (pooled.Admit(new FileBinding(false, ReadOnly, _workspace.UserName), s.Profile.Format == FileFormat.Jet4) == InProcessRefusal.FileInUse)
+            {
+                error = LinkedTargetError.FileInUse;
+                detail = DaoErrors.FileAlreadyInUse(fullPath);
+                return false;
+            }
+            entry = s.Catalog.LocalTables(s.Format).FirstOrDefault(e =>
+                string.Equals(e.Name, sourceTableName, StringComparison.OrdinalIgnoreCase));
+            if (entry is null)
+            {
+                error = LinkedTargetError.ObjectNotFound;
+                detail = $"target table '{sourceTableName}' not found";
+                return false;
+            }
+            if (needDefinition)
+            {
+                definition = s.Definition(entry, out detail);
+                if (definition is null)
+                {
+                    error = LinkedTargetError.ReadFailure;
+                    return false;
+                }
+                blob = s.Blob(entry, out _);
+            }
+            return true;
+        }
+        return TryInspectLinkedTargetFile(
+            fullPath,
+            password,
+            sourceTableName,
+            out entry,
+            out definition,
+            out blob,
+            out targetIsAce,
+            out error,
+            out invalidPassword,
+            out detail);
+    }
+
     private static bool TryInspectLinkedTargetFile(
         string fullPath,
         string? password,
@@ -2912,6 +3024,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             detail = $"Could not find file '{fullPath}'.";
             return false;
         }
+        // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb, vis-dao-ado-admit-mdb,
+        // evidence/r-def-cat-txn/link-xproc-attach-exclusive-source: do not inspect a linked target held exclusively
+        // by another in-process engine/binding (DAO exclusive=True or ADO Mode=12).
         if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
             && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: true, out _, out _, out _, out _))
         {
@@ -3032,7 +3147,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
         }
         string sourceTable = tableDef.Entry.ForeignName ?? "";
-        if (!TryInspectLinkedTargetFile(fullPath, password, sourceTable, out _, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _, out LinkedTargetError err, out bool invalidPassword, out string? openFail))
+        if (!TryInspectLinkedTarget(fullPath, password, sourceTable, needDefinition: true, out _, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _, out LinkedTargetError err, out bool invalidPassword, out string? openFail))
         {
             if (invalidPassword)
             {
@@ -3044,7 +3159,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
                 LinkedTargetError.UnrecognizedFormat => CallResult.Fail(Failure.Dao(3343, "DAO.TableDef", $"Unrecognized database format '{fullPath}'.")),
                 LinkedTargetError.ObjectNotFound => CallResult.Fail(Failure.Dao(3011, "DAO.TableDef", DaoErrors.ObjectNotFound(sourceTable))),
-                LinkedTargetError.FileInUse => CallResult.Fail(Failure.Dao(3045, "DAO.TableDef", DaoErrors.FileAlreadyInUse(fullPath))),
+                LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.LinkedTargetExclusiveConflict",
+                    $"TableDef.RefreshLink on linked table '{tableDef.Name}' while target '{fullPath}' is held exclusively in-process is not recorded")),
                 _ => CallResult.Fail(Failure.NotImplemented("RefreshLink target: " + openFail)),
             };
         }
@@ -3183,7 +3300,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
         }
-        if (!TryInspectLinkedTargetFile(fullPath, password, draft.SourceTableName, out CatalogEntry? targetEntry, out _, out _, out bool targetIsAce, out LinkedTargetError err, out bool invalidPassword, out string? openFail) || targetEntry is null)
+        if (!TryInspectLinkedTarget(fullPath, password, draft.SourceTableName, needDefinition: false, out CatalogEntry? targetEntry, out _, out _, out bool targetIsAce, out LinkedTargetError err, out bool invalidPassword, out string? openFail) || targetEntry is null)
         {
             if (invalidPassword)
             {
@@ -3207,7 +3324,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 LinkedTargetError.FileNotFound => CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(fullPath))),
                 // f814d88706.a1 call 44: missing source table fails 3011 from DAO.TableDefs without IErrorInfo.
                 LinkedTargetError.ObjectNotFound => tableDefs.Fail(3011, DaoErrors.ObjectNotFound(draft.SourceTableName)),
-                LinkedTargetError.FileInUse => CallResult.Fail(Failure.Dao(3045, "DAO.TableDef", DaoErrors.FileAlreadyInUse(fullPath))),
+                LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.LinkedTargetExclusiveConflict",
+                    $"TableDefs.Append of linked table '{draft.Name}' while target '{fullPath}' is held exclusively in-process is not recorded")),
                 _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Append linked target: " + openFail)),
             };
         }

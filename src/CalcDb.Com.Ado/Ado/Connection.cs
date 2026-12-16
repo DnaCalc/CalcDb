@@ -389,6 +389,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
 
     public string FullPath { get; }
 
+    public string? HostDatabasePath => FullPath;
+
     public int EffectiveMode { get; }
 
     public int EngineType { get; }
@@ -4214,6 +4216,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         ActionOutcome outcome;
         const double SyncLockWaitMs = 2150.0;
         long waitStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        session.Sql.ClearLastLinkedError();
         if (!allowAdoConnectionExecute && (commandParameters is not null || !ReferenceEquals(effectiveSql, sql)))
         {
             using BoundAction? plan = BoundAction.Prepare(effectiveSql, session.Sql, out SqlFailure? prepFail);
@@ -4297,6 +4300,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         if (outcome.Failure is { } sqlFailure)
         {
+            if (AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, sqlFailure, out Failure? linkedRefusal))
+            {
+                return CallResult.Fail(linkedRefusal!);
+            }
             if (allowAdoConnectionExecute
                 && session.Profile.Format != FileFormat.Jet4
                 && session.Transactions.Depth == 0

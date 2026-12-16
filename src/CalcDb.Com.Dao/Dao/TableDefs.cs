@@ -1473,17 +1473,33 @@ internal sealed unsafe class IndexObject : DaoObject
             {
                 ColumnDescriptor[] columns = [.. physical.Columns.Select(ic => table.Columns.First(c => c.PhysicalNumber == ic.PhysicalNumber))];
                 var preserved = new Dictionary<int, DaoObject>();
-                foreach ((string name, DaoObject wrapper) in _fields.SnapshotHeld())
+                IReadOnlyList<(string Name, DaoObject Wrapper)> snap = _fields.SnapshotHeld();
+                List<(int SnapIndex, DefinitionFieldObject Field)>? remaining = null;
+                for (int s = 0; s < snap.Count; s++)
                 {
-                    if (wrapper is DefinitionFieldObject f)
+                    if (snap[s].Wrapper is not DefinitionFieldObject f)
                     {
-                        int newOrd = Array.FindIndex(columns, c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
-                        if (newOrd < 0)
-                        {
-                            int oldPhys = f.Column.PhysicalNumber;
-                            newOrd = Array.FindIndex(columns, c => c.PhysicalNumber == oldPhys);
-                        }
-                        if (newOrd >= 0)
+                        continue;
+                    }
+                    int newOrd = Array.FindIndex(columns, c => string.Equals(c.Name, snap[s].Name, StringComparison.OrdinalIgnoreCase));
+                    if (newOrd >= 0 && !preserved.ContainsKey(newOrd))
+                    {
+                        f.UpdateIndexColumn(columns[newOrd], physical.Columns[newOrd], newOrd);
+                        f.InvalidateProperties();
+                        preserved[newOrd] = f;
+                    }
+                    else
+                    {
+                        (remaining ??= []).Add((s, f));
+                    }
+                }
+                if (remaining is not null)
+                {
+                    foreach ((int _, DefinitionFieldObject f) in remaining)
+                    {
+                        int oldPhys = f.Column.PhysicalNumber;
+                        int newOrd = Array.FindIndex(columns, c => c.PhysicalNumber == oldPhys);
+                        if (newOrd >= 0 && !preserved.ContainsKey(newOrd))
                         {
                             f.UpdateIndexColumn(columns[newOrd], physical.Columns[newOrd], newOrd);
                             f.InvalidateProperties();

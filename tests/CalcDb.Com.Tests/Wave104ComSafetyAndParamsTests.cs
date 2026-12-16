@@ -391,17 +391,43 @@ public sealed unsafe class Wave104ComSafetyAndParamsTests : ComManagedTestBase
         Ok(Method(freshTables, "Append", okTbl));
         Ok(Method(cnFresh, "Close"));
 
-        // 4b. When target.accdb is held exclusively by ADO Mode=12, DAO AcquireLinkedSession (both SQL and OpenRecordset("LK")) fails 3045!
+        // 4b. When target.accdb is held exclusively by ADO Mode=12, unrecorded DAO/ADO linked-target FileInUse routes refuse cleanly with NotModelled.LinkedTargetExclusiveConflict.
         AdoConnectionObject exclTargetCn = OpenAceConnection(targetPath, mode: 12);
         DBEngineObject engHost = CreateDaoEngine(fresh: true);
         DatabaseObject hostOpen = OpenDaoPath(hostPath, exclusive: false, readOnly: false, engine: engHost);
 
         Failure sqlConflict = Fail(Method(hostOpen, "OpenRecordset", "SELECT ID, V FROM LK", DbOpenSnapshot));
-        Assert.Equal(3045, sqlConflict.Number);
-        Assert.Equal($"Could not use '{targetPath}'; file already in use.", sqlConflict.Description);
+        Assert.Equal(FailureKind.NotModelled, sqlConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", sqlConflict.Description, StringComparison.Ordinal);
 
         Failure linkedRsConflict = Fail(Method(hostOpen, "OpenRecordset", "LK", DbOpenSnapshot));
-        Assert.Equal(3045, linkedRsConflict.Number);
+        Assert.Equal(FailureKind.NotModelled, linkedRsConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", linkedRsConflict.Description, StringComparison.Ordinal);
+
+        // TableDefs.Append and TableDef.RefreshLink against an ADO Mode=12 exclusive target also refuse NotModelled.LinkedTargetExclusiveConflict.
+        DispatchObject hostTdfs = Recover<DispatchObject>(Ok(Get(hostOpen, "TableDefs")));
+        NewTableDefObject blockedAppend = Recover<NewTableDefObject>(Ok(Method(hostOpen, "CreateTableDef", "LK_Blocked")));
+        Ok(Put(blockedAppend, "Connect", $";DATABASE={targetPath}"));
+        Ok(Put(blockedAppend, "SourceTableName", "Src"));
+        Failure appendConflict = Fail(Method(hostTdfs, "Append", blockedAppend));
+        Assert.Equal(FailureKind.NotModelled, appendConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", appendConflict.Description, StringComparison.Ordinal);
+
+        DispatchObject lkTd = Recover<DispatchObject>(Ok(Get(hostTdfs, "Item", "LK")));
+        Failure refreshConflict = Fail(Method(lkTd, "RefreshLink"));
+        Assert.Equal(FailureKind.NotModelled, refreshConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", refreshConflict.Description, StringComparison.Ordinal);
+
+        // ADO SQL (Recordset.Open & Connection.Execute) over a linked table whose target is exclusively held also refuses NotModelled.LinkedTargetExclusiveConflict instead of 3078.
+        AdoConnectionObject adoHost = OpenAceConnection(hostPath, mode: 3);
+        CalcDb.Com.Ado.RecordsetObject adoRs = CreateAdoRecordset();
+        Failure adoSelectConflict = Fail(Method(adoRs, "Open", "SELECT ID, V FROM LK", adoHost, 0, 1, 1));
+        Assert.Equal(FailureKind.NotModelled, adoSelectConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", adoSelectConflict.Description, StringComparison.Ordinal);
+
+        Failure adoExecConflict = Fail(Method(adoHost, "Execute", "SELECT ID, V FROM LK"));
+        Assert.Equal(FailureKind.NotModelled, adoExecConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", adoExecConflict.Description, StringComparison.Ordinal);
 
         // LinkedTargetSession.Open also refuses with LinkedTargetError.FileInUse while ADO Mode=12 holds target.accdb!
         LinkedTargetSession? directTarget = LinkedTargetSession.Open(targetPath, out LinkedTargetError targetErr, out _);
@@ -410,25 +436,60 @@ public sealed unsafe class Wave104ComSafetyAndParamsTests : ComManagedTestBase
 
         Ok(Method(exclTargetCn, "Close"));
 
-        // Once exclusive holder closes, LinkedTargetSession.Open and DAO linked reads succeed.
+        // Once exclusive holder closes, LinkedTargetSession.Open, DAO, and ADO linked reads succeed (transient FileInUse was not cached).
         using LinkedTargetSession? directOk = LinkedTargetSession.Open(targetPath, out LinkedTargetError okErr, out _);
         Assert.NotNull(directOk);
         Assert.Equal(LinkedTargetError.None, okErr);
 
-        // When target.accdb is held exclusively by a DIFFERENT DBEngine binding, hostOpen refuses 3045 too!
+        CalcDb.Com.Ado.RecordsetObject adoRsAfter = CreateAdoRecordset();
+        Ok(Method(adoRsAfter, "Open", "SELECT ID, V FROM LK", adoHost, 0, 1, 1));
+        Assert.Equal("hello", TextValue(Ok(Get(Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(adoRsAfter, "Fields"))), "Item", "V"))), "Value"))));
+        Ok(Method(adoRsAfter, "Close"));
+        Ok(Method(adoHost, "Close"));
+
+        // When target.accdb is held exclusively by a DIFFERENT DBEngine binding, hostOpen refuses NotModelled.LinkedTargetExclusiveConflict too!
         DBEngineObject engTarget = CreateDaoEngine(fresh: true);
         DatabaseObject targetExclDao = OpenDaoPath(targetPath, exclusive: true, readOnly: false, engine: engTarget);
         Failure crossEngineConflict = Fail(Method(hostOpen, "OpenRecordset", "SELECT ID, V FROM LK", DbOpenSnapshot));
-        Assert.Equal(3045, crossEngineConflict.Number);
+        Assert.Equal(FailureKind.NotModelled, crossEngineConflict.Kind);
+        Assert.StartsWith("NotModelled.LinkedTargetExclusiveConflict:", crossEngineConflict.Description, StringComparison.Ordinal);
         Ok(Method(targetExclDao, "Close"));
 
-        // When target.accdb is held exclusively by the SAME DBEngine binding, linked reads share the pooled session and succeed!
+        // When target.accdb is held exclusively by the SAME DBEngine binding, TableDefs.Append, RefreshLink, and linked reads all succeed!
         DatabaseObject targetSameEngExcl = OpenDaoPath(targetPath, exclusive: true, readOnly: false, engine: engHost);
+        NewTableDefObject sameEngLink = Recover<NewTableDefObject>(Ok(Method(hostOpen, "CreateTableDef", "LK_SameEng")));
+        Ok(Put(sameEngLink, "Connect", $";DATABASE={targetPath}"));
+        Ok(Put(sameEngLink, "SourceTableName", "Src"));
+        Ok(Method(hostTdfs, "Append", sameEngLink));
+        Ok(Method(lkTd, "RefreshLink"));
+
         DispatchObject rsLinkedOk = Recover<DispatchObject>(Ok(Method(hostOpen, "OpenRecordset", "SELECT ID, V FROM LK", DbOpenSnapshot)));
         Assert.Equal("hello", TextValue(Ok(Get(Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(rsLinkedOk, "Fields"))), "Item", "V"))), "Value"))));
         Ok(Method(rsLinkedOk, "Close"));
         Ok(Method(targetSameEngExcl, "Close"));
+
+        // Self-linked TableDefs.Append + RefreshLink + DAO/ADO SELECT under an exclusive open also succeed!
+        DatabaseObject selfExcl = OpenDaoPath(targetPath, exclusive: true, readOnly: false, engine: engHost);
+        DispatchObject selfTdfs = Recover<DispatchObject>(Ok(Get(selfExcl, "TableDefs")));
+        NewTableDefObject selfLink = Recover<NewTableDefObject>(Ok(Method(selfExcl, "CreateTableDef", "LK_Self")));
+        Ok(Put(selfLink, "Connect", $";DATABASE={targetPath}"));
+        Ok(Put(selfLink, "SourceTableName", "Src"));
+        Ok(Method(selfTdfs, "Append", selfLink));
+        DispatchObject selfLinkTd = Recover<DispatchObject>(Ok(Get(selfTdfs, "Item", "LK_Self")));
+        Ok(Method(selfLinkTd, "RefreshLink"));
+        DispatchObject selfLinkRs = Recover<DispatchObject>(Ok(Method(selfExcl, "OpenRecordset", "SELECT ID, V FROM LK_Self", DbOpenSnapshot)));
+        Assert.Equal("hello", TextValue(Ok(Get(Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(selfLinkRs, "Fields"))), "Item", "V"))), "Value"))));
+        Ok(Method(selfLinkRs, "Close"));
+        Ok(Method(selfExcl, "Close"));
         Ok(Method(hostOpen, "Close"));
+
+        // ADO self-linked query (hostPath == linkedEntry.Database) resolves via host session without LinkedTargetSession.Open!
+        AdoConnectionObject adoSelf = OpenAceConnection(targetPath, mode: 12);
+        CalcDb.Com.Ado.RecordsetObject adoSelfRs = CreateAdoRecordset();
+        Ok(Method(adoSelfRs, "Open", "SELECT ID, V FROM LK_Self", adoSelf, 0, 1, 1));
+        Assert.Equal("hello", TextValue(Ok(Get(Recover<DispatchObject>(Ok(Get(Recover<DispatchObject>(Ok(Get(adoSelfRs, "Fields"))), "Item", "V"))), "Value"))));
+        Ok(Method(adoSelfRs, "Close"));
+        Ok(Method(adoSelf, "Close"));
     }
 
     [Fact]

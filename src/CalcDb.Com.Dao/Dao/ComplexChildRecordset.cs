@@ -1051,11 +1051,11 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
+        DiscardEdit();
         if (!EnsureEditFrame(out CallResult initFail))
         {
             return initFail;
         }
-        DiscardEdit();
         RowSlot slot = _rows[_pos];
         RowId current = slot.RowId!.Value;
         if (_cursor!.SetBookmark(TableBookmark.Encode(current)) is { } bmFail)
