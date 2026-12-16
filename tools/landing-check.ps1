@@ -493,7 +493,28 @@ try {
         if ($probeFolders.Count -gt 0) {
             $probeFolderSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$probeFolders, [StringComparer]::Ordinal)
             $folderAlt = ($probeFolders | ForEach-Object { [regex]::Escape($_) }) -join '|'
-            $citeRx = [regex]::new("(?<![A-Za-z0-9_.-])($folderAlt)/([A-Za-z0-9][A-Za-z0-9_.*-]*)", [System.Text.RegularExpressions.RegexOptions]::Compiled)
+            $braceAtom = '\{[A-Za-z0-9_.-]*(?:,[A-Za-z0-9_.-]*)+\}'
+            $citeRx = [regex]::new("(?<![A-Za-z0-9_.-])($folderAlt)/((?:[A-Za-z0-9]|$braceAtom)(?:[A-Za-z0-9_.*-]|$braceAtom)*)", [System.Text.RegularExpressions.RegexOptions]::Compiled)
+            $braceGroupRx = [regex]::new($braceAtom, [System.Text.RegularExpressions.RegexOptions]::Compiled)
+            function Expand-BraceCitation([string] $Pattern) {
+                $results = [System.Collections.Generic.List[string]]::new()
+                $queue = [System.Collections.Generic.Queue[string]]::new()
+                $queue.Enqueue($Pattern)
+                while ($queue.Count -gt 0 -and $results.Count -lt 64) {
+                    $cur = $queue.Dequeue()
+                    $bm = $braceGroupRx.Match($cur)
+                    if (-not $bm.Success) {
+                        $results.Add($cur)
+                        continue
+                    }
+                    $prefix = $cur.Substring(0, $bm.Index)
+                    $suffix = $cur.Substring($bm.Index + $bm.Length)
+                    foreach ($alt in $bm.Value.Substring(1, $bm.Value.Length - 2).Split(',')) {
+                        $queue.Enqueue($prefix + $alt + $suffix)
+                    }
+                }
+                return $results
+            }
             $binaryExts = [System.Collections.Generic.HashSet[string]]::new([string[]]@('.gz', '.accdb', '.mdb', '.dll', '.exe', '.png', '.jpg', '.pdf', '.zip', '.bin'), [StringComparer]::OrdinalIgnoreCase)
             $citeFiles = [System.Collections.Generic.List[string]]::new()
             foreach ($rel in ($changed | Where-Object { $_ -notlike 'evidence/*' })) {
@@ -518,22 +539,24 @@ try {
                         # Unwrap comment or prose citations broken across lines at a hyphen.
                         if ($rawQ.EndsWith('-') -and ($m.Index + $m.Length) -eq $line.TrimEnd().Length -and ($i + 1) -lt $lines.Count) {
                             $next = $lines[$i + 1] -replace '^\s*(?:///|//|\*|#)?\s*', ''
-                            if ($next -match '^([A-Za-z0-9][A-Za-z0-9_.*-]*)') { $rawQ += $Matches[1] }
+                            if ($next -match "^((?:[A-Za-z0-9]|$braceAtom)(?:[A-Za-z0-9_.*-]|$braceAtom)*)") { $rawQ += $Matches[1] }
                         }
-                        $q = ($rawQ -replace '\.question\.json$', '').TrimEnd('.')
-                        if (-not $q -or $probeFolderSet.Contains($q)) { continue }
-                        # Shorthand folder pairs in prose (e.g. r-cat-1/1b, r-sort-3/3b where r-cat-1b / r-sort-3b exists).
-                        if ($probeFolderSet.Contains(($folder -replace '[^-]+$', $q))) { continue }
-                        $checkedCitations++
-                        $exists = if ($q.Contains('*')) {
-                            [bool](Get-ChildItem (Join-Path $work "probes\$folder") -Filter "$q.question.json" -File -ErrorAction SilentlyContinue | Select-Object -First 1) -or
-                            [bool](Get-ChildItem (Join-Path $work "evidence\$folder") -Filter $q -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)
-                        } else {
-                            (Test-Path (Join-Path $work "probes\$folder\$q.question.json") -PathType Leaf) -or
-                            (Test-Path (Join-Path $work "evidence\$folder\$q") -PathType Container) -or
-                            (Test-Path (Join-Path $work "evidence\$folder\$q.json") -PathType Leaf)
+                        foreach ($expanded in (Expand-BraceCitation $rawQ)) {
+                            $q = ($expanded -replace '\.question\.json$', '').TrimEnd('.')
+                            if (-not $q -or $probeFolderSet.Contains($q)) { continue }
+                            # Shorthand folder pairs in prose (e.g. r-cat-1/1b, r-sort-3/3b where r-cat-1b / r-sort-3b exists).
+                            if ($probeFolderSet.Contains(($folder -replace '[^-]+$', $q))) { continue }
+                            $checkedCitations++
+                            $exists = if ($q.Contains('*')) {
+                                [bool](Get-ChildItem (Join-Path $work "probes\$folder") -Filter "$q.question.json" -File -ErrorAction SilentlyContinue | Select-Object -First 1) -or
+                                [bool](Get-ChildItem (Join-Path $work "evidence\$folder") -Filter $q -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)
+                            } else {
+                                (Test-Path (Join-Path $work "probes\$folder\$q.question.json") -PathType Leaf) -or
+                                (Test-Path (Join-Path $work "evidence\$folder\$q") -PathType Container) -or
+                                (Test-Path (Join-Path $work "evidence\$folder\$q.json") -PathType Leaf)
+                            }
+                            if (-not $exists) { $missingCitations.Add("${rel}:$($i + 1): $folder/$q") }
                         }
-                        if (-not $exists) { $missingCitations.Add("${rel}:$($i + 1): $folder/$q") }
                     }
                 }
             }
