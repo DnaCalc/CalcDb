@@ -794,7 +794,7 @@ internal static unsafe class AdoFieldValues
                     $"ADO Field.ActualSize on '{desc.Name}' with {shape.Length}-dimensional byte SAFEARRAY is not recorded");
                 return false;
             }
-            actualSize = shape[0].Count;
+            actualSize = shape[0].Count < 0 ? 0 : shape[0].Count;
             return true;
         }
         actualSize = desc.AdoType switch

@@ -280,7 +280,7 @@ public sealed unsafe class Wave108DaoAdoLifecycleSafetyTests : ComManagedTestBas
         Assert.Equal(0, Marshal.Release(tdfPropsPtr));
         Marshal.Release(tdfsPtr);
 
-        // QueryDef Properties lifetime across QueryDef final release.
+        // QueryDef Properties & Parameters lifetime across QueryDef final release (no UAF or COM resurrection).
         (DispatchObject qdfs, nint qdfsPtr) = TakeUnowned<DispatchObject>(Get(db, "QueryDefs"));
         (QueryDefObject qd, nint qdPtr) = TakeUnowned<QueryDefObject>(Get(qdfs, "Item", "Q1"));
         (DispatchObject qdProps, nint qdPropsPtr) = TakeUnowned<DispatchObject>(Get(qd, "Properties"));
@@ -291,6 +291,15 @@ public sealed unsafe class Wave108DaoAdoLifecycleSafetyTests : ComManagedTestBas
         AssertDao3420(Get(qdNameProp, "Value"));
         Assert.Equal(0, Marshal.Release(qdNamePropPtr));
         Assert.Equal(0, Marshal.Release(qdPropsPtr));
+
+        // Parameterized QueryDef final release while Parameters collection is held (without holding any Parameter).
+        (QueryDefObject paramQd, nint paramQdPtr) = TakeUnowned<QueryDefObject>(Method(db, "CreateQueryDef", "", "PARAMETERS p1 Long; SELECT ID FROM T WHERE ID = p1"));
+        (DispatchObject paramQdsPrms, nint paramQdsPrmsPtr) = TakeUnowned<DispatchObject>(Get(paramQd, "Parameters"));
+        Assert.Equal(1, IntValue(Ok(Get(paramQdsPrms, "Count"))));
+        Assert.Equal(0, Marshal.Release(paramQdPtr));
+        AssertDao3420(Get(paramQdsPrms, "Count"));
+        AssertDao3420(Get(paramQdsPrms, "Item", 0));
+        Assert.Equal(0, Marshal.Release(paramQdsPrmsPtr));
         Marshal.Release(qdfsPtr);
 
         // Final-release db WITHOUT calling Close() while dbProps, dbNameProp, and rsets are held!
@@ -474,6 +483,19 @@ public sealed unsafe class Wave108DaoAdoLifecycleSafetyTests : ComManagedTestBas
         Ok(PutRef(manualCmd, "ActiveConnection", cnA2));
         Assert.Equal(1, IntValue(Ok(Get(manualPrs, "Count"))));
         Assert.Same(manualP, Recover<AdoParameterObject>(Ok(Get(manualPrs, "Item", 0))));
+
+        // Part B2: Scalar Parameters bound via Execute(ra, scalar) must not leak across ActiveConnection switch.
+        AdoCommandObject scalarCmd = CreateAdoCommand();
+        Ok(PutRef(scalarCmd, "ActiveConnection", cnA));
+        Ok(Put(scalarCmd, "CommandText", "SELECT ID, V FROM T WHERE ID = ?"));
+        Ok(Put(scalarCmd, "CommandType", 1));
+        AdoRecordsetObject rsScalar1 = Recover<AdoRecordsetObject>(Ok(Method(scalarCmd, "Execute", Missing(), 1)));
+        Assert.False(BoolValue(Ok(Get(rsScalar1, "EOF"))));
+        Ok(Method(rsScalar1, "Close"));
+        Ok(PutRef(scalarCmd, "ActiveConnection", cnA2));
+        // Switching ActiveConnection must clear _lastScalarParam so Execute() with omitted Parameters fails missing-param, not rebinding cnA's scalar 1.
+        Failure missingAfterSwitch = Fail(Method(scalarCmd, "Execute"));
+        Assert.Equal(FailureKind.Ado, missingAfterSwitch.Kind);
 
         // Part C: Final-releasing CommandObject detaches held ParametersObject cleanly (0x800A0D5C, no UAF).
         nint cmdPtr;

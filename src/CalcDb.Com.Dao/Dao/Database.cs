@@ -4917,8 +4917,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _sessionTableDefFields?.Clear();
         // r-fix-cat-txn/link-relink-bad-targets-own-link call 23: TableDefs.Refresh clears session linked-Connect overrides so re-fetched TableDefs read canonical catalog Connect.
         _linkedSessionConnects?.Clear();
+        HashSet<TableDefObject>? visited = null;
         foreach (TableDefObject t in _heldTableDefs.ToArray())
         {
+            (visited ??= new HashSet<TableDefObject>(ReferenceEqualityComparer.Instance)).Add(t);
             if (DroppedByPeer(t.Entry) || t.LocallyDropped)
             {
                 t.InvalidateDropped();
@@ -4930,7 +4932,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         foreach ((_, DaoObject wrapper) in held)
         {
-            if (wrapper is TableDefObject t)
+            if (wrapper is TableDefObject t && (visited is null || visited.Add(t)))
             {
                 if (DroppedByPeer(t.Entry) || t.LocallyDropped)
                 {

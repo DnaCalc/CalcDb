@@ -787,7 +787,14 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         }
         finally
         {
-            ReleaseResources();
+            try
+            {
+                ReleaseResources();
+            }
+            catch
+            {
+                // Never propagate file-close I/O faults across [UnmanagedCallersOnly] IUnknown::Release.
+            }
         }
     }
 

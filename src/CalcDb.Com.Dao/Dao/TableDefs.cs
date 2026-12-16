@@ -531,6 +531,7 @@ internal sealed unsafe class TableDefObject : DaoObject
     private string? _pendingConnect;
     private List<string>? _sessionFieldOrder;
     private bool _relistFieldsFromCache;
+    private bool _suppressReloadOnRelist;
     private DefinitionCollection? _fields;
     private DefinitionCollection? _indexes;
     private PropertiesObject? _properties;
@@ -681,7 +682,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 _sessionConnect = null;
                 _pendingConnect = null;
                 _fields?.Relist();
-                RefreshHeldFieldsFromDefinition();
+                RefreshHeldFieldsFromDefinition(clearValidationOverride: true);
                 _indexes?.Relist();
             }
             else
@@ -693,9 +694,17 @@ internal sealed unsafe class TableDefObject : DaoObject
                 LoadLinkedOrLocalMetadata();
                 _properties?.Release();
                 _properties = null;
-                _fields?.Relist();
-                RefreshHeldFieldsFromDefinition();
-                _indexes?.Relist();
+                _suppressReloadOnRelist = true;
+                try
+                {
+                    _fields?.Relist();
+                    RefreshHeldFieldsFromDefinition(clearValidationOverride: true);
+                    _indexes?.Relist();
+                }
+                finally
+                {
+                    _suppressReloadOnRelist = false;
+                }
             }
         }
         else if (!IsLinked)
@@ -998,7 +1007,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         }
     }
 
-    internal void RefreshHeldFieldsFromDefinition()
+    internal void RefreshHeldFieldsFromDefinition(bool clearValidationOverride = false)
     {
         if (_fields is null || Definition is not { } d)
         {
@@ -1022,6 +1031,10 @@ internal sealed unsafe class TableDefObject : DaoObject
                 if (match is not null)
                 {
                     field.UpdateColumn(match);
+                    if (clearValidationOverride)
+                    {
+                        field.ResetValidationRuleOverride();
+                    }
                     field.InvalidateProperties();
                 }
                 else
@@ -1045,7 +1058,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), null);
         }
-        if (reload)
+        if (reload && !_suppressReloadOnRelist)
         {
             Refresh();
         }
@@ -1163,7 +1176,10 @@ internal sealed unsafe class TableDefObject : DaoObject
         if (reload)
         {
             _owner.Database.InvalidateIndexDistinctCounts(_entry.Id);
-            Refresh();
+            if (!_suppressReloadOnRelist)
+            {
+                Refresh();
+            }
         }
         if (Definition is not { } d)
         {
@@ -1731,6 +1747,8 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     /// (<c>r-cat-1b/rename-field-in-validation-expr</c> #17, <c>r-q55-cat-pct/rename-col-val-bytes</c> #14 vs #45).
     /// </summary>
     internal void ClearRenamedValidationRule() => _validationRuleOverride = "";
+
+    internal void ResetValidationRuleOverride() => _validationRuleOverride = null;
 
     /// <param name="table">The TableDef of a TableDef field; null for an index field or a ComplexType sub-field, whose further members are not yet built.</param>
     public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal, bool isComplexSubField = false, PropertyBlob? cachedBlob = null) : base(Decl, Vtable, owner.Engine, "DAO.Field")

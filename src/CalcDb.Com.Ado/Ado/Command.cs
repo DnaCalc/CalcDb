@@ -187,6 +187,8 @@ internal sealed unsafe class CommandObject : AdoObject
             return;
         }
         _activeConnection?.OpenSession?.UnregisterCommand(this);
+        _lastScalarParam?.Dispose();
+        _lastScalarParam = null;
         _properties?.Invalidate();
         _properties?.Release();
         _properties = null;

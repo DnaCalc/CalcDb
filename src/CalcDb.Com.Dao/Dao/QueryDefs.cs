@@ -195,7 +195,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     internal DatabaseObject Database => _database;
 
-    public override bool Invalid => _deleted || Database.Closed;
+    public override bool Invalid => IsFinalReleased || _deleted || Database.Closed;
 
     protected override OperationTable Table => Operations;
 
@@ -1300,13 +1300,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     /// <summary>The bound statement's parameters (a select's or an action's), or null when neither bound.</summary>
     private IReadOnlyList<Sql.QueryParameter>? BoundParameters => _plan?.Parameters ?? _action?.Parameters;
-
-    /// <summary>Parameter <paramref name="index"/> of the bound statement.</summary>
-    public Sql.QueryParameter Parameter(int index)
-    {
-        Plan();
-        return BoundParameters![index];
-    }
 
     /// <summary>The value assigned to parameter <paramref name="index"/>, or false if <paramref name="index"/> is out of range (DAO-QUERY: an untouched Parameter reads Empty).</summary>
     public bool TryGetParameterValue(int index, out NativeVariant? value)
