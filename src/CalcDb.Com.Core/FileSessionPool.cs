@@ -93,39 +93,28 @@ public sealed class InProcessFileCoordinator
     {
         lock (_gate)
         {
-            format = _format;
-            foreach (SessionRegistration existing in _sessions.Values)
+            return HasExclusiveConflictCore(kind, exclusive, readOnly, out holderKind, out holderExclusive, out holderReadOnly, out format);
+        }
+    }
+
+    public bool TryAttachSession(
+        ComDatabaseSession session,
+        EngineKind kind,
+        bool exclusive,
+        bool readOnly,
+        out EngineKind holderKind,
+        out bool holderExclusive,
+        out bool holderReadOnly,
+        out FileFormat? format)
+    {
+        lock (_gate)
+        {
+            if (HasExclusiveConflictCore(kind, exclusive, readOnly, out holderKind, out holderExclusive, out holderReadOnly, out format))
             {
-                if (existing.Exclusive)
-                {
-                    if (existing.ReadOnly && readOnly)
-                    {
-                        continue; // R-LOCK-2 RO-PAIR: exclusive read-only coexists with read-only
-                    }
-                    holderKind = existing.Kind;
-                    holderExclusive = true;
-                    holderReadOnly = existing.ReadOnly;
-                    return true;
-                }
+                return false;
             }
-            if (exclusive)
-            {
-                foreach (SessionRegistration existing in _sessions.Values)
-                {
-                    if (readOnly && existing.ReadOnly)
-                    {
-                        continue; // R-LOCK-2 RO-PAIR
-                    }
-                    holderKind = existing.Kind;
-                    holderExclusive = existing.Exclusive;
-                    holderReadOnly = existing.ReadOnly;
-                    return true;
-                }
-            }
-            holderKind = default;
-            holderExclusive = false;
-            holderReadOnly = false;
-            return false;
+            RegisterSessionCore(session, kind, exclusive, readOnly);
+            return true;
         }
     }
 
@@ -133,15 +122,65 @@ public sealed class InProcessFileCoordinator
     {
         lock (_gate)
         {
-            _sessions[session] = new SessionRegistration(kind, exclusive, readOnly);
-            _format ??= session.Profile.Format;
-            _sessionVersions[session] = _diskVersion;
-            _sessionPendingPages[session] = [];
-            _sessionExternallyDroppedTables[session] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (session.PageCount > _diskExtentPages)
+            RegisterSessionCore(session, kind, exclusive, readOnly);
+        }
+    }
+
+    private bool HasExclusiveConflictCore(
+        EngineKind kind,
+        bool exclusive,
+        bool readOnly,
+        out EngineKind holderKind,
+        out bool holderExclusive,
+        out bool holderReadOnly,
+        out FileFormat? format)
+    {
+        _ = kind;
+        format = _format;
+        foreach (SessionRegistration existing in _sessions.Values)
+        {
+            if (existing.Exclusive)
             {
-                _diskExtentPages = session.PageCount;
+                if (existing.ReadOnly && readOnly)
+                {
+                    continue; // R-LOCK-2 RO-PAIR: exclusive read-only coexists with read-only
+                }
+                holderKind = existing.Kind;
+                holderExclusive = true;
+                holderReadOnly = existing.ReadOnly;
+                return true;
             }
+        }
+        if (exclusive)
+        {
+            foreach (SessionRegistration existing in _sessions.Values)
+            {
+                if (readOnly && existing.ReadOnly)
+                {
+                    continue; // R-LOCK-2 RO-PAIR
+                }
+                holderKind = existing.Kind;
+                holderExclusive = existing.Exclusive;
+                holderReadOnly = existing.ReadOnly;
+                return true;
+            }
+        }
+        holderKind = default;
+        holderExclusive = false;
+        holderReadOnly = false;
+        return false;
+    }
+
+    private void RegisterSessionCore(ComDatabaseSession session, EngineKind kind, bool exclusive, bool readOnly)
+    {
+        _sessions[session] = new SessionRegistration(kind, exclusive, readOnly);
+        _format ??= session.Profile.Format;
+        _sessionVersions[session] = _diskVersion;
+        _sessionPendingPages[session] = [];
+        _sessionExternallyDroppedTables[session] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (session.PageCount > _diskExtentPages)
+        {
+            _diskExtentPages = session.PageCount;
         }
     }
 

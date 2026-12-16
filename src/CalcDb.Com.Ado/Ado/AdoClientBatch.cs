@@ -374,9 +374,14 @@ internal sealed unsafe class ClientRowBuffer
         refusal = null;
         ineligible = false;
 
+        session.Sql.ClearLastLinkedError();
         BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out SqlFailure? failure, ansi92Like: true);
         if (plan is null)
         {
+            if (AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, failure!, out refusal))
+            {
+                return null;
+            }
             providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
             return null;
         }

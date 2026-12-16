@@ -118,6 +118,8 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     {
         attachedTable.AddRef();
         _attachedTableDef = attachedTable;
+        Fields.Attach(attachedTable);
+        Indexes.Attach(attachedTable);
         if (attachedTable.Definition is { } attachedDef)
         {
             if (Fields.Members.Count > 0 && attachedTable.EnsureFieldsCollection() is { } attachedFields)
@@ -303,19 +305,27 @@ internal sealed unsafe class NewFieldsObject : DaoObject
 
     private readonly NewTableDefObject _table;
     private readonly List<NewFieldObject> _members = [];
+    private TableDefObject? _attachedTableDef;
 
     public NewFieldsObject(NewTableDefObject table) : base(Decl, Vtable, table.Engine, "DAO.Fields") => _table = table;
 
     public IReadOnlyList<NewFieldObject> Members => _members;
 
-    public override bool Invalid => _table.Invalid;
+    public override bool Invalid => (_attachedTableDef ?? _table.AttachedTableDef)?.Invalid ?? _table.Invalid;
 
     protected override OperationTable Table => Operations;
+
+    internal void Attach(TableDefObject attachedTable)
+    {
+        attachedTable.AddRef();
+        _attachedTableDef?.Release();
+        _attachedTableDef = attachedTable;
+    }
 
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewFieldsObject, CallResult> draftOp)
     {
         var c = (NewFieldsObject)self;
-        if (c._table.AttachedTableDef is { } attached && attached.EnsureFieldsCollection() is { } attachedFields)
+        if ((c._attachedTableDef ?? c._table.AttachedTableDef) is { } attached && attached.EnsureFieldsCollection() is { } attachedFields)
         {
             return attachedFields.Run(Decl.Member(memberName, kind), args);
         }
@@ -349,6 +359,8 @@ internal sealed unsafe class NewFieldsObject : DaoObject
             f.Release();
         }
         _members.Clear();
+        _attachedTableDef?.Release();
+        _attachedTableDef = null;
     }
 }
 
@@ -483,10 +495,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
     internal DefinitionFieldObject? AttachedField => _attachedField;
 
     /// <summary>True when created via attached <c>TableDef.CreateField(name, 20)</c> (dbDecimal).</summary>
-    public bool IsAttachedDecimal { get; }
+    public bool IsAttachedDecimal { get; private set; }
 
     /// <summary>Distinguishes draft <c>dbBigInt</c> (16 -> draft Type=19) and <c>dbDateTimeExtended</c> (26 -> draft Type=20).</summary>
-    internal DraftExtendedKind ExtendedKind { get; }
+    internal DraftExtendedKind ExtendedKind { get; private set; }
 
     /// <summary>Explicit <c>Required</c> put on the draft field, or null if unset.</summary>
     public bool? RequiredPut { get; private set; }
@@ -1007,6 +1019,8 @@ internal sealed unsafe class NewFieldObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {type?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "a value that is not a number"} (dbText is recorded)"));
         }
         Type = (short)Args.Int32(value, null)!.Value;
+        IsAttachedDecimal = false;
+        ExtendedKind = DraftExtendedKind.None;
         return CallResult.Nothing;
     }
 

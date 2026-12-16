@@ -105,6 +105,8 @@ internal sealed class DatabaseSql(DatabaseObject database) : ComSqlDatabase(new 
         /// <summary>An open recordset of this Database (or a peer sharing its session) locks the table (<see cref="TableHold.Locked"/>; ACE's 3211).</summary>
         public bool IsTableInUse(string tableName) => database.SharedHold(tableName) == TableHold.Locked;
 
+        public string? HostDatabasePath => database.Name;
+
         public ComDatabaseSession? AcquireLinkedSession(string databasePath, out LinkedTargetError error, out string? failure, out string fullPath, string? connect = null) =>
             database.AcquireLinkedSession(databasePath, out error, out failure, out fullPath, password: DatabaseObject.ExtractPasswordFromConnect(connect));
     }
@@ -889,7 +891,8 @@ internal static unsafe class SelectRoute
                     }
                     return CallResult.Fail(
                         Failure.Dao(MutationError.InvalidCalculatedExpression, "DAO.Database", "This calculated column contains an invalid expression.")
-                        with { HelpFile = null, HelpContext = -1 });
+                        with
+                        { HelpFile = null, HelpContext = -1 });
                 }
                 if (cs.CalculatedStatus == CalculatedBindStatus.NotModelled
                     && (hasUnboundParameters || plan.ReferencesSourceColumn(slot.Index, cs.Column)))
@@ -921,6 +924,9 @@ internal static unsafe class SelectRoute
         {
             LinkedTargetError.UnrecognizedFormat => owner.Fail(3343, $"Unrecognized database format '{linked.FullPath}'."),
             LinkedTargetError.FileNotFound => owner.Fail(3024, DaoErrors.FileNotFound(linked.FullPath)),
+            LinkedTargetError.FileInUse => CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LinkedTargetExclusiveConflict",
+                $"SQL query over linked table targeting '{linked.FullPath}' while held exclusively in-process is not recorded")),
             _ => null,
         };
     }

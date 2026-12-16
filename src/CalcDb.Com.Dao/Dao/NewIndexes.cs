@@ -192,19 +192,27 @@ internal sealed unsafe class NewIndexesObject : DaoObject
 
     private readonly NewTableDefObject _table;
     private readonly List<NewIndexObject> _members = [];
+    private TableDefObject? _attachedTableDef;
 
     public NewIndexesObject(NewTableDefObject table) : base(Decl, Vtable, table.Engine, "DAO.Indexes") => _table = table;
 
     public IReadOnlyList<NewIndexObject> Members => _members;
 
-    public override bool Invalid => _table.Invalid;
+    public override bool Invalid => (_attachedTableDef ?? _table.AttachedTableDef)?.Invalid ?? _table.Invalid;
 
     protected override OperationTable Table => Operations;
+
+    internal void Attach(TableDefObject attachedTable)
+    {
+        attachedTable.AddRef();
+        _attachedTableDef?.Release();
+        _attachedTableDef = attachedTable;
+    }
 
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewIndexesObject, CallResult> draftOp)
     {
         var c = (NewIndexesObject)self;
-        if (c._table.AttachedTableDef is { } attached && attached.EnsureIndexesCollection() is { } attachedIndexes)
+        if ((c._attachedTableDef ?? c._table.AttachedTableDef) is { } attached && attached.EnsureIndexesCollection() is { } attachedIndexes)
         {
             return attachedIndexes.Run(Decl.Member(memberName, kind), args);
         }
@@ -234,6 +242,8 @@ internal sealed unsafe class NewIndexesObject : DaoObject
             ix.Release();
         }
         _members.Clear();
+        _attachedTableDef?.Release();
+        _attachedTableDef = null;
     }
 }
 
@@ -317,13 +327,19 @@ internal sealed unsafe class NewIndexFieldObject : DaoObject
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, f => Text(f.Name)))
-        .Put("Name", (self, args) => { nint v = args[^1]; return Live(self, f => f.AppendedTo is { IsAttached: true }
+        .Put("Name", (self, args) =>
+        {
+            nint v = args[^1]; return Live(self, f => f.AppendedTo is { IsAttached: true }
             ? CallResult.Fail(Failure.NotModelled("NotModelled.AttachedIndexFieldPut", "Index Field.Name put after Indexes.Append is not recorded"))
-            : f.SetName(v)); })
+            : f.SetName(v));
+        })
         .Get("Attributes", (self, args) => Live(self, f => Int32(f.Attributes)))
-        .Put("Attributes", (self, args) => { nint v = args[^1]; return Live(self, f => f.AppendedTo is { IsAttached: true }
+        .Put("Attributes", (self, args) =>
+        {
+            nint v = args[^1]; return Live(self, f => f.AppendedTo is { IsAttached: true }
             ? CallResult.Fail(Failure.NotModelled("NotModelled.AttachedIndexFieldPut", "Index Field.Attributes put after Indexes.Append is not recorded"))
-            : f.SetAttributes(v)); });
+            : f.SetAttributes(v));
+        });
 
     public NewIndexFieldObject(EngineState engine, string name) : base(Decl, Vtable, engine, "DAO.Field") => Name = name;
 

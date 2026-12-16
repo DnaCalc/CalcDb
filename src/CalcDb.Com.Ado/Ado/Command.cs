@@ -767,9 +767,14 @@ internal sealed class ParametersObject : AdoObject
         // When qCount == 0, still check whether the SQL declares/uses named parameters (r-oledb-odbc/param-derived d7 #131-#139)
         // and refuse honestly instead of silently returning 0; propagate IsNotModelled rather than swallowing it.
         bool preparedOk = false;
+        session.Sql.ClearLastLinkedError();
         if (AdoSqlText.IsSelect(rewritten))
         {
             using CalcDb.Sql.BoundSelect? plan = CalcDb.Sql.BoundSelect.Prepare(rewritten, session.SqlWithViews, out CalcDb.Sql.SqlFailure? sqlFail, ansi92Like: true);
+            if (sqlFail is not null && AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, sqlFail, out Failure? linkedRefusal))
+            {
+                return CallResult.Fail(linkedRefusal!);
+            }
             if (sqlFail is { IsNotModelled: true })
             {
                 return CallResult.Fail(Failure.NotModelled(sqlFail.NotModelled!, sqlFail.Message));
@@ -785,6 +790,10 @@ internal sealed class ParametersObject : AdoObject
         else if (CalcDb.Sql.ActionParser.IsAction(rewritten))
         {
             using CalcDb.Sql.BoundAction? plan = CalcDb.Sql.BoundAction.Prepare(rewritten, session.Sql, out CalcDb.Sql.SqlFailure? sqlFail);
+            if (sqlFail is not null && AdoSqlErrors.TryLinkedTargetExclusiveConflict(session, sqlFail, out Failure? linkedRefusal))
+            {
+                return CallResult.Fail(linkedRefusal!);
+            }
             if (sqlFail is { IsNotModelled: true })
             {
                 return CallResult.Fail(Failure.NotModelled(sqlFail.NotModelled!, sqlFail.Message));

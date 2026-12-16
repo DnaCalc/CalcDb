@@ -333,9 +333,15 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         IReadOnlyList<(string Name, DaoObject Wrapper)> held = Refreshed is null ? [] : SnapshotHeld();
         if (Relist(appendNew: AppendNewOnRelist && _activeEnumerators > 0) is { } fail)
         {
-            return fail.StartsWith("NotModelled.SortOrder:", StringComparison.Ordinal)
-                ? CallResult.Fail(Failure.NotModelled("NotModelled.SortOrder", fail["NotModelled.SortOrder:".Length..].TrimStart()))
-                : CallResult.Fail(Failure.NotImplemented(fail));
+            if (fail.StartsWith("NotModelled.SortOrder:", StringComparison.Ordinal))
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.SortOrder", fail["NotModelled.SortOrder:".Length..].TrimStart()));
+            }
+            if (fail.StartsWith("NotModelled.IndexNameOrder:", StringComparison.Ordinal))
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.IndexNameOrder", fail["NotModelled.IndexNameOrder:".Length..].TrimStart()));
+            }
+            return CallResult.Fail(Failure.NotImplemented(fail));
         }
         Refreshed?.Invoke(this, held);
         return CallResult.Nothing;
@@ -1132,7 +1138,10 @@ internal sealed unsafe class TableDefObject : DaoObject
             (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, string? fail) = IndexesMembership(reload: false);
             if (fail is not null)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.IndexNameOrder", fail));
+                string detail = fail.StartsWith("NotModelled.IndexNameOrder:", StringComparison.Ordinal)
+                    ? fail["NotModelled.IndexNameOrder:".Length..].TrimStart()
+                    : fail;
+                return CallResult.Fail(Failure.NotModelled("NotModelled.IndexNameOrder", detail));
             }
             _indexes = new DefinitionCollection(DaoTypes.Indexes, "DAO.Indexes", _owner.Database, names, make)
             {
@@ -1179,7 +1188,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 : ListedIndexes.OfPlainNames(d, _owner.Database.Format.IndexDescriptor);
             if (sorted is null)
             {
-                return ([], static (_, _) => throw new InvalidOperationException(), $"the Indexes of '{_entry.Name}' in a sort order outside the General family, with names whose order depends on it (FMT1-INDEX-ENUM was asked under General)");
+                return ([], static (_, _) => throw new InvalidOperationException(), $"NotModelled.IndexNameOrder: the Indexes of '{_entry.Name}' in a sort order outside the General family or with unrecorded characters in index names (FMT1-INDEX-ENUM was asked under General)");
             }
             listed = sorted;
             if (reload && _indexes is not null)
@@ -1292,14 +1301,37 @@ internal static class ListedIndexes
     /// <summary>The related-table type of a relationship's primary side (II-05 §1.3: 1 primary, 2 secondary).</summary>
     private const byte PrimarySide = 1;
 
-    public static LogicalIndex[] Of(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules, CalcDb.Values.Scalar.TextCollation order)
-    {
-        // A stable sort: two names equal in the text order keep their stored order (not recorded).
-        return [.. Visible(stored, rules, definition: null).OrderBy(i => i.Name, Comparer<string>.Create((a, b) => order.Compare(a, b)))];
-    }
+    public static LogicalIndex[]? Of(IReadOnlyList<LogicalIndex> stored, IndexDescriptorRules rules, CalcDb.Values.Scalar.TextCollation order) =>
+        OfCore(Visible(stored, rules, definition: null), order);
 
-    public static LogicalIndex[] Of(TableDefinition definition, IndexDescriptorRules rules, CalcDb.Values.Scalar.TextCollation order) =>
-        [.. Visible(definition.LogicalIndexes, rules, definition).OrderBy(i => i.Name, Comparer<string>.Create((a, b) => order.Compare(a, b)))];
+    public static LogicalIndex[]? Of(TableDefinition definition, IndexDescriptorRules rules, CalcDb.Values.Scalar.TextCollation order) =>
+        OfCore(Visible(definition.LogicalIndexes, rules, definition), order);
+
+    private static LogicalIndex[]? OfCore(IEnumerable<LogicalIndex> visible, CalcDb.Values.Scalar.TextCollation order)
+    {
+        // Stable insertion sort checking TryCompare so unrecorded non-General characters return null cleanly instead of throwing.
+        LogicalIndex[] items = [.. visible];
+        for (int i = 1; i < items.Length; i++)
+        {
+            LogicalIndex key = items[i];
+            int j = i - 1;
+            while (j >= 0)
+            {
+                if (!order.TryCompare(items[j].Name, key.Name, out int cmp))
+                {
+                    return null;
+                }
+                if (cmp <= 0)
+                {
+                    break;
+                }
+                items[j + 1] = items[j];
+                j--;
+            }
+            items[j + 1] = key;
+        }
+        return items;
+    }
 
     /// <summary>
     /// The listed indexes in a sort order CalcDb has no collation for (outside the General family): in name order when no
@@ -1442,13 +1474,41 @@ internal sealed unsafe class IndexObject : DaoObject
                 ColumnDescriptor[] columns = [.. physical.Columns.Select(ic => table.Columns.First(c => c.PhysicalNumber == ic.PhysicalNumber))];
                 var preserved = new Dictionary<int, DaoObject>();
                 IReadOnlyList<(string Name, DaoObject Wrapper)> snap = _fields.SnapshotHeld();
-                for (int i = 0; i < snap.Count && i < columns.Length; i++)
+                List<(int SnapIndex, DefinitionFieldObject Field)>? remaining = null;
+                for (int s = 0; s < snap.Count; s++)
                 {
-                    if (snap[i].Wrapper is DefinitionFieldObject f)
+                    if (snap[s].Wrapper is not DefinitionFieldObject f)
                     {
-                        f.UpdateColumn(columns[i]);
+                        continue;
+                    }
+                    int newOrd = Array.FindIndex(columns, c => string.Equals(c.Name, snap[s].Name, StringComparison.OrdinalIgnoreCase));
+                    if (newOrd >= 0 && !preserved.ContainsKey(newOrd))
+                    {
+                        f.UpdateIndexColumn(columns[newOrd], physical.Columns[newOrd], newOrd);
                         f.InvalidateProperties();
-                        preserved[i] = f;
+                        preserved[newOrd] = f;
+                    }
+                    else
+                    {
+                        (remaining ??= []).Add((s, f));
+                    }
+                }
+                if (remaining is not null)
+                {
+                    foreach ((int _, DefinitionFieldObject f) in remaining)
+                    {
+                        int oldPhys = f.Column.PhysicalNumber;
+                        int newOrd = Array.FindIndex(columns, c => c.PhysicalNumber == oldPhys);
+                        if (newOrd >= 0 && !preserved.ContainsKey(newOrd))
+                        {
+                            f.UpdateIndexColumn(columns[newOrd], physical.Columns[newOrd], newOrd);
+                            f.InvalidateProperties();
+                            preserved[newOrd] = f;
+                        }
+                        else
+                        {
+                            f.InvalidateDeleted();
+                        }
                     }
                 }
                 _fields.Rebind(
@@ -1642,8 +1702,8 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private readonly TableDefObject? _table;
     private readonly bool _isComplexSubField;
     private ColumnDescriptor _column;
-    private readonly IndexColumn? _indexColumn;
-    private readonly int _ordinal;
+    private IndexColumn? _indexColumn;
+    private int _ordinal;
     private readonly PropertyBlob? _cachedBlob;
     private PropertiesObject? _properties;
     private bool _validationRuleRead;
@@ -1652,9 +1712,18 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     internal int Ordinal => _ordinal;
 
+    internal ColumnDescriptor Column => _column;
+
     internal string Name => _column.Name;
 
     internal void UpdateColumn(ColumnDescriptor column) => _column = column;
+
+    internal void UpdateIndexColumn(ColumnDescriptor column, IndexColumn indexColumn, int ordinal)
+    {
+        _column = column;
+        _indexColumn = indexColumn;
+        _ordinal = ordinal;
+    }
 
     internal void InvalidateDeleted()
     {
