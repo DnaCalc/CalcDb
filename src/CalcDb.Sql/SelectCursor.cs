@@ -7203,9 +7203,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // r-q-expr-sql/fold-scan-FLG (#7/#40), fold-scan-FLI (#7/#40), r-par-1/fold-double-large-groups,
             // fold-double-large-var (#15), order-groupby-output-order, -mdb: unfiltered Snapshot GROUP BY over a
             // single base table scans in physical page order even when the GROUP BY key is indexed (FLI's rotated
-            // row order is already in its physical data pages). Filtered (WHERE) or non-Snapshot indexed GROUP BY
-            // stays guarded via NotModelled.FeedOrderIndex.
-            bool checkIndexedGroupKeys = plan.Where is not null || kind != ResultKind.Snapshot;
+            // row order is already in its physical data pages). r-sql-1/agg-first-last (#46: AGI WHERE g IN (4, 8, 9)
+            // GROUP BY g, 1-page Snapshot): single-page filtered Snapshot GROUP BY also scans physically;
+            // multi-page filtered (WHERE) or non-Snapshot indexed GROUP BY stays guarded via NotModelled.FeedOrderIndex.
+            bool checkIndexedGroupKeys = kind != ResultKind.Snapshot
+                || (plan.Where is not null && (readers[0] is null || readers[0]!.Scan.Navigator.PageCount > 1));
             if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: checkIndexedGroupKeys, rowCount: roots.Count) is { } feedOpen)
             {
                 failure = feedOpen;

@@ -703,6 +703,11 @@ internal static class CrosstabHeading
         if (item.IsQuoted)
         {
             string inner = raw[1..^1];
+            if (inner.Length == 0)
+            {
+                // r-sql-13b/pivot-in-list-forms call 95 (qs10): PIVOT p IN ('') produces heading "<>" and matches Null rows like IN (Null).
+                return new BoundPivotInEntry("<>", PivotInMatchKind.Null, null, false, 0, 0);
+            }
             return new BoundPivotInEntry(Sanitize(inner, trimTrailing: false), PivotInMatchKind.Text, inner, false, 0, 0);
         }
         if (raw.Equals("Null", StringComparison.OrdinalIgnoreCase))
