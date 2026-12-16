@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using System.ComponentModel;
 
 namespace CalcDb.Storage.Windows;
 
@@ -113,6 +114,15 @@ public sealed unsafe class WindowsFile : IPositionedFile
     /// <summary>Test hook invoked on the submitting thread immediately after <c>ERROR_IO_PENDING</c> before waiting.</summary>
     internal Action<ulong>? OnIoPending { get; set; }
 
+    /// <summary>Test-only override for <c>CreateEventW</c> in <see cref="RequestSlot"/> (BUG-CRB-025).</summary>
+    internal Func<nint>? CreateEventForTest { get; set; }
+
+    /// <summary>Test-only override for <c>UnlockFileEx</c> submission to test <c>ERROR_IO_PENDING</c> settlement (BUG-CRB-052).</summary>
+    internal Func<SafeFileHandle, ulong, nint, (bool Ok, int Error)>? UnlockFileExForTest { get; set; }
+
+    /// <summary>Test-only override for <c>GetOverlappedResult</c> in <see cref="Unlock"/> (BUG-CRB-052).</summary>
+    internal Func<SafeFileHandle, nint, (bool Ok, int Error)>? UnlockGetOverlappedResultForTest { get; set; }
+
     internal int OutstandingCount
     {
         get
@@ -196,9 +206,10 @@ public sealed unsafe class WindowsFile : IPositionedFile
         {
             return Receipt(requestId, 0, attempted, TransferStatus.Failed, null, 0, null, error: Kernel32.ErrorInvalidHandle /* closing */);
         }
-        RequestSlot slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot();
+        RequestSlot? slot = null;
         try
         {
+            slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot(CreateEventForTest);
             ulong generation = slot.Begin(offset);
             using MemoryHandle pinned = buffer.Pin();
             bool ok = write
@@ -239,7 +250,10 @@ public sealed unsafe class WindowsFile : IPositionedFile
         }
         finally
         {
-            _slots.Add(slot);
+            if (slot is not null)
+            {
+                _slots.Add(slot);
+            }
             Settle();
         }
     }
@@ -293,7 +307,23 @@ public sealed unsafe class WindowsFile : IPositionedFile
         }
     }
 
-    public ulong GetExtent() => Kernel32.GetFileSizeEx(_handle, out long size) ? (ulong)size : throw new IOException($"GetFileSizeEx failed ({Marshal.GetLastPInvokeError()}).");
+    public ulong GetExtent()
+    {
+        if (!Admit())
+        {
+            throw new IOException($"GetFileSizeEx failed ({Kernel32.ErrorInvalidHandle}): the file handle is closing or disposed.");
+        }
+        try
+        {
+            return Kernel32.GetFileSizeEx(_handle, out long size)
+                ? (ulong)size
+                : throw new IOException($"GetFileSizeEx failed ({Marshal.GetLastPInvokeError()}).");
+        }
+        finally
+        {
+            Settle();
+        }
+    }
 
     /// <summary>Set the end of file through FileEndOfFileInfo (II-03 §2.4); new bytes are undefined until initialized.</summary>
     public FileOperationResult SetExtent(ulong extent)
@@ -325,9 +355,10 @@ public sealed unsafe class WindowsFile : IPositionedFile
         {
             return new LockReceipt(LockOutcome.Failed, offset, length, exclusive, Kernel32.ErrorInvalidHandle);
         }
-        RequestSlot slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot();
+        RequestSlot? slot = null;
         try
         {
+            slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot(CreateEventForTest);
             slot.Begin(offset);
             uint flags = (exclusive ? Kernel32.LockfileExclusiveLock : 0) | (failImmediately ? Kernel32.LockfileFailImmediately : 0);
             bool ok = Kernel32.LockFileEx(_handle, flags, 0, (uint)length, (uint)(length >> 32), slot.Overlapped);
@@ -340,7 +371,11 @@ public sealed unsafe class WindowsFile : IPositionedFile
                 CancellationTokenRegistration reg = default;
                 try
                 {
-                    reg = cancellation.Register(() => { cancelAsked = true; Kernel32.CancelIoEx(_handle, slot.Overlapped); });
+                    reg = cancellation.Register(() =>
+                    {
+                        Volatile.Write(ref cancelAsked, true);
+                        Kernel32.CancelIoEx(_handle, slot.Overlapped);
+                    });
                     ok = Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out _, wait: true);
                     error = ok ? 0 : Marshal.GetLastPInvokeError();
                     settled = true;
@@ -355,14 +390,14 @@ public sealed unsafe class WindowsFile : IPositionedFile
                         {
                             // A cancelled lock that still succeeded before CancelIoEx took effect would leak without a receipt.
                             slot.Begin(offset);
-                            Kernel32.UnlockFileEx(_handle, 0, (uint)length, (uint)(length >> 32), slot.Overlapped);
+                            _ = UnlockOverlapped(slot, length, out _);
                         }
                     }
                 }
             }
             if (ok)
             {
-                return new LockReceipt(LockOutcome.Granted, offset, length, exclusive, null) { GrantedAfterCancellation = cancelAsked };
+                return new LockReceipt(LockOutcome.Granted, offset, length, exclusive, null) { GrantedAfterCancellation = Volatile.Read(ref cancelAsked) };
             }
             LockOutcome outcome = error switch
             {
@@ -374,7 +409,10 @@ public sealed unsafe class WindowsFile : IPositionedFile
         }
         finally
         {
-            _slots.Add(slot);
+            if (slot is not null)
+            {
+                _slots.Add(slot);
+            }
             Settle();
         }
     }
@@ -392,17 +430,59 @@ public sealed unsafe class WindowsFile : IPositionedFile
             Marshal.SetLastPInvokeError(Kernel32.ErrorInvalidHandle);
             return false;
         }
-        RequestSlot slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot();
+        RequestSlot? slot = null;
+        bool ok = false;
+        int error = 0;
         try
         {
+            slot = _slots.TryTake(out RequestSlot? idle) ? idle : new RequestSlot(CreateEventForTest);
             slot.Begin(grant.Offset);
-            return Kernel32.UnlockFileEx(_handle, 0, (uint)grant.Length, (uint)(grant.Length >> 32), slot.Overlapped);
+            ok = UnlockOverlapped(slot, grant.Length, out error);
         }
         finally
         {
-            _slots.Add(slot);
+            if (slot is not null)
+            {
+                _slots.Add(slot);
+            }
             Settle();
         }
+        if (!ok)
+        {
+            Marshal.SetLastPInvokeError(error);
+        }
+        return ok;
+    }
+
+    private bool UnlockOverlapped(RequestSlot slot, ulong length, out int error)
+    {
+        bool ok;
+        if (UnlockFileExForTest is { } testUnlock)
+        {
+            (ok, error) = testUnlock(_handle, length, (nint)slot.Overlapped);
+        }
+        else
+        {
+            ok = Kernel32.UnlockFileEx(_handle, 0, (uint)length, (uint)(length >> 32), slot.Overlapped);
+            error = ok ? 0 : Marshal.GetLastPInvokeError();
+        }
+
+        // On an overlapped handle, UnlockFileEx may settle asynchronously via ERROR_IO_PENDING; wait for settlement
+        // via GetOverlappedResult before recycling the OVERLAPPED slot (II-03 §2.4, T-LOCK-13, BUG-CRB-052).
+        if (!ok && error == Kernel32.ErrorIoPending)
+        {
+            if (UnlockGetOverlappedResultForTest is { } testWait)
+            {
+                (ok, error) = testWait(_handle, (nint)slot.Overlapped);
+            }
+            else
+            {
+                ok = Kernel32.GetOverlappedResult(_handle, slot.Overlapped, out _, wait: true);
+                error = ok ? 0 : Marshal.GetLastPInvokeError();
+            }
+        }
+
+        return ok;
     }
 
     private bool Admit()
@@ -451,10 +531,19 @@ public sealed unsafe class WindowsFile : IPositionedFile
     /// <summary>One reusable request: an OVERLAPPED in native memory with its own manual-reset event and a generation.</summary>
     private sealed class RequestSlot : IDisposable
     {
-        public RequestSlot()
+        public RequestSlot(Func<nint>? createEvent = null)
         {
             Overlapped = (NativeOverlapped*)NativeMemory.AllocZeroed((nuint)sizeof(NativeOverlapped));
-            Event = Kernel32.CreateEvent(0, manualReset: true, initialState: false, 0);
+            nint ev = createEvent is not null
+                ? createEvent()
+                : Kernel32.CreateEvent(0, manualReset: true, initialState: false, 0);
+            if (ev == 0)
+            {
+                int error = Marshal.GetLastPInvokeError();
+                NativeMemory.Free(Overlapped);
+                throw new Win32Exception(error);
+            }
+            Event = ev;
         }
 
         public NativeOverlapped* Overlapped { get; }

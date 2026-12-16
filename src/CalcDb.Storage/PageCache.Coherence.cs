@@ -241,6 +241,13 @@ public sealed class PublicationAttempt : IDisposable
         {
             RetainBeforeImages = true;
         }
+        using CancellationTokenSource? linkedDrainCts = cancellation.CanBeCanceled
+            && options.Cancellation.CanBeCanceled
+            && cancellation != options.Cancellation
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellation, options.Cancellation)
+            : null;
+        CancellationToken drainCancellation = linkedDrainCts?.Token
+            ?? (cancellation.CanBeCanceled ? cancellation : options.Cancellation);
         PublicationOutcome outcome = PublicationOutcome.Ok;
         while (outcome.Succeeded && Step < PublicationStep.Published)
         {
@@ -250,7 +257,7 @@ public sealed class PublicationAttempt : IDisposable
                 PublicationStep.AdmissionHeld => SelectAndReserve(),
                 PublicationStep.Selected => Prepare(),
                 PublicationStep.Prepared => Freeze(),
-                PublicationStep.Frozen => Drain(cancellation),
+                PublicationStep.Frozen => Drain(drainCancellation),
                 PublicationStep.Drained => Preserve(),
                 PublicationStep.Preserved => Detach(),
                 PublicationStep.Detached => Write(file, options),
@@ -486,6 +493,10 @@ public sealed partial class PageCache
     private ImageId? ResolveAt(ReadView view, ulong pageNumber)
     {
         ObjectDisposedException.ThrowIf(view.Released, view);
+        if (IsLostForViewUnderLatch(pageNumber, view.Serial))
+        {
+            return null;
+        }
         if (!_pages.TryGetValue(pageNumber, out PageEntry? entry))
         {
             return DefaultImage(pageNumber);
@@ -539,6 +550,7 @@ public sealed partial class PageCache
                 _historyPages.Remove(pageNumber);
             }
         }
+        PruneExternalInvalidationStateUnderLatch();
     }
 
     /// <summary>For a current-view pin that found no source: wait for the publication that holds the page, if one does.</summary>
@@ -611,6 +623,7 @@ public sealed partial class PageCache
             };
             _gate = attempt;
             overlay.Publishing = true;
+            overlay.PublicationEpoch++;
         }
         int needsBaseCount = attempt.Pages.Count(p => p.NeedsBase);
         if (_spill is null || needsBaseCount <= _slots.Length / 2)
@@ -656,7 +669,7 @@ public sealed partial class PageCache
         }
         using (attempt)
         {
-            return attempt.Run(file, options);
+            return attempt.Run(file, options, options?.Cancellation ?? default);
         }
     }
 
@@ -935,7 +948,15 @@ public sealed partial class PageCache
                     drained = entry.Drained;
                     _drainWaits++;
                 }
-                drained.Wait(cancellation);
+                try
+                {
+                    drained.Wait(cancellation);
+                }
+                catch (OperationCanceledException)
+                {
+                    Abandon(attempt, $"Drain of active native loads on page {page.PageNumber} was cancelled before any native effect.");
+                    return new PublicationOutcome(false, attempt.Failure);
+                }
             }
         }
         lock (_latch)
@@ -1288,10 +1309,6 @@ public sealed partial class PageCache
                 }
                 entry.NativeSource = page.Old;
                 entry.State = PhysicalState.Readable;
-                if (_directory.TryGetValue(page.Old, out ImageRecord? old) && old.Source == ImageSource.ResidentOnly)
-                {
-                    old.Source = ImageSource.Native; // the file backs the old image again
-                }
                 if (effects)
                 {
                     if (page.OwnsOld)
@@ -1310,6 +1327,10 @@ public sealed partial class PageCache
                         page.FinalImage = null;
                     }
                     entry.Publication = null;
+                }
+                RestoreNativeSourceUnderLatch(entry, page.Old);
+                if (effects)
+                {
                     TrimEntry(entry);
                 }
             }
@@ -1756,17 +1777,12 @@ public sealed partial class PageCache
                 entry.NativeSource = page.Old;
                 entry.State = PhysicalState.Readable;
                 entry.Publication = null;
-                if (_directory.TryGetValue(page.Old, out ImageRecord? oldRecord)
-                    && oldRecord.Source == ImageSource.ResidentOnly
-                    && oldRecord.Ready is not null)
-                {
-                    oldRecord.Source = ImageSource.Native;
-                }
                 if (page.OwnsOld)
                 {
                     ReleaseOwner(page.Old);
                     page.OwnsOld = false;
                 }
+                RestoreNativeSourceUnderLatch(entry, page.Old);
                 if (page.ReadSlot is { } read)
                 {
                     Unreserve(read);
@@ -1816,12 +1832,12 @@ public sealed partial class PageCache
                     entry.Current = page.Old;
                     entry.NativeSource = page.Old;
                     entry.State = PhysicalState.Readable;
-                    if (_directory.TryGetValue(page.Old, out ImageRecord? oldRecord)
-                        && oldRecord.Source == ImageSource.ResidentOnly
-                        && oldRecord.Ready is not null)
+                    if (page.OwnsOld)
                     {
-                        oldRecord.Source = ImageSource.Native;
+                        ReleaseOwner(page.Old);
+                        page.OwnsOld = false;
                     }
+                    RestoreNativeSourceUnderLatch(entry, page.Old);
                 }
                 else if (o.Disposition != PageDisposition.Unchanged)
                 {
@@ -1872,16 +1888,6 @@ public sealed partial class PageCache
                 }
                 if (page.OwnsOld)
                 {
-                    ImageRecord record = _directory[page.Old];
-                    if (record.Ready is not null && record.Owners == 1)
-                    {
-                        if (record.Spill is { } locator)
-                        {
-                            _spill!.Release(locator);
-                            record.Spill = null;
-                        }
-                        record.Source = ImageSource.Native;
-                    }
                     ReleaseOwner(page.Old);
                     page.OwnsOld = false;
                 }
@@ -1909,6 +1915,7 @@ public sealed partial class PageCache
                     // Unfreeze first: a later miss is an ordinary native load, so nothing parks after this point.
                     entry.State = PhysicalState.Readable;
                     entry.Publication = null;
+                    RestoreNativeSourceUnderLatch(entry, page.Old);
                 }
             }
         }
@@ -1943,6 +1950,47 @@ public sealed partial class PageCache
         inputs.ForEach(p => p.Dispose());
         attempt.DeferredReleases.Clear();
         attempt.AdmissionReleased.Set();
+    }
+
+    /// <summary>
+    /// Restore <paramref name="oldImage"/> as backed by the native file once <paramref name="entry"/> is Readable with
+    /// <see cref="PageEntry.NativeSource"/> == <paramref name="oldImage"/> (II-03 §§4.2, 5.2, 6.2; BUG-CRB-043).
+    /// Releases any obsolete spill slot (when no spill load is in flight) and restores <see cref="ImageSource.Native"/>.
+    /// </summary>
+    private void RestoreNativeSourceUnderLatch(PageEntry entry, ImageId oldImage)
+    {
+        if (entry.State != PhysicalState.Readable || entry.NativeSource != oldImage)
+        {
+            return;
+        }
+        if (!_directory.TryGetValue(oldImage, out ImageRecord? oldRecord))
+        {
+            return;
+        }
+        if (oldRecord.Source == ImageSource.Native)
+        {
+            return;
+        }
+        if (oldRecord.Loading is { Kind: LoadKind.Spill })
+        {
+            return;
+        }
+        if (oldRecord.Ready is null && oldRecord.Owners > 0)
+        {
+            // Keep spill backing while an evicted record still has an active owner so conservation never observes
+            // an owned record without frame, load, or spill backing.
+            return;
+        }
+        if (oldRecord.Spill is { } locator)
+        {
+            _spill!.Release(locator);
+            oldRecord.Spill = null;
+        }
+        oldRecord.Source = ImageSource.Native;
+        if (oldRecord.Owners == 0 && oldRecord.Ready is null && oldRecord.Loading is null)
+        {
+            _directory.Remove(oldRecord.Id);
+        }
     }
 
     private static void Expect(PublicationAttempt attempt, PublicationStep step)

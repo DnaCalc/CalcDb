@@ -152,6 +152,8 @@ public sealed class PrivateOverlay : IDisposable
 
     internal bool Publishing { get; set; }
 
+    internal ulong PublicationEpoch { get; set; }
+
     internal bool Disposed { get; set; }
 
     internal PageCache Cache => _cache;
@@ -175,7 +177,7 @@ public sealed class PrivateOverlay : IDisposable
         }
         finally
         {
-            Volatile.Write(ref _busy, 0);
+            Leave();
         }
     }
 
@@ -184,22 +186,88 @@ public sealed class PrivateOverlay : IDisposable
         _cache.PinThroughOverlay(this, pageNumber, admission, cancellation);
 
     /// <summary>Open a nested scope; returns its depth.</summary>
-    public int BeginScope() => _cache.BeginOverlayScope(this);
+    public int BeginScope()
+    {
+        Enter();
+        try
+        {
+            return _cache.BeginOverlayScope(this);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Merge the innermost scope into its parent.</summary>
-    public void CommitScope() => _cache.EndOverlayScope(this, commit: true);
+    public void CommitScope()
+    {
+        Enter();
+        try
+        {
+            _cache.EndOverlayScope(this, commit: true);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Remove the innermost scope's deltas and restore its scope-before images; no native write, no sibling change.</summary>
-    public void RollbackScope() => _cache.EndOverlayScope(this, commit: false);
+    public void RollbackScope()
+    {
+        Enter();
+        try
+        {
+            _cache.EndOverlayScope(this, commit: false);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Remove <paramref name="pageNumber"/> from this overlay after publishing its page changes externally.</summary>
-    public bool DiscardPage(ulong pageNumber) => _cache.DiscardOverlayPage(this, pageNumber);
+    public bool DiscardPage(ulong pageNumber)
+    {
+        Enter();
+        try
+        {
+            return _cache.DiscardOverlayPage(this, pageNumber);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Discard every scope: the locker sees committed images again. No native page is restored or written.</summary>
-    public void Rollback() => _cache.RollbackOverlay(this);
+    public void Rollback()
+    {
+        Enter();
+        try
+        {
+            _cache.RollbackOverlay(this);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     /// <summary>Roll back and leave the cache.</summary>
-    public void Dispose() => _cache.DisposeOverlay(this);
+    public void Dispose()
+    {
+        Enter();
+        try
+        {
+            _cache.DisposeOverlay(this);
+        }
+        finally
+        {
+            Leave();
+        }
+    }
 
     private void Enter()
     {
@@ -208,6 +276,8 @@ public sealed class PrivateOverlay : IDisposable
             throw new InvalidOperationException("A private overlay is used by one caller at a time.");
         }
     }
+
+    private void Leave() => Volatile.Write(ref _busy, 0);
 }
 
 /// <summary>
@@ -298,11 +368,13 @@ public sealed partial class PageCache
         ImageId? copyFrom;
         ImageId baseImage;
         ImageId leasedImage = default;
+        ulong publicationEpoch;
         bool create;
         Memory<byte>? lease = null;
         lock (_latch)
         {
             ThrowIfUnusable(overlay);
+            publicationEpoch = overlay.PublicationEpoch;
             if (!overlay.Pages.TryGetValue(pageNumber, out OverlayPage? page))
             {
                 create = true;
@@ -341,19 +413,45 @@ public sealed partial class PageCache
             int length = inPlace.Length;
             byte[]? scratch = null;
             byte[]? seenInPlace;
+            bool leaseReturned = false;
             try
             {
                 scratch = ArrayPool<byte>.Shared.Rent(length);
                 Span<byte> scratchSpan = scratch.AsSpan(0, length);
                 inPlace.Span.CopyTo(scratchSpan);
                 seenInPlace = AcceptDelta(pageNumber, scratchSpan, delta);
-                scratchSpan.CopyTo(inPlace.Span);
-            }
-            catch
-            {
                 lock (_latch)
                 {
                     ReturnLease(leasedImage);
+                    leaseReturned = true;
+                    if (_closed)
+                    {
+                        return new EditResult(null, PinFailureKind.SessionClosed);
+                    }
+                    if (overlay.Disposed)
+                    {
+                        ObjectDisposedException.ThrowIf(true, overlay);
+                    }
+                    if (overlay.Publishing || overlay.PublicationEpoch != publicationEpoch)
+                    {
+                        throw new InvalidOperationException("The overlay is in a publication attempt.");
+                    }
+                    // Commit mutated bytes into the live MutablePrivate frame only after all state guards pass
+                    // under _latch so a rejected concurrent edit never mutates the frame without updating Deltas.
+                    scratchSpan.CopyTo(inPlace.Span);
+                    OverlayPage page = overlay.Pages[pageNumber];
+                    page.Deltas.Add((delta, seenInPlace));
+                    return new EditResult(page.Current, null);
+                }
+            }
+            catch
+            {
+                if (!leaseReturned)
+                {
+                    lock (_latch)
+                    {
+                        ReturnLease(leasedImage);
+                    }
                 }
                 throw;
             }
@@ -363,13 +461,6 @@ public sealed partial class PageCache
                 {
                     ArrayPool<byte>.Shared.Return(scratch);
                 }
-            }
-            lock (_latch)
-            {
-                OverlayPage page = overlay.Pages[pageNumber];
-                ReturnLease(page.Current);
-                page.Deltas.Add((delta, seenInPlace));
-                return new EditResult(page.Current, null);
             }
         }
 
@@ -419,6 +510,16 @@ public sealed partial class PageCache
             {
                 Unreserve(slot.Value);
                 return new EditResult(null, PinFailureKind.SessionClosed);
+            }
+            if (overlay.Disposed)
+            {
+                Unreserve(slot.Value);
+                ObjectDisposedException.ThrowIf(true, overlay);
+            }
+            if (overlay.Publishing || overlay.PublicationEpoch != publicationEpoch)
+            {
+                Unreserve(slot.Value);
+                throw new InvalidOperationException("The overlay is in a publication attempt.");
             }
             ImageId revision = BindPrivate(slot.Value, baseImage.Page, overlay.Locker);
             if (create)

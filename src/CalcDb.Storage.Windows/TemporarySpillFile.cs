@@ -100,7 +100,18 @@ public sealed class TemporarySpillFile : ISpillStore, IDisposable
             if (_file is not null)
             {
                 _file.Dispose();
-                File.Delete(Path);
+                try
+                {
+                    File.Delete(Path);
+                }
+                catch (IOException)
+                {
+                    // Transient share/indexer lock or concurrent removal on temp spill cleanup (BUG-CRB-052).
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Read-only attribute or transient permission refusal on temp spill cleanup (BUG-CRB-052).
+                }
             }
         }
     }

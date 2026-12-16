@@ -262,7 +262,8 @@ public sealed class Wave76StorageFixesTests : IDisposable
         Assert.Equal(NativeGrantReleaseState.Released, relResult.State);
         Assert.Equal(NativeGrantReleaseState.Released, grant.ReleaseState);
         Assert.Empty(adapter.ActiveGrants);
-        Assert.Throws<ObjectDisposedException>(() => file.GetExtent());
+        Assert.True(file.IsClosing);
+        Assert.Throws<IOException>(() => file.GetExtent());
     }
 
     private static byte[] Filled(byte value)

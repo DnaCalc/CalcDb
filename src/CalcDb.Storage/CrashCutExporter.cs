@@ -254,7 +254,7 @@ public static class CrashCutExporter
 
         List<CrashCut> cuts = [];
         bool truncated = false;
-        EnumerateSingleProgram(interrupted, rollbackProgram, model, rollbackContext, cuts, ref truncated);
+        EnumerateSingleProgram(interrupted, rollbackProgram, model, rollbackContext, cuts, ref truncated, undefinedRanges);
         return BuildEnumeration(model, cuts, TotalBytes(rollbackProgram), truncated);
     }
 
@@ -315,7 +315,8 @@ public static class CrashCutExporter
         CrashCutModel model,
         CrashCutContext context,
         List<CrashCut> cuts,
-        ref bool truncated)
+        ref bool truncated,
+        IReadOnlyList<ByteRange>? initialUndefined = null)
     {
         int totalSteps = program.Effects.Count;
         bool hasFlush = program.Effects.Any(e => e.Kind == EffectKind.Flush);
@@ -329,7 +330,7 @@ public static class CrashCutExporter
                 byte[] image = baseImage.ToArray();
                 List<int> applied = [];
                 List<int> flushes = [];
-                List<ByteRange> undefined = [];
+                List<ByteRange> undefined = initialUndefined is { Count: > 0 } ? [.. initialUndefined] : [];
                 for (int i = 0; i < prefix; i++)
                 {
                     NativeEffect effect = program.Effects[i];
@@ -397,11 +398,12 @@ public static class CrashCutExporter
 
         if (model.AllowWholePageReordering && totalSteps > 0)
         {
-            EnumerateWholePageEpochCuts(baseImage, program, model, context, forceRequested, cuts, ref truncated);
+            EnumerateWholePageEpochCuts(baseImage, program, model, context, forceRequested, cuts, ref truncated, initialUndefined);
         }
         else if (!model.EnumerateSubmissionPrefixes && totalSteps == 0 && !hasFlush)
         {
             byte[] image = baseImage.ToArray();
+            List<ByteRange> undefined = initialUndefined is { Count: > 0 } ? [.. initialUndefined] : [];
             cuts.Add(CreateCut(
                 cuts.Count,
                 image,
@@ -418,7 +420,7 @@ public static class CrashCutExporter
                 context.ReturnPrepared,
                 context.AdapterHandoff,
                 context.CallerObservedReturn,
-                []));
+                undefined));
         }
     }
 
@@ -429,7 +431,8 @@ public static class CrashCutExporter
         CrashCutContext context,
         bool forceRequested,
         List<CrashCut> cuts,
-        ref bool truncated)
+        ref bool truncated,
+        IReadOnlyList<ByteRange>? initialUndefined)
     {
         IReadOnlyList<NativeEffect> effects = program.Effects;
         List<int> flushSteps = [];
@@ -506,13 +509,14 @@ public static class CrashCutExporter
                     context,
                     forceRequested,
                     cuts,
-                    ref truncated);
+                    ref truncated,
+                    initialUndefined);
             }
             else if (epochIndex > 0)
             {
                 // Post-flush terminal state (e.g., FinalFlush completed with no transfers after it)
                 byte[] image = baseImage.ToArray();
-                List<ByteRange> undefined = [];
+                List<ByteRange> undefined = initialUndefined is { Count: > 0 } ? [.. initialUndefined] : [];
                 foreach (int step in forcedPrefix)
                 {
                     ApplyEffect(ref image, effects[step], null, undefined);
@@ -557,7 +561,8 @@ public static class CrashCutExporter
         CrashCutContext context,
         bool forceRequested,
         List<CrashCut> cuts,
-        ref bool truncated)
+        ref bool truncated,
+        IReadOnlyList<ByteRange>? initialUndefined)
     {
         if (truncated)
         {
@@ -597,7 +602,7 @@ public static class CrashCutExporter
             }
 
             byte[] image = baseImage.ToArray();
-            List<ByteRange> undefined = [];
+            List<ByteRange> undefined = initialUndefined is { Count: > 0 } ? [.. initialUndefined] : [];
             foreach (int step in applied)
             {
                 ApplyEffect(ref image, program.Effects[step], null, undefined);
@@ -634,7 +639,7 @@ public static class CrashCutExporter
         for (int c = 0; c <= max; c++)
         {
             counts[unitIndex] = c;
-            EnumerateUnitCombinations(unitIndex + 1, units, counts, forcedPrefix, flushesBefore, baseImage, program, model, context, forceRequested, cuts, ref truncated);
+            EnumerateUnitCombinations(unitIndex + 1, units, counts, forcedPrefix, flushesBefore, baseImage, program, model, context, forceRequested, cuts, ref truncated, initialUndefined);
             if (truncated)
             {
                 return;
@@ -693,6 +698,18 @@ public static class CrashCutExporter
                 else if (effect.NewExtent < (ulong)image.Length)
                 {
                     Array.Resize(ref image, (int)effect.NewExtent);
+                    for (int ui = undefinedRanges.Count - 1; ui >= 0; ui--)
+                    {
+                        ByteRange ur = undefinedRanges[ui];
+                        if (ur.Start >= effect.NewExtent)
+                        {
+                            undefinedRanges.RemoveAt(ui);
+                        }
+                        else if (ur.End > effect.NewExtent)
+                        {
+                            undefinedRanges[ui] = new ByteRange(ur.Start, effect.NewExtent);
+                        }
+                    }
                 }
                 break;
             case EffectKind.Transfer:
