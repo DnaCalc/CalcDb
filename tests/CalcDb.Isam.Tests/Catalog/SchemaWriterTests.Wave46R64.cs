@@ -393,7 +393,7 @@ public sealed partial class SchemaWriterTests
             pga2,
             new CompactRequest(
                 FileFormat.Ace2007,
-                CreationDateBits: BinaryPrimitives.ReadUInt64LittleEndian(pga3.AsSpan(0x0072, 8)),
+                CreationDateBits: BinaryPrimitives.ReadUInt64LittleEndian(HeaderMask.Decode(pga3, D).AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8)),
                 SourcePassword: "pwl",
                 TargetPassword: "pwn"));
         Assert.True(rekey.Succeeded, $"{rekey.FailureKind} {rekey.NotModelledTag} {rekey.Detail}");
@@ -404,7 +404,7 @@ public sealed partial class SchemaWriterTests
             rekeyBytes,
             new CompactRequest(
                 FileFormat.Ace2007,
-                CreationDateBits: BinaryPrimitives.ReadUInt64LittleEndian(pga4.AsSpan(0x0072, 8)),
+                CreationDateBits: BinaryPrimitives.ReadUInt64LittleEndian(HeaderMask.Decode(pga4, D).AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8)),
                 SourcePassword: "pwn",
                 ClearPassword: true));
         Assert.True(decrypted.Succeeded, $"{decrypted.FailureKind} {decrypted.Detail}");
