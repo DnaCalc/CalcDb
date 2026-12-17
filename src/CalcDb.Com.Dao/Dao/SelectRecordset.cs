@@ -853,10 +853,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return LostCurrentAfterRollbackOperations.Find(member) ?? AfterRollbackNamedOperation(member);
         }
-        return !Closed && member.Name != "Close" && TransactionRefusal($"Recordset.{member.Name}") is { } refused
-            ? (self, args) => refused
+        return !Closed && member.Name != "Close" && TransactionRefusal(member.Name, prefix: "Recordset.") is { } refused
+            ? ConstantResult(refused)
             : base.Find(member);
     }
+
+    private static Operation ConstantResult(CallResult refused) => (_, _) => refused;
 
     private Operation AfterRollbackNamedOperation(MemberDecl member) =>
         (self, args) => ((SelectRecordsetObject)self).AfterRollbackNamed($"Recordset.{member.Name}");
@@ -942,17 +944,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// (<c>NotModelled.Edit.UnpublishedRows</c>).</item>
     /// </list>
     /// </summary>
-    internal CallResult? TransactionRefusal(string member)
+    internal CallResult? TransactionRefusal(string member, string? prefix = null)
     {
         if (_afterRollback != SelectAfterRollback.None)
         {
-            return AfterRollbackNamed(member);
+            return AfterRollbackNamed(FormatMemberName(prefix, member));
         }
         if (NotRecordedAfterRollback is { } rollbackWhy)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", $"{member}: {rollbackWhy}"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.RecordsetAfterRollback", $"{FormatMemberName(prefix, member)}: {rollbackWhy}"));
         }
-        bool allowUpdateAfterCommit = member == "Recordset.Update"
+        bool allowUpdateAfterCommit = (prefix is null ? member == "Recordset.Update" : prefix == "Recordset." && member == "Update")
             && HasPendingEditMode
             && !IsMdb
             && _isSingleTableRowSelect
@@ -960,11 +962,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && Database.Workspace.Transactions.Depth == 0;
         if (_resolvedOverlayAfterCommit is { } commitOverlayWhy && !allowUpdateAfterCommit)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{member}: {commitOverlayWhy}"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{FormatMemberName(prefix, member)}: {commitOverlayWhy}"));
         }
         if (_committedOpenLevel is { } commitLevelWhy && !allowUpdateAfterCommit)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.SelectAfterCommit", $"{member}: {commitLevelWhy}"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Txn.SelectAfterCommit", $"{FormatMemberName(prefix, member)}: {commitLevelWhy}"));
         }
         ComDatabaseSession primarySession = PrimarySession;
         PrivateOverlay? currentOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
@@ -972,28 +974,28 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             if (_openOverlay is not null && !ReferenceEquals(_openOverlay, currentOverlay))
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{member}: a forward-only SELECT recordset opened over its Workspace's overlay of a level that has ended (not recorded)"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{FormatMemberName(prefix, member)}: a forward-only SELECT recordset opened over its Workspace's overlay of a level that has ended (not recorded)"));
             }
             if (_forwardOnlyResolved is { } foWhy)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{member}: {foWhy}"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{FormatMemberName(prefix, member)}: {foWhy}"));
             }
             if (currentOverlay is not null && !ReferenceEquals(_openOverlay, currentOverlay))
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{member}: a forward-only SELECT recordset while its Workspace has an active overlay (not recorded)"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{FormatMemberName(prefix, member)}: a forward-only SELECT recordset while its Workspace has an active overlay (not recorded)"));
             }
             if (primarySession.Cache.PublishedSerial != _openPublishedSerial)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{member}: a forward-only SELECT recordset after a committed write to its Database (not recorded)"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{FormatMemberName(prefix, member)}: a forward-only SELECT recordset after a committed write to its Database (not recorded)"));
             }
         }
         if (!_dynamicOverlay && _openOverlay is not null && !ReferenceEquals(_openOverlay, currentOverlay))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{member}: the query recordset was opened over its Workspace's overlay of a level that has ended"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ResolvedOverlay", $"{FormatMemberName(prefix, member)}: the query recordset was opened over its Workspace's overlay of a level that has ended"));
         }
         if (_dynamicOverlay && currentOverlay is not null && (Database.Workspace.Transactions.Depth > 2 || _openLevels.Length >= 2))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.NestedSelectOverlay", $"{member}: a SELECT dynaset reading an overlay at nested transaction depth {Database.Workspace.Transactions.Depth} (not recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.NestedSelectOverlay", $"{FormatMemberName(prefix, member)}: a SELECT dynaset reading an overlay at nested transaction depth {Database.Workspace.Transactions.Depth} (not recorded)"));
         }
         if (RecordsetType == 2
             && !_dynamicOverlay
@@ -1001,38 +1003,41 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && currentOverlay is not null
             && !ReferenceEquals(_openOverlay, currentOverlay))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ComplexSelectOverlay", $"{member}: a multi-table, grouped, distinct, top, derived or union SELECT dynaset while its Workspace has an overlay created after open (not recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ComplexSelectOverlay", $"{FormatMemberName(prefix, member)}: a multi-table, grouped, distinct, top, derived or union SELECT dynaset while its Workspace has an overlay created after open (not recorded)"));
         }
         if (RecordsetType == 4)
         {
             if (_openOverlay is not null && OverlayMutatedSinceOpen())
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotOverlayMutated", $"{member}: a SELECT snapshot opened over an overlay that was modified after open (not recorded)"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotOverlayMutated", $"{FormatMemberName(prefix, member)}: a SELECT snapshot opened over an overlay that was modified after open (not recorded)"));
             }
             if (_isLazyUnorderedSnapshot && currentOverlay is not null)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{member}: an unordered SELECT snapshot while its Workspace has an active overlay (not recorded)"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{FormatMemberName(prefix, member)}: an unordered SELECT snapshot while its Workspace has an active overlay (not recorded)"));
             }
             if (!_isMaterializedSnapshot && _snapshotView is null && !_isLazyUnorderedSnapshot && primarySession.Cache.PublishedSerial != _openPublishedSerial)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{member}: a row-backed SELECT snapshot after a write was published to its Database (not recorded)"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.SnapshotAfterPublish", $"{FormatMemberName(prefix, member)}: a row-backed SELECT snapshot after a write was published to its Database (not recorded)"));
             }
         }
-        for (int i = 0; i < Plan.Sources.Count; i++)
+        if (Plan.Sources.Count > 0)
         {
-            SourceSlot source = Plan.Sources[i];
-            if (source.TableName.Length > 0)
+            SourceCacheEntry[] cache = EnsureSourceCache();
+            for (int i = 0; i < cache.Length; i++)
             {
-                ComDatabaseSession srcSession = SessionOfSource(i, out CatalogEntry? srcEntry);
-                string srcDb = SourceDatabaseName(i, srcSession, srcEntry, out string srcTable);
-                if (Database.Engine.Changes.Visible(Database.Workspace.Transactions, srcDb, srcTable, own: null, readsOverlayOf: srcSession.Cache))
+                ref readonly SourceCacheEntry src = ref cache[i];
+                if (src.SourceTableName.Length > 0
+                    && Database.Engine.Changes.Visible(Database.Workspace.Transactions, src.DbName, src.TableName, own: null, readsOverlayOf: src.Session.Cache))
                 {
-                    return EditPublication.Unpublished(source.TableName, member);
+                    return EditPublication.Unpublished(src.SourceTableName, FormatMemberName(prefix, member));
                 }
             }
         }
         return null;
     }
+
+    private static string FormatMemberName(string? prefix, string member) =>
+        prefix is null ? member : prefix + member;
 
     private bool OverlayMutatedSinceOpen()
     {
@@ -3924,7 +3929,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsFetchFailure", "GetRows after a WHERE fetch failure (not recorded)"));
         }
-        var cells = new List<OwnedVariant>();
+        var cells = new List<NativeVariant>();
         try
         {
             int rows = 0;
@@ -3963,10 +3968,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                                         $"GetRows on a deleted dynaset row with non-base column {Cursor.Columns[k].Name} ({Cursor.Columns[k].Origin}) (only base-column dynaset deleted rows are recorded)"));
                                 }
                             }
-                            for (int i = rowStart; i < cells.Count; i++)
-                            {
-                                cells[i].Dispose();
-                            }
+                            RecordsetObject.ClearCells(cells, rowStart);
                             cells.RemoveRange(rowStart, cells.Count - rowStart);
                             if (rows == 0)
                             {
@@ -3998,15 +4000,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                                     $"GetRows cell DAO error {failure.Number} on {column.Origin} column {column.Name} (only ACCDB projected expression errors, Decimal(38) 3000, and dynaset deleted rows are recorded)"));
                             }
                         }
-                        for (int i = rowStart; i < cells.Count; i++)
-                        {
-                            cells[i].Dispose();
-                        }
+                        RecordsetObject.ClearCells(cells, rowStart);
                         cells.RemoveRange(rowStart, cells.Count - rowStart);
                         rowFailed = true;
                         break;
                     }
-                    cells.Add(cell.Value ?? OwnedVariant.Adopt(cell.Scalar));
+                    cells.Add(RecordsetObject.TakeCell(cell));
                 }
                 if (rowFailed)
                 {
@@ -4068,19 +4067,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             nint array = rows == 0
                 ? SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount))
                 : SafeArrays.Create(VarType.Variant, (0, colCount), (0, outputRows));
-            NativeVariant* data = rows == 0 || colCount == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
-            for (int i = 0; i < cells.Count; i++)
+            try
             {
-                cells[i].TransferTo(data + i); // dimension 1 (the field) varies fastest
+                NativeVariant* data = rows == 0 || colCount == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
+                for (int i = 0; i < cells.Count; i++)
+                {
+                    data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
+                    cells[i] = default;
+                }
+                return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
             }
-            return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
+            catch
+            {
+                OleAut.SafeArrayDestroy(array);
+                throw;
+            }
         }
         finally
         {
-            foreach (OwnedVariant cell in cells)
-            {
-                cell.Dispose();
-            }
+            RecordsetObject.ClearCells(cells, 0);
         }
     }
 
@@ -4881,7 +4886,66 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return true;
     }
 
+    private readonly record struct SourceCacheEntry(
+        ComDatabaseSession Session,
+        CatalogEntry? Entry,
+        string SourceTableName,
+        string DbName,
+        string TableName);
+
+    private SourceCacheEntry[]? _sourceCache;
+    private ulong _sourceCacheSerial;
+    private int _sourceCacheSqlGen;
+    private int _sourceCacheCatalogEpoch;
+    private PrivateOverlay? _sourceCacheOverlay;
+    private BoundSelect? _sourceCachePlan;
+
+    private SourceCacheEntry[] EnsureSourceCache()
+    {
+        ulong serial = Database.Session.Cache.PublishedSerial;
+        int sqlGen = Database.SqlSchemaGeneration;
+        int catalogEpoch = Database.ExternalCatalogEpoch;
+        PrivateOverlay? overlay = Database.Workspace.Transactions.OverlayOf(Database.Session.Cache);
+        if (_sourceCache is { } cached
+            && _sourceCacheSerial == serial
+            && _sourceCacheSqlGen == sqlGen
+            && _sourceCacheCatalogEpoch == catalogEpoch
+            && ReferenceEquals(_sourceCacheOverlay, overlay)
+            && ReferenceEquals(_sourceCachePlan, Plan))
+        {
+            return cached;
+        }
+        int count = Plan.Sources.Count;
+        var entries = new SourceCacheEntry[count];
+        for (int i = 0; i < count; i++)
+        {
+            ComDatabaseSession session = ResolveSessionOfSource(i, out CatalogEntry? entry);
+            string dbName = SourceDatabaseName(i, session, entry, out string tableName);
+            entries[i] = new SourceCacheEntry(session, entry, Plan.Sources[i].TableName, dbName, tableName);
+        }
+        _sourceCache = entries;
+        _sourceCacheSerial = serial;
+        _sourceCacheSqlGen = sqlGen;
+        _sourceCacheCatalogEpoch = catalogEpoch;
+        _sourceCacheOverlay = overlay;
+        _sourceCachePlan = Plan;
+        return entries;
+    }
+
     internal ComDatabaseSession SessionOfSource(int sourceIndex, out CatalogEntry? entry)
+    {
+        if ((uint)sourceIndex < (uint)Plan.Sources.Count)
+        {
+            SourceCacheEntry[] cache = EnsureSourceCache();
+            ref readonly SourceCacheEntry src = ref cache[sourceIndex];
+            entry = src.Entry;
+            return src.Session;
+        }
+        entry = null;
+        return Database.Session;
+    }
+
+    private ComDatabaseSession ResolveSessionOfSource(int sourceIndex, out CatalogEntry? entry)
     {
         if ((uint)sourceIndex < (uint)Plan.Sources.Count
             && Plan.Sources[sourceIndex].Table is { } table

@@ -91,6 +91,11 @@ public sealed class SqlKeyComparer
 /// </summary>
 public static unsafe class RelationalHash
 {
+    private const int ThreadTextScratchLength = 512;
+
+    [ThreadStatic]
+    private static char[]? t_hashTextScratch;
+
     public static bool TryHashTuple(
         ReadOnlySpan<NativeVariant> cells,
         TextCollation? collation,
@@ -164,9 +169,33 @@ public static unsafe class RelationalHash
                 int len;
                 if (dbCol.Sort is { } s)
                 {
-                    if (!IndexKeys.TryWriteField(keyBuf, new FieldKeyCodec(NativeTypes.Text, s), ascending: true, KeyValue.OfText(chars.ToArray()), out len, extent))
+                    // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): borrow thread-local or pooled char buffer
+                    // instead of allocating chars.ToArray() per hashed Text value.
+                    char[]? rentedChars = null;
+                    char[] textBuf;
+                    if (chars.Length <= ThreadTextScratchLength)
                     {
-                        return false;
+                        textBuf = t_hashTextScratch ??= new char[ThreadTextScratchLength];
+                    }
+                    else
+                    {
+                        rentedChars = ArrayPool<char>.Shared.Rent(chars.Length);
+                        textBuf = rentedChars;
+                    }
+                    try
+                    {
+                        chars.CopyTo(textBuf);
+                        if (!IndexKeys.TryWriteField(keyBuf, new FieldKeyCodec(NativeTypes.Text, s), ascending: true, KeyValue.OfText(textBuf.AsMemory(0, chars.Length)), out len, extent))
+                        {
+                            return false;
+                        }
+                    }
+                    finally
+                    {
+                        if (rentedChars is not null)
+                        {
+                            ArrayPool<char>.Shared.Return(rentedChars);
+                        }
                     }
                 }
                 else

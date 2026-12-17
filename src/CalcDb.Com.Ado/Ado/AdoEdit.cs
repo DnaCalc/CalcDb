@@ -415,8 +415,24 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return null;
         }
         ColumnDescriptor col = _columnMap[ordinal];
-        FieldResult raw = _frame is not null && _frame.Mode != EditMode.None
-            ? _frame.Read(col)
+        bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        if (!editing && col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo bytes directly into BSTR.
+            TextFieldRead text = ReadStoredText(col);
+            if (text.HasText)
+            {
+                return AdoFieldValues.FromTextRead(text, desc, isClientCursor, out failure);
+            }
+            if (!text.Result.Succeeded)
+            {
+                failure = MapReadFailure(text.Result);
+                return null;
+            }
+            return AdoFieldValues.FromNative(text.Result.Value, desc, isClientCursor, out failure);
+        }
+        FieldResult raw = editing
+            ? _frame!.Read(col)
             : ReadStored(col);
         if (!raw.Succeeded)
         {
@@ -428,6 +444,66 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
         }
         return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
+    }
+
+    public CallResult ReadCallResult(int ordinal, bool isClientCursor, out Failure? failure)
+    {
+        failure = null;
+        if (_deletedCurrent && (_frame is null || _frame.Mode == EditMode.None))
+        {
+            failure = AdoSqlErrors.SelfDeletedRow().ComFailure;
+            return default;
+        }
+        if (_failedAddPut && _frame is { Mode: EditMode.AddNew })
+        {
+            if (_failedAddPutRead && _failedAddPutIsNumeric)
+            {
+                failure = AdoSqlErrors.AceUnspecifiedErrorOnRowset().ComFailure;
+                return default;
+            }
+            if (ordinal == _failedAddPutOrdinal)
+            {
+                _failedAddPutRead = true;
+                return CallResult.OfScalar(VarType.Empty, 0);
+            }
+        }
+        AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return default;
+        }
+        ColumnDescriptor col = _columnMap[ordinal];
+        bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        if (!editing && col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo bytes directly into inline owned BSTR.
+            TextFieldRead text = ReadStoredText(col);
+            if (text.HasText)
+            {
+                return AdoFieldValues.CallResultFromTextRead(text, desc, isClientCursor, out failure);
+            }
+            if (!text.Result.Succeeded)
+            {
+                failure = MapReadFailure(text.Result);
+                return default;
+            }
+            return AdoFieldValues.CallResultFromNative(text.Result.Value, desc, isClientCursor, out failure);
+        }
+        FieldResult raw = editing
+            ? _frame!.Read(col)
+            : ReadStored(col);
+        if (!raw.Succeeded)
+        {
+            failure = MapReadFailure(raw);
+            return default;
+        }
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            OwnedVariant? cx = SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
+            return cx is null ? default : CallResult.Of(cx);
+        }
+        return AdoFieldValues.CallResultFromNative(raw.Value, desc, isClientCursor, out failure);
     }
 
     public OwnedVariant? ReadOriginalValue(int ordinal, bool isClientCursor, out Failure? failure)
@@ -449,6 +525,20 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return null;
         }
         ColumnDescriptor col = _columnMap[ordinal];
+        if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            TextFieldRead text = ReadStoredText(col);
+            if (text.HasText)
+            {
+                return AdoFieldValues.FromTextRead(text, desc, isClientCursor, out failure);
+            }
+            if (!text.Result.Succeeded)
+            {
+                failure = MapReadFailure(text.Result);
+                return null;
+            }
+            return AdoFieldValues.FromNative(text.Result.Value, desc, isClientCursor, out failure);
+        }
         FieldResult raw = ReadStored(col);
         if (!raw.Succeeded)
         {
@@ -1203,6 +1293,24 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         return reader.Read(column);
     }
 
+    private TextFieldRead ReadStoredText(ColumnDescriptor column)
+    {
+        if (_currentIndex < 0 || _currentIndex >= _rowIds.Count)
+        {
+            return new TextFieldRead(new FieldResult(default, CursorFailure.NoCurrentRecord));
+        }
+        // BUG-CRB-020: surface a structured cursor storage failure instead of NRE if RowReader.Open returns null.
+        RowReader? reader = EnsureLiveReader(out string? openDetail);
+        if (reader is null)
+        {
+            return new TextFieldRead(new FieldResult(default, CursorFailure.Storage, openDetail));
+        }
+        // Force a fresh page pin so external same-process writes or transaction commits/rollbacks are never stale.
+        reader.Position(null);
+        reader.Position(_rowIds[_currentIndex]);
+        return reader.ReadText(column);
+    }
+
     private void CaptureOriginalSnapshot(bool fromFrame)
     {
         DisposeOriginalSnapshot();
@@ -1211,12 +1319,23 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             for (int i = 0; i < _columns.Length; i++)
             {
+                ColumnDescriptor col = _columnMap[i];
+                if (!(fromFrame && _frame is not null) && col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+                {
+                    TextFieldRead text = ReadStoredText(col);
+                    snap[i] = text.HasText
+                        ? AdoFieldValues.FromTextRead(text, _columns[i], isClientCursor: false, out _) ?? OwnedVariant.Null()
+                        : text.Result.Succeeded
+                            ? AdoFieldValues.FromNative(text.Result.Value, _columns[i], isClientCursor: false, out _) ?? OwnedVariant.Null()
+                            : OwnedVariant.Null();
+                    continue;
+                }
                 FieldResult raw = fromFrame && _frame is not null
-                    ? _frame.Read(_columnMap[i])
-                    : ReadStored(_columnMap[i]);
+                    ? _frame.Read(col)
+                    : ReadStored(col);
                 if (raw.Succeeded)
                 {
-                    if (_columnMap[i].TypeCode == NativeTypes.Complex)
+                    if (col.TypeCode == NativeTypes.Complex)
                     {
                         snap[i] = SelectRowSource.ReadComplexFieldValue(_session, _columns[i], raw.Value, out _) ?? OwnedVariant.Null();
                     }
@@ -1330,7 +1449,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
         public FieldResult Read(ColumnDescriptor column) => owner.ReadStored(column);
 
-        public TextFieldRead ReadText(ColumnDescriptor column) => new(owner.ReadStored(column));
+        public TextFieldRead ReadText(ColumnDescriptor column) => owner.ReadStoredText(column);
 
         public void OnRowDeleted()
         {

@@ -417,6 +417,181 @@ internal sealed record AdoFieldDescriptor(
 internal static unsafe class AdoFieldValues
 {
     /// <summary>
+    /// Project a borrowed <see cref="TextFieldRead"/> directly into an ADO <see cref="OwnedVariant"/> without an
+    /// intermediate managed <see cref="string"/> (D-STRING-1, RQ-PERF-01, The Plan §3.2, perf-text-borrowed-consumers).
+    /// Null, calculated text, and non-text fallbacks delegate to <see cref="FromNative"/>.
+    /// </summary>
+    public static OwnedVariant? FromTextRead(TextFieldRead text, AdoFieldDescriptor desc, bool isClientCursor, out Failure? refusal)
+    {
+        if (text.HasText)
+        {
+            refusal = null;
+            nint bstr = Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest));
+            try
+            {
+                return OwnedVariant.Adopt(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr });
+            }
+            catch
+            {
+                Bstrs.Free(bstr);
+                throw;
+            }
+        }
+        return FromNative(text.Result.Value, desc, isClientCursor, out refusal);
+    }
+
+    /// <summary>
+    /// Project a borrowed <see cref="TextFieldRead"/> directly into an inline <see cref="CallResult"/> owned BSTR
+    /// without allocating a managed <see cref="string"/> or <see cref="OwnedVariant"/> (D-STRING-1, RQ-PERF-01,
+    /// The Plan §3.2, perf-text-borrowed-consumers).
+    /// </summary>
+    public static CallResult CallResultFromTextRead(TextFieldRead text, AdoFieldDescriptor desc, bool isClientCursor, out Failure? refusal)
+    {
+        if (text.HasText)
+        {
+            refusal = null;
+            return CallResult.OfOwnedBstr(Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest)));
+        }
+        return CallResultFromNative(text.Result.Value, desc, isClientCursor, out refusal);
+    }
+
+    /// <summary>
+    /// Project a raw <see cref="NativeValue"/> into an inline <see cref="CallResult"/> for scalars and BSTRs,
+    /// avoiding <see cref="OwnedVariant"/> allocations on per-row ADO reads (D-STRING-1, The Plan §3.2).
+    /// </summary>
+    public static CallResult CallResultFromNative(NativeValue v, AdoFieldDescriptor desc, bool isClientCursor, out Failure? refusal)
+    {
+        refusal = null;
+        switch (v.Kind)
+        {
+            case NativeKind.Null:
+                return CallResult.OfScalar(VarType.Null, 0);
+            case NativeKind.Boolean:
+                return desc.AdoType == 2
+                    ? CallResult.OfScalar(VarType.I2, v.Boolean ? (ushort)0xFFFF : 0)
+                    : CallResult.OfScalar(VarType.Bool, v.Boolean ? 0xFFFF : 0);
+            case NativeKind.Byte:
+                return isClientCursor
+                    ? CallResult.OfScalar(VarType.UI1, (byte)v.Integer)
+                    : CallResult.OfScalar(VarType.I2, (byte)v.Integer);
+            case NativeKind.Integer:
+                return CallResult.OfScalar(VarType.I2, (ushort)(short)v.Integer);
+            case NativeKind.Long:
+                return CallResult.OfScalar(VarType.I4, (uint)(int)v.Integer);
+            case NativeKind.Currency:
+                return CallResult.OfScalar(VarType.Currency, v.Integer);
+            case NativeKind.Single:
+                return CallResult.OfScalar(VarType.R4, (uint)v.Bits);
+            case NativeKind.Double:
+                return CallResult.OfScalar(VarType.R8, (long)v.Bits);
+            case NativeKind.DateTime:
+                return CallResult.OfScalar(VarType.Date, (long)v.Bits);
+            case NativeKind.Text:
+                {
+                    string s = v.Text ?? "";
+                    return CallResult.OfOwnedBstr(Bstrs.FromUnits(s.Length, s, static (dest, str) => str.AsSpan().CopyTo(dest)));
+                }
+            default:
+                {
+                    OwnedVariant? ov = FromNative(v, desc, isClientCursor, out refusal);
+                    return ov is null ? default : CallResult.Of(ov);
+                }
+        }
+    }
+
+    /// <summary>
+    /// Project a <see cref="NativeVariant"/> produced by <see cref="SelectCursor.Read"/> into an inline
+    /// <see cref="CallResult"/> for scalars and BSTRs without allocating an <see cref="OwnedVariant"/> per cell
+    /// (D-STRING-1, The Plan §3.2, perf-text-borrowed-consumers).
+    /// </summary>
+    public static CallResult CallResultFromSqlVariant(in NativeVariant v, AdoFieldDescriptor desc, bool isClientCursor, out Failure? refusal)
+    {
+        refusal = null;
+        switch ((VarType)v.Vt)
+        {
+            case VarType.Empty:
+                return CallResult.OfScalar(VarType.Empty, 0);
+            case VarType.Null:
+                return CallResult.OfScalar(VarType.Null, 0);
+            case VarType.Bool:
+                {
+                    bool b = (short)v.Int64 != 0;
+                    return desc.AdoType == 2
+                        ? CallResult.OfScalar(VarType.I2, b ? (ushort)0xFFFF : 0)
+                        : CallResult.OfScalar(VarType.Bool, b ? 0xFFFF : 0);
+                }
+            case VarType.UI1:
+                {
+                    byte val = (byte)v.Int64;
+                    return isClientCursor
+                        ? CallResult.OfScalar(VarType.UI1, val)
+                        : CallResult.OfScalar(VarType.I2, val);
+                }
+            case VarType.I2:
+                return CallResult.OfScalar(VarType.I2, (ushort)(short)v.Int64);
+            case VarType.I4:
+                return CallResult.OfScalar(VarType.I4, (uint)(int)v.Int64);
+            case VarType.Currency:
+                return CallResult.OfScalar(VarType.Currency, v.Int64);
+            case VarType.R4:
+                return CallResult.OfScalar(VarType.R4, (uint)(int)v.Int64);
+            case VarType.R8:
+                return CallResult.OfScalar(VarType.R8, v.Int64);
+            case VarType.Date:
+                return CallResult.OfScalar(VarType.Date, v.Int64);
+            case VarType.Bstr:
+                if (desc.AdoType == 135)
+                {
+                    // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[0].1[1].1, dt2-params-ado-cmd-accdb, dt2-select-aggregates-dao-ado-accdb:
+                    // ACE OLE DB fails 0x80040E21 on IID_IRowset when reading any non-Null DATETIME2 value through ADO Field.Value.
+                    refusal = AdoSqlErrors.DateTime2ReadFailure().ComFailure;
+                    return default;
+                }
+                return CallResult.OfOwnedBstr(v.Pointer == 0
+                    ? Bstrs.FromUnits(0, 0, static (_, _) => { })
+                    : Bstrs.FromBytes(Bstrs.Bytes(v.Pointer)));
+            default:
+                {
+                    OwnedVariant? ov = FromSqlVariant(v, desc, isClientCursor, out refusal);
+                    return ov is null ? default : CallResult.Of(ov);
+                }
+        }
+    }
+
+    /// <summary>
+    /// Project an existing materialized <see cref="OwnedVariant"/> (from <see cref="MemoryRowSource"/> or
+    /// <see cref="ClientBatchRowSource"/>) into an inline <see cref="CallResult"/> for scalars and BSTRs without
+    /// allocating a cloned <see cref="OwnedVariant"/> per read (D-STRING-1, The Plan §3.2).
+    /// </summary>
+    public static CallResult CallResultFromOwnedVariant(OwnedVariant source, bool preserveReference)
+    {
+        NativeVariant* cell = source.Pointer;
+        var vt = (VarType)cell->Vt;
+        switch (vt)
+        {
+            case VarType.Empty:
+            case VarType.Null:
+            case VarType.Bool:
+            case VarType.UI1:
+            case VarType.I2:
+            case VarType.I4:
+            case VarType.UI4:
+            case VarType.I8:
+            case VarType.Currency:
+            case VarType.R4:
+            case VarType.R8:
+            case VarType.Date:
+                return CallResult.OfScalar(vt, cell->Int64);
+            case VarType.Bstr:
+                return cell->Pointer == 0
+                    ? CallResult.OfOwnedBstr(0)
+                    : CallResult.OfOwnedBstr(Bstrs.FromBytes(Bstrs.Bytes(cell->Pointer)));
+            default:
+                return CallResult.Of(preserveReference ? source.CopyPreservingReference() : Clone(source));
+        }
+    }
+
+    /// <summary>
     /// Project a raw <see cref="NativeValue"/> (from <see cref="IRecordCursor"/>) into an ADO <see cref="OwnedVariant"/>.
     /// Applies ACE's recorded ADO rules:
     /// - Byte: <c>VT_I2</c> on server cursor, <c>VT_UI1</c> on client cursor (r-ado-1b/fields-meta-mdb, qualified.md).

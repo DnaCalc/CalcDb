@@ -132,31 +132,29 @@ internal static unsafe class AdoBulk
                     }
                     for (int c = 0; c < colCount; c++)
                     {
-                        OwnedVariant? val = rs.ReadCurrentRowCell(colOrdinals[c], out Failure? readFail);
-                        if (val is null)
+                        CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
+                        if (readFail is not null)
                         {
                             OleAut.SafeArrayDestroy(psaDirect);
-                            return CallResult.Fail(readFail!);
+                            return CallResult.Fail(readFail);
                         }
                         NativeVariant* dst = (NativeVariant*)SafeArrays.ElementPointer(psaDirect, c, r);
-                        val.TransferTo(dst);
-                        val.Dispose();
+                        TransferCell(val, dst);
                     }
                 }
+                rs.AdvancePositionAfterBulk(startIndex + rowCount);
+                rs.ClearConnectionErrors();
+                return CallResult.Of(OwnedVariant.TakeArray(psaDirect, VarType.Variant));
             }
             catch
             {
                 OleAut.SafeArrayDestroy(psaDirect);
                 throw;
             }
-
-            rs.AdvancePositionAfterBulk(startIndex + rowCount);
-            rs.ClearConnectionErrors();
-            return CallResult.Of(OwnedVariant.TakeArray(psaDirect, VarType.Variant));
         }
 
-        // Unknown-count cursor (e.g. server ForwardOnly): flat cell buffer avoids per-row OwnedVariant[] allocations.
-        var flatCells = new List<OwnedVariant>();
+        // Unknown-count cursor (e.g. server ForwardOnly): flat NativeVariant buffer avoids per-cell OwnedVariant allocations (D-STRING-1, The Plan §3.2).
+        var flatCells = new List<NativeVariant>();
         int current = startIndex;
         int fetchedRows = 0;
 
@@ -168,7 +166,7 @@ internal static unsafe class AdoBulk
                 {
                     if (seekFail is not null)
                     {
-                        DisposeCells(flatCells);
+                        ClearCells(flatCells);
                         return CallResult.Fail(seekFail);
                     }
                     break;
@@ -176,13 +174,13 @@ internal static unsafe class AdoBulk
 
                 for (int c = 0; c < colCount; c++)
                 {
-                    OwnedVariant? val = rs.ReadCurrentRowCell(colOrdinals[c], out Failure? readFail);
-                    if (val is null)
+                    CallResult val = rs.ReadCurrentRowCellResult(colOrdinals[c], out Failure? readFail);
+                    if (readFail is not null)
                     {
-                        DisposeCells(flatCells);
-                        return CallResult.Fail(readFail!);
+                        ClearCells(flatCells);
+                        return CallResult.Fail(readFail);
                     }
-                    flatCells.Add(val);
+                    flatCells.Add(TakeCell(val));
                 }
                 fetchedRows++;
                 current++;
@@ -202,9 +200,14 @@ internal static unsafe class AdoBulk
                     for (int c = 0; c < colCount; c++)
                     {
                         NativeVariant* dst = (NativeVariant*)SafeArrays.ElementPointer(psa, c, r);
-                        flatCells[idx++].TransferTo(dst);
+                        *dst = flatCells[idx];
+                        flatCells[idx] = default;
+                        idx++;
                     }
                 }
+                rs.AdvancePositionAfterBulk(current);
+                rs.ClearConnectionErrors();
+                return CallResult.Of(OwnedVariant.TakeArray(psa, VarType.Variant));
             }
             catch
             {
@@ -213,16 +216,12 @@ internal static unsafe class AdoBulk
             }
             finally
             {
-                DisposeCells(flatCells);
+                ClearCells(flatCells);
             }
-
-            rs.AdvancePositionAfterBulk(current);
-            rs.ClearConnectionErrors();
-            return CallResult.Of(OwnedVariant.TakeArray(psa, VarType.Variant));
         }
         catch
         {
-            DisposeCells(flatCells);
+            ClearCells(flatCells);
             throw;
         }
     }
@@ -482,11 +481,40 @@ internal static unsafe class AdoBulk
         return true;
     }
 
-    private static void DisposeCells(List<OwnedVariant> cells)
+    private static void TransferCell(CallResult cell, NativeVariant* dst)
     {
-        foreach (OwnedVariant cell in cells)
+        if (cell.Value is { } owned)
         {
-            cell?.Dispose();
+            owned.TransferTo(dst);
+            owned.Dispose();
+        }
+        else
+        {
+            *dst = cell.Scalar;
+        }
+    }
+
+    private static NativeVariant TakeCell(CallResult cell)
+    {
+        if (cell.Value is { } owned)
+        {
+            NativeVariant raw = default;
+            owned.TransferTo(&raw);
+            owned.Dispose();
+            return raw;
+        }
+        return cell.Scalar;
+    }
+
+    private static void ClearCells(List<NativeVariant> cells)
+    {
+        for (int i = 0; i < cells.Count; i++)
+        {
+            NativeVariant v = cells[i];
+            if (v.Vt != 0)
+            {
+                OleAut.VariantClear(&v);
+            }
         }
         cells.Clear();
     }

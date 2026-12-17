@@ -35,6 +35,17 @@ internal interface IAdoRowSource : IDisposable
 
     /// <summary>Read column <paramref name="ordinal"/> of the current row as an ADO <see cref="OwnedVariant"/>.</summary>
     OwnedVariant? ReadValue(int ordinal, bool isClientCursor, out Failure? failure);
+
+    /// <summary>
+    /// Read column <paramref name="ordinal"/> of the current row as an inline <see cref="CallResult"/> (scalars and
+    /// owned BSTRs inline, avoiding per-row <see cref="OwnedVariant"/> and managed <see cref="string"/> allocations;
+    /// D-STRING-1, RQ-PERF-01, The Plan §3.2, perf-text-borrowed-consumers).
+    /// </summary>
+    CallResult ReadCallResult(int ordinal, bool isClientCursor, out Failure? failure)
+    {
+        OwnedVariant? val = ReadValue(ordinal, isClientCursor, out failure);
+        return val is null ? default : CallResult.Of(val);
+    }
 }
 
 internal enum AdoSelectRoute
@@ -750,6 +761,64 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         return AdoFieldValues.FromSqlVariant(sqlVal, desc, isClientCursor, out failure);
     }
 
+    public CallResult ReadCallResult(int ordinal, bool isClientCursor, out Failure? failure)
+    {
+        failure = null;
+        AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return default;
+        }
+        if (desc.IsBaseTableColumn
+            && (desc.AdoType is 204 or 205
+                || desc.BaseColumn?.TypeCode is NativeTypes.Guid or NativeTypes.Numeric or NativeTypes.Complex))
+        {
+            OwnedVariant? special = ReadValue(ordinal, isClientCursor, out failure);
+            return special is null ? default : CallResult.Of(special);
+        }
+
+        _session.Sql.ClearLastLinkedError();
+        bool ok = _cursor.Read(ordinal, out NativeVariant sqlVal, out SqlFailure? sqlFail);
+        if (!ok)
+        {
+            if (_session.TryLinkedTargetRefusal(sqlFail!, out failure))
+            {
+                return default;
+            }
+            if (sqlFail is { Number: 3021 })
+            {
+                failure = AdoObject.AdoFailure(AdoErrors.NoCurrentRecord, "ADODB.Field", AdoTypes.Field.Iid);
+                return default;
+            }
+            if (sqlFail!.IsNotModelled)
+            {
+                failure = Failure.NotModelled(sqlFail.NotModelled!, sqlFail.Message);
+                return default;
+            }
+            if (!_isSavedQuery && !desc.IsBaseTableColumn && sqlFail.Number is 3464 or 11 or 6 or 94 or 3071)
+            {
+                return CallResult.OfScalar(VarType.Empty, 0);
+            }
+            MappedProviderError? mapped = AdoSqlErrors.TryMap(sqlFail, _isSavedQuery, out Failure? unmodelled, isSelect: true);
+            failure = mapped?.ComFailure ?? unmodelled;
+            return default;
+        }
+        if (desc.AdoType == 135 && (VarType)sqlVal.Vt is not (VarType.Null or VarType.Empty))
+        {
+            failure = AdoSqlErrors.DateTime2ReadFailure().ComFailure;
+            return default;
+        }
+        if (!desc.IsBaseTableColumn && !desc.IsComplexChildValue && (VarType)sqlVal.Vt == (VarType.Array | VarType.UI1))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoSqlBinaryNonBaseColumn",
+                $"ADO SQL SELECT byte-array value for non-base-table column '{desc.Name}' is not recorded");
+            return default;
+        }
+        return AdoFieldValues.CallResultFromSqlVariant(sqlVal, desc, isClientCursor, out failure);
+    }
+
     internal static OwnedVariant? ReadComplexFieldValue(
         AdoOpenSession session,
         AdoFieldDescriptor desc,
@@ -1062,7 +1131,25 @@ internal sealed class TableRowSource : IAdoRowSource
             failure = metaRefusal;
             return null;
         }
-        FieldResult raw = _cursor.Read(_table.Columns[ordinal]);
+        ColumnDescriptor col = _table.Columns[ordinal];
+        if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo bytes directly into BSTR.
+            TextFieldRead text = _cursor.ReadText(col);
+            if (text.HasText)
+            {
+                return AdoFieldValues.FromTextRead(text, desc, isClientCursor, out failure);
+            }
+            if (!text.Result.Succeeded)
+            {
+                failure = text.Result.Failure == CursorFailure.DeletedRecord
+                    ? AdoSqlErrors.RecordIsDeleted().ComFailure
+                    : Failure.NotImplemented($"ADO Field.Value table read failed: {text.Result.Failure} {text.Result.Detail}");
+                return null;
+            }
+            return AdoFieldValues.FromNative(text.Result.Value, desc, isClientCursor, out failure);
+        }
+        FieldResult raw = _cursor.Read(col);
         if (!raw.Succeeded)
         {
             failure = raw.Failure == CursorFailure.DeletedRecord
@@ -1070,11 +1157,54 @@ internal sealed class TableRowSource : IAdoRowSource
                 : Failure.NotImplemented($"ADO Field.Value table read failed: {raw.Failure} {raw.Detail}");
             return null;
         }
-        if (_table.Columns[ordinal].TypeCode == NativeTypes.Complex)
+        if (col.TypeCode == NativeTypes.Complex)
         {
             return SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
         }
         return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
+    }
+
+    public CallResult ReadCallResult(int ordinal, bool isClientCursor, out Failure? failure)
+    {
+        failure = null;
+        AdoFieldDescriptor desc = _columns[ordinal];
+        if (desc.MetadataRefusal is { } metaRefusal)
+        {
+            failure = metaRefusal;
+            return default;
+        }
+        ColumnDescriptor col = _table.Columns[ordinal];
+        if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
+        {
+            // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo bytes directly into inline owned BSTR.
+            TextFieldRead text = _cursor.ReadText(col);
+            if (text.HasText)
+            {
+                return AdoFieldValues.CallResultFromTextRead(text, desc, isClientCursor, out failure);
+            }
+            if (!text.Result.Succeeded)
+            {
+                failure = text.Result.Failure == CursorFailure.DeletedRecord
+                    ? AdoSqlErrors.RecordIsDeleted().ComFailure
+                    : Failure.NotImplemented($"ADO Field.Value table read failed: {text.Result.Failure} {text.Result.Detail}");
+                return default;
+            }
+            return AdoFieldValues.CallResultFromNative(text.Result.Value, desc, isClientCursor, out failure);
+        }
+        FieldResult raw = _cursor.Read(col);
+        if (!raw.Succeeded)
+        {
+            failure = raw.Failure == CursorFailure.DeletedRecord
+                ? AdoSqlErrors.RecordIsDeleted().ComFailure
+                : Failure.NotImplemented($"ADO Field.Value table read failed: {raw.Failure} {raw.Detail}");
+            return default;
+        }
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            OwnedVariant? cx = SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
+            return cx is null ? default : CallResult.Of(cx);
+        }
+        return AdoFieldValues.CallResultFromNative(raw.Value, desc, isClientCursor, out failure);
     }
 
     public void Dispose() => _cursor.Dispose();
@@ -1466,6 +1596,27 @@ internal sealed class MemoryRowSource : IAdoRowSource
 
     public OwnedVariant? ReadValue(int ordinal, bool isClientCursor, out Failure? failure) =>
         ReadValueAt(_current, ordinal, out failure);
+
+    public CallResult ReadCallResult(int ordinal, bool isClientCursor, out Failure? failure)
+    {
+        lock (_fetchGate)
+        {
+            MemoryCell[] row = _rows[_current];
+            if (row.Length == 0 && _deferredSeekErrors is not null && _deferredSeekErrors.TryGetValue(_current, out MappedProviderError seekErr))
+            {
+                failure = seekErr.ComFailure;
+                return default;
+            }
+            MemoryCell cell = row[ordinal];
+            if (cell.Refusal is { } refusal)
+            {
+                failure = refusal;
+                return default;
+            }
+            failure = null;
+            return AdoFieldValues.CallResultFromOwnedVariant(cell.Value!, preserveReference: false);
+        }
+    }
 
     internal OwnedVariant? ReadValueAt(int rowIndex, int ordinal, out Failure? failure)
     {
@@ -2971,7 +3122,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return true;
     }
 
-    private bool CheckCellReadAfterFetch(int ordinal, OwnedVariant val, out Failure? failure)
+    private bool CheckCellReadAfterFetch(int ordinal, OwnedVariant val, out Failure? failure) =>
+        CheckCellReadAfterFetch(ordinal, val.Type, out failure);
+
+    private bool CheckCellReadAfterFetch(int ordinal, VarType vt, out Failure? failure)
     {
         failure = null;
         AdoFieldDescriptor desc = _rows!.Columns[ordinal];
@@ -2981,7 +3135,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (_openedSelectContext is { IsMdb: false, Route: AdoSelectRoute.RecordsetOpenSql, CursorLocation: 2, CursorType: 0, LockType: 1 }
             && desc.IsBaseTableColumn
             && desc.AdoType == 205
-            && val.Type is not (VarType.Null or VarType.Empty))
+            && vt is not (VarType.Null or VarType.Empty))
         {
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
@@ -2993,6 +3147,49 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     internal OwnedVariant? ReadCurrentRowCell(int ordinal, out Failure? failure) =>
         ReadCurrentRowCellChecked(ordinal, isFieldValueCall: false, out _, out failure);
+
+    internal CallResult ReadCurrentRowCellResult(int ordinal, out Failure? failure) =>
+        ReadCurrentRowCellResultChecked(ordinal, isFieldValueCall: false, out _, out failure);
+
+    internal CallResult ReadCurrentRowCellResultChecked(
+        int ordinal,
+        bool isFieldValueCall,
+        out MappedProviderError? providerError,
+        out Failure? failure)
+    {
+        if (!CheckCellReadBeforeFetch(ordinal, isFieldValueCall, out providerError, out failure))
+        {
+            return default;
+        }
+        CallResult res = _rows!.ReadCallResult(ordinal, IsClientCursor, out Failure? readFail);
+        if (readFail is not null)
+        {
+            if (readFail is { Scode: HResultDeletedRecord })
+            {
+                providerError = DeletedRowError();
+            }
+            else if (readFail is { Scode: HResultErrorsOccurred } && _rows.Columns[ordinal].AdoType == 135)
+            {
+                providerError = AdoSqlErrors.DateTime2ReadFailure();
+            }
+            failure = readFail;
+            return default;
+        }
+        VarType vt = res.HasScalar ? (VarType)res.Scalar.Vt : res.Value!.Type;
+        if (!CheckCellReadAfterFetch(ordinal, vt, out failure))
+        {
+            if (res.Value is { } ov)
+            {
+                ov.Dispose();
+            }
+            else
+            {
+                res.ReleaseUntaken();
+            }
+            return default;
+        }
+        return res;
+    }
 
     internal OwnedVariant? ReadCurrentRowCellChecked(
         int ordinal,
@@ -8810,16 +9007,16 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 ClearConnectionErrors();
                 return field.Fail(AdoErrors.NoCurrentRecord);
             }
-            OwnedVariant? clientVal = cb.ReadValue(ordinal, isClientCursor: true, out Failure? clientFail);
-            if (clientVal is null)
+            CallResult clientRes = cb.ReadCallResult(ordinal, isClientCursor: true, out Failure? clientFail);
+            if (clientFail is not null)
             {
                 if (clientFail is { Scode: HResultDeletedRecord })
                 {
                     ReportProviderError(AdoSqlErrors.ClientDeletedRowHandle());
                 }
-                return CallResult.Fail(clientFail!);
+                return CallResult.Fail(clientFail);
             }
-            return CallResult.Of(clientVal);
+            return clientRes;
         }
         if (!IsEditingNew && (_bof || _eof || _suspendedAfterForwardMoveLast))
         {
@@ -8835,18 +9032,18 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return seekFail is not null ? CallResult.Fail(seekFail) : field.Fail(AdoErrors.NoCurrentRecord);
         }
-        OwnedVariant? val = ReadCurrentRowCellChecked(
+        CallResult val = ReadCurrentRowCellResultChecked(
             ordinal,
             isFieldValueCall: true,
             out MappedProviderError? providerError,
             out Failure? readFail);
-        if (val is null)
+        if (readFail is not null)
         {
             if (providerError is { } pe)
             {
                 ReportProviderError(pe);
             }
-            return CallResult.Fail(readFail!);
+            return CallResult.Fail(readFail);
         }
         if (!IsClientCursor
             && _effectiveCursorType == 0
@@ -8856,7 +9053,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             (_serverValueReadOrdinals ??= []).Add(ordinal);
         }
-        return CallResult.Of(val);
+        return val;
     }
 
     public CallResult ReadFieldGetChunk(int ordinal, int length, AdoFieldObject field)

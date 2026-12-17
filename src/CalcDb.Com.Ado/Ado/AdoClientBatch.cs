@@ -1574,21 +1574,50 @@ internal sealed unsafe class ClientRowBuffer
             ColumnDescriptor[] columnMap = _columnMap!;
             for (int i = 0; i < _columns.Length; i++)
             {
-                FieldResult raw = reader.Read(columnMap[i]);
-                if (!raw.Succeeded)
+                ColumnDescriptor col = columnMap[i];
+                OwnedVariant? v;
+                if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
                 {
-                    DisposeVariants(arr, i);
-                    if (treatCursorFailureAsDeleted || raw.Failure is CursorFailure.DeletedRecord or CursorFailure.NoCurrentRecord)
+                    // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo directly into BSTR.
+                    TextFieldRead text = reader.ReadText(col);
+                    if (text.HasText)
                     {
-                        deleted = true;
+                        v = AdoFieldValues.FromTextRead(text, _columns[i], isClientCursor: true, out refusal);
+                    }
+                    else if (!text.Result.Succeeded)
+                    {
+                        DisposeVariants(arr, i);
+                        if (treatCursorFailureAsDeleted || text.Result.Failure is CursorFailure.DeletedRecord or CursorFailure.NoCurrentRecord)
+                        {
+                            deleted = true;
+                            return false;
+                        }
+                        refusal = Failure.NotImplemented($"Client batch row read failed: {text.Result.Failure} {text.Result.Detail}");
                         return false;
                     }
-                    refusal = Failure.NotImplemented($"Client batch row read failed: {raw.Failure} {raw.Detail}");
-                    return false;
+                    else
+                    {
+                        v = AdoFieldValues.FromNative(text.Result.Value, _columns[i], isClientCursor: true, out refusal);
+                    }
                 }
-                OwnedVariant? v = columnMap[i].TypeCode == NativeTypes.Complex && _session is not null
-                    ? SelectRowSource.ReadComplexFieldValue(_session, _columns[i], raw.Value, out refusal)
-                    : AdoFieldValues.FromNative(raw.Value, _columns[i], isClientCursor: true, out refusal);
+                else
+                {
+                    FieldResult raw = reader.Read(col);
+                    if (!raw.Succeeded)
+                    {
+                        DisposeVariants(arr, i);
+                        if (treatCursorFailureAsDeleted || raw.Failure is CursorFailure.DeletedRecord or CursorFailure.NoCurrentRecord)
+                        {
+                            deleted = true;
+                            return false;
+                        }
+                        refusal = Failure.NotImplemented($"Client batch row read failed: {raw.Failure} {raw.Detail}");
+                        return false;
+                    }
+                    v = col.TypeCode == NativeTypes.Complex && _session is not null
+                        ? SelectRowSource.ReadComplexFieldValue(_session, _columns[i], raw.Value, out refusal)
+                        : AdoFieldValues.FromNative(raw.Value, _columns[i], isClientCursor: true, out refusal);
+                }
                 if (v is null)
                 {
                     DisposeVariants(arr, i);
@@ -1625,16 +1654,40 @@ internal sealed unsafe class ClientRowBuffer
         {
             for (int i = 0; i < n; i++)
             {
-                FieldResult raw = reader.Read(columnMap[i]);
-                if (!raw.Succeeded)
+                ColumnDescriptor col = columnMap[i];
+                OwnedVariant? v;
+                if (col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
                 {
-                    refusal = Failure.NotImplemented($"Client batch open row read failed: {raw.Failure} {raw.Detail}");
-                    DisposePartial(current, original, underlying, filled);
-                    return null;
+                    // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo directly into BSTR.
+                    TextFieldRead text = reader.ReadText(col);
+                    if (text.HasText)
+                    {
+                        v = AdoFieldValues.FromTextRead(text, columns[i], isClientCursor: true, out refusal);
+                    }
+                    else if (!text.Result.Succeeded)
+                    {
+                        refusal = Failure.NotImplemented($"Client batch open row read failed: {text.Result.Failure} {text.Result.Detail}");
+                        DisposePartial(current, original, underlying, filled);
+                        return null;
+                    }
+                    else
+                    {
+                        v = AdoFieldValues.FromNative(text.Result.Value, columns[i], isClientCursor: true, out refusal);
+                    }
                 }
-                OwnedVariant? v = columnMap[i].TypeCode == NativeTypes.Complex
-                    ? SelectRowSource.ReadComplexFieldValue(session, columns[i], raw.Value, out refusal)
-                    : AdoFieldValues.FromNative(raw.Value, columns[i], isClientCursor: true, out refusal);
+                else
+                {
+                    FieldResult raw = reader.Read(col);
+                    if (!raw.Succeeded)
+                    {
+                        refusal = Failure.NotImplemented($"Client batch open row read failed: {raw.Failure} {raw.Detail}");
+                        DisposePartial(current, original, underlying, filled);
+                        return null;
+                    }
+                    v = col.TypeCode == NativeTypes.Complex
+                        ? SelectRowSource.ReadComplexFieldValue(session, columns[i], raw.Value, out refusal)
+                        : AdoFieldValues.FromNative(raw.Value, columns[i], isClientCursor: true, out refusal);
+                }
                 if (v is null)
                 {
                     DisposePartial(current, original, underlying, filled);
@@ -2244,7 +2297,21 @@ internal sealed unsafe class ClientRowBuffer
             return reader.Read(column);
         }
 
-        public TextFieldRead ReadText(ColumnDescriptor column) => new(Read(column));
+        public TextFieldRead ReadText(ColumnDescriptor column)
+        {
+            if (_currentRow is not { } row)
+            {
+                return new TextFieldRead(new FieldResult(default, CursorFailure.NoCurrentRecord));
+            }
+            RowReader? reader = EnsureReader(out string? openDetail);
+            if (reader is null)
+            {
+                return new TextFieldRead(new FieldResult(default, CursorFailure.Storage, openDetail));
+            }
+            reader.Position(null);
+            reader.Position(row);
+            return reader.ReadText(column);
+        }
 
         public void OnRowDeleted() => _currentRow = null;
 
@@ -2495,6 +2562,30 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             return null;
         }
         return row.Current[ordinal].CopyPreservingReference();
+    }
+
+    public CallResult ReadCallResult(int ordinal, bool isClientCursor, out Failure? failure)
+    {
+        failure = null;
+        ClientRow? row = ActiveRow;
+        if (row is null)
+        {
+            failure = AdoObject.AdoFailure(AdoErrors.NoCurrentRecord, "ADODB.Field", AdoTypes.Field.Iid);
+            return default;
+        }
+        if (row.State is ClientRowState.Deleted or ClientRowState.Purged)
+        {
+            failure = AdoSqlErrors.ClientDeletedRowHandle().ComFailure;
+            return default;
+        }
+        if (_buffer.IsLiveBinaryGuard && !_isBatchOptimistic && _buffer.Columns[ordinal].AdoType is 204 or 205)
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoSqlBinaryCursor",
+                $"Reading Binary/OLE field '{_buffer.Columns[ordinal].Name}' on live client batch SELECT is not recorded");
+            return default;
+        }
+        return AdoFieldValues.CallResultFromOwnedVariant(row.Current[ordinal], preserveReference: true);
     }
 
     public OwnedVariant? ReadOriginalValue(int ordinal, out Failure? failure)

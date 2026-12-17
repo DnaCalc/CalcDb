@@ -2201,12 +2201,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return new Prepared
             {
                 Database = database,
-                Columns = _columns, PivotCells = _pivotCells, RowHeadingCount = _rowHeadingCount, PivotWidth = _pivotWidth,
-                Constants = _constants, ConstantIsGuid = _constantIsGuid, Types = _types, TypeOpen = _open, ReadFailures = _reads, Rows = rows, Slots = _slots, SlotWidth = _slotWidth,
-                DerivedSlots = _derivedSlots, DerivedWidth = _derivedWidth, JoinedDerived = _joinedDerived, ComplexSlots = _complexSlots, ComplexWidth = _complexWidth, Tuples = _tuples, Parameters = parameters, OuterValues = outerValues,
-                SubqueryCells = _subqueryCells, IsSubquery = isSubquery, JoinOrderIdentified = _joinOrderIdentified, Ambiguity = ambiguity,
-                PopulationMode = popMode, PopulationOpenName = popOpenName, PopulationOpenDetail = popOpenDetail,
-                StreamIndex = streamIndex, StreamCandidates = streamCandidates,
+                Columns = _columns,
+                PivotCells = _pivotCells,
+                RowHeadingCount = _rowHeadingCount,
+                PivotWidth = _pivotWidth,
+                Constants = _constants,
+                ConstantIsGuid = _constantIsGuid,
+                Types = _types,
+                TypeOpen = _open,
+                ReadFailures = _reads,
+                Rows = rows,
+                Slots = _slots,
+                SlotWidth = _slotWidth,
+                DerivedSlots = _derivedSlots,
+                DerivedWidth = _derivedWidth,
+                JoinedDerived = _joinedDerived,
+                ComplexSlots = _complexSlots,
+                ComplexWidth = _complexWidth,
+                Tuples = _tuples,
+                Parameters = parameters,
+                OuterValues = outerValues,
+                SubqueryCells = _subqueryCells,
+                IsSubquery = isSubquery,
+                JoinOrderIdentified = _joinOrderIdentified,
+                Ambiguity = ambiguity,
+                PopulationMode = popMode,
+                PopulationOpenName = popOpenName,
+                PopulationOpenDetail = popOpenDetail,
+                StreamIndex = streamIndex,
+                StreamCandidates = streamCandidates,
                 UnionRowMoveFailures = _unionRowMoveFailures,
             };
         }
@@ -2394,244 +2417,244 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             switch (whereOrder.Kind)
             {
                 case SingleTableWhereKind.None:
-                {
-                    if (table.PhysicalIndexes.Count == 0 || table.LogicalIndexes.Count == 0)
                     {
-                        return true;
-                    }
-                    if (!ProbeAtMostOneRow(applyWhere: false, out bool hasAtLeastTwo, out List<ResultRow>? small, out failure))
-                    {
-                        return false;
-                    }
-                    if (!hasAtLeastTwo)
-                    {
-                        probedRows = small;
-                        return true;
-                    }
-                    // Primary key wins unconditionally over any other index (XC3).
-                    LogicalIndex? pkLogical = null;
-                    foreach (LogicalIndex li in table.LogicalIndexes)
-                    {
-                        if (li.IndexType == idxRules.PrimaryKeyType && li.PhysicalNumber >= 0 && li.PhysicalNumber < table.PhysicalIndexes.Count)
+                        if (table.PhysicalIndexes.Count == 0 || table.LogicalIndexes.Count == 0)
                         {
-                            pkLogical = li;
-                            break;
+                            return true;
                         }
-                    }
-                    if (pkLogical is not null)
-                    {
-                        PhysicalIndex pkPhys = table.PhysicalIndexes[pkLogical.PhysicalNumber];
-                        if (pkPhys.IgnoreNulls(idxRules))
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.IgnoreNullsIndex", "unordered dynaset over an IgnoreNulls primary key index");
-                            return false;
-                        }
-                        return TryOpenDynasetIndex(table, pkPhys, out streamIndex, out failure);
-                    }
-                    var candidates = new List<(LogicalIndex Logical, PhysicalIndex Physical)>();
-                    foreach (LogicalIndex li in table.LogicalIndexes)
-                    {
-                        if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
-                        {
-                            continue;
-                        }
-                        PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
-                        if (pi.Columns.Count > 1)
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.CompoundIndex", "unordered dynaset index selection with a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                            return false;
-                        }
-                        if (pi.IgnoreNulls(idxRules))
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.IgnoreNullsIndex", "unordered dynaset index selection with an IgnoreNulls index");
-                            return false;
-                        }
-                        candidates.Add((li, pi));
-                    }
-                    if (candidates.Count == 0)
-                    {
-                        return true;
-                    }
-                    if (candidates.Count == 1)
-                    {
-                        return TryOpenDynasetIndex(table, candidates[0].Physical, out streamIndex, out failure);
-                    }
-                    // Multiple candidates: compute distinct keys for all candidates before preferring unique indexes,
-                    // because the records only decide that unique beats an equally distinct non-unique index.
-                    var navByPhys = new Dictionary<int, IndexNavigator>();
-                    var trueDistinctByPhys = new Dictionary<int, long>();
-                    foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
-                    {
-                        if (navByPhys.ContainsKey(pi.Number))
-                        {
-                            continue;
-                        }
-                        if (!TryOpenDynasetIndex(table, pi, out IndexNavigator? nav, out failure))
+                        if (!ProbeAtMostOneRow(applyWhere: false, out bool hasAtLeastTwo, out List<ResultRow>? small, out failure))
                         {
                             return false;
                         }
-                        if (!CountDistinctKeys(nav!, out long trueDistinct, out failure))
+                        if (!hasAtLeastTwo)
                         {
-                            return false;
+                            probedRows = small;
+                            return true;
                         }
-                        navByPhys[pi.Number] = nav!;
-                        trueDistinctByPhys[pi.Number] = trueDistinct;
-                    }
-                    foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
-                    {
-                        if (pi.EntryCount > 0 && pi.UniqueEntryCount != trueDistinctByPhys[pi.Number])
+                        // Primary key wins unconditionally over any other index (XC3).
+                        LogicalIndex? pkLogical = null;
+                        foreach (LogicalIndex li in table.LogicalIndexes)
                         {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.DistinctCountMetric", "index built after rows with stale DistinctCount counter (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                            return false;
+                            if (li.IndexType == idxRules.PrimaryKeyType && li.PhysicalNumber >= 0 && li.PhysicalNumber < table.PhysicalIndexes.Count)
+                            {
+                                pkLogical = li;
+                                break;
+                            }
                         }
-                    }
-                    var unique = candidates.Where(c => c.Physical.Unique(idxRules)).ToList();
-                    if (unique.Count > 0 && unique.Count < candidates.Count)
-                    {
-                        long bestUniqueTrue = unique.Max(c => trueDistinctByPhys[c.Physical.Number]);
-                        long bestUniqueCounter = unique.Max(c => c.Physical.UniqueEntryCount);
+                        if (pkLogical is not null)
+                        {
+                            PhysicalIndex pkPhys = table.PhysicalIndexes[pkLogical.PhysicalNumber];
+                            if (pkPhys.IgnoreNulls(idxRules))
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.IgnoreNullsIndex", "unordered dynaset over an IgnoreNulls primary key index");
+                                return false;
+                            }
+                            return TryOpenDynasetIndex(table, pkPhys, out streamIndex, out failure);
+                        }
+                        var candidates = new List<(LogicalIndex Logical, PhysicalIndex Physical)>();
+                        foreach (LogicalIndex li in table.LogicalIndexes)
+                        {
+                            if (li.PhysicalNumber < 0 || li.PhysicalNumber >= table.PhysicalIndexes.Count)
+                            {
+                                continue;
+                            }
+                            PhysicalIndex pi = table.PhysicalIndexes[li.PhysicalNumber];
+                            if (pi.Columns.Count > 1)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.CompoundIndex", "unordered dynaset index selection with a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                                return false;
+                            }
+                            if (pi.IgnoreNulls(idxRules))
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.IgnoreNullsIndex", "unordered dynaset index selection with an IgnoreNulls index");
+                                return false;
+                            }
+                            candidates.Add((li, pi));
+                        }
+                        if (candidates.Count == 0)
+                        {
+                            return true;
+                        }
+                        if (candidates.Count == 1)
+                        {
+                            return TryOpenDynasetIndex(table, candidates[0].Physical, out streamIndex, out failure);
+                        }
+                        // Multiple candidates: compute distinct keys for all candidates before preferring unique indexes,
+                        // because the records only decide that unique beats an equally distinct non-unique index.
+                        var navByPhys = new Dictionary<int, IndexNavigator>();
+                        var trueDistinctByPhys = new Dictionary<int, long>();
                         foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
                         {
-                            if (!pi.Unique(idxRules) && (trueDistinctByPhys[pi.Number] > bestUniqueTrue || pi.UniqueEntryCount > bestUniqueCounter))
+                            if (navByPhys.ContainsKey(pi.Number))
                             {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.UniqueVsHigherDistinct", "a unique index competes with a non-unique index having more distinct keys (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                                continue;
+                            }
+                            if (!TryOpenDynasetIndex(table, pi, out IndexNavigator? nav, out failure))
+                            {
+                                return false;
+                            }
+                            if (!CountDistinctKeys(nav!, out long trueDistinct, out failure))
+                            {
+                                return false;
+                            }
+                            navByPhys[pi.Number] = nav!;
+                            trueDistinctByPhys[pi.Number] = trueDistinct;
+                        }
+                        foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
+                        {
+                            if (pi.EntryCount > 0 && pi.UniqueEntryCount != trueDistinctByPhys[pi.Number])
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.DistinctCountMetric", "index built after rows with stale DistinctCount counter (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
                                 return false;
                             }
                         }
-                        candidates = unique;
-                    }
-                    if (candidates.Count == 1)
-                    {
-                        streamIndex = navByPhys[candidates[0].Physical.Number];
-                        return true;
-                    }
-                    // Multiple equally qualified candidates: most distinct keys wins, ties broken by last name where
-                    // OrdinalIgnoreCase and the database's General sort agree.
-                    TextCollation? databaseOrder = database.Context.DatabaseOrder;
-                    (LogicalIndex Logical, PhysicalIndex Physical) byCounter = PickBestIndex(candidates, c => c.Physical.UniqueEntryCount, databaseOrder, out bool counterCollationDisagrees);
-                    (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestIndex(candidates, c => trueDistinctByPhys[c.Physical.Number], databaseOrder, out bool trueCollationDisagrees);
-                    if (counterCollationDisagrees || trueCollationDisagrees)
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.NameTieBreakCollation", "ordinal and database General sort order tied index names differently (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                        return false;
-                    }
-                    if (byCounter.Physical.Number != byTrue.Physical.Number)
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.DistinctCountMetric", "DistinctCount counter and true distinct key count select different indexes (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
-                        return false;
-                    }
-                    streamIndex = navByPhys[byTrue.Physical.Number];
-                    return true;
-                }
-                case SingleTableWhereKind.ColumnRange:
-                {
-                    int colNum = whereOrder.Column!.PhysicalNumber;
-                    PhysicalIndex? chosen = null;
-                    string? guardName = null;
-                    string? guardDetail = null;
-                    foreach (PhysicalIndex pi in table.PhysicalIndexes)
-                    {
-                        if (pi.Columns.Count == 0 || pi.Columns[0].PhysicalNumber != colNum || !pi.Columns[0].Ascending)
+                        var unique = candidates.Where(c => c.Physical.Unique(idxRules)).ToList();
+                        if (unique.Count > 0 && unique.Count < candidates.Count)
                         {
-                            continue;
+                            long bestUniqueTrue = unique.Max(c => trueDistinctByPhys[c.Physical.Number]);
+                            long bestUniqueCounter = unique.Max(c => c.Physical.UniqueEntryCount);
+                            foreach ((LogicalIndex _, PhysicalIndex pi) in candidates)
+                            {
+                                if (!pi.Unique(idxRules) && (trueDistinctByPhys[pi.Number] > bestUniqueTrue || pi.UniqueEntryCount > bestUniqueCounter))
+                                {
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.UniqueVsHigherDistinct", "a unique index competes with a non-unique index having more distinct keys (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                                    return false;
+                                }
+                            }
+                            candidates = unique;
                         }
-                        if (pi.Columns.Count > 1)
+                        if (candidates.Count == 1)
                         {
-                            guardName = "NotModelled.DynasetOrder.CompoundIndex";
-                            guardDetail = "unordered dynaset range WHERE over a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)";
-                        }
-                        else if (pi.IgnoreNulls(idxRules))
-                        {
-                            guardName = "NotModelled.DynasetOrder.IgnoreNullsIndex";
-                            guardDetail = "unordered dynaset range WHERE over an IgnoreNulls index";
-                        }
-                        chosen ??= pi;
-                    }
-                    if (chosen is null)
-                    {
-                        // No ascending index on the range column (unindexed or descending only, e.g. XD1): storage order.
-                        return true;
-                    }
-                    if (guardName is not null)
-                    {
-                        return GuardAtMostOneRow(guardName, guardDetail!, out probedRows, out failure);
-                    }
-                    IndexNavigator? nav = database.OpenIndex(table, chosen, out string? indexFailure);
-                    if (indexFailure is not null)
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
-                        return false;
-                    }
-                    if (nav is null)
-                    {
-                        return GuardAtMostOneRow("NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)", out probedRows, out failure);
-                    }
-                    if (whereOrder.Column.TypeCode is NativeTypes.Double or NativeTypes.Single
-                        && TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
-                    {
-                        if (failure is not null)
-                        {
-                            return false;
-                        }
-                        if (floatRows is not null)
-                        {
-                            probedRows = floatRows;
+                            streamIndex = navByPhys[candidates[0].Physical.Number];
                             return true;
                         }
+                        // Multiple equally qualified candidates: most distinct keys wins, ties broken by last name where
+                        // OrdinalIgnoreCase and the database's General sort agree.
+                        TextCollation? databaseOrder = database.Context.DatabaseOrder;
+                        (LogicalIndex Logical, PhysicalIndex Physical) byCounter = PickBestIndex(candidates, c => c.Physical.UniqueEntryCount, databaseOrder, out bool counterCollationDisagrees);
+                        (LogicalIndex Logical, PhysicalIndex Physical) byTrue = PickBestIndex(candidates, c => trueDistinctByPhys[c.Physical.Number], databaseOrder, out bool trueCollationDisagrees);
+                        if (counterCollationDisagrees || trueCollationDisagrees)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.NameTieBreakCollation", "ordinal and database General sort order tied index names differently (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                            return false;
+                        }
+                        if (byCounter.Physical.Number != byTrue.Physical.Number)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DynasetOrder.DistinctCountMetric", "DistinctCount counter and true distinct key count select different indexes (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)");
+                            return false;
+                        }
+                        streamIndex = navByPhys[byTrue.Physical.Number];
+                        return true;
                     }
-                    streamIndex = nav;
-                    return true;
-                }
+                case SingleTableWhereKind.ColumnRange:
+                    {
+                        int colNum = whereOrder.Column!.PhysicalNumber;
+                        PhysicalIndex? chosen = null;
+                        string? guardName = null;
+                        string? guardDetail = null;
+                        foreach (PhysicalIndex pi in table.PhysicalIndexes)
+                        {
+                            if (pi.Columns.Count == 0 || pi.Columns[0].PhysicalNumber != colNum || !pi.Columns[0].Ascending)
+                            {
+                                continue;
+                            }
+                            if (pi.Columns.Count > 1)
+                            {
+                                guardName = "NotModelled.DynasetOrder.CompoundIndex";
+                                guardDetail = "unordered dynaset range WHERE over a compound index (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)";
+                            }
+                            else if (pi.IgnoreNulls(idxRules))
+                            {
+                                guardName = "NotModelled.DynasetOrder.IgnoreNullsIndex";
+                                guardDetail = "unordered dynaset range WHERE over an IgnoreNulls index";
+                            }
+                            chosen ??= pi;
+                        }
+                        if (chosen is null)
+                        {
+                            // No ascending index on the range column (unindexed or descending only, e.g. XD1): storage order.
+                            return true;
+                        }
+                        if (guardName is not null)
+                        {
+                            return GuardAtMostOneRow(guardName, guardDetail!, out probedRows, out failure);
+                        }
+                        IndexNavigator? nav = database.OpenIndex(table, chosen, out string? indexFailure);
+                        if (indexFailure is not null)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", indexFailure);
+                            return false;
+                        }
+                        if (nav is null)
+                        {
+                            return GuardAtMostOneRow("NotModelled.DynasetOrder", "the row order of an unordered dynaset (index unavailable)", out probedRows, out failure);
+                        }
+                        if (whereOrder.Column.TypeCode is NativeTypes.Double or NativeTypes.Single
+                            && TryFloatIndexRangeRows(out List<ResultRow>? floatRows, out failure))
+                        {
+                            if (failure is not null)
+                            {
+                                return false;
+                            }
+                            if (floatRows is not null)
+                            {
+                                probedRows = floatRows;
+                                return true;
+                            }
+                        }
+                        streamIndex = nav;
+                        return true;
+                    }
                 case SingleTableWhereKind.ParameterRange:
-                {
-                    int colNum = whereOrder.Column!.PhysicalNumber;
-                    bool hasAscending = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum && pi.Columns[0].Ascending);
-                    if (!hasAscending)
                     {
-                        return true;
+                        int colNum = whereOrder.Column!.PhysicalNumber;
+                        bool hasAscending = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum && pi.Columns[0].Ascending);
+                        if (!hasAscending)
+                        {
+                            return true;
+                        }
+                        return GuardAtMostOneRow("NotModelled.DynasetOrder.ParameterRange", "range WHERE with a parameter on an ascending indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
                     }
-                    return GuardAtMostOneRow("NotModelled.DynasetOrder.ParameterRange", "range WHERE with a parameter on an ascending indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
-                }
                 case SingleTableWhereKind.UnrecordedRangeShape:
-                {
-                    int colNum = whereOrder.Column!.PhysicalNumber;
-                    bool hasAscending = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum && pi.Columns[0].Ascending);
-                    if (!hasAscending)
                     {
-                        return true;
+                        int colNum = whereOrder.Column!.PhysicalNumber;
+                        bool hasAscending = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum && pi.Columns[0].Ascending);
+                        if (!hasAscending)
+                        {
+                            return true;
+                        }
+                        return GuardAtMostOneRow("NotModelled.DynasetOrder.RangeShape", "unrecorded range WHERE shape on an ascending indexed column", out probedRows, out failure);
                     }
-                    return GuardAtMostOneRow("NotModelled.DynasetOrder.RangeShape", "unrecorded range WHERE shape on an ascending indexed column", out probedRows, out failure);
-                }
                 case SingleTableWhereKind.LeadingWildcardLike:
-                {
-                    int colNum = whereOrder.Column!.PhysicalNumber;
-                    bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
-                    if (!hasIndex)
                     {
-                        return true;
+                        int colNum = whereOrder.Column!.PhysicalNumber;
+                        bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
+                        if (!hasIndex)
+                        {
+                            return true;
+                        }
+                        return GuardAtMostOneRow("NotModelled.DynasetOrder.LeadingWildcardLike", "leading-wildcard LIKE on an indexed column", out probedRows, out failure);
                     }
-                    return GuardAtMostOneRow("NotModelled.DynasetOrder.LeadingWildcardLike", "leading-wildcard LIKE on an indexed column", out probedRows, out failure);
-                }
                 case SingleTableWhereKind.NonTextLike:
-                {
-                    int colNum = whereOrder.Column!.PhysicalNumber;
-                    bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
-                    if (!hasIndex)
                     {
-                        return true;
+                        int colNum = whereOrder.Column!.PhysicalNumber;
+                        bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
+                        if (!hasIndex)
+                        {
+                            return true;
+                        }
+                        return GuardAtMostOneRow("NotModelled.DynasetOrder.NonTextLike", "LIKE on an indexed non-Text column (LIKE index walk is recorded only on Text)", out probedRows, out failure);
                     }
-                    return GuardAtMostOneRow("NotModelled.DynasetOrder.NonTextLike", "LIKE on an indexed non-Text column (LIKE index walk is recorded only on Text)", out probedRows, out failure);
-                }
                 case SingleTableWhereKind.OrEqualities:
-                {
-                    int colNum = whereOrder.Column!.PhysicalNumber;
-                    bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
-                    if (!hasIndex)
                     {
-                        return true;
+                        int colNum = whereOrder.Column!.PhysicalNumber;
+                        bool hasIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Count > 0 && pi.Columns[0].PhysicalNumber == colNum);
+                        if (!hasIndex)
+                        {
+                            return true;
+                        }
+                        return GuardAtMostOneRow("NotModelled.DynasetOrder.OrEqualities", "OR of equalities on one indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
                     }
-                    return GuardAtMostOneRow("NotModelled.DynasetOrder.OrEqualities", "OR of equalities on one indexed column (Open: qualified.md R-CURSOR-1 CUR-POP, PAR-ORDER)", out probedRows, out failure);
-                }
                 default:
                     // Any other WHERE (equality, <>, IN, expression, multi-conjunct, etc.): storage order.
                     return true;
@@ -4075,15 +4098,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             var join = (JoinNode)plan.Tree!;
             var list = new List<RowId?[]>();
+            var probeTuple = new RowId?[2];
             foreach (RowId o in outerRows)
             {
                 bool matched = false;
                 foreach (RowId i in innerRows)
                 {
-                    var t = new RowId?[2];
-                    t[outerSlot] = o;
-                    t[innerSlot] = i;
-                    StandOn(t);
+                    probeTuple[outerSlot] = o;
+                    probeTuple[innerSlot] = i;
+                    StandOn(probeTuple);
                     RowTest test = TestTwoTableJoinCondition(join, two, out SqlFailure? condFail);
                     if (condFail is not null)
                     {
@@ -4093,7 +4116,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (test == RowTest.Match)
                     {
                         matched = true;
-                        list.Add(t);
+                        list.Add([probeTuple[0], probeTuple[1]]);
                     }
                 }
                 if (!matched && join.Kind != JoinKind.Inner)
@@ -4338,280 +4361,280 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             switch (node)
             {
                 case TableNode table:
-                {
-                    int s = table.Slots[0];
-                    if (plan.Sources[s].Subquery is { } sub)
                     {
-                        List<NativeVariant[]>? subRows = MaterializeJoinedDerived(s, sub, out failure);
-                        if (subRows is null)
+                        int s = table.Slots[0];
+                        if (plan.Sources[s].Subquery is { } sub)
                         {
-                            return null;
-                        }
-                        var derivedList = new List<RowId?[]>(subRows.Count);
-                        for (int rIdx = 0; rIdx < subRows.Count; rIdx++)
-                        {
-                            var t = new RowId?[width];
-                            t[s] = new RowId((uint)(rIdx >> 8), (byte)(rIdx & 0xFF));
-                            derivedList.Add(t);
-                        }
-                        return derivedList;
-                    }
-                    RowReader reader = readers[s]!;
-                    var list = new List<RowId?[]>();
-                    for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
-                    {
-                        var t = new RowId?[width];
-                        t[s] = r;
-                        list.Add(t);
-                    }
-                    if (reader.Scan.LastFailure is { } storage)
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storage.Predicate);
-                        return null;
-                    }
-                    return list;
-                }
-                case JoinNode join:
-                {
-                    if (ReferenceEquals(join, plan.Tree)
-                        && plan.TwoTable is null
-                        && kind == ResultKind.Snapshot
-                        && plan.Where is null
-                        && IsRecordedNestedLongEqualityJoin(join))
-                    {
-                        if (TryProduceNestedLongEqualityJoin(join, out List<RowId?[]>? nestedRows, out failure))
-                        {
-                            _joinOrderIdentified = true;
-                            return nestedRows;
-                        }
-                        if (failure is not null)
-                        {
-                            return null;
-                        }
-                    }
-                    List<RowId?[]>? left = Produce(join.Left, out failure);
-                    List<RowId?[]>? right = left is null ? null : Produce(join.Right, out failure);
-                    if (left is null || right is null)
-                    {
-                        return null;
-                    }
-                    if ((long)left.Count * right.Count > PairBudget)
-                    {
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{left.Count} x {right.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
-                        return null;
-                    }
-                    bool isTopBaseTwoTableSnapshotNoWhere = ReferenceEquals(join, plan.Tree)
-                        && kind == ResultKind.Snapshot
-                        && plan.Where is null
-                        && join.Left is TableNode topLeftTable
-                        && join.Right is TableNode topRightTable
-                        && plan.Sources[topLeftTable.Slots[0]].Subquery is null
-                        && plan.Sources[topRightTable.Slots[0]].Subquery is null;
-                    bool isEqualityOn = join.OnSyntax.Syntax.Root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal };
-                    bool isRecordedInnerSmallNonEqCandidate = isTopBaseTwoTableSnapshotNoWhere
-                        && join.Kind == JoinKind.Inner
-                        && !isEqualityOn
-                        && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
-                        && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
-                        && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0
-                        && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                        && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1;
-                    // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
-                    // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
-                    // runs outer=right forward, inner=left forward. Indexed bare columns and reversed operands stay refused.
-                    bool isRecordedInnerSelfExprEq = isTopBaseTwoTableSnapshotNoWhere
-                        && join.Kind == JoinKind.Inner
-                        && left.Count <= 16 && right.Count <= 16 && left.Count == right.Count
-                        && string.Equals(plan.Sources[join.Left.Slots[0]].TableName, plan.Sources[join.Right.Slots[0]].TableName, StringComparison.OrdinalIgnoreCase)
-                        && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                        && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                        && IsRecordedSelfExprEqualsUnindexedCol(join);
-                    bool rightPreserved = join.Kind == JoinKind.Right || isRecordedInnerSelfExprEq;
-                    (List<RowId?[]> outer, List<RowId?[]> inner) = rightPreserved ? (right, left) : (left, right);
-                    var list = new List<RowId?[]>();
-                    int maxMatchesPerOuter = 0;
-                    List<(int Start, int Count)>? multiMatchRuns = null;
-                    foreach (RowId?[] o in outer)
-                    {
-                        int outerStart = list.Count;
-                        int matches = 0;
-                        foreach (RowId?[] i in inner)
-                        {
-                            var t = new RowId?[width];
-                            for (int s = 0; s < width; s++)
+                            List<NativeVariant[]>? subRows = MaterializeJoinedDerived(s, sub, out failure);
+                            if (subRows is null)
                             {
-                                t[s] = o[s] ?? i[s];
-                            }
-                            StandOn(t);
-                            RowTest test = join.On!.Test(this);
-                            if (test == RowTest.Failed)
-                            {
-                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
                                 return null;
                             }
-                            if (test == RowTest.Match)
-                            {
-                                matches++;
-                                list.Add(t);
-                            }
-                        }
-                        if (matches > 1)
-                        {
-                            (multiMatchRuns ??= []).Add((outerStart, matches));
-                        }
-                        if (matches > maxMatchesPerOuter)
-                        {
-                            maxMatchesPerOuter = matches;
-                        }
-                        if (matches == 0 && join.Kind != JoinKind.Inner)
-                        {
-                            list.Add((RowId?[])o.Clone());
-                        }
-                    }
-                    if (isRecordedInnerSelfExprEq)
-                    {
-                        // r-sql-1/b-join-bound-types (#16/#20 Left(a.m, 255) = b.t): outer=right forward, inner=left forward.
-                        _joinOrderIdentified = true;
-                    }
-                    else if (isRecordedInnerSmallNonEqCandidate && IsInnerJoinOrderInvariant(left, right, list))
-                    {
-                        // r-sql-13b/join-on-predicate-forms (#5 <, #45 OR, #55 OR/IS NULL): admit only when
-                        // outer=left/inner=right forward and outer=right/inner=left forward produce the exact same
-                        // row-id sequence; discriminating non-= INNER JOINs (e.g. JA.a <> JB.b) stay NotModelled.RowOrder.
-                        _joinOrderIdentified = true;
-                    }
-                    else if (isTopBaseTwoTableSnapshotNoWhere
-                        && join.Kind == JoinKind.Left
-                        && !isEqualityOn
-                        && left.Count <= 6 && right.Count <= 6
-                        && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
-                        && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0
-                        && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                        && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1)
-                    {
-                        // r-sql-13b/join-on-predicate-forms (#15 <, #25 <>, #35 OR, #135 IN):
-                        // small single-page unindexed base-table Snapshot LEFT JOIN on non-equality ON runs
-                        // outer=left forward, inner=right forward (multi-matches proven forward by #25 <> and #135 IN).
-                        _joinOrderIdentified = true;
-                    }
-                    else if (ReferenceEquals(join, plan.Tree)
-                        && kind == ResultKind.Snapshot
-                        && plan.Where is null
-                        && join.Kind is JoinKind.Inner or JoinKind.Left
-                        && isEqualityOn
-                        && join.Left is TableNode leftTable
-                        && join.Right is TableNode rightTable
-                        && left.Count <= 6 && right.Count <= 6)
-                    {
-                        if (plan.Sources[leftTable.Slots[0]].Subquery is not null
-                            && plan.Sources[rightTable.Slots[0]].Subquery is not null
-                            && _joinedDerivedOrdered![leftTable.Slots[0]]
-                            && _joinedDerivedOrdered[rightTable.Slots[0]]
-                            && (join.Kind == JoinKind.Left || maxMatchesPerOuter <= 1))
-                        {
-                            // r-sql-1/b-saved-nesting #26 (QL AS a INNER JOIN QL2 AS b) and r-sql-13b/sub-derived-table-forms #75
-                            // ((SELECT a FROM JA) AS d LEFT JOIN (SELECT b FROM JB) AS e): two-way Snapshot equality INNER/LEFT
-                            // join over small ordered derived/saved sources (without ambiguous INNER multi-matches) preserves
-                            // left-outer, right-inner row order.
-                            _joinOrderIdentified = true;
-                        }
-                        else if (join.Kind == JoinKind.Left
-                            && plan.Sources[leftTable.Slots[0]].Subquery is null
-                            && plan.Sources[rightTable.Slots[0]].Subquery is null
-                            && plan.Sources[leftTable.Slots[0]].Table.PhysicalIndexes.Count == 0
-                            && plan.Sources[rightTable.Slots[0]].Table.PhysicalIndexes.Count == 0
-                            && readers[leftTable.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                            && readers[rightTable.Slots[0]]!.Scan.Navigator.PageCount <= 1)
-                        {
-                            // r-fix-expr-sql/nz-free-forms (calls 30, 34): small single-page unindexed base-table Snapshot
-                            // LEFT JOIN on an equality expression (IIf(IsNull(JA.a), 0, JA.a) = IIf(IsNull(JB.b), 0, JB.b))
-                            // preserves left-outer storage order; inner multi-match order for a single outer row was not
-                            // distinguished in the record (JB.b = 1 on both matches), so mark multi-match runs ambiguous
-                            // when a distinguishing inner column is projected.
-                            _joinOrderIdentified = true;
-                            if (multiMatchRuns is not null)
-                            {
-                                foreach ((int start, int matchCount) in multiMatchRuns)
-                                {
-                                    _runs.Add((start, matchCount, "the order of unindexed inner matches on a non-column equality ON expression is not recorded"));
-                                }
-                            }
-                        }
-                    }
-                    return list;
-                }
-                case CrossNode cross:
-                {
-                    // r-sql-13b/memo-compare-scope (#15/#25: FROM MMP AS a, MMP AS b WHERE a.m =|< b.m AND a.id < b.id):
-                    // Snapshot 2-table comma self-join (<= 15 rows/side, <= 2 pages) with a cross-alias Memo =|< WHERE
-                    // predicate (and no cross-alias equality on indexed columns) runs outer=b forward, inner=a forward.
-                    if (ReferenceEquals(cross, plan.Tree)
-                        && kind == ResultKind.Snapshot
-                        && plan.IsMemoSelfJoinWhere
-                        && cross.Items is [TableNode { Slots: [0] }, TableNode { Slots: [1] }]
-                        && plan.Sources[0].Subquery is null
-                        && plan.Sources[1].Subquery is null)
-                    {
-                        List<RowId>? rows0 = ScanAll(0, out failure);
-                        List<RowId>? rows1 = rows0 is null ? null : ScanAll(1, out failure);
-                        if (rows0 is null || rows1 is null)
-                        {
-                            return null;
-                        }
-                        if ((long)rows0.Count * rows1.Count > PairBudget)
-                        {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{rows0.Count} x {rows1.Count} candidate pairs: the cross product is bounded at {PairBudget}");
-                            return null;
-                        }
-                        if (rows0.Count <= 15 && rows1.Count <= 15
-                            && readers[0]!.Scan.Navigator.PageCount <= 2
-                            && readers[1]!.Scan.Navigator.PageCount <= 2)
-                        {
-                            _joinOrderIdentified = true;
-                        }
-                        var memoPairs = new List<RowId?[]>(rows0.Count * rows1.Count);
-                        foreach (RowId bRow in rows1)
-                        {
-                            foreach (RowId aRow in rows0)
+                            var derivedList = new List<RowId?[]>(subRows.Count);
+                            for (int rIdx = 0; rIdx < subRows.Count; rIdx++)
                             {
                                 var t = new RowId?[width];
-                                t[0] = aRow;
-                                t[1] = bRow;
-                                memoPairs.Add(t);
+                                t[s] = new RowId((uint)(rIdx >> 8), (byte)(rIdx & 0xFF));
+                                derivedList.Add(t);
+                            }
+                            return derivedList;
+                        }
+                        RowReader reader = readers[s]!;
+                        var list = new List<RowId?[]>();
+                        for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
+                        {
+                            var t = new RowId?[width];
+                            t[s] = r;
+                            list.Add(t);
+                        }
+                        if (reader.Scan.LastFailure is { } storage)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storage.Predicate);
+                            return null;
+                        }
+                        return list;
+                    }
+                case JoinNode join:
+                    {
+                        if (ReferenceEquals(join, plan.Tree)
+                            && plan.TwoTable is null
+                            && kind == ResultKind.Snapshot
+                            && plan.Where is null
+                            && IsRecordedNestedLongEqualityJoin(join))
+                        {
+                            if (TryProduceNestedLongEqualityJoin(join, out List<RowId?[]>? nestedRows, out failure))
+                            {
+                                _joinOrderIdentified = true;
+                                return nestedRows;
+                            }
+                            if (failure is not null)
+                            {
+                                return null;
                             }
                         }
-                        return memoPairs;
-                    }
-                    List<RowId?[]> list = [new RowId?[width]];
-                    foreach (SourceNode item in cross.Items)
-                    {
-                        List<RowId?[]>? rows = Produce(item, out failure);
-                        if (rows is null)
+                        List<RowId?[]>? left = Produce(join.Left, out failure);
+                        List<RowId?[]>? right = left is null ? null : Produce(join.Right, out failure);
+                        if (left is null || right is null)
                         {
                             return null;
                         }
-                        if ((long)list.Count * rows.Count > PairBudget)
+                        if ((long)left.Count * right.Count > PairBudget)
                         {
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{list.Count} x {rows.Count} candidate pairs: the cross product is bounded at {PairBudget}");
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{left.Count} x {right.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
                             return null;
                         }
-                        var next = new List<RowId?[]>(list.Count * rows.Count);
-                        foreach (RowId?[] a in list)
+                        bool isTopBaseTwoTableSnapshotNoWhere = ReferenceEquals(join, plan.Tree)
+                            && kind == ResultKind.Snapshot
+                            && plan.Where is null
+                            && join.Left is TableNode topLeftTable
+                            && join.Right is TableNode topRightTable
+                            && plan.Sources[topLeftTable.Slots[0]].Subquery is null
+                            && plan.Sources[topRightTable.Slots[0]].Subquery is null;
+                        bool isEqualityOn = join.OnSyntax.Syntax.Root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal };
+                        bool isRecordedInnerSmallNonEqCandidate = isTopBaseTwoTableSnapshotNoWhere
+                            && join.Kind == JoinKind.Inner
+                            && !isEqualityOn
+                            && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
+                            && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1;
+                        // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
+                        // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
+                        // runs outer=right forward, inner=left forward. Indexed bare columns and reversed operands stay refused.
+                        bool isRecordedInnerSelfExprEq = isTopBaseTwoTableSnapshotNoWhere
+                            && join.Kind == JoinKind.Inner
+                            && left.Count <= 16 && right.Count <= 16 && left.Count == right.Count
+                            && string.Equals(plan.Sources[join.Left.Slots[0]].TableName, plan.Sources[join.Right.Slots[0]].TableName, StringComparison.OrdinalIgnoreCase)
+                            && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && IsRecordedSelfExprEqualsUnindexedCol(join);
+                        bool rightPreserved = join.Kind == JoinKind.Right || isRecordedInnerSelfExprEq;
+                        (List<RowId?[]> outer, List<RowId?[]> inner) = rightPreserved ? (right, left) : (left, right);
+                        var list = new List<RowId?[]>();
+                        var probeTuple = new RowId?[width];
+                        int maxMatchesPerOuter = 0;
+                        List<(int Start, int Count)>? multiMatchRuns = null;
+                        foreach (RowId?[] o in outer)
                         {
-                            foreach (RowId?[] b in rows)
+                            int outerStart = list.Count;
+                            int matches = 0;
+                            foreach (RowId?[] i in inner)
                             {
-                                var t = new RowId?[width];
                                 for (int s = 0; s < width; s++)
                                 {
-                                    t[s] = a[s] ?? b[s];
+                                    probeTuple[s] = o[s] ?? i[s];
                                 }
-                                next.Add(t);
+                                StandOn(probeTuple);
+                                RowTest test = join.On!.Test(this);
+                                if (test == RowTest.Failed)
+                                {
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                                    return null;
+                                }
+                                if (test == RowTest.Match)
+                                {
+                                    matches++;
+                                    list.Add((RowId?[])probeTuple.Clone());
+                                }
+                            }
+                            if (matches > 1)
+                            {
+                                (multiMatchRuns ??= []).Add((outerStart, matches));
+                            }
+                            if (matches > maxMatchesPerOuter)
+                            {
+                                maxMatchesPerOuter = matches;
+                            }
+                            if (matches == 0 && join.Kind != JoinKind.Inner)
+                            {
+                                list.Add((RowId?[])o.Clone());
                             }
                         }
-                        list = next;
+                        if (isRecordedInnerSelfExprEq)
+                        {
+                            // r-sql-1/b-join-bound-types (#16/#20 Left(a.m, 255) = b.t): outer=right forward, inner=left forward.
+                            _joinOrderIdentified = true;
+                        }
+                        else if (isRecordedInnerSmallNonEqCandidate && IsInnerJoinOrderInvariant(left, right, list))
+                        {
+                            // r-sql-13b/join-on-predicate-forms (#5 <, #45 OR, #55 OR/IS NULL): admit only when
+                            // outer=left/inner=right forward and outer=right/inner=left forward produce the exact same
+                            // row-id sequence; discriminating non-= INNER JOINs (e.g. JA.a <> JB.b) stay NotModelled.RowOrder.
+                            _joinOrderIdentified = true;
+                        }
+                        else if (isTopBaseTwoTableSnapshotNoWhere
+                            && join.Kind == JoinKind.Left
+                            && !isEqualityOn
+                            && left.Count <= 6 && right.Count <= 6
+                            && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1)
+                        {
+                            // r-sql-13b/join-on-predicate-forms (#15 <, #25 <>, #35 OR, #135 IN):
+                            // small single-page unindexed base-table Snapshot LEFT JOIN on non-equality ON runs
+                            // outer=left forward, inner=right forward (multi-matches proven forward by #25 <> and #135 IN).
+                            _joinOrderIdentified = true;
+                        }
+                        else if (ReferenceEquals(join, plan.Tree)
+                            && kind == ResultKind.Snapshot
+                            && plan.Where is null
+                            && join.Kind is JoinKind.Inner or JoinKind.Left
+                            && isEqualityOn
+                            && join.Left is TableNode leftTable
+                            && join.Right is TableNode rightTable
+                            && left.Count <= 6 && right.Count <= 6)
+                        {
+                            if (plan.Sources[leftTable.Slots[0]].Subquery is not null
+                                && plan.Sources[rightTable.Slots[0]].Subquery is not null
+                                && _joinedDerivedOrdered![leftTable.Slots[0]]
+                                && _joinedDerivedOrdered[rightTable.Slots[0]]
+                                && (join.Kind == JoinKind.Left || maxMatchesPerOuter <= 1))
+                            {
+                                // r-sql-1/b-saved-nesting #26 (QL AS a INNER JOIN QL2 AS b) and r-sql-13b/sub-derived-table-forms #75
+                                // ((SELECT a FROM JA) AS d LEFT JOIN (SELECT b FROM JB) AS e): two-way Snapshot equality INNER/LEFT
+                                // join over small ordered derived/saved sources (without ambiguous INNER multi-matches) preserves
+                                // left-outer, right-inner row order.
+                                _joinOrderIdentified = true;
+                            }
+                            else if (join.Kind == JoinKind.Left
+                                && plan.Sources[leftTable.Slots[0]].Subquery is null
+                                && plan.Sources[rightTable.Slots[0]].Subquery is null
+                                && plan.Sources[leftTable.Slots[0]].Table.PhysicalIndexes.Count == 0
+                                && plan.Sources[rightTable.Slots[0]].Table.PhysicalIndexes.Count == 0
+                                && readers[leftTable.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                                && readers[rightTable.Slots[0]]!.Scan.Navigator.PageCount <= 1)
+                            {
+                                // r-fix-expr-sql/nz-free-forms (calls 30, 34): small single-page unindexed base-table Snapshot
+                                // LEFT JOIN on an equality expression (IIf(IsNull(JA.a), 0, JA.a) = IIf(IsNull(JB.b), 0, JB.b))
+                                // preserves left-outer storage order; inner multi-match order for a single outer row was not
+                                // distinguished in the record (JB.b = 1 on both matches), so mark multi-match runs ambiguous
+                                // when a distinguishing inner column is projected.
+                                _joinOrderIdentified = true;
+                                if (multiMatchRuns is not null)
+                                {
+                                    foreach ((int start, int matchCount) in multiMatchRuns)
+                                    {
+                                        _runs.Add((start, matchCount, "the order of unindexed inner matches on a non-column equality ON expression is not recorded"));
+                                    }
+                                }
+                            }
+                        }
+                        return list;
                     }
-                    return list;
-                }
+                case CrossNode cross:
+                    {
+                        // r-sql-13b/memo-compare-scope (#15/#25: FROM MMP AS a, MMP AS b WHERE a.m =|< b.m AND a.id < b.id):
+                        // Snapshot 2-table comma self-join (<= 15 rows/side, <= 2 pages) with a cross-alias Memo =|< WHERE
+                        // predicate (and no cross-alias equality on indexed columns) runs outer=b forward, inner=a forward.
+                        if (ReferenceEquals(cross, plan.Tree)
+                            && kind == ResultKind.Snapshot
+                            && plan.IsMemoSelfJoinWhere
+                            && cross.Items is [TableNode { Slots: [0] }, TableNode { Slots: [1] }]
+                            && plan.Sources[0].Subquery is null
+                            && plan.Sources[1].Subquery is null)
+                        {
+                            List<RowId>? rows0 = ScanAll(0, out failure);
+                            List<RowId>? rows1 = rows0 is null ? null : ScanAll(1, out failure);
+                            if (rows0 is null || rows1 is null)
+                            {
+                                return null;
+                            }
+                            if ((long)rows0.Count * rows1.Count > PairBudget)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{rows0.Count} x {rows1.Count} candidate pairs: the cross product is bounded at {PairBudget}");
+                                return null;
+                            }
+                            if (rows0.Count <= 15 && rows1.Count <= 15
+                                && readers[0]!.Scan.Navigator.PageCount <= 2
+                                && readers[1]!.Scan.Navigator.PageCount <= 2)
+                            {
+                                _joinOrderIdentified = true;
+                            }
+                            var memoPairs = new List<RowId?[]>(rows0.Count * rows1.Count);
+                            foreach (RowId bRow in rows1)
+                            {
+                                foreach (RowId aRow in rows0)
+                                {
+                                    var t = new RowId?[width];
+                                    t[0] = aRow;
+                                    t[1] = bRow;
+                                    memoPairs.Add(t);
+                                }
+                            }
+                            return memoPairs;
+                        }
+                        List<RowId?[]> list = [new RowId?[width]];
+                        foreach (SourceNode item in cross.Items)
+                        {
+                            List<RowId?[]>? rows = Produce(item, out failure);
+                            if (rows is null)
+                            {
+                                return null;
+                            }
+                            if ((long)list.Count * rows.Count > PairBudget)
+                            {
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{list.Count} x {rows.Count} candidate pairs: the cross product is bounded at {PairBudget}");
+                                return null;
+                            }
+                            var next = new List<RowId?[]>(list.Count * rows.Count);
+                            foreach (RowId?[] a in list)
+                            {
+                                foreach (RowId?[] b in rows)
+                                {
+                                    var t = new RowId?[width];
+                                    for (int s = 0; s < width; s++)
+                                    {
+                                        t[s] = a[s] ?? b[s];
+                                    }
+                                    next.Add(t);
+                                }
+                            }
+                            list = next;
+                        }
+                        return list;
+                    }
                 default:
                     failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Source", node.GetType().Name);
                     return null;
@@ -5996,11 +6019,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
 
             byte[] scratch = ArrayPool<byte>.Shared.Rent(Math.Max(IndexKeys.MaxUnshortenedKey, maxRowBytes));
+            char[]? textScratch = null;
             int initCap = (int)Math.Max(256L, Math.Min((long)rowCount * 64L, (long)rowCount * IndexKeys.MaxUnshortenedKey));
             byte[] slab = new byte[initCap];
             int[] offsets = new int[rowCount + 1];
             int slabPos = 0;
-            byte[] guidBuf = new byte[16];
+            byte[]? guidBuf = null;
             try
             {
                 for (int r = 0; r < rowCount; r++)
@@ -6011,7 +6035,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         bool asc = !plan.Order[j].Descending;
                         NativeVariant kv = _keys[(r * k) + j];
                         (byte nt, TextKeyExtent ext, int mb) = codecs[j];
-                        if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), kv, nt, ext, mb, collation, asc, guidBuf, out int written))
+                        if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), kv, nt, ext, mb, collation, asc, ref guidBuf, ref textScratch, out int written))
                         {
                             return;
                         }
@@ -6030,6 +6054,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             finally
             {
                 ArrayPool<byte>.Shared.Return(scratch);
+                if (textScratch is not null)
+                {
+                    ArrayPool<char>.Shared.Return(textScratch);
+                }
             }
             _compositeSlab = slab;
             _compositeOffsets = offsets;
@@ -6100,61 +6128,122 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return IndexedJoinCollisionKind.None;
             }
 
-            FieldResult lr = readers[0]!.Read(leftCol);
-            FieldResult rr = readers[1]!.Read(rightCol);
-            if (!lr.Succeeded || !rr.Succeeded
-                || lr.Value.Kind != NativeKind.Text || lr.Value.Text is not { } leftText
-                || rr.Value.Kind != NativeKind.Text || rr.Value.Text is not { } rightText)
+            // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): borrow encoded Text bytes via ReadText and decode
+            // into a pooled char buffer rather than allocating two managed strings per join pair.
+            TextFieldRead leftRead = readers[0]!.ReadText(leftCol);
+            int leftUnits;
+            string? leftFallback = null;
+            if (leftRead.HasText)
+            {
+                leftUnits = leftRead.Shape.Units;
+            }
+            else if (leftRead.Result.Succeeded && leftRead.Result.Value.Kind == NativeKind.Text && leftRead.Result.Value.Text is { } lf)
+            {
+                leftFallback = lf;
+                leftUnits = lf.Length;
+            }
+            else
             {
                 return IndexedJoinCollisionKind.None;
             }
 
-            var codec = new FieldKeyCodec(NativeTypes.Text, dbCol.Sort);
-            int maxLeft = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(leftText.Length));
-            int maxRight = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(rightText.Length));
-            byte[] buf = ArrayPool<byte>.Shared.Rent(maxLeft + maxRight);
+            char[] leftCharsBuf = ArrayPool<char>.Shared.Rent(Math.Max(1, leftUnits));
             try
             {
-                Span<byte> leftBuf = buf.AsSpan(0, maxLeft);
-                Span<byte> rightBuf = buf.AsSpan(maxLeft, maxRight);
-                if (!IndexKeys.TryWriteField(leftBuf, codec, ascending: true, KeyValue.OfText(leftText.AsMemory()), out int leftLen, TextKeyExtent.IndexedPrefix)
-                    || !IndexKeys.TryWriteField(rightBuf, codec, ascending: true, KeyValue.OfText(rightText.AsMemory()), out int rightLen, TextKeyExtent.IndexedPrefix))
+                if (leftFallback is not null)
+                {
+                    leftFallback.AsSpan().CopyTo(leftCharsBuf);
+                }
+                else
+                {
+                    leftRead.DecodeInto(leftCharsBuf.AsSpan(0, leftUnits));
+                }
+
+                TextFieldRead rightRead = readers[1]!.ReadText(rightCol);
+                int rightUnits;
+                string? rightFallback = null;
+                if (rightRead.HasText)
+                {
+                    rightUnits = rightRead.Shape.Units;
+                }
+                else if (rightRead.Result.Succeeded && rightRead.Result.Value.Kind == NativeKind.Text && rightRead.Result.Value.Text is { } rf)
+                {
+                    rightFallback = rf;
+                    rightUnits = rf.Length;
+                }
+                else
                 {
                     return IndexedJoinCollisionKind.None;
                 }
-                if (leftLen > IndexKeys.MaxUnshortenedKey
-                    && rightLen > IndexKeys.MaxUnshortenedKey
-                    && leftBuf[..IndexKeys.RetainedPrefix].SequenceEqual(rightBuf[..IndexKeys.RetainedPrefix]))
+
+                char[] rightCharsBuf = ArrayPool<char>.Shared.Rent(Math.Max(1, rightUnits));
+                try
                 {
-                    // Shortened (>510-byte) keys carry a 2-byte CRC16 trailer at [508..510].
-                    // The indexed join false-matches only when that trailer ties or inverts the value order
-                    // (e.g. 254*'ß'+x/y CRC 3BFA/31FA in r-q2-fmt-sort/collide-bracket-sharp-s-accdb,
-                    // 254*'æ'+x/y CRC 3B66/3166 in collide-expansion-ae-ligature, 200*'ﬃ'+x/y in collide-expansion-ffi-ligature),
-                    // not when the trailer preserves the value order (254*'漢'+x/y CRC 344E < 3E4E in r-q-fmt-sort/len-series-han-accdb q747 EOF=-1).
-                    int maxLen = Math.Max(leftLen, rightLen);
-                    if (maxLen >= RecordedJoinCollisionCeaseMaxEncodedBytes)
+                    if (rightFallback is not null)
                     {
+                        rightFallback.AsSpan().CopyTo(rightCharsBuf);
+                    }
+                    else
+                    {
+                        rightRead.DecodeInto(rightCharsBuf.AsSpan(0, rightUnits));
+                    }
+
+                    var codec = new FieldKeyCodec(NativeTypes.Text, dbCol.Sort);
+                    int maxLeft = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(leftUnits));
+                    int maxRight = Math.Max(IndexKeys.MaxUnshortenedKey + 16, codec.MaxFieldBytesFor(rightUnits));
+                    byte[] buf = ArrayPool<byte>.Shared.Rent(maxLeft + maxRight);
+                    try
+                    {
+                        Span<byte> leftBuf = buf.AsSpan(0, maxLeft);
+                        Span<byte> rightBuf = buf.AsSpan(maxLeft, maxRight);
+                        if (!IndexKeys.TryWriteField(leftBuf, codec, ascending: true, KeyValue.OfText(leftCharsBuf.AsMemory(0, leftUnits)), out int leftLen, TextKeyExtent.IndexedPrefix)
+                            || !IndexKeys.TryWriteField(rightBuf, codec, ascending: true, KeyValue.OfText(rightCharsBuf.AsMemory(0, rightUnits)), out int rightLen, TextKeyExtent.IndexedPrefix))
+                        {
+                            return IndexedJoinCollisionKind.None;
+                        }
+                        if (leftLen > IndexKeys.MaxUnshortenedKey
+                            && rightLen > IndexKeys.MaxUnshortenedKey
+                            && leftBuf[..IndexKeys.RetainedPrefix].SequenceEqual(rightBuf[..IndexKeys.RetainedPrefix]))
+                        {
+                            // Shortened (>510-byte) keys carry a 2-byte CRC16 trailer at [508..510].
+                            // The indexed join false-matches only when that trailer ties or inverts the value order
+                            // (e.g. 254*'ß'+x/y CRC 3BFA/31FA in r-q2-fmt-sort/collide-bracket-sharp-s-accdb,
+                            // 254*'æ'+x/y CRC 3B66/3166 in collide-expansion-ae-ligature, 200*'ﬃ'+x/y in collide-expansion-ffi-ligature),
+                            // not when the trailer preserves the value order (254*'漢'+x/y CRC 344E < 3E4E in r-q-fmt-sort/len-series-han-accdb q747 EOF=-1).
+                            int maxLen = Math.Max(leftLen, rightLen);
+                            if (maxLen >= RecordedJoinCollisionCeaseMaxEncodedBytes)
+                            {
+                                return IndexedJoinCollisionKind.None;
+                            }
+                            if (maxLen > RecordedJoinCollisionMatchMaxEncodedBytes)
+                            {
+                                return IndexedJoinCollisionKind.UnrecordedUpperLength;
+                            }
+                            int finishedLeftLen = IndexKeys.FinishComposite(leftBuf, leftLen);
+                            int finishedRightLen = IndexKeys.FinishComposite(rightBuf, rightLen);
+                            int keyOrder = Math.Sign(IndexKeys.Compare(leftBuf[..finishedLeftLen], rightBuf[..finishedRightLen]));
+                            int valueOrder = Math.Sign(dbCol.Compare(leftCharsBuf.AsSpan(0, leftUnits), rightCharsBuf.AsSpan(0, rightUnits)));
+                            if (keyOrder != 0 && keyOrder == valueOrder)
+                            {
+                                return IndexedJoinCollisionKind.None;
+                            }
+                            return IndexedJoinCollisionKind.Match;
+                        }
                         return IndexedJoinCollisionKind.None;
                     }
-                    if (maxLen > RecordedJoinCollisionMatchMaxEncodedBytes)
+                    finally
                     {
-                        return IndexedJoinCollisionKind.UnrecordedUpperLength;
+                        ArrayPool<byte>.Shared.Return(buf);
                     }
-                    int finishedLeftLen = IndexKeys.FinishComposite(leftBuf, leftLen);
-                    int finishedRightLen = IndexKeys.FinishComposite(rightBuf, rightLen);
-                    int keyOrder = Math.Sign(IndexKeys.Compare(leftBuf[..finishedLeftLen], rightBuf[..finishedRightLen]));
-                    int valueOrder = Math.Sign(dbCol.Compare(leftText, rightText));
-                    if (keyOrder != 0 && keyOrder == valueOrder)
-                    {
-                        return IndexedJoinCollisionKind.None;
-                    }
-                    return IndexedJoinCollisionKind.Match;
                 }
-                return IndexedJoinCollisionKind.None;
+                finally
+                {
+                    ArrayPool<char>.Shared.Return(rightCharsBuf);
+                }
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(buf);
+                ArrayPool<char>.Shared.Return(leftCharsBuf);
             }
         }
 
@@ -6242,7 +6331,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int maxBytes,
             DatabaseCollation? collation,
             bool ascending,
-            Span<byte> guidBuf,
+            ref byte[]? guidBuf,
+            ref char[]? textScratch,
             out int written)
         {
             written = 0;
@@ -6250,24 +6340,47 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             FieldKeyCodec codec = nt == NativeTypes.Text
                 ? new FieldKeyCodec(nt, sortDescriptor)
                 : new FieldKeyCodec(nt, null, maxBytes);
-            KeyValue val;
             if (kv.Vt == (ushort)VarType.Null)
             {
-                val = KeyValue.Null;
+                if (nt == NativeTypes.Text && sortDescriptor is null)
+                {
+                    return collation is not null
+                        && LocaleTextKeys.TryEncodeField(collation.Order, KeyValue.Null, ascending, dest, out written, ext);
+                }
+                return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.Null, out written, ext);
             }
-            else if (nt == NativeTypes.Guid)
+            if (nt == NativeTypes.Text)
+            {
+                // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): avoid Bstrs.Chars(...).ToString() per row.
+                ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+                if (sortDescriptor is null)
+                {
+                    return collation is not null
+                        && LocaleTextKeys.TryEncode(collation.Order, chars, ascending, dest, out written, ext);
+                }
+                if (textScratch is null || textScratch.Length < chars.Length)
+                {
+                    if (textScratch is not null)
+                    {
+                        ArrayPool<char>.Shared.Return(textScratch);
+                        textScratch = null;
+                    }
+                    textScratch = ArrayPool<char>.Shared.Rent(Math.Max(256, chars.Length));
+                }
+                chars.CopyTo(textScratch);
+                return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.OfText(textScratch.AsMemory(0, chars.Length)), out written, ext);
+            }
+            KeyValue val;
+            if (nt == NativeTypes.Guid)
             {
                 ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
                 if (!Guid.TryParse(chars[6..^1], out Guid g))
                 {
                     return false;
                 }
+                guidBuf ??= new byte[16];
                 _ = g.TryWriteBytes(guidBuf);
-                val = KeyValue.OfBytes(guidBuf.ToArray());
-            }
-            else if (nt == NativeTypes.Text)
-            {
-                val = KeyValue.OfText(Bstrs.Chars(kv.Pointer).ToString().AsMemory());
+                val = KeyValue.OfBytes(guidBuf.AsMemory(0, 16));
             }
             else if (nt is NativeTypes.Binary or NativeTypes.ExtendedDateTime)
             {
@@ -6289,11 +6402,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)kv.Int64),
                     _ => KeyValue.Null,
                 };
-            }
-            if (nt == NativeTypes.Text && sortDescriptor is null)
-            {
-                return collation is not null
-                    && LocaleTextKeys.TryEncodeField(collation.Order, val, ascending, dest, out written, ext);
             }
             return IndexKeys.TryWriteField(dest, codec, ascending, val, out written, ext);
         }
@@ -6885,22 +6993,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             int n = plan.ColumnList.Count;
             var values = new List<NativeVariant>();
-            var kept = new List<int>(); // indexes into roots, sorted by their values
+            var kept = new List<(int RootIndex, int SlotOffset)>(); // unique rows sorted by their values
+            var probe = new NativeVariant[n];
             try
             {
                 for (int r = 0; r < roots.Count; r++)
                 {
                     Stand(roots[r]);
-                    int start = values.Count;
                     for (int c = 0; c < n; c++)
                     {
                         if (_constants[c].Vt != (ushort)VarType.Empty)
                         {
-                            values.Add(Copy(_constants[c]));
+                            probe[c] = Copy(_constants[c]);
                             continue;
                         }
                         if (!EvaluateProjected(c, SqlPhase.Open, out NativeVariant v, out failure))
                         {
+                            ClearProbe(probe, c);
                             return null;
                         }
                         if (plan.ColumnList[c].Program.BareField is { Column: { } distinctCol }
@@ -6909,25 +7018,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && Bstrs.Chars(v.Pointer).Length > 255)
                         {
                             SelectValues.Clear(ref v);
+                            ClearProbe(probe, c);
                             failure = SqlFailure.Ace(SqlPhase.Open, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
                             return null;
                         }
-                        values.Add(v);
+                        probe[c] = v;
                     }
                     int lo = 0, hi = kept.Count;
-                    bool duplicate = false;
+                    int matchIndex = -1;
                     while (lo < hi)
                     {
                         int mid = (lo + hi) / 2;
-                        int cmp = CompareTuple(values, start, kept[mid] * n, n, out bool refused);
+                        int cmp = CompareTuple(probe, values, kept[mid].SlotOffset, n, out bool refused);
                         if (refused)
                         {
+                            ClearProbe(probe, n);
                             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "DISTINCT over values the relational order does not rank");
                             return null;
                         }
                         if (cmp == 0)
                         {
-                            duplicate = true;
+                            matchIndex = mid;
                             break;
                         }
                         if (cmp < 0)
@@ -6939,22 +7050,46 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             lo = mid + 1;
                         }
                     }
-                    if (!duplicate)
+                    if (matchIndex < 0)
                     {
-                        kept.Insert(lo, r);
+                        int slotOffset = values.Count;
+                        for (int c = 0; c < n; c++)
+                        {
+                            values.Add(probe[c]);
+                            probe[c] = default;
+                        }
+                        kept.Insert(lo, (r, slotOffset));
                     }
-                    else if (!SameTupleOrAdmittedSpelling(values, start, kept[(lo + hi) / 2] * n, n, observableColumns, plan.ColumnList, allowAeLigature: IsGeneralCollation() && roots.Count <= 15, admitDifferingSpelling: roots.Count <= 15))
+                    else
                     {
-                        failure = Spelling();
-                        return null;
+                        bool spellingOk = SameTupleOrAdmittedSpellingVariants(
+                            probe,
+                            CollectionsMarshal.AsSpan(values).Slice(kept[matchIndex].SlotOffset, n),
+                            n,
+                            observableColumns,
+                            plan.ColumnList,
+                            allowAeLigature: IsGeneralCollation() && roots.Count <= 15,
+                            admitDifferingSpelling: roots.Count <= 15);
+                        ClearProbe(probe, n);
+                        if (!spellingOk)
+                        {
+                            failure = Spelling();
+                            return null;
+                        }
                     }
                 }
             }
             finally
             {
+                ClearProbe(probe, n);
                 ClearSlots(values);
             }
-            return [.. kept.Select((r, i) => roots[r] with { Index = i })];
+            var distinctRows = new List<ResultRow>(kept.Count);
+            for (int i = 0; i < kept.Count; i++)
+            {
+                distinctRows.Add(roots[kept[i].RootIndex] with { Index = i });
+            }
+            return distinctRows;
         }
 
         private List<ResultRow>? SpilledDistinct(List<ResultRow> roots, out SqlFailure? failure)
@@ -7051,8 +7186,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         private static bool SameTupleOrAdmittedSpellingVariants(
-            NativeVariant[] a,
-            NativeVariant[] b,
+            ReadOnlySpan<NativeVariant> a,
+            ReadOnlySpan<NativeVariant> b,
             int n,
             bool[]? observable,
             IReadOnlyList<ResultColumn> columns,
@@ -7265,6 +7400,24 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return 0;
         }
 
+        private int CompareTuple(ReadOnlySpan<NativeVariant> a, List<NativeVariant> values, int b, int n, out bool refused)
+        {
+            refused = false;
+            for (int j = 0; j < n; j++)
+            {
+                if (!RelationalOrder.TryCompare(a[j], values[b + j], Collation, out int c))
+                {
+                    refused = true;
+                    return 0;
+                }
+                if (c != 0)
+                {
+                    return c;
+                }
+            }
+            return 0;
+        }
+
         /// <summary>
         /// GROUP BY and ungrouped aggregates (qualified.md SQL-AGG, SQL-EQ, PAR-FOLD, PAR-ORDER): each qualifying row in scan
         /// order joins the group of its keys (equal under the relational order; the first row's values shown); aggregates
@@ -7324,121 +7477,132 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     ? TextKeyExtent.IndexedPrefix
                     : TextKeyExtent.WholeSeekArgument;
             }
-            List<byte[]>? groupCompositeKeys = useGroupComposite ? [] : null;
+            var groupCompositeKeys = new GroupCompositeKeyStore();
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
             SqlFailure? unprobedMixedBigInt = null;
-            foreach (ResultRow root in roots)
+            try
             {
-                Stand(root);
-                for (int k = 0; k < keys; k++)
+                foreach (ResultRow root in roots)
                 {
-                    BoundExpression key = plan.Keys[k];
-                    if (!key.Evaluate(this))
+                    Stand(root);
+                    for (int k = 0; k < keys; k++)
                     {
-                        ClearProbe(probe, k);
-                        failure = At(key.LastFailure!);
-                        return null;
-                    }
-                    if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
-                    {
-                        ClearProbe(probe, k);
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
-                        return null;
-                    }
-                    probe[k] = Copy(key.Value);
-                }
-                int group;
-                if (keys == 0)
-                {
-                    group = 0;
-                }
-                else
-                {
-                    byte[]? probeKeyBytes = null;
-                    if (useGroupComposite
-                        && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
-                    {
-                        useGroupComposite = false;
-                        groupCompositeKeys = null;
-                        if (sorted.Count > 1 && !TryResortGroupsRelational(sorted, keys, out failure))
+                        BoundExpression key = plan.Keys[k];
+                        if (!key.Evaluate(this))
                         {
-                            ClearProbe(probe, keys);
+                            ClearProbe(probe, k);
+                            failure = At(key.LastFailure!);
+                            return null;
+                        }
+                        if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                        {
+                            ClearProbe(probe, k);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
+                            return null;
+                        }
+                        probe[k] = Copy(key.Value);
+                    }
+                    int group;
+                    if (keys == 0)
+                    {
+                        group = 0;
+                    }
+                    else
+                    {
+                        int probeKeyLen = 0;
+                        if (useGroupComposite
+                            && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, ref groupCompositeKeys, out probeKeyLen))
+                        {
+                            useGroupComposite = false;
+                            if (sorted.Count > 1 && !TryResortGroupsRelational(sorted, keys, out failure))
+                            {
+                                ClearProbe(probe, keys);
+                                return null;
+                            }
+                        }
+
+                        ReadOnlySpan<byte> probeKeySpan = useGroupComposite ? groupCompositeKeys.ProbeSpan(probeKeyLen) : default;
+                        int lo = 0, hi = sorted.Count;
+                        group = -1;
+                        while (lo < hi)
+                        {
+                            int mid = (lo + hi) / 2;
+                            int cmp = 0;
+                            if (useGroupComposite)
+                            {
+                                cmp = IndexKeys.Compare(probeKeySpan, groupCompositeKeys.KeyOf(sorted[mid]));
+                            }
+                            else
+                            {
+                                for (int k = 0; k < keys && cmp == 0; k++)
+                                {
+                                    bool ok = plan.KeyMemoPrefix[k]
+                                        ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, 255, out cmp)
+                                        : RelationalOrder.TryCompare(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, out cmp);
+                                    if (!ok)
+                                    {
+                                        ClearProbe(probe, keys);
+                                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
+                                        return null;
+                                    }
+                                }
+                            }
+                            if (cmp == 0)
+                            {
+                                group = sorted[mid];
+                                for (int k = 0; k < keys; k++)
+                                {
+                                    bool isMemo = plan.KeyMemoPrefix[k]
+                                        || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
+                                    // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16):
+                                    // GROUP BY on non-Memo Text under General collation keeps first-seen spelling including æ/ae ligature.
+                                    if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, allowAeLigature: IsGeneralCollation()))
+                                    {
+                                        ClearProbe(probe, keys);
+                                        failure = Spelling();
+                                        return null;
+                                    }
+                                }
+                                break;
+                            }
+                            if (cmp < 0)
+                            {
+                                hi = mid;
+                            }
+                            else
+                            {
+                                lo = mid + 1;
+                            }
+                        }
+                        if (group < 0)
+                        {
+                            group = NewGroup(states);
+                            for (int k = 0; k < keys; k++)
+                            {
+                                _slots[(group * _slotWidth) + k] = probe[k];
+                                probe[k] = default;
+                            }
+                            if (useGroupComposite)
+                            {
+                                groupCompositeKeys.AddKey(probeKeySpan);
+                            }
+                            sorted.Insert(lo, group);
+                        }
+                        ClearProbe(probe, keys);
+                    }
+                    for (int a = 0; a < aggregates.Count; a++)
+                    {
+                        if (Step(aggregates[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure) is false)
+                        {
                             return null;
                         }
                     }
-
-                    int lo = 0, hi = sorted.Count;
-                    group = -1;
-                    while (lo < hi)
-                    {
-                        int mid = (lo + hi) / 2;
-                        int cmp = 0;
-                        if (useGroupComposite)
-                        {
-                            cmp = IndexKeys.Compare(probeKeyBytes, groupCompositeKeys![sorted[mid]]);
-                        }
-                        else
-                        {
-                            for (int k = 0; k < keys && cmp == 0; k++)
-                            {
-                                bool ok = plan.KeyMemoPrefix[k]
-                                    ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, 255, out cmp)
-                                    : RelationalOrder.TryCompare(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, out cmp);
-                                if (!ok)
-                                {
-                                    ClearProbe(probe, keys);
-                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
-                                    return null;
-                                }
-                            }
-                        }
-                        if (cmp == 0)
-                        {
-                            group = sorted[mid];
-                            for (int k = 0; k < keys; k++)
-                            {
-                                bool isMemo = plan.KeyMemoPrefix[k]
-                                    || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                                // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16):
-                                // GROUP BY on non-Memo Text under General collation keeps first-seen spelling including æ/ae ligature.
-                                if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, allowAeLigature: IsGeneralCollation()))
-                                {
-                                    ClearProbe(probe, keys);
-                                    failure = Spelling();
-                                    return null;
-                                }
-                            }
-                            break;
-                        }
-                        if (cmp < 0)
-                        {
-                            hi = mid;
-                        }
-                        else
-                        {
-                            lo = mid + 1;
-                        }
-                    }
-                    if (group < 0)
-                    {
-                        group = NewGroup(states);
-                        for (int k = 0; k < keys; k++)
-                        {
-                            _slots[(group * _slotWidth) + k] = probe[k];
-                            probe[k] = default;
-                        }
-                        groupCompositeKeys?.Add(probeKeyBytes!);
-                        sorted.Insert(lo, group);
-                    }
-                    ClearProbe(probe, keys);
                 }
-                for (int a = 0; a < aggregates.Count; a++)
-                {
-                    if (Step(aggregates[a], ref CollectionsMarshal.AsSpan(states)[(group * aggregates.Count) + a], mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure) is false)
-                    {
-                        return null;
-                    }
-                }
+            }
+            finally
+            {
+                ClearProbe(probe, keys);
+                groupCompositeKeys.Dispose();
             }
             if (unprobedMixedBigInt is not null)
             {
@@ -7880,7 +8044,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     ? TextKeyExtent.IndexedPrefix
                     : TextKeyExtent.WholeSeekArgument;
             }
-            List<byte[]>? groupCompositeKeys = useGroupComposite ? [] : null;
+            var groupCompositeKeys = new GroupCompositeKeyStore();
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
 
             var sortedGroups = new List<int>();
@@ -7926,12 +8090,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         probe[k] = Copy(key.Value);
                     }
 
-                    byte[]? probeKeyBytes = null;
+                    int probeKeyLen = 0;
                     if (useGroupComposite
-                        && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, out probeKeyBytes))
+                        && !TryEncodeGroupCompositeKey(probe, keys, groupCollation, groupCommons, groupGuid, groupBareType, groupExtent, ref groupCompositeKeys, out probeKeyLen))
                     {
                         useGroupComposite = false;
-                        groupCompositeKeys = null;
                         if (sortedGroups.Count > 1 && !TryResortGroupsRelational(sortedGroups, keys, out failure))
                         {
                             ClearProbe(probe, keys);
@@ -7939,6 +8102,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                     }
 
+                    ReadOnlySpan<byte> probeKeySpan = useGroupComposite ? groupCompositeKeys.ProbeSpan(probeKeyLen) : default;
                     int lo = 0, hi = sortedGroups.Count;
                     int group = -1;
                     while (lo < hi)
@@ -7947,7 +8111,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         int cmp = 0;
                         if (useGroupComposite)
                         {
-                            cmp = IndexKeys.Compare(probeKeyBytes, groupCompositeKeys![sortedGroups[mid]]);
+                            cmp = IndexKeys.Compare(probeKeySpan, groupCompositeKeys.KeyOf(sortedGroups[mid]));
                         }
                         else
                         {
@@ -8005,7 +8169,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             _slots[(group * _slotWidth) + k] = probe[k];
                             probe[k] = default;
                         }
-                        groupCompositeKeys?.Add(probeKeyBytes!);
+                        if (useGroupComposite)
+                        {
+                            groupCompositeKeys.AddKey(probeKeySpan);
+                        }
                         sortedGroups.Insert(lo, group);
                     }
                     ClearProbe(probe, keys);
@@ -8239,6 +8406,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
+                ClearProbe(probe, keys);
+                groupCompositeKeys.Dispose();
                 if (fixedTextVariants is not null)
                 {
                     for (int i = 0; i < fixedTextVariants.Length; i++)
@@ -8436,6 +8605,78 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return -1;
         }
 
+        /// <summary>
+        /// Reusable probe and flat-slab key buffer for GROUP BY / TRANSFORM composite keys
+        /// (D-STRING-1, RQ-PERF-01, The Plan §3.2, perf-text-borrowed-consumers): eliminates per-row
+        /// string, byte[16], and encoded key byte[] allocations on duplicate-key hits.
+        /// </summary>
+        private struct GroupCompositeKeyStore : IDisposable
+        {
+            private byte[]? _probeBuf;
+            internal byte[]? GuidBuf;
+            internal char[]? TextScratch;
+            private byte[]? _slab;
+            private int _slabLen;
+            private int[]? _offsets;
+            private int _groupCount;
+
+            public Span<byte> EnsureProbe(int minBytes)
+            {
+                int need = Math.Max(IndexKeys.MaxUnshortenedKey, minBytes);
+                if (_probeBuf is null || _probeBuf.Length < need)
+                {
+                    if (_probeBuf is not null)
+                    {
+                        ArrayPool<byte>.Shared.Return(_probeBuf);
+                        _probeBuf = null;
+                    }
+                    _probeBuf = ArrayPool<byte>.Shared.Rent(need);
+                }
+                return _probeBuf;
+            }
+
+            public ReadOnlySpan<byte> ProbeSpan(int len) => _probeBuf.AsSpan(0, len);
+
+            public ReadOnlySpan<byte> KeyOf(int group)
+            {
+                int start = _offsets![group];
+                int end = _offsets[group + 1];
+                return _slab.AsSpan(start, end - start);
+            }
+
+            public void AddKey(ReadOnlySpan<byte> key)
+            {
+                _slab ??= new byte[Math.Max(256, key.Length)];
+                _offsets ??= new int[16];
+                if (_slabLen + key.Length > _slab.Length)
+                {
+                    Array.Resize(ref _slab, Math.Max(_slab.Length * 2, _slabLen + key.Length));
+                }
+                if (_groupCount + 1 >= _offsets.Length)
+                {
+                    Array.Resize(ref _offsets, _offsets.Length * 2);
+                }
+                key.CopyTo(_slab.AsSpan(_slabLen));
+                _slabLen += key.Length;
+                _groupCount++;
+                _offsets[_groupCount] = _slabLen;
+            }
+
+            public void Dispose()
+            {
+                if (_probeBuf is not null)
+                {
+                    ArrayPool<byte>.Shared.Return(_probeBuf);
+                    _probeBuf = null;
+                }
+                if (TextScratch is not null)
+                {
+                    ArrayPool<char>.Shared.Return(TextScratch);
+                    TextScratch = null;
+                }
+            }
+        }
+
         private unsafe bool TryEncodeGroupCompositeKey(
             NativeVariant[] probe,
             int keys,
@@ -8444,9 +8685,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool[] isGuidCols,
             byte?[] bareTypes,
             TextKeyExtent[] extents,
-            out byte[]? encoded)
+            ref GroupCompositeKeyStore keyStore,
+            out int encodedLength)
         {
-            encoded = null;
+            encodedLength = 0;
             Span<(byte NativeType, TextKeyExtent Extent, int MaxBytes)> codecs = keys <= 16
                 ? stackalloc (byte, TextKeyExtent, int)[keys]
                 : new (byte, TextKeyExtent, int)[keys];
@@ -8514,28 +8756,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 totalMaxBytes += mb;
             }
 
-            byte[] scratch = ArrayPool<byte>.Shared.Rent(Math.Max(IndexKeys.MaxUnshortenedKey, totalMaxBytes));
-            byte[] guidBuf = new byte[16];
-            try
+            Span<byte> scratch = keyStore.EnsureProbe(totalMaxBytes);
+            int pos = 0;
+            for (int k = 0; k < keys; k++)
             {
-                int pos = 0;
-                for (int k = 0; k < keys; k++)
+                (byte nt, TextKeyExtent ext, int mb) = codecs[k];
+                if (!TryWriteCompositeKeyField(scratch[pos..], probe[k], nt, ext, mb, collation, ascending: true, ref keyStore.GuidBuf, ref keyStore.TextScratch, out int written))
                 {
-                    (byte nt, TextKeyExtent ext, int mb) = codecs[k];
-                    if (!TryWriteCompositeKeyField(scratch.AsSpan(pos), probe[k], nt, ext, mb, collation, ascending: true, guidBuf, out int written))
-                    {
-                        return false;
-                    }
-                    pos += written;
+                    return false;
                 }
-                int finalLen = IndexKeys.FinishComposite(scratch, pos);
-                encoded = scratch.AsSpan(0, finalLen).ToArray();
-                return true;
+                pos += written;
             }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(scratch);
-            }
+            encodedLength = IndexKeys.FinishComposite(scratch, pos);
+            return true;
         }
 
         private bool TryResortGroupsRelational(List<int> sorted, int keys, out SqlFailure? failure)
@@ -9072,34 +9305,34 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     return new NativeVariant { Vt = (ushort)VarType.R8, Double = (double)(s.DecimalSum / s.Count) };
                 case AggregateKind.Avg when s.Seen && a.Result == VarType.Decimal:
-                {
-                    if (Exceeds28Digits(s.DecimalSum))
                     {
-                        // r-fix-expr-sql/fold-decimal-avg-var-forms call 97: AVG fails 3761 when the running sum before
-                        // division exceeds 28 decimal digits (10^28), even though the value fits in 96 bits.
-                        failure = SqlFailure.Ace(SqlPhase.Open, 3761, SqlMessages.DecimalPrecisionTooSmall);
-                        return ScalarLiterals.Null;
+                        if (Exceeds28Digits(s.DecimalSum))
+                        {
+                            // r-fix-expr-sql/fold-decimal-avg-var-forms call 97: AVG fails 3761 when the running sum before
+                            // division exceeds 28 decimal digits (10^28), even though the value fits in 96 bits.
+                            failure = SqlFailure.Ace(SqlPhase.Open, 3761, SqlMessages.DecimalPrecisionTooSmall);
+                            return ScalarLiterals.Null;
+                        }
+                        // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*, r-fix-expr-sql/fold-decimal-avg-var-forms:
+                        // full 96-bit oleaut32 VarDiv quotient with trailing-zero stripping (up to 29 significant digits, e.g.
+                        // 1.5 scale 1, 25.571442857142857142857142857 scale 27, 1.3333333333333333333333333333 scale 28).
+                        NativeVariant sumVar = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(s.DecimalSum));
+                        NativeVariant countVar = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(s.Count));
+                        ScalarOutcome div = ScalarKernel.Apply(
+                            ScalarDescriptor.Binary(ScalarOperation.Divide, 0, OperandContract.Expression, OperandContract.Expression),
+                            sumVar,
+                            countVar,
+                            plan.Context);
+                        if (!div.Succeeded)
+                        {
+                            ScalarFailure df = div.Failure;
+                            failure = df.Kind == ScalarFailureKind.NotModelled
+                                ? SqlFailure.Open(SqlPhase.Open, $"NotModelled.{df.Case}", df.Describe())
+                                : SqlFailure.Ace(SqlPhase.Open, df.Number, AceError.Describe(df.Number));
+                            return ScalarLiterals.Null;
+                        }
+                        return div.Value;
                     }
-                    // r-q53-conv-abspos-subq-loc/groupby-expr-decagg-dao-*, subq-grp-decagg-ado-*, r-fix-expr-sql/fold-decimal-avg-var-forms:
-                    // full 96-bit oleaut32 VarDiv quotient with trailing-zero stripping (up to 29 significant digits, e.g.
-                    // 1.5 scale 1, 25.571442857142857142857142857 scale 27, 1.3333333333333333333333333333 scale 28).
-                    NativeVariant sumVar = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(s.DecimalSum));
-                    NativeVariant countVar = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(s.Count));
-                    ScalarOutcome div = ScalarKernel.Apply(
-                        ScalarDescriptor.Binary(ScalarOperation.Divide, 0, OperandContract.Expression, OperandContract.Expression),
-                        sumVar,
-                        countVar,
-                        plan.Context);
-                    if (!div.Succeeded)
-                    {
-                        ScalarFailure df = div.Failure;
-                        failure = df.Kind == ScalarFailureKind.NotModelled
-                            ? SqlFailure.Open(SqlPhase.Open, $"NotModelled.{df.Case}", df.Describe())
-                            : SqlFailure.Ace(SqlPhase.Open, df.Number, AceError.Describe(df.Number));
-                        return ScalarLiterals.Null;
-                    }
-                    return div.Value;
-                }
                 case AggregateKind.Avg when s.Seen && a.Result == VarType.Currency:
                     // PAR-FOLD (r-par-1/fold-currency-avg-minmax): the exact Currency total as a Double, divided by the count
                     // in Double and rounded back to Currency. g 3 [-1, 1, 922337203685477.5807] gives 307445734561825.875
@@ -9116,97 +9349,97 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 case AggregateKind.Avg when s.Seen:
                     return new NativeVariant { Vt = (ushort)VarType.R8, Double = s.Sum / s.Count };
                 case AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP when s.Seen:
-                {
-                    if (s.Count == 1)
                     {
-                        // qualified.md SQL-AGG, r-sql-1/agg-single, r-sql-13b/agg-stat-argument-types call 5:
-                        // for n = 1, Var and StDev are Null; VarP and StDevP are 0.
-                        return a.Kind is AggregateKind.Var or AggregateKind.StDev
-                            ? ScalarLiterals.Null
-                            : new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 };
-                    }
-                    bool sample = a.Kind is AggregateKind.Var or AggregateKind.StDev;
-                    double variance;
-                    if ((a.SourceColumn?.CalculatedResultType ?? a.SourceColumn?.TypeCode) == NativeTypes.Currency)
-                    {
-                        // r-par-1/fold-currency-var-stdev, r-fix-expr-sql/agg-stat-argument-types-renamed
-                        NativeVariant cySum = new() { Vt = (ushort)VarType.Currency, Int64 = s.Money };
-                        ScalarOutcome sqSum = ScalarKernel.Apply(
-                            ScalarDescriptor.Binary(ScalarOperation.Multiply, 0, OperandContract.Expression, OperandContract.Expression),
-                            cySum,
-                            cySum,
-                            plan.Context);
-                        if (!sqSum.Succeeded || sqSum.Value.Vt != (ushort)VarType.Currency)
+                        if (s.Count == 1)
                         {
-                            failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
-                            return ScalarLiterals.Null;
+                            // qualified.md SQL-AGG, r-sql-1/agg-single, r-sql-13b/agg-stat-argument-types call 5:
+                            // for n = 1, Var and StDev are Null; VarP and StDevP are 0.
+                            return a.Kind is AggregateKind.Var or AggregateKind.StDev
+                                ? ScalarLiterals.Null
+                                : new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 };
                         }
-                        long diff;
-                        try
+                        bool sample = a.Kind is AggregateKind.Var or AggregateKind.StDev;
+                        double variance;
+                        if ((a.SourceColumn?.CalculatedResultType ?? a.SourceColumn?.TypeCode) == NativeTypes.Currency)
                         {
-                            diff = checked(checked(s.Count * s.MoneySquares) - sqSum.Value.Int64);
-                        }
-                        catch (OverflowException)
-                        {
-                            failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
-                            return ScalarLiterals.Null;
-                        }
-                        double n = s.Count;
-                        double num = Math.Abs(diff / 10000.0);
-                        variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
-                    }
-                    else if (a.SourceColumn?.TypeCode == NativeTypes.Numeric)
-                    {
-                        // r-par-1/fold-decimal-avg-var-forms (FD scale 4), r-fix-expr-sql/fold-decimal-avg-var-forms (FD0 scale 0, FD20 scale 20):
-                        // Decimal variance squares and sums in 96-bit Decimal. For FD/FD0 (scale <= 14), sum stays exact Decimal;
-                        // for FD20 (scale 20, where Avg also drops to VT_R8), sum rounds through Double/VarDecFromR8 (FD20 g1 -> 2E-20, g2 -> 0.01).
-                        try
-                        {
-                            decimal n = s.Count;
-                            decimal sumForSquare = s.DecimalSum;
-                            if (a.SourceColumn.NumericScale == 20)
+                            // r-par-1/fold-currency-var-stdev, r-fix-expr-sql/agg-stat-argument-types-renamed
+                            NativeVariant cySum = new() { Vt = (ushort)VarType.Currency, Int64 = s.Money };
+                            ScalarOutcome sqSum = ScalarKernel.Apply(
+                                ScalarDescriptor.Binary(ScalarOperation.Multiply, 0, OperandContract.Expression, OperandContract.Expression),
+                                cySum,
+                                cySum,
+                                plan.Context);
+                            if (!sqSum.Succeeded || sqSum.Value.Vt != (ushort)VarType.Currency)
                             {
-                                NativeVariant r8 = new() { Vt = (ushort)VarType.R8, Double = (double)s.DecimalSum };
-                                if (!OwnedVariant.TryChangeScalar(&r8, VarType.Decimal, plan.Context.Lcid, out NativeVariant decFromR8, out _))
-                                {
-                                    failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
-                                    return ScalarLiterals.Null;
-                                }
-                                sumForSquare = OwnedVariant.ReadDecimal(decFromR8).ToDecimal();
+                                failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                return ScalarLiterals.Null;
                             }
-                            decimal num = Math.Abs(checked(checked(n * s.DecimalSumSquares) - checked(sumForSquare * sumForSquare)));
-                            double nd = s.Count;
-                            variance = (double)StripTrailingZeros(num) / (sample ? nd * (nd - 1.0) : nd * nd);
+                            long diff;
+                            try
+                            {
+                                diff = checked(checked(s.Count * s.MoneySquares) - sqSum.Value.Int64);
+                            }
+                            catch (OverflowException)
+                            {
+                                failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                return ScalarLiterals.Null;
+                            }
+                            double n = s.Count;
+                            double num = Math.Abs(diff / 10000.0);
+                            variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
                         }
-                        catch (OverflowException)
+                        else if (a.SourceColumn?.TypeCode == NativeTypes.Numeric)
+                        {
+                            // r-par-1/fold-decimal-avg-var-forms (FD scale 4), r-fix-expr-sql/fold-decimal-avg-var-forms (FD0 scale 0, FD20 scale 20):
+                            // Decimal variance squares and sums in 96-bit Decimal. For FD/FD0 (scale <= 14), sum stays exact Decimal;
+                            // for FD20 (scale 20, where Avg also drops to VT_R8), sum rounds through Double/VarDecFromR8 (FD20 g1 -> 2E-20, g2 -> 0.01).
+                            try
+                            {
+                                decimal n = s.Count;
+                                decimal sumForSquare = s.DecimalSum;
+                                if (a.SourceColumn.NumericScale == 20)
+                                {
+                                    NativeVariant r8 = new() { Vt = (ushort)VarType.R8, Double = (double)s.DecimalSum };
+                                    if (!OwnedVariant.TryChangeScalar(&r8, VarType.Decimal, plan.Context.Lcid, out NativeVariant decFromR8, out _))
+                                    {
+                                        failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                        return ScalarLiterals.Null;
+                                    }
+                                    sumForSquare = OwnedVariant.ReadDecimal(decFromR8).ToDecimal();
+                                }
+                                decimal num = Math.Abs(checked(checked(n * s.DecimalSumSquares) - checked(sumForSquare * sumForSquare)));
+                                double nd = s.Count;
+                                variance = (double)StripTrailingZeros(num) / (sample ? nd * (nd - 1.0) : nd * nd);
+                            }
+                            catch (OverflowException)
+                            {
+                                failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                return ScalarLiterals.Null;
+                            }
+                        }
+                        else
+                        {
+                            // qualified.md SQL-AGG-NUMERIC (r-q-expr-sql/agg-var-recurrence, r-fix-expr-sql/agg-numeric-per-group,
+                            // r-par-1/fold-double-large-var, fold-double-routes-var-minmax, fold-single-groups):
+                            // single-pass IEEE Double recurrence |n*sum(x^2) - (sum(x))^2| / (n*(n-1)) or / n^2.
+                            double n = s.Count;
+                            double raw = (n * s.SumSquares) - (s.Sum * s.Sum);
+                            if (double.IsInfinity(raw) || double.IsNaN(raw))
+                            {
+                                failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
+                                return ScalarLiterals.Null;
+                            }
+                            double num = Math.Abs(raw);
+                            variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
+                        }
+                        if (double.IsInfinity(variance) || double.IsNaN(variance))
                         {
                             failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
                             return ScalarLiterals.Null;
                         }
+                        double result = a.Kind is AggregateKind.StDev or AggregateKind.StDevP ? Math.Sqrt(variance) : variance;
+                        return new NativeVariant { Vt = (ushort)VarType.R8, Double = result };
                     }
-                    else
-                    {
-                        // qualified.md SQL-AGG-NUMERIC (r-q-expr-sql/agg-var-recurrence, r-fix-expr-sql/agg-numeric-per-group,
-                        // r-par-1/fold-double-large-var, fold-double-routes-var-minmax, fold-single-groups):
-                        // single-pass IEEE Double recurrence |n*sum(x^2) - (sum(x))^2| / (n*(n-1)) or / n^2.
-                        double n = s.Count;
-                        double raw = (n * s.SumSquares) - (s.Sum * s.Sum);
-                        if (double.IsInfinity(raw) || double.IsNaN(raw))
-                        {
-                            failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
-                            return ScalarLiterals.Null;
-                        }
-                        double num = Math.Abs(raw);
-                        variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
-                    }
-                    if (double.IsInfinity(variance) || double.IsNaN(variance))
-                    {
-                        failure = SqlFailure.Ace(SqlPhase.Open, AceError.Overflow, AceError.Describe(AceError.Overflow));
-                        return ScalarLiterals.Null;
-                    }
-                    double result = a.Kind is AggregateKind.StDev or AggregateKind.StDevP ? Math.Sqrt(variance) : variance;
-                    return new NativeVariant { Vt = (ushort)VarType.R8, Double = result };
-                }
                 case AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when s.Seen:
                     NativeVariant v = s.Value;
                     s.Value = default;
