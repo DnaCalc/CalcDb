@@ -761,7 +761,10 @@ public sealed partial class PageCache
                     && !page.NeedsBase
                     && (hasSourceExtent
                         ? page.PageNumber < sourceExtentPages
-                        : (KnownExtentPages == 0 || page.PageNumber < KnownExtentPages));
+                        : (KnownExtentPages > 0
+                            ? page.PageNumber < KnownExtentPages
+                            : (_directory.TryGetValue(page.Old, out ImageRecord? cachedOld)
+                                && (cachedOld.Ready is not null || cachedOld.Source == ImageSource.Spill))));
                 page.ViewsNeedOld = AnyView(entry.CurrentFrom, ulong.MaxValue) || existingBeforeImage;
                 if (page.ViewsNeedOld)
                 {

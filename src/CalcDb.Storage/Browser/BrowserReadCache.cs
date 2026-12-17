@@ -510,6 +510,16 @@ public sealed class BrowserPageSource : IPageSource, IDisposable
     /// <summary>Most recent typed failure detail observed by <see cref="Load"/>, for diagnostics and verification.</summary>
     public BrowserPageLoadDetail? LastFailureDetail => Volatile.Read(ref _lastFailureDetail);
 
+    public bool TryGetExtentPages(out ulong pageCount)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            pageCount = 0;
+            return false;
+        }
+        return _inner.TryGetExtentPages(out pageCount);
+    }
+
     public PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted)
     {
         Counters.RecordPageMiss();

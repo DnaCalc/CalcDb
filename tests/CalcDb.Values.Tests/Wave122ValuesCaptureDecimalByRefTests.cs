@@ -281,8 +281,14 @@ public sealed unsafe class Wave122ValuesCaptureDecimalByRefTests
 
             Assert.False(OwnedVariant.TryReadDecimal(corrupt, out _, out string? fail));
             Assert.NotNull(fail);
-            NativeVariant corruptCopy = corrupt;
-            Assert.Throws<ArgumentOutOfRangeException>(() => OwnedVariant.ReadDecimal(corruptCopy));
+            // Raw ReadDecimal remains non-throwing for callers that inspect Scale > 28 directly (e.g. PushdownEquivalence/TempRecordCodec);
+            // ToDecimal() still throws ArgumentOutOfRangeException on Scale > 28.
+            DecimalValue rawDec = OwnedVariant.ReadDecimal(corrupt);
+            Assert.Equal(badScale, rawDec.Scale);
+            if (badScale > layout.MaxScale)
+            {
+                Assert.Throws<ArgumentOutOfRangeException>(() => rawDec.ToDecimal());
+            }
 
             Assert.False(ManagedVariantProjection.TryFromVariant(&corrupt, out ManagedVariantProjection? proj, out string? projRefusal));
             Assert.Null(proj);

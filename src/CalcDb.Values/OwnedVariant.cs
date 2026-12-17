@@ -215,11 +215,20 @@ public sealed unsafe class OwnedVariant : IDisposable
         return ReadDecimal(*_cell);
     }
 
-    /// <summary>Read the <see cref="DecimalValue"/> fields of a <see cref="VarType.Decimal"/> (or 16-byte <c>DECIMAL</c> overlay) cell.</summary>
-    public static DecimalValue ReadDecimal(in NativeVariant cell) =>
-        TryReadDecimal(in cell, out DecimalValue value, out string? failure)
-            ? value
-            : throw new ArgumentOutOfRangeException(nameof(cell), failure);
+    /// <summary>
+    /// Read the raw <see cref="DecimalValue"/> fields of a <see cref="VarType.Decimal"/> (or 16-byte <c>DECIMAL</c>
+    /// overlay) cell without throwing on out-of-range scale or non-canonical sign bytes; callers validating untrusted
+    /// cells should use <see cref="TryReadDecimal"/>.
+    /// </summary>
+    public static DecimalValue ReadDecimal(in NativeVariant cell)
+    {
+        fixed (NativeVariant* p = &cell)
+        {
+            byte* b = (byte*)p;
+            DecimalLayout d = TargetDeclarations.WindowsX64.Decimal;
+            return new DecimalValue(b[d.ScaleOffset], b[d.SignOffset] == d.NegativeSign, *(uint*)(b + d.High32Offset), *(ulong*)(b + d.Low64Offset));
+        }
+    }
 
     private void Require(VarType type)
     {
