@@ -133,7 +133,7 @@ internal static partial class Program
         {
             string folder = folderOf[entries.Count];
             entries.Add(o.Verdict is { } verdict
-                ? CompareSet.FromComparison(folder, verdict, o.Oracle)
+                ? CompareSet.FromComparison(folder, verdict, o.Oracle, o.OracleParticipants)
                 : CompareSet.Incomplete(folder, o.Question.Probe, o.Manifest.Execution.ToString()));
             if (entries.Count == folderOf.Count || folderOf[entries.Count] != folder)
             {

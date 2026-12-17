@@ -19,6 +19,7 @@ internal static class CompareStops
     internal const string UnresolvedStop = "(unresolved)";
     internal const string AttemptMissingStop = "(attempt-missing)";
     internal const string ProvenanceStop = "(provenance)";
+    internal const string ParticipantStop = "(participant)";
     internal const string AceErrorStop = "(ace-error)";
     internal const string ValueDiffStop = "(value-diff)";
     internal const string FileDiffStop = "(file-diff)";
@@ -69,7 +70,7 @@ internal static class CompareStops
         IReadOnlyList<StopRow> Summary,
         IReadOnlyList<FolderBreakdown> ByFolder);
 
-    /// <summary>Projected fields of one <c>invoke</c> event in a candidate <c>capture.json</c>.</summary>
+    /// <summary>Projected fields of one <c>invoke</c>, <c>create</c>, or <c>activation</c> event in a candidate <c>capture.json</c>.</summary>
     internal readonly record struct InvokeStopProjection(
         string ProgramPath,
         string? Member,
@@ -79,7 +80,8 @@ internal static class CompareStops
         string? ExcepSource,
         string? ExcepDescription,
         string? ErrorInfoSource,
-        string? ErrorInfoDescription)
+        string? ErrorInfoDescription,
+        string? EventKindName = null)
     {
         public bool IsFailed => IsFailureHresult(GetIdsOfNamesHresult) || IsFailureHresult(InvokeHresult);
     }
@@ -354,11 +356,15 @@ internal static class CompareStops
         {
             return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, ProvenanceStop, null);
         }
+        if (parsed.Kind == "participant")
+        {
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, ParticipantStop, null, entry.First);
+        }
 
         string? attemptId = FindCandidateAttempt(store, run, entry.CaseId, jobsByPrefix);
         if (attemptId is null)
         {
-            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, AttemptMissingStop, null);
+            return ClassifyWithoutCapture(entry, parsed, attemptId: null);
         }
 
         string captureFile = string.IsNullOrEmpty(parsed.Participant)
@@ -368,13 +374,54 @@ internal static class CompareStops
         string capturePath = Path.Combine(store.AttemptDirectory(attemptId), captureFile);
         if (!File.Exists(capturePath))
         {
-            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, AttemptMissingStop, attemptId);
+            return ClassifyWithoutCapture(entry, parsed, attemptId);
         }
 
         List<InvokeStopProjection> invokes = ReadCaptureInvokesUntil(capturePath, parsed.ProgramPath, parsed.Kind == "call");
         (string stop, string? detail) = ClassifyFromInvokes(parsed, invokes, entry.First, entry.Stop);
         return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, stop, attemptId, detail);
     }
+
+    private static QuestionStop ClassifyWithoutCapture(CompareSet.Entry entry, ParsedFirstDifference parsed, string? attemptId)
+    {
+        // Disk hygiene may purge candidate attempts/capture.json while the TSV retains full first-difference metadata.
+        // File/structural diffs and self-describing TSV stops classify directly without needing capture.json.
+        if (parsed.Kind == "files"
+            || (parsed.Kind == "HandleEvent" && HasStructuralFileMarker(entry.First)))
+        {
+            (string stop, string? detail) = ClassifyFromInvokes(parsed, [], entry.First, entry.Stop);
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, stop, attemptId, detail);
+        }
+        if (string.Equals(entry.Stop, "files", StringComparison.Ordinal))
+        {
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, FileDiffStop, attemptId);
+        }
+        if (!string.IsNullOrWhiteSpace(entry.Stop)
+            && (entry.Stop.StartsWith(NotModelledPrefix, StringComparison.Ordinal)
+                || entry.Stop.StartsWith("NotImplemented.", StringComparison.Ordinal)
+                || entry.Stop.StartsWith("CalcDb.Defect", StringComparison.Ordinal)
+                || entry.Stop is ProvenanceStop or UnresolvedStop or ValidStandaloneStop or FileDiffStop
+                    or FileDiffNoOracleBytesStop or FileDiffNoOracleBytesPlusOtherStop
+                    or FileDiffUnresolvedPlusOtherStop or FileDiffStructuralFaultStop))
+        {
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, entry.Stop, attemptId, ExtractStructuralFaultDetail(entry.First));
+        }
+        return new QuestionStop(
+            entry.Folder,
+            entry.CaseId,
+            entry.Status,
+            AttemptMissingStop,
+            attemptId,
+            !string.IsNullOrWhiteSpace(entry.Stop) ? entry.Stop : null);
+    }
+
+    private static bool HasStructuralFileMarker(string? firstDifference) =>
+        firstDifference is not null
+        && (firstDifference.Contains("candidate-valid-standalone", StringComparison.Ordinal)
+            || firstDifference.Contains("candidate-unresolved-standalone:", StringComparison.Ordinal)
+            || firstDifference.Contains("unresolved-structural:", StringComparison.Ordinal)
+            || firstDifference.Contains("candidate-structural-fault:", StringComparison.Ordinal)
+            || firstDifference.Contains("structural-fault:", StringComparison.Ordinal));
 
     /// <summary>
     /// Classify a mismatched question from the parsed first difference and the candidate's projected <c>invoke</c>
@@ -398,6 +445,11 @@ internal static class CompareStops
             {
                 return (priorRefusal, FirstNonEmpty(ev.ExcepDescription, ev.ErrorInfoDescription));
             }
+        }
+
+        if (parsed.Kind is "create" or "ActivationEvent")
+        {
+            return ClassifyCreateOrActivation(parsed.Kind, atTarget, firstDifference);
         }
 
         if (atTarget is { IsFailed: true } failingAt)
@@ -450,6 +502,54 @@ internal static class CompareStops
 
         string kindLabel = string.IsNullOrEmpty(parsed.Kind) ? "unknown" : parsed.Kind;
         return ($"(unclassified:{kindLabel})", null);
+    }
+
+    private static (string Stop, string? Detail) ClassifyCreateOrActivation(
+        string kind,
+        InvokeStopProjection? atTarget,
+        string? firstDifference)
+    {
+        string prefix = kind == "create" ? "create" : "activation";
+        string? className = atTarget?.Member;
+        string? hr = atTarget is { } ev
+            ? (IsFailureHresult(ev.GetIdsOfNamesHresult) ? ev.GetIdsOfNamesHresult
+                : IsFailureHresult(ev.InvokeHresult) ? ev.InvokeHresult
+                : FirstNonEmpty(ev.InvokeHresult, ev.GetIdsOfNamesHresult))
+            : null;
+        hr ??= ExtractActualHresult(firstDifference);
+        string? detail = FirstNonEmpty(atTarget?.ExcepDescription, className is not null && hr is not null ? $"{className} {hr}" : FirstNonEmpty(className, hr));
+        string stop = (className, hr) switch
+        {
+            ({ Length: > 0 }, { Length: > 0 }) => $"({prefix}:{className}:{hr})",
+            ({ Length: > 0 }, _) => $"({prefix}:{className})",
+            (_, { Length: > 0 }) => $"({prefix}:{hr})",
+            _ => $"({prefix})",
+        };
+        return (stop, detail);
+    }
+
+    private static string? ExtractActualHresult(string? firstDifference)
+    {
+        if (string.IsNullOrEmpty(firstDifference))
+        {
+            return null;
+        }
+        int idx = firstDifference.IndexOf("actual ", StringComparison.Ordinal);
+        string slice = idx >= 0 ? firstDifference[(idx + "actual ".Length)..] : firstDifference;
+        int hexIdx = slice.IndexOf("0x", StringComparison.OrdinalIgnoreCase);
+        if (hexIdx < 0 || hexIdx + 10 > slice.Length)
+        {
+            return null;
+        }
+        string candidate = slice.Substring(hexIdx, 10);
+        for (int i = 2; i < 10; i++)
+        {
+            if (!Uri.IsHexDigit(candidate[i]))
+            {
+                return null;
+            }
+        }
+        return candidate;
     }
 
     private static string? ExtractStandaloneCode(string firstDifference, string prefix)
@@ -920,7 +1020,8 @@ internal static class CompareStops
                 }
                 (EventKind kind, InvokeStopProjection proj) = ReadEventProjection(ref reader);
                 bool atStop = stopProgramPath is not null && string.Equals(proj.ProgramPath, stopProgramPath, StringComparison.Ordinal);
-                if (kind == EventKind.Invoke && (proj.IsFailed || atStop))
+                if ((kind == EventKind.Invoke && (proj.IsFailed || atStop))
+                    || (atStop && kind is EventKind.Create or EventKind.Activation))
                 {
                     result.Add(proj);
                 }
@@ -934,15 +1035,20 @@ internal static class CompareStops
         return result;
     }
 
-    private enum EventKind : byte { Other, Invoke, Modules, SinkCall, Skipped }
+    private enum EventKind : byte { Other, Invoke, Create, Activation, Modules, SinkCall, Skipped }
 
     private static (EventKind Kind, InvokeStopProjection Projection) ReadEventProjection(ref Utf8JsonReader reader)
     {
         EventKind kind = EventKind.Other;
         string programPath = "";
         string? member = null;
+        string? progIdOrClass = null;
         string? getIdsHr = null;
         string? invokeHr = null;
+        string? clsidHr = null;
+        string? coCreateHr = null;
+        string? activationStepHr = null;
+        string? activationStepDetail = null;
         string? excepScode = null;
         string? excepSource = null;
         string? excepDesc = null;
@@ -960,6 +1066,8 @@ internal static class CompareStops
                 if (reader.Read() && reader.TokenType == JsonTokenType.String)
                 {
                     kind = reader.ValueTextEquals("invoke"u8) ? EventKind.Invoke
+                        : reader.ValueTextEquals("create"u8) ? EventKind.Create
+                        : reader.ValueTextEquals("activation"u8) ? EventKind.Activation
                         : reader.ValueTextEquals("modules"u8) ? EventKind.Modules
                         : reader.ValueTextEquals("sinkCall"u8) ? EventKind.SinkCall
                         : reader.ValueTextEquals("skipped"u8) ? EventKind.Skipped
@@ -979,6 +1087,31 @@ internal static class CompareStops
                 {
                     member = reader.GetString();
                 }
+            }
+            else if (reader.ValueTextEquals("progId"u8) || reader.ValueTextEquals("class"u8))
+            {
+                if (reader.Read() && reader.TokenType == JsonTokenType.String)
+                {
+                    progIdOrClass = reader.GetString();
+                }
+            }
+            else if (reader.ValueTextEquals("clsidFromProgIdHresult"u8))
+            {
+                if (reader.Read() && reader.TokenType == JsonTokenType.String)
+                {
+                    clsidHr = reader.GetString();
+                }
+            }
+            else if (reader.ValueTextEquals("coCreateInstanceHresult"u8))
+            {
+                if (reader.Read() && reader.TokenType == JsonTokenType.String)
+                {
+                    coCreateHr = reader.GetString();
+                }
+            }
+            else if (reader.ValueTextEquals("steps"u8))
+            {
+                ReadActivationStepsProjection(ref reader, out activationStepHr, out activationStepDetail);
             }
             else if (reader.ValueTextEquals("getIdsOfNamesHresult"u8))
             {
@@ -1008,7 +1141,63 @@ internal static class CompareStops
             }
         }
 
+        if (kind == EventKind.Create)
+        {
+            return (kind, new InvokeStopProjection(programPath, progIdOrClass, clsidHr, coCreateHr, null, null, null, null, null, "create"));
+        }
+        if (kind == EventKind.Activation)
+        {
+            string? detail = progIdOrClass is not null && activationStepDetail is not null
+                ? $"{progIdOrClass} {activationStepDetail}"
+                : FirstNonEmpty(activationStepDetail, progIdOrClass);
+            return (kind, new InvokeStopProjection(programPath, progIdOrClass, null, activationStepHr, null, null, detail, null, null, "activation"));
+        }
         return (kind, new InvokeStopProjection(programPath, member, getIdsHr, invokeHr, excepScode, excepSource, excepDesc, errorSource, errorDesc));
+    }
+
+    private static void ReadActivationStepsProjection(ref Utf8JsonReader reader, out string? hresult, out string? stepDetail)
+    {
+        hresult = null;
+        stepDetail = null;
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray)
+        {
+            if (reader.TokenType == JsonTokenType.StartObject)
+            {
+                reader.Skip();
+            }
+            return;
+        }
+        string? lastHr = null;
+        string? lastStep = null;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            if (reader.TokenType != JsonTokenType.String)
+            {
+                reader.Skip();
+                continue;
+            }
+            string? step = reader.GetString();
+            if (string.IsNullOrWhiteSpace(step))
+            {
+                continue;
+            }
+            int space = step.LastIndexOf(' ');
+            string? stepHr = space >= 0 && space + 1 < step.Length && step[(space + 1)..].StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+                ? step[(space + 1)..]
+                : null;
+            if (stepHr is not null)
+            {
+                lastHr = stepHr;
+                lastStep = step;
+                if (hresult is null && IsFailureHresult(stepHr))
+                {
+                    hresult = stepHr;
+                    stepDetail = step;
+                }
+            }
+        }
+        hresult ??= lastHr;
+        stepDetail ??= lastStep;
     }
 
     private static void ReadExcepInfoProjection(ref Utf8JsonReader reader, out string? scode, out string? source, out string? description)

@@ -142,10 +142,32 @@ public static class CallTraceComparison
 
     /// <summary>
     /// Modules whose presence in a candidate run means the native engine answered (II-13 §15): ACE's DAO and core, its OLE
-    /// DB provider, and system ADO, which the compatibility ADODB classes replace (a connectionless Recordset or Stream
-    /// loads no ACE module, R-ACT-1 ACT-ADO-SCOPE).
+    /// DB provider, Jet 4, and system ADO/ADOX/JRO/ADCE, which compatibility classes replace (a connectionless Recordset or
+    /// Stream loads no ACE module, R-ACT-1 ACT-ADO-SCOPE; BUG-CRB-115).
     /// </summary>
-    private static readonly string[] NativeEngineModules = ["ACEDAO.DLL", "ACECORE.DLL", "ACEOLEDB.DLL", "MSADO15.DLL"];
+    private static readonly string[] NativeEngineModules =
+    [
+        "ACEDAO.DLL", "ACECORE.DLL", "ACEOLEDB.DLL", "MSADO15.DLL",
+        "MSADOX.DLL", "MSJET40.DLL", "MSJRO.DLL", "MSADCE.DLL",
+    ];
+
+    /// <summary>ADODB and ADOX coclass CLSIDs whose activation and bound instances carry the <see cref="AdoApartment"/> accepted difference (R-ACT-1, II-13 §18).</summary>
+    private static readonly HashSet<string> AdoClassIds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "{00000514-0000-0010-8000-00AA006D2EA4}", // ADODB.Connection
+        "{00000535-0000-0010-8000-00AA006D2EA4}", // ADODB.Recordset
+        "{00000507-0000-0010-8000-00AA006D2EA4}", // ADODB.Command
+        "{0000050B-0000-0010-8000-00AA006D2EA4}", // ADODB.Parameter
+        "{00000560-0000-0010-8000-00AA006D2EA4}", // ADODB.Record
+        "{00000566-0000-0010-8000-00AA006D2EA4}", // ADODB.Stream
+        "{00000602-0000-0010-8000-00AA006D2EA4}", // ADOX.Catalog
+        "{00000609-0000-0010-8000-00AA006D2EA4}", // ADOX.Table
+        "{0000061B-0000-0010-8000-00AA006D2EA4}", // ADOX.Column
+        "{0000061E-0000-0010-8000-00AA006D2EA4}", // ADOX.Index
+        "{00000621-0000-0010-8000-00AA006D2EA4}", // ADOX.Key
+        "{00000615-0000-0010-8000-00AA006D2EA4}", // ADOX.Group
+        "{00000618-0000-0010-8000-00AA006D2EA4}", // ADOX.User
+    };
 
     /// <param name="candidateModule">The candidate implementation's module, or null when the candidate is another native run
     /// of the same question (OR-REUSE: a reused worker compared with a fresh one).</param>
@@ -205,7 +227,7 @@ public static class CallTraceComparison
         JsonNode[] expectedNodes = HeldIdentities([.. expected.Select(e => Normalized(e, oracle.Environment.AttemptDirectory))]);
         JsonNode[] actualNodes = HeldIdentities([.. actual.Select(e => Normalized(e, candidate.Environment.AttemptDirectory))]);
         bool truncated = false;
-        HashSet<string> adoBindings = candidateModule is null ? [] : AdoBindings(expected);
+        bool[] adoInterfaceEvents = candidateModule is null ? [] : FindAdoInterfaceEvents(expected);
         var normalized = new List<string>();
         var blockFiles = new Dictionary<string, VerifiedFilePair>(StringComparer.OrdinalIgnoreCase);
         bool anyUnresolvedStructural = false;
@@ -218,7 +240,7 @@ public static class CallTraceComparison
                 {
                     blockFiles.Clear();
                 }
-                if (expected[i] is InterfacesEvent { Target: var target } && adoBindings.Contains(target))
+                if (expected[i] is InterfacesEvent && i < adoInterfaceEvents.Length && adoInterfaceEvents[i])
                 {
                     SetAsideAdoApartment(expectedNodes[i], actualNodes[i], $"{expected[i].ProgramPath}", accepted);
                 }
@@ -238,7 +260,7 @@ public static class CallTraceComparison
             var reconstructedCandidateBySha = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < minLen;)
             {
-                if (expected[i] is InterfacesEvent { Target: var target } && adoBindings.Contains(target))
+                if (expected[i] is InterfacesEvent && i < adoInterfaceEvents.Length && adoInterfaceEvents[i])
                 {
                     SetAsideAdoApartment(expectedNodes[i], actualNodes[i], $"{expected[i].ProgramPath}", accepted);
                     i++;
@@ -2035,26 +2057,227 @@ public static class CallTraceComparison
     private static byte[]? Verified(Func<string, byte[]?>? files, string sha256) =>
         files?.Invoke(sha256) is { } bytes && Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).Equals(sha256, StringComparison.OrdinalIgnoreCase) ? bytes : null;
 
-    /// <summary>The bindings of the oracle program that hold an ADO object: created from an ADODB class, or bound from a call on one.</summary>
-    private static HashSet<string> AdoBindings(CaptureEvent[] events)
+    private static bool IsAdoClsid(string? text)
     {
-        var ado = new HashSet<string>(StringComparer.Ordinal);
-        foreach (CaptureEvent e in events)
+        if (string.IsNullOrEmpty(text))
         {
-            switch (e)
+            return false;
+        }
+        if (AdoClassIds.Contains(text))
+        {
+            return true;
+        }
+        return Guid.TryParse(text, out Guid g) && AdoClassIds.Contains(g.ToString("B"));
+    }
+
+    private static bool IsAdoClass(string? classOrProgId, string? clsid)
+    {
+        if (!string.IsNullOrEmpty(classOrProgId))
+        {
+            if (classOrProgId.StartsWith("ADODB.", StringComparison.OrdinalIgnoreCase)
+                || classOrProgId.StartsWith("ADOX.", StringComparison.OrdinalIgnoreCase))
             {
-                case CreateEvent { Bind: { } bind, ProgId: var progId } when progId.StartsWith("ADODB.", StringComparison.OrdinalIgnoreCase):
-                    ado.Add(bind);
+                return true;
+            }
+            if (Guid.TryParse(classOrProgId, out Guid parsed))
+            {
+                return AdoClassIds.Contains(parsed.ToString("B"));
+            }
+            return false;
+        }
+        return IsAdoClsid(clsid);
+    }
+
+    /// <summary>
+    /// Computes, for each event in <paramref name="events"/>, whether an <see cref="InterfacesEvent"/> targets a binding
+    /// currently holding an ADODB or ADOX object at that point in the trace (BUG-CRB-115). Tracks live binding lifetimes
+    /// per thread scope: <see cref="ReleaseEvent"/> clears the binding, any non-ADO <see cref="CreateEvent"/>,
+    /// <see cref="ActivationEvent"/>, <see cref="InvokeEvent"/>, or <see cref="EnumEvent"/> rebinding removes it, and
+    /// <see cref="EnumEvent"/> iterations over an ADO collection propagate ADO ownership to the enumerated item binding.
+    /// </summary>
+    private static bool[] FindAdoInterfaceEvents(CaptureEvent[] events)
+    {
+        bool[] result = new bool[events.Length];
+        var scopes = new Stack<(HashSet<string> Ado, HashSet<string> Live)>();
+        scopes.Push((new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal)));
+
+        for (int i = 0; i < events.Length; i++)
+        {
+            (HashSet<string> ado, HashSet<string> live) = scopes.Peek();
+            switch (events[i])
+            {
+                case ThreadEvent { Kind: "start" }:
+                    scopes.Push((new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal)));
                     break;
-                case ActivationEvent { Bind: { } bind, Class: var cls } when cls.StartsWith("ADODB.", StringComparison.OrdinalIgnoreCase):
-                    ado.Add(bind);
+                case ThreadEvent { Kind: "end" }:
+                    if (scopes.Count > 1)
+                    {
+                        scopes.Pop();
+                    }
                     break;
-                case InvokeEvent { Bind: { } bind, Target: var target } when ado.Contains(target):
-                    ado.Add(bind);
+                case ReleaseEvent { Target: var target }:
+                    ado.Remove(target);
+                    live.Remove(target);
+                    break;
+                case CreateEvent { Bind: { } bind, ProgId: var progId, Clsid: var clsid }:
+                    live.Add(bind);
+                    if (IsAdoClass(progId, clsid))
+                    {
+                        ado.Add(bind);
+                    }
+                    else
+                    {
+                        ado.Remove(bind);
+                    }
+                    break;
+                case ActivationEvent { Bind: { } bind, Class: var cls, Clsid: var clsid }:
+                    live.Add(bind);
+                    if (IsAdoClass(cls, clsid))
+                    {
+                        ado.Add(bind);
+                    }
+                    else
+                    {
+                        ado.Remove(bind);
+                    }
+                    break;
+                case InvokeEvent { Bind: { } bind, Target: var target }:
+                    live.Add(bind);
+                    if (ado.Contains(target))
+                    {
+                        ado.Add(bind);
+                    }
+                    else
+                    {
+                        ado.Remove(bind);
+                    }
+                    break;
+                case EnumEvent { Target: var target, ProgramPath: var progPath, Steps: var steps }
+                    when progPath.EndsWith(".next", StringComparison.Ordinal)
+                        && steps.Count > 0
+                        && steps[0].Op == "Next"
+                        && steps[0].Hresult == EvidenceSlim.SOk
+                        && steps[0].Fetched > 0
+                        && steps[0].Item is { Vt: 9 or 13 }:
+                    if (FindEnumItemBinding(events, i, progPath, target, live) is { } itemBind)
+                    {
+                        live.Add(itemBind);
+                        if (ado.Contains(target))
+                        {
+                            ado.Add(itemBind);
+                        }
+                        else
+                        {
+                            ado.Remove(itemBind);
+                        }
+                    }
+                    break;
+                case InterfacesEvent { Target: var target }:
+                    result[i] = ado.Contains(target);
                     break;
             }
         }
-        return ado;
+        return result;
+    }
+
+    /// <summary>
+    /// Infers the loop item binding name for an <see cref="EnumEvent"/> <c>Next</c> step at <paramref name="nextIndex"/>:
+    /// prefers the worker's implicit <c>&lt;itemPrefix&gt;release</c> event (or any sibling iteration's implicit release),
+    /// falling back to the first target used inside the iteration body that is neither already live nor bound inside the body.
+    /// </summary>
+    private static string? FindEnumItemBinding(
+        CaptureEvent[] events,
+        int nextIndex,
+        string nextProgramPath,
+        string collectionTarget,
+        HashSet<string> live)
+    {
+        string itemPrefix = nextProgramPath[..^"next".Length];
+        string implicitReleasePath = itemPrefix + "release";
+
+        // 1. Direct implicit release at <itemPrefix>release.
+        for (int j = nextIndex + 1; j < events.Length; j++)
+        {
+            string p = events[j].ProgramPath;
+            if (!p.StartsWith(itemPrefix, StringComparison.Ordinal))
+            {
+                break;
+            }
+            if (events[j] is ReleaseEvent { ProgramPath: var rp, Target: var rt } && rp == implicitReleasePath)
+            {
+                return rt;
+            }
+        }
+
+        // 2. Direct sibling iteration implicit release in the same Enumerate (when this iteration explicitly released early).
+        //    Require strictly ASCII digits between enumBase ("7[") and "].release" so nested loops ("7[0].0[0].release") never match.
+        int openBracket = itemPrefix.LastIndexOf('[');
+        if (openBracket > 0)
+        {
+            string enumBase = itemPrefix[..(openBracket + 1)];
+            const string releaseTail = "].release";
+            for (int j = nextIndex + 1; j < events.Length; j++)
+            {
+                string p = events[j].ProgramPath;
+                if (p.StartsWith(enumBase, StringComparison.Ordinal)
+                    && p.EndsWith(releaseTail, StringComparison.Ordinal)
+                    && p.Length > enumBase.Length + releaseTail.Length
+                    && events[j] is ReleaseEvent { Implicit: true, Target: var rt })
+                {
+                    ReadOnlySpan<char> indexSpan = p.AsSpan(enumBase.Length, p.Length - enumBase.Length - releaseTail.Length);
+                    if (indexSpan.IndexOfAnyExceptInRange('0', '9') < 0)
+                    {
+                        return rt;
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback when body released explicitly or in synthetic traces without implicit release:
+        //    first target referenced in the iteration body that was not bound within the body itself.
+        var bodyBound = new HashSet<string>(StringComparer.Ordinal);
+        string? shadowedRelease = null;
+        for (int j = nextIndex + 1; j < events.Length; j++)
+        {
+            if (!events[j].ProgramPath.StartsWith(itemPrefix, StringComparison.Ordinal))
+            {
+                break;
+            }
+            string? used = events[j] switch
+            {
+                InterfacesEvent ie => ie.Target,
+                InvokeEvent inv => inv.Target,
+                ReleaseEvent rel => rel.Target,
+                EnumEvent en => en.Target,
+                TypeEvent ty => ty.Target,
+                ConnectionEvent conn => conn.Target,
+                ClaimEvent cl => cl.Target,
+                _ => null,
+            };
+            if (used is not null && !bodyBound.Contains(used))
+            {
+                if (!live.Contains(used))
+                {
+                    return used;
+                }
+                if (events[j] is ReleaseEvent && used != collectionTarget)
+                {
+                    shadowedRelease ??= used;
+                }
+            }
+            string? created = events[j] switch
+            {
+                CreateEvent c => c.Bind,
+                ActivationEvent a => a.Bind,
+                InvokeEvent inv => inv.Bind,
+                _ => null,
+            };
+            if (created is not null)
+            {
+                bodyBound.Add(created);
+            }
+        }
+        return shadowedRelease;
     }
 
     /// <summary>
@@ -2206,7 +2429,7 @@ public static class CallTraceComparison
         boundOnExpected = false;
 
         if (expected.ProgramPath != actual.ProgramPath
-            || !expected.Class.StartsWith("ADODB.", StringComparison.OrdinalIgnoreCase)
+            || !IsAdoClass(expected.Class, expected.Clsid)
             || !string.Equals(expected.Class, actual.Class, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(expected.Route, actual.Route, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(expected.Clsid, actual.Clsid, StringComparison.OrdinalIgnoreCase)
@@ -2235,6 +2458,7 @@ public static class CallTraceComparison
             }
             string? candidateVerb = es.StartsWith("CoCreateInstance ", StringComparison.Ordinal) ? "CoCreateInstance"
                 : es.StartsWith("CreateInstance ", StringComparison.Ordinal) ? "CreateInstance"
+                : es.StartsWith("ITypeInfo.CreateInstance ", StringComparison.Ordinal) ? "ITypeInfo.CreateInstance"
                 : null;
             if (candidateVerb is not null && asStep.StartsWith(candidateVerb + " ", StringComparison.Ordinal))
             {

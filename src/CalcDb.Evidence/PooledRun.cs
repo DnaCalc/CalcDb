@@ -49,6 +49,7 @@ public sealed class PooledRun(JobStore store, Func<string, IWorkerConnection> la
 {
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(200);
     private static readonly TimeSpan HelloTimeout = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan LivenessPingTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(30);
 
     private IWorkerConnection? _worker;
@@ -93,12 +94,14 @@ public sealed class PooledRun(JobStore store, Func<string, IWorkerConnection> la
         {
             return new PooledResult(token, refusal, null, null, null);
         }
-        AttemptRecord attempt = prepare(token);
-        string dir = store.AttemptDirectory(attempt.AttemptId);
+        // Verify/launch a live worker BEFORE preparing an attempt directory so launch failures or exited idle workers
+        // never create attempt dirs or burn submitted job tokens as NotStarted/Incomplete (BUG-CRB-127).
         if (EnsureWorker() is { } launchError)
         {
-            return Settle(attempt, null, new OwnerReport { Ownership = "none", LaunchError = launchError });
+            return new PooledResult(token, launchError, null, null, null);
         }
+        AttemptRecord attempt = prepare(token);
+        string dir = store.AttemptDirectory(attempt.AttemptId);
         IWorkerConnection worker = _worker!;
         var session = new WorkerSession
         {
@@ -248,12 +251,16 @@ public sealed class PooledRun(JobStore store, Func<string, IWorkerConnection> la
         return false;
     }
 
-    /// <returns>Null when a worker is ready; otherwise why none could be started.</returns>
+    /// <returns>Null when a live worker is ready; otherwise why none could be started.</returns>
     private string? EnsureWorker()
     {
         if (_worker is not null)
         {
-            return null;
+            if (!_worker.WaitExit(TimeSpan.Zero) && Ping(LivenessPingTimeout))
+            {
+                return null;
+            }
+            Drop();
         }
         string sessionId = $"{RunId}.w{++_workers}";
         IWorkerConnection worker;

@@ -30,7 +30,7 @@ internal static class ShowPages
 
     private sealed record Range(long Offset, byte[] Bytes);
 
-    private sealed record Point(string Name, List<Range> Ranges);
+    private sealed record Point(string Name, string? RelativePath, List<Range> Ranges);
 
     /// <summary>Render <c>show --pages</c> / <c>show --diff</c> for a retained evidence record.</summary>
     public static string RenderRecord(JobStore store, string recordPath, PagesRequest request)
@@ -58,7 +58,17 @@ internal static class ShowPages
         {
             return "no capture\n";
         }
-        return Render(capture, request, () => ResolveInput(question, findContent, attemptInputsDir));
+        var baselineCache = new Dictionary<string, InputBaseline>(StringComparer.OrdinalIgnoreCase);
+        return Render(capture, request, relPath =>
+        {
+            string cacheKey = (relPath ?? "").Replace('\\', '/');
+            if (!baselineCache.TryGetValue(cacheKey, out InputBaseline cached))
+            {
+                cached = ResolveInputForPath(question, relPath, findContent, attemptInputsDir);
+                baselineCache[cacheKey] = cached;
+            }
+            return cached;
+        });
     }
 
     /// <summary>
@@ -66,46 +76,85 @@ internal static class ShowPages
     /// attempt's <c>inputs/</c> copy only when that copy still hashes to the question's input (ACE modifies
     /// <c>inputs/</c> in place for writing probes; task kddw).
     /// </summary>
-    internal static InputBaseline ResolveInput(Question? question, Func<string, string?> findContent, string? attemptInputsDir = null)
+    internal static InputBaseline ResolveInput(Question? question, Func<string, string?> findContent, string? attemptInputsDir = null) =>
+        ResolveInputForPath(question, relativePath: null, findContent, attemptInputsDir);
+
+    /// <summary>
+    /// Locate the matching input fixture for a kept-read point's <paramref name="relativePath"/> (preferring an exact
+    /// <c>inputs/&lt;FileName&gt;</c> or unique filename match in multi-input questions, falling back to the <c>main</c>
+    /// or sole input when the read targets a non-input path such as <c>work/</c>).
+    /// </summary>
+    internal static InputBaseline ResolveInputForPath(Question? question, string? relativePath, Func<string, string?> findContent, string? attemptInputsDir = null)
     {
         if (question is null)
         {
             return new(null, "the input fixture is not available (no question.json for this attempt)");
         }
-        FixtureInput? main = question.Inputs.FirstOrDefault(i => i.Role == "main")
-            ?? (question.Inputs.Count == 1 ? question.Inputs[0] : null);
-        if (main is null)
+        FixtureInput? selected = SelectInputFixture(question, relativePath);
+        if (selected is null)
         {
             string why = question.Inputs.Count == 0
                 ? "question has no inputs"
                 : $"question has no 'main' input; roles: {string.Join(", ", question.Inputs.Select(i => i.Role))}";
             return new(null, $"the input fixture is not available ({why})");
         }
-        if (findContent(main.Sha256) is { } storedPath)
+        return LoadVerifiedInput(selected, findContent, attemptInputsDir);
+    }
+
+    private static FixtureInput? SelectInputFixture(Question question, string? relativePath)
+    {
+        if (!string.IsNullOrWhiteSpace(relativePath) && question.Inputs.Count > 0)
+        {
+            string normalized = relativePath.Replace('\\', '/');
+            if (normalized.StartsWith("inputs/", StringComparison.OrdinalIgnoreCase))
+            {
+                string inputRel = normalized["inputs/".Length..];
+                if (question.Inputs.FirstOrDefault(i => string.Equals(i.FileName.Replace('\\', '/'), inputRel, StringComparison.OrdinalIgnoreCase)) is { } exactInput)
+                {
+                    return exactInput;
+                }
+            }
+            string fileName = Path.GetFileName(normalized);
+            if (!string.IsNullOrEmpty(fileName))
+            {
+                List<FixtureInput> byName = [.. question.Inputs.Where(i => string.Equals(Path.GetFileName(i.FileName), fileName, StringComparison.OrdinalIgnoreCase))];
+                if (byName.Count == 1)
+                {
+                    return byName[0];
+                }
+            }
+        }
+        return question.Inputs.FirstOrDefault(i => i.Role == "main")
+            ?? (question.Inputs.Count == 1 ? question.Inputs[0] : null);
+    }
+
+    private static InputBaseline LoadVerifiedInput(FixtureInput fixture, Func<string, string?> findContent, string? attemptInputsDir)
+    {
+        if (findContent(fixture.Sha256) is { } storedPath)
         {
             byte[] bytes = File.ReadAllBytes(storedPath);
             string actual = Hashing.Sha256Hex(bytes);
-            if (actual == main.Sha256)
+            if (actual == fixture.Sha256)
             {
                 return new(bytes, null);
             }
-            return new(null, $"the input fixture '{main.FileName}' ({main.Sha256}) in the store has sha256 {actual}");
+            return new(null, $"the input fixture '{fixture.FileName}' ({fixture.Sha256}) in the store has sha256 {actual}");
         }
         if (attemptInputsDir is not null)
         {
-            string copy = Path.Combine(attemptInputsDir, main.FileName);
+            string copy = Path.Combine(attemptInputsDir, fixture.FileName);
             if (File.Exists(copy))
             {
                 byte[] bytes = File.ReadAllBytes(copy);
                 string actual = Hashing.Sha256Hex(bytes);
-                if (actual == main.Sha256)
+                if (actual == fixture.Sha256)
                 {
                     return new(bytes, null);
                 }
-                return new(null, $"the input fixture '{main.FileName}' ({main.Sha256}) is not available (no store copy of it, and inputs/{main.FileName} was modified in place to {actual})");
+                return new(null, $"the input fixture '{fixture.FileName}' ({fixture.Sha256}) is not available (no store copy of it, and inputs/{fixture.FileName} was modified in place to {actual})");
             }
         }
-        return new(null, $"the input fixture '{main.FileName}' ({main.Sha256}) is not available (no store copy of it)");
+        return new(null, $"the input fixture '{fixture.FileName}' ({fixture.Sha256}) is not available (no store copy of it)");
     }
 
     private static Question? LoadAttemptQuestion(JobStore store, string attemptDir)
@@ -128,7 +177,7 @@ internal static class ShowPages
         return null;
     }
 
-    private static string Render(Capture capture, PagesRequest request, Func<InputBaseline> input)
+    private static string Render(Capture capture, PagesRequest request, Func<string?, InputBaseline> inputForPath)
     {
         List<Point> points = KeptPoints(capture);
         var sb = new StringBuilder();
@@ -150,13 +199,18 @@ internal static class ShowPages
         }
         if (request.Diff == "input")
         {
-            InputBaseline baseline = input();
-            if (baseline.Bytes is not { } file)
-            {
-                return (baseline.Problem ?? "the input fixture is not available (no store copy of it)") + "\n";
-            }
             foreach (Point point in points)
             {
+                InputBaseline baseline = inputForPath(point.RelativePath);
+                if (baseline.Bytes is not { } file)
+                {
+                    if (points.Count == 1)
+                    {
+                        return (baseline.Problem ?? "the input fixture is not available (no store copy of it)") + "\n";
+                    }
+                    sb.AppendLine($"== {point.Name}: {baseline.Problem ?? "the input fixture is not available (no store copy of it)"}");
+                    continue;
+                }
                 Diff(sb, point, "input", (offset, length) => offset + length <= file.Length ? new ReadOnlyMemory<byte>(file, (int)offset, length) : (ReadOnlyMemory<byte>?)null, file.Length, request);
             }
             return sb.ToString();
@@ -205,7 +259,7 @@ internal static class ShowPages
                     {
                         int n = seen.GetValueOrDefault(label) + 1;
                         seen[label] = n;
-                        current = new Point(n == 1 ? label : $"{label}#{n}", []);
+                        current = new Point(n == 1 ? label : $"{label}#{n}", relPath, []);
                         openPoints[pointKey] = current;
                         points.Add(current);
                     }
@@ -222,53 +276,67 @@ internal static class ShowPages
         {
             return ReadOnlyMemory<byte>.Empty;
         }
-        foreach (Range r in point.Ranges)
+        long end = offset + length;
+
+        // Scan in reverse chronological order: if the latest overlapping read completely covers [offset, end), return it directly.
+        List<Range>? overlapping = null;
+        for (int i = point.Ranges.Count - 1; i >= 0; i--)
         {
-            if (offset >= r.Offset && offset + length <= r.Offset + r.Bytes.Length)
+            Range r = point.Ranges[i];
+            if (r.Bytes.Length == 0 || r.Offset >= end || r.Offset + r.Bytes.Length <= offset)
+            {
+                continue;
+            }
+            if (overlapping is null && offset >= r.Offset && end <= r.Offset + r.Bytes.Length)
             {
                 return r.Bytes.AsMemory((int)(offset - r.Offset), length);
             }
+            (overlapping ??= []).Add(r);
         }
-
-        // Stitch contiguous or overlapping kept ranges covering [offset, offset + length).
-        long end = offset + length;
-        List<Range>? overlapping = null;
-        foreach (Range r in point.Ranges)
-        {
-            if (r.Bytes.Length > 0 && r.Offset < end && r.Offset + r.Bytes.Length > offset)
-            {
-                (overlapping ??= []).Add(r);
-            }
-        }
-        if (overlapping is null || overlapping.Count < 2)
+        if (overlapping is null)
         {
             return null;
         }
-        overlapping.Sort(static (a, b) => a.Offset.CompareTo(b.Offset));
-        byte[] stitched = new byte[length];
-        long cursor = offset;
-        foreach (Range r in overlapping)
+
+        // Verify full contiguous coverage of [offset, end) before stitching.
+        List<Range> byOffset = [.. overlapping];
+        byOffset.Sort(static (a, b) => a.Offset.CompareTo(b.Offset));
+        long coveredUntil = offset;
+        foreach (Range r in byOffset)
         {
-            if (r.Offset > cursor)
+            if (r.Offset > coveredUntil)
             {
                 return null;
             }
             long rEnd = r.Offset + r.Bytes.Length;
-            if (rEnd <= cursor)
+            if (rEnd > coveredUntil)
             {
-                continue;
-            }
-            int srcOff = (int)(cursor - r.Offset);
-            int dstOff = (int)(cursor - offset);
-            int take = (int)Math.Min(rEnd - cursor, end - cursor);
-            Buffer.BlockCopy(r.Bytes, srcOff, stitched, dstOff, take);
-            cursor += take;
-            if (cursor == end)
-            {
-                return stitched;
+                coveredUntil = rEnd;
+                if (coveredUntil >= end)
+                {
+                    break;
+                }
             }
         }
-        return null;
+        if (coveredUntil < end)
+        {
+            return null;
+        }
+
+        // Paint overlapping reads in chronological order (earliest to latest) so the latest read wins on every byte.
+        byte[] stitched = new byte[length];
+        for (int i = overlapping.Count - 1; i >= 0; i--)
+        {
+            Range r = overlapping[i];
+            long segStart = Math.Max(r.Offset, offset);
+            long segEnd = Math.Min(r.Offset + r.Bytes.Length, end);
+            int take = (int)(segEnd - segStart);
+            if (take > 0)
+            {
+                Buffer.BlockCopy(r.Bytes, (int)(segStart - r.Offset), stitched, (int)(segStart - offset), take);
+            }
+        }
+        return stitched;
     }
 
     /// <summary>Splits a range at page boundaries into (page, offset in page, absolute offset, length).</summary>

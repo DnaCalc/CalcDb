@@ -466,7 +466,12 @@ public sealed partial class OracleBroker : IDisposable
     {
         Capture? capture = m.CaptureSha256 is not null ? ReadCapture(m.AttemptId) : null;
         EnvironmentEntry? env = capture is null ? null : EnvironmentEntry.Of(capture);
-        bool eligible = m.IsComplete && capture is not null && (capture.Session is null || _options.QualifiedCards.Contains(item.Probe.Split('/')[0]));
+        bool isFreshCapture = capture is not null
+            && (capture.Session is null
+                || (item.Route == "fresh-worker" && capture.Session.Position == 0 && capture.Session.Prehistory.Count == 0));
+        bool eligible = m.IsComplete
+            && capture is not null
+            && (isFreshCapture || (!item.Experiment && _options.QualifiedCards.Contains(item.Probe.Split('/')[0])));
         if (capture is not null)
         {
             lock (_captures)
@@ -987,6 +992,28 @@ public sealed partial class OracleBroker : IDisposable
             {
                 Fail(work, "not-run", "the question could not be prepared: " + ex.Message, Millis(began));
             }
+            if (slot.Run.HasWorker && slot.Run.Current is { } current && (slot.Session != current.SessionId || slot.ProcessId != current.ProcessId))
+            {
+                lock (_gate)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    while (slot.Starts.Count > 0 && now - slot.Starts.Peek() > _options.RestartWindow)
+                    {
+                        slot.Starts.Dequeue();
+                    }
+                    slot.Starts.Enqueue(now);
+                    string? prior = slot.Session;
+                    slot.Session = current.SessionId;
+                    slot.ProcessId = current.ProcessId;
+                    slot.LastHealth = now;
+                    _log.Wait(new WaitLine(DateTimeOffset.UtcNow, "worker-down", 0)
+                    {
+                        Worker = prior,
+                        Detail = $"idle worker replaced before {work.Item.Token} (now {current.SessionId} pid {current.ProcessId})",
+                    });
+                }
+                _options.Log?.Invoke($"{slot.Name} replaced: {current.SessionId} pid {current.ProcessId}");
+            }
             if (result is not null)
             {
                 if (result.Manifest is { } manifest)
@@ -995,7 +1022,7 @@ public sealed partial class OracleBroker : IDisposable
                 }
                 else
                 {
-                    Fail(work, "refused", result.Refusal ?? "refused by the worker admission", Millis(began));
+                    Fail(work, slot.Run.HasWorker ? "refused" : "not-run", result.Refusal ?? (slot.Run.HasWorker ? "refused by the worker admission" : "worker did not start"), Millis(began));
                 }
             }
             if (!slot.Run.HasWorker)
@@ -1003,7 +1030,9 @@ public sealed partial class OracleBroker : IDisposable
                 lock (_gate)
                 {
                     _pooled.PushFront(batch.Skip(i + 1));
-                    string how = result?.Manifest is { } m ? $"{m.Execution}{(m.Problems.Count > 0 ? ": " + m.Problems[0] : "")}" : "no answer";
+                    string how = result?.Manifest is { } m
+                        ? $"{m.Execution}{(m.Problems.Count > 0 ? ": " + m.Problems[0] : "")}"
+                        : result?.Refusal ?? "no answer";
                     MarkDown(slot, $"worker lost on {work.Item.Token} ({how})");
                     Monitor.PulseAll(_gate);
                 }
@@ -1068,7 +1097,7 @@ public sealed partial class OracleBroker : IDisposable
                     }
                     else
                     {
-                        Fail(work, "refused", r.Refusal ?? "refused", Millis(began));
+                        Fail(work, run.WorkersStarted > 0 ? "not-run" : "refused", r.Refusal ?? "refused", Millis(began));
                     }
                 }
                 else

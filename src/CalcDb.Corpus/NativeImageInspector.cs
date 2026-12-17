@@ -725,25 +725,7 @@ public static class NativeImageInspector
         if (validCreationDate)
         {
             byte[] ks = new byte[2];
-            if (isAccdbAgileEncrypted)
-            {
-                // ACE Agile encryption fills decoded[0x42..0x6A] with EncodingKey[0] ^ dayMask without re-masking
-                // MSysObjects.Owner or MSysACEs.SID (DatabaseProtection.ApplyAccdbAgileHeaderProtection, a68320f3ea.a1).
-                // Restore the empty-password dayMask before deriving the SID keystream.
-                byte[] sidDecoded = (byte[])decoded.Clone();
-                uint creationDay = unchecked((uint)(int)creationDate);
-                Span<byte> dayMask = stackalloc byte[4];
-                BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
-                for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
-                {
-                    sidDecoded[DatabaseHeaderEncoder.PasswordOffset + i] = dayMask[i & 3];
-                }
-                DatabaseHeaderEncoder.DeriveSidKeystream(sidDecoded, ks);
-            }
-            else
-            {
-                DatabaseHeaderEncoder.DeriveSidKeystream(decoded, ks);
-            }
+            DatabaseHeaderEncoder.DeriveSidKeystream(decoded, ks, isAccdbAgileEncrypted);
             sidKeystream = ks;
         }
         if (hasNonEmptyPassword && !allowAuthenticatedHeaderPassword)
