@@ -372,9 +372,13 @@ public sealed partial class PageCache
         ImageId? copyFrom;
         ImageId baseImage;
         ImageId leasedImage = default;
+        ImageId copySourceLeasedImage = default;
         ulong publicationEpoch;
         bool create;
+        bool pushScopeBefore = false;
+        int scopeDepth = 0;
         Memory<byte>? lease = null;
+        Memory<byte>? copySourceLease = null;
         lock (_latch)
         {
             ThrowIfUnusable(overlay);
@@ -395,20 +399,34 @@ public sealed partial class PageCache
             {
                 create = false;
                 baseImage = page.Base;
-                if (overlay.Depth > 0 && (page.Befores.Count == 0 || page.Befores[^1].Scope != overlay.Depth))
+                pushScopeBefore = overlay.Depth > 0 && (page.Befores.Count == 0 || page.Befores[^1].Scope != overlay.Depth);
+                if (pushScopeBefore)
                 {
-                    // The scope-before image: the current revision is retained and sealed, so the edit copies (II-03 §5.1).
-                    page.Befores.Add(new ScopeBefore(overlay.Depth, page.Current, page.Deltas.Count));
-                    overlay.RecordScopePage(overlay.Depth, pageNumber);
-                    AddOwner(page.Current);
-                    Seal(page.Current);
+                    // Defer ScopeBefore/ScopePages/Seal mutation until after Pin/ReserveWithPressure/AcceptDelta and
+                    // final state checks succeed so a failed edit leaves the overlay and parent image unchanged
+                    // (II-03 §5.1). Skipping in-place lease forces a copy; holding a read-only IoReferences lease when
+                    // resident avoids prematurely sealing MutablePrivate via Pin(from).
+                    scopeDepth = overlay.Depth;
+                    copySourceLease = TryLease(page.Current);
+                    if (copySourceLease is not null)
+                    {
+                        copySourceLeasedImage = page.Current;
+                        copyFrom = null;
+                    }
+                    else
+                    {
+                        copyFrom = page.Current;
+                    }
                 }
-                lease = TryLease(page.Current);
-                if (lease is not null)
+                else
                 {
-                    leasedImage = page.Current;
+                    lease = TryLease(page.Current);
+                    if (lease is not null)
+                    {
+                        leasedImage = page.Current;
+                    }
+                    copyFrom = lease is null ? page.Current : null;
                 }
-                copyFrom = lease is null ? page.Current : null;
             }
         }
 
@@ -470,31 +488,53 @@ public sealed partial class PageCache
 
         // Copy the complete visible image into owned private backing, so unknown bytes survive (II-03 §5.1).
         PagePin? source = null;
-        if (copyFrom is { } from)
+        int? slot;
+        try
         {
-            PinResult pinned = Pin(from);
-            if (!pinned.Succeeded)
+            if (copyFrom is { } from)
             {
-                return new EditResult(null, pinned.Failure, pinned.Detail);
+                PinResult pinned = Pin(from);
+                if (!pinned.Succeeded)
+                {
+                    return new EditResult(null, pinned.Failure, pinned.Detail);
+                }
+                source = pinned.Pin;
             }
-            source = pinned.Pin;
+            slot = ReserveWithPressure(out string? failure);
+            if (slot is null)
+            {
+                source?.Dispose();
+                return new EditResult(null, PinFailureKind.NoFrame, failure);
+            }
+            Span<byte> outputCopy = _slots[slot.Value].Backing.Span;
+            if (copySourceLease is { } leasedSource)
+            {
+                leasedSource.Span.CopyTo(outputCopy);
+            }
+            else if (source is not null)
+            {
+                source.Bytes.CopyTo(outputCopy);
+                source.Dispose();
+                source = null;
+            }
+            else
+            {
+                outputCopy.Clear();
+            }
         }
-        int? slot = ReserveWithPressure(out string? failure);
-        if (slot is null)
+        finally
         {
             source?.Dispose();
-            return new EditResult(null, PinFailureKind.NoFrame, failure);
+            if (copySourceLease is not null)
+            {
+                lock (_latch)
+                {
+                    ReturnLease(copySourceLeasedImage);
+                }
+                copySourceLease = null;
+            }
         }
         Span<byte> output = _slots[slot.Value].Backing.Span;
-        if (source is not null)
-        {
-            source.Bytes.CopyTo(output);
-            source.Dispose();
-        }
-        else
-        {
-            output.Clear();
-        }
         byte[]? seen;
         try
         {
@@ -540,7 +580,18 @@ public sealed partial class PageCache
             else
             {
                 OverlayPage page = overlay.Pages[pageNumber];
-                ReleaseOwner(page.Current);
+                if (pushScopeBefore)
+                {
+                    // Commit the scope-before restore point atomically with the new revision (II-03 §5.1):
+                    // page.Current transfers its existing owner to ScopeBefore and is sealed only now.
+                    page.Befores.Add(new ScopeBefore(scopeDepth, page.Current, page.Deltas.Count));
+                    overlay.RecordScopePage(scopeDepth, pageNumber);
+                    Seal(page.Current);
+                }
+                else
+                {
+                    ReleaseOwner(page.Current);
+                }
                 page.Current = revision;
                 page.Deltas.Add((delta, seen));
             }

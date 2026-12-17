@@ -363,17 +363,35 @@ public sealed unsafe class ManagedVariantProjection : IEquatable<ManagedVariantP
                 projection = FromByteArray(ByteSafeArrayProjection.NullDescriptor);
                 return true;
             }
-            if (!SafeArrays.TryGetShape(psa, out (int Lower, int Count)[] shape, out int shapeHr, out string? shapeFailure))
+            uint dims = OleAut.SafeArrayGetDim(psa);
+            if (dims != 1)
             {
-                refusal = shapeFailure ?? $"SafeArray metadata query failed with {OleAut.Hr(shapeHr)}.";
+                refusal = $"ByteSafeArrayProjection requires 1D array, got {dims}D.";
                 return false;
             }
-            if (shape.Length != 1)
+            uint elemSize = OleAut.SafeArrayGetElemsize(psa);
+            if (elemSize != 1)
             {
-                refusal = $"ByteSafeArrayProjection requires 1D array, got {shape.Length}D.";
+                refusal = $"ByteSafeArrayProjection requires 1-byte elements, got {elemSize} bytes.";
                 return false;
             }
-            (int lower, int count) = shape[0];
+            int hrLower = OleAut.SafeArrayGetLBound(psa, 1, out int lower);
+            if (hrLower != OleAut.S_OK)
+            {
+                refusal = $"SafeArrayGetLBound failed with {OleAut.Hr(hrLower)}.";
+                return false;
+            }
+            int hrUpper = OleAut.SafeArrayGetUBound(psa, 1, out int upper);
+            if (hrUpper != OleAut.S_OK)
+            {
+                refusal = $"SafeArrayGetUBound failed with {OleAut.Hr(hrUpper)}.";
+                return false;
+            }
+            if (!SafeArrays.TryComputeDimensionCount(lower, upper, out int count))
+            {
+                refusal = $"SAFEARRAY dimension 1 bounds [{lower}, {upper}] are out of Int32 element-count range.";
+                return false;
+            }
             if (count == 0)
             {
                 projection = FromByteArray(new ByteSafeArrayProjection(false, lower, []));

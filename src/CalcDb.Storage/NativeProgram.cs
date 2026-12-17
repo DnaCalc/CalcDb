@@ -327,6 +327,19 @@ public sealed class NativeProgram
     /// </summary>
     public IReadOnlyList<PageEffectOutcome> PageOutcomes()
     {
+        EffectReceipt? writeLastByteGrowth = null;
+        if (ExtentAfter > ExtentBefore)
+        {
+            foreach (NativeEffect effect in Effects)
+            {
+                if (effect.Kind == EffectKind.ResizeExtent && effect.Growth == ExtentGrowth.WriteLastByte)
+                {
+                    writeLastByteGrowth = Progress[effect.Step];
+                    break;
+                }
+            }
+        }
+
         List<PageEffectOutcome> outcomes = [];
         foreach (IGrouping<ulong, NativeEffect> page in Effects.Where(e => e.Kind == EffectKind.Transfer && e.RevisionId is not null).GroupBy(e => e.PageNumber!.Value).OrderBy(g => g.Key))
         {
@@ -365,6 +378,30 @@ public sealed class NativeProgram
                     if (held is not null)
                     {
                         incompleteAfterCompleted = true;
+                    }
+                }
+            }
+            if (writeLastByteGrowth is { } growth)
+            {
+                ulong pageStart = checked(page.Key * (ulong)PageSize);
+                ulong pageEnd = checked(pageStart + (ulong)PageSize);
+                if (pageEnd > ExtentBefore && pageStart < ExtentAfter)
+                {
+                    if (growth.State == EffectState.Uncertain || growth.PossibleEffect is not null)
+                    {
+                        ByteRange growthRange = growth.PossibleEffect ?? new ByteRange(ExtentBefore, ExtentAfter);
+                        ulong overlapStart = Math.Max(pageStart, growthRange.Start);
+                        ulong overlapEnd = Math.Min(pageEnd, growthRange.End);
+                        if (overlapEnd > overlapStart)
+                        {
+                            possible.Add(new ByteRange(overlapStart, overlapEnd));
+                        }
+                    }
+                    else if (growth.State == EffectState.Completed && (held is null || partialAfterHeld || incompleteAfterCompleted))
+                    {
+                        // WriteLastByte physically extended [ExtentBefore, ExtentAfter) on disk, so an append page
+                        // whose full transfer did not complete is Mixed rather than Unchanged (II-03 §6.2, T-PAGER-13).
+                        partialAfterHeld = true;
                     }
                 }
             }

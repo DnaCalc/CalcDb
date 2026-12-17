@@ -68,7 +68,7 @@ public static class PageReads
             TransferReceipt r = file.ReadAt(range.Start + done, frame[(int)done..], cancellation);
             transfers++;
             capture?.Add(r);
-            if (r.ProvenPrefixBytes > range.Length - done)
+            if (r.FileIncarnation != file.Incarnation || r.ProvenPrefixBytes > range.Length - done)
             {
                 return new PageReadResult(PageReadOutcome.AdapterViolation, done, transfers, r);
             }
@@ -97,7 +97,7 @@ public enum PageReadOutcome
     Failed,
     Cancelled,
 
-    /// <summary>The adapter claimed more bytes than were asked: its receipt is not trusted.</summary>
+    /// <summary>The adapter claimed more bytes than were asked or returned a mismatched file incarnation: its receipt is not trusted (T-LOCK-05).</summary>
     AdapterViolation,
 }
 

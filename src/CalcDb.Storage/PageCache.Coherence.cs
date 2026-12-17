@@ -303,6 +303,12 @@ internal sealed class AttemptPage(ulong pageNumber, bool needsBase)
 
     /// <summary>A prepared final image owned by the attempt when capacity spills beyond the RAM frame count.</summary>
     public ImageId? FinalImage { get; set; }
+
+    /// <summary>
+    /// Stored-byte range <c>[Start, End)</c> that differs from <see cref="Old"/> after <see cref="PageCache.Prepare"/>
+    /// (empty when unchanged; <c>[0, PageSize)</c> when the base was not read, e.g. a whole-page delta).
+    /// </summary>
+    public PageSpan ChangedSpan { get; set; }
 }
 
 public sealed partial class PageCache
@@ -837,48 +843,60 @@ public sealed partial class PageCache
 
             // The final frame is reserved and exclusive; the overlay refuses edits while it publishes.
             Span<byte> final = _slots[slot].Backing.Span;
-            if (page.Input is { } inputPin)
+            PagePin? inputPin = page.Input;
+            page.Input = null;
+            try
             {
-                inputPin.Bytes.CopyTo(final);
-                if (attempt.RetainBeforeImages && !page.OwnsOld)
+                if (inputPin is not null)
                 {
-                    lock (_latch)
-                    {
-                        TryOwnResident(page);
-                    }
-                }
-                inputPin.Dispose();
-                page.Input = null;
-            }
-            else
-            {
-                final.Clear();
-            }
-            // Revalidation (W-05/local-lockers-rebase, II-09 §23): over a base another publication changed, each delta's
-            // footprint must read in the rebuilt page as it did when the delta was accepted. Deltas before the last
-            // whole-page delta are overwritten by it, so the rebuild starts there: they are neither checked nor applied
-            // (no base is retained for such a page, and they would meet a cleared frame: several index inserts, then a
-            // root split, in one statement or level; task sjws).
-            OverlayPage overlayPage = attempt.Overlay.Pages[page.PageNumber];
-            bool rebased = overlayPage.Base != page.Old;
-            int checkFrom = overlayPage.Deltas.FindLastIndex(d => d.Delta.ReplacesPage);
-            for (int i = Math.Max(checkFrom, 0); i < overlayPage.Deltas.Count; i++)
-            {
-                (IPageDelta delta, byte[]? seen) = overlayPage.Deltas[i];
-                bool check = rebased && seen is not null;
-                if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen, decoded) : null))
-                {
-                    if (dynamicSlot is { } unbind)
+                    inputPin.Bytes.CopyTo(final);
+                    if (attempt.RetainBeforeImages && !page.OwnsOld)
                     {
                         lock (_latch)
                         {
-                            Unreserve(unbind);
+                            TryOwnResident(page);
                         }
                     }
-                    var conflict = new RebaseConflict(page.PageNumber, i, delta.Footprint);
-                    Abandon(attempt, $"Rebase conflict on page {page.PageNumber}: delta {i} ({delta.GetType().Name}, footprint {delta.Footprint}) was accepted over bytes another publication changed.");
-                    return new PublicationOutcome(false, attempt.Failure, conflict);
                 }
+                else
+                {
+                    final.Clear();
+                }
+                // Revalidation (W-05/local-lockers-rebase, II-09 §23): over a base another publication changed, each delta's
+                // footprint must read in the rebuilt page as it did when the delta was accepted. Deltas before the last
+                // whole-page delta are overwritten by it, so the rebuild starts there: they are neither checked nor applied
+                // (no base is retained for such a page, and they would meet a cleared frame: several index inserts, then a
+                // root split, in one statement or level; task sjws).
+                OverlayPage overlayPage = attempt.Overlay.Pages[page.PageNumber];
+                bool rebased = overlayPage.Base != page.Old;
+                int checkFrom = overlayPage.Deltas.FindLastIndex(d => d.Delta.ReplacesPage);
+                for (int i = Math.Max(checkFrom, 0); i < overlayPage.Deltas.Count; i++)
+                {
+                    (IPageDelta delta, byte[]? seen) = overlayPage.Deltas[i];
+                    bool check = rebased && seen is not null;
+                    if (!ApplyDelta(page.PageNumber, final, delta, check ? (decoded, footprint) => footprint.Same(seen, decoded) : null))
+                    {
+                        inputPin?.Dispose();
+                        inputPin = null;
+                        if (dynamicSlot is { } unbind)
+                        {
+                            lock (_latch)
+                            {
+                                Unreserve(unbind);
+                            }
+                        }
+                        var conflict = new RebaseConflict(page.PageNumber, i, delta.Footprint);
+                        Abandon(attempt, $"Rebase conflict on page {page.PageNumber}: delta {i} ({delta.GetType().Name}, footprint {delta.Footprint}) was accepted over bytes another publication changed.");
+                        return new PublicationOutcome(false, attempt.Failure, conflict);
+                    }
+                }
+                page.ChangedSpan = inputPin is not null
+                    ? ComputeChangedSpan(inputPin.Bytes, final)
+                    : new PageSpan(0, PageSize);
+            }
+            finally
+            {
+                inputPin?.Dispose();
             }
 
             if (dynamicSlot is { } builtSlot)
@@ -1182,6 +1200,7 @@ public sealed partial class PageCache
         List<Dependency> dependencies = [];
         PageBracket? bracket = options.Bracket;
         int? bracketBeforeId = null;
+        int? bracketBodyId = null;
         int? bracketAfterId = null;
         int nextId = 0;
         for (int i = 0; i < attempt.Pages.Count; i++)
@@ -1206,12 +1225,14 @@ public sealed partial class PageCache
                 }
                 image = copy;
             }
+            PageRole role = options.Roles is { } roles && roles.TryGetValue(page.PageNumber, out PageRole r) ? r : PageRole.Unclassified;
             if (bracket is { } b && page.PageNumber == b.PageNumber)
             {
+                bool pageIsAppend = checked(((ulong)PageSize * page.PageNumber) + (ulong)PageSize) > extent;
+                bool hasNonBracketChanges = pageIsAppend
+                    || (page.ChangedSpan.Length > 0 && (page.ChangedSpan.Start < b.Span.Start || page.ChangedSpan.End > b.Span.End));
                 int beforeId = nextId++;
-                int afterId = nextId++;
                 bracketBeforeId = beforeId;
-                bracketAfterId = afterId;
                 revisions.Add(new PreparedRevision(beforeId, page.PageNumber, image)
                 {
                     Role = PageRole.NativeState,
@@ -1219,9 +1240,25 @@ public sealed partial class PageCache
                     Spans = [b.Span],
                     TransferSeparately = true,
                 });
+                int afterPrev = beforeId;
+                if (hasNonBracketChanges)
+                {
+                    // Preserve all non-bracket bytes on the bracketed page durably between the opening and closing bracket spans.
+                    int bodyId = nextId++;
+                    bracketBodyId = bodyId;
+                    revisions.Add(new PreparedRevision(bodyId, page.PageNumber, image)
+                    {
+                        Previous = beforeId,
+                        Role = role,
+                        TransferSeparately = true,
+                    });
+                    afterPrev = bodyId;
+                }
+                int afterId = nextId++;
+                bracketAfterId = afterId;
                 revisions.Add(new PreparedRevision(afterId, page.PageNumber, image)
                 {
-                    Previous = beforeId,
+                    Previous = afterPrev,
                     Role = PageRole.NativeState,
                     Purpose = WritePurpose.NativeState,
                     Spans = [b.Span],
@@ -1229,15 +1266,18 @@ public sealed partial class PageCache
                 });
                 continue;
             }
-            PageRole role = options.Roles is { } roles && roles.TryGetValue(page.PageNumber, out PageRole r) ? r : PageRole.Unclassified;
             // The reserved final frame is exclusive to the attempt until publication or resolution: immutable from here.
             revisions.Add(new PreparedRevision(nextId++, page.PageNumber, image) { Role = role });
+        }
+        if (bracket is { } requestedBracket && bracketBeforeId is null)
+        {
+            return SettleStopped(attempt, null, $"PublicationOptions.Bracket names page {requestedBracket.PageNumber}, which is not part of the publication attempt.");
         }
         if (bracketBeforeId is int before && bracketAfterId is int after)
         {
             foreach (PreparedRevision rev in revisions)
             {
-                if (rev.Id == before || rev.Id == after)
+                if (rev.Id == before || rev.Id == after || rev.Id == bracketBodyId)
                 {
                     continue;
                 }
@@ -2122,5 +2162,25 @@ public sealed partial class PageCache
             }
         }
         return false;
+    }
+
+    private static PageSpan ComputeChangedSpan(ReadOnlySpan<byte> before, ReadOnlySpan<byte> after)
+    {
+        int length = before.Length;
+        int first = 0;
+        while (first < length && before[first] == after[first])
+        {
+            first++;
+        }
+        if (first == length)
+        {
+            return new PageSpan(0, 0);
+        }
+        int last = length - 1;
+        while (last > first && before[last] == after[last])
+        {
+            last--;
+        }
+        return new PageSpan(first, last + 1);
     }
 }

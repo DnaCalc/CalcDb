@@ -163,10 +163,13 @@ public static unsafe partial class ScalarKernel
     }
 
     /// <summary>
-    /// Val (Find <c>N = Val('20')</c>; <c>r-expr-1b/null-propagation-functions</c> call 195): Null fails 3464; blanks, tabs
+    /// Val (Find <c>N = Val('20')</c>; <c>r-expr-1b/null-propagation-functions</c> call 195,
+    /// <c>r-expr-1b/conv-val-forms</c>, <c>r-expr-1b/meta-memo-functions</c> #201): Null fails 3464; blanks, tabs
     /// and line feeds are removed, then the longest prefix that reads as a decimal number (an optional minus, digits, a point,
-    /// an E or D exponent) gives a Double; no such prefix gives 0. A value that is not text, a radix form (&amp;H, &amp;O), a
-    /// plus sign and an overflowing number are <see cref="NotModelledCase.ValForm"/>.
+    /// an E or D exponent) gives a Double; no such prefix gives 0. Scanning stops as soon as the numeric prefix terminates so
+    /// long trailing text (e.g. Memo values) does not trip the 256-unit numeric cap. A value that is not text, a radix form
+    /// (&amp;H, &amp;O), a plus sign, an unrecorded carriage return (<c>\r</c>) encountered before termination, and an
+    /// overflowing number are <see cref="NotModelledCase.ValForm"/>.
     /// </summary>
     private static ScalarOutcome Value(in ScalarDescriptor d, NativeVariant* a)
     {
@@ -183,69 +186,165 @@ public static unsafe partial class ScalarKernel
         const int MaxUnits = 256;
         Span<char> kept = stackalloc char[MaxUnits];
         int n = 0;
+        int digits = 0;
+        int mantissaEnd = 0;
+        int expDigits = 0;
+        // States: 0 = Start, 1 = MantissaInt, 2 = MantissaFrac, 3 = ExpSignOrDigit, 4 = ExpDigits.
+        int state = 0;
         foreach (char ch in source)
         {
             if (ch is ' ' or '\t' or '\n')
             {
                 continue;
             }
-            // r-expr-1b/meta-memo-functions (#201: SELECT Val(Mm) on 300-char non-numeric Memo -> 0.0):
-            // a leading character that cannot start a decimal number, sign, or radix prefix stops immediately at 0.0.
-            if (n == 0 && !char.IsAsciiDigit(ch) && ch is not ('-' or '.' or '&' or '+'))
+            if (ch == '\r')
             {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0 });
-            }
-            if (n == MaxUnits)
-            {
+                // No retained ACE 16 record decides whether Val skips or terminates on U+000D (\r).
                 return Open(d, NotModelledCase.ValForm);
             }
-            kept[n++] = ch;
-        }
-        ReadOnlySpan<char> s = kept[..n];
-        if (!s.IsEmpty && s[0] is '&' or '+')
-        {
-            return Open(d, NotModelledCase.ValForm);
-        }
-        int i = !s.IsEmpty && s[0] == '-' ? 1 : 0;
-        int digits = 0;
-        while (i < s.Length && char.IsAsciiDigit(s[i]))
-        {
-            i++;
-            digits++;
-        }
-        if (i < s.Length && s[i] == '.')
-        {
-            i++;
-            while (i < s.Length && char.IsAsciiDigit(s[i]))
+            switch (state)
             {
-                i++;
-                digits++;
+                case 0:
+                    if (ch is '&' or '+')
+                    {
+                        return Open(d, NotModelledCase.ValForm);
+                    }
+                    if (ch == '-')
+                    {
+                        kept[n++] = '-';
+                        state = 1;
+                    }
+                    else if (ch == '.')
+                    {
+                        kept[n++] = '.';
+                        state = 2;
+                    }
+                    else if (char.IsAsciiDigit(ch))
+                    {
+                        kept[n++] = ch;
+                        digits++;
+                        state = 1;
+                    }
+                    else
+                    {
+                        // r-expr-1b/meta-memo-functions (#201: SELECT Val(Mm) on 300-char non-numeric Memo -> 0.0):
+                        // a leading character that cannot start a decimal number, sign, or radix prefix stops at 0.0.
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0 });
+                    }
+                    break;
+                case 1:
+                    if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        kept[n++] = ch;
+                        digits++;
+                    }
+                    else if (ch == '.')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        kept[n++] = '.';
+                        state = 2;
+                    }
+                    else if (digits > 0 && ch is 'e' or 'E' or 'd' or 'D')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        mantissaEnd = n;
+                        kept[n++] = 'E';
+                        state = 3;
+                    }
+                    else if (digits == 0 && ch == '&')
+                    {
+                        // Signed radix form (e.g. "-&HFF"): unrecorded in ScalarKernel.
+                        return Open(d, NotModelledCase.ValForm);
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
+                case 2:
+                    if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        kept[n++] = ch;
+                        digits++;
+                    }
+                    else if (digits > 0 && ch is 'e' or 'E' or 'd' or 'D')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        mantissaEnd = n;
+                        kept[n++] = 'E';
+                        state = 3;
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
+                case 3:
+                    if (ch is '+' or '-')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        kept[n++] = ch;
+                        state = 4;
+                    }
+                    else if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        kept[n++] = ch;
+                        expDigits++;
+                        state = 4;
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
+                default:
+                    if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return Open(d, NotModelledCase.ValForm);
+                        }
+                        kept[n++] = ch;
+                        expDigits++;
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
             }
         }
+    DoneScan:
         if (digits == 0)
         {
             return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0 });
         }
-        int mantissaEnd = i;
-        if (i < s.Length && s[i] is 'e' or 'E' or 'd' or 'D')
-        {
-            int j = i + 1;
-            if (j < s.Length && s[j] is '+' or '-')
-            {
-                j++;
-            }
-            int exponentStart = j;
-            while (j < s.Length && char.IsAsciiDigit(s[j]))
-            {
-                j++;
-            }
-            if (j > exponentStart)
-            {
-                kept[i] = 'E';
-                mantissaEnd = j;
-            }
-        }
-        if (!double.TryParse(kept[..mantissaEnd], NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || double.IsInfinity(value))
+        int parseEnd = state >= 3 && expDigits == 0 ? mantissaEnd : n;
+        if (!double.TryParse(kept[..parseEnd], NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || double.IsInfinity(value))
         {
             return Open(d, NotModelledCase.ValForm);
         }
@@ -350,10 +449,12 @@ public static unsafe partial class ScalarKernel
     }
 
     /// <summary>
-    /// DateSerial (Find <c>D = DateSerial(2020, 1, 15)</c>; the VBA reference): each part converts as an Integer (out of
-    /// range fails 6); months and days beyond their ranges carry into the next unit; a Date. A year of 0–99 reads through
-    /// the machine's two-digit year setting (<see cref="NotModelledCase.TwoDigitYear"/>), and a result outside the years
-    /// 100–9999 is <see cref="NotModelledCase.DateOutOfRange"/>. A Null part is <see cref="NotModelledCase.NullArgument"/>.
+    /// DateSerial (Find <c>D = DateSerial(2020, 1, 15)</c>; <c>r-expr-1b/date-serial-edges</c>; the VBA reference):
+    /// each part converts as an Integer (out of range fails 6); months and days beyond their ranges carry into the next
+    /// unit, including valid carry-ins across year boundaries (e.g. <c>DateSerial(10000, 1, 0)</c> = 9999-12-31,
+    /// <c>DateSerial(100, 0, 32)</c> = 0100-01-01). A year of 0–99 reads through the machine's two-digit year setting
+    /// (<see cref="NotModelledCase.TwoDigitYear"/>), and a negative year or a result outside 0100-01-01..9999-12-31 is
+    /// <see cref="NotModelledCase.DateOutOfRange"/>. A Null day is <see cref="NotModelledCase.NullArgument"/>.
     /// </summary>
     private static ScalarOutcome DateSerial(in ScalarDescriptor d, NativeVariant* y, NativeVariant* m, NativeVariant* day, ExpressionContext c)
     {
@@ -382,18 +483,24 @@ public static unsafe partial class ScalarKernel
         {
             return Open(d, NotModelledCase.TwoDigitYear);
         }
-        int months = (year * 12) + (month - 1);
-        int y0 = (int)Math.Floor(months / 12.0), m0 = months - (y0 * 12) + 1;
-        if (y0 is < 100 or > 9999)
+        if (year < 0)
         {
             return Open(d, NotModelledCase.DateOutOfRange);
         }
-        double serial = new DateTime(y0, m0, 1).ToOADate() + (days - 1);
-        if (serial < new DateTime(100, 1, 1).ToOADate() || serial > new DateTime(9999, 12, 31).ToOADate())
+        long months = ((long)year * 12L) + (month - 1);
+        long y0 = months >= 0 ? months / 12L : ((months - 11L) / 12L);
+        int m0 = (int)(months - (y0 * 12L)) + 1;
+        // OLE Automation date 0 is 1899-12-30; valid OA bounds are 0100-01-01 (-657434) and 9999-12-31 (2958465)
+        // (r-expr-1b/date-serial-edges calls 47, 55, 59, 67, 71, 111, 183..195).
+        const long OaEpochDays = -25569L;
+        const long MinOaDateDays = -657434L;
+        const long MaxOaDateDays = 2958465L;
+        long serialDays = DaysFromCivil(y0, m0, 1) - OaEpochDays + (days - 1);
+        if (serialDays is < MinOaDateDays or > MaxOaDateDays)
         {
             return Open(d, NotModelledCase.DateOutOfRange);
         }
-        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = serial });
+        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = serialDays });
     }
 
     /// <summary>An argument as an Integer or Long through VariantChangeTypeEx (halves to even, out of range fails 6); null when it converted.</summary>
@@ -412,5 +519,15 @@ public static unsafe partial class ScalarKernel
         }
         value = target == VarType.I2 ? *(short*)&r.Int64 : *(int*)&r.Int64;
         return null;
+    }
+
+    private static long DaysFromCivil(long y, int m, int d)
+    {
+        y -= m <= 2 ? 1 : 0;
+        long era = (y >= 0 ? y : y - 399) / 400;
+        long yoe = y - (era * 400);
+        long doy = ((153 * (m + (m > 2 ? -3 : 9))) + 2) / 5 + d - 1;
+        long doe = (yoe * 365) + (yoe / 4) - (yoe / 100) + doy;
+        return (era * 146097) + doe - 719468;
     }
 }

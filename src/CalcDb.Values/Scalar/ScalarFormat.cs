@@ -1,5 +1,6 @@
 using System.Globalization;
 using CalcDb.Foundation;
+using System.Runtime.InteropServices;
 
 namespace CalcDb.Values.Scalar;
 
@@ -60,14 +61,6 @@ public static unsafe class ScalarFormat
     };
 
     private static uint ResolveEffectiveLcid(uint lcid) => lcid != 0 ? lcid : OleAut.GetUserDefaultLCID();
-
-    private static bool TryAllocEmptyBstr(out nint bstr)
-    {
-        // Pass a non-null dummy byte pointer for len == 0 so oleaut32 allocates a non-null empty BSTR (matching Bstrs.FromUnits).
-        byte one = 0;
-        bstr = OleAut.SysAllocStringByteLen(&one, 0);
-        return bstr != 0;
-    }
 
     private static ScalarOutcome? GuardFormatLcid(in ScalarDescriptor d, uint lcid)
     {
@@ -278,13 +271,7 @@ public static unsafe class ScalarFormat
         }
         if (conversion == 0)
         {
-            uint rawLen = OleAut.SysStringByteLen(bstrInput);
-            byte one = 0;
-            nint copy = OleAut.SysAllocStringByteLen(rawLen == 0 ? &one : (byte*)bstrInput, rawLen);
-            if (copy == 0)
-            {
-                return MapHResult(d, OleAut.E_OUTOFMEMORY);
-            }
+            nint copy = Bstrs.FromBytes(Bstrs.Bytes(bstrInput));
             return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy });
         }
 
@@ -295,25 +282,26 @@ public static unsafe class ScalarFormat
             uint byteLen = OleAut.SysStringByteLen(bstrInput);
             if (byteLen == 0)
             {
-                if (!TryAllocEmptyBstr(out nint empty))
-                {
-                    return MapHResult(d, OleAut.E_OUTOFMEMORY);
-                }
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = empty });
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Bstrs.Empty() });
             }
             int wideLen = OleAut.MultiByteToWideChar(cp, 0, (byte*)bstrInput, (int)byteLen, null, 0);
             if (wideLen <= 0)
             {
                 return Fail(d, AceError.InvalidProcedureCall);
             }
-            nint result = OleAut.SysAllocStringByteLen(null, checked((uint)wideLen * 2));
-            if (result == 0)
+            var state = new MultiByteToWideState(cp, (byte*)bstrInput, (int)byteLen);
+            if (!Bstrs.TryFromUnits(
+                    wideLen,
+                    state,
+                    static (dest, s) =>
+                    {
+                        fixed (char* destPtr = dest)
+                        {
+                            return OleAut.MultiByteToWideChar(s.CodePage, 0, s.Source, s.SourceByteLength, destPtr, dest.Length) > 0;
+                        }
+                    },
+                    out nint result))
             {
-                return MapHResult(d, OleAut.E_OUTOFMEMORY);
-            }
-            if (OleAut.MultiByteToWideChar(cp, 0, (byte*)bstrInput, (int)byteLen, (char*)result, wideLen) <= 0)
-            {
-                OleAut.SysFreeString(result);
                 return Fail(d, AceError.InvalidProcedureCall);
             }
             return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = result });
@@ -322,11 +310,7 @@ public static unsafe class ScalarFormat
         ReadOnlySpan<char> chars = Bstrs.Chars(bstrInput);
         if (chars.Length == 0)
         {
-            if (!TryAllocEmptyBstr(out nint empty))
-            {
-                return MapHResult(d, OleAut.E_OUTOFMEMORY);
-            }
-            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = empty });
+            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = Bstrs.Empty() });
         }
 
         if (conversion == 128) // vbFromUnicode: UTF-16 -> ANSI bytes stored directly in BSTR (preserving odd byte length)
@@ -338,14 +322,19 @@ public static unsafe class ScalarFormat
                 {
                     return Fail(d, AceError.InvalidProcedureCall);
                 }
-                nint result = OleAut.SysAllocStringByteLen(null, (uint)byteLen);
-                if (result == 0)
+                var state = new WideToMultiByteState(cp, widePtr, chars.Length);
+                if (!Bstrs.TryFromBytes(
+                        byteLen,
+                        state,
+                        static (dest, s) =>
+                        {
+                            fixed (byte* destPtr = dest)
+                            {
+                                return OleAut.WideCharToMultiByte(s.CodePage, 0, s.Source, s.SourceCharLength, destPtr, dest.Length) > 0;
+                            }
+                        },
+                        out nint result))
                 {
-                    return MapHResult(d, OleAut.E_OUTOFMEMORY);
-                }
-                if (OleAut.WideCharToMultiByte(cp, 0, widePtr, chars.Length, (byte*)result, byteLen) <= 0)
-                {
-                    OleAut.SysFreeString(result);
                     return Fail(d, AceError.InvalidProcedureCall);
                 }
                 return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = result });
@@ -388,7 +377,8 @@ public static unsafe class ScalarFormat
                 }
                 else
                 {
-                    // vbProperCase (3): lowercase all bytes, then uppercase start of string and any byte after whitespace (0x00, 0x09..0x0D, 0x20).
+                    // vbProperCase (3): lowercase all bytes, then uppercase start of string and any character after whitespace
+                    // (0x00, 0x09..0x0D, 0x20), keeping 2-byte DBCS lead+trail sequences intact on DBCS code pages.
                     int lowerLen = OleAut.LCMapStringA(lcid, LcMapLowercase, ansiPtr, byteLen, null, 0);
                     if (lowerLen <= 0)
                     {
@@ -401,6 +391,7 @@ public static unsafe class ScalarFormat
                         {
                             return Fail(d, AceError.InvalidProcedureCall);
                         }
+                        byte* pair = stackalloc byte[2];
                         bool atWordStart = true;
                         for (int i = 0; i < lowerLen; i++)
                         {
@@ -408,8 +399,28 @@ public static unsafe class ScalarFormat
                             if (b is 0x00 or 0x09 or 0x0A or 0x0B or 0x0C or 0x0D or 0x20)
                             {
                                 atWordStart = true;
+                                continue;
                             }
-                            else if (atWordStart)
+                            if (i + 1 < lowerLen && IsDbcsLeadByte(cp, b))
+                            {
+                                if (atWordStart)
+                                {
+                                    int mappedBytes = OleAut.LCMapStringA(lcid, LcMapUppercase, outPtr + i, 2, pair, 2);
+                                    if (mappedBytes <= 0)
+                                    {
+                                        return Fail(d, AceError.InvalidProcedureCall);
+                                    }
+                                    if (mappedBytes == 2)
+                                    {
+                                        outPtr[i] = pair[0];
+                                        outPtr[i + 1] = pair[1];
+                                    }
+                                    atWordStart = false;
+                                }
+                                i++; // skip DBCS trail byte
+                                continue;
+                            }
+                            if (atWordStart)
                             {
                                 byte upper = b;
                                 if (OleAut.LCMapStringA(lcid, LcMapUppercase, &b, 1, &upper, 1) <= 0)
@@ -430,14 +441,19 @@ public static unsafe class ScalarFormat
                     {
                         return Fail(d, AceError.InvalidProcedureCall);
                     }
-                    nint result = OleAut.SysAllocStringByteLen(null, checked((uint)wideOutLen * 2));
-                    if (result == 0)
+                    var state = new MultiByteToWideState(cp, mappedPtr, mapped.Length);
+                    if (!Bstrs.TryFromUnits(
+                            wideOutLen,
+                            state,
+                            static (dest, s) =>
+                            {
+                                fixed (char* destPtr = dest)
+                                {
+                                    return OleAut.MultiByteToWideChar(s.CodePage, 0, s.Source, s.SourceByteLength, destPtr, dest.Length) > 0;
+                                }
+                            },
+                            out nint result))
                     {
-                        return MapHResult(d, OleAut.E_OUTOFMEMORY);
-                    }
-                    if (OleAut.MultiByteToWideChar(cp, 0, mappedPtr, mapped.Length, (char*)result, wideOutLen) <= 0)
-                    {
-                        OleAut.SysFreeString(result);
                         return Fail(d, AceError.InvalidProcedureCall);
                     }
                     return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = result });
@@ -471,11 +487,7 @@ public static unsafe class ScalarFormat
         }
         if (units.IsEmpty)
         {
-            if (!TryAllocEmptyBstr(out nint empty))
-            {
-                return false;
-            }
-            bstr = empty;
+            bstr = Bstrs.Empty();
             return true;
         }
         uint effective = ResolveEffectiveLcid(lcid);
@@ -487,19 +499,18 @@ public static unsafe class ScalarFormat
             {
                 return false;
             }
-            nint result = OleAut.SysAllocStringByteLen(null, checked((uint)outLen * 2));
-            if (result == 0)
-            {
-                return false;
-            }
-            int written = OleAut.LCMapStringW(effective, flags, src, units.Length, (char*)result, outLen);
-            if (written <= 0)
-            {
-                OleAut.SysFreeString(result);
-                return false;
-            }
-            bstr = result;
-            return true;
+            var state = new MapCaseState(effective, flags, src, units.Length);
+            return Bstrs.TryFromUnits(
+                outLen,
+                state,
+                static (dest, s) =>
+                {
+                    fixed (char* destPtr = dest)
+                    {
+                        return OleAut.LCMapStringW(s.Lcid, s.Flags, s.Source, s.SourceCharLength, destPtr, dest.Length) > 0;
+                    }
+                },
+                out bstr);
         }
     }
 
@@ -553,5 +564,43 @@ public static unsafe class ScalarFormat
             }
         }
         return false;
+    }
+
+    private static readonly delegate* unmanaged<uint, byte, int> s_isDbcsLeadByteEx = ResolveIsDbcsLeadByteEx();
+
+    private static delegate* unmanaged<uint, byte, int> ResolveIsDbcsLeadByteEx()
+    {
+        if (OleAut.Binding == OleAutBinding.Platform
+            && NativeLibrary.TryLoad("kernel32.dll", typeof(ScalarFormat).Assembly, DllImportSearchPath.System32, out nint kernel32)
+            && NativeLibrary.TryGetExport(kernel32, "IsDBCSLeadByteEx", out nint export))
+        {
+            return (delegate* unmanaged<uint, byte, int>)export;
+        }
+        return null;
+    }
+
+    private static bool IsDbcsLeadByte(uint codePage, byte b) =>
+        s_isDbcsLeadByteEx is not null && s_isDbcsLeadByteEx(codePage, b) != 0;
+
+    private readonly ref struct MultiByteToWideState(uint codePage, byte* source, int sourceByteLength)
+    {
+        public readonly uint CodePage = codePage;
+        public readonly byte* Source = source;
+        public readonly int SourceByteLength = sourceByteLength;
+    }
+
+    private readonly ref struct WideToMultiByteState(uint codePage, char* source, int sourceCharLength)
+    {
+        public readonly uint CodePage = codePage;
+        public readonly char* Source = source;
+        public readonly int SourceCharLength = sourceCharLength;
+    }
+
+    private readonly ref struct MapCaseState(uint lcid, uint flags, char* source, int sourceCharLength)
+    {
+        public readonly uint Lcid = lcid;
+        public readonly uint Flags = flags;
+        public readonly char* Source = source;
+        public readonly int SourceCharLength = sourceCharLength;
     }
 }

@@ -436,16 +436,24 @@ public static class NativeProgramExecutor
             if (step < program.Effects.Count && progress[step].State == EffectState.Started)
             {
                 ref EffectReceipt receipt = ref progress.Receipt(step);
-                if (program.Effects[step].Kind == EffectKind.Flush)
+                NativeEffect failedEffect = program.Effects[step];
+                if (failedEffect.Kind == EffectKind.Flush)
                 {
                     receipt.State = EffectState.Failed;
                     receipt.PossibleEffect = null;
                     receipt.Cause = "The adapter threw: " + exception.Message;
                 }
+                else if (failedEffect.Kind == EffectKind.ResizeExtent && failedEffect.Growth == ExtentGrowth.WriteLastByte)
+                {
+                    receipt.State = EffectState.Uncertain;
+                    receipt.PossibleEffect = new ByteRange(program.ExtentBefore, failedEffect.NewExtent);
+                    receipt.ObservedExtent = TryGetExtent(file);
+                    receipt.Cause = "The adapter threw: " + exception.Message;
+                }
                 else
                 {
                     receipt.State = EffectState.Uncertain;
-                    receipt.PossibleEffect = Remaining(program.Effects[step], receipt.ProvenBytes);
+                    receipt.PossibleEffect = Remaining(failedEffect, receipt.ProvenBytes);
                     receipt.Cause = "The adapter threw: " + exception.Message;
                 }
             }
@@ -482,6 +490,9 @@ public static class NativeProgramExecutor
                     break;
                 case EffectKind.ResizeExtent when effect.Growth == ExtentGrowth.SetEndOfFile:
                     SetExtent(file, effect, ref receipt);
+                    break;
+                case EffectKind.ResizeExtent when effect.Growth == ExtentGrowth.WriteLastByte:
+                    WriteLastByteExtent(file, program.ExtentBefore, effect, ref receipt, progress, program.Policy.CaptureLimit);
                     break;
                 default:
                     Transfer(file, effect, ref receipt, progress, program.Policy.CaptureLimit);
@@ -629,17 +640,42 @@ public static class NativeProgramExecutor
         }
         // A failed extent change may still have changed the extent (II-08 §17): the range between the two extents is
         // uncertain. The handle's current extent is recorded as an observation, not as proof of what survives.
-        try
-        {
-            receipt.ObservedExtent = file.GetExtent();
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-        {
-            receipt.ObservedExtent = null;
-        }
+        receipt.ObservedExtent = TryGetExtent(file);
         receipt.State = EffectState.Uncertain;
         receipt.PossibleEffect = effect.FileRange;
         receipt.Cause = $"{r.Operation} to 0x{effect.NewExtent:X} failed (error {r.NativeError}); the extent between {effect.FileRange} is uncertain.";
+    }
+
+    private static void WriteLastByteExtent(IPositionedFile file, ulong extentBefore, NativeEffect effect, ref EffectReceipt receipt, ProgramProgress progress, int captureLimit)
+    {
+        Transfer(file, effect, ref receipt, progress, captureLimit);
+        if (receipt.State == EffectState.Completed)
+        {
+            return;
+        }
+        // Writing the last byte extends [extentBefore, effect.NewExtent): any uncertain write failure (or a failure
+        // that already proved bytes) leaves the whole growth range uncertain, not just the 1-byte write target
+        // (II-08 §17, T-PAGER-13).
+        if (receipt.State == EffectState.Uncertain || receipt.ProvenBytes > 0)
+        {
+            var growthRange = new ByteRange(extentBefore, effect.NewExtent);
+            receipt.State = EffectState.Uncertain;
+            receipt.ObservedExtent = TryGetExtent(file);
+            receipt.PossibleEffect = growthRange;
+            receipt.Cause = $"WriteLastByte extent growth to 0x{effect.NewExtent:X} stopped ({receipt.LastStatus}, error {receipt.NativeError}); {growthRange} may have changed.";
+        }
+    }
+
+    private static ulong? TryGetExtent(IPositionedFile file)
+    {
+        try
+        {
+            return file.GetExtent();
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            return null;
+        }
     }
 
     private static ByteRange Remaining(NativeEffect effect, ulong proven) => new(effect.FileRange.Start + proven, effect.FileRange.End);
