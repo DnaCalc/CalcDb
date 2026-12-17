@@ -2102,123 +2102,222 @@ public sealed unsafe partial class BoundExpression
         const int MaxUnits = 256;
         Span<char> kept = stackalloc char[MaxUnits];
         int n = 0;
+        int digits = 0;
+        int mantissaEnd = 0;
+        int expDigits = 0;
+        // States: 0 = Start, 1 = MantissaInt, 2 = MantissaFrac, 3 = ExpSignOrDigit, 4 = ExpDigits,
+        //         5 = RadixPrefix (after '&'), 6 = RadixDigits.
+        int state = 0;
+        bool hex = false;
+        ulong radixAcc = 0;
+        int radixDigits = 0;
         foreach (char ch in source)
         {
             if (ch is ' ' or '\t' or '\n')
             {
                 continue;
             }
-            if (n == 0 && !char.IsAsciiDigit(ch) && ch is not ('-' or '+' or '.' or '&'))
+            if (ch == '\r')
             {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
-            }
-            if (n == MaxUnits)
-            {
+                // Match ScalarKernel.Value: no retained ACE 16 record decides whether Val skips or terminates on U+000D (\r).
                 return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
             }
-            kept[n++] = ch;
-        }
-        ReadOnlySpan<char> s = kept[..n];
-        if (s.IsEmpty)
-        {
-            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
-        }
-        if (s[0] == '&')
-        {
-            if (s.Length < 2 || s[1] is not ('H' or 'h' or 'O' or 'o'))
+            switch (state)
             {
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
-            }
-            bool hex = s[1] is 'H' or 'h';
-            int radix = hex ? 16 : 8;
-            int idx = 2;
-            ulong acc = 0;
-            int digitCount = 0;
-            while (idx < s.Length)
-            {
-                int digit = hex ? HexDigitValue(s[idx]) : OctalDigitValue(s[idx]);
-                if (digit < 0)
-                {
+                case 0:
+                    if (ch == '&')
+                    {
+                        state = 5;
+                    }
+                    else if (ch is '+' or '-')
+                    {
+                        kept[n++] = ch;
+                        state = 1;
+                    }
+                    else if (ch == '.')
+                    {
+                        kept[n++] = '.';
+                        state = 2;
+                    }
+                    else if (char.IsAsciiDigit(ch))
+                    {
+                        kept[n++] = ch;
+                        digits++;
+                        state = 1;
+                    }
+                    else
+                    {
+                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
+                    }
                     break;
-                }
-                acc = (acc * (ulong)radix) + (ulong)digit;
-                if (acc > 0xFFFFFFFFUL)
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
-                }
-                digitCount++;
-                idx++;
+                case 5:
+                    if (ch is not ('H' or 'h' or 'O' or 'o'))
+                    {
+                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                    }
+                    hex = ch is 'H' or 'h';
+                    state = 6;
+                    break;
+                case 6:
+                    {
+                        int digit = hex ? HexDigitValue(ch) : OctalDigitValue(ch);
+                        if (digit < 0)
+                        {
+                            if (ch == '&')
+                            {
+                                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                            }
+                            goto DoneRadix;
+                        }
+                        radixAcc = (radixAcc * (ulong)(hex ? 16 : 8)) + (ulong)digit;
+                        if (radixAcc > 0xFFFFFFFFUL)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        radixDigits++;
+                        break;
+                    }
+                case 1:
+                    if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        kept[n++] = ch;
+                        digits++;
+                    }
+                    else if (ch == '.')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        kept[n++] = '.';
+                        state = 2;
+                    }
+                    else if (digits > 0 && ch is 'e' or 'E' or 'd' or 'D')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        mantissaEnd = n;
+                        kept[n++] = 'E';
+                        state = 3;
+                    }
+                    else if (digits == 0 && ch == '&')
+                    {
+                        return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
+                case 2:
+                    if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        kept[n++] = ch;
+                        digits++;
+                    }
+                    else if (digits > 0 && ch is 'e' or 'E' or 'd' or 'D')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        mantissaEnd = n;
+                        kept[n++] = 'E';
+                        state = 3;
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
+                case 3:
+                    if (ch is '+' or '-')
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        kept[n++] = ch;
+                        state = 4;
+                    }
+                    else if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        kept[n++] = ch;
+                        expDigits++;
+                        state = 4;
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
+                default:
+                    if (char.IsAsciiDigit(ch))
+                    {
+                        if (n == MaxUnits)
+                        {
+                            return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                        }
+                        kept[n++] = ch;
+                        expDigits++;
+                    }
+                    else
+                    {
+                        goto DoneScan;
+                    }
+                    break;
             }
-            if (idx < s.Length && s[idx] == '&')
-            {
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
-            }
-            if (digitCount == 0)
-            {
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
-            }
-            if (acc <= 0xFFFFUL)
-            {
-                int maxShortDigits = hex ? 4 : 6;
-                if (digitCount > maxShortDigits)
-                {
-                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
-                }
-                double signedShort = unchecked((short)(ushort)acc);
-                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = signedShort });
-            }
-            // r-expr-1b/conv-val-forms probes 32-bit hex (&H10000..&HFFFFFFFF), not 32-bit octal or >8 leading-zero digits.
-            if (!hex || digitCount > 8)
-            {
-                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
-            }
-            double signedInt = unchecked((int)(uint)acc);
-            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = signedInt });
         }
-        if (s[0] is '+' or '-' && s.Length >= 2 && s[1] == '&')
+    DoneRadix:
+        if (state == 5)
         {
             return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
         }
-        int i = s[0] is '+' or '-' ? 1 : 0;
-        int digits = 0;
-        while (i < s.Length && char.IsAsciiDigit(s[i]))
+        if (state == 6)
         {
-            i++;
-            digits++;
-        }
-        if (i < s.Length && s[i] == '.')
-        {
-            i++;
-            while (i < s.Length && char.IsAsciiDigit(s[i]))
+            if (radixDigits == 0)
             {
-                i++;
-                digits++;
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
             }
+            if (radixAcc <= 0xFFFFUL)
+            {
+                int maxShortDigits = hex ? 4 : 6;
+                if (radixDigits > maxShortDigits)
+                {
+                    return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+                }
+                double signedShort = unchecked((short)(ushort)radixAcc);
+                return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = signedShort });
+            }
+            // r-expr-1b/conv-val-forms probes 32-bit hex (&H10000..&HFFFFFFFF), not 32-bit octal or >8 leading-zero digits.
+            if (!hex || radixDigits > 8)
+            {
+                return ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.ValForm, desc.Site, ScalarOperation.Val));
+            }
+            double signedInt = unchecked((int)(uint)radixAcc);
+            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = signedInt });
         }
+    DoneScan:
         if (digits == 0)
         {
             return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 });
         }
-        int mantissaEnd = i;
-        if (i < s.Length && s[i] is 'e' or 'E' or 'd' or 'D')
-        {
-            int j = i + 1;
-            if (j < s.Length && s[j] is '+' or '-')
-            {
-                j++;
-            }
-            int exponentStart = j;
-            while (j < s.Length && char.IsAsciiDigit(s[j]))
-            {
-                j++;
-            }
-            if (j > exponentStart)
-            {
-                kept[i] = 'E';
-                mantissaEnd = j;
-            }
-        }
-        if (!double.TryParse(kept[..mantissaEnd], NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || double.IsInfinity(value))
+        int parseEnd = state >= 3 && expDigits == 0 ? mantissaEnd : n;
+        if (!double.TryParse(kept[..parseEnd], NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || double.IsInfinity(value))
         {
             // r-expr-1b/conv-val-forms call 119: Val('1E400') fails 6 (Overflow).
             return ScalarOutcome.Fail(ScalarFailure.Ace(AceError.Overflow, desc.Site, ScalarOperation.Val));

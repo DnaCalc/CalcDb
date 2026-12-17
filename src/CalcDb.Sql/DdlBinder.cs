@@ -127,7 +127,7 @@ public static class DdlBinder
     private static bool NamesEqual(string a, string b) =>
         string.Equals(NameKey(a), NameKey(b), StringComparison.OrdinalIgnoreCase);
 
-    private static TextSortOrder? ResolveDdlSortOrder(ISqlDatabase database)
+    internal static TextSortOrder? ResolveDdlSortOrder(ISqlDatabase database)
     {
         if (database is ISqlSchemaDatabase { SchemaSortOrder: { } headerSort })
         {
@@ -830,12 +830,15 @@ public static class DdlBinder
                 }
                 fkBoundCols.Add(fkCol.Name);
             }
-            switch (FieldNameComparison.ConstraintNameLookupClashOf(indexes[0].Name, fkName, sortOrder, out string? fkClashUndecided))
+            foreach (NewIndex existingIdx in indexes)
             {
-                case FieldNameClash.Duplicate:
-                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{fkName}' clashes with PRIMARY KEY '{indexes[0].Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
-                case FieldNameClash.Undecided:
-                    return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkClashUndecided!), out failure);
+                switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, fkName, sortOrder, out string? fkClashUndecided))
+                {
+                    case FieldNameClash.Duplicate:
+                        return Fail(BindOpen("NotModelled.DdlForeignKey", $"FOREIGN KEY '{fkName}' clashes with {(existingIdx.PrimaryKey ? "PRIMARY KEY" : "UNIQUE constraint")} '{existingIdx.Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
+                    case FieldNameClash.Undecided:
+                        return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkClashUndecided!), out failure);
+                }
             }
             List<string>? refBoundCols;
             if (isSelfRef)
@@ -890,6 +893,29 @@ public static class DdlBinder
             if (!TryBindCreateTableCheckColumn(chkExpr, columns, colNames, sortOrder, out string? chkColName, out SqlFailure? chkFail))
             {
                 return Fail(chkFail!, out failure);
+            }
+            if (indexes is not null)
+            {
+                foreach (NewIndex existingIdx in indexes)
+                {
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, chkName, sortOrder, out string? chkClashUndecided))
+                    {
+                        case FieldNameClash.Duplicate:
+                            return Fail(BindOpen("NotModelled.DdlDuplicateConstraintName", $"CHECK constraint '{chkName}' clashes with {(existingIdx.PrimaryKey ? "PRIMARY KEY" : "UNIQUE constraint")} '{existingIdx.Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
+                        case FieldNameClash.Undecided:
+                            return Fail(BindOpen("NotModelled.DdlFieldNamePair", chkClashUndecided!), out failure);
+                    }
+                }
+            }
+            if (foreignKey is not null)
+            {
+                switch (FieldNameComparison.ConstraintNameLookupClashOf(foreignKey.Name, chkName, sortOrder, out string? chkFkClashUndecided))
+                {
+                    case FieldNameClash.Duplicate:
+                        return Fail(BindOpen("NotModelled.DdlDuplicateConstraintName", $"CHECK constraint '{chkName}' clashes with FOREIGN KEY '{foreignKey.Name}' (duplicate constraint names in CREATE TABLE are not recorded)"), out failure);
+                    case FieldNameClash.Undecided:
+                        return Fail(BindOpen("NotModelled.DdlFieldNamePair", chkFkClashUndecided!), out failure);
+                }
             }
             checkConstraint = new NewCheckConstraint(chkName, chkColName!, chkExpr.Trim());
         }
@@ -2025,6 +2051,10 @@ public static class DdlBinder
                     {
                         return BindOpen("NotModelled.DdlCheckExpression", $"CHECK constraint '{tc.Name}' compares {checkCol.Name} (type 0x{checkCol.TypeCode:X2}) against {parsedCheck.LiteralKind} literal");
                     }
+                    if (CheckExistingConstraintNameClash(database, table, stmt.TableName, tc.Name, sortOrder) is { } chkDupErr)
+                    {
+                        return chkDupErr;
+                    }
                     boundPlan = new BoundDdl(
                         stmt,
                         BoundDdlKind.AddCheckConstraint,
@@ -2087,15 +2117,9 @@ public static class DdlBinder
                     {
                         return BindOpen("NotModelled.DdlUnnamedConstraint", "unnamed FOREIGN KEY constraint in ALTER TABLE is not modelled in SchemaWriter");
                     }
-                    foreach (LogicalIndex existingIdx in table.LogicalIndexes)
+                    if (CheckExistingConstraintNameClash(database, table, stmt.TableName, tc.Name, sortOrder) is { } fkDupErr)
                     {
-                        switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, tc.Name, sortOrder, out string? clashUndecided))
-                        {
-                            case FieldNameClash.Duplicate:
-                                return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{tc.Name}' clashes with existing index '{existingIdx.Name}' on table '{stmt.TableName}'");
-                            case FieldNameClash.Undecided:
-                                return BindOpen("NotModelled.DdlFieldNamePair", clashUndecided!);
-                        }
+                        return fkDupErr;
                     }
                     if (route != SchemaRoute.Sql)
                     {
@@ -2137,15 +2161,9 @@ public static class DdlBinder
                     return BindOpen("NotModelled.DdlUnnamedConstraint", $"unnamed {tc.Kind} constraint in ALTER TABLE is not modelled in SchemaWriter");
                 }
                 string constraintName = tc.Name ?? SchemaWriter.GenerateUnnamedPrimaryKeyIndexName();
-                foreach (LogicalIndex existingIdx in table.LogicalIndexes)
+                if (CheckExistingConstraintNameClash(database, table, stmt.TableName, constraintName, sortOrder) is { } conDupErr)
                 {
-                    switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, constraintName, sortOrder, out string? clashUndecided))
-                    {
-                        case FieldNameClash.Duplicate:
-                            return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{constraintName}' clashes with existing index '{existingIdx.Name}' on table '{stmt.TableName}'");
-                        case FieldNameClash.Undecided:
-                            return BindOpen("NotModelled.DdlFieldNamePair", clashUndecided!);
-                    }
+                    return conDupErr;
                 }
                 if (boundCols.Count is < 1 or > 2)
                 {
@@ -2473,6 +2491,42 @@ public static class DdlBinder
                 return BindOpen("NotModelled.DdlAlterTable", stmt.Action.GetType().Name);
         }
     }
+
+    private static SqlFailure? CheckExistingConstraintNameClash(
+        ISqlDatabase database,
+        TableDefinition table,
+        string tableName,
+        string constraintName,
+        TextSortOrder? sortOrder)
+    {
+        foreach (LogicalIndex existingIdx in table.LogicalIndexes)
+        {
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(existingIdx.Name, constraintName, sortOrder, out string? clashUndecided))
+            {
+                case FieldNameClash.Duplicate:
+                    return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{constraintName}' clashes with existing index '{existingIdx.Name}' on table '{tableName}'");
+                case FieldNameClash.Undecided:
+                    return BindOpen("NotModelled.DdlFieldNamePair", clashUndecided!);
+            }
+        }
+        if (database is ISqlSchemaDatabase sdCheck)
+        {
+            SchemaWriter? checkWriter = sdCheck.OpenSchemaWriter(out string? checkWriterFail);
+            if (checkWriter is null)
+            {
+                return BindOpen("NotModelled.DdlAlterTable", $"cannot inspect CHECK constraints on '{tableName}': {checkWriterFail}");
+            }
+            if (!checkWriter.TryHasCheckConstraint(tableName, constraintName, out bool hasCheck, out string? checkFail))
+            {
+                return BindOpen("NotModelled.DdlAlterTable", $"cannot inspect CHECK constraints on '{tableName}': {checkFail}");
+            }
+            if (hasCheck)
+            {
+                return BindOpen("NotModelled.DdlDuplicateConstraintName", $"constraint '{constraintName}' clashes with existing CHECK constraint on table '{tableName}'");
+            }
+        }
+        return null;
+    }
 }
 
 /// <summary>
@@ -2504,6 +2558,10 @@ public static class DdlExecutor
         if (database.ReadOnly)
         {
             return ExecuteOnReadOnly(sql, database, source);
+        }
+        if (source == ActionErrorSource.AdoCommand)
+        {
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoCommandDdl", "DDL via ADODB.Command.Execute is not recorded"));
         }
         SchemaRoute route = source == ActionErrorSource.Ado ? SchemaRoute.Ado : SchemaRoute.Sql;
         DdlStatement? stmt = DdlParser.Parse(sql, out SqlFailure? failure, allowAdoCheck: route == SchemaRoute.Ado);
@@ -2626,6 +2684,10 @@ public static class DdlExecutor
         if (database.ReadOnly)
         {
             return ReadOnlyBoundRefusal(plan, source);
+        }
+        if (source == ActionErrorSource.AdoCommand)
+        {
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.AdoCommandDdl", "DDL via ADODB.Command.Execute is not recorded"));
         }
         if (database is not ISqlSchemaDatabase schemaDb)
         {
@@ -2757,7 +2819,7 @@ public static class DdlExecutor
     /// </summary>
     private static ActionOutcome ExecuteOnReadOnly(string sql, ISqlActionDatabase database, ActionErrorSource source)
     {
-        if (source == ActionErrorSource.Ado)
+        if (ActionExecutor.IsAdo(source))
         {
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.ReadOnlyAction", "DDL Execute on a read-only Database handle"));
         }
@@ -2824,7 +2886,7 @@ public static class DdlExecutor
 
     private static ActionOutcome ReadOnlyBoundRefusal(BoundDdl plan, ActionErrorSource source)
     {
-        if (source == ActionErrorSource.Ado)
+        if (ActionExecutor.IsAdo(source))
         {
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.ReadOnlyAction", "DDL Execute on a read-only Database handle"));
         }

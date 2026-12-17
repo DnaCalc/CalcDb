@@ -250,7 +250,8 @@ public sealed class BoundAction : IDisposable
             bound.ParametersFailure ??= pf;
         }
 
-        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        TextSortOrder? sortOrder = DdlBinder.ResolveDdlSortOrder(database);
+        var seenNames = new List<string>(boundSelect.Columns.Count);
         foreach (ResultColumn col in boundSelect.Columns)
         {
             if (!SchemaWriter.IsValidName(col.Name))
@@ -259,10 +260,17 @@ public sealed class BoundAction : IDisposable
                 failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.MakeTableInvalidColumnName", $"SELECT ... INTO invalid output column name '{col.Name}' (only invalid target table names are recorded in r-q52-ddl-make-domain/maketable-errors-dao-accdb)");
                 return null;
             }
-            if (!seenNames.Add(col.Name))
+            switch (FieldNameComparison.FieldNameClashOf(seenNames, col.Name, sortOrder, out string? dupWhy))
             {
-                bound.HasDuplicateMakeTableField = true;
+                case FieldNameClash.Duplicate:
+                    bound.HasDuplicateMakeTableField = true;
+                    break;
+                case FieldNameClash.Undecided:
+                    bound.Dispose();
+                    failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.ActionFieldNamePair", dupWhy!);
+                    return null;
             }
+            seenNames.Add(col.Name);
             if (MapMakeTableField(col, out SqlFailure? fieldFail) is not { } field)
             {
                 bound.Dispose();
@@ -284,11 +292,12 @@ public sealed class BoundAction : IDisposable
     /// <summary>
     /// Map a bound <see cref="ResultColumn"/> to a <see cref="NewField"/> for <c>SELECT ... INTO</c>:
     /// direct base columns preserve source type/size/fixedness and <c>AutoIncr</c> (r-q52-ddl-make-domain/maketable-basic-dao-*,
-    /// maketable-ado-*, r-q47/bi-select-into-accdb, r-q49/dt2-select-into-accdb);
-    /// computed expressions and aggregates use fixed layout for 1–2 byte types (Boolean/Byte/Integer) and variable layout
-    /// (<c>Attributes=2</c>) for 4+ byte types (Long/Currency/Single/Double/DateTime/Decimal/BigInt/Text(255)/VarBinary(510)),
+    /// maketable-ado-*, r-q47-bigint-expr-edges/bi-select-into-accdb, r-q49-dt2-draftprops/dt2-select-into-accdb; unrecorded
+    /// base <c>GUID</c> stays refused as <c>NotModelled.MakeTableColumnType</c>);
+    /// computed expressions and aggregates use fixed layout for recorded <c>Integer</c> (Type 3) and variable layout
+    /// (<c>Attributes=2</c>) for recorded 4+ byte types (Long/Currency/Double/DateTime/Decimal/BigInt/Text(255)/VarBinary(510)),
     /// with bare <c>Null</c> becoming <c>VarBinary(510)</c> (r-q52-ddl-make-domain/maketable-expr-agg-dao-*,
-    /// r-q47/meta-select-into-funcs-accdb).
+    /// r-q47-bigint-expr-edges/meta-select-into-funcs-accdb; unrecorded computed YesNo/Byte/Single/Memo/DateTime2 stay refused).
     /// </summary>
     private static NewField? MapMakeTableField(ResultColumn col, out SqlFailure? failure)
     {
