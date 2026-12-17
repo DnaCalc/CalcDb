@@ -99,6 +99,9 @@ internal sealed class EtwBridge
             Status($"{label} did not start");
             return false;
         }
+        // Drain redirected pipes asynchronously so large output cannot fill the OS pipe buffer before WaitForExit.
+        Task<string>? stdoutTask = startInfo.RedirectStandardOutput ? process.StandardOutput.ReadToEndAsync() : null;
+        Task<string>? stderrTask = startInfo.RedirectStandardError ? process.StandardError.ReadToEndAsync() : null;
         if (!process.WaitForExit(timeoutMs))
         {
             try
@@ -112,9 +115,14 @@ internal sealed class EtwBridge
             Status($"{label} timed out after {timeoutMs / 1000.0:0.##} s");
             return false;
         }
+        if (stdoutTask is not null)
+        {
+            _ = stdoutTask.Wait(2000);
+        }
         if (process.ExitCode != 0)
         {
-            Status($"{label} exited {process.ExitCode}: {process.StandardError.ReadToEnd().Trim()}");
+            string stderr = stderrTask is not null && stderrTask.Wait(2000) ? stderrTask.Result.Trim() : "";
+            Status($"{label} exited {process.ExitCode}: {stderr}");
             return false;
         }
         return true;

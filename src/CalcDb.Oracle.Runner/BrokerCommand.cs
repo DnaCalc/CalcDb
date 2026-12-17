@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text;
 using CalcDb.Evidence;
+using System.ComponentModel;
 
 namespace CalcDb.Oracle.Runner;
 
@@ -99,7 +100,7 @@ internal static partial class Program
             using Process process = Process.GetProcessById(pid);
             return process.WaitForExit(timeout);
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
         {
             return true;
         }
@@ -277,7 +278,7 @@ internal static partial class Program
                     $"{a.Probe} (broker)",
                     record.Manifest.AttemptId,
                     record.Capture!,
-                    a.AttemptId!,
+                    a.AttemptId ?? "(none)",
                     capture,
                     candidateModule: null,
                     oracleFiles: oracleFiles,

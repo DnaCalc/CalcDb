@@ -77,8 +77,16 @@ internal static class Program
             string watch = Validate(allowedRoot, request.WatchDir);
             string output = Validate(watch, request.Out);
             string devicePrefix = NormalizeDevicePrefix(DevicePath(watch));
-            using var writer = new SynchronizedTraceWriter(output);
-            (int written, string unnamed) = Record(safeId, request, queue, devicePrefix, writer);
+            int written;
+            string unnamed;
+            // Dispose (flush + close handle + reject late ETW callbacks) before writing done-<id>, so the runner
+            // and Sealer never race against an open StreamWriter handle or late post-timeout writes.
+            using (var writer = new SynchronizedTraceWriter(output))
+            {
+                (_, unnamed) = Record(safeId, request, queue, devicePrefix, writer);
+                writer.Dispose();
+                written = writer.Written;
+            }
             File.WriteAllText(done, $"ok {written} events ({unnamed})");
             return 0;
         }

@@ -277,7 +277,7 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
         var store = new JobStore(Path.Combine(_root, "abandoned-store"));
         var question = new Question
         {
-            Probe = "r-oracle-1/abandoned-recycled-pid",
+            Probe = "card/abandoned-recycled-pid",
             BookRefs = ["OR-SEAL"],
             Description = "recycled worker pid test",
             CallerSurface = "native-idispatch/x64",
@@ -329,7 +329,7 @@ public sealed class Wave112OracleRunnerEtwSafetyTests : IDisposable
 
         var question = new Question
         {
-            Probe = "r-oracle-1/clock-reuse-test",
+            Probe = "card/clock-reuse-test",
             BookRefs = ["OR-REUSE"],
             Description = "verify ACE clock normalization in reuse and broker comparisons",
             CallerSurface = "native-idispatch/x64",

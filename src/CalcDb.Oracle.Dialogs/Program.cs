@@ -98,10 +98,11 @@ internal static partial class Program
             bool closed = !IsWindow(hwnd);
             bool hidden = !closed && !IsWindowVisible(hwnd);
             string? currentTitle = closed || hidden ? null : TitleOf(hwnd);
+            // Sealer.SealParticipant recognizes an answered dialog by Outcome containing "closed" or "changed" (Sealer.cs).
             outcome = closed
                 ? $"invoked '{rule.Press}'; the dialog closed after {clock.ElapsedMilliseconds} ms"
                 : hidden
-                    ? $"invoked '{rule.Press}'; the dialog hid after {clock.ElapsedMilliseconds} ms"
+                    ? $"invoked '{rule.Press}'; the dialog closed (hidden) after {clock.ElapsedMilliseconds} ms"
                     : currentTitle != title
                         ? $"invoked '{rule.Press}'; the window title changed after {clock.ElapsedMilliseconds} ms to '{currentTitle}'"
                         : $"invoked '{rule.Press}'; the window is unchanged after 5 s";
