@@ -1162,8 +1162,8 @@ public static partial class NativeImageComparison
         Action<StructuralFinding> addFinding,
         List<string> notes)
     {
-        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex, "oracle", notes);
-        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex, "candidate", notes);
+        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex, "oracle", allowStaleOwnerDelta: true, notes);
+        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex, "candidate", allowStaleOwnerDelta: oSec?.HasStaleOwnerDelta ?? false, notes);
         if (oSec is null && cSec is null)
         {
             return;
@@ -1230,12 +1230,14 @@ public static partial class NativeImageComparison
     private sealed record SecurityCatalog(
         Dictionary<string, (string DisplayName, string OwnerHex)> ObjectsByKey,
         Dictionary<string, int> AceCounts,
-        bool AcesMalformed);
+        bool AcesMalformed,
+        bool HasStaleOwnerDelta);
 
     private static SecurityCatalog? ExtractSecurityCatalog(
         NativeImageReport report,
         ComplexCatalogMap complex,
         string side,
+        bool allowStaleOwnerDelta,
         List<string> notes)
     {
         InspectedTable? objects = report.SystemTables.FirstOrDefault(t => string.Equals(t.Entry.Name, "MSysObjects", StringComparison.OrdinalIgnoreCase));
@@ -1289,10 +1291,14 @@ public static partial class NativeImageComparison
         // stale-keystream delta (oldKs ^ newKs) that also propagates across subsequent CompactDatabase calls
         // (evidence/r-enc-link/create-enc-accdb-newpwd 9137038646.a1;
         //  evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb a68320f3ea.a1 pga2/pga3/pga4/pg256b).
-        // Verify all 8 built-in system anchors before normalizing post-MSysComplexColumns rows so single-row or
-        // genuine SID mismatches are never masked.
-        bool hasStaleOwnerDelta = TryDetectAceNewPasswordStaleOwnerDelta(
-            report, rawRows, RootContainerId, TablesContainerId, DatabasesContainerId, out byte staleDelta0, out byte staleDelta1);
+        // Verify all 8 built-in system anchors before normalizing post-MSysComplexColumns rows, and only allow
+        // stale-delta normalization on the candidate when the oracle image itself exhibits the ACE NewPassword
+        // stale-owner signature so a buggy candidate shift against a clean oracle is never masked.
+        byte staleDelta0 = 0;
+        byte staleDelta1 = 0;
+        bool hasStaleOwnerDelta = allowStaleOwnerDelta
+            && TryDetectAceNewPasswordStaleOwnerDelta(
+                report, rawRows, RootContainerId, TablesContainerId, DatabasesContainerId, out staleDelta0, out staleDelta1);
         if (hasStaleOwnerDelta)
         {
             notes.Add(string.Create(CultureInfo.InvariantCulture, $"{side}: ace-newpassword-stale-owner-delta(0x{staleDelta0:x2}{staleDelta1:x2})"));
@@ -1314,6 +1320,12 @@ public static partial class NativeImageComparison
                     || (parentId == DatabasesContainerId && string.Equals(rawName, "MSysDb", StringComparison.OrdinalIgnoreCase));
                 byte fixed0 = (byte)(u2[0] ^ staleDelta0);
                 byte fixed1 = (byte)(u2[1] ^ staleDelta1);
+                // For non-anchor post-MSysComplexColumns rows (user tables/queries), undo staleDelta only when
+                // u2 is not already a valid built-in SID and (u2 ^ staleDelta) is one. Note the conservative
+                // 6-of-65535 collision boundary (staleDelta in 0x0002, 0x0005, 0x0007, 0x0100, 0x0102, 0x0105),
+                // where XOR maps one built-in SID onto another so a newly-created post-NewPassword object is
+                // indistinguishable from a stale one; those 6 deltas stay unshifted on non-anchor rows rather
+                // than risking false normalization.
                 if (isPostAnchor || (!IsBuiltInSid(u2[0], u2[1]) && IsBuiltInSid(fixed0, fixed1)))
                 {
                     Span<byte> fixedSid = [fixed0, fixed1];
@@ -1341,7 +1353,7 @@ public static partial class NativeImageComparison
         var aceCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         if (aces is null)
         {
-            return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: true);
+            return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: true, hasStaleOwnerDelta);
         }
         int aceObjIdx = FindColumnValueIndex(aces.Definition, "ObjectId");
         int aceAcmIdx = FindColumnValueIndex(aces.Definition, "ACM");
@@ -1349,7 +1361,7 @@ public static partial class NativeImageComparison
         int aceSidIdx = FindColumnValueIndex(aces.Definition, "SID");
         if (aceObjIdx < 0 || aceAcmIdx < 0 || aceInhIdx < 0 || aceSidIdx < 0)
         {
-            return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: true);
+            return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: true, hasStaleOwnerDelta);
         }
 
         foreach (InspectedRow row in aces.Rows)
@@ -1368,7 +1380,7 @@ public static partial class NativeImageComparison
             string sig = string.Create(CultureInfo.InvariantCulture, $"{objKey}|acm=0x{unchecked((uint)acm):X8}|inh={inh}|sid={sidHex}");
             aceCounts[sig] = aceCounts.GetValueOrDefault(sig) + 1;
         }
-        return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: false);
+        return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: false, hasStaleOwnerDelta);
     }
 
     private static string FormatUnmaskedSid(NativeValue value, byte[]? sidKeystream)
@@ -2043,6 +2055,9 @@ public static partial class NativeImageComparison
         return true;
     }
 
+    // Matches ACE 16's MSysObjects ParentIdName index order for ASCII and General-Legacy object names;
+    // non-ASCII locale collations that order a custom name between MSysACEs and MSysComplexColumns are
+    // outside the recorded ACE NewPassword corpus.
     private static bool IsAfterComplexColumnsInParentIdNameOrder(int parentId, string rawName, int tablesContainerId) =>
         parentId > tablesContainerId
         || (parentId == tablesContainerId && StringComparer.OrdinalIgnoreCase.Compare(rawName, "MSysComplexColumns") > 0);

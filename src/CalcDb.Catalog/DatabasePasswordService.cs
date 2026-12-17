@@ -498,6 +498,10 @@ public static class DatabasePasswordService
                 }
                 if (canSafelyRevertToOldCipher)
                 {
+                    if (accepted.Accepted)
+                    {
+                        workspace.DiscardUnpublishedDepth0Participant(cache);
+                    }
                     encryptedFile.SwapCipher(oldCipher);
                     RestoreDiskPages(encryptedFile.InnerFile, pageSize, lastWrittenPage, newCipher, oldCipher);
                 }

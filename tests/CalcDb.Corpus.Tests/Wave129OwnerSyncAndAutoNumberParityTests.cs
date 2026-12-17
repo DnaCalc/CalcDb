@@ -276,6 +276,22 @@ public sealed class Wave129OwnerSyncAndAutoNumberParityTests
         FlipVariableFieldByte(mutatedDb, objTable.Definition, msysDbRow.Root, ownerCol, D);
         NativeImageVerdict mutDbVerdict = NativeImageComparison.Compare(acePga2, mutatedDb, D, options: new NativeImageInspectionOptions(Passwords: ["pwl"]));
         Assert.Contains(mutDbVerdict.Findings, f => f.Code == "SchemaObjectOwnerMismatch" && f.Path == "MSysObjects[MSysDb].Owner");
+
+        // Gate 4 Finding 1: uniformly shifting ALL 4 post-MSysComplexColumns anchors on candidate against a CLEAN
+        // oracle must NOT be normalized away — candidate stale-delta normalization is gated on oracle having it.
+        byte[] allFourShifted = (byte[])clean.Clone();
+        foreach (string anchorName in new[] { "MSysObjects", "MSysQueries", "MSysRelationships", "MSysDb" })
+        {
+            InspectedRow row = objTable.Rows.Single(r => r.Values[nameIdx].Text == anchorName);
+            FlipVariableFieldByte(allFourShifted, objTable.Definition, row.Root, ownerCol, D);
+        }
+        NativeImageVerdict uniformShiftVerdict = NativeImageComparison.Compare(clean, allFourShifted, D);
+        Assert.Equal(ComparisonStatus.Mismatched, uniformShiftVerdict.Status);
+        Assert.DoesNotContain(uniformShiftVerdict.Notes, n => n.StartsWith("candidate: ace-newpassword-stale-owner-delta", StringComparison.Ordinal));
+        foreach (string anchorName in new[] { "MSysObjects", "MSysQueries", "MSysRelationships", "MSysDb" })
+        {
+            Assert.Contains(uniformShiftVerdict.Findings, f => f.Code == "SchemaObjectOwnerMismatch" && f.Path == $"MSysObjects[{anchorName}].Owner");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -308,6 +324,9 @@ public sealed class Wave129OwnerSyncAndAutoNumberParityTests
         Assert.Equal(
             "a after 10 ms: kill refused: process <pid> is not this attempt's worker",
             CallTraceComparison.NormalizeSyncEventPid("a after 10 ms: kill refused: process 7292 is not this attempt's worker"));
+        Assert.Equal(
+            "a after 5 ms: not performed: ArgumentException: Process with an Id of <pid> is not running.",
+            CallTraceComparison.NormalizeSyncEventPid("a after 5 ms: not performed: ArgumentException: Process with an Id of 12345 is not running."));
 
         // Different PIDs -> Matched via CallTraceComparison.Compare.
         Capture ora = MakeSyncCapture("a1", "suspend", "a after 25 ms: 9 threads of process 29912 suspended");

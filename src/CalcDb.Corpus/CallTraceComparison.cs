@@ -2926,7 +2926,7 @@ public static partial class CallTraceComparison
         SyncEventPidPattern().Replace(name, "<pid>");
 
     [System.Text.RegularExpressions.GeneratedRegex(
-        @"(?<=of process )\d+(?= suspended)|(?<=: process )\d+(?= had already exited)|(?<=refused: process )\d+(?= is not this attempt's worker)|(?<=TerminateProcess\()\d+(?=\) )",
+        @"(?<=of process )\d+(?= suspended)|(?<=: process )\d+(?= had already exited)|(?<=refused: process )\d+(?= is not this attempt's worker)|(?<=TerminateProcess\()\d+(?=\) )|(?<=Process with an Id of )\d+(?= is not running\.)",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex SyncEventPidPattern();
 }

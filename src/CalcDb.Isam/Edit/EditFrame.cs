@@ -618,9 +618,7 @@ public sealed class EditFrame : IDisposable
                 PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
                 if (nextComplexFloor < 0)
                 {
-                    nextComplexFloor = _table.Writer is { } cw
-                        ? unchecked((int)cw.ReadLiveComplexAutoNumber(seen))
-                        : unchecked((int)s.Table.ComplexAutoNumber);
+                    nextComplexFloor = ReadLiveComplexAutoNumberFloor(seen);
                 }
                 int maxExisting = _table.Writer?.MaxInt32ColumnValue(col, seen) ?? 0;
                 int nextId = Math.Max(nextComplexFloor, maxExisting) + 1;
@@ -803,15 +801,55 @@ public sealed class EditFrame : IDisposable
             return (int)cell.Value.Integer;
         }
         PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
-        int storedComplex = _table.Writer is { } cw
-            ? unchecked((int)cw.ReadLiveComplexAutoNumber(seen))
-            : unchecked((int)_table.Semantics.Table.ComplexAutoNumber);
+        int floor = ReadLiveComplexAutoNumberFloor(seen);
+        // Include any complex FK IDs already staged in sibling complex columns of this edit buffer so two
+        // initially-NULL complex columns edited in the same Edit() receive distinct sequential IDs.
+        foreach (ColumnSemantics colSem in _table.Semantics.Columns)
+        {
+            if (colSem.Column.TypeCode == NativeTypes.Complex)
+            {
+                EditCell sibling = _cells[colSem.Column.Ordinal];
+                if (sibling.State != CellState.Unset && sibling.Value.Kind == NativeKind.Long)
+                {
+                    int stagedId = (int)sibling.Value.Integer;
+                    if (stagedId > floor)
+                    {
+                        floor = stagedId;
+                    }
+                }
+            }
+        }
         int maxExisting = _table.Writer?.MaxInt32ColumnValue(column, seen) ?? 0;
-        int nextId = Math.Max(storedComplex, maxExisting) + 1;
+        int nextId = Math.Max(floor, maxExisting) + 1;
         cell.State = CellState.Accepted;
         cell.Value = new NativeValue(NativeKind.Long) { Integer = nextId, Bits = unchecked((uint)nextId) };
         cell.Assigned = true;
         return nextId;
+    }
+
+    private int ReadLiveComplexAutoNumberFloor(PrivateOverlay? seen)
+    {
+        int floor = _table.Writer is { } cw
+            ? unchecked((int)cw.ReadLiveComplexAutoNumber(seen))
+            : unchecked((int)_table.Semantics.Table.ComplexAutoNumber);
+        if (_table.Writer is { } w)
+        {
+            uint tdefPage = _table.Semantics.Table.FirstPage;
+            IReadOnlyList<PageEdit> deferred = _workspace.PeekDeferredCloseEdits(w.File);
+            for (int i = 0; i < deferred.Count; i++)
+            {
+                if (deferred[i].Page == tdefPage
+                    && deferred[i].Delta is TableDefCountsDelta { ComplexAutoNumberFloor: uint df })
+                {
+                    int deferredFloor = unchecked((int)df);
+                    if (deferredFloor > floor)
+                    {
+                        floor = deferredFloor;
+                    }
+                }
+            }
+        }
+        return floor;
     }
 
     /// <summary>
