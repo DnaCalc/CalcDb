@@ -437,7 +437,7 @@ public static class PushdownEquivalenceChecker
                     hasErroringProjection = true;
                 }
 
-                InspectExpressionSyntaxForEquivalence(proj, demand.SqlContext, binding, discriminators, reasons, localResiduals);
+                InspectExpressionSyntaxForEquivalence(proj, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
             }
         }
         if (demand.ProjectedBounds is not null)
@@ -516,7 +516,7 @@ public static class PushdownEquivalenceChecker
                         reasons.Add("GROUP BY contains potentially-erroring expression and source does not guarantee Access error demand order (F-170(b)).");
                         localResiduals.Add("LocalGroupByErrorOrder");
                     }
-                    InspectExpressionSyntaxForEquivalence(groupSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals);
+                    InspectExpressionSyntaxForEquivalence(groupSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
                 }
             }
 
@@ -599,7 +599,7 @@ public static class PushdownEquivalenceChecker
                     reasons.Add("HAVING contains potentially-erroring expression and source does not guarantee Access short-circuit/error demand order (F-170(b)).");
                     localResiduals.Add("LocalHavingErrorOrder");
                 }
-                InspectExpressionSyntaxForEquivalence(havingSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals);
+                InspectExpressionSyntaxForEquivalence(havingSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
             }
         }
 
@@ -1204,7 +1204,8 @@ public static class PushdownEquivalenceChecker
         SourceBinding binding,
         List<PushdownDiscriminator> discriminators,
         List<string> reasons,
-        List<string> localResiduals)
+        List<string> localResiduals,
+        bool isFilterClause = true)
     {
         CandidateFilterCapability filterCap = binding.Capabilities.Filter;
 
@@ -1221,8 +1222,12 @@ public static class PushdownEquivalenceChecker
                 else if (!filterCap.SupportedNativeTypes.Contains(schemaCol.LocalNativeType))
                 {
                     AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
-                    reasons.Add($"Field '{schemaCol.ExternalName}' (native type {schemaCol.LocalNativeType}) is outside source filter supported types.");
-                    localResiduals.Add($"LocalFilterField:{schemaCol.ExternalName}");
+                    reasons.Add(isFilterClause
+                        ? $"Field '{schemaCol.ExternalName}' (native type {schemaCol.LocalNativeType}) is outside source filter supported types."
+                        : $"Field '{schemaCol.ExternalName}' (native type {schemaCol.LocalNativeType}) is outside source supported types.");
+                    localResiduals.Add(isFilterClause
+                        ? $"LocalFilterField:{schemaCol.ExternalName}"
+                        : $"LocalClauseField:{schemaCol.ExternalName}");
                 }
                 break;
 
@@ -1326,15 +1331,15 @@ public static class PushdownEquivalenceChecker
 
         if (node.Left is not null)
         {
-            InspectExpressionSyntaxForEquivalence(node.Left, context, binding, discriminators, reasons, localResiduals);
+            InspectExpressionSyntaxForEquivalence(node.Left, context, binding, discriminators, reasons, localResiduals, isFilterClause);
         }
         if (node.Right is not null)
         {
-            InspectExpressionSyntaxForEquivalence(node.Right, context, binding, discriminators, reasons, localResiduals);
+            InspectExpressionSyntaxForEquivalence(node.Right, context, binding, discriminators, reasons, localResiduals, isFilterClause);
         }
         foreach (SyntaxNode item in node.Items)
         {
-            InspectExpressionSyntaxForEquivalence(item, context, binding, discriminators, reasons, localResiduals);
+            InspectExpressionSyntaxForEquivalence(item, context, binding, discriminators, reasons, localResiduals, isFilterClause);
         }
     }
 
@@ -1393,7 +1398,7 @@ public static class PushdownEquivalenceChecker
                         reasons.Add($"ORDER BY conversion '{convName}' cannot be delegated: source locale/precision for LCID {demand.SqlContext.Lcid} is not qualified (F-170(d)).");
                         localResiduals.Add($"LocalSortConversion:{convName}");
                     }
-                    InspectExpressionSyntaxForEquivalence(key.Syntax, demand.SqlContext, binding, discriminators, reasons, localResiduals);
+                    InspectExpressionSyntaxForEquivalence(key.Syntax, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
                 }
                 bool needsCollationCheck = key.Syntax is null || InvolvesTextOperand(key.Syntax, binding.Schema);
                 if (needsCollationCheck)
@@ -1754,9 +1759,11 @@ public sealed record SourceParameterBinding(
             }
             bool isDateOnlyTarget = string.Equals(SourceSqlType.SourceTypeName, "DATE", StringComparison.OrdinalIgnoreCase)
                 || SourceSqlType.SourceSqlTypeCode == 91; // ODBC SQL_TYPE_DATE
+            double absOa = Math.Abs(oaDate);
+            double fracDay = absOa - Math.Truncate(absOa);
             if (isDateOnlyTarget)
             {
-                if (Math.Abs(oaDate - Math.Truncate(oaDate)) > 0d)
+                if (fracDay > 0d)
                 {
                     bound = null;
                     failure = SqlFailure.Open(
@@ -1769,7 +1776,8 @@ public sealed record SourceParameterBinding(
             else if ((TimePrecision ?? SourceSqlType.TimePrecision) is int timePrec)
             {
                 // r-q49-dt2-draftprops: TimePrecision 0..7 specifies fractional-second digits (0 = whole seconds,
-                // 7 = 100ns ticks), never day-only truncation. Check sub-second ticks against 10^(7 - timePrec) for 0..6.
+                // 7 = 100ns ticks), never day-only truncation. Evaluate directly from OA fractional days (without
+                // DateTime.FromOADate's 1 ms quantization or upper-bound ArgumentException) using IEEE-754 ULP tolerance.
                 if (timePrec is < 0 or > 7)
                 {
                     bound = null;
@@ -1779,20 +1787,23 @@ public sealed record SourceParameterBinding(
                         $"Parameter '{Name}': unsupported TimePrecision {timePrec}.");
                     return false;
                 }
-                if (timePrec < 7)
+                if (timePrec < 7 && fracDay > 0d)
                 {
-                    long subSecondTicks = DateTime.FromOADate(oaDate).Ticks % TimeSpan.TicksPerSecond;
-                    long quantum = timePrec switch
+                    double scale = timePrec switch
                     {
-                        0 => 10_000_000L,
-                        1 => 1_000_000L,
-                        2 => 100_000L,
-                        3 => 10_000L,
-                        4 => 1_000L,
-                        5 => 100L,
-                        _ => 10L,
+                        0 => 1d,
+                        1 => 10d,
+                        2 => 100d,
+                        3 => 1_000d,
+                        4 => 10_000d,
+                        5 => 100_000d,
+                        _ => 1_000_000d,
                     };
-                    if (subSecondTicks % quantum != 0)
+                    double scaledUnits = fracDay * 86_400.0 * scale;
+                    double dist = Math.Abs(scaledUnits - Math.Round(scaledUnits));
+                    double ulpDays = Math.BitIncrement(absOa) - absOa;
+                    double tol = Math.Min(0.45, Math.Max(1e-9, 2.0 * ulpDays * 86_400.0 * scale));
+                    if (dist > tol)
                     {
                         bound = null;
                         failure = SqlFailure.Open(
@@ -1824,9 +1835,10 @@ public sealed record SourceParameterBinding(
             }
             if (targetVt == VarType.R8)
             {
+                const double TwoPow96Double = 79228162514264337593543950336.0;
                 decimal decVal = dv.ToDecimal();
                 double d = (double)decVal;
-                if (!double.IsFinite(d) || (decimal)d != decVal)
+                if (!double.IsFinite(d) || Math.Abs(d) >= TwoPow96Double || (decimal)d != decVal)
                 {
                     bound = null;
                     failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
@@ -1838,9 +1850,10 @@ public sealed record SourceParameterBinding(
             }
             if (targetVt == VarType.R4)
             {
+                const float TwoPow96Single = 79228162514264337593543950336.0f;
                 decimal decVal = dv.ToDecimal();
                 float f = (float)decVal;
-                if (!float.IsFinite(f) || (decimal)f != decVal)
+                if (!float.IsFinite(f) || Math.Abs(f) >= TwoPow96Single || (decimal)f != decVal)
                 {
                     bound = null;
                     failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);

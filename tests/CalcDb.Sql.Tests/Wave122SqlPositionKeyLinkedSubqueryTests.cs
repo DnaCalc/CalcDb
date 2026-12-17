@@ -6,6 +6,7 @@ using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
 using CalcDb.Sql.LinkedSource;
+using CalcDb.Sql.Spill;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
 
@@ -169,6 +170,40 @@ public sealed unsafe class Wave122SqlPositionKeyLinkedSubqueryTests
             Assert.Equal(4, callCount);
             Assert.Equal([10.0, 20.0, 30.0, 40.0], outputs);
             Assert.Equal([2, 4, 1, 3], ids);
+
+            // 2b. Budgeted / spilled execution (SpilledSorted) also evaluates positional ORDER BY 1 host UDF ONCE per row
+            //     and preserves sort-key vs output agreement (Gate 4 Finding #3).
+            int spillCalls = 0;
+            var (_, _, spillScope, spillHostCtx) = CreateStatefulHostContext("NextScoreSpill", _ =>
+            {
+                int idx = spillCalls++;
+                return idx < sequence.Length ? sequence[idx] : 999.0 + idx;
+            });
+            using (spillScope)
+            using (var tempStore = new MemorySqlTempStore())
+            {
+                var spillOpts = new SqlExecutionOptions { Budget = new SqlExecutionBudget(64 * 1024), TempStore = tempStore };
+                using BoundSelect? spillPlan = BoundSelect.Prepare(
+                    "SELECT NextScoreSpill(ID) AS S, ID FROM T1 ORDER BY 1",
+                    db,
+                    out SqlFailure? spillBindFail,
+                    hostContext: spillHostCtx);
+                Assert.Null(spillBindFail);
+                using SelectCursor? spillCur = SelectCursor.Open(spillPlan!, db, ResultKind.Snapshot, null, spillOpts, out SqlFailure? spillOpenFail);
+                Assert.Null(spillOpenFail);
+                var spillOut = new List<double>();
+                var spillIds = new List<int>();
+                for (MoveOutcome m = spillCur!.MoveFirst(); m == MoveOutcome.Moved; m = spillCur.MoveNext())
+                {
+                    Assert.True(spillCur.Read(0, out NativeVariant v0, out SqlFailure? rf0), rf0?.ToString());
+                    Assert.True(spillCur.Read(1, out NativeVariant v1, out SqlFailure? rf1), rf1?.ToString());
+                    spillOut.Add(v0.Double);
+                    spillIds.Add((int)v1.Int64);
+                }
+                Assert.Equal(4, spillCalls);
+                Assert.Equal([10.0, 20.0, 30.0, 40.0], spillOut);
+                Assert.Equal([2, 4, 1, 3], spillIds);
+            }
         }
 
         // 3. Positional ORDER BY 1 on Rnd(ID) sorts and returns the exact same per-row value (non-decreasing).
@@ -400,6 +435,25 @@ public sealed unsafe class Wave122SqlPositionKeyLinkedSubqueryTests
 
         Assert.True(dt2Prec3.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = oneMsOa }, ctx, out _, out SqlFailure? fMs3), fMs3?.ToString());
 
+        // Gate 4 Finding #1: sub-millisecond OA dates are caught on TimePrecision 0 and 3, TimePrecision 4..6 are active,
+        // and upper OA date boundary near 2958466.0 never throws ArgumentException.
+        double subMsOa = noonOa + (0.0004 / 86_400.0); // 0.4 ms
+        Assert.False(dt2Prec0.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = subMsOa }, ctx, out _, out SqlFailure? fSubMs0));
+        Assert.Equal("NotModelled.LinkedSource.TimePrecisionTruncation", fSubMs0!.NotModelled);
+        Assert.False(dt2Prec3.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = subMsOa }, ctx, out _, out SqlFailure? fSubMs3));
+        Assert.Equal("NotModelled.LinkedSource.TimePrecisionTruncation", fSubMs3!.NotModelled);
+
+        var dt2Prec4 = new SourceParameterBinding(4, "@p4", new SourceSqlTypeDescriptor("DATETIME2", 93, TimePrecision: 4), VarType.Date, NativeTypes.ExtendedDateTime, VarType.Date);
+        double hundredUsOa = noonOa + (0.0001 / 86_400.0);
+        double fiftyUsOa = noonOa + (0.00005 / 86_400.0);
+        Assert.True(dt2Prec4.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = hundredUsOa }, ctx, out _, out SqlFailure? f100Us), f100Us?.ToString());
+        Assert.False(dt2Prec4.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = fiftyUsOa }, ctx, out _, out SqlFailure? f50Us));
+        Assert.Equal("NotModelled.LinkedSource.TimePrecisionTruncation", f50Us!.NotModelled);
+
+        // Near upper OA boundary (< 2958466.0 within 0.5 ms) must not throw ArgumentException from DateTime.FromOADate.
+        Assert.False(dt2Prec0.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = 2958465.999999995 }, ctx, out _, out SqlFailure? fUpperBound));
+        Assert.Equal("NotModelled.LinkedSource.TimePrecisionTruncation", fUpperBound!.NotModelled);
+
         // DATE-only target still rejects non-midnight with SubDayTimePrecisionTruncation and accepts midnight.
         Assert.True(dateOnly.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = midnightOa }, ctx, out _, out _));
         Assert.False(dateOnly.TryBindValue(new NativeVariant { Vt = (ushort)VarType.Date, Double = noonOa }, ctx, out _, out SqlFailure? fDateNoon));
@@ -428,13 +482,23 @@ public sealed unsafe class Wave122SqlPositionKeyLinkedSubqueryTests
         Assert.False(doubleTarget.TryBindValue(new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 9_007_199_254_740_993L }, ctx, out _, out SqlFailure? fLossyR8));
         Assert.Equal(3464, fLossyR8!.Number);
 
-        // Lossy 28-digit Decimal -> R8 fails 3464; exact Decimal -> R8 succeeds.
+        // Lossy 28-digit Decimal -> R8 fails 3464; decimal.MaxValue/MinValue -> R8/R4 fail 3464 cleanly without OverflowException (Gate 4 Finding #2); exact Decimal -> R8 succeeds.
         using OwnedVariant exactDec = OwnedVariant.FromDecimal(DecimalValue.FromDecimal(12.5m));
         using OwnedVariant lossyDec = OwnedVariant.FromDecimal(DecimalValue.FromDecimal(12345678901234567890.12345678m));
+        using OwnedVariant maxDec = OwnedVariant.FromDecimal(DecimalValue.FromDecimal(decimal.MaxValue));
+        using OwnedVariant minDec = OwnedVariant.FromDecimal(DecimalValue.FromDecimal(decimal.MinValue));
         Assert.True(doubleTarget.TryBindValue(*exactDec.Pointer, ctx, out BoundSourceParameter? bExactDec, out _));
         Assert.Equal(12.5, bExactDec!.DoubleBits);
         Assert.False(doubleTarget.TryBindValue(*lossyDec.Pointer, ctx, out _, out SqlFailure? fLossyDec));
         Assert.Equal(3464, fLossyDec!.Number);
+        Assert.False(doubleTarget.TryBindValue(*maxDec.Pointer, ctx, out _, out SqlFailure? fMaxDecR8));
+        Assert.Equal(3464, fMaxDecR8!.Number);
+        Assert.False(singleTarget.TryBindValue(*maxDec.Pointer, ctx, out _, out SqlFailure? fMaxDecR4));
+        Assert.Equal(3464, fMaxDecR4!.Number);
+        Assert.False(doubleTarget.TryBindValue(*minDec.Pointer, ctx, out _, out SqlFailure? fMinDecR8));
+        Assert.Equal(3464, fMinDecR8!.Number);
+        Assert.False(singleTarget.TryBindValue(*minDec.Pointer, ctx, out _, out SqlFailure? fMinDecR4));
+        Assert.Equal(3464, fMinDecR4!.Number);
 
         // 3. Non-finite R4 / R8 (NaN, +/-Infinity) fail ACE 3464 across R4, R8, and Variant targets.
         NativeVariant[] nonFinites =

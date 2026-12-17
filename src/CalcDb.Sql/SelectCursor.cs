@@ -6117,6 +6117,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool allEqualToFirst = true;
             int preFallbackSpilledRuns = 0;
             int preFallbackMergePasses = 0;
+            Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
+            Dictionary<int, bool[]>? sortRowPopulated = null;
+            Dictionary<int, NativeVariant[]>? sortProjectedCache = null;
+            Dictionary<int, bool[]>? sortProjectedValid = null;
+            for (int j = 0; j < k; j++)
+            {
+                int oc = plan.Order[j].OutputColumnIndex;
+                if (oc >= 0
+                    && oc < plan.ColumnList.Count
+                    && _constants[oc].Vt == (ushort)VarType.Empty
+                    && _reads[oc] is null
+                    && IsVolatileOrExternalColumn(plan.ColumnList[oc]))
+                {
+                    sortRawKeyCache ??= [];
+                    sortRowPopulated ??= [];
+                    sortProjectedCache ??= [];
+                    sortProjectedValid ??= [];
+                    if (!sortRawKeyCache.ContainsKey(oc))
+                    {
+                        sortRawKeyCache[oc] = new NativeVariant[rows.Count];
+                        sortRowPopulated[oc] = new bool[rows.Count];
+                        sortProjectedCache[oc] = new NativeVariant[rows.Count];
+                        sortProjectedValid[oc] = new bool[rows.Count];
+                    }
+                }
+            }
 
             try
             {
@@ -6149,6 +6175,28 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         if (oc >= 0 && oc < _constants.Length && _constants[oc].Vt != (ushort)VarType.Empty)
                         {
                             kv = _constants[oc];
+                        }
+                        else if (oc >= 0 && sortRawKeyCache is not null && sortRawKeyCache.TryGetValue(oc, out NativeVariant[]? rawArr))
+                        {
+                            bool[] popArr = sortRowPopulated![oc];
+                            if (!popArr[i])
+                            {
+                                ResultColumn col = plan.ColumnList[oc];
+                                if (!col.Program.Evaluate(this))
+                                {
+                                    ClearProbe(keyRow, j);
+                                    failure = At(col.Program.LastFailure!);
+                                    return null;
+                                }
+                                rawArr[i] = Copy(col.Program.Value);
+                                popArr[i] = true;
+                                if (TryProjectSortedColumnValue(col, oc, col.Program.Value, out NativeVariant projected))
+                                {
+                                    sortProjectedCache![oc][i] = projected;
+                                    sortProjectedValid![oc][i] = true;
+                                }
+                            }
+                            kv = rawArr[i];
                         }
                         else
                         {
@@ -6299,6 +6347,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (allEqualToFirst)
                     {
                         _spilledAllOrderKeysEqual = true;
+                        SaveSortedColumnCache([.. Enumerable.Range(0, rows.Count)], sortRawKeyCache, sortProjectedCache, sortProjectedValid);
+                        sortRawKeyCache = null;
+                        sortProjectedCache = null;
                         return [.. rows];
                     }
                     tieOpen = "the order of tied rows under a Memo ORDER BY key is not recorded";
@@ -6314,6 +6365,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             order[i] = i;
                         }
                         ApplyAceSnapshotAllEqualSort(order);
+                        SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
+                        sortRawKeyCache = null;
+                        sortProjectedCache = null;
                         return [.. order.Select(i => rows[i])];
                     }
                     tieOpen ??= "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
@@ -6385,6 +6439,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
 
                 var sorted = new List<ResultRow>(drained.Count);
+                int[]? drainedOrder = sortProjectedCache is not null ? new int[drained.Count] : null;
                 NativeVariant[]? prevKeys = null;
                 int runStart = 0;
                 int runLen = 0;
@@ -6395,6 +6450,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     for (int i = 0; i < drained.Count; i++)
                     {
                         SortSpillRecord rec = drained[i];
+                        if (drainedOrder is not null)
+                        {
+                            drainedOrder[i] = (int)rec.OrderToken;
+                        }
                         sorted.Add(UnpackResultRow(rec.PayloadCells, i));
                         if (runReason is not null)
                         {
@@ -6454,10 +6513,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         rem.Dispose();
                     }
                 }
+                if (drainedOrder is not null)
+                {
+                    SaveSortedColumnCache(drainedOrder, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
+                    sortRawKeyCache = null;
+                    sortProjectedCache = null;
+                }
                 return sorted;
             }
             finally
             {
+                ClearSortCaches(sortRawKeyCache, sortProjectedCache);
                 sorter.Dispose();
                 if (firstKeyRow is not null)
                 {
