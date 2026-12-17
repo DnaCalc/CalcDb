@@ -619,8 +619,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     /// </summary>
     public virtual bool IsSystemTable(string name, TableDefinition table) =>
         table.TableType == 0x53
-        || string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
-        || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase)
+        || CatalogObjectClassifier.IsRestrictedComplexSystemTableName(name)
         || (LocalTable(name) is { } entry && (entry.Flags & unchecked((int)0x80000002)) != 0);
 
     /// <summary>A linked table: an MSysObjects row of type 4 (ODBC) or 6 (Access) under Tables.</summary>

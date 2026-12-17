@@ -750,7 +750,7 @@ internal sealed class ParametersObject : AdoObject
         {
             return null;
         }
-        if (owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        if (owner.ActiveConnectionObject is { } activeConn && activeConn.CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes;
         }
@@ -871,7 +871,7 @@ internal sealed class ParametersObject : AdoObject
         {
             return Fail(AdoErrors.ObjectNoLongerValid);
         }
-        if (owner.ActiveConnectionObject is { } activeConn && !activeConn.TryEnsureConnected(out CallResult? connRes))
+        if (owner.ActiveConnectionObject is { } activeConn && activeConn.CheckNotConnectingOrExecuting(out CallResult? connRes))
         {
             return connRes!.Value;
         }
