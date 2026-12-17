@@ -287,7 +287,21 @@ internal sealed class UnionScope(List<ResultColumn> first, IReadOnlyList<SourceS
                 }
             }
         }
-        return i < 0 ? null : new SlotBinding(i, conversions[i].Target, conversions[i].DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived);
+        if (i < 0)
+        {
+            return null;
+        }
+        UnionConversion conv = conversions[i];
+        bool isGuid = conv.DaoType == 15;
+        return new SlotBinding(
+            i,
+            conv.Target,
+            conv.DaoType == 1 ? StaticType.Boolean : StaticType.Value,
+            OperandOrigin.Derived,
+            IsExtendedDateTime: conv.DaoType == 26,
+            IsGuid: isGuid,
+            AllowBareBinary: conv.DaoType is 9 or 11,
+            AllowBareGuid: isGuid);
     }
 
     public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)

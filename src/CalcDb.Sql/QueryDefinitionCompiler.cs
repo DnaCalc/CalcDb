@@ -82,7 +82,7 @@ public static class QueryDefinitionCompiler
         }
         if (lead.Equals("TRANSFORM", StringComparison.OrdinalIgnoreCase))
         {
-            return CompileCrosstab(sql);
+            return CompileCrosstab(sql, startFlag);
         }
         if (lead.Equals("CREATE", StringComparison.OrdinalIgnoreCase))
         {
@@ -182,11 +182,11 @@ public static class QueryDefinitionCompiler
         }
         if (select.IsUnion)
         {
-            return CompileUnion(select);
+            return CompileUnion(select, startFlag);
         }
         if (select.IntoTarget is not null)
         {
-            return CompileSelectInto(select);
+            return CompileSelectInto(select, startFlag);
         }
         return CompileSelect(select, startFlag);
     }
@@ -429,7 +429,7 @@ public static class QueryDefinitionCompiler
         }
     }
 
-    private static QueryDefinitionCompilation CompileSelectInto(SelectSyntax select)
+    private static QueryDefinitionCompilation CompileSelectInto(SelectSyntax select, short startFlag = 0)
     {
         if (select.Parameters.Count > 0)
         {
@@ -458,7 +458,7 @@ public static class QueryDefinitionCompiler
 
         // r-q39-querydef-bytes/action-select-into-accdb: [0x00, 0xFF, 0x06*, 0x01(Flag=2, Name1=target), 0x05(Name1=src), 0x08?].
         string src = select.Source;
-        var b = new RowBuilder();
+        var b = new RowBuilder(startFlag);
         foreach (SelectItem item in select.Items)
         {
             if (ValidatePlainIdentifier(item.Alias, "output alias") is { } aliasRefusal)
@@ -476,7 +476,7 @@ public static class QueryDefinitionCompiler
         return QueryDefinitionCompilation.Ok(QueryFamily.MakeTable, b.Build());
     }
 
-    private static QueryDefinitionCompilation CompileUnion(SelectSyntax select)
+    private static QueryDefinitionCompilation CompileUnion(SelectSyntax select, short startFlag = 0)
     {
         if (select.Parameters.Count > 0)
         {
@@ -520,7 +520,7 @@ public static class QueryDefinitionCompiler
             ? orderStart
             : last.Select.ArmEnd;
         string armLast = last.Select.Source[last.Select.ArmStart..lastEnd].Trim();
-        var b = new RowBuilder();
+        var b = new RowBuilder(startFlag);
         b.Add(QueryAttributes.Source, name2: "X7YZ_____1", expression: firstArms.ToString());
         b.Add(QueryAttributes.Type, flag: TypeUnion);
         b.Add(QueryAttributes.Source, name2: "X7YZ_____2", expression: armLast);
@@ -724,7 +724,7 @@ public static class QueryDefinitionCompiler
         }
     }
 
-    private static QueryDefinitionCompilation CompileCrosstab(string sql)
+    private static QueryDefinitionCompilation CompileCrosstab(string sql, short startFlag = 0)
     {
         using CrosstabSyntax? xtab = SqlParser.ParseCrosstab(sql, out SqlFailure? failure);
         if (xtab is null)
@@ -764,7 +764,7 @@ public static class QueryDefinitionCompiler
         // r-q39-querydef-bytes/crosstab-accdb & r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QXtUnaliased):
         // [0x00, 0xFF, 0x01(6), 0x06(0, Name1=alias?, Expr=transform), 0x06(2, Expr=rowHeader)*, 0x07*, 0x05+, 0x08?, 0x09(2, Expr=group), 0x09(1, Expr=pivot), 0x06(1, Expr=pivot)].
         string src = select.Source;
-        var b = new RowBuilder();
+        var b = new RowBuilder(startFlag);
         b.Add(QueryAttributes.Type, flag: TypeCrosstab);
         b.Add(QueryAttributes.Output, flag: 0, name1: xtab.TransformAlias, expression: xtab.Transform.Text(src));
         foreach (SelectItem item in select.Items)

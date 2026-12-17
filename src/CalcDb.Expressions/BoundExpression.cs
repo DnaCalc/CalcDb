@@ -3001,7 +3001,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     if (schema.IsWhereContext
                         && node.Operation == ScalarOperation.Equal
-                        && schema.Substitute(other) is { Origin: OperandOrigin.Parameter, Declared: VarType.Bstr, IsDeclaredParameter: true })
+                        && schema.Substitute(other) is { Origin: OperandOrigin.Parameter, Declared: VarType.Bstr, IsDeclaredParameter: true, IsGuid: false })
                     {
                         // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 152..165):
                         // PARAMETERS R Text(50); WHERE TG.R = R returns 0 rows (without matching formatted "{guid {...}}" strings).
@@ -3060,7 +3060,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private bool IsGuidFieldNode(SyntaxNode node) =>
             HasFieldTypeCode(node, NativeTypes.Guid)
-            || schema.Substitute(node) is { IsGuid: true, AllowBareGuid: true };
+            || schema.Substitute(node) is { IsGuid: true, AllowBareGuid: true, Origin: not OperandOrigin.Parameter };
 
         private bool HasFieldTypeCode(SyntaxNode node, byte typeCode) =>
             schema.Substitute(node) is null
