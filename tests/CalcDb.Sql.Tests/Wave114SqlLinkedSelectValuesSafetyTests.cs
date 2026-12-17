@@ -203,6 +203,19 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         Assert.False(dt0Param.TryBindValue(*bstrVal.Pointer, ctx, out _, out SqlFailure? bstrDtFail));
         Assert.Equal(3464, bstrDtFail!.Number);
         Assert.Null(bstrDtFail.NotModelled);
+
+        // SourceSqlType.TimePrecision == 0 fallback when binding.TimePrecision is null still guards fractional VT_DATE.
+        var dt0FromSqlType = new SourceParameterBinding(
+            2,
+            "@dt0Sql",
+            new SourceSqlTypeDescriptor("DATE", 91, TimePrecision: 0),
+            VarType.Date,
+            NativeTypes.DateTime,
+            VarType.Date,
+            TimePrecision: null);
+        var fracDate = new NativeVariant { Vt = (ushort)VarType.Date, Double = 46174.25 };
+        Assert.False(dt0FromSqlType.TryBindValue(fracDate, ctx, out _, out SqlFailure? fracDateFail));
+        Assert.Equal("NotModelled.LinkedSource.SubDayTimePrecisionTruncation", fracDateFail!.NotModelled);
     }
 
     [Fact]
@@ -304,6 +317,45 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
             CandidateProof proof = PushdownEquivalenceChecker.EvaluateSelect(havingDiv!, noErrorOrderNative);
             Assert.Equal(CandidateProofKind.LocalOnly, proof.Kind);
             Assert.Contains(PushdownDiscriminator.ExpressionDemandAndErrorOrder, proof.RejectedDiscriminators);
+        }
+
+        // 5. Unsupported native column type referenced inside aggregate arguments (HAVING Max(V) / SELECT Max(V))
+        // MUST be caught via DemandDescriptor.AggregateArgumentBounds.
+        using SourceBinding onlyLongNative = new(
+            bindingGeneration: 1,
+            SourceAdapterFamily.NativeAccess,
+            "native-access-adapter",
+            "src.accdb#SRC",
+            1,
+            1,
+            1,
+            matchingNative.Capabilities with
+            {
+                Filter = matchingNative.Capabilities.Filter with
+                {
+                    SupportedNativeTypes = new HashSet<byte> { NativeTypes.Long },
+                },
+            },
+            matchingNative.Schema);
+
+        using (BoundSelect? havingAggUnsupported = BoundSelect.Prepare("SELECT ID FROM L GROUP BY ID HAVING Max(V) > ''", db, out SqlFailure? f))
+        {
+            Assert.Null(f);
+            DemandDescriptor demand = DemandDescriptor.FromSelect(havingAggUnsupported!);
+            Assert.NotNull(demand.AggregateArgumentBounds);
+            Assert.Single(demand.AggregateArgumentBounds!);
+
+            CandidateProof proof = PushdownEquivalenceChecker.EvaluateSelect(havingAggUnsupported!, onlyLongNative);
+            Assert.Equal(CandidateProofKind.LocalOnly, proof.Kind);
+            Assert.Contains(PushdownDiscriminator.UnsupportedSourceCapability, proof.RejectedDiscriminators);
+        }
+
+        using (BoundSelect? selectAggUnsupported = BoundSelect.Prepare("SELECT Max(V) FROM L", db, out SqlFailure? f))
+        {
+            Assert.Null(f);
+            CandidateProof proof = PushdownEquivalenceChecker.EvaluateSelect(selectAggUnsupported!, onlyLongNative);
+            Assert.Equal(CandidateProofKind.LocalOnly, proof.Kind);
+            Assert.Contains(PushdownDiscriminator.UnsupportedSourceCapability, proof.RejectedDiscriminators);
         }
     }
 
@@ -576,6 +628,11 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         {
             Bstrs.Free(ownedBstr);
         }
+
+        // 8. Empty VT_RECORD (null pvRecord/pRecInfo) clears safely via Automation VariantClear without leaking or throwing.
+        var emptyRecord = new NativeVariant { Vt = (ushort)VarType.Record };
+        SelectValues.Clear(ref emptyRecord);
+        Assert.Equal((ushort)VarType.Empty, emptyRecord.Vt);
     }
 
     [Fact]
@@ -644,6 +701,11 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         // Numeric non-bare expression on 0 rows still yields Null cleanly.
         AssertSingleNull(db, "SELECT DSum('Qty * 2', 'Items', '1 = 0') FROM Groups WHERE Gid = 1");
 
+        // Mixed-arm IIf / CVar / nested DLookup where InnerMatchesDao == false MUST NOT false-positive with 3464.
+        Assert.Equal(105.0, ReadSingleDouble(db, "SELECT DSum('CVar(Qty)', 'Items') FROM Groups WHERE Gid = 1"), 12);
+        Assert.Equal(105.0, ReadSingleDouble(db, "SELECT DSum('IIf(Qty > 0, Qty, ''x'')', 'Items', 'Qty > 0') FROM Groups WHERE Gid = 1"), 12);
+        Assert.Equal(60.0, ReadSingleDouble(db, "SELECT DSum('DLookup(''Qty'', ''Items'', ''ID = 1'')', 'Items') FROM Groups WHERE Gid = 1"), 12);
+
         // 2. Bare GUID column binds in domain functions (allowBareGuid: true) and ranks via TryCompareGuid
         // matching SQL Min(U)/Max(U) (r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb; ScalarCodecs.GuidTextOrder).
         using var guidDb = new WritableSqlFixture(EmptyAccdbSha);
@@ -663,6 +725,11 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         Assert.Equal(ReadSingleText(guidDb, "SELECT Max(U) FROM G"), ReadSingleText(guidDb, "SELECT DMax('U', 'G')"), ignoreCase: true);
         Assert.Equal(gMin, ReadSingleText(guidDb, "SELECT DMin('U', 'G')"), ignoreCase: true);
         Assert.Equal(gMax, ReadSingleText(guidDb, "SELECT DMax('U', 'G')"), ignoreCase: true);
+
+        // Arithmetic/stat domain aggregates over bare GUID refuse honestly (NotModelled.DomainGuidAggregate) on 0 and >0 rows.
+        AssertOpenNotModelled(guidDb, "SELECT DSum('U', 'G', '1 = 0')", "NotModelled.DomainGuidAggregate");
+        AssertOpenNotModelled(guidDb, "SELECT DAvg('U', 'G')", "NotModelled.DomainGuidAggregate");
+        AssertOpenNotModelled(guidDb, "SELECT DStDev('U', 'G', '1 = 0')", "NotModelled.DomainGuidAggregate");
 
         // 3. DCount Int32 overflow guard rejects > int.MaxValue with ACE 6 (Overflow) rather than silent wrap.
         Assert.True(DomainEvaluator.TryMakeDCountResult(int.MaxValue, site: 0, out NativeVariant maxOk, out ExpressionFailure? okFail));
@@ -835,6 +902,18 @@ public sealed class Wave114SqlLinkedSelectValuesSafetyTests
         Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), readFail?.ToString());
         Assert.Equal((ushort)VarType.Bstr, v.Vt);
         return Bstrs.Chars(v.Pointer).ToString();
+    }
+
+    private static double ReadSingleDouble(ISqlDatabase db, string sql)
+    {
+        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
+        Assert.Null(bindFail);
+        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, out SqlFailure? openFail);
+        Assert.Null(openFail);
+        Assert.False(cur!.Eof);
+        Assert.True(cur.Read(0, out NativeVariant v, out SqlFailure? readFail), readFail?.ToString());
+        Assert.Equal((ushort)VarType.R8, v.Vt);
+        return v.Double;
     }
 
     private static int ReadSingleInt(ISqlDatabase db, string sql)

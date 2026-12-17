@@ -200,14 +200,26 @@ internal static unsafe class DomainEvaluator
                 // of row count; Memo/OLE and Currency/Decimal stat expressions refuse consistently even on 0 matching rows.
                 if (plan!.ExprProgram?.BareField is { Column: { } bareCol })
                 {
+                    byte bareType = BoundSelect.EffectiveType(bareCol);
                     if (function is DomainFunction.DSum or DomainFunction.DAvg
                         or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP
-                        && bareCol.TypeCode == NativeTypes.Text)
+                        && bareType == NativeTypes.Text)
                     {
                         failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
                         return false;
                     }
-                    if (bareCol.TypeCode is NativeTypes.Currency or NativeTypes.Numeric
+                    if (bareType == NativeTypes.Guid
+                        && function is DomainFunction.DSum or DomainFunction.DAvg
+                            or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                    {
+                        // Arithmetic/stat domain aggregates over GUID columns have no sealed ACE record; refuse honestly.
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainGuidAggregate",
+                            $"{function} over GUID column '{bareCol.Name}' is not recorded");
+                        return false;
+                    }
+                    if (bareType is NativeTypes.Currency or NativeTypes.Numeric
                         && function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
                     {
                         // r-def-expr-sql/expr-domain-aggregate-values covers Double/Long/Text; Currency/Decimal domain variance
@@ -218,7 +230,7 @@ internal static unsafe class DomainEvaluator
                             $"{function} over Currency/Decimal column '{bareCol.Name}' is not recorded");
                         return false;
                     }
-                    if (bareCol.TypeCode is NativeTypes.Memo or NativeTypes.Ole
+                    if (bareType is NativeTypes.Memo or NativeTypes.Ole
                         && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax
                             or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
                     {
@@ -300,7 +312,8 @@ internal static unsafe class DomainEvaluator
         bool seen = false;
         bool seenEmptyText = false;
         bool bestIsGuid = false;
-        bool exprIsBareGuid = plan.ExprProgram?.BareField?.Column.TypeCode == NativeTypes.Guid;
+        bool exprIsBareGuid = plan.ExprProgram?.BareField is { Column: { } guidCol }
+            && BoundSelect.EffectiveType(guidCol) == NativeTypes.Guid;
         NativeVariant best = default;
         TextCollation? collation = database.Context.DatabaseOrder;
 
@@ -667,8 +680,8 @@ internal static unsafe class DomainEvaluator
     }
 
     /// <summary>
-    /// Criteria truthiness inside a domain function (r-def-expr-sql/expr-domain-criteria-and-failures #147, #154):
-    /// Null is false, any non-zero numeric value (e.g. <c>4</c> or <c>True</c>) is true, and text coerces via <c>CBool</c>.
+    /// Materializes a <c>DCount</c> result as <c>VT_I4</c>, failing with ACE 6 (<c>Overflow</c>) rather than wrapping
+    /// when <paramref name="count"/> falls outside <c>[0, Int32.MaxValue]</c>.
     /// </summary>
     internal static bool TryMakeDCountResult(long count, int site, out NativeVariant result, out ExpressionFailure? failure)
     {
@@ -683,6 +696,10 @@ internal static unsafe class DomainEvaluator
         return true;
     }
 
+    /// <summary>
+    /// Criteria truthiness inside a domain function (r-def-expr-sql/expr-domain-criteria-and-failures #147, #154):
+    /// Null is false, any non-zero numeric value (e.g. <c>4</c> or <c>True</c>) is true, and text coerces via <c>CBool</c>.
+    /// </summary>
     internal static bool TryIsTruthy(in NativeVariant value, ExpressionContext context, int site, out bool match, out ExpressionFailure? failure)
     {
         match = false;
@@ -722,7 +739,7 @@ internal static unsafe class DomainEvaluator
                     }
                     match = (short)cb.Value.Int64 != 0;
                     return true;
-            }
+                }
             default:
                 failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
                 return false;

@@ -146,7 +146,8 @@ public sealed record DemandDescriptor(
     IReadOnlyList<SyntaxNode>? GroupBySyntaxes = null,
     IReadOnlyList<BoundExpression>? GroupByBounds = null,
     SyntaxNode? HavingSyntax = null,
-    BoundExpression? HavingBound = null)
+    BoundExpression? HavingBound = null,
+    IReadOnlyList<BoundExpression>? AggregateArgumentBounds = null)
 {
     /// <summary>
     /// Build a <see cref="DemandDescriptor"/> from a bound <see cref="BoundSelect"/>, capturing
@@ -190,11 +191,13 @@ public sealed record DemandDescriptor(
             groupByBounds.Add(keyExpr);
         }
 
+        var aggregateArgBounds = new List<BoundExpression>(select.Aggregates.Count);
         foreach (AggregateSpec agg in select.Aggregates)
         {
             if (agg.Argument is not null)
             {
                 portabilityItems.Add(agg.Argument.Portability);
+                aggregateArgBounds.Add(agg.Argument);
             }
         }
 
@@ -238,7 +241,8 @@ public sealed record DemandDescriptor(
             GroupBySyntaxes: groupBySyntaxes.Count > 0 ? groupBySyntaxes : null,
             GroupByBounds: groupByBounds.Count > 0 ? groupByBounds : null,
             HavingSyntax: havingSyntax,
-            HavingBound: select.Having);
+            HavingBound: select.Having,
+            AggregateArgumentBounds: aggregateArgBounds.Count > 0 ? aggregateArgBounds : null);
     }
 }
 
@@ -538,6 +542,28 @@ public static class PushdownEquivalenceChecker
                 }
             }
 
+            if (demand.AggregateArgumentBounds is not null)
+            {
+                foreach (BoundExpression aggArg in demand.AggregateArgumentBounds)
+                {
+                    if (aggArg.Portability.IsNonPortable || aggArg.BoundHostFunctions.Count > 0 || aggArg.UsesDomainFunctions)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.HostFunctionNonDelegable);
+                        reasons.Add("Aggregate argument invokes a host or domain function and must remain local (F-170(e)).");
+                        localResiduals.Add("LocalAggregateArgHost");
+                    }
+                    foreach (ColumnBinding cb in aggArg.Fields)
+                    {
+                        if (!caps.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
+                        {
+                            AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                            reasons.Add($"Aggregate argument field '{cb.Column.Name}' (native type {cb.Column.TypeCode}) is outside source supported types.");
+                            localResiduals.Add($"LocalAggregateArgField:{cb.Column.Name}");
+                        }
+                    }
+                }
+            }
+
             if (demand.HavingBound is { } havingBound)
             {
                 if (havingBound.Portability.IsNonPortable || havingBound.BoundHostFunctions.Count > 0 || havingBound.UsesDomainFunctions)
@@ -749,6 +775,17 @@ public static class PushdownEquivalenceChecker
                 if (ContainsHostOrUnknownCall(groupSyntax, out string groupCall))
                 {
                     reason = $"GROUP BY expression calls '{groupCall}', which requires local host/domain admission (F-170(e)).";
+                    return true;
+                }
+            }
+        }
+        if (demand.AggregateArgumentBounds is not null)
+        {
+            foreach (BoundExpression aggArg in demand.AggregateArgumentBounds)
+            {
+                if (aggArg.Portability.IsNonPortable || aggArg.BoundHostFunctions.Count > 0 || aggArg.UsesDomainFunctions)
+                {
+                    reason = "Aggregate argument invokes a host or domain function and must stay on the local admitted caller (F-170(e)).";
                     return true;
                 }
             }
@@ -1476,7 +1513,7 @@ public sealed record SourceParameterBinding(
                 failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
                 return false;
             }
-            if (TimePrecision is int timePrec && timePrec == 0
+            if ((TimePrecision ?? SourceSqlType.TimePrecision) is int timePrec && timePrec == 0
                 && Math.Abs(localValue.Double - Math.Truncate(localValue.Double)) > 0d)
             {
                 bound = null;

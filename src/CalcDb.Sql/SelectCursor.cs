@@ -46,11 +46,20 @@ internal static unsafe class SelectValues
             if (v.Vt == (ushort)(VarType.Array | VarType.UI1) && SafeArrays.Dimensions(v.Pointer) == 1)
             {
                 (int lower, int count) = SafeArrays.Shape(v.Pointer)[0];
+                void* srcPtr = count > 0 ? SafeArrays.ElementPointer(v.Pointer, lower) : null;
                 nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
                 if (count > 0)
                 {
-                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(v.Pointer, lower), count)
-                        .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
+                    try
+                    {
+                        new ReadOnlySpan<byte>(srcPtr, count)
+                            .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
+                    }
+                    catch
+                    {
+                        using OwnedVariant cleanup = OwnedVariant.TakeArray(copy, VarType.UI1);
+                        throw;
+                    }
                 }
                 return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
             }
@@ -58,7 +67,8 @@ internal static unsafe class SelectValues
             // nested BSTRs, VARIANTs, and COM interface elements are deep-copied / AddRef'd safely.
             return CopyViaOleAut(v);
         }
-        if ((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
+        if (((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
+            || v.Vt == (ushort)VarType.Record)
         {
             return CopyViaOleAut(v);
         }
@@ -79,11 +89,22 @@ internal static unsafe class SelectValues
         }
         else if ((v.Vt & (ushort)VarType.Array) != 0 && v.Pointer != 0)
         {
-            using OwnedVariant owned = OwnedVariant.TakeArray(v.Pointer, VarTypes.Base((VarType)v.Vt));
+            VarType elementType = VarTypes.Base((VarType)v.Vt);
+            if (elementType is VarType.Empty or VarType.Null)
+            {
+                ClearViaOleAut(ref v);
+                return;
+            }
+            using OwnedVariant owned = OwnedVariant.TakeArray(v.Pointer, elementType);
         }
         else if ((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
         {
             using OwnedVariant owned = OwnedVariant.TakeObject(v.Pointer, (VarType)v.Vt);
+        }
+        else if (v.Vt == (ushort)VarType.Record)
+        {
+            ClearViaOleAut(ref v);
+            return;
         }
         v = default;
     }
@@ -95,6 +116,19 @@ internal static unsafe class SelectValues
         NativeVariant copy = default;
         owned.TransferTo(&copy);
         return copy;
+    }
+
+    private static void ClearViaOleAut(ref NativeVariant v)
+    {
+        NativeVariant local = v;
+        v = default;
+        NativeVariant empty = default;
+        var targetRef = new NativeVariant
+        {
+            Vt = (ushort)(VarType.ByRef | VarType.Variant),
+            Pointer = (nint)(&local),
+        };
+        _ = ByRefVariants.TryWriteBack(&targetRef, &empty, lcid: 0, coerce: false, out _);
     }
 
     /// <summary>IUnknown::AddRef through the COM interface's own vtable (I-02 / D-VALUE-1 / K-VALUE, BUG-CRB-015).</summary>

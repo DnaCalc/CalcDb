@@ -2588,7 +2588,10 @@ public sealed class BoundSelect : IDisposable
             try
             {
                 var binder = new Binder(dummyBound, dummySyntax, database) { _scope = scope };
-                return binder.StaticTypeOf(exprRoot, null).FieldType;
+                StaticTypeResult st = binder.StaticTypeOf(exprRoot, null);
+                // Only commit a static DAO Field.Type when InnerMatchesDao is true so mixed-arm IIf/Switch/Choose,
+                // CVar, and nested DLookup expressions evaluate per row without false-positive static rejections.
+                return st.InnerMatchesDao ? st.FieldType : null;
             }
             finally
             {
@@ -7333,11 +7336,7 @@ public sealed class BoundSelect : IDisposable
                     failure = SqlFailure.Of(exprErr, SqlPhase.Bind, exprText, 0, exprText.Length) with { FromDomainFunction = true };
                     return false;
                 }
-                if (exprProgram!.BareField is { Column: { } bareCol })
-                {
-                    exprFieldType = EffectiveType(bareCol);
-                }
-                else
+                if (exprProgram!.BareField is null)
                 {
                     exprFieldType = Binder.InferDomainExpressionFieldType(exprRoot, scope, sources, subqueries, database, effectiveHostContext);
                 }
