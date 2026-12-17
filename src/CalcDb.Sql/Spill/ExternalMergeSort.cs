@@ -651,7 +651,8 @@ public sealed class ExternalMergeSort : IDisposable
                 dirLeases: [],
                 _cancellation,
                 out SortMergeCursor? mergeReader,
-                out failure))
+                out failure,
+                retireRunsOnDispose: false))
         {
             return false;
         }
@@ -659,38 +660,29 @@ public sealed class ExternalMergeSort : IDisposable
         uint outRunId = _nextRunId++;
         TempFileOwner outFile = _tempStore.RegisterFile($"sort-merge-{outRunId}");
         var outManifest = new TempRunManifest(outRunId, outFile, TempRunKind.SortRun, _executionIncarnation, _keyDescriptorId, _schemaVersion);
-        if (!_budget.TryReserve(BudgetAccount.ResidentDirectories, RunDirectoryEntryBytes, out BudgetLease outDirLease))
-        {
-            mergeReader!.DetachRunsWithoutRetiring();
-            mergeReader.Dispose();
-            outManifest.Abandon(_tempStore);
-            failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.RunDirectoryBudget", "peak old+new run directory budget exhausted during merge");
-            return false;
-        }
-        if (!_budget.TryReserve(BudgetAccount.TempRecords, OutputMergeStagingBytes, out BudgetLease outStageLease))
-        {
-            mergeReader!.DetachRunsWithoutRetiring();
-            mergeReader.Dispose();
-            outManifest.Abandon(_tempStore);
-            _budget.Release(ref outDirLease);
-            failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.MergeStagingBudget", "merge output staging budget exhausted");
-            return false;
-        }
-        if (!_tempStore.TryCreateFile(outFile, out failure))
-        {
-            mergeReader!.DetachRunsWithoutRetiring();
-            mergeReader.Dispose();
-            outManifest.Abandon(_tempStore);
-            _budget.Release(ref outStageLease);
-            _budget.Release(ref outDirLease);
-            return false;
-        }
-
+        BudgetLease outDirLease = default;
+        BudgetLease outStageLease = default;
         var payloadBuffer = new List<byte>(1024);
         var combined = new NativeVariant[_keyCount + _payloadCount];
         ulong writtenCount = 0;
+        bool mergeReadOk = false;
         try
         {
+            if (!_budget.TryReserve(BudgetAccount.ResidentDirectories, RunDirectoryEntryBytes, out outDirLease))
+            {
+                failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.RunDirectoryBudget", "peak old+new run directory budget exhausted during merge");
+                return false;
+            }
+            if (!_budget.TryReserve(BudgetAccount.TempRecords, OutputMergeStagingBytes, out outStageLease))
+            {
+                failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.MergeStagingBudget", "merge output staging budget exhausted");
+                return false;
+            }
+            if (!_tempStore.TryCreateFile(outFile, out failure))
+            {
+                return false;
+            }
+
             while (mergeReader!.TryNext(out SortSpillRecord rec, out failure))
             {
                 using (rec)
@@ -709,10 +701,6 @@ public sealed class ExternalMergeSort : IDisposable
                             _codecContext,
                             _cancellation))
                     {
-                        outManifest.Abandon(_tempStore);
-                        _budget.Release(ref outStageLease);
-                        _budget.Release(ref outDirLease);
-                        mergeReader.DetachRunsWithoutRetiring();
                         return false;
                     }
                     long recBytes = payloadBuffer.Count - recStart;
@@ -725,18 +713,19 @@ public sealed class ExternalMergeSort : IDisposable
             }
             if (failure is not null)
             {
-                outManifest.Abandon(_tempStore);
-                _budget.Release(ref outStageLease);
-                _budget.Release(ref outDirLease);
-                mergeReader.DetachRunsWithoutRetiring();
                 return false;
             }
-            // Detach before Dispose so input runs are retired ONLY AFTER outManifest publishes.
-            mergeReader.DetachRunsWithoutRetiring();
+            mergeReadOk = true;
         }
         finally
         {
             mergeReader?.Dispose();
+            if (!mergeReadOk)
+            {
+                outManifest.Abandon(_tempStore);
+                _budget.Release(ref outStageLease);
+                _budget.Release(ref outDirLease);
+            }
         }
 
         byte[] payloadBytes = [.. payloadBuffer];
@@ -985,7 +974,8 @@ public sealed class SortMergeCursor : IDisposable
         List<SortSpillRecord>? inMemory,
         List<TempRunManifest> runs,
         List<BudgetLease> dirLeases,
-        RunCursor[]? initializedCursors = null)
+        RunCursor[]? initializedCursors = null,
+        bool retireRunsOnDispose = true)
     {
         _comparer = comparer;
         _tieSign = tieSign;
@@ -998,6 +988,7 @@ public sealed class SortMergeCursor : IDisposable
         _runs = [.. runs];
         _dirLeases = [.. dirLeases];
         _runCursors = initializedCursors ?? [];
+        _retireRunsOnDispose = retireRunsOnDispose;
         for (int i = 0; i < _runCursors.Length; i++)
         {
             if (_runCursors[i].HasCurrent)
@@ -1026,7 +1017,8 @@ public sealed class SortMergeCursor : IDisposable
         List<BudgetLease> dirLeases,
         CancellationToken cancellation,
         out SortMergeCursor? cursor,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        bool retireRunsOnDispose = true)
     {
         cursor = null;
         failure = null;
@@ -1073,7 +1065,8 @@ public sealed class SortMergeCursor : IDisposable
                 inMemory: null,
                 runs,
                 dirLeases,
-                runCursors);
+                runCursors,
+                retireRunsOnDispose);
             if (!result.BuildHeap(out failure))
             {
                 result.DetachRunsWithoutRetiring();

@@ -652,18 +652,31 @@ public sealed class TempRunManifest
 /// </summary>
 public sealed class TempCodecContext
 {
+    public const int DefaultMaxRecordFrameBytes = 16 * 1024 * 1024;
+    public const int DefaultMaxChunkBytes = 64 * 1024 * 1024;
     private readonly Dictionary<ulong, TempFileOwner> _chunkFiles = [];
 
     public TempCodecContext(
         ISqlTempStore? tempStore = null,
         TempOwnerTable? ownerTable = null,
         int chunkThresholdBytes = int.MaxValue,
-        int maxRecordFrameBytes = 16 * 1024 * 1024)
+        int maxRecordFrameBytes = DefaultMaxRecordFrameBytes,
+        int? maxChunkBytes = null)
     {
+        if (maxRecordFrameBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxRecordFrameBytes), "MaxRecordFrameBytes must be positive.");
+        }
+        int resolvedMaxChunkBytes = maxChunkBytes ?? Math.Max(DefaultMaxChunkBytes, maxRecordFrameBytes);
+        if (resolvedMaxChunkBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxChunkBytes), "MaxChunkBytes must be positive.");
+        }
         TempStore = tempStore;
         OwnerTable = ownerTable;
         ChunkThresholdBytes = chunkThresholdBytes;
         MaxRecordFrameBytes = maxRecordFrameBytes;
+        MaxChunkBytes = resolvedMaxChunkBytes;
     }
 
     public ISqlTempStore? TempStore { get; }
@@ -673,6 +686,8 @@ public sealed class TempCodecContext
     public int ChunkThresholdBytes { get; }
 
     public int MaxRecordFrameBytes { get; }
+
+    public int MaxChunkBytes { get; }
 
     public TempFileOwner? ChunkFileOwner { get; private set; }
 
@@ -690,6 +705,14 @@ public sealed class TempCodecContext
         if (TempStore is null)
         {
             failure = SqlFailure.ResourceExceeded(SqlPhase.Open, "Resource.NoTempStoreForChunk", "chunked large-value spill requires an ISqlTempStore");
+            return false;
+        }
+        if (payload.Length > MaxChunkBytes)
+        {
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempChunkTooLarge",
+                $"chunk payload length {payload.Length} exceeds limit {MaxChunkBytes}");
             return false;
         }
         if (ChunkFileOwner is null)
@@ -739,12 +762,12 @@ public sealed class TempCodecContext
             failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.ChunkOffsetOverflow", "chunk extent offset + length overflows");
             return false;
         }
-        if (end > owner.ReadableExtent || extent.ByteLength > (uint)MaxRecordFrameBytes)
+        if (extent.ByteLength > (uint)MaxChunkBytes || end > owner.ReadableExtent)
         {
             failure = SqlFailure.TempWork(
                 SqlPhase.Open,
                 "TempWork.ChunkOutOfBounds",
-                $"chunk extent [{extent.Offset}, {end}) exceeds readable extent {owner.ReadableExtent} or frame bound");
+                $"chunk extent [{extent.Offset}, {end}) exceeds readable extent {owner.ReadableExtent} or chunk bound {MaxChunkBytes}");
             return false;
         }
         byte[] buffer = new byte[extent.ByteLength];
@@ -767,19 +790,20 @@ public sealed class TempCodecContext
 
     public void RegisterExistingChunkFile(TempFileOwner owner)
     {
-        _chunkFiles[owner.Incarnation] = owner;
+        ArgumentNullException.ThrowIfNull(owner);
+        if (_chunkFiles.TryAdd(owner.Incarnation, owner))
+        {
+            owner.AddRunReference();
+        }
     }
 
     public void ReleaseChunkFiles()
     {
-        if (TempStore is not null)
+        foreach (TempFileOwner owner in _chunkFiles.Values)
         {
-            foreach (TempFileOwner owner in _chunkFiles.Values)
+            if (owner.ReleaseRunReference() == 0 && TempStore is not null)
             {
-                if (owner.ReleaseRunReference() == 0)
-                {
-                    _ = TempStore.TryCloseAndDelete(owner, out _);
-                }
+                _ = TempStore.TryCloseAndDelete(owner, out _);
             }
         }
         _chunkFiles.Clear();

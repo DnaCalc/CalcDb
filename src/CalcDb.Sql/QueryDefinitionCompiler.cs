@@ -299,10 +299,24 @@ public static class QueryDefinitionCompiler
             // r-q39-querydef-bytes/select-where-order-accdb/mdb: DESC stores Name1 = "d", ASC stores Name1 = null.
             b.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
         }
+        if (select.Predicate == SelectPredicate.Distinct && select.Top is not null)
+        {
+            return Open("NotModelled.QueryDefPredicateWithTop", "CreateQueryDef combining DISTINCT with TOP (only DISTINCTROW TOP n is recorded in r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb)");
+        }
+        if (select.Predicate == SelectPredicate.DistinctRow && select.Top is { Percent: true })
+        {
+            return Open("NotModelled.QueryDefPredicateWithTop", "CreateQueryDef combining DISTINCTROW with TOP ... PERCENT (only non-PERCENT DISTINCTROW TOP n is recorded in r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb)");
+        }
         if (select.Predicate == SelectPredicate.Distinct)
         {
             // r-cat-1/querydefs QDistinct (`SELECT DISTINCT A FROM T;`): Options(0x03, Flag=2) last.
             b.Add(QueryAttributes.Options, flag: OptionDistinct);
+        }
+        else if (select.Predicate == SelectPredicate.DistinctRow && select.Top is { } distinctRowTop)
+        {
+            // r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb (r-q73-q3.a1 QGroupTop):
+            // `SELECT DISTINCTROW TOP 5 ...`: single Options(0x03, Flag=0x0018, Name1=count) last.
+            b.Add(QueryAttributes.Options, flag: (short)(OptionDistinctRow | OptionTop), name1: distinctRowTop.Text);
         }
         else if (select.Predicate == SelectPredicate.DistinctRow)
         {
@@ -347,9 +361,9 @@ public static class QueryDefinitionCompiler
         switch (node)
         {
             case NamedSource named:
-                if (!string.IsNullOrEmpty(named.ExternalConnect))
+                if (named.ExternalConnect is not null)
                 {
-                    return Open("NotModelled.QueryDefSource", "CreateQueryDef with external connect string on FROM source");
+                    return Open("NotModelled.QueryDefExternalSource", "CreateQueryDef with external connect string on FROM source");
                 }
                 if (ValidatePlainIdentifier(named.Name, "FROM source") is { } nameRefusal)
                 {
@@ -827,6 +841,8 @@ public static class QueryDefinitionCompiler
         }
         switch (select.From[0])
         {
+            case NamedSource { ExternalConnect: not null }:
+                return Open("NotModelled.QueryDefExternalSource", "CreateQueryDef with external connect string on FROM source");
             case NamedSource { Alias: null } named:
                 if (ValidatePlainIdentifier(named.Name, "FROM source") is { } nameRefusal)
                 {

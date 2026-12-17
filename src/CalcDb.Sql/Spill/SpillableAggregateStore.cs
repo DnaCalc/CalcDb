@@ -118,6 +118,17 @@ public static class AggregateStateCodec
             return false;
         }
 
+        int maxFrame = context?.MaxRecordFrameBytes ?? TempCodecContext.DefaultMaxRecordFrameBytes;
+        ulong minTotalBytes = (ulong)EnvelopeHeaderBytes + ((ulong)aggCount * FixedAccumulatorBytes) + TempRecordCodec.HeaderBytes;
+        if (minTotalBytes > (ulong)maxFrame)
+        {
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempRecordFrameTooLarge",
+                $"encoded aggregate state minimum length {minTotalBytes} exceeds limit {maxFrame}");
+            return false;
+        }
+
         int startPos = destination.Count;
         Span<byte> env = AppendSpan(destination, EnvelopeHeaderBytes);
         env.Clear();
@@ -169,6 +180,15 @@ public static class AggregateStateCodec
         }
 
         uint totalBytes = checked((uint)(destination.Count - startPos));
+        if (totalBytes > (uint)maxFrame)
+        {
+            CollectionsMarshal.SetCount(destination, startPos);
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempRecordFrameTooLarge",
+                $"encoded aggregate state length {totalBytes} exceeds limit {maxFrame}");
+            return false;
+        }
         BinaryPrimitives.WriteUInt32LittleEndian(CollectionsMarshal.AsSpan(destination)[startPos..], totalBytes);
         return true;
     }
@@ -1085,10 +1105,25 @@ public sealed class SpillableAggregateStore : IDisposable
     public bool TryDrainInKeyOrder(Func<AggregateGroupState, SqlFailure?> onGroup, out SqlFailure? failure)
     {
         failure = null;
+        if (_disposed)
+        {
+            failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.AggregateStoreDisposed", "aggregate store has been disposed");
+            return false;
+        }
+        if (_cancellation.IsCancellationRequested)
+        {
+            failure = SettleOnCancel();
+            return false;
+        }
         if (_runs.Count == 0)
         {
             for (int i = 0; i < _residentSorted.Count; i++)
             {
+                if (_cancellation.IsCancellationRequested)
+                {
+                    failure = SettleOnCancel();
+                    return false;
+                }
                 AggregateGroupState s = _residentSorted[i].State;
                 BudgetLease l = _residentSorted[i].Lease;
                 _budget.Release(ref l);
@@ -1120,6 +1155,11 @@ public sealed class SpillableAggregateStore : IDisposable
 
         while (_runs.Count > ComputeAggregateMergeFanIn(needsOutputRun: false))
         {
+            if (_cancellation.IsCancellationRequested)
+            {
+                failure = SettleOnCancel();
+                return false;
+            }
             if (!TryCompactRuns(out failure))
             {
                 return false;

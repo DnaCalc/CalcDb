@@ -558,7 +558,14 @@ internal enum SubqueryKind : byte
 }
 
 /// <summary>One outer correlated value evaluated in the immediate enclosing query and supplied to a subquery via <see cref="BoundSelect.OuterSlot0"/>.</summary>
-internal sealed record OuterBinding(BoundExpression Expression, VarType Declared, StaticType Type, bool IsExtendedDateTime);
+internal sealed record OuterBinding(
+    BoundExpression Expression,
+    VarType Declared,
+    StaticType Type,
+    bool IsExtendedDateTime,
+    bool IsGuid = false,
+    bool AllowBareBinary = false,
+    bool AllowBareGuid = false);
 
 /// <summary>A bound embedded SQL subquery owned by its enclosing <see cref="BoundSelect"/>.</summary>
 internal sealed class BoundSubquery(
@@ -2013,7 +2020,9 @@ public sealed class BoundSelect : IDisposable
     /// </summary>
     internal sealed class OuterScopeChain(ExpressionSchema outerScope, ExpressionContext context, List<OuterBinding> bindings, ExpressionHostContext? hostContext = null)
     {
-        private readonly Dictionary<string, (int Slot, VarType Declared, StaticType Type, bool IsExtendedDateTime)> _cache =
+        private readonly Dictionary<string, (int Slot, VarType Declared, StaticType Type, bool IsExtendedDateTime, bool IsGuid, bool AllowBareBinary, bool AllowBareGuid)> _cache =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ExpressionFailure> _failures =
             new(StringComparer.OrdinalIgnoreCase);
 
         public bool CanResolve(string name) => outerScope switch
@@ -2030,24 +2039,41 @@ public sealed class BoundSelect : IDisposable
             _ => false,
         };
 
-        public (VarType Declared, bool IsExtendedDateTime) SlotMetadata(int slot)
+        public (VarType Declared, bool IsExtendedDateTime, bool IsGuid, bool AllowBareBinary, bool AllowBareGuid) SlotMetadata(int slot)
         {
             OuterBinding b = bindings[slot - OuterSlot0];
-            return (b.Declared, b.IsExtendedDateTime);
+            return (b.Declared, b.IsExtendedDateTime, b.IsGuid, b.AllowBareBinary, b.AllowBareGuid);
         }
 
         internal OuterBinding Binding(int slot) => bindings[slot - OuterSlot0];
 
-        public SlotBinding? TryResolve(SyntaxNode node, out bool ambiguous)
+        internal bool TryGetFailure(string name, out ExpressionFailure? failure) =>
+            _failures.TryGetValue(name, out failure);
+
+        public SlotBinding? TryResolve(SyntaxNode node, out bool ambiguous, out ExpressionFailure? failure)
         {
             ambiguous = false;
+            failure = null;
             if (node.Kind != SyntaxKind.Name || node.Text is not { } name)
             {
                 return null;
             }
             if (_cache.TryGetValue(name, out var cached))
             {
-                return new SlotBinding(cached.Slot, cached.Declared, cached.Type, OperandOrigin.Field, cached.IsExtendedDateTime);
+                return new SlotBinding(
+                    cached.Slot,
+                    cached.Declared,
+                    cached.Type,
+                    OperandOrigin.Field,
+                    cached.IsExtendedDateTime,
+                    IsGuid: cached.IsGuid,
+                    AllowBareBinary: cached.AllowBareBinary,
+                    AllowBareGuid: cached.AllowBareGuid);
+            }
+            if (_failures.TryGetValue(name, out ExpressionFailure? cachedFailure))
+            {
+                failure = cachedFailure;
+                return null;
             }
             if (IsAmbiguous(name))
             {
@@ -2064,32 +2090,53 @@ public sealed class BoundSelect : IDisposable
                 context,
                 hostContext,
                 out ExpressionFailure? err,
-                allowBareBinary: true);
+                allowBareBinary: true,
+                allowBareGuid: true);
             if (expr is null || err is not null)
             {
                 expr?.Dispose();
+                ExpressionFailure resolvedFailure = err
+                    ?? ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.OuterColumn", $"outer correlated reference '{name}' could not be bound");
+                _failures[name] = resolvedFailure;
+                failure = resolvedFailure;
                 return null;
             }
             VarType declared = VarType.Variant;
             bool isExtDt = false;
+            bool isGuid = false;
+            bool allowBareBinary = false;
+            bool allowBareGuid = false;
             if (expr.BareField is { } bf)
             {
-                declared = DeclaredVarTypeOfColumn(bf.Column);
+                byte eff = EffectiveType(bf.Column);
+                bool isBinary = eff is NativeTypes.Binary or NativeTypes.Ole && bf.Column.CalculatedResultType is null;
+                declared = isBinary ? (VarType.Array | VarType.UI1) : DeclaredVarTypeOfColumn(bf.Column);
                 isExtDt = bf.Column.TypeCode == NativeTypes.ExtendedDateTime;
+                isGuid = bf.Column.TypeCode == NativeTypes.Guid && bf.Column.CalculatedResultType is null;
+                allowBareBinary = isBinary;
+                allowBareGuid = isGuid;
             }
             else if (expr.BareSlot is int outerSlot)
             {
-                (declared, isExtDt) = outerScope switch
+                (declared, isExtDt, isGuid, allowBareBinary, allowBareGuid) = outerScope switch
                 {
                     SourceScope ss => ss.SlotMetadata(outerSlot),
                     GroupScope gs => gs.SlotMetadata(outerSlot),
-                    _ => (VarType.Variant, false),
+                    _ => (VarType.Variant, false, false, false, false),
                 };
             }
             int slot = OuterSlot0 + bindings.Count;
-            bindings.Add(new OuterBinding(expr, declared, expr.Type, isExtDt));
-            _cache[name] = (slot, declared, expr.Type, isExtDt);
-            return new SlotBinding(slot, declared, expr.Type, OperandOrigin.Field, isExtDt);
+            bindings.Add(new OuterBinding(expr, declared, expr.Type, isExtDt, isGuid, allowBareBinary, allowBareGuid));
+            _cache[name] = (slot, declared, expr.Type, isExtDt, isGuid, allowBareBinary, allowBareGuid);
+            return new SlotBinding(
+                slot,
+                declared,
+                expr.Type,
+                OperandOrigin.Field,
+                isExtDt,
+                IsGuid: isGuid,
+                AllowBareBinary: allowBareBinary,
+                AllowBareGuid: allowBareGuid);
         }
     }
 
@@ -2139,32 +2186,33 @@ public sealed class BoundSelect : IDisposable
             return outerChain is not null && outerChain.IsAmbiguous(name);
         }
 
-        internal (VarType Declared, bool IsExtendedDateTime) SlotMetadata(int slot)
+        internal (VarType Declared, bool IsExtendedDateTime, bool IsGuid, bool AllowBareBinary, bool AllowBareGuid) SlotMetadata(int slot)
         {
             if (slot >= ParameterSlot0)
             {
                 QueryParameter p = parameters[slot - ParameterSlot0];
-                return (p.Declaring, p.DaoType is 20 or 26);
+                bool isGuidParam = p.DaoType == 15;
+                return (p.Declaring, p.DaoType is 20 or 26, isGuidParam, p.DaoType is 9 or 11, isGuidParam);
             }
             if (slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
                 (int srcIdx, int colIdx) = DecodeDerivedSlot(slot);
                 ResultColumn col = sources[srcIdx].Subquery!.Columns[colIdx];
                 bool isBool = col.FieldType == 1 || col.Program.Type == StaticType.Boolean;
-                return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), col.FieldType == 26);
+                return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), col.FieldType == 26, col.FieldType == 15, false, false);
             }
             if (slot >= ComplexSlot0 && slot < ParameterSlot0 && complexExpansions is not null)
             {
                 ColumnDescriptor vc = complexExpansions[slot - ComplexSlot0].ValueColumn;
                 int? ft = ColumnFacts.DaoType(vc);
                 bool isBool = ft == 1;
-                return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), ft == 26);
+                return (isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), ft == 26, ft == 15, false, false);
             }
             if (slot >= OuterSlot0 && outerChain is not null)
             {
                 return outerChain.SlotMetadata(slot);
             }
-            return (VarType.Variant, false);
+            return (VarType.Variant, false, false, false, false);
         }
 
         public override SubqueryBinding? BindSubquery(SyntaxNode node, OperandContract leftContract, out ExpressionFailure? failure)
@@ -2223,11 +2271,11 @@ public sealed class BoundSelect : IDisposable
             }
             if (outerChain is not null)
             {
-                if (outerChain.TryResolve(node, out bool outerAmbiguous) is { } outerSlot)
+                if (outerChain.TryResolve(node, out bool outerAmbiguous, out ExpressionFailure? outerFailure) is { } outerSlot)
                 {
                     return outerSlot;
                 }
-                if (outerAmbiguous)
+                if (outerAmbiguous || outerFailure is not null)
                 {
                     return null;
                 }
@@ -2386,10 +2434,18 @@ public sealed class BoundSelect : IDisposable
                 failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.AliasReference", $"'{name}' names a result alias: alias precedence is R-SQL-1/3's question (II-11 §2)");
                 return null;
             }
-            if (outerChain is not null && outerChain.IsAmbiguous(name))
+            if (outerChain is not null)
             {
-                failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3079, $"The specified field '{name}' could refer to more than one table listed in the FROM clause of your SQL statement.") with { Subject = name };
-                return null;
+                if (outerChain.IsAmbiguous(name))
+                {
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3079, $"The specified field '{name}' could refer to more than one table listed in the FROM clause of your SQL statement.") with { Subject = name };
+                    return null;
+                }
+                if (outerChain.TryGetFailure(name, out ExpressionFailure? outerFailure))
+                {
+                    failure = outerFailure;
+                    return null;
+                }
             }
             // A name no source resolves is substituted as a parameter before it is resolved.
             return null;
@@ -2449,16 +2505,18 @@ public sealed class BoundSelect : IDisposable
             && input.OuterChain is not null
             && input.OuterChain.IsAmbiguous(name);
 
-        internal (VarType Declared, bool IsExtendedDateTime) SlotMetadata(int slot)
+        internal (VarType Declared, bool IsExtendedDateTime, bool IsGuid, bool AllowBareBinary, bool AllowBareGuid) SlotMetadata(int slot)
         {
             if (slot < keys.Count)
             {
-                return (keyTypes[slot].Declared, IsExtendedDateTimeKey(slot));
+                bool isGuid = IsGuidKey(slot);
+                return (keyTypes[slot].Declared, IsExtendedDateTimeKey(slot), isGuid, false, isGuid);
             }
             if (slot < OuterSlot0)
             {
                 AggregateSpec agg = aggregates[slot - keys.Count];
-                return (agg.Result, agg.FieldType == 26);
+                bool isGuidAgg = agg.FieldType == 15;
+                return (agg.Result, agg.FieldType == 26, isGuidAgg, false, isGuidAgg);
             }
             return input.SlotMetadata(slot);
         }
