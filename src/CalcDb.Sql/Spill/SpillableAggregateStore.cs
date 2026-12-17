@@ -1537,12 +1537,15 @@ public sealed class SpillableAggregateStore : IDisposable
                     return false;
                 }
                 grewLease = true;
-                readBuf = new byte[(int)totalBytes];
-                _frameBuffer.AsSpan(0, AggregateStateCodec.EnvelopeHeaderBytes).CopyTo(readBuf);
             }
 
             try
             {
+                if (grewLease)
+                {
+                    readBuf = new byte[(int)totalBytes];
+                    _frameBuffer.AsSpan(0, AggregateStateCodec.EnvelopeHeaderBytes).CopyTo(readBuf);
+                }
                 int rest = (int)totalBytes - AggregateStateCodec.EnvelopeHeaderBytes;
                 if (rest > 0 && !TempStoreIo.TryReadExact(
                         _store,

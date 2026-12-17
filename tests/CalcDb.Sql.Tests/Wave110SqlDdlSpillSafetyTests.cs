@@ -157,6 +157,37 @@ public sealed unsafe class Wave110SqlDdlSpillSafetyTests
         Assert.False(exprOverflow.Succeeded);
         Assert.Equal(6, exprOverflow.Failure?.Number);
 
+        // Verify grouped, derived-table, and UNION source projections also detect BigInt columns (Gate 4 finding 1).
+        ActionOutcome groupedOverflow = ActionExecutor.Execute(
+            "INSERT INTO Dst (ID, B) SELECT 3, CDbl(B) * 2.0 FROM Src GROUP BY B",
+            db,
+            options: DbFailOnError);
+        Assert.False(groupedOverflow.Succeeded);
+        Assert.Equal(6, groupedOverflow.Failure?.Number);
+
+        ActionOutcome derivedOverflow = ActionExecutor.Execute(
+            "INSERT INTO Dst (ID, B) SELECT 4, CDbl(x) * 2.0 FROM (SELECT B AS x FROM Src WHERE ID = 1) AS Sub",
+            db,
+            options: DbFailOnError);
+        Assert.False(derivedOverflow.Succeeded);
+        Assert.Equal(6, derivedOverflow.Failure?.Number);
+
+        ActionOutcome aggOverflow = ActionExecutor.Execute(
+            "INSERT INTO Dst (ID, B) SELECT 5, Max(CDbl(B) * 2.0) FROM Src",
+            db,
+            options: DbFailOnError);
+        Assert.False(aggOverflow.Succeeded);
+        Assert.Equal(6, aggOverflow.Failure?.Number);
+
+        using BoundSelect? unionBound = BoundSelect.Prepare(
+            "SELECT 6 AS K, CDbl(B) * 2.0 AS V FROM Src WHERE ID = 1 UNION ALL SELECT 7 AS K, CDbl(1E19) AS V FROM Src WHERE ID = 1",
+            db,
+            out SqlFailure? unionFail);
+        Assert.Null(unionFail);
+        Assert.NotNull(unionBound);
+        Assert.False(ActionExecutor.ColumnUsesBigInt(unionBound!, 0));
+        Assert.True(ActionExecutor.ColumnUsesBigInt(unionBound!, 1));
+
         // Verify parity with ExecuteUpdate on the same expression.
         Assert.True(ActionExecutor.Execute("INSERT INTO Dst (ID, B) VALUES (2, 0)", db, options: DbFailOnError).Succeeded);
         ActionOutcome updOverflow = ActionExecutor.Execute(
@@ -466,6 +497,21 @@ public sealed unsafe class Wave110SqlDdlSpillSafetyTests
             Assert.Equal(SourceParticipantOutcome.FailedWithKnownEffect, receipt.LinkedParticipants[0].Outcome);
             Assert.Contains("AlreadyCommittedParticipantCannotBeRolledBack", receipt.LinkedParticipants[0].SettlementNote!, StringComparison.Ordinal);
         }
+
+        // 5. Confirmed rollback followed by SettleCommit must NOT report AllCommitted (Gate 4 finding 3).
+        using (SourceBinding binding = CreateTransactionalOdbcBinding())
+        {
+            var ledger = new MultiParticipantOutcomeLedger();
+            ledger.EnlistParticipant("p1", binding, sessionKey);
+            Assert.True(ledger.TryBeginTransaction(out _));
+            ledger.MarkSubmitted("p1", acceptedOperationId: 501, provisionalRowsAffected: 1);
+
+            MultiParticipantLedgerReceipt rb = ledger.RollbackAll(_ => true);
+            Assert.Equal(MultiParticipantCommitOutcome.AllRolledBack, rb.OverallOutcome);
+
+            MultiParticipantLedgerReceipt laterCommit = ledger.SettleCommit(simulatedLocalDisposition: LocalParticipantDisposition.Committed);
+            Assert.Equal(MultiParticipantCommitOutcome.PartialOrMixedOutcome, laterCommit.OverallOutcome);
+        }
     }
 
     // =================================================================================================================
@@ -754,4 +800,5 @@ public sealed unsafe class Wave110SqlDdlSpillSafetyTests
         public IndexNavigator? OpenIndex(TableDefinition table, PhysicalIndex index, out string? failure) => inner.OpenIndex(table, index, out failure);
         public ExpressionContext Context => inner.Context;
     }
+
 }

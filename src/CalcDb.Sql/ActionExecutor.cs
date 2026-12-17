@@ -905,7 +905,7 @@ public static unsafe class ActionExecutor
                 bool[] sourceHasBigInt = new bool[plan.InsertColumns.Count];
                 for (int c = 0; c < sourceHasBigInt.Length && c < plan.SourceSelect.ColumnList.Count; c++)
                 {
-                    sourceHasBigInt[c] = plan.SourceSelect.ColumnList[c].Program.Fields.Any(static f => f.Column.TypeCode == NativeTypes.BigInt);
+                    sourceHasBigInt[c] = ColumnUsesBigInt(plan.SourceSelect, c);
                 }
                 var converted = new NativeVariant[plan.InsertColumns.Count];
                 try
@@ -2902,5 +2902,74 @@ public static unsafe class ActionExecutor
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             _inner.EvaluateDomain(function, args, site, out result, out failure);
+    }
+
+    internal static bool ColumnUsesBigInt(BoundSelect select, int colIndex)
+    {
+        if (colIndex < 0)
+        {
+            return false;
+        }
+        if (select.IsUnion)
+        {
+            return select.Arms!.Any(arm => ColumnUsesBigInt(arm, colIndex));
+        }
+        if (colIndex >= select.ColumnList.Count)
+        {
+            return false;
+        }
+        return ExpressionUsesBigInt(select, select.ColumnList[colIndex].Program);
+    }
+
+    private static bool ExpressionUsesBigInt(BoundSelect select, BoundExpression expr)
+    {
+        if (expr.Fields.Any(static f => f.Column.TypeCode == NativeTypes.BigInt))
+        {
+            return true;
+        }
+        if (!expr.UsesSlots)
+        {
+            return false;
+        }
+        if (select.Grouped)
+        {
+            for (int k = 0; k < select.Keys.Count; k++)
+            {
+                if (expr.UsesSlotInRange(k, k + 1) && ExpressionUsesBigInt(select, select.Keys[k]))
+                {
+                    return true;
+                }
+            }
+            for (int a = 0; a < select.Aggregates.Count; a++)
+            {
+                int slot = select.Keys.Count + a;
+                if (expr.UsesSlotInRange(slot, slot + 1)
+                    && select.Aggregates[a].Argument is { } arg
+                    && ExpressionUsesBigInt(select, arg))
+                {
+                    return true;
+                }
+            }
+        }
+        for (int s = 0; s < select.Sources.Count; s++)
+        {
+            if (select.Sources[s].Subquery is not { } sub || sub.ColumnList.Count == 0)
+            {
+                continue;
+            }
+            int baseSlot = BoundSelect.EncodeDerivedSlot(s, 0);
+            if (!expr.UsesSlotInRange(baseSlot, baseSlot + sub.ColumnList.Count))
+            {
+                continue;
+            }
+            for (int c = 0; c < sub.ColumnList.Count; c++)
+            {
+                if (expr.UsesSlotInRange(baseSlot + c, baseSlot + c + 1) && ColumnUsesBigInt(sub, c))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

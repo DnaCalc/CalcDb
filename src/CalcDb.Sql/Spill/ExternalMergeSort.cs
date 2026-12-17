@@ -1520,12 +1520,15 @@ public sealed class SortMergeCursor : IDisposable
                     return false;
                 }
                 grewLease = true;
-                readBuf = new byte[(int)totalLength];
-                _frameBuffer.AsSpan(0, TempRecordCodec.HeaderBytes).CopyTo(readBuf);
             }
 
             try
             {
+                if (grewLease)
+                {
+                    readBuf = new byte[(int)totalLength];
+                    _frameBuffer.AsSpan(0, TempRecordCodec.HeaderBytes).CopyTo(readBuf);
+                }
                 int bodyBytes = (int)totalLength - TempRecordCodec.HeaderBytes;
                 if (bodyBytes > 0 && !TempStoreIo.TryReadExact(
                         _store,

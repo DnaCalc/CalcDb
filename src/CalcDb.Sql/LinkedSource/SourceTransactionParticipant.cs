@@ -294,6 +294,7 @@ public sealed class MultiParticipantOutcomeLedger
         entry.FailureDetail = failureDetail;
         entry.ObservedRowsAffected = observedRowsAffected;
         entry.Outcome = SourceParticipantOutcome.FailedWithKnownEffect;
+        entry.RolledBackConfirmed = false;
         entry.SettlementNote = "FailedWithKnownEffect";
     }
 
@@ -368,6 +369,7 @@ public sealed class MultiParticipantOutcomeLedger
         entry.Outcome = observedCommitted
             ? SourceParticipantOutcome.Succeeded
             : SourceParticipantOutcome.FailedWithKnownEffect;
+        entry.RolledBackConfirmed = false;
         entry.SettlementNote = observationNote;
         return true;
     }
@@ -558,7 +560,7 @@ public sealed class MultiParticipantOutcomeLedger
                 entry.Outcome = SourceParticipantOutcome.Unresolved;
                 entry.SettlementNote ??= "Disconnected or lost-reply participant commit outcome is unresolved.";
             }
-            else if (entry.Outcome != SourceParticipantOutcome.Succeeded)
+            else if (entry.Outcome != SourceParticipantOutcome.Succeeded || entry.RolledBackConfirmed)
             {
                 allLinkedSucceeded = false;
             }

@@ -997,7 +997,6 @@ public sealed class HashDrainCursor : IDisposable
                 }
                 _pending = first;
                 _hasPending = true;
-                AcquirePendingLease(in _pending);
             }
 
             while (true)
