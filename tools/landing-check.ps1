@@ -19,7 +19,7 @@
 # records docs/work/compare-baseline.tsv, pushes under the compare lock, and cleans up the child's worktree and branch
 # when nothing is lost (process log, 2026-11-22, organizer 10; task fhqk).
 param(
-    [Parameter(Mandatory)] [string] $Name,          # topic of the landing; names the logs and the snapshot
+    [string] $Name = "",                            # topic of the landing; defaults from -Branch (stripping alta/) when omitted
     [string] $Branch = "",                          # a child's branch, merged onto master
     [string[]] $Files = @(),                        # a shared-checkout child's files, repository-relative
     [switch] $InPlace,                              # check the current worktree as it is
@@ -47,6 +47,10 @@ $Tests = @($Tests | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Questions = @($Questions | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $modes = @([bool] $Branch, [bool] $Files.Count, [bool] $InPlace) | Where-Object { $_ }
 if (@($modes).Count -ne 1) { throw "give exactly one of -Branch, -Files and -InPlace" }
+if (-not $Name) {
+    if ($Branch) { $Name = ($Branch -replace '^alta/', '') -replace '[^A-Za-z0-9._-]+', '-' }
+    else { throw "give -Name (or -Branch to derive it automatically)" }
+}
 if ($Solution -ne "CalcDb.slnx" -and -not $InPlace) { throw "-Solution is for a child's -InPlace self-check; a landing builds the whole solution" }
 if ($Filter -and $Snapshot) { throw "-Filter runs part of the tests: it is for iterating, not for a landing run with -Snapshot" }
 if ($Land -and (-not $Branch -or $Filter)) { throw "-Land lands a -Branch check that ran every selected test (no -Filter)" }
@@ -59,6 +63,8 @@ if ($Finish -and -not ($Land -and $Compare)) { throw "-Finish requires -Land and
 if ($MaxParallelTests -lt 1) { throw "-MaxParallelTests must be at least 1" }
 $filterArgs = if ($Filter) { @('--filter', $Filter) } else { @() }
 $sw = [Diagnostics.Stopwatch]::StartNew()
+$activeSw = $null
+function Get-ActiveSeconds { if ($activeSw) { [int] [Math]::Round($activeSw.Elapsed.TotalSeconds) } else { [int] [Math]::Round($sw.Elapsed.TotalSeconds) } }
 function Step([string] $what) { "[{0,5:n0} s] {1}" -f $sw.Elapsed.TotalSeconds, $what }
 $failed = 0
 $phaseBuildSec = 0; $phasePublishSec = 0; $phaseTestsSec = 0; $phaseQuestionsSec = 0; $phaseCompareSec = 0
@@ -72,7 +78,7 @@ function Write-PhaseTelemetry([string] $CandidateId, [int] $FailCount, [string[]
     }
     $runMode = if ($Branch) { 'branch' } elseif ($Files.Count) { 'files' } else { 'inplace' }
     $reasonStr = if ($failureReasons.Count -gt 0) { $failureReasons -join ',' } elseif ($FailCount -gt 0) { 'failed' } else { 'ok' }
-    "$([DateTime]::UtcNow.ToString('s'))`t$Name`t$runMode`t$([bool] $Fast)`t$([bool] $Filter)`t$CandidateId`t$FailCount`t$reasonStr`t$([int] $sw.Elapsed.TotalSeconds)`t$phaseBuildSec`t$phasePublishSec`t$phaseTestsSec`t$phaseQuestionsSec`t$phaseCompareSec`t$($TestList -join ',')" | Add-Content $ledger
+    "$([DateTime]::UtcNow.ToString('s'))`t$Name`t$runMode`t$([bool] $Fast)`t$([bool] $Filter)`t$CandidateId`t$FailCount`t$reasonStr`t$(Get-ActiveSeconds)`t$phaseBuildSec`t$phasePublishSec`t$phaseTestsSec`t$phaseQuestionsSec`t$phaseCompareSec`t$($TestList -join ',')" | Add-Content $ledger
 }
 
 function Get-BranchWorktree([string] $Repo, [string] $Branch) {
@@ -422,6 +428,7 @@ function Wait-Lock([string] $path, [string] $what, [int] $PollSeconds = 15) {
 $lockPath = "$work.landing-lock"
 $repoLockPath = if (-not $InPlace) { "$repo.repo-lock" } else { $null }
 $lock = Wait-Lock $lockPath "landing check"
+$activeSw = [Diagnostics.Stopwatch]::StartNew()
 if (-not $InPlace) { $base = (git -C $repo rev-parse master).Trim() }
 try {
     if (-not $InPlace) {
@@ -760,6 +767,7 @@ try {
         if (Test-Path $out) { Remove-Item $out -Recurse -Force }
         New-Item -ItemType Directory -Force $out | Out-Null
         $env:COLUMNS = "4000"
+        $testsSw = [Diagnostics.Stopwatch]::StartNew()
         if ($Tests.Count -gt 0) {
             # Run selected test projects concurrently, bounded ($MaxParallelTests, default 3), longest first (c68k).
             # Shared-path audit across all ten test projects: none write .oracle-runs or artifacts/native, all temp
@@ -909,7 +917,7 @@ try {
                 }
             }
         }
-        $phaseTestsSec = [Math]::Max(0, [int] $sw.Elapsed.TotalSeconds - $phaseBuildSec - $phasePublishSec)
+        $phaseTestsSec = if ($Tests.Count -gt 0) { [int] [Math]::Round($testsSw.Elapsed.TotalSeconds) } else { 0 }
         $runner = Join-Path $work "src\CalcDb.Oracle.Runner\bin\Debug\net11.0\calcdb-oracle.exe"
         $worker = Join-Path $work "src\CalcDb.Oracle.Worker\bin\Debug\net11.0-windows\win-x64\CalcDb.Oracle.Worker.exe"
         if ($Questions.Count -gt 0) {
@@ -949,7 +957,7 @@ try {
     $ledger = Join-Path $env:LOCALAPPDATA "CalcDb\landing-runs.tsv"
     if (-not (Test-Path $ledger)) { New-Item -ItemType Directory -Force (Split-Path $ledger) | Out-Null; "utc`tname`tmode`tcandidate`tfailed`tseconds`tfiltered`ttests" | Set-Content $ledger }
     $mode = if ($Branch) { 'branch' } elseif ($Files.Count) { 'files' } else { 'inplace' }
-    "$([DateTime]::UtcNow.ToString('s'))`t$Name`t$mode`t$candidate`t$failed`t$([int] $sw.Elapsed.TotalSeconds)`t$([bool] $Filter)`t$($Tests -join ',')" | Add-Content $ledger
+    "$([DateTime]::UtcNow.ToString('s'))`t$Name`t$mode`t$candidate`t$failed`t$(Get-ActiveSeconds)`t$([bool] $Filter)`t$($Tests -join ',')" | Add-Content $ledger
 
     if ($Filter) { Step "done, $failed failed steps (FILTERED tests '$Filter': not a landing run)"; Write-PhaseTelemetry $candidate $failed $Tests; exit $failed }
     Step "done, $failed failed steps"
