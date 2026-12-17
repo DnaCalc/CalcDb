@@ -159,7 +159,29 @@ public static class DatabaseCompactor
         DatabaseHeader srcHeader = DatabaseHeader.Decode(srcPage0, d);
         ushort srcCodePage = BinaryPrimitives.ReadUInt16LittleEndian(decodedSrcHeader.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
         byte[] srcSidKeystream = new byte[2];
-        DatabaseHeaderEncoder.DeriveSidKeystream(decodedSrcHeader, srcSidKeystream);
+        if (srcProtection!.Kind == DatabaseProtectionKind.AccdbAgileEncrypted)
+        {
+            // ACE Agile encryption fills decoded[0x42..0x6A] with EncodingKey[0] ^ dayMask without re-masking
+            // MSysObjects.Owner or MSysACEs.SID (DatabaseProtection.ApplyAccdbAgileHeaderProtection, a68320f3ea.a1).
+            // Restore the empty-password dayMask before deriving the SID keystream.
+            byte[] sidDecoded = (byte[])decodedSrcHeader.Clone();
+            double creationDate = BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(decodedSrcHeader.AsSpan(DatabaseHeaderEncoder.CreationDateOffset)));
+            if (double.IsFinite(creationDate) && creationDate >= int.MinValue && creationDate <= int.MaxValue)
+            {
+                uint creationDay = unchecked((uint)(int)creationDate);
+                Span<byte> dayMask = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
+                for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
+                {
+                    sidDecoded[DatabaseHeaderEncoder.PasswordOffset + i] = dayMask[i & 3];
+                }
+            }
+            DatabaseHeaderEncoder.DeriveSidKeystream(sidDecoded, srcSidKeystream);
+        }
+        else
+        {
+            DatabaseHeaderEncoder.DeriveSidKeystream(decodedSrcHeader, srcSidKeystream);
+        }
 
         TextSortOrder targetSort = request.TargetSortOrder ?? srcHeader.SortOrder;
         ushort requestedCodePage = request.TargetCodePage

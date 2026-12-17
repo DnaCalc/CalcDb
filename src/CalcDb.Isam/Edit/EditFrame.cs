@@ -1824,7 +1824,12 @@ public sealed class EditFrame : IDisposable
                 _workspace.OverlayOf(editWriter.File),
                 inStatement: _workspace.InStatement,
                 inExplicitTransaction: _workspace.Depth > 0,
-                hasPriorGlobalMapActivity: _workspace.HasGlobalMapActivity(editWriter.File));
+                hasPriorGlobalMapActivity: _workspace.HasGlobalMapActivity(editWriter.File),
+                sessionReservedPages: _workspace.SessionReservedPages(editWriter.File, includeSharedRollbackExtent: _workspace.InStatement),
+                reusableExtentSession: _workspace.HasReusableExtentSession(editWriter.File),
+                allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(editWriter.File),
+                allowInteriorReserved: _workspace.InStatement,
+                allowPastExtentGap: !_workspace.IsExclusiveSession(editWriter.File));
         }
         else if (mode == EditMode.AddNew && _table.Writer is { } insertWriter)
         {
@@ -3600,7 +3605,12 @@ public sealed class EditFrame : IDisposable
                             _workspace.OverlayOf(file),
                             inStatement: _workspace.InStatement,
                             inExplicitTransaction: _workspace.Depth > 0,
-                            hasPriorGlobalMapActivity: _workspace.HasGlobalMapActivity(file));
+                            hasPriorGlobalMapActivity: _workspace.HasGlobalMapActivity(file),
+                            sessionReservedPages: _workspace.SessionReservedPages(file, includeSharedRollbackExtent: _workspace.InStatement),
+                            reusableExtentSession: _workspace.HasReusableExtentSession(file),
+                            allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(file),
+                            allowInteriorReserved: _workspace.InStatement,
+                            allowPastExtentGap: !_workspace.IsExclusiveSession(file));
                     if (childCompiled.Change is not { } childPhysical)
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, $"cascade {step.Kind} on {childCtx.Semantics.TableName} row {step.TargetRow}: {childCompiled.NotWritten}");
@@ -3822,11 +3832,10 @@ public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, Table
 {
     public UniqueAnswer Probe(IndexCheck index, ReadOnlySpan<NativeValue> key, RowId? self, TransactionCoordinator workspace)
     {
-        bool singleAscending = index.Columns.Count == 1 && index.Physical.Columns.Count == 1 && index.Physical.Columns[0].Ascending;
         var keys = new SeekKey[key.Length];
         for (int i = 0; i < key.Length; i++)
         {
-            if (KeyOf(key[i], index.Columns[i], singleAscending) is not { } k)
+            if (KeyOf(key[i], index.Columns[i]) is not { } k)
             {
                 return UniqueAnswer.NotModelled;
             }
@@ -3857,14 +3866,18 @@ public sealed class StoredUniqueProbe(PageCache cache, FormatDescriptor d, Table
 
     /// <summary>
     /// A Seek key of the candidate's value: Text up to the 255 units an entry keeps; Null is skipped by the caller.
-    /// Single-column ascending ASCII Memo values longer than 255 units compare on their 255-unit prefix
-    /// (evidence/r-q-fmt-sort/memo-prefix-accdb calls 89-206; wide characters, descending, and compound Memo keys stay open).
+    /// Memo values longer than 255 UTF-16 units compare on their 255-unit indexed prefix across ASCII, non-ASCII,
+    /// descending, and compound keys (<c>evidence/r-q-fmt-sort/memo-prefix-accdb</c> calls 89–206;
+    /// <c>evidence/r-sort-3b/memo-index-ddl</c> calls 65–69, 149–217; <c>evidence/r-sort-3b/create-memo</c> and
+    /// <c>memo-text255-key</c>); unmodelled sort orders and unencoded locale characters remain refused by
+    /// <see cref="TableCursor.Seek"/> (<see cref="IndexRefusal.SortOrderNotModelled"/> /
+    /// <see cref="IndexRefusal.KeyNotEncodable"/> -> <see cref="UniqueAnswer.NotModelled"/>).
     /// </summary>
-    private static KeyValue? KeyOf(in NativeValue v, ColumnDescriptor column, bool singleAscending) => v.Kind switch
+    private static KeyValue? KeyOf(in NativeValue v, ColumnDescriptor column) => v.Kind switch
     {
         NativeKind.Null => null,
-        NativeKind.Text when v.Text is not { Length: <= 255 } =>
-            singleAscending && column.TypeCode == NativeTypes.Memo && System.Text.Ascii.IsValid(v.Text)
+        NativeKind.Text when v.Text is { Length: > 255 } =>
+            column.TypeCode == NativeTypes.Memo || column.CalculatedResultType == NativeTypes.Memo
                 ? KeyValue.OfText(v.Text.AsMemory(0, 255))
                 : null,
         _ => EntryKeys.ValueOf(v),

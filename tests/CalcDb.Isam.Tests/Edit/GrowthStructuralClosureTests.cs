@@ -387,7 +387,7 @@ public sealed class GrowthStructuralClosureTests
         Assert.NotNull(lvalOwnedBefore);
         Assert.Contains(lvalOwnedBefore!, p => p >= 512);
 
-        using (TableCursor delCur = TableCursor.Open(db.Cache, D, grown, db.Pages, 1, out _)! )
+        using (TableCursor delCur = TableCursor.Open(db.Cache, D, grown, db.Pages, 1, out _)!)
         {
             using var delFrame = new EditFrame(db.NewContext("Big", grown), delCur, db.Workspace);
             Assert.Equal(IndexRefusal.None, delCur.SetIndex("PK_Big"));
@@ -437,7 +437,7 @@ public sealed class GrowthStructuralClosureTests
         Assert.True(UsageMaps.Pages(new PageSource(db.Cache), D, populated.OwnedMap, db.Pages, out _)!.Count > 1);
         Assert.Equal(3, populated.PhysicalIndexes.Count);
 
-        using (TableCursor delCur = TableCursor.Open(db.Cache, D, populated, db.Pages, 1, out _)! )
+        using (TableCursor delCur = TableCursor.Open(db.Cache, D, populated, db.Pages, 1, out _)!)
         {
             using var delFrame = new EditFrame(db.NewContext("Items", populated), delCur, db.Workspace);
             UpdateOutcome outcome = delFrame.DeleteEveryRow(out int deleted);
@@ -548,13 +548,14 @@ public sealed class GrowthStructuralClosureTests
     }
 
     /// <summary>
-    /// R-SORT-3 (<c>evidence/r-q-fmt-sort/memo-prefix-accdb</c> calls 89-206): a single-column unique index on an ASCII
-    /// Memo column compares only the first 255 UTF-16 units (<c>m</c> x 254 + <c>x</c>/<c>y</c> both insert; <c>m</c> x 255
-    /// + <c>y</c> collides 3022 against <c>m</c> x 255 + <c>x</c>; <c>y</c> + <c>m</c> x 255 inserts). Non-ASCII
-    /// values over 255 units stay refused as <see cref="MutationOpen.UniqueIndex"/>.
+    /// R-SORT-3 (<c>evidence/r-q-fmt-sort/memo-prefix-accdb</c> calls 89-206; <c>evidence/r-sort-3b/memo-index-ddl</c>,
+    /// <c>create-memo</c>, <c>memo-text255-key</c>): a unique index on a Memo column compares the first 255 UTF-16 units
+    /// for both ASCII (<c>m</c> x 254 + <c>x</c>/<c>y</c> both insert; <c>m</c> x 255 + <c>y</c> collides 3022 against
+    /// <c>m</c> x 255 + <c>x</c>; <c>y</c> + <c>m</c> x 255 inserts) and non-ASCII values under modelled sort orders
+    /// (<c>é</c> + <c>m</c> x 255 inserts; <c>é</c> + <c>m</c> x 254 + <c>y</c> collides 3022).
     /// </summary>
     [Fact]
-    public void Unique_Memo_index_compares_255_unit_ASCII_prefix_and_refuses_wide_over_255()
+    public void Unique_Memo_index_compares_255_unit_prefix_for_ASCII_and_non_ASCII()
     {
         using var db = new TestDb();
         db.CreateTable(
@@ -592,12 +593,15 @@ public sealed class GrowthStructuralClosureTests
 
             InsertOk(frame, table, 15, "y" + m255);
 
+            // Non-ASCII > 255 units under GeneralLegacy compares its 255-unit IndexedPrefix (r-sort-3b/create-memo, memo-text255-key).
+            InsertOk(frame, table, 16, "\u00E9" + m255);
+
             Assert.True(frame.AddNew().Succeeded);
-            Assert.True(frame.Assign(Col(table, "ID"), I4(16)).Succeeded);
-            AssignText(frame, Col(table, "M"), "\u00E9" + m255);
-            UpdateOutcome wideOpen = frame.Update();
-            Assert.False(wideOpen.Succeeded);
-            Assert.Equal(MutationOpen.UniqueIndex, wideOpen.Open);
+            Assert.True(frame.Assign(Col(table, "ID"), I4(17)).Succeeded);
+            AssignText(frame, Col(table, "M"), "\u00E9" + m254 + "y");
+            UpdateOutcome wideDup = frame.Update();
+            Assert.False(wideDup.Succeeded);
+            Assert.Equal(MutationError.Duplicate, wideDup.Error?.Number);
             Assert.True(frame.CancelUpdate().Succeeded);
         }
     }
