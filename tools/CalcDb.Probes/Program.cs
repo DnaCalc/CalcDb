@@ -119,8 +119,17 @@ public static class ProbeGenerator
             }
             else if (arg is "--help" or "-h")
             {
+                if (onlyCard is not null)
+                {
+                    error = $"cannot combine --card with '{arg}'";
+                    return false;
+                }
+                if (i + 1 < args.Length)
+                {
+                    error = $"unexpected argument '{args[i + 1]}' after '{arg}'";
+                    return false;
+                }
                 command = "help";
-                onlyCard = null;
                 return true;
             }
             else
@@ -180,12 +189,15 @@ public static class ProbeGenerator
 
         IReadOnlyDictionary<string, FixtureInput> fixtures = LoadFixtures(probesDir);
         int written = 0, unchanged = 0, waiting = 0, refused = 0, removed = 0;
+        StringComparer probeNameComparer = OperatingSystem.IsWindows()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
         var emittedByCard = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (Probe p in probes)
         {
             if (!emittedByCard.TryGetValue(p.Card, out HashSet<string>? cardProbes))
             {
-                cardProbes = new HashSet<string>(StringComparer.Ordinal);
+                cardProbes = new HashSet<string>(probeNameComparer);
                 emittedByCard[p.Card] = cardProbes;
             }
             cardProbes.Add(p.Name);

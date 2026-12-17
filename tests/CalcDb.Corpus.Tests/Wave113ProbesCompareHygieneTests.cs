@@ -106,7 +106,7 @@ public sealed class Wave113ProbesCompareHygieneTests
             stdout,
             stderr);
 
-        Assert.NotEqual(0, exit);
+        Assert.Equal(2, exit);
         Assert.Contains("unknown command", stderr.ToString(), StringComparison.Ordinal);
         Assert.Contains("usage:", stderr.ToString(), StringComparison.Ordinal);
         Assert.True(File.Exists(sentinel));
@@ -120,12 +120,19 @@ public sealed class Wave113ProbesCompareHygieneTests
         string probesDir = Path.Combine(temp.Path, "probes");
         Directory.CreateDirectory(probesDir);
 
-        foreach (string flag in new[] { "--help", "-h" })
+        string[][] helpArgLists =
+        [
+            ["--help"],
+            ["-h"],
+            ["generate", "--help"],
+            ["list", "-h"],
+        ];
+        foreach (string[] helpArgs in helpArgLists)
         {
             var stdout = new StringWriter();
             var stderr = new StringWriter();
             int exit = ProbeGenerator.Run(
-                [flag],
+                helpArgs,
                 probesDir,
                 Path.Combine(temp.Path, "evidence"),
                 [ValidProbe("r-sample", "p1")],
@@ -145,6 +152,10 @@ public sealed class Wave113ProbesCompareHygieneTests
             ["generate", "--unknown"],
             ["generate", "--card", "a", "--card", "b"],
             ["--help", "extra"],
+            ["generate", "--help", "--card", "a"],
+            ["generate", "--help", "--unknown"],
+            ["generate", "--card", "a", "--help"],
+            ["list", "-h", "extra"],
         ];
         foreach (string[] badArgs in badArgLists)
         {
@@ -158,7 +169,7 @@ public sealed class Wave113ProbesCompareHygieneTests
                 stdout,
                 stderr);
 
-            Assert.NotEqual(0, exit);
+            Assert.Equal(2, exit);
             Assert.Contains("usage:", stderr.ToString(), StringComparison.Ordinal);
             Assert.False(Directory.Exists(Path.Combine(probesDir, "r-sample")));
         }
@@ -183,7 +194,7 @@ public sealed class Wave113ProbesCompareHygieneTests
             stdout,
             stderr);
 
-        Assert.NotEqual(0, exit);
+        Assert.Equal(2, exit);
         Assert.Contains("r-nonexistent-card", stderr.ToString(), StringComparison.Ordinal);
         Assert.Contains("0 probes", stderr.ToString(), StringComparison.Ordinal);
         Assert.False(Directory.Exists(Path.Combine(probesDir, "r-sample")));
@@ -218,7 +229,7 @@ public sealed class Wave113ProbesCompareHygieneTests
             stdout,
             stderr);
 
-        Assert.NotEqual(0, exit);
+        Assert.Equal(1, exit);
         Assert.Contains("refused r-val/bad-probe", stderr.ToString(), StringComparison.Ordinal);
         Assert.Contains("withdrew r-val/bad-probe", stdout.ToString(), StringComparison.Ordinal);
         Assert.False(File.Exists(staleBad));
@@ -301,11 +312,11 @@ public sealed class Wave113ProbesCompareHygieneTests
         Assert.Equal(string.Empty, helpErr);
 
         (int badVerbExit, _, string badVerbErr) = RunDotnet(dll, repo, "verify");
-        Assert.NotEqual(0, badVerbExit);
+        Assert.Equal(2, badVerbExit);
         Assert.Contains("unknown command 'verify'", badVerbErr, StringComparison.Ordinal);
 
         (int badCardExit, _, string badCardErr) = RunDotnet(dll, repo, "list", "--card", "r-no-such-card-w113");
-        Assert.NotEqual(0, badCardExit);
+        Assert.Equal(2, badCardExit);
         Assert.Contains("matched 0 probes", badCardErr, StringComparison.Ordinal);
 
         (int listExit, string listOut, string listErr) = RunDotnet(dll, repo, "list", "--card", "r-cat-1");
@@ -350,10 +361,10 @@ public sealed class Wave113ProbesCompareHygieneTests
             psi.ArgumentList.Add(arg);
         }
         using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start dotnet process.");
+        Task<string> stderrTask = proc.StandardError.ReadToEndAsync();
         string stdout = proc.StandardOutput.ReadToEnd();
-        string stderr = proc.StandardError.ReadToEnd();
         proc.WaitForExit();
-        return (proc.ExitCode, stdout, stderr);
+        return (proc.ExitCode, stdout, stderrTask.GetAwaiter().GetResult());
     }
 
     private static string RepoRoot()
@@ -390,5 +401,27 @@ public sealed class Wave113ProbesCompareHygieneTests
                 // Best-effort cleanup of temp directory.
             }
         }
+    }
+
+    [Fact]
+    public void ProbeGenerator_duplicate_probe_returns_exit_2_without_mutating_probes()
+    {
+        using var temp = new TempDir();
+        string probesDir = Path.Combine(temp.Path, "probes");
+        Directory.CreateDirectory(probesDir);
+
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        int exit = ProbeGenerator.Run(
+            ["generate", "--card", "r-dup"],
+            probesDir,
+            Path.Combine(temp.Path, "evidence"),
+            [ValidProbe("r-dup", "same"), ValidProbe("r-dup", "same")],
+            stdout,
+            stderr);
+
+        Assert.Equal(2, exit);
+        Assert.Contains("duplicate probe r-dup/same", stderr.ToString(), StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(probesDir, "r-dup")));
     }
 }
