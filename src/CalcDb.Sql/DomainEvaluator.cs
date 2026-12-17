@@ -26,9 +26,21 @@ internal static unsafe class DomainEvaluator
         int site,
         out NativeVariant result,
         out ExpressionFailure? failure,
+        ExpressionHostContext? hostContext = null) =>
+        Evaluate(database, function, args, site, out result, out _, out failure, hostContext);
+
+    public static bool Evaluate(
+        ISqlDatabase database,
+        DomainFunction function,
+        ReadOnlySpan<NativeVariant> args,
+        int site,
+        out NativeVariant result,
+        out bool isExtendedDateTime,
+        out ExpressionFailure? failure,
         ExpressionHostContext? hostContext = null)
     {
         result = default;
+        isExtendedDateTime = false;
         failure = null;
         if (t_domainDepth >= BoundSelect.SqlBindContext.MaxRecursionDepth)
         {
@@ -38,7 +50,7 @@ internal static unsafe class DomainEvaluator
         t_domainDepth++;
         try
         {
-            return EvaluateCore(database, function, args, site, out result, out failure, hostContext);
+            return EvaluateCore(database, function, args, site, out result, out isExtendedDateTime, out failure, hostContext);
         }
         finally
         {
@@ -52,10 +64,12 @@ internal static unsafe class DomainEvaluator
         ReadOnlySpan<NativeVariant> args,
         int site,
         out NativeVariant result,
+        out bool isExtendedDateTime,
         out ExpressionFailure? failure,
         ExpressionHostContext? hostContext = null)
     {
         result = default;
+        isExtendedDateTime = false;
         failure = null;
         ExpressionHostContext? effectiveHostContext = hostContext ?? database.HostContext;
 
@@ -173,7 +187,7 @@ internal static unsafe class DomainEvaluator
             // r-def-expr-sql/expr-domain-criteria-and-failures #98: DLookup('Count(*)', 'Dm') evaluates the SQL aggregate.
             if (!isCountStar && exprSyntax!.Root is { } er && HasSqlAggregate(er))
             {
-                return EvaluateAggregateExpr(database, function, exprText, exprSyntax, domainName, criteriaText, criteriaSyntax, site, out result, out failure, effectiveHostContext);
+                return EvaluateAggregateExpr(database, function, exprText, exprSyntax, domainName, criteriaText, criteriaSyntax, site, out result, out isExtendedDateTime, out failure, effectiveHostContext);
             }
 
             if (!BoundSelect.BindDomainExpressions(
@@ -241,6 +255,17 @@ internal static unsafe class DomainEvaluator
                             $"{function} over Memo/OLE column '{bareCol.Name}' (ACE's domain-function error is not recorded)");
                         return false;
                     }
+                    if (bareType == NativeTypes.ExtendedDateTime
+                        && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax
+                            or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                    {
+                        // No sealed ACE record covers DSum/DAvg/DMin/DMax/DStDev*/DVar* on DATETIME2 columns; refuse honestly.
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainExtendedDateTimeAggregate",
+                            $"{function} over DATETIME2 column '{bareCol.Name}' is not recorded");
+                        return false;
+                    }
                 }
                 else if (plan.ExprFieldType is int staticType)
                 {
@@ -270,6 +295,16 @@ internal static unsafe class DomainEvaluator
                             $"{function} over Memo/OLE expression '{exprText}' (ACE's domain-function error is not recorded)");
                         return false;
                     }
+                    if (staticType == 26
+                        && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax
+                            or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                    {
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainExtendedDateTimeAggregate",
+                            $"{function} over DATETIME2 expression '{exprText}' is not recorded");
+                        return false;
+                    }
                 }
 
                 RowReader? reader = database.OpenRows(table, out string? storageFail);
@@ -281,7 +316,7 @@ internal static unsafe class DomainEvaluator
                 reader.QueryTextRoundTrip = true;
                 using (reader)
                 {
-                    return ScanAndAggregate(database, function, isCountStar, plan, reader, site, out result, out failure, effectiveHostContext);
+                    return ScanAndAggregate(database, function, isCountStar, plan, reader, site, out result, out isExtendedDateTime, out failure, effectiveHostContext);
                 }
             }
         }
@@ -300,10 +335,12 @@ internal static unsafe class DomainEvaluator
         RowReader reader,
         int site,
         out NativeVariant result,
+        out bool isExtendedDateTime,
         out ExpressionFailure? failure,
         ExpressionHostContext? hostContext)
     {
         result = default;
+        isExtendedDateTime = false;
         failure = null;
         var row = new DomainRow(reader, plan.Subqueries, database, hostContext);
         long count = 0;
@@ -312,8 +349,12 @@ internal static unsafe class DomainEvaluator
         bool seen = false;
         bool seenEmptyText = false;
         bool bestIsGuid = false;
+        bool bestIsDt2 = false;
         bool exprIsBareGuid = plan.ExprProgram?.BareField is { Column: { } guidCol }
             && BoundSelect.EffectiveType(guidCol) == NativeTypes.Guid;
+        bool exprIsDt2 = (plan.ExprProgram?.BareField is { Column: { } dt2Col }
+            && BoundSelect.EffectiveType(dt2Col) == NativeTypes.ExtendedDateTime)
+            || plan.ExprFieldType == 26;
         NativeVariant best = default;
         TextCollation? collation = database.Context.DatabaseOrder;
 
@@ -365,6 +406,7 @@ internal static unsafe class DomainEvaluator
                 }
                 NativeVariant val = expr.Value;
                 bool isNull = val.Vt == (ushort)VarType.Null;
+                bool valIsDt2 = expr.ValueIsExtendedDateTime || exprIsDt2;
 
                 switch (function)
                 {
@@ -379,11 +421,13 @@ internal static unsafe class DomainEvaluator
                     case DomainFunction.DFirst:
                         // First matching row in scan/insertion order (even if expr evaluates to Null).
                         result = SelectValues.Copy(val);
+                        isExtendedDateTime = valIsDt2;
                         return true;
 
                     case DomainFunction.DLast:
                         SelectValues.Clear(ref best);
                         best = SelectValues.Copy(val);
+                        bestIsDt2 = valIsDt2;
                         seen = true;
                         break;
 
@@ -393,6 +437,14 @@ internal static unsafe class DomainEvaluator
                     case DomainFunction.DStDevP:
                     case DomainFunction.DVar:
                     case DomainFunction.DVarP:
+                        if (valIsDt2)
+                        {
+                            failure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.DomainExtendedDateTimeAggregate",
+                                $"{function} over DATETIME2 values is not recorded");
+                            return false;
+                        }
                         if (isNull)
                         {
                             break;
@@ -430,6 +482,14 @@ internal static unsafe class DomainEvaluator
 
                     case DomainFunction.DMin:
                     case DomainFunction.DMax:
+                        if (valIsDt2)
+                        {
+                            failure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.DomainExtendedDateTimeAggregate",
+                                $"{function} over DATETIME2 values is not recorded");
+                            return false;
+                        }
                         if (isNull)
                         {
                             break;
@@ -526,6 +586,7 @@ internal static unsafe class DomainEvaluator
                 case DomainFunction.DLookup:
                 case DomainFunction.DFirst:
                     result = ScalarLiterals.Null;
+                    isExtendedDateTime = exprIsDt2;
                     return true;
                 case DomainFunction.DLast:
                 case DomainFunction.DMin:
@@ -539,6 +600,7 @@ internal static unsafe class DomainEvaluator
                         return false;
                     }
                     result = seen ? best : ScalarLiterals.Null;
+                    isExtendedDateTime = function == DomainFunction.DLast && (seen ? bestIsDt2 : exprIsDt2);
                     best = default;
                     return true;
                 default:
@@ -562,10 +624,12 @@ internal static unsafe class DomainEvaluator
         ExpressionSyntax? criteriaSyntax,
         int site,
         out NativeVariant result,
+        out bool isExtendedDateTime,
         out ExpressionFailure? failure,
         ExpressionHostContext? hostContext)
     {
         result = default;
+        isExtendedDateTime = false;
         failure = null;
         if (function != DomainFunction.DLookup)
         {
@@ -595,6 +659,7 @@ internal static unsafe class DomainEvaluator
             failure = Ace(3061, SqlMessages.TooFewParameters(plan.Parameters.Count), site);
             return false;
         }
+        bool colIsDt2 = plan.Columns.Count > 0 && plan.Columns[0].FieldType == 26;
         using SelectCursor? cursor = SelectCursor.Open(plan, database, ResultKind.Snapshot, out SqlFailure? openFail);
         if (cursor is null)
         {
@@ -604,6 +669,7 @@ internal static unsafe class DomainEvaluator
         if (cursor.Eof)
         {
             result = ScalarLiterals.Null;
+            isExtendedDateTime = colIsDt2;
             return true;
         }
         if (!cursor.Read(0, out NativeVariant v, out SqlFailure? readFail))
@@ -612,6 +678,7 @@ internal static unsafe class DomainEvaluator
             return false;
         }
         result = SelectValues.Copy(v);
+        isExtendedDateTime = colIsDt2;
         return true;
     }
 
@@ -727,7 +794,12 @@ internal static unsafe class DomainEvaluator
                 match = value.Double != 0.0;
                 return true;
             case VarType.Decimal:
-                match = OwnedVariant.ReadDecimal(value).ToDecimal() != 0m;
+                if (!OwnedVariant.TryReadDecimal(value, out DecimalValue decTruthy, out _))
+                {
+                    failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
+                    return false;
+                }
+                match = decTruthy.ToDecimal() != 0m;
                 return true;
             case VarType.Bstr:
                 {
@@ -754,7 +826,12 @@ internal static unsafe class DomainEvaluator
         }
         if (value.Vt == (ushort)VarType.Decimal)
         {
-            result = (double)OwnedVariant.ReadDecimal(value).ToDecimal();
+            if (!OwnedVariant.TryReadDecimal(value, out DecimalValue decSum, out _))
+            {
+                result = 0;
+                return false;
+            }
+            result = (double)decSum.ToDecimal();
             return true;
         }
         result = 0;
@@ -801,5 +878,8 @@ internal static unsafe class DomainEvaluator
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, hostContext);
+
+        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure) =>
+            DomainEvaluator.Evaluate(database, function, args, site, out result, out isExtendedDateTime, out failure, hostContext);
     }
 }

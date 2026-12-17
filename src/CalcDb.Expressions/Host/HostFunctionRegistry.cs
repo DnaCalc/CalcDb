@@ -1378,6 +1378,7 @@ public sealed class HostFunctionRegistry : IDisposable
                 return false;
             }
             return _byIdentity.TryGetValue(descriptor.FunctionIdentity, out RegistryEntry? entry)
+                && ReferenceEquals(entry.Descriptor, descriptor)
                 && entry.Descriptor.DefinitionGeneration == descriptor.DefinitionGeneration
                 && entry.Descriptor.SignatureGeneration == descriptor.SignatureGeneration
                 && entry.Descriptor.ProviderIncarnation == descriptor.ProviderIncarnation;

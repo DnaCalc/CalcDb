@@ -91,16 +91,24 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
     public IFieldDefault? BindDefault(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)
     {
         string trimmed = text.TrimEnd('\0');
-        if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo)
-            && trimmed.Contains('('))
+        using (ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed))
         {
-            using ExpressionSyntax syntax = ExpressionSyntax.Parse(trimmed);
             if (FindHostClockFunction(syntax.Root) is { } hostFn)
             {
-                notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
-                    ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn}() in DefaultValue on DATETIME2 column '{column.Name}'"
-                    : $"NotModelled.Function: host-clock function {hostFn}() in DefaultValue on non-DateTime/Text column '{column.Name}'";
-                return null;
+                if (hostFn.Parenless)
+                {
+                    notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
+                        ? $"NotModelled.ExtendedDateTimeClockDefault: paren-less host-clock function {hostFn.Name} in DefaultValue on DATETIME2 column '{column.Name}'"
+                        : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
+                    return null;
+                }
+                if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo))
+                {
+                    notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
+                        ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn.Name}() in DefaultValue on DATETIME2 column '{column.Name}'"
+                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on non-DateTime/Text column '{column.Name}'";
+                    return null;
+                }
             }
         }
         BoundExpression? bound = BoundExpression.Compile(trimmed, new NoFields(), _default, out ExpressionFailure? failure);
@@ -108,36 +116,54 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         return bound is null ? null : new Default(bound, column.TypeCode, _default.Lcid);
     }
 
-    private static string? FindHostClockFunction(SyntaxNode? node)
+    private static (string Name, bool Parenless)? FindHostClockFunction(SyntaxNode? node)
     {
         if (node is null)
         {
             return null;
         }
-        if (node.Kind == SyntaxKind.Call
+        (string Name, bool Parenless)? best = null;
+        if ((node.Kind == SyntaxKind.Call || node.Kind == SyntaxKind.Name)
+            && !node.Bracketed
             && node.Text is { } name
             && (string.Equals(name, "Date", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "Now", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)))
         {
-            return name;
+            best = (name, node.Kind == SyntaxKind.Name);
+            if (best.Value.Parenless)
+            {
+                return best;
+            }
         }
         if (FindHostClockFunction(node.Left) is { } left)
         {
-            return left;
+            if (left.Parenless)
+            {
+                return left;
+            }
+            best ??= left;
         }
         if (FindHostClockFunction(node.Right) is { } right)
         {
-            return right;
+            if (right.Parenless)
+            {
+                return right;
+            }
+            best ??= right;
         }
         foreach (SyntaxNode item in node.Items)
         {
             if (FindHostClockFunction(item) is { } found)
             {
-                return found;
+                if (found.Parenless)
+                {
+                    return found;
+                }
+                best ??= found;
             }
         }
-        return null;
+        return best;
     }
 
     public IMutationRule? BindFieldRule(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)

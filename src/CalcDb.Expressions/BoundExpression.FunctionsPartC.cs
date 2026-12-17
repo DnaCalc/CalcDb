@@ -107,21 +107,33 @@ public sealed unsafe partial class BoundExpression
     /// Null expr returns <c>""</c> (or the 4th section of a 4-section numeric format via oleaut32 VarFormat);
     /// Null format fails 94 (Invalid use of Null); Null fdow/fwoy fails 3464; invalid fdow/fwoy fails 5.
     /// </summary>
-    private ScalarOutcome EvalFormat(ref int sp, Instruction ins, bool dollar)
+    private bool EvalFormat(ref int sp, Instruction ins, bool dollar, out ScalarOutcome result)
     {
-        _ = dollar; // Both Format and Format$ return VT_BSTR and accept Null expr identically (r-q47/fmt-formatnumber-tristate-edges-accdb #280, #324).
         int n = ins.Operand, first = sp - n;
         int d = ins.Descriptor;
         ScalarOutcome fmtOwned = default;
+        result = default;
         try
         {
+            for (int i = first; i < sp; i++)
+            {
+                if (_stack[i].ExtendedDateTimeTag)
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.ExtendedDateTimeFormat",
+                        $"{(dollar ? "Format$" : "Format")} on DATETIME2 is not recorded");
+                    return false;
+                }
+            }
             NativeVariant expr = _stack[first].Value;
             string? format = null;
             if (n >= 2)
             {
                 if (!TryConvertString(_descriptors[d], _stack[first + 1].Value, _active, nullIsInvalidUseOfNull: true, out fmtOwned, out nint fmtBstr, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 format = new string(Bstrs.Chars(fmtBstr));
             }
@@ -130,11 +142,13 @@ public sealed unsafe partial class BoundExpression
             {
                 if (!TryConvertInt32(_descriptors[d + 1], _stack[first + 2].Value, _active, out firstDay, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (firstDay is < 0 or > 7)
                 {
-                    return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
             int firstWeek = 1; // vbFirstJan1
@@ -142,14 +156,17 @@ public sealed unsafe partial class BoundExpression
             {
                 if (!TryConvertInt32(_descriptors[d + 2], _stack[first + 3].Value, _active, out firstWeek, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (firstWeek is < 0 or > 3)
                 {
-                    return FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
-            return ScalarFormat.Format(_descriptors[d], expr, format, firstDay, firstWeek, _active.Lcid);
+            result = ScalarFormat.Format(_descriptors[d], expr, format, firstDay, firstWeek, _active.Lcid);
+            return true;
         }
         finally
         {
@@ -163,12 +180,24 @@ public sealed unsafe partial class BoundExpression
     /// (r-expr-1b/sandbox-vba-library, r-q47-bigint-expr-edges/{fmt-formatnumber-tristate-edges-accdb,meta-*}).
     /// Null expr returns <c>""</c>; NumDigits &lt; -1 or TriState not in {-2, -1, 0} fails 5; Null optional arg fails 3464.
     /// </summary>
-    private ScalarOutcome EvalFormatNumeric(ref int sp, Instruction ins)
+    private bool EvalFormatNumeric(ref int sp, Instruction ins, out ScalarOutcome result)
     {
         int n = ins.Operand, first = sp - n;
         int d = ins.Descriptor;
+        result = default;
         try
         {
+            for (int i = first; i < sp; i++)
+            {
+                if (_stack[i].ExtendedDateTimeTag)
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.ExtendedDateTimeFormat",
+                        $"{ins.Function} on DATETIME2 is not recorded");
+                    return false;
+                }
+            }
             NativeVariant expr = _stack[first].Value;
             int numDig = -1;
             int incLead = -2;
@@ -178,60 +207,70 @@ public sealed unsafe partial class BoundExpression
             {
                 if (!TryConvertInt32(_descriptors[d], _stack[first + 1].Value, _active, out numDig, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (numDig < -1)
                 {
-                    return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
             if (n >= 3)
             {
                 if (!TryConvertInt32(_descriptors[d + 1], _stack[first + 2].Value, _active, out incLead, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (incLead is not (-2 or -1 or 0))
                 {
-                    return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
             if (n >= 4)
             {
                 if (!TryConvertInt32(_descriptors[d + 2], _stack[first + 3].Value, _active, out useParens, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (useParens is not (-2 or -1 or 0))
                 {
-                    return FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
             if (n == 5)
             {
                 if (!TryConvertInt32(_descriptors[d + 3], _stack[first + 4].Value, _active, out group, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (group is not (-2 or -1 or 0))
                 {
-                    return FailAce(_descriptors[d + 3], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d + 3], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
             if (expr.Vt == (ushort)VarType.Null)
             {
                 // r-q47-bigint-expr-edges/meta-fmt-date-strconv-dao-ado-accdb (#1005) records FormatNumber(Null) -> "";
                 // FormatCurrency(Null) and FormatPercent(Null) have no retained record and refuse by name.
-                return ins.Function == ExprFunction.FormatNumber
+                result = ins.Function == ExprFunction.FormatNumber
                     ? MakeBstr(ReadOnlySpan<char>.Empty)
                     : ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, _descriptors[d].Operation));
+                return true;
             }
-            return ins.Function switch
+            result = ins.Function switch
             {
                 ExprFunction.FormatNumber => ScalarFormat.FormatNumber(_descriptors[d], expr, numDig, incLead, useParens, group, _active.Lcid),
                 ExprFunction.FormatCurrency => ScalarFormat.FormatCurrency(_descriptors[d], expr, numDig, incLead, useParens, group, _active.Lcid),
                 _ => ScalarFormat.FormatPercent(_descriptors[d], expr, numDig, incLead, useParens, group, _active.Lcid),
             };
+            return true;
         }
         finally
         {
@@ -240,31 +279,47 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary><c>FormatDateTime(expr[, namedFormat])</c> (r-expr-1b/sandbox-vba-library).</summary>
-    private ScalarOutcome EvalFormatDateTime(ref int sp, Instruction ins)
+    private bool EvalFormatDateTime(ref int sp, Instruction ins, out ScalarOutcome result)
     {
         int n = ins.Operand, first = sp - n;
         int d = ins.Descriptor;
+        result = default;
         try
         {
+            for (int i = first; i < sp; i++)
+            {
+                if (_stack[i].ExtendedDateTimeTag)
+                {
+                    LastFailure = ExpressionFailure.Open(
+                        ExpressionPhase.Evaluate,
+                        "NotModelled.ExtendedDateTimeFormatDateTime",
+                        "FormatDateTime on DATETIME2 is not recorded");
+                    return false;
+                }
+            }
             NativeVariant expr = _stack[first].Value;
             int namedFormat = 0;
             if (n == 2)
             {
                 if (!TryConvertInt32(_descriptors[d], _stack[first + 1].Value, _active, out namedFormat, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 if (namedFormat is < 0 or > 4)
                 {
-                    return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                    return true;
                 }
             }
             if (expr.Vt == (ushort)VarType.Null)
             {
                 // r-expr-1b/sandbox-vba-library (#275-#282): FormatDateTime(Null) -> "".
-                return MakeBstr(ReadOnlySpan<char>.Empty);
+                result = MakeBstr(ReadOnlySpan<char>.Empty);
+                return true;
             }
-            return ScalarFormat.FormatDateTime(_descriptors[d], expr, namedFormat, _active.Lcid);
+            result = ScalarFormat.FormatDateTime(_descriptors[d], expr, namedFormat, _active.Lcid);
+            return true;
         }
         finally
         {
@@ -946,17 +1001,27 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary><c>DateValue</c> and <c>TimeValue</c> (r-expr-1b/date-component-functions).</summary>
-    private ScalarOutcome EvalDateOrTimeValue(ref int sp, Instruction ins, bool timeOnly)
+    private bool EvalDateOrTimeValue(ref int sp, Instruction ins, bool timeOnly, out ScalarOutcome result)
     {
         int first = sp - 1;
         int d = ins.Descriptor;
         ScalarOutcome ownedStr = default;
+        result = default;
         try
         {
+            if (_stack[first].ExtendedDateTimeTag)
+            {
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    timeOnly ? "NotModelled.ExtendedDateTimeTimeValue" : "NotModelled.ExtendedDateTimeDateValue",
+                    $"{(timeOnly ? "TimeValue" : "DateValue")} on DATETIME2 is not recorded");
+                return false;
+            }
             NativeVariant arg = _stack[first].Value;
             if (arg.Vt == (ushort)VarType.Null)
             {
-                return FailAce(_descriptors[d], AceError.TypeMismatch);
+                result = FailAce(_descriptors[d], AceError.TypeMismatch);
+                return true;
             }
             double oaDate;
             if (arg.Vt == (ushort)VarType.Date)
@@ -967,35 +1032,39 @@ public sealed unsafe partial class BoundExpression
             {
                 if (!TryConvertString(_descriptors[d], arg, _active, nullIsInvalidUseOfNull: false, out ownedStr, out nint bstr, out ScalarOutcome fail))
                 {
-                    return fail;
+                    result = fail;
+                    return true;
                 }
                 string s = new string(Bstrs.Chars(bstr));
                 if (!ScalarFormat.TryParseDateString(s, _active.Lcid, 0, out oaDate, out _))
                 {
-                    return FailAce(_descriptors[d], AceError.TypeMismatch);
+                    result = FailAce(_descriptors[d], AceError.TypeMismatch);
+                    return true;
                 }
             }
-            double result;
+            double dateResult;
             if (timeOnly)
             {
                 // r-expr-1b/date-component-functions (#324): TimeValue decomposes via VarUdateFromDate so the time-of-day
                 // fraction has full 53-bit double precision ((h*3600 + m*60 + s) / 86400.0).
                 if (!ScalarFormat.TryDateToUDate(oaDate, out OleUDate ud, out _))
                 {
-                    return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                    result = FailAce(_descriptors[d], AceError.InvalidProcedureCall);
+                    return true;
                 }
-                result = (ud.St.Hour * 3600 + ud.St.Minute * 60 + ud.St.Second) / 86400.0;
+                dateResult = (ud.St.Hour * 3600 + ud.St.Minute * 60 + ud.St.Second) / 86400.0;
             }
             else
             {
                 // r-expr-1/c-date-payloads (#444): DateValue(-0.25) is +0.0 (not IEEE -0.0).
-                result = Math.Truncate(oaDate);
-                if (result == 0.0)
+                dateResult = Math.Truncate(oaDate);
+                if (dateResult == 0.0)
                 {
-                    result = 0.0;
+                    dateResult = 0.0;
                 }
             }
-            return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = result });
+            result = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Date, Double = dateResult });
+            return true;
         }
         finally
         {
@@ -1187,7 +1256,10 @@ public sealed unsafe partial class BoundExpression
             }
             if (arg.Vt == (ushort)VarType.Decimal)
             {
-                DecimalValue dec = OwnedVariant.ReadDecimal(arg);
+                if (!OwnedVariant.TryReadDecimal(arg, out DecimalValue dec, out _))
+                {
+                    return FailAce(_descriptors[d], AceError.TypeMismatch);
+                }
                 if (dec.High32 == 0 && dec.Low64 == 0)
                 {
                     return MakeBstr(" 0");
@@ -1654,7 +1726,11 @@ public sealed unsafe partial class BoundExpression
             }
             else if (numArg.Vt == (ushort)VarType.Decimal)
             {
-                decimal decRounded = Math.Round(OwnedVariant.ReadDecimal(numArg).ToDecimal(), MidpointRounding.ToEven);
+                if (!OwnedVariant.TryReadDecimal(numArg, out DecimalValue decVal, out _))
+                {
+                    return FailAce(_descriptors[d], AceError.TypeMismatch);
+                }
+                decimal decRounded = Math.Round(decVal.ToDecimal(), MidpointRounding.ToEven);
                 if (decRounded < long.MinValue || decRounded > long.MaxValue)
                 {
                     return FailAce(_descriptors[d], AceError.Overflow);

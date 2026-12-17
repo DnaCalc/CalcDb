@@ -576,6 +576,14 @@ public sealed class SandboxPolicyPublisher
                         Detail: $"Descriptor '{descriptor.CanonicalName}' (id {descriptor.FunctionIdentity}, defGen {descriptor.DefinitionGeneration}, sigGen {descriptor.SignatureGeneration}) is no longer current in registry.");
                 }
             }
+            else if (pinnedRegistryIncarnation is not null)
+            {
+                return new PolicyEntryClaimResult(
+                    Granted: false,
+                    Cause: SandboxAdmissionCause.EntryRevokedOrChanged,
+                    Permit: null,
+                    Detail: $"Descriptor '{descriptor.CanonicalName}' is pinned to registry incarnation {pinnedRegistryIncarnation.Value}, but no registry was supplied.");
+            }
 
             var permit = new PolicyEntryPermit(
                 PermitId: _nextPermitId++,
