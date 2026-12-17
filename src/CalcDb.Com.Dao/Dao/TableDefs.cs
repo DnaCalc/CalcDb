@@ -912,24 +912,8 @@ internal sealed unsafe class TableDefObject : DaoObject
     }
 
     /// <summary>The 12 built-ins, then the table's own stored properties (r-dao-1b/tabledef-properties-enumerated: Description, r-q51-codecs-props-compact/prop-tdf-lifecycle-accdb).</summary>
-    private CallResult PropertiesCollection()
-    {
-        if (_blobFailure is not null)
-        {
-            return BlobFailure();
-        }
-        if (_properties is null)
-        {
-            PropertyMutationHost? host = IsSystem
-                ? null
-                : new PropertyMutationHost(
-                    Append: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true, tableDef: this),
-                    Update: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false, tableDef: this),
-                    Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this));
-            _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap), host);
-        }
-        return Object(_properties);
-    }
+    private CallResult PropertiesCollection() =>
+        EnsurePropertiesCollection(out CallResult? error) is { } props ? Object(props) : error!.Value;
 
     private CallResult CreateField(nint name, nint type, nint size) =>
         NewFieldObject.Create(Engine, forAttachedTable: true, isJet4: _owner.Database.Profile.Format == FileFormat.Jet4, name, type, size);
@@ -1293,6 +1277,32 @@ internal sealed unsafe class TableDefObject : DaoObject
         _owner.Database.UntrackTableDef(this);
         _owner.Released(this);
         _owner.Release();
+    }
+
+    internal PropertiesObject? EnsurePropertiesCollection(out CallResult? error)
+    {
+        error = null;
+        if (IsLinked)
+        {
+            error = LinkedNotModelled("TableDef.Properties");
+            return null;
+        }
+        if (_blobFailure is not null)
+        {
+            error = BlobFailure();
+            return null;
+        }
+        if (_properties is null)
+        {
+            PropertyMutationHost? host = IsSystem
+                ? null
+                : new PropertyMutationHost(
+                    Append: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true, tableDef: this),
+                    Update: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false, tableDef: this),
+                    Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this));
+            _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap), host);
+        }
+        return _properties;
     }
 }
 
@@ -2005,20 +2015,36 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     }
 
     /// <summary>
-    /// The 24 built-ins, then a TableDef field's other stored properties (r-dao-1b/field-properties-enumerated: Parent.Name
+    /// A table field's Properties are the 24 built-ins for its DAO type plus any stored column properties (field-properties-enum
     /// lists Description, 25). An index field's collection has Count 24, its entries named (r-dao-1b/indexfield-members-each
     /// records only the Count).
     /// </summary>
-    private CallResult PropertiesCollection(TableDefObject? t)
+    private CallResult PropertiesCollection(TableDefObject? t) =>
+        EnsurePropertiesCollection(out CallResult? error) is { } props ? Object(props) : error!.Value;
+
+    protected override void OnFinalRelease()
     {
-        if (t is null)
+        MarkFinalReleased();
+        _properties?.DetachOwner();
+        _properties?.Release();
+        _properties = null;
+        _table?.Release();
+        _owner.Released(this);
+        _owner.Release();
+    }
+
+    internal PropertiesObject? EnsurePropertiesCollection(out CallResult? error)
+    {
+        error = null;
+        if (_table is not { } t)
         {
             _properties ??= new PropertiesObject(this, 24, "the Properties entries of an index field (indexfield-members-each records only Count 24)");
-            return Object(_properties);
+            return _properties;
         }
         if (ColumnFacts.DaoType(_column, _owner.Database, t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id, t) is not int type)
         {
-            return CallResult.Fail(Failure.NotImplemented($"Field.Properties of native type {_column.TypeCode}"));
+            error = CallResult.Fail(Failure.NotImplemented($"Field.Properties of native type {_column.TypeCode}"));
+            return null;
         }
         if (_properties is null)
         {
@@ -2030,18 +2056,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
                     Delete: name => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, name, propertyValue: null, isAppend: false, tableDef: t));
             _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), ColumnMap(t)), host);
         }
-        return Object(_properties);
-    }
-
-    protected override void OnFinalRelease()
-    {
-        MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
-        _properties = null;
-        _table?.Release();
-        _owner.Released(this);
-        _owner.Release();
+        return _properties;
     }
 }
 

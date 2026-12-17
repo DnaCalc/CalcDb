@@ -309,7 +309,9 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     private readonly Dictionary<string, (LinkedTargetError Error, string FullPath, string? Detail)> _linkedErrors = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<LinkedTargetKey, LinkedTargetSession> _linkedTargets = new(LinkedTargetKeyComparer.Instance);
     private readonly Dictionary<TableDefinition, LinkedTargetSession> _linkedTableTargets = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<TableDefinition, (ComDatabaseSession Session, CatalogEntry Entry)> _linkedTableSessions = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<TableDefinition, (ComDatabaseSession Session, CatalogEntry? Entry)> _linkedTableSessions = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<int, (int RealFlatTableId, ComDatabaseSession? Session, LinkedTargetSession? Target)> _linkedComplexFlatTokens = [];
+    private readonly Dictionary<(ComDatabaseSession? Session, LinkedTargetSession? Target, int RealFlatTableId), int> _linkedComplexFlatTokenByTarget = [];
     private (LinkedTargetError Error, string FullPath, string? Detail)? _lastLinkedError;
 
     public (LinkedTargetError Error, string FullPath, string? Detail)? LastLinkedError => _lastLinkedError;
@@ -354,6 +356,8 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         _lastLinkedError = null;
         _linkedTableTargets.Clear();
         _linkedTableSessions.Clear();
+        _linkedComplexFlatTokens.Clear();
+        _linkedComplexFlatTokenByTarget.Clear();
         foreach (LinkedTargetSession target in _linkedTargets.Values)
         {
             target.Dispose();
@@ -583,9 +587,9 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         {
             return host.EditContext(entry, out failure);
         }
-        if (Table(tableName) is { } linkedTable && _linkedTableSessions.TryGetValue(linkedTable, out var linked))
+        if (Table(tableName) is { } linkedTable && _linkedTableSessions.TryGetValue(linkedTable, out var linked) && linked.Entry is { } linkedEntry)
         {
-            return linked.Session.EditContext(linked.Entry, out failure);
+            return linked.Session.EditContext(linkedEntry, out failure);
         }
         failure = $"no local table '{tableName}'";
         return null;
@@ -668,7 +672,16 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             ComDatabaseSession s = linked.Session;
             PrivateOverlay? linkedOverlay = host.Transactions.OverlayOf(s.Cache);
             ulong linkedExtent = PageAllocator.ExtentOf(s.Cache, s.PageCount, linkedOverlay);
-            return ComplexColumnsCatalog.ReadForTable(s.Cache, s.Format, s.Catalog, linkedExtent, (int)table.FirstPage, out failure, linkedOverlay);
+            CatalogSnapshot catalog = linkedOverlay is not null && host.Transactions.HasSchemaChanges(s.Cache)
+                ? CatalogBootstrap.Open(s.Cache, s.Format, linkedExtent, out _, readProperties: true, overlay: linkedOverlay) ?? s.Catalog
+                : s.Catalog;
+            IReadOnlyList<ComplexColumnInfo>? linkedInfos = ComplexColumnsCatalog.ReadForTable(s.Cache, s.Format, catalog, linkedExtent, (int)table.FirstPage, out failure, linkedOverlay);
+            return TokenizeLinkedComplexColumns(linkedInfos, session: s, target: null);
+        }
+        if (_linkedTableTargets.TryGetValue(table, out LinkedTargetSession? target))
+        {
+            IReadOnlyList<ComplexColumnInfo>? targetInfos = ComplexColumnsCatalog.ReadForTable(target.Cache, target.Format, target.Catalog, target.PageCount, (int)table.FirstPage, out failure, overlay: null);
+            return TokenizeLinkedComplexColumns(targetInfos, session: null, target: target);
         }
         return ComplexColumnsCatalog.ReadForTable(
             host.Cache,
@@ -680,13 +693,49 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
             host.Transactions.OverlayOf(host.Cache));
     }
 
-    public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure) =>
-        ComplexColumnsCatalog.OpenFlatTable(
+    public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure)
+    {
+        if (flatTableId < 0)
+        {
+            if (!_linkedComplexFlatTokens.TryGetValue(flatTableId, out var linkedFlat))
+            {
+                failure = $"Unknown or stale linked complex flat table token {flatTableId}.";
+                return null;
+            }
+            if (linkedFlat.Session is { } s)
+            {
+                PrivateOverlay? linkedOverlay = host.Transactions.OverlayOf(s.Cache);
+                ulong linkedExtent = PageAllocator.ExtentOf(s.Cache, s.PageCount, linkedOverlay);
+                CatalogSnapshot linkedCatalog = linkedOverlay is not null && host.Transactions.HasSchemaChanges(s.Cache)
+                    ? CatalogBootstrap.Open(s.Cache, s.Format, linkedExtent, out _, readProperties: true, overlay: linkedOverlay) ?? s.Catalog
+                    : s.Catalog;
+                TableDefinition? flat = ComplexColumnsCatalog.OpenFlatTable(s.Cache, s.Format, linkedFlat.RealFlatTableId, out failure, linkedOverlay);
+                if (flat is not null)
+                {
+                    CatalogEntry? flatEntry = linkedCatalog.Entries.FirstOrDefault(e => e.Id == linkedFlat.RealFlatTableId);
+                    _linkedTableSessions[flat] = (s, flatEntry);
+                }
+                return flat;
+            }
+            if (linkedFlat.Target is { } t)
+            {
+                TableDefinition? flat = ComplexColumnsCatalog.OpenFlatTable(t.Cache, t.Format, linkedFlat.RealFlatTableId, out failure, overlay: null);
+                if (flat is not null)
+                {
+                    _linkedTableTargets[flat] = t;
+                }
+                return flat;
+            }
+            failure = $"Linked complex flat table token {flatTableId} has no target session.";
+            return null;
+        }
+        return ComplexColumnsCatalog.OpenFlatTable(
             host.Cache,
             host.Format,
             flatTableId,
             out failure,
             host.Transactions.OverlayOf(host.Cache));
+    }
 
     private IReadOnlyList<Relationship> Relationships => host.Relationships(out _) ?? [];
 
@@ -722,4 +771,36 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     private static bool NamesEqual(string a, string b) =>
         string.Equals(a.Normalize(NormalizationForm.FormC), b.Normalize(NormalizationForm.FormC), StringComparison.OrdinalIgnoreCase);
+
+    private IReadOnlyList<ComplexColumnInfo>? TokenizeLinkedComplexColumns(
+        IReadOnlyList<ComplexColumnInfo>? infos,
+        ComDatabaseSession? session,
+        LinkedTargetSession? target)
+    {
+        if (infos is null || infos.Count == 0)
+        {
+            return infos;
+        }
+        var mapped = new ComplexColumnInfo[infos.Count];
+        for (int i = 0; i < infos.Count; i++)
+        {
+            ComplexColumnInfo info = infos[i];
+            var key = (session, target, info.FlatTableId);
+            if (!_linkedComplexFlatTokenByTarget.TryGetValue(key, out int token))
+            {
+                // BUG-CRB-072 item 2: mint a negative token so linked backend flat table IDs never collide with
+                // front-end local flat table page IDs (> 0), even when both files allocate flat tables on the same page.
+                token = -(_linkedComplexFlatTokens.Count + 1);
+                _linkedComplexFlatTokens[token] = (info.FlatTableId, session, target);
+                _linkedComplexFlatTokenByTarget[key] = token;
+            }
+            mapped[i] = info with { FlatTableId = token };
+        }
+        return mapped;
+    }
+
+    public bool HasLinkedTargetSessions => _linkedTableSessions.Count > 0;
+
+    public IEnumerable<ComDatabaseSession> ActiveLinkedSessions =>
+        _linkedTableSessions.Values.Select(static v => v.Session).Distinct();
 }
