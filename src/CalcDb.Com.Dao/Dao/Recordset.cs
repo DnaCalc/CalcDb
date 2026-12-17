@@ -1209,12 +1209,21 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     }
 
     /// <summary>A move or a Bookmark assignment: it discards a pending edit (CUR-EDIT, edit-move-close-buffered), then reads as <see cref="Read"/>.</summary>
-    private static CallResult Moving(ComObject self, string member, Func<RecordsetObject, CallResult> op) =>
-        Moving(self, member, (r, _) => op(r));
+    private static CallResult Moving(ComObject self, string member, Func<RecordsetObject, CallResult> op)
+    {
+        var r = (RecordsetObject)self;
+        return PrepareMove(r, member, out _) ?? op(r);
+    }
 
     private static CallResult Moving(ComObject self, string member, Func<RecordsetObject, bool, CallResult> op)
     {
         var r = (RecordsetObject)self;
+        return PrepareMove(r, member, out bool wasAddNew) ?? op(r, wasAddNew);
+    }
+
+    private static CallResult? PrepareMove(RecordsetObject r, string member, out bool wasAddNew)
+    {
+        wasAddNew = false;
         if (r.Closed)
         {
             return r.Fail(3420, DaoErrors.ObjectInvalid);
@@ -1224,7 +1233,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryMove", $"{member} on a clone after the clone called Requery (not recorded)"));
         }
         r._lockEditsChangedDuringEdit = false;
-        bool wasAddNew = r._frame is { Mode: EditMode.AddNew };
+        wasAddNew = r._frame is { Mode: EditMode.AddNew };
         r._frame?.Discard();
         if (wasAddNew)
         {
@@ -1237,7 +1246,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         r._readsNullAfterAddNewMoveZero = false;
         r.RecordMoveAfterEdit(member);
-        return op(r, wasAddNew);
+        return null;
     }
 
     /// <summary>
@@ -1513,7 +1522,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         RecordMoveAfterEdit("GetRows");
         IReadOnlyList<ColumnDescriptor> columns = Cursor.Table.Columns;
-        var cells = new List<OwnedVariant>();
+        var cells = new List<NativeVariant>();
         try
         {
             int rows = 0;
@@ -1542,10 +1551,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                             }
                             // r-cursor-1b/getrows-shape-types (calls 83, 94, 105 on table WD types 1, 2, 4):
                             // non-Null Decimal(38) 3000 on row 0 stops without advancing, returning [0+0, 0+colCount].
-                            for (int i = rowStart; i < cells.Count; i++)
-                            {
-                                cells[i].Dispose();
-                            }
+                            ClearCells(cells, rowStart);
                             cells.RemoveRange(rowStart, cells.Count - rowStart);
                             rowFailed = true;
                             break;
@@ -1567,17 +1573,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                             // r-q2-cursor-dao/bulk-getrows-cursor-on-deleted-row (calls 21, 32, 53 dynaset; call 74 table-type):
                             // GetRows starting on a deleted row stops without advancing, leaving BOF=False, EOF=False and
                             // DBEngine.Errors unchanged, and returns the degenerate [0+0, 0+colCount] Variant array.
-                            for (int i = rowStart; i < cells.Count; i++)
-                            {
-                                cells[i].Dispose();
-                            }
+                            ClearCells(cells, rowStart);
                             cells.RemoveRange(rowStart, cells.Count - rowStart);
                             rowFailed = true;
                             break;
                         }
                         return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsCell", "GetRows of a cell Field.Value refuses: " + failure.Description));
                     }
-                    cells.Add(Owned(cell));
+                    cells.Add(TakeCell(cell));
                 }
                 if (rowFailed)
                 {
@@ -1602,21 +1605,41 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             NativeVariant* data = rows == 0 || columns.Count == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
             for (int i = 0; i < cells.Count; i++)
             {
-                cells[i].TransferTo(data + i); // dimension 1 (the field) varies fastest
+                data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
+                cells[i] = default;
             }
             return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
         }
         finally
         {
-            foreach (OwnedVariant cell in cells)
-            {
-                cell.Dispose();
-            }
+            ClearCells(cells, 0);
         }
     }
 
-    /// <summary>A successful read's value as an owned VARIANT.</summary>
-    private static OwnedVariant Owned(CallResult cell) => cell.Value ?? OwnedVariant.Adopt(cell.Scalar);
+    /// <summary>Extracts an owned inline <see cref="NativeVariant"/> from a successful <see cref="CallResult"/> without allocating an <see cref="OwnedVariant"/> per cell (D-STRING-1, The Plan §3.2).</summary>
+    internal static NativeVariant TakeCell(CallResult cell)
+    {
+        if (cell.Value is { } owned)
+        {
+            NativeVariant raw = default;
+            owned.TransferTo(&raw);
+            owned.Dispose();
+            return raw;
+        }
+        return cell.Scalar;
+    }
+
+    internal static void ClearCells(List<NativeVariant> cells, int fromIndex)
+    {
+        for (int i = fromIndex; i < cells.Count; i++)
+        {
+            NativeVariant v = cells[i];
+            if (v.Vt != 0)
+            {
+                OleAut.VariantClear(&v);
+            }
+        }
+    }
 
     private CallResult? CloneRequeried(string member) => Cursor is PopulationCursor { IsCloneRequeried: true }
         ? CallResult.Fail(Failure.NotModelled("NotModelled.CloneRequeryOp", $"{member} on a clone after the clone called Requery (not recorded)"))
