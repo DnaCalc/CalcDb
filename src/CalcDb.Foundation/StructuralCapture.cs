@@ -67,9 +67,15 @@ public sealed record CaptureFailure(CaptureFailureKind Kind, string Detail)
 /// An admitted allocation budget for one operation (K-ADMISSION, II-01 §4): reservation precedes construction, and an
 /// exhausted budget, an invalid length and an allocator failure stay different failures.
 /// </summary>
-public sealed class AllocationBudget(long capacityBytes)
+public sealed class AllocationBudget
 {
-    public long Capacity { get; } = capacityBytes;
+    public AllocationBudget(long capacityBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(capacityBytes);
+        Capacity = capacityBytes;
+    }
+
+    public long Capacity { get; }
 
     public long Reserved { get; private set; }
 
@@ -89,5 +95,10 @@ public sealed class AllocationBudget(long capacityBytes)
     }
 
     /// <summary>Return an unused reservation.</summary>
-    public void Release(long bytes) => Reserved = Math.Max(0, Reserved - bytes);
+    public void Release(long bytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(bytes, Reserved);
+        Reserved -= bytes;
+    }
 }

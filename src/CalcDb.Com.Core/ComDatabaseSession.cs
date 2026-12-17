@@ -329,14 +329,17 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// <paramref name="filterPages"/> is given, or all externally modified pages when null, including uncoordinated
     /// OS-level writes when <see cref="DBEngine.Idle(8)"/> / <c>dbRefreshCache</c> runs;
     /// <c>r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb</c>).
+    /// Re-queues any <see cref="ExternalInvalidationReceipt.SkippedActiveLoadPages"/> on the file coordinator so
+    /// active-load pages are never permanently dropped (BUG-CRB-068).
     /// </summary>
     public bool RefreshExternallyModifiedPages(IReadOnlyCollection<ulong>? filterPages = null)
     {
         ulong[] modified = [];
+        HashSet<ulong>? clearedConflictPages = null;
         ulong diskExtent = _extentPages;
         if (_fileCoordinator is { } coordinator)
         {
-            modified = coordinator.TakeExternallyModifiedPages(this, filterPages, out ulong coordExtent);
+            modified = coordinator.TakeExternallyModifiedPages(this, filterPages, out ulong coordExtent, out clearedConflictPages);
             if (coordExtent > diskExtent)
             {
                 diskExtent = coordExtent;
@@ -386,19 +389,31 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             _extentPages = diskExtent;
             Cache.NoteExtent(diskExtent);
+            _relationshipContext = null;
         }
 
         if (externalOsWrite)
         {
-            Cache.RefreshFromFile(pages: null);
-            return true;
+            ExternalInvalidationReceipt fullReceipt = Cache.RefreshFromFile(pages: null);
+            if (!fullReceipt.SessionClosed)
+            {
+                RequeueSkippedPages(fullReceipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
+                RetireAllEditContexts();
+            }
+            return !fullReceipt.SessionClosed;
         }
         if (modified.Length == 0)
         {
             return false;
         }
-        Cache.RefreshFromFile(modified);
-        return true;
+        ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(modified);
+        if (receipt.SessionClosed)
+        {
+            return false;
+        }
+        RequeueSkippedPages(receipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
+        RetireEditContextsForPages(receipt.InvalidatedPages);
+        return receipt.InvalidatedPages.Count > 0;
     }
 
     private static bool ContainsPage(ulong[] pages, ulong target)
@@ -445,6 +460,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// <summary>
     /// Evict clean cached pages invalidated by a conflicting lock holder's subsequent disk commit (BUG-SMP-026),
     /// leaving all unrelated peer writes stale until <c>DBEngine.Idle(dbRefreshCache)</c>.
+    /// Re-queues any <see cref="ExternalInvalidationReceipt.SkippedActiveLoadPages"/> so active-load pages are never dropped (BUG-CRB-068).
     /// </summary>
     public void RefreshConflictInvalidatedPages()
     {
@@ -457,10 +473,19 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             _extentPages = diskExtent;
             Cache.NoteExtent(diskExtent);
+            _relationshipContext = null;
         }
         if (pages.Length > 0)
         {
-            Cache.RefreshFromFile(pages);
+            ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pages);
+            if (!receipt.SessionClosed)
+            {
+                if (receipt.SkippedActiveLoadPages.Count > 0)
+                {
+                    _fileCoordinator.RequeueConflictInvalidatedPages(this, receipt.SkippedActiveLoadPages, Math.Max(diskExtent, _extentPages));
+                }
+                RetireEditContextsForPages(receipt.InvalidatedPages);
+            }
         }
     }
 
@@ -486,8 +511,12 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
-    /// Refresh page 0/1 and the pages belonging to <paramref name="targetTableName"/> (its TableDef, usage maps, data
-    /// pages, and physical index pages) before a targeted DML write, leaving unrelated tables' cached pages stale.
+    /// Refresh page 0/1 and the pages belonging to <paramref name="targetTableName"/> (its TableDef segment chain,
+    /// usage maps, data pages, physical index pages, and Memo/OLE <see cref="TableDefinition.LongValueMaps"/>) before a
+    /// targeted DML write, leaving unrelated tables' cached pages stale. Retires cached <see cref="TableEditContext"/>
+    /// for <paramref name="targetTableName"/> whenever its TableDef segment chain or map/index pages changed so
+    /// <see cref="AutoNumberCounter"/> and index/LVAL metadata rebind cleanly without discarding in-memory AutoNumber
+    /// counters on unrelated-table extent growth (BUG-CRB-068).
     /// </summary>
     public void RefreshTableBeforeWrite(string? targetTableName)
     {
@@ -502,47 +531,77 @@ public sealed class ComDatabaseSession : IPublicationTarget
             RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
             return;
         }
-        var headerPages = new HashSet<ulong> { 0UL, 1UL, (ulong)(uint)entry.Id };
-        RefreshExternallyModifiedPages(headerPages);
+        RefreshExternallyModifiedPages(filterPages: [0UL, 1UL]);
+        // Walk and refresh the full TableDef continuation chain BEFORE decoding Definition(entry) so multi-segment
+        // TableDefs never decode a fresh first segment concatenated with stale continuation segments (BUG-CRB-068).
+        bool refreshedTableDef = RefreshTableDefChain((uint)entry.Id);
         if (Definition(entry, out _) is not { } table)
         {
+            if (refreshedTableDef)
+            {
+                RetireEditContext(entry.Id);
+            }
             return;
         }
-        var tablePages = new HashSet<ulong> { table.FirstPage, table.OwnedMap.Page, table.FreeMap.Page };
+        var tablePages = CollectTableMetadataPages(table);
+        bool refreshedTableMeta = RefreshExternallyModifiedPages(tablePages);
+
+        var source = new PageSource(Cache);
+        var indirectBitmapPages = new HashSet<ulong>();
+        CollectUsageMapBitmapPages(source, table.OwnedMap, indirectBitmapPages);
+        CollectUsageMapBitmapPages(source, table.FreeMap, indirectBitmapPages);
         foreach (PhysicalIndex ix in table.PhysicalIndexes)
         {
-            if (ix.RootPage != 0)
-            {
-                tablePages.Add(ix.RootPage);
-            }
             if (ix.OwnedMap.Page != 0)
             {
-                tablePages.Add(ix.OwnedMap.Page);
+                CollectUsageMapBitmapPages(source, ix.OwnedMap, indirectBitmapPages);
             }
         }
-        RefreshExternallyModifiedPages(tablePages);
-        var dataPages = new HashSet<ulong>();
-        var source = new PageSource(Cache);
-        if (UsageMaps.Pages(source, Format, table.OwnedMap, PageCount, out _) is { } owned)
+        foreach (LvalColumnMapSpec lm in table.LongValueMaps)
         {
-            foreach (uint p in owned)
+            if (lm.OwnedMap.Page != 0)
             {
-                dataPages.Add(p);
+                CollectUsageMapBitmapPages(source, lm.OwnedMap, indirectBitmapPages);
+            }
+            if (lm.FreeMap.Page != 0)
+            {
+                CollectUsageMapBitmapPages(source, lm.FreeMap, indirectBitmapPages);
             }
         }
+        if (indirectBitmapPages.Count > 0 && RefreshExternallyModifiedPages(indirectBitmapPages))
+        {
+            refreshedTableMeta = true;
+        }
+
+        var dataPages = new HashSet<ulong>();
+        AddUsageMapPages(source, table.OwnedMap, dataPages);
+        AddUsageMapPages(source, table.FreeMap, dataPages);
         foreach (PhysicalIndex ix in table.PhysicalIndexes)
         {
-            if (ix.OwnedMap.Page != 0 && UsageMaps.Pages(source, Format, ix.OwnedMap, PageCount, out _) is { } ixOwned)
+            if (ix.OwnedMap.Page != 0)
             {
-                foreach (uint p in ixOwned)
-                {
-                    dataPages.Add(p);
-                }
+                AddUsageMapPages(source, ix.OwnedMap, dataPages);
+            }
+        }
+        foreach (LvalColumnMapSpec lm in table.LongValueMaps)
+        {
+            if (lm.OwnedMap.Page != 0)
+            {
+                AddUsageMapPages(source, lm.OwnedMap, dataPages);
+            }
+            if (lm.FreeMap.Page != 0)
+            {
+                AddUsageMapPages(source, lm.FreeMap, dataPages);
             }
         }
         if (dataPages.Count > 0)
         {
             RefreshExternallyModifiedPages(dataPages);
+        }
+
+        if (refreshedTableDef || refreshedTableMeta)
+        {
+            RetireEditContext(entry.Id);
         }
     }
 
@@ -1071,6 +1130,189 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return pin.Bytes.ToArray();
         }
+    }
+
+    private static HashSet<ulong> CollectTableMetadataPages(TableDefinition table)
+    {
+        var tablePages = new HashSet<ulong> { table.FirstPage, table.OwnedMap.Page, table.FreeMap.Page };
+        foreach (StreamSegment seg in table.Segments)
+        {
+            if (seg.Page != 0)
+            {
+                tablePages.Add(seg.Page);
+            }
+        }
+        foreach (PhysicalIndex ix in table.PhysicalIndexes)
+        {
+            if (ix.RootPage != 0)
+            {
+                tablePages.Add(ix.RootPage);
+            }
+            if (ix.OwnedMap.Page != 0)
+            {
+                tablePages.Add(ix.OwnedMap.Page);
+            }
+        }
+        foreach (LvalColumnMapSpec lm in table.LongValueMaps)
+        {
+            if (lm.OwnedMap.Page != 0)
+            {
+                tablePages.Add(lm.OwnedMap.Page);
+            }
+            if (lm.FreeMap.Page != 0)
+            {
+                tablePages.Add(lm.FreeMap.Page);
+            }
+        }
+        return tablePages;
+    }
+
+    private void CollectUsageMapBitmapPages(PageSource source, RowLocator map, HashSet<ulong> bitmapPages)
+    {
+        if (map.Page == 0)
+        {
+            return;
+        }
+        using PagePin? pin = source.Pin(map.Page).Pin;
+        if (pin is null || DataPages.CheckedSlot(pin.Bytes, map.Row, Format, out _) is not { } slot)
+        {
+            return;
+        }
+        if (MapDeclaration.Decode(pin.Bytes.Slice(slot.Start, slot.Length), Format, out _) is { IsInline: false } decl)
+        {
+            foreach (uint bp in decl.BitmapPages)
+            {
+                if (bp != 0 && bp < PageCount)
+                {
+                    bitmapPages.Add(bp);
+                }
+            }
+        }
+    }
+
+    private void AddUsageMapPages(PageSource source, RowLocator map, HashSet<ulong> pages)
+    {
+        if (map.Page == 0)
+        {
+            return;
+        }
+        if (UsageMaps.Pages(source, Format, map, PageCount, out _) is { } mapPages)
+        {
+            foreach (uint p in mapPages)
+            {
+                pages.Add(p);
+            }
+        }
+    }
+
+    private void RetireEditContext(int tableId)
+    {
+        if (_editContexts is not null && _editContexts.Remove(tableId, out TableEditContext? existing))
+        {
+            (_retiredSemantics ??= []).Add(existing.Semantics);
+        }
+    }
+
+    private void RetireEditContextsForPages(IReadOnlyList<ulong> invalidatedPages)
+    {
+        if (_editContexts is null || _editContexts.Count == 0 || invalidatedPages.Count == 0)
+        {
+            return;
+        }
+        HashSet<ulong> invalidatedSet = invalidatedPages.Count == 1
+            ? [invalidatedPages[0]]
+            : new HashSet<ulong>(invalidatedPages);
+        List<int>? toRetire = null;
+        foreach ((int tableId, TableEditContext context) in _editContexts)
+        {
+            bool match = invalidatedSet.Contains((ulong)(uint)tableId);
+            if (!match)
+            {
+                foreach (StreamSegment seg in context.Semantics.Table.Segments)
+                {
+                    if (invalidatedSet.Contains(seg.Page))
+                    {
+                        match = true;
+                        break;
+                    }
+                }
+            }
+            if (match)
+            {
+                (toRetire ??= []).Add(tableId);
+            }
+        }
+        if (toRetire is not null)
+        {
+            foreach (int tableId in toRetire)
+            {
+                RetireEditContext(tableId);
+            }
+        }
+    }
+
+    private void RetireAllEditContexts()
+    {
+        if (_editContexts is not { Count: > 0 } contexts)
+        {
+            return;
+        }
+        foreach (TableEditContext existing in contexts.Values)
+        {
+            (_retiredSemantics ??= []).Add(existing.Semantics);
+        }
+        contexts.Clear();
+    }
+
+    private void RequeueSkippedPages(IReadOnlyList<ulong> skippedPages, HashSet<ulong>? clearedConflictPages, ulong extentPages)
+    {
+        if (skippedPages.Count == 0 || _fileCoordinator is null)
+        {
+            return;
+        }
+        _fileCoordinator.RequeueExternallyModifiedPages(this, skippedPages);
+        if (clearedConflictPages is { Count: > 0 })
+        {
+            List<ulong>? skippedConflict = null;
+            foreach (ulong page in skippedPages)
+            {
+                if (clearedConflictPages.Contains(page))
+                {
+                    (skippedConflict ??= []).Add(page);
+                }
+            }
+            if (skippedConflict is not null)
+            {
+                _fileCoordinator.RequeueConflictInvalidatedPages(this, skippedConflict, extentPages);
+            }
+        }
+    }
+
+    private bool RefreshTableDefChain(uint firstPage)
+    {
+        const int MaxTableDefSegments = 64;
+        var visited = new HashSet<uint>();
+        bool refreshedAny = false;
+        uint current = firstPage;
+        while (current != 0 && visited.Add(current) && visited.Count <= MaxTableDefSegments)
+        {
+            if (RefreshExternallyModifiedPages(filterPages: [current]))
+            {
+                refreshedAny = true;
+            }
+            using PagePin? pin = Cache.Pin(current).Pin;
+            if (pin is null || pin.Bytes.Length != Format.PageSize || pin.Bytes[Format.DataPage.Kind.Offset] != 0x02)
+            {
+                break;
+            }
+            uint next = (uint)Format.TableDef.NextPage.Read(pin.Bytes);
+            if (next == 0 || next >= PageCount)
+            {
+                break;
+            }
+            current = next;
+        }
+        return refreshedAny;
     }
 }
 

@@ -653,7 +653,8 @@ public sealed class PortableDomainTests
             Enumeration = NamespaceEnumerationSemantics.FixedPrestagedSetOnly,
         };
 
-        Assert.True(conservativeDirect.EvaluateOperation(StorageOperationKind.PositionedRead).IsAdmitted);
+        // Locator-only identity (isSameEntry) is NOT a verified incarnation for PositionedRead (II-14 §§3-4, BUG-CRB-060).
+        Assert.Equal("UnsupportedStorageCapability.PositionedRead", conservativeDirect.EvaluateOperation(StorageOperationKind.PositionedRead).RefusalReason);
         Assert.True(conservativeDirect.EvaluateOperation(StorageOperationKind.ExplicitFlush).IsAdmitted);
         // Unqualified short-write prefix cannot authorize exact-suffix retry (T-PLAT-10).
         Assert.Equal("UnsupportedStorageCapability.UnqualifiedShortWritePrefix", conservativeDirect.EvaluateOperation(StorageOperationKind.ExactSuffixShortWriteRetry).RefusalReason);
@@ -683,6 +684,7 @@ public sealed class PortableDomainTests
             transfers: ByteTransferSemantics.PositionedReadWriteWithProvedPrefix,
             lockAdmission: LockAdmissionSemantics.CooperatingHostWebLockWithNativeReadOnly,
             incarnation: IncarnationIdentitySemantics.CanonicalEntryKeyAndSessionIncarnation);
+        Assert.True(qualified.EvaluateOperation(StorageOperationKind.PositionedRead).IsAdmitted);
         Assert.True(qualified.EvaluateOperation(StorageOperationKind.ExactSuffixShortWriteRetry).IsAdmitted);
         Assert.True(qualified.EvaluateOperation(StorageOperationKind.Truncate).IsAdmitted);
         Assert.True(qualified.EvaluateOperation(StorageOperationKind.DynamicOpenOrCreate).IsAdmitted);
@@ -724,7 +726,7 @@ public sealed class PortableDomainTests
             }
 
             return PreparationStepOutcome.Success(
-                ["host-service-owner"],
+                ["host-service-owner", "foundation-alloc", "type-info"],
                 ["aux-compiler-scratch"]);
         }
 
@@ -766,7 +768,7 @@ public sealed class PortableDomainTests
                 return Task.FromResult(PreparationStepOutcome.Fail("Injected storage preparation failure.", ["partial-storage-handle"]));
             }
 
-            return Task.FromResult(PreparationStepOutcome.Success(["storage-route-owner"]));
+            return Task.FromResult(PreparationStepOutcome.Success(["storage-route-owner", "vfs-broker"]));
         }
 
         public Task<IReadOnlyList<string>> RetireOwnersAsync(

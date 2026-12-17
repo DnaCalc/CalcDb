@@ -1472,7 +1472,7 @@ public sealed class PortableServicesTests
             BrowserDeploymentPlan plan,
             BootstrapAttempt attempt,
             CancellationToken cancellationToken) =>
-            Task.FromResult(PreparationStepOutcome.Success(["foundation-alloc", "udf-host"], ["aux-scratch"]));
+            Task.FromResult(PreparationStepOutcome.Success(["foundation-alloc", "type-info", "udf-host"], ["aux-scratch"]));
 
         public Task<CrossOriginIsolationProbeResult> ProbeSharedMemoryCellAsync(
             BrowserDeploymentPlan plan,

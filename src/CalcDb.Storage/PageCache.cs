@@ -463,8 +463,10 @@ public sealed partial class PageCache
     /// <see cref="Pin(ulong, AdmissionClass, CancellationToken)"/> calls reload from the native file
     /// (R-LOCK-3 / r-q50-jk44-ddl-vis: DBEngine.Idle(dbRefreshCache) and cross-session write rebase).
     /// Unpinned, unowned frames are reclaimed immediately; pinned or view-retained images stay valid for their holders.
+    /// Returns the <see cref="ExternalInvalidationReceipt"/> so callers can re-queue any
+    /// <see cref="ExternalInvalidationReceipt.SkippedActiveLoadPages"/> (BUG-CRB-068).
     /// </summary>
-    public void RefreshFromFile(IReadOnlyCollection<ulong>? pages = null) =>
+    public ExternalInvalidationReceipt RefreshFromFile(IReadOnlyCollection<ulong>? pages = null) =>
         InvalidatePagesCore(pages, protectedCertificate: null, trackExternalState: false);
 
     /// <summary>

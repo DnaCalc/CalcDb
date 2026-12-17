@@ -382,20 +382,108 @@ public static class TargetDeclarationValidator
             mismatches.Add(new TargetDeclarationMismatch(nameof(TargetDeclaration.PointerSize), "4 or 8", actual.PointerSize.ToString(), "Target pointer size must be 4 (ILP32) or 8 (LP64/LLP64)."));
         }
 
+        if (actual.Variant.Size <= 0)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Variant.Size", "> 0", actual.Variant.Size.ToString(), "VARIANT size must be positive."));
+        }
+
+        if (actual.Variant.Alignment <= 0 || (actual.Variant.Alignment & (actual.Variant.Alignment - 1)) != 0)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Variant.Alignment", "positive power of two", actual.Variant.Alignment.ToString(), "VARIANT alignment must be a positive power of two (II-02 §2)."));
+        }
+
         if (actual.Variant.ArrayStride < actual.Variant.Size)
         {
             mismatches.Add(new TargetDeclarationMismatch("Variant.ArrayStride", $">= {actual.Variant.Size}", actual.Variant.ArrayStride.ToString(), "VARIANT array stride cannot be smaller than VARIANT size."));
         }
 
-        if (actual.Variant.RecordPointer1Offset < actual.Variant.RecordPointer0Offset + actual.PointerSize ||
-            actual.Variant.RecordPointer1Offset + actual.PointerSize > actual.Variant.Size)
+        long tagStart = actual.Variant.TagOffset;
+        long tagSize = actual.Variant.TagSize;
+        long tagEnd = tagStart + tagSize;
+        if (tagStart < 0 || tagSize <= 0 || tagEnd > actual.Variant.Size)
         {
-            mismatches.Add(new TargetDeclarationMismatch("Variant.RecordPointerOffsets", $"fit two {actual.PointerSize}-byte pointers within {actual.Variant.Size}", $"({actual.Variant.RecordPointer0Offset}, {actual.Variant.RecordPointer1Offset})", "VARIANT record arm must hold two non-overlapping target pointers inside VARIANT."));
+            mismatches.Add(new TargetDeclarationMismatch("Variant.TagOffset", $"within [0, {actual.Variant.Size}) with positive TagSize", $"[{tagStart}, {tagEnd})", "VARIANT tag must occupy a positive byte span within VARIANT (II-02 §2)."));
         }
 
-        if (actual.Decimal.Size > actual.Variant.Size)
+        if (actual.Variant.PayloadOffset < 0 || actual.Variant.PayloadOffset < tagEnd || actual.Variant.PayloadOffset >= actual.Variant.Size)
         {
-            mismatches.Add(new TargetDeclarationMismatch("Decimal.Size", $"<= {actual.Variant.Size}", actual.Decimal.Size.ToString(), "DECIMAL overlay must fit inside VARIANT storage."));
+            mismatches.Add(new TargetDeclarationMismatch("Variant.PayloadOffset", $"[{tagEnd}, {actual.Variant.Size})", actual.Variant.PayloadOffset.ToString(), "VARIANT payload must begin at or after TagOffset + TagSize and within VARIANT (II-02 §2)."));
+        }
+
+        const long ReservedWordSize = 2;
+        long payloadStart = actual.Variant.PayloadOffset;
+        long payloadLength = Math.Max(0L, (long)actual.Variant.Size - payloadStart);
+        for (int i = 0; i < actual.Variant.ReservedWordOffsets.Count; i++)
+        {
+            long wordStart = actual.Variant.ReservedWordOffsets[i];
+            long wordEnd = wordStart + ReservedWordSize;
+            if (wordStart < 0 || wordEnd > actual.Variant.Size)
+            {
+                mismatches.Add(new TargetDeclarationMismatch("Variant.ReservedWordOffsets", $"within [0, {actual.Variant.Size})", wordStart.ToString(), "VARIANT reserved header words must lie within VARIANT storage (II-02 §2)."));
+                continue;
+            }
+
+            if (RangesOverlap(wordStart, ReservedWordSize, tagStart, tagSize))
+            {
+                mismatches.Add(new TargetDeclarationMismatch("Variant.ReservedWordOffsets", $"disjoint from Tag [{tagStart}, {tagEnd})", $"[{wordStart}, {wordEnd})", "VARIANT reserved header words cannot overlap the VARIANT tag (II-02 §2)."));
+            }
+
+            if (RangesOverlap(wordStart, ReservedWordSize, payloadStart, payloadLength))
+            {
+                mismatches.Add(new TargetDeclarationMismatch("Variant.ReservedWordOffsets", $"disjoint from Payload [{payloadStart}, {actual.Variant.Size})", $"[{wordStart}, {wordEnd})", "VARIANT reserved header words cannot overlap the VARIANT payload (II-02 §2)."));
+            }
+
+            for (int j = i + 1; j < actual.Variant.ReservedWordOffsets.Count; j++)
+            {
+                long otherStart = actual.Variant.ReservedWordOffsets[j];
+                if (RangesOverlap(wordStart, ReservedWordSize, otherStart, ReservedWordSize))
+                {
+                    mismatches.Add(new TargetDeclarationMismatch("Variant.ReservedWordOffsets", "pairwise disjoint 2-byte reserved words", $"[{wordStart}, {wordEnd}) vs [{otherStart}, {otherStart + ReservedWordSize})", "VARIANT reserved header words cannot overlap each other (II-02 §2)."));
+                }
+            }
+        }
+
+        long rp0 = actual.Variant.RecordPointer0Offset;
+        long rp1 = actual.Variant.RecordPointer1Offset;
+        long ptrSize = actual.PointerSize;
+        if (rp0 < payloadStart ||
+            rp0 < tagEnd ||
+            rp1 < rp0 + ptrSize ||
+            rp1 + ptrSize > actual.Variant.Size)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Variant.RecordPointerOffsets", $"fit two {actual.PointerSize}-byte pointers within [{payloadStart}, {actual.Variant.Size})", $"({actual.Variant.RecordPointer0Offset}, {actual.Variant.RecordPointer1Offset})", "VARIANT record arm must hold two non-overlapping target pointers inside the VARIANT payload (II-02 §2)."));
+        }
+
+        if (actual.Decimal.Size <= 0 || actual.Decimal.Size > actual.Variant.Size)
+        {
+            mismatches.Add(new TargetDeclarationMismatch("Decimal.Size", $"(0, {actual.Variant.Size}]", actual.Decimal.Size.ToString(), "DECIMAL overlay must have positive size and fit inside VARIANT storage."));
+        }
+
+        CheckDecimalField(mismatches, "Decimal.ScaleOffset", actual.Decimal.ScaleOffset, 1, actual.Decimal.Size, tagStart, tagSize);
+        CheckDecimalField(mismatches, "Decimal.SignOffset", actual.Decimal.SignOffset, 1, actual.Decimal.Size, tagStart, tagSize);
+        CheckDecimalField(mismatches, "Decimal.High32Offset", actual.Decimal.High32Offset, 4, actual.Decimal.Size, tagStart, tagSize);
+        CheckDecimalField(mismatches, "Decimal.Low64Offset", actual.Decimal.Low64Offset, 8, actual.Decimal.Size, tagStart, tagSize);
+
+        (string Name, long Start, long Length)[] decimalFields =
+        [
+            ("Decimal.ScaleOffset", actual.Decimal.ScaleOffset, 1),
+            ("Decimal.SignOffset", actual.Decimal.SignOffset, 1),
+            ("Decimal.High32Offset", actual.Decimal.High32Offset, 4),
+            ("Decimal.Low64Offset", actual.Decimal.Low64Offset, 8),
+        ];
+        for (int i = 0; i < decimalFields.Length; i++)
+        {
+            for (int j = i + 1; j < decimalFields.Length; j++)
+            {
+                if (RangesOverlap(decimalFields[i].Start, decimalFields[i].Length, decimalFields[j].Start, decimalFields[j].Length))
+                {
+                    mismatches.Add(new TargetDeclarationMismatch(
+                        decimalFields[i].Name,
+                        $"disjoint from {decimalFields[j].Name} [{decimalFields[j].Start}, {decimalFields[j].Start + decimalFields[j].Length})",
+                        $"[{decimalFields[i].Start}, {decimalFields[i].Start + decimalFields[i].Length})",
+                        "DECIMAL fields cannot overlap each other inside the DECIMAL overlay (II-02 §2)."));
+                }
+            }
         }
 
         if (actual.SafeArray.VariantElementSize != actual.Variant.ArrayStride)
@@ -403,9 +491,34 @@ public static class TargetDeclarationValidator
             mismatches.Add(new TargetDeclarationMismatch("SafeArray.VariantElementSize", actual.Variant.ArrayStride.ToString(), actual.SafeArray.VariantElementSize.ToString(), "SAFEARRAY VT_VARIANT element size must equal VARIANT array stride."));
         }
 
-        if (actual.SafeArray.DataOffset + actual.PointerSize > actual.SafeArray.BoundsOffset)
+        if ((long)actual.SafeArray.DataOffset < 0 || (long)actual.SafeArray.DataOffset + ptrSize > actual.SafeArray.BoundsOffset)
         {
-            mismatches.Add(new TargetDeclarationMismatch("SafeArray.BoundsOffset", $">= {actual.SafeArray.DataOffset + actual.PointerSize}", actual.SafeArray.BoundsOffset.ToString(), "SAFEARRAY bounds array cannot overlap pvData."));
+            mismatches.Add(new TargetDeclarationMismatch("SafeArray.BoundsOffset", $">= {(long)actual.SafeArray.DataOffset + ptrSize}", actual.SafeArray.BoundsOffset.ToString(), "SAFEARRAY bounds array cannot overlap pvData."));
         }
     }
+
+    private static void CheckDecimalField(
+        List<TargetDeclarationMismatch> mismatches,
+        string fieldName,
+        int offset,
+        int length,
+        int decimalSize,
+        long tagStart,
+        long tagSize)
+    {
+        long start = offset;
+        long end = start + length;
+        if (start < 0 || end > decimalSize)
+        {
+            mismatches.Add(new TargetDeclarationMismatch(fieldName, $"within [0, {decimalSize}]", $"[{start}, {end})", $"{fieldName} must fit within Decimal.Size (II-02 §2)."));
+        }
+
+        if (RangesOverlap(start, length, tagStart, tagSize))
+        {
+            mismatches.Add(new TargetDeclarationMismatch(fieldName, $"disjoint from Variant.Tag [{tagStart}, {tagStart + tagSize})", $"[{start}, {end})", $"{fieldName} cannot overlap Variant.TagOffset..Variant.TagOffset + Variant.TagSize (II-02 §2)."));
+        }
+    }
+
+    private static bool RangesOverlap(long aStart, long aLength, long bStart, long bLength) =>
+        aLength > 0 && bLength > 0 && aStart < bStart + bLength && bStart < aStart + aLength;
 }
