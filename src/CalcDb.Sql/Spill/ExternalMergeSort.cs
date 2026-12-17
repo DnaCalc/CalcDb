@@ -134,6 +134,30 @@ public sealed class ExternalMergeSort : IDisposable
 
     public int ResidentCount => _resident.Count;
 
+    internal long MaxObservedFrameBytes => _maxObservedFrameBytes;
+
+    internal bool TryFlushResidentRun(out SqlFailure? failure) => FlushResidentRun(out failure);
+
+    internal bool TryAreAllResidentKeysEqual(ReadOnlySpan<NativeVariant> firstKeys, out bool allEqual, out SqlFailure? failure)
+    {
+        allEqual = true;
+        failure = null;
+        for (int i = 0; i < _resident.Count; i++)
+        {
+            if (!_comparer.TryAreSqlKeysEqual(firstKeys, _resident[i].Keys, out bool eq, out failure))
+            {
+                allEqual = false;
+                return false;
+            }
+            if (!eq)
+            {
+                allEqual = false;
+                return true;
+            }
+        }
+        return true;
+    }
+
     /// <summary>
     /// Admit one already-evaluated record into the sort operator. Transfers ownership of copies of
     /// <paramref name="keyCells"/> and <paramref name="payloadCells"/>; triggers bounded run flush when needed.

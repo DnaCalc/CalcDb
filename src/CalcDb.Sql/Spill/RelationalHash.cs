@@ -9,23 +9,380 @@ using CalcDb.Values.Scalar;
 namespace CalcDb.Sql.Spill;
 
 /// <summary>Key column attributes used by relational comparers and hashers across spill operators.</summary>
-public readonly record struct SqlKeyColumnSpec(bool Descending = false, bool MemoPrefix = false, bool IsGuid = false);
+public readonly record struct SqlKeyColumnSpec(
+    bool Descending = false,
+    bool MemoPrefix = false,
+    bool IsGuid = false,
+    byte? BareNativeType = null,
+    bool UseIndexedPrefix = false);
+
+/// <summary>
+/// Shared composite <see cref="IndexKeys"/> codec used by both resident (<see cref="SelectCursor"/>) and spill
+/// (<see cref="SqlKeyComparer"/>) sort/group operators so resident and spilled execution observe identical
+/// <c>R-SORT-3</c> <see cref="TextKeyExtent.IndexedPrefix"/> and 510-byte <see cref="IndexKeys.FinishComposite"/>
+/// digest ordering (II-05 §6, II-11 §§18–19, T-SQL-35, T-SQL-56, T-SQL-59).
+/// </summary>
+internal static unsafe class CompositeSqlKeys
+{
+    public static bool TryResolveFieldCodec(
+        VarType common,
+        bool isGuidCol,
+        byte? bareType,
+        DatabaseCollation? collation,
+        int maxUnits,
+        out byte nativeType,
+        out int maxFieldBytes)
+    {
+        nativeType = 0;
+        maxFieldBytes = 0;
+        switch (common)
+        {
+            case VarType.Empty:
+                nativeType = NativeTypes.Byte;
+                maxFieldBytes = 1;
+                return true;
+            case VarType.Bstr when isGuidCol:
+                nativeType = NativeTypes.Guid;
+                maxFieldBytes = IndexKeys.ChunkedFieldBytes(16);
+                return true;
+            case VarType.Bstr:
+                if (collation is null)
+                {
+                    return false;
+                }
+                nativeType = NativeTypes.Text;
+                maxFieldBytes = collation.Sort is { } sortDescriptor
+                    ? new FieldKeyCodec(NativeTypes.Text, sortDescriptor).MaxFieldBytesFor(maxUnits)
+                    : LocaleTextKeys.MaxFieldBytesFor(maxUnits);
+                return true;
+            case VarType.Bool:
+                nativeType = NativeTypes.Boolean;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.UI1:
+                nativeType = NativeTypes.Byte;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.I2:
+                nativeType = NativeTypes.Integer;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.I4:
+                nativeType = NativeTypes.Long;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.I8:
+                nativeType = NativeTypes.BigInt;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.Currency:
+                nativeType = NativeTypes.Currency;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.R4:
+                nativeType = NativeTypes.Single;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.R8:
+                nativeType = NativeTypes.Double;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.Date:
+                nativeType = NativeTypes.DateTime;
+                maxFieldBytes = IndexKeys.MaxFieldBytes;
+                return true;
+            case VarType.Array | VarType.UI1 when bareType is NativeTypes.Binary or NativeTypes.ExtendedDateTime:
+                nativeType = bareType.Value;
+                maxFieldBytes = IndexKeys.ChunkedFieldBytes(Math.Max(maxUnits, 1));
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    public static bool TryWriteField(
+        Span<byte> dest,
+        NativeVariant kv,
+        byte nt,
+        TextKeyExtent ext,
+        int maxBytes,
+        DatabaseCollation? collation,
+        bool ascending,
+        ref byte[]? guidBuf,
+        ref char[]? textScratch,
+        out int written)
+    {
+        written = 0;
+        SortDescriptor? sortDescriptor = collation?.Sort;
+        FieldKeyCodec codec = nt == NativeTypes.Text
+            ? new FieldKeyCodec(nt, sortDescriptor)
+            : new FieldKeyCodec(nt, null, maxBytes);
+        if (kv.Vt == (ushort)VarType.Null)
+        {
+            if (nt == NativeTypes.Text && sortDescriptor is null)
+            {
+                return collation is not null
+                    && LocaleTextKeys.TryEncodeField(collation.Order, KeyValue.Null, ascending, dest, out written, ext);
+            }
+            return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.Null, out written, ext);
+        }
+        if (nt == NativeTypes.Text)
+        {
+            // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): avoid Bstrs.Chars(...).ToString() per row.
+            ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+            if (sortDescriptor is null)
+            {
+                return collation is not null
+                    && LocaleTextKeys.TryEncode(collation.Order, chars, ascending, dest, out written, ext);
+            }
+            if (textScratch is null || textScratch.Length < chars.Length)
+            {
+                if (textScratch is not null)
+                {
+                    ArrayPool<char>.Shared.Return(textScratch);
+                    textScratch = null;
+                }
+                textScratch = ArrayPool<char>.Shared.Rent(Math.Max(256, chars.Length));
+            }
+            chars.CopyTo(textScratch);
+            return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.OfText(textScratch.AsMemory(0, chars.Length)), out written, ext);
+        }
+        KeyValue val;
+        if (nt == NativeTypes.Guid)
+        {
+            ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+            if (chars.Length < 8 || !chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) || !chars.EndsWith("}")
+                || !Guid.TryParse(chars[6..^1], out Guid g))
+            {
+                return false;
+            }
+            guidBuf ??= new byte[16];
+            _ = g.TryWriteBytes(guidBuf);
+            val = KeyValue.OfBytes(guidBuf.AsMemory(0, 16));
+        }
+        else if (nt is NativeTypes.Binary or NativeTypes.ExtendedDateTime)
+        {
+            (int lower, int count) = SafeArrays.Shape(kv.Pointer)[0];
+            byte[] bytes = count == 0 ? [] : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(kv.Pointer, lower), count).ToArray();
+            val = KeyValue.OfBytes(bytes);
+        }
+        else
+        {
+            val = nt switch
+            {
+                NativeTypes.Boolean => new KeyValue(KeyValueKind.Boolean, Boolean: (short)kv.Int64 != 0),
+                NativeTypes.Byte => new KeyValue(KeyValueKind.Integer, Integer: (byte)kv.Int64),
+                NativeTypes.Integer => new KeyValue(KeyValueKind.Integer, Integer: (short)kv.Int64),
+                NativeTypes.Long => new KeyValue(KeyValueKind.Integer, Integer: (int)kv.Int64),
+                NativeTypes.BigInt => new KeyValue(KeyValueKind.Integer, Integer: kv.Int64),
+                NativeTypes.Currency => new KeyValue(KeyValueKind.ScaledCurrency, Integer: kv.Int64),
+                NativeTypes.Single => new KeyValue(KeyValueKind.FloatBits, Bits: (uint)kv.Int64),
+                NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)kv.Int64),
+                _ => KeyValue.Null,
+            };
+        }
+        return IndexKeys.TryWriteField(dest, codec, ascending, val, out written, ext);
+    }
+
+    public static bool TryCheckUniformRowCompatibility(
+        ReadOnlySpan<NativeVariant> row,
+        IReadOnlyList<SqlKeyColumnSpec> specs,
+        DatabaseCollation? collation,
+        VarType[] seenTypes)
+    {
+        for (int j = 0; j < row.Length; j++)
+        {
+            SqlKeyColumnSpec spec = j < specs.Count ? specs[j] : default;
+            NativeVariant kv = row[j];
+            var vt = (VarType)kv.Vt;
+            VarType effective;
+            if (vt == VarType.Null)
+            {
+                effective = seenTypes[j];
+            }
+            else if (seenTypes[j] == VarType.Empty)
+            {
+                seenTypes[j] = vt;
+                effective = vt;
+            }
+            else if (seenTypes[j] != vt)
+            {
+                return false;
+            }
+            else
+            {
+                effective = vt;
+            }
+
+            int units = 0;
+            if (vt == VarType.Bstr)
+            {
+                ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+                if (spec.IsGuid)
+                {
+                    if (chars.Length < 8 || !chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) || !chars.EndsWith("}")
+                        || !Guid.TryParse(chars[6..^1], out _))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    bool useIndexed = spec.MemoPrefix || spec.UseIndexedPrefix;
+                    units = useIndexed ? Math.Min(chars.Length, 255) : chars.Length;
+                }
+            }
+            else if (vt == (VarType.Array | VarType.UI1))
+            {
+                if (kv.Pointer == 0 || spec.BareNativeType is not (NativeTypes.Binary or NativeTypes.ExtendedDateTime))
+                {
+                    return false;
+                }
+                (int Lower, int Count)[] shape = SafeArrays.Shape(kv.Pointer);
+                if (shape.Length != 1
+                    || (spec.BareNativeType == NativeTypes.Binary && shape[0].Count == 0)
+                    || (spec.BareNativeType == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
+                {
+                    return false;
+                }
+                units = shape[0].Count;
+            }
+
+            if (!TryResolveFieldCodec(effective, spec.IsGuid, spec.BareNativeType, collation, units, out _, out _))
+            {
+                return false;
+            }
+        }
+        Span<byte> probeDest = stackalloc byte[IndexKeys.MaxUnshortenedKey];
+        return TryEncodeFinishedKey(row, specs, collation, probeDest, out _, out _);
+    }
+
+    public static bool TryEncodeFinishedKey(
+        ReadOnlySpan<NativeVariant> row,
+        IReadOnlyList<SqlKeyColumnSpec>? specs,
+        DatabaseCollation? collation,
+        Span<byte> destination,
+        out int finalLength,
+        out bool exceededUnshortened)
+    {
+        finalLength = 0;
+        exceededUnshortened = false;
+        int k = row.Length;
+        Span<(byte NativeType, TextKeyExtent Extent, int MaxBytes, bool Ascending)> codecs = k <= 16
+            ? stackalloc (byte, TextKeyExtent, int, bool)[k]
+            : new (byte, TextKeyExtent, int, bool)[k];
+        int totalMaxBytes = 0;
+        for (int j = 0; j < k; j++)
+        {
+            SqlKeyColumnSpec spec = specs is not null && j < specs.Count ? specs[j] : default;
+            NativeVariant kv = row[j];
+            var vt = (VarType)kv.Vt;
+            TextKeyExtent extent = (spec.MemoPrefix || spec.UseIndexedPrefix)
+                ? TextKeyExtent.IndexedPrefix
+                : TextKeyExtent.WholeSeekArgument;
+            int units = 0;
+            VarType effective = vt == VarType.Null ? VarType.Empty : vt;
+            if (vt == VarType.Bstr)
+            {
+                ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
+                if (spec.IsGuid)
+                {
+                    if (chars.Length < 8 || !chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase) || !chars.EndsWith("}")
+                        || !Guid.TryParse(chars[6..^1], out _))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    units = extent == TextKeyExtent.IndexedPrefix ? Math.Min(chars.Length, 255) : chars.Length;
+                }
+            }
+            else if (vt == (VarType.Array | VarType.UI1))
+            {
+                if (kv.Pointer == 0 || spec.BareNativeType is not (NativeTypes.Binary or NativeTypes.ExtendedDateTime))
+                {
+                    return false;
+                }
+                (int Lower, int Count)[] shape = SafeArrays.Shape(kv.Pointer);
+                if (shape.Length != 1
+                    || (spec.BareNativeType == NativeTypes.Binary && shape[0].Count == 0)
+                    || (spec.BareNativeType == NativeTypes.ExtendedDateTime && shape[0].Count != 42))
+                {
+                    return false;
+                }
+                units = shape[0].Count;
+            }
+
+            if (!TryResolveFieldCodec(effective, spec.IsGuid, spec.BareNativeType, collation, units, out byte nt, out int mb))
+            {
+                return false;
+            }
+            codecs[j] = (nt, extent, mb, !spec.Descending);
+            totalMaxBytes += mb;
+        }
+
+        int needed = Math.Max(IndexKeys.MaxUnshortenedKey, totalMaxBytes);
+        byte[]? rented = needed > 1024 ? ArrayPool<byte>.Shared.Rent(needed) : null;
+        Span<byte> scratch = rented is null ? stackalloc byte[1024] : rented.AsSpan(0, needed);
+        byte[]? guidBuf = null;
+        char[]? textScratch = null;
+        try
+        {
+            int pos = 0;
+            for (int j = 0; j < k; j++)
+            {
+                (byte nt, TextKeyExtent ext, int mb, bool asc) = codecs[j];
+                if (!TryWriteField(scratch[pos..], row[j], nt, ext, mb, collation, asc, ref guidBuf, ref textScratch, out int written))
+                {
+                    return false;
+                }
+                pos += written;
+            }
+            exceededUnshortened = pos > IndexKeys.MaxUnshortenedKey;
+            finalLength = IndexKeys.FinishComposite(scratch, pos);
+            if (finalLength > destination.Length)
+            {
+                return false;
+            }
+            scratch[..finalLength].CopyTo(destination);
+            return true;
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+            if (textScratch is not null)
+            {
+                ArrayPool<char>.Shared.Return(textScratch);
+            }
+        }
+    }
+}
 
 /// <summary>
 /// Qualified relational comparator over tuple/key <see cref="NativeVariant"/> spans (II-11 §§10–13, T-SQL-31, T-SQL-35).
-/// Always applies <see cref="RelationalOrder"/> and never substitutes raw VARIANT byte equality.
+/// Always applies <see cref="RelationalOrder"/> (or <see cref="CompositeSqlKeys"/> when uniform <see cref="IndexKeys"/>
+/// composite key ordering applies) and never substitutes raw VARIANT byte equality.
 /// </summary>
 public sealed class SqlKeyComparer
 {
-    public SqlKeyComparer(TextCollation? collation, IReadOnlyList<SqlKeyColumnSpec>? columns = null)
+    public SqlKeyComparer(TextCollation? collation, IReadOnlyList<SqlKeyColumnSpec>? columns = null, bool useCompositeIndexKeys = false)
     {
         Collation = collation;
         Columns = columns;
+        UseCompositeIndexKeys = useCompositeIndexKeys && collation is DatabaseCollation;
     }
 
     public TextCollation? Collation { get; }
 
     public IReadOnlyList<SqlKeyColumnSpec>? Columns { get; }
+
+    internal bool UseCompositeIndexKeys { get; set; }
+
+    internal bool SawCompositeOverflow { get; private set; }
 
     public bool TryCompare(
         ReadOnlySpan<NativeVariant> left,
@@ -42,6 +399,33 @@ public sealed class SqlKeyComparer
                 "TempWork.KeyArityMismatch",
                 $"key cell count mismatch ({left.Length} vs {right.Length})");
             return false;
+        }
+        if (UseCompositeIndexKeys && Collation is DatabaseCollation dbCol && left.Length > 0)
+        {
+            bool pairUniform = true;
+            for (int i = 0; i < left.Length; i++)
+            {
+                if (left[i].Vt != (ushort)VarType.Null && right[i].Vt != (ushort)VarType.Null && left[i].Vt != right[i].Vt)
+                {
+                    pairUniform = false;
+                    break;
+                }
+            }
+            if (pairUniform)
+            {
+                Span<byte> keyL = stackalloc byte[IndexKeys.MaxUnshortenedKey];
+                Span<byte> keyR = stackalloc byte[IndexKeys.MaxUnshortenedKey];
+                if (CompositeSqlKeys.TryEncodeFinishedKey(left, Columns, dbCol, keyL, out int lenL, out bool overL)
+                    && CompositeSqlKeys.TryEncodeFinishedKey(right, Columns, dbCol, keyR, out int lenR, out bool overR))
+                {
+                    if (overL || overR)
+                    {
+                        SawCompositeOverflow = true;
+                    }
+                    order = IndexKeys.Compare(keyL[..lenL], keyR[..lenR]);
+                    return true;
+                }
+            }
         }
         for (int i = 0; i < left.Length; i++)
         {
