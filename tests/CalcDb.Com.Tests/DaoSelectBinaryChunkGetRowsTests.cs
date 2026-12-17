@@ -1011,7 +1011,7 @@ public sealed unsafe class DaoSelectBinaryChunkGetRowsTests : IDisposable
         Assert.False(BoolValue(Ok(Get(rdRow0, "EOF"))));
 
         AssertNotModelled(Method(rdExprSecond, "GetRows", 10), "NotModelled.GetRowsDeletedRowExpression");
-        AssertNotModelled(Method(rdExprFirst, "GetRows", 10), "NotModelled.GetRowsCell");
+        AssertNotModelled(Method(rdExprFirst, "GetRows", 10), "NotModelled.SelectDeletedRowExpression");
 
         using (OwnedVariant skipped = TakeArray(Ok(Method(rdLater, "GetRows", 10))))
         {

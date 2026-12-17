@@ -5,6 +5,7 @@ using CalcDb.Com.Host;
 using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Storage;
+using CalcDb.Storage.Windows;
 
 namespace CalcDb.Com.OleDb;
 
@@ -219,7 +220,7 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
             return OleDbHResults.E_FAIL;
         }
 
-        if (SessionFile.OpenReader(fullPath, out _) is not { } file)
+        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out _) is not { } file)
         {
             return OleDbHResults.E_FAIL;
         }

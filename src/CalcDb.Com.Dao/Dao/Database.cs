@@ -5390,6 +5390,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ? CallResult.Fail(Failure.NotModelled(f.NotModelled!, f.Message))
                 : CallResult.Fail(Failure.Dao(f.Number, "DAO.QueryDef", f.Message));
         }
+        if (Profile.Format == FileFormat.Jet4
+            && compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter && r.Flag is 19 or 20))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefParameterTypeMdb",
+                "QueryDef.SQL put with PARAMETERS BigInt (19) or DateTime2 (20) on Jet 4 MDB (only ACCDB is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
+        }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.SQL put: " + writerFailure));
@@ -5679,6 +5686,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return f.IsNotModelled
                 ? CallResult.Fail(Failure.NotModelled(f.NotModelled!, f.Message))
                 : CallResult.Fail(Failure.Dao(f.Number, "DAO.QueryDefs", f.Message));
+        }
+        if (Profile.Format == FileFormat.Jet4
+            && compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter && r.Flag is 19 or 20))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefParameterTypeMdb",
+                "CreateQueryDef with PARAMETERS BigInt (19) or DateTime2 (20) on Jet 4 MDB (only ACCDB is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
         }
 
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
@@ -6615,6 +6629,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (owing is null && !pooled.DeferredObligations.HasWork)
         {
+            DrainNonCommitCloseState(pooled, fallbackCoordinator);
             return CallResult.Nothing;
         }
         TransactionCoordinator primary = owing is { Count: > 0 } ? owing[0] : fallbackCoordinator;
@@ -6639,7 +6654,31 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return EditPublication.Open(open, "Database.Close could not write its closing commit: " + detail);
         }
+        DrainNonCommitCloseState(pooled, primary);
         return CallResult.Nothing;
+    }
+
+    private static void DrainNonCommitCloseState(PooledFileSession pooled, TransactionCoordinator primary)
+    {
+        PageCache cache = pooled.Session.Cache;
+        var discard = new PooledCloseObligations();
+        bool drainedPrimary = false;
+        foreach (TransactionCoordinator coordinator in pooled.Coordinators)
+        {
+            if (ReferenceEquals(coordinator, primary))
+            {
+                drainedPrimary = true;
+            }
+            if (!coordinator.NeedsCloseCommit(cache))
+            {
+                coordinator.TransferCloseObligationsTo(cache, discard);
+            }
+        }
+        if (!drainedPrimary && !primary.NeedsCloseCommit(cache))
+        {
+            primary.TransferCloseObligationsTo(cache, discard);
+        }
+        pooled.DeferredObligations.Clear();
     }
 
     internal IReadOnlyList<ComplexColumnInfo>? ResolveComplexColumns(int tableId, out string? failure) =>

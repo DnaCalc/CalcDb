@@ -1530,6 +1530,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     CallResult cell = rows == 0 && _frame is { Mode: not EditMode.None } ? FieldObject.ReadValue(this, column) : FieldObject.StoredValue(this, column);
                     if (cell.Failure is { } failure)
                     {
+                        if (failure.Kind == FailureKind.NotModelled)
+                        {
+                            return cell;
+                        }
                         bool isDecimal38 = column.TypeCode == NativeTypes.Numeric
                             && column.CalculatedResultType is null
                             && column.NumericPrecision == 38

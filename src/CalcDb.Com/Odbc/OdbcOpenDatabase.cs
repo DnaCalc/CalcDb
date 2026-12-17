@@ -7,6 +7,7 @@ using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
+using CalcDb.Storage.Windows;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Com.Odbc;
@@ -251,7 +252,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             return false;
         }
 
-        if (SessionFile.OpenReader(fullPath, out var openResult) is not { } file)
+        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out var openResult) is not { } file)
         {
             sqlState = "HY000";
             nativeError = -1032;
