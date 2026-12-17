@@ -1772,7 +1772,9 @@ public sealed class PagePin : IDisposable
 /// <summary>
 /// A zero-allocation value-type pin on one immutable image in a stable frame (II-03 §3.3, II-15 §28, RQ-PERF-01/02,
 /// perf-pagepin-struct). Single-owner handle: <see cref="Dispose"/> is idempotent on the same variable and tracks a
-/// per-frame lease bit so even an accidental struct copy can never double-unpin a frame or corrupt another pin's count.
+/// 64-slot round-robin per-frame lease bit plus frame generation, catching immediate double-dispose and post-rebind
+/// stale copies without corrupting other pins' counts (falling back to a tracked <see cref="PagePin"/> above 64
+/// concurrent leases on one frame).
 /// </summary>
 public struct PagePinLease : IDisposable
 {

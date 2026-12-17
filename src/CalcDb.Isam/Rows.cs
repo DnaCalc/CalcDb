@@ -344,26 +344,26 @@ public static class UsageMaps
         var at = RowId.From(map);
         MapRules m = d.Map;
         uint refBitmapPage = 0;
-        ReadOnlyMemory<byte> mapMem;
-        using PinLeaseResult mapLease = mapHold is null ? cache.PinLease(map.Page) : default;
-        if (mapHold is not null)
+        using (PinLeaseResult mapLease = mapHold is null ? cache.PinLease(map.Page) : default)
         {
-            if (!mapHold.TryGetBytes(map.Page, out mapMem, out _, out _))
+            ReadOnlyMemory<byte> mapMem;
+            if (mapHold is not null)
             {
-                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
-                return false;
+                if (!mapHold.TryGetBytes(map.Page, out mapMem, out _, out _))
+                {
+                    failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                    return false;
+                }
             }
-        }
-        else
-        {
-            if (!mapLease.Succeeded)
+            else
             {
-                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
-                return false;
+                if (!mapLease.Succeeded)
+                {
+                    failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                    return false;
+                }
+                mapMem = mapLease.Memory;
             }
-            mapMem = mapLease.Memory;
-        }
-        {
             ReadOnlySpan<byte> mapBytes = mapMem.Span;
             SlotView? slot = DataPages.CheckedSlot(mapBytes, map.Row, d, out string? slotFailure);
             if (slot is not { } s)

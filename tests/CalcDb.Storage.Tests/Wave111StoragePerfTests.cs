@@ -76,6 +76,14 @@ public sealed class Wave111StoragePerfTests
         }
 
         // Release in interleaved order (fallback leases + bit-tracked leases mixed).
+        // Verify fallback (>64) lease double-dispose and stale-copy dispose are idempotent via PagePin._released
+        // and leave all 64 bit-tracked leases intact.
+        PagePinLease fallbackCopy = leases[65];
+        leases[65].Dispose();
+        leases[65].Dispose();
+        fallbackCopy.Dispose();
+        Assert.Equal(leaseCount - 1, cache.Counters.TotalPins);
+
         for (int i = leaseCount - 1; i >= 0; i -= 2)
         {
             leases[i].Dispose();
@@ -213,6 +221,50 @@ public sealed class Wave111StoragePerfTests
 
         gate2.Set();
         Assert.Equal(PinFailureKind.Cancelled, await cancelLead);
+
+        source.Gate = null;
+        Conservation.Settled(cache);
+    }
+
+    [Fact]
+    public async Task NonCancelable_leader_with_canceling_follower_completes_cleanly_without_unwanted_signal()
+    {
+        var source = new ControlledSource();
+        var cache = new PageCache(source, 1, PageSize, 8);
+
+        // Warm pool with an uncontended miss first.
+        using (PinLeaseResult warm = cache.PinLease(0))
+        {
+            Assert.True(warm.Succeeded);
+        }
+
+        using var gate = new ManualResetEventSlim(false);
+        source.Gate = gate;
+        source.LoadStarted.Reset();
+
+        // Non-cancelable leader (_unwanted stays null) coalesced with a cancelable follower that cancels mid-load.
+        var leadTask = Task.Run(() =>
+        {
+            using PinLeaseResult res = cache.PinLease(77, cancellation: CancellationToken.None);
+            Assert.True(res.Succeeded);
+            return res.Bytes[0];
+        });
+        Assert.True(source.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        using var followerCts = new CancellationTokenSource();
+        var followerTask = Task.Run(() =>
+        {
+            using PinLeaseResult res = cache.PinLease(77, cancellation: followerCts.Token);
+            return res.Failure;
+        });
+        Assert.True(SpinWait.SpinUntil(() => cache.Counters.CoalescedWaits == 1, TimeSpan.FromSeconds(5)));
+
+        followerCts.Cancel();
+        Assert.Equal(PinFailureKind.Cancelled, await followerTask);
+        Assert.False(source.SawUnwanted);
+
+        gate.Set();
+        Assert.Equal(ControlledSource.Marker(cache.CurrentImage(77)), await leadTask);
 
         source.Gate = null;
         Conservation.Settled(cache);
