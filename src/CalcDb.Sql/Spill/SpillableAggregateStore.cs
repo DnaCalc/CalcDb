@@ -109,6 +109,14 @@ public static class AggregateStateCodec
         failure = null;
         int keyCount = state.Keys.Length;
         int aggCount = state.Accumulators.Length;
+        if (keyCount > ushort.MaxValue || aggCount > ushort.MaxValue)
+        {
+            failure = SqlFailure.TempWork(
+                SqlPhase.Open,
+                "TempWork.TooManyCells",
+                $"aggregate state arity ({keyCount}, {aggCount}) exceeds ushort.MaxValue");
+            return false;
+        }
         if (state.CompletedCellCount < 0 || state.CompletedCellCount > aggCount)
         {
             failure = SqlFailure.TempWork(
@@ -119,7 +127,8 @@ public static class AggregateStateCodec
         }
 
         int maxFrame = context?.MaxRecordFrameBytes ?? TempCodecContext.DefaultMaxRecordFrameBytes;
-        ulong minTotalBytes = (ulong)EnvelopeHeaderBytes + ((ulong)aggCount * FixedAccumulatorBytes) + TempRecordCodec.HeaderBytes;
+        ulong prefixBytes = (ulong)EnvelopeHeaderBytes + ((ulong)aggCount * FixedAccumulatorBytes);
+        ulong minTotalBytes = prefixBytes + TempRecordCodec.HeaderBytes;
         if (minTotalBytes > (ulong)maxFrame)
         {
             failure = SqlFailure.ResourceExceeded(
@@ -135,8 +144,8 @@ public static class AggregateStateCodec
         BinaryPrimitives.WriteUInt32LittleEndian(env[4..], state.DescriptorVersion);
         BinaryPrimitives.WriteUInt64LittleEndian(env[8..], state.StateVersion);
         BinaryPrimitives.WriteInt32LittleEndian(env[16..], state.CompletedCellCount);
-        BinaryPrimitives.WriteUInt16LittleEndian(env[20..], checked((ushort)keyCount));
-        BinaryPrimitives.WriteUInt16LittleEndian(env[22..], checked((ushort)aggCount));
+        BinaryPrimitives.WriteUInt16LittleEndian(env[20..], (ushort)keyCount);
+        BinaryPrimitives.WriteUInt16LittleEndian(env[22..], (ushort)aggCount);
 
         // Write fixed numeric accumulator array (69 bytes per accumulator).
         if (aggCount > 0)
@@ -157,20 +166,23 @@ public static class AggregateStateCodec
             }
         }
 
-        // Write group keys + retained aggregate Value variants using TempRecordCodec.
+        // Write group keys + retained aggregate Value variants using TempRecordCodec with the remaining frame budget
+        // so any frame overflow unwinds registered TempOwnerHandles and COM refcounts atomically (Gate 4 F-1).
         var variants = new NativeVariant[keyCount + aggCount];
         state.Keys.CopyTo(variants, 0);
         for (int a = 0; a < aggCount; a++)
         {
             variants[keyCount + a] = state.Accumulators[a].Value;
         }
-        if (!TempRecordCodec.TryEncode(
+        int remainingFrameBudget = maxFrame - (int)prefixBytes;
+        if (!TempRecordCodec.TryEncodeCore(
                 variants,
                 state.OrderToken,
                 provenanceHandle: state.DescriptorVersion,
                 keyDescriptorId,
                 flags: 0,
                 destination,
+                remainingFrameBudget,
                 out failure,
                 context,
                 cancellation))

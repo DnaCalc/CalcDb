@@ -835,6 +835,29 @@ public static unsafe class TempRecordCodec
         List<byte> destination,
         out SqlFailure? failure,
         TempCodecContext? context = null,
+        CancellationToken cancellation = default) =>
+        TryEncodeCore(
+            cells,
+            orderToken,
+            provenanceHandle,
+            keyDescriptorId,
+            flags,
+            destination,
+            context?.MaxRecordFrameBytes ?? TempCodecContext.DefaultMaxRecordFrameBytes,
+            out failure,
+            context,
+            cancellation);
+
+    internal static bool TryEncodeCore(
+        ReadOnlySpan<NativeVariant> cells,
+        long orderToken,
+        uint provenanceHandle,
+        uint keyDescriptorId,
+        uint flags,
+        List<byte> destination,
+        int maxFrame,
+        out SqlFailure? failure,
+        TempCodecContext? context = null,
         CancellationToken cancellation = default)
     {
         failure = null;
@@ -843,8 +866,15 @@ public static unsafe class TempRecordCodec
             failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.TooManyCells", $"cell count {cells.Length} exceeds ushort.MaxValue");
             return false;
         }
+        if (maxFrame < HeaderBytes)
+        {
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempRecordFrameTooLarge",
+                $"encoded temporary record minimum length {HeaderBytes} exceeds limit {maxFrame}");
+            return false;
+        }
 
-        int maxFrame = context?.MaxRecordFrameBytes ?? (16 * 1024 * 1024);
         int startPos = destination.Count;
         CollectionsMarshal.SetCount(destination, startPos + HeaderBytes);
         Span<byte> hdr = CollectionsMarshal.AsSpan(destination)[startPos..];

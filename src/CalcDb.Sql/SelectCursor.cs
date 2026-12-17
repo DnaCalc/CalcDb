@@ -7310,7 +7310,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     NativeVariant dx = a, dy = b;
                     return new ReadOnlySpan<byte>((byte*)&dx + 2, 14).SequenceEqual(new ReadOnlySpan<byte>((byte*)&dy + 2, 14));
                 case VarType.Bstr:
-                    return Bstrs.Chars(a.Pointer).SequenceEqual(Bstrs.Chars(b.Pointer));
+                    return Bstrs.Bytes(a.Pointer).SequenceEqual(Bstrs.Bytes(b.Pointer));
                 case VarType.Array | VarType.UI1:
                     {
                         if (a.Pointer == b.Pointer)
@@ -7321,8 +7321,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             return false;
                         }
-                        (int lowerA, int countA) = SafeArrays.Shape(a.Pointer)[0];
-                        (int lowerB, int countB) = SafeArrays.Shape(b.Pointer)[0];
+                        (int Lower, int Count)[] shapeA = SafeArrays.Shape(a.Pointer);
+                        (int Lower, int Count)[] shapeB = SafeArrays.Shape(b.Pointer);
+                        if (shapeA.Length != 1 || shapeB.Length != 1)
+                        {
+                            return false;
+                        }
+                        (int lowerA, int countA) = shapeA[0];
+                        (int lowerB, int countB) = shapeB[0];
                         if (lowerA != lowerB || countA != countB)
                         {
                             return false;
@@ -7330,9 +7336,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return countA == 0 || new ReadOnlySpan<byte>(SafeArrays.ElementPointer(a.Pointer, lowerA), countA)
                             .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(b.Pointer, lowerB), countB));
                     }
+                case VarType.Unknown or VarType.Dispatch:
+                    return a.Pointer == b.Pointer;
                 default:
-                    NativeVariant x = a, y = b;
-                    return new ReadOnlySpan<byte>(&x, 16).SequenceEqual(new ReadOnlySpan<byte>(&y, 16));
+                    return a.Int64 == b.Int64 && a.Pointer2 == b.Pointer2;
             }
         }
 

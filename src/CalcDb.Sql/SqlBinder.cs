@@ -2429,7 +2429,7 @@ public sealed class BoundSelect : IDisposable
                     return found;
                 }
             }
-            if (aliases.Contains(name))
+            if (!TreatAliasesAsParameters && aliases.Contains(name))
             {
                 failure = ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.AliasReference", $"'{name}' names a result alias: alias precedence is R-SQL-1/3's question (II-11 §2)");
                 return null;

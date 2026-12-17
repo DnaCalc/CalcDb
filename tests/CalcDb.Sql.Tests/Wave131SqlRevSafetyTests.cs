@@ -256,6 +256,16 @@ public sealed unsafe class Wave131SqlRevSafetyTests
         Assert.Null(cxPlan);
         Assert.NotNull(cxFail);
         Assert.Equal("NotModelled.FieldType", cxFail!.NotModelled);
+
+        // 6. Gate 4 F-2: when TreatAliasesAsParameters is true (ORDER BY), a SELECT alias sharing a name with an
+        // unbindable outer column must surface the outer failure (NotModelled.FieldType), not NotModelled.AliasReference.
+        using BoundSelect? aliasMaskPlan = BoundSelect.Prepare(
+            $"SELECT [{cxTable}].ID FROM [{cxTable}] WHERE EXISTS (SELECT 1 AS [{cxCol}] FROM [{refTable}] ORDER BY [{cxCol}])",
+            cxDb,
+            out SqlFailure? aliasMaskFail);
+        Assert.Null(aliasMaskPlan);
+        Assert.NotNull(aliasMaskFail);
+        Assert.Equal("NotModelled.FieldType", aliasMaskFail!.NotModelled);
     }
 
     // =================================================================================================================
@@ -310,6 +320,27 @@ public sealed unsafe class Wave131SqlRevSafetyTests
         NativeVariant decDiffScale = OwnedVariant.DecimalCell(DecimalValue.FromDecimal(1.00m));
         Assert.True(SelectCursor.AreVariantsSame(decA, decB));
         Assert.False(SelectCursor.AreVariantsSame(decA, decDiffScale));
+
+        // Gate 4 F-3: odd-byte-length BSTRs compare exact bytes, VT_UNKNOWN/VT_DISPATCH ignore Reserved1..3,
+        // and multi-dimensional VT_ARRAY|VT_UI1 does not throw.
+        using OwnedVariant oddA = OwnedVariant.FromBstrBytes([(byte)'a']);
+        using OwnedVariant oddB = OwnedVariant.FromBstrBytes([(byte)'b']);
+        using OwnedVariant oddA2 = OwnedVariant.FromBstrBytes([(byte)'a']);
+        Assert.False(SelectCursor.AreVariantsSame(*oddA.Pointer, *oddB.Pointer));
+        Assert.True(SelectCursor.AreVariantsSame(*oddA.Pointer, *oddA2.Pointer));
+
+        var unkA = new NativeVariant { Vt = (ushort)VarType.Unknown, Reserved1 = 0x1111, Pointer = 0x1234 };
+        var unkB = new NativeVariant { Vt = (ushort)VarType.Unknown, Reserved2 = 0x2222, Pointer = 0x1234 };
+        var unkC = new NativeVariant { Vt = (ushort)VarType.Unknown, Pointer = 0x5678 };
+        Assert.True(SelectCursor.AreVariantsSame(unkA, unkB));
+        Assert.False(SelectCursor.AreVariantsSame(unkA, unkC));
+
+        nint arr2dA = SafeArrays.Create(VarType.UI1, (0, 2), (0, 2));
+        nint arr2dB = SafeArrays.Create(VarType.UI1, (0, 2), (0, 2));
+        using OwnedVariant own2dA = OwnedVariant.TakeArray(arr2dA, VarType.UI1);
+        using OwnedVariant own2dB = OwnedVariant.TakeArray(arr2dB, VarType.UI1);
+        Assert.True(SelectCursor.AreVariantsSame(*own2dA.Pointer, *own2dA.Pointer));
+        Assert.False(SelectCursor.AreVariantsSame(*own2dA.Pointer, *own2dB.Pointer));
     }
 
     [Fact]
@@ -562,6 +593,35 @@ public sealed unsafe class Wave131SqlRevSafetyTests
             Assert.Equal(145, consumed);
             Assert.Equal(3, decoded!.Accumulators[0].Count);
         }
+
+        // Gate 4 F-1: when envelope + fixed accumulators + inner record exceeds maxFrame while inner record alone
+        // fits maxFrame, COM TempOwnerTable handles/refcounts/budget leases must unwind atomically without leaking.
+        using var comObj = new FakeComUnknown(initialRefCount: 1);
+        var ownerBudget = new SqlExecutionBudget(ordinaryLimitBytes: 16 * 1024, cleanupReserveBytes: 4096);
+        using var ownerTable = new TempOwnerTable(tableIncarnation: 11, maxEntries: 8, budget: ownerBudget);
+        // 1 key (I4 = 12 bytes) + 1 agg (VT_UNKNOWN handle = 20 bytes): inner record = 32 + 12 + 20 = 64 bytes.
+        // Total aggregate envelope = 24 + 69 + 64 = 157 bytes. Choose maxFrame = 150 (64 <= 150 < 157).
+        var comCtx = new TempCodecContext(ownerTable: ownerTable, maxRecordFrameBytes: 150);
+        using var comGroup = new AggregateGroupState(
+            keys: [new NativeVariant { Vt = (ushort)VarType.I4, Int64 = 9 }],
+            accumulators: [new SqlAggregateAccumulator { Value = new NativeVariant { Vt = (ushort)VarType.Unknown, Pointer = comObj.Pointer }, Seen = true }],
+            stateVersion: 1,
+            descriptorVersion: 1,
+            completedCellCount: 1,
+            orderToken: 0);
+        // AddRef once for comGroup's own Value disposal (SelectValues.Clear calls Release on Dispose).
+        _ = SelectValues.AddRefUnknown(comObj.Pointer);
+        Assert.Equal(2, comObj.RefCount);
+
+        var comDest = new List<byte> { 0xDE, 0xAD };
+        Assert.False(AggregateStateCodec.TryEncode(comGroup, keyDescriptorId: 1, comDest, out SqlFailure? comFail, comCtx));
+        Assert.NotNull(comFail);
+        Assert.Equal(SqlFailureKind.ResourceLimit, comFail!.Kind);
+        Assert.Equal("Resource.TempRecordFrameTooLarge", comFail.FailureCode);
+        Assert.Equal([0xDE, 0xAD], comDest);
+        Assert.Equal(0, ownerTable.ActiveCount);
+        Assert.Equal(0, ownerBudget.OrdinaryUsedBytes);
+        Assert.Equal(2, comObj.RefCount); // Only caller + comGroup remain; TempOwnerTable handle was unwound.
     }
 
     [Fact]
