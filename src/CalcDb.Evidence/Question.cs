@@ -15,7 +15,7 @@ public sealed record Question
 
     public string Schema { get; init; } = CurrentSchema;
 
-    /// <summary>Probe identity, for example <c>r-oracle-1/table-read</c>.</summary>
+    /// <summary>Probe identity in <c>&lt;folder&gt;/&lt;question&gt;</c> form.</summary>
     public required string Probe { get; init; }
 
     public required IReadOnlyList<string> BookRefs { get; init; }
