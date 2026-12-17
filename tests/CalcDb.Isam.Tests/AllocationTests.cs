@@ -66,9 +66,10 @@ public sealed class AllocationTests(ITestOutputHelper output)
         double move = PerRow(rs, _ => { });
         double read = PerRow(rs, r => r.Read(id));
         output.WriteLine($"move {move:F1} B/row, move+read(ID) {read:F1} B/row");
-        // Budget (The Plan §3.2): the pins are per page, not per row; 2026-11-18 measured 5.3 and 10.6 B/row.
-        Assert.True(move < 16, $"movement allocates {move:F1} B/row");
-        Assert.True(read < 32, $"movement and a Long read allocate {read:F1} B/row");
+        // Budget (The Plan §3.2, perf-pagepin-struct): value-type PagePinLease eliminates per-page PagePin allocations
+        // (before: 5.3 B/row; after: 0.0 B/row for both movement and Long reads).
+        Assert.True(move < 1, $"movement allocates {move:F1} B/row");
+        Assert.True(read < 1, $"movement and a Long read allocate {read:F1} B/row");
     }
 
     [Fact]
@@ -84,10 +85,10 @@ public sealed class AllocationTests(ITestOutputHelper output)
             compressed += rs.ReadText(v).Shape.Compressed ? 1 : 0;
         }
         output.WriteLine($"move+read(V) {read:F1} B/row, move+borrowed read(V) {borrowed:F1} B/row; {compressed} of {rows} values compressed");
-        // Budget (The Plan §3.2, task n7mw): a decoded Text read copies its payload once, into its string; the borrowed
-        // read for direct BSTR construction (D-STRING-1) copies nothing. 2026-11-18 measured 234.6 and 10.6 B/row.
+        // Budget (The Plan §3.2, task n7mw, perf-pagepin-struct): a decoded Text read copies its payload once into its
+        // string (224.0 B/row); the borrowed read for direct BSTR construction (D-STRING-1) allocates 0.0 B/row.
         Assert.True(read < (2 * 120) + 64, $"movement and a Text(120) read allocate {read:F1} B/row");
-        Assert.True(borrowed < 16, $"movement and a borrowed Text read allocate {borrowed:F1} B/row");
+        Assert.True(borrowed < 1, $"movement and a borrowed Text read allocate {borrowed:F1} B/row");
     }
 
     [Fact]
@@ -124,10 +125,10 @@ public sealed class AllocationTests(ITestOutputHelper output)
         double seekAndRead = PerCall(read: true);
         double seek = PerCall(read: false);
         output.WriteLine($"Seek = {seek:F1} B/call, Seek = and read(ID) {seekAndRead:F1} B/call; first pass, index pages decoded, {cold:F1} B/call");
-        // Budget (The Plan §3.2): the Seek allocates nothing; the read after it pins the row's page, one PagePin per
-        // page change (scattered keys change page on nearly every call). 2026-11-18 measured 0 and 96 B/call.
+        // Budget (The Plan §3.2, perf-pagepin-struct): resident Seek and scattered-page Long reads allocate 0.0 B/call
+        // via value-type PagePinLease (before: 0.0 and 96.0 B/call).
         Assert.True(seek < 1, $"a resident Seek allocates {seek:F1} B/call");
-        Assert.True(seekAndRead < 128, $"a resident Seek and a Long read allocate {seekAndRead:F1} B/call");
+        Assert.True(seekAndRead < 1, $"a resident Seek and a Long read allocate {seekAndRead:F1} B/call");
     }
 
     [Fact]
@@ -350,12 +351,12 @@ public sealed class AllocationTests(ITestOutputHelper output)
             Assert.Equal(4269, rrRead.Cells);
             Assert.Equal(rrRead.Rows, tcRead.Rows);
             Assert.Equal(rrRead.Cells, tcRead.Cells);
-            // Budget (The Plan §3.2, W99 audit): sharing ScanNavigator's SourceHold with RowBinding cuts pin allocations
-            // in half (before: 10.62 B/row ReadText, 228.98 B/row Read; after: 5.32 B/row ReadText, 223.69 B/row Read).
-            Assert.True(rrText.Bytes / (double)rrText.Rows < 8, $"RowReader.ReadText allocates {rrText.Bytes / (double)rrText.Rows:F2} B/row");
-            Assert.True(tcText.Bytes / (double)tcText.Rows < 8, $"TableCursor.ReadText allocates {tcText.Bytes / (double)tcText.Rows:F2} B/row");
-            Assert.True(rrRead.Bytes / (double)rrRead.Rows < 230, $"RowReader.Read allocates {rrRead.Bytes / (double)rrRead.Rows:F2} B/row");
-            Assert.True(tcRead.Bytes / (double)tcRead.Rows < 230, $"TableCursor.Read allocates {tcRead.Bytes / (double)tcRead.Rows:F2} B/row");
+            // Budget (The Plan §3.2, W99 audit, perf-pagepin-struct): value-type PagePinLease drops all-tables scans
+            // from 5.32 B/row (11,264 B) to 0.15 B/row (320 B for Memo assembly only) on ReadText and 218.51 B/row on Read.
+            Assert.True(rrText.Bytes / (double)rrText.Rows < 1, $"RowReader.ReadText allocates {rrText.Bytes / (double)rrText.Rows:F2} B/row");
+            Assert.True(tcText.Bytes / (double)tcText.Rows < 1, $"TableCursor.ReadText allocates {tcText.Bytes / (double)tcText.Rows:F2} B/row");
+            Assert.True(rrRead.Bytes / (double)rrRead.Rows < 224, $"RowReader.Read allocates {rrRead.Bytes / (double)rrRead.Rows:F2} B/row");
+            Assert.True(tcRead.Bytes / (double)tcRead.Rows < 224, $"TableCursor.Read allocates {tcRead.Bytes / (double)tcRead.Rows:F2} B/row");
         }
         finally
         {

@@ -112,13 +112,21 @@ internal readonly record struct TextRecord
 /// </summary>
 public sealed class SortDescriptor
 {
-    private readonly int[] _directory;
+    private readonly ushort[] _directory;
     private readonly TextRecord[] _records;
     private readonly byte[] _payload;
     private string? _contentHash;
 
-    internal SortDescriptor(TextSortFamily family, IReadOnlyList<SortSourceIdentity> inputs, int[] directory, TextRecord[] records, byte[] payload)
+    internal SortDescriptor(TextSortFamily family, IReadOnlyList<SortSourceIdentity> inputs, ushort[] directory, TextRecord[] records, byte[] payload)
     {
+        ArgumentNullException.ThrowIfNull(directory);
+        ArgumentNullException.ThrowIfNull(records);
+        ArgumentNullException.ThrowIfNull(payload);
+        if (directory.Length != 0x10000)
+        {
+            throw new ArgumentOutOfRangeException(nameof(directory), directory.Length, "Sort descriptor directory must have 65,536 entries.");
+        }
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(records.Length, ushort.MaxValue, nameof(records));
         Family = family;
         Inputs = inputs;
         _directory = directory;
@@ -146,6 +154,9 @@ public sealed class SortDescriptor
 
     /// <summary>Distinct compiled records (the directory shares them between code units).</summary>
     public int RecordCount => _records.Length;
+
+    /// <summary>Compact 16-bit code-unit directory (65,536 entries = 128 KB; W-04/weight-tables-per-sort-order, RQ-PERF-01/02, perf-sort-descriptor-compact).</summary>
+    internal ReadOnlySpan<ushort> Directory => _directory;
 
     internal int MaxInlineBytes { get; }
 
@@ -205,7 +216,7 @@ public sealed class SortDescriptor
         BinaryPrimitives.WriteInt32LittleEndian(dst[offset..], (int)Family);
         offset += sizeof(int);
 
-        foreach (int d in _directory)
+        foreach (ushort d in _directory)
         {
             BinaryPrimitives.WriteInt32LittleEndian(dst[offset..], d);
             offset += sizeof(int);

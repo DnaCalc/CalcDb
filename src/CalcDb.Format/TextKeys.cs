@@ -56,7 +56,7 @@ internal static class SortTableCompiler
         var builder = new Builder(estimatedRecords, estimatedPayload);
         try
         {
-            var directory = new int[0x10000];
+            var directory = new ushort[0x10000];
             Span<byte> scratch0 = stackalloc byte[byte.MaxValue];
             Span<byte> scratch1 = stackalloc byte[byte.MaxValue];
             Span<byte> cleanLine = stackalloc byte[256];
@@ -107,7 +107,7 @@ internal static class SortTableCompiler
         var builder = new Builder(BaseRecords, 512);
         try
         {
-            Span<int> baseRecords = stackalloc int[BaseRecords];
+            Span<ushort> baseRecords = stackalloc ushort[BaseRecords];
             Span<byte> scratch0 = stackalloc byte[byte.MaxValue];
             Span<byte> scratch1 = stackalloc byte[byte.MaxValue];
             Span<byte> cleanLine = stackalloc byte[256];
@@ -128,8 +128,8 @@ internal static class SortTableCompiler
                 baseRecords[c] = builder.Add(p.Class, p.Inline, p.Extra, p.Unprintable, p.Modifier, p.Flag);
             }
 
-            var directory = new int[0x10000];
-            int ignored = builder.Add(TextRecordClass.Ignored, [], [], [], 0, 0);
+            var directory = new ushort[0x10000];
+            ushort ignored = builder.Add(TextRecordClass.Ignored, [], [], [], 0, 0);
             directory.AsSpan(BaseRecords).Fill(ignored);
             baseRecords.CopyTo(directory);
 
@@ -165,7 +165,7 @@ internal static class SortTableCompiler
     /// General's computed weight of a surrogate unit (II-05 §5.3 table): a big-endian 16-bit primary and secondary 3F,
     /// from the unit alone, never from the pair's scalar; high units U+D880..U+DB7F are ignored.
     /// </summary>
-    private static int AddGeneralSurrogate(ref Builder builder, char c)
+    private static ushort AddGeneralSurrogate(ref Builder builder, char c)
     {
         int weight;
         byte secondary;
@@ -531,7 +531,7 @@ internal static class SortTableCompiler
             }
         }
 
-        public int Add(
+        public ushort Add(
             TextRecordClass recordClass,
             ReadOnlySpan<byte> inline,
             ReadOnlySpan<byte> extra,
@@ -561,12 +561,16 @@ internal static class SortTableCompiler
                 int existingIndex = stored - 1;
                 if (records[existingIndex] == record)
                 {
-                    return existingIndex;
+                    return (ushort)existingIndex;
                 }
                 slot = (slot + 1) & mask;
             }
 
             int index = _recordCount;
+            if (index >= ushort.MaxValue)
+            {
+                throw new InvalidDataException($"Sort table exceeds compact directory capacity of {ushort.MaxValue} distinct records.");
+            }
             if (index == records.Length)
             {
                 GrowRecords();
@@ -580,7 +584,7 @@ internal static class SortTableCompiler
             {
                 GrowRecordBuckets();
             }
-            return index;
+            return (ushort)index;
         }
 
         private int Slice(ReadOnlySpan<byte> bytes)
@@ -716,7 +720,7 @@ internal static class SortTableCompiler
             _sliceGrowAt = (int)((long)newCapacity * 7 / 10);
         }
 
-        public readonly SortDescriptor Build(TextSortFamily family, IReadOnlyList<SortSourceIdentity> inputs, int[] directory) =>
+        public readonly SortDescriptor Build(TextSortFamily family, IReadOnlyList<SortSourceIdentity> inputs, ushort[] directory) =>
             new(
                 family,
                 inputs,

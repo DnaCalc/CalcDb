@@ -552,8 +552,8 @@ public sealed class IndexNavigator
         {
             return kept.Page;
         }
-        using PagePin? pin = (overlay is not null ? overlay.Pin(page) : _source.Cache.Pin(page)).Pin;
-        if (pin is null)
+        using PinLeaseResult pin = overlay is not null ? overlay.PinLease(page) : _source.Cache.PinLease(page);
+        if (!pin.Succeeded)
         {
             Fail($"index page {page} could not be pinned", page);
             return null;

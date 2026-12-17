@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace CalcDb.Storage;
 
 /// <summary>A native page of one file incarnation, in one allocation lifetime (II-03 §3.1). Reuse of the page number makes a new one.</summary>
@@ -60,6 +62,48 @@ public enum PinFailureKind
 public readonly record struct PinResult(PagePin? Pin, PinFailureKind? Failure, string? Detail = null)
 {
     public bool Succeeded => Pin is not null;
+}
+
+/// <summary>
+/// A zero-allocation value-type pin outcome (II-03 §3.3, II-15 §28, RQ-PERF-01/02, perf-pagepin-struct).
+/// Dispose the result directly or transfer ownership via <see cref="TakeLease"/>.
+/// </summary>
+public struct PinLeaseResult : IDisposable
+{
+    private PagePinLease _lease;
+
+    internal PinLeaseResult(PagePinLease lease)
+    {
+        _lease = lease;
+        Failure = null;
+        Detail = null;
+    }
+
+    internal PinLeaseResult(PinFailureKind failure, string? detail = null)
+    {
+        _lease = default;
+        Failure = failure;
+        Detail = detail;
+    }
+
+    public readonly bool Succeeded => _lease.IsHeld;
+
+    public PinFailureKind? Failure { get; }
+
+    public string? Detail { get; }
+
+    public readonly ImageId Image => _lease.Image;
+
+    public readonly FrameHandle Frame => _lease.Frame;
+
+    public readonly ReadOnlySpan<byte> Bytes => _lease.Bytes;
+
+    public readonly ReadOnlyMemory<byte> Memory => _lease.Memory;
+
+    /// <summary>Move ownership of the held <see cref="PagePinLease"/> out of this result, leaving this result empty.</summary>
+    public PagePinLease TakeLease() => _lease.Move();
+
+    public void Dispose() => _lease.Dispose();
 }
 
 /// <summary>The state of a page's native source (II-03 §3.2 <c>physical_state</c>).</summary>
@@ -153,6 +197,9 @@ public sealed record CacheCounters
 /// </remarks>
 public sealed partial class PageCache
 {
+    private const int MaxPoolSize = 64;
+    private static readonly PageLoad UnexpectedLoadFailure = new(false, "The page load failed unexpectedly.");
+
     private readonly Lock _latch = new();
     private readonly IPageSource _source;
     private readonly ISpillStore? _spill;
@@ -161,6 +208,9 @@ public sealed partial class PageCache
     private readonly Queue<FrameHandle> _scanOrder = new();
     private readonly Dictionary<ImageId, ImageRecord> _directory = [];
     private readonly Dictionary<ulong, PageEntry> _pages = [];
+    private readonly Stack<LoadToken> _loadTokenPool = new();
+    private readonly Stack<ImageRecord> _imageRecordPool = new();
+    private readonly Stack<PageEntry> _pageEntryPool = new();
     private readonly HashSet<LockerId> _rollbackExtentOwners = [];
     private readonly HashSet<LockerId> _abandonedRollbackExtentOwners = [];
     private readonly int _scanAllowance;
@@ -456,14 +506,57 @@ public sealed partial class PageCache
         }
     }
 
-    public PinResult Pin(ImageId target, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default) =>
-        PinCore(target, admission, allowWhenOrdinaryClosed: false, cancellation);
-
-    internal PinResult PinForResolution(ImageId target) =>
-        PinCore(target, AdmissionClass.ReuseCandidate, allowWhenOrdinaryClosed: true, CancellationToken.None);
-
-    private PinResult PinCore(ImageId target, AdmissionClass admission, bool allowWhenOrdinaryClosed, CancellationToken cancellation)
+    public PinResult Pin(ImageId target, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default)
     {
+        PinCore(target, admission, allowWhenOrdinaryClosed: false, asLease: false, out PagePin? pin, out _, out PinFailureKind? failure, out string? detail, cancellation);
+        return pin is not null ? new PinResult(pin, null) : new PinResult(null, failure, detail);
+    }
+
+    /// <summary>
+    /// Zero-allocation value-type PinPage (II-03 §4.1, perf-pagepin-struct) for the current image of
+    /// <paramref name="pageNumber"/>. Mirrors <see cref="Pin(ulong, AdmissionClass, CancellationToken)"/> without
+    /// allocating a heap <see cref="PagePin"/> on steady-state hits or uncontended misses.
+    /// </summary>
+    public PinLeaseResult PinLease(ulong pageNumber, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default)
+    {
+        while (true)
+        {
+            PinLeaseResult result = PinLease(CurrentImage(pageNumber), admission, cancellation);
+            if (result.Failure != PinFailureKind.NoSource || !WaitForPublication(pageNumber, cancellation))
+            {
+                return result;
+            }
+        }
+    }
+
+    /// <summary>Zero-allocation value-type PinPage for a specific <see cref="ImageId"/> (II-03 §4.1, perf-pagepin-struct).</summary>
+    public PinLeaseResult PinLease(ImageId target, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default)
+    {
+        PinCore(target, admission, allowWhenOrdinaryClosed: false, asLease: true, out _, out PagePinLease lease, out PinFailureKind? failure, out string? detail, cancellation);
+        return lease.IsHeld ? new PinLeaseResult(lease) : new PinLeaseResult(failure!.Value, detail);
+    }
+
+    internal PinResult PinForResolution(ImageId target)
+    {
+        PinCore(target, AdmissionClass.ReuseCandidate, allowWhenOrdinaryClosed: true, asLease: false, out PagePin? pin, out _, out PinFailureKind? failure, out string? detail, CancellationToken.None);
+        return pin is not null ? new PinResult(pin, null) : new PinResult(null, failure, detail);
+    }
+
+    private void PinCore(
+        ImageId target,
+        AdmissionClass admission,
+        bool allowWhenOrdinaryClosed,
+        bool asLease,
+        out PagePin? pin,
+        out PagePinLease lease,
+        out PinFailureKind? failure,
+        out string? detail,
+        CancellationToken cancellation)
+    {
+        pin = null;
+        lease = default;
+        failure = null;
+        detail = null;
         for (int attempt = 0; ; attempt++)
         {
             LoadToken? token = null;
@@ -473,7 +566,8 @@ public sealed partial class PageCache
             {
                 if (_closed || (!allowWhenOrdinaryClosed && _ordinaryClosed))
                 {
-                    return new PinResult(null, PinFailureKind.SessionClosed);
+                    failure = PinFailureKind.SessionClosed;
+                    return;
                 }
                 _directory.TryGetValue(target, out ImageRecord? record);
                 if (record?.Ready is { } ready && _slots[ready.Slot].Generation == ready.Generation)
@@ -492,18 +586,28 @@ public sealed partial class PageCache
                     {
                         SetFrameState(hit, FrameState.Immutable); // a private image exposed to a reader is sealed (II-03 §5.1)
                     }
-                    hit.Pins++;
-                    _livePins++;
-                    return new PinResult(new PagePin(this, target, ready, hit.Backing), null);
+                    if (asLease)
+                    {
+                        lease = AcquireLeaseUnderLatch(hit, target, ready);
+                    }
+                    else
+                    {
+                        hit.Pins++;
+                        _livePins++;
+                        pin = new PagePin(this, target, ready, hit.Backing);
+                    }
+                    return;
                 }
                 if (record?.Loading is { } loading)
                 {
                     if (loading.Waiters >= _maxWaiters)
                     {
-                        return new PinResult(null, PinFailureKind.WaiterLimit);
+                        failure = PinFailureKind.WaiterLimit;
+                        return;
                     }
                     loading.Waiters++;
                     loading.Wanted++;
+                    loading.EnsureDone();
                     _coalesced++;
                     token = loading;
                 }
@@ -518,7 +622,9 @@ public sealed partial class PageCache
                     else if (record is { Source: ImageSource.ResidentOnly })
                     {
                         _noSource++;
-                        return new PinResult(null, PinFailureKind.NoSource, $"Image {target} is retained by an owner but has neither a frame nor a spill record.");
+                        failure = PinFailureKind.NoSource;
+                        detail = $"Image {target} is retained by an owner but has neither a frame nor a spill record.";
+                        return;
                     }
                     else
                     {
@@ -527,7 +633,9 @@ public sealed partial class PageCache
                         if (native != target)
                         {
                             _noSource++;
-                            return new PinResult(null, PinFailureKind.NoSource, $"The file does not back image {target} and no retained backing exists.");
+                            failure = PinFailureKind.NoSource;
+                            detail = $"The file does not back image {target} and no retained backing exists.";
+                            return;
                         }
                         // Freezing keeps the native-source image named but starts no native load: the miss parks as a
                         // pending target that the writer's preservation adopts (II-03 §4.2, T-LOCK-22).
@@ -544,12 +652,15 @@ public sealed partial class PageCache
                         if (pressure < 0)
                         {
                             _noFrame++;
-                            return new PinResult(null, PinFailureKind.NoFrame, $"All {_slots.Length} frames are pinned, owned by I/O or a handoff, or hold retained images with no spill path.");
+                            failure = PinFailureKind.NoFrame;
+                            detail = $"All {_slots.Length} frames are pinned, owned by I/O or a handoff, or hold retained images with no spill path.";
+                            return;
                         }
                     }
                     else
                     {
-                        token = InstallLoad(target, record, entry, reserved.Value, admission, kind);
+                        bool needUnwanted = kind == LoadKind.Native && cancellation.CanBeCanceled;
+                        token = InstallLoad(target, record, entry, reserved.Value, admission, kind, needUnwanted);
                         lead = kind != LoadKind.Parked;
                     }
                 }
@@ -559,29 +670,55 @@ public sealed partial class PageCache
                 SpillWriteResult spilled = SpillCore(pressure);
                 if (!spilled.Succeeded)
                 {
-                    return new PinResult(null, PinFailureKind.NoFrame, $"A retained image could not be spilled to free a frame: {spilled.Failure}");
+                    failure = PinFailureKind.NoFrame;
+                    detail = $"A retained image could not be spilled to free a frame: {spilled.Failure}";
+                    return;
                 }
                 continue;
             }
-            return lead ? Lead(token!, cancellation) : Wait(token!, cancellation);
+            if (lead)
+            {
+                Lead(token!, asLease, out pin, out lease, out failure, out detail, cancellation);
+            }
+            else
+            {
+                Wait(token!, asLease, out pin, out lease, out failure, out detail, cancellation);
+            }
+            return;
         }
     }
 
     /// <summary>Install a load token for a miss under the latch: the native-source permit (II-03 §4.2) is counted here.</summary>
-    private LoadToken InstallLoad(ImageId target, ImageRecord? record, PageEntry? entry, int slot, AdmissionClass admission, LoadKind kind)
+    private LoadToken InstallLoad(ImageId target, ImageRecord? record, PageEntry? entry, int slot, AdmissionClass admission, LoadKind kind, bool needUnwanted)
     {
         FrameSlot frame = _slots[slot];
         SetFrameStateAndClass(frame, FrameState.Loading, admission);
         frame.IoReferences = 1;
-        var token = new LoadToken(target, new FrameHandle(slot, frame.Generation), kind)
+        var handle = new FrameHandle(slot, frame.Generation);
+        LoadToken token;
+        if (_loadTokenPool.TryPop(out LoadToken? pooled))
         {
-            Wanted = 1,
-            LeaderWants = kind != LoadKind.Parked,
-            Waiters = kind == LoadKind.Parked ? 1 : 0,
-        };
+            pooled.Reset(this, target, handle, kind);
+            token = pooled;
+        }
+        else
+        {
+            token = new LoadToken(this, target, handle, kind);
+        }
+        token.Wanted = 1;
+        token.LeaderWants = kind != LoadKind.Parked;
+        token.Waiters = kind == LoadKind.Parked ? 1 : 0;
+        if (kind == LoadKind.Parked)
+        {
+            token.EnsureDone();
+        }
+        if (needUnwanted)
+        {
+            token.EnsureUnwanted();
+        }
         if (record is null)
         {
-            record = new ImageRecord(target) { Source = ImageSource.Native };
+            record = RentImageRecord(target, ImageSource.Native);
             _directory[target] = record;
         }
         record.Loading = token;
@@ -600,12 +737,22 @@ public sealed partial class PageCache
         return token;
     }
 
-    private PinResult Lead(LoadToken token, CancellationToken cancellation)
+    private void Lead(
+        LoadToken token,
+        bool asLease,
+        out PagePin? pin,
+        out PagePinLease lease,
+        out PinFailureKind? failure,
+        out string? detail,
+        CancellationToken cancellation)
     {
         FrameSlot frame = _slots[token.Frame.Slot];
-        PageLoad load = new PageLoad(false, "The page load failed unexpectedly.");
+        PageLoad load = UnexpectedLoadFailure;
         Exception? unhandled = null;
-        PagePin? pin = null;
+        pin = null;
+        lease = default;
+        failure = null;
+        detail = null;
         try
         {
             if (token.Kind == LoadKind.Spill)
@@ -613,13 +760,18 @@ public sealed partial class PageCache
                 // A spill-source permit: the record stays live while it is read, because its image record is loading.
                 load = LoadFromSpill(token.Image, token.SpillOwner, token.Spill!.Value, frame.Backing);
             }
-            else
+            else if (cancellation.CanBeCanceled)
             {
-                using (cancellation.Register(() => Unwant(token, leader: true)))
+                using (cancellation.Register(static state => ((LoadToken)state!).UnwantLeader(), token))
                 {
                     // The read runs on the leading caller's thread, outside the latch; its waiters retain the token.
-                    load = _source.Load(token.Image, frame.Backing, token.Unwanted.Token);
+                    load = _source.Load(token.Image, frame.Backing, token.UnwantedToken);
                 }
+            }
+            else
+            {
+                // Non-cancelable leader keeps Wanted >= 1 for the entire load, so unwanted can never fire (W-03, tgpb).
+                load = _source.Load(token.Image, frame.Backing, CancellationToken.None);
             }
         }
         catch (Exception ex)
@@ -629,27 +781,43 @@ public sealed partial class PageCache
         }
         finally
         {
+            ManualResetEventSlim? done = null;
+            bool pooled = false;
             try
             {
                 lock (_latch)
                 {
-                    pin = CompleteLoad(token, load, retainedOnly: false);
+                    CompleteLoad(token, load, retainedOnly: false, asLease, out pin, out lease);
+                    failure = token.Failure;
+                    detail = token.FailureDetail;
+                    done = token.Done;
+                    if (token.CanPool && _loadTokenPool.Count < MaxPoolSize)
+                    {
+                        token.ClearForPool();
+                        _loadTokenPool.Push(token);
+                        pooled = true;
+                    }
                 }
             }
             finally
             {
-                token.Done.Set();
+                if (!pooled)
+                {
+                    (done ?? token.ReadDoneVolatile())?.Set();
+                }
             }
         }
         if (unhandled is not null)
         {
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(unhandled).Throw();
         }
-        if (pin is not null)
+        if (asLease ? lease.IsHeld : pin is not null)
         {
-            return new PinResult(pin, null);
+            failure = null;
+            detail = null;
+            return;
         }
-        return token.Failure is { } kind ? new PinResult(null, kind, token.FailureDetail) : new PinResult(null, PinFailureKind.Cancelled);
+        failure ??= PinFailureKind.Cancelled;
     }
 
     private PageLoad LoadFromSpill(ImageId image, ulong owner, SpillLocator locator, Memory<byte> frame)
@@ -671,12 +839,16 @@ public sealed partial class PageCache
     /// the handoff reference for attached waiters. <paramref name="retainedOnly"/> marks a writer's preservation read:
     /// the image will have no native source once the page is detached.
     /// </summary>
-    private PagePin? CompleteLoad(LoadToken token, PageLoad load, bool retainedOnly)
+    private void CompleteLoad(LoadToken token, PageLoad load, bool retainedOnly) =>
+        CompleteLoad(token, load, retainedOnly, asLease: false, out _, out _);
+
+    private void CompleteLoad(LoadToken token, PageLoad load, bool retainedOnly, bool asLease, out PagePin? pin, out PagePinLease lease)
     {
         int slot = token.Frame.Slot;
         FrameSlot frame = _slots[slot];
         ImageRecord record = frame.Record!;
-        PagePin? pin = null;
+        pin = null;
+        lease = default;
         _loads++;
         frame.IoReferences = 0;
         if (token.Kind == LoadKind.Native)
@@ -714,21 +886,38 @@ public sealed partial class PageCache
             frame.Handoff = token.Waiters;
             if (token.LeaderWants)
             {
-                frame.Pins++;
-                _livePins++;
-                pin = new PagePin(this, token.Image, token.Frame, frame.Backing);
+                if (asLease)
+                {
+                    lease = AcquireLeaseUnderLatch(frame, token.Image, token.Frame);
+                }
+                else
+                {
+                    frame.Pins++;
+                    _livePins++;
+                    pin = new PagePin(this, token.Image, token.Frame, frame.Backing);
+                }
             }
             token.Succeed();
         }
         _liveTokens--;
-        return pin;
     }
 
-    private PinResult Wait(LoadToken token, CancellationToken cancellation)
+    private void Wait(
+        LoadToken token,
+        bool asLease,
+        out PagePin? pin,
+        out PagePinLease lease,
+        out PinFailureKind? failure,
+        out string? detail,
+        CancellationToken cancellation)
     {
+        pin = null;
+        lease = default;
+        failure = null;
+        detail = null;
         try
         {
-            token.Done.Wait(cancellation);
+            token.Done!.Wait(cancellation);
         }
         catch (OperationCanceledException)
         {
@@ -744,24 +933,34 @@ public sealed partial class PageCache
                     token.Wanted--;
                     if (token.Wanted == 0)
                     {
-                        token.Unwanted.Cancel();
+                        token.CancelUnwanted();
                     }
                 }
             }
-            return new PinResult(null, PinFailureKind.Cancelled);
+            failure = PinFailureKind.Cancelled;
+            return;
         }
         lock (_latch)
         {
             token.Waiters--;
             if (token.Failure is { } kind)
             {
-                return new PinResult(null, kind, token.FailureDetail);
+                failure = kind;
+                detail = token.FailureDetail;
+                return;
             }
             FrameSlot frame = _slots[token.Frame.Slot];
             frame.Handoff--;
-            frame.Pins++;
-            _livePins++;
-            return new PinResult(new PagePin(this, token.Image, token.Frame, frame.Backing), null);
+            if (asLease)
+            {
+                lease = AcquireLeaseUnderLatch(frame, token.Image, token.Frame);
+            }
+            else
+            {
+                frame.Pins++;
+                _livePins++;
+                pin = new PagePin(this, token.Image, token.Frame, frame.Backing);
+            }
         }
     }
 
@@ -780,9 +979,27 @@ public sealed partial class PageCache
             token.Wanted--;
             if (token.Wanted == 0)
             {
-                token.Unwanted.Cancel();
+                token.CancelUnwanted();
             }
         }
+    }
+
+    private PagePinLease AcquireLeaseUnderLatch(FrameSlot frame, ImageId image, FrameHandle handle)
+    {
+        frame.Pins++;
+        _livePins++;
+        ulong free = ~frame.LeaseMask;
+        if (free != 0)
+        {
+            int start = frame.NextLeaseBit;
+            int offset = BitOperations.TrailingZeroCount(BitOperations.RotateRight(free, start));
+            int bit = (start + offset) & 63;
+            frame.LeaseMask |= 1UL << bit;
+            frame.NextLeaseBit = (bit + 1) & 63;
+            return new PagePinLease(this, image, handle, frame.Backing, (byte)(bit + 1));
+        }
+        // More than 64 concurrent leases on one frame: fall back to a tracked PagePin handle so refcount safety stays exact.
+        return new PagePinLease(new PagePin(this, image, handle, frame.Backing));
     }
 
     internal void Unpin(FrameHandle handle)
@@ -790,10 +1007,30 @@ public sealed partial class PageCache
         lock (_latch)
         {
             FrameSlot frame = _slots[handle.Slot];
-            if (frame.Generation != handle.Generation || frame.Pins == 0)
+            if (frame.Generation != handle.Generation || frame.Pins <= BitOperations.PopCount(frame.LeaseMask))
             {
                 throw new InvalidOperationException("A pin was released twice or after its frame was rebound.");
             }
+            frame.Pins--;
+            _livePins--;
+        }
+    }
+
+    internal void UnpinLease(FrameHandle handle, byte leaseBit)
+    {
+        lock (_latch)
+        {
+            FrameSlot frame = _slots[handle.Slot];
+            if (leaseBit is < 1 or > 64)
+            {
+                throw new InvalidOperationException("A pin lease handle is invalid.");
+            }
+            ulong mask = 1UL << (leaseBit - 1);
+            if (frame.Generation != handle.Generation || frame.Pins == 0 || (frame.LeaseMask & mask) == 0)
+            {
+                throw new InvalidOperationException("A pin lease was released twice or after its frame was rebound.");
+            }
+            frame.LeaseMask &= ~mask;
             frame.Pins--;
             _livePins--;
         }
@@ -805,6 +1042,10 @@ public sealed partial class PageCache
         ArgumentNullException.ThrowIfNull(pin);
         Codec.Decode(pin.Image.Page.PageNumber, pin.Bytes, decoded);
     }
+
+    /// <summary>Copy the decoded representation of a leased image into <paramref name="decoded"/> (II-03 §1.2, perf-pagepin-struct).</summary>
+    public void Decode(in PagePinLease pin, Span<byte> decoded) =>
+        Codec.Decode(pin.Image.Page.PageNumber, pin.Bytes, decoded);
 
     /// <summary>
     /// SpillImage (II-03 §5.2) for a resident image that no native source backs (a private revision, a preserved or
@@ -1124,8 +1365,22 @@ public sealed partial class PageCache
         }
         if (record.Ready is null)
         {
-            _directory.Remove(record.Id);
+            if (_directory.Remove(record.Id) && _imageRecordPool.Count < MaxPoolSize)
+            {
+                record.Reset(default, ImageSource.Native);
+                _imageRecordPool.Push(record);
+            }
         }
+    }
+
+    private ImageRecord RentImageRecord(ImageId id, ImageSource source, ulong locker = 0)
+    {
+        if (_imageRecordPool.TryPop(out ImageRecord? record))
+        {
+            record.Reset(id, source, locker);
+            return record;
+        }
+        return new ImageRecord(id) { Source = source, Locker = locker };
     }
 
     private void AddOwner(ImageId image)
@@ -1133,7 +1388,7 @@ public sealed partial class PageCache
         if (!_directory.TryGetValue(image, out ImageRecord? record))
         {
             // An owner of an image that has no backing: the coherence failure the admission hold prevents (T-LOCK-20).
-            record = new ImageRecord(image) { Source = ImageSource.ResidentOnly };
+            record = RentImageRecord(image, ImageSource.ResidentOnly);
             _directory[image] = record;
         }
         record.Owners++;
@@ -1162,7 +1417,14 @@ public sealed partial class PageCache
         if (!_pages.TryGetValue(pageNumber, out PageEntry? entry))
         {
             ImageId image = DefaultImage(pageNumber);
-            entry = new PageEntry(pageNumber, image);
+            if (_pageEntryPool.TryPop(out entry))
+            {
+                entry.Reset(pageNumber, image);
+            }
+            else
+            {
+                entry = new PageEntry(pageNumber, image);
+            }
             _pages[pageNumber] = entry;
         }
         return entry;
@@ -1186,7 +1448,11 @@ public sealed partial class PageCache
         if (entry.ActiveLoads == 0 && entry.Allocation == 0 && entry.CurrentFrom == 0 && entry.Versions is null && entry.Publication is null
             && entry.State == PhysicalState.Readable && entry.Current == DefaultImage(entry.PageNumber) && entry.NativeSource == entry.Current)
         {
-            _pages.Remove(entry.PageNumber);
+            if (_pages.Remove(entry.PageNumber) && entry.Drained is null && _pageEntryPool.Count < MaxPoolSize)
+            {
+                entry.Reset(0, default);
+                _pageEntryPool.Push(entry);
+            }
         }
     }
 
@@ -1292,6 +1558,8 @@ public sealed partial class PageCache
         public ImageRecord? Record { get; set; }
         public FrameState State { get; private set; }
         public int Pins { get; set; }
+        public ulong LeaseMask { get; set; }
+        public int NextLeaseBit { get; set; }
         public int IoReferences { get; set; }
         public int Handoff { get; set; }
         public bool ReferenceBit { get; set; }
@@ -1325,7 +1593,7 @@ public sealed partial class PageCache
 
     private sealed class ImageRecord(ImageId id)
     {
-        public ImageId Id { get; } = id;
+        public ImageId Id { get; private set; } = id;
         public LoadToken? Loading { get; set; }
         public FrameHandle? Ready { get; set; }
         public ImageSource Source { get; set; }
@@ -1335,13 +1603,24 @@ public sealed partial class PageCache
         public int Owners { get; set; }
 
         /// <summary>The spill owner: the locker of a private image, 0 for reader history.</summary>
-        public ulong Locker { get; init; }
+        public ulong Locker { get; set; }
+
+        public void Reset(ImageId id, ImageSource source, ulong locker = 0)
+        {
+            Id = id;
+            Loading = null;
+            Ready = null;
+            Source = source;
+            Spill = null;
+            Owners = 0;
+            Locker = locker;
+        }
     }
 
     /// <summary>A page's binding and native-source state (II-03 §3.2 PageEntry). Sparse: only pages away from their default.</summary>
     private sealed class PageEntry(ulong pageNumber, ImageId current)
     {
-        public ulong PageNumber { get; } = pageNumber;
+        public ulong PageNumber { get; private set; } = pageNumber;
         public ulong Allocation { get; set; }
         public ImageId Current { get; set; } = current;
 
@@ -1358,17 +1637,35 @@ public sealed partial class PageCache
 
         /// <summary>The publication attempt that has selected this page, if any.</summary>
         public PublicationAttempt? Publication { get; set; }
+
+        public void Reset(ulong pageNumber, ImageId current)
+        {
+            PageNumber = pageNumber;
+            Allocation = 0;
+            Current = current;
+            CurrentFrom = 0;
+            NativeSource = current;
+            State = PhysicalState.Readable;
+            ActiveLoads = 0;
+            Drained = null;
+            Versions = null;
+            Publication = null;
+        }
     }
 
     private readonly record struct PageVersion(ulong From, ImageId Image);
 
-    private sealed class LoadToken(ImageId image, FrameHandle frame, LoadKind kind)
+    private sealed class LoadToken(PageCache owner, ImageId image, FrameHandle frame, LoadKind kind)
     {
-        public ImageId Image { get; } = image;
-        public FrameHandle Frame { get; } = frame;
-        public LoadKind Kind { get; } = kind;
-        public ManualResetEventSlim Done { get; } = new(false);
-        public CancellationTokenSource Unwanted { get; } = new();
+        private PageCache? _owner = owner;
+        private ManualResetEventSlim? _done;
+        private CancellationTokenSource? _unwanted;
+
+        public ImageId Image { get; private set; } = image;
+        public FrameHandle Frame { get; private set; } = frame;
+        public LoadKind Kind { get; private set; } = kind;
+        public ManualResetEventSlim? Done => _done;
+        public CancellationToken UnwantedToken => _unwanted?.Token ?? CancellationToken.None;
         public SpillLocator? Spill { get; set; }
         public ulong SpillOwner { get; set; }
         public int Waiters { get; set; }
@@ -1378,6 +1675,52 @@ public sealed partial class PageCache
         public bool Completed { get; private set; }
         public PinFailureKind? Failure { get; private set; }
         public string? FailureDetail { get; private set; }
+
+        public bool CanPool => Waiters == 0 && _done is null && _unwanted is null;
+
+        public ManualResetEventSlim EnsureDone() => _done ??= new ManualResetEventSlim(false);
+
+        public ManualResetEventSlim? ReadDoneVolatile() => Volatile.Read(ref _done);
+
+        public void SignalDone() => Volatile.Read(ref _done)?.Set();
+
+        public void EnsureUnwanted() => _unwanted ??= new CancellationTokenSource();
+
+        public void CancelUnwanted() => _unwanted?.Cancel();
+
+        public void UnwantLeader() => _owner?.Unwant(this, leader: true);
+
+        public void Reset(PageCache owner, ImageId image, FrameHandle frame, LoadKind kind)
+        {
+            _owner = owner;
+            Image = image;
+            Frame = frame;
+            Kind = kind;
+            Spill = null;
+            SpillOwner = 0;
+            Waiters = 0;
+            Wanted = 0;
+            LeaderWants = false;
+            Completed = false;
+            Failure = null;
+            FailureDetail = null;
+        }
+
+        public void ClearForPool()
+        {
+            _owner = null;
+            Image = default;
+            Frame = default;
+            Kind = default;
+            Spill = null;
+            SpillOwner = 0;
+            Waiters = 0;
+            Wanted = 0;
+            LeaderWants = false;
+            Completed = false;
+            Failure = null;
+            FailureDetail = null;
+        }
 
         public void Succeed() => Completed = true;
 
@@ -1393,7 +1736,7 @@ public sealed partial class PageCache
 /// <summary>
 /// A pin on one immutable image in a stable frame (II-03 §3.3). Its bytes stay valid until it is disposed; it never
 /// leaves the public boundary as a pointer (a public value owns its own output, II-02). The bytes are the stored
-/// representation; <see cref="PageCache.Decode"/> gives the decoded one in an owned buffer.
+/// representation; <see cref="PageCache.Decode(PagePin, Span{byte})"/> gives the decoded one in an owned buffer.
 /// </summary>
 public sealed class PagePin : IDisposable
 {
@@ -1415,11 +1758,93 @@ public sealed class PagePin : IDisposable
 
     public ReadOnlySpan<byte> Bytes => Volatile.Read(ref _released) == 0 ? _bytes.Span : throw new ObjectDisposedException(nameof(PagePin));
 
+    public ReadOnlyMemory<byte> Memory => Volatile.Read(ref _released) == 0 ? _bytes : throw new ObjectDisposedException(nameof(PagePin));
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _released, 1) == 0)
         {
             _cache.Unpin(Frame);
+        }
+    }
+}
+
+/// <summary>
+/// A zero-allocation value-type pin on one immutable image in a stable frame (II-03 §3.3, II-15 §28, RQ-PERF-01/02,
+/// perf-pagepin-struct). Single-owner handle: <see cref="Dispose"/> is idempotent on the same variable and tracks a
+/// per-frame lease bit so even an accidental struct copy can never double-unpin a frame or corrupt another pin's count.
+/// </summary>
+public struct PagePinLease : IDisposable
+{
+    private PageCache? _cache;
+    private PagePin? _fallback;
+    private Memory<byte> _bytes;
+    private ImageId _image;
+    private FrameHandle _frame;
+    private byte _leaseBit;
+
+    internal PagePinLease(PageCache cache, ImageId image, FrameHandle frame, Memory<byte> bytes, byte leaseBit)
+    {
+        _cache = cache;
+        _fallback = null;
+        _image = image;
+        _frame = frame;
+        _bytes = bytes;
+        _leaseBit = leaseBit;
+    }
+
+    internal PagePinLease(PagePin fallback)
+    {
+        _cache = null;
+        _fallback = fallback;
+        _image = fallback.Image;
+        _frame = fallback.Frame;
+        _bytes = default;
+        _leaseBit = 0;
+    }
+
+    public readonly bool IsHeld => _cache is not null || _fallback is not null;
+
+    public readonly ImageId Image => _image;
+
+    public readonly FrameHandle Frame => _frame;
+
+    public readonly ReadOnlySpan<byte> Bytes =>
+        _fallback is not null
+            ? _fallback.Bytes
+            : _cache is not null
+                ? _bytes.Span
+                : throw new ObjectDisposedException(nameof(PagePinLease));
+
+    public readonly ReadOnlyMemory<byte> Memory =>
+        _fallback is not null
+            ? _fallback.Memory
+            : _cache is not null
+                ? _bytes
+                : throw new ObjectDisposedException(nameof(PagePinLease));
+
+    /// <summary>Transfer ownership to the returned handle and clear this instance so disposing it is a no-op.</summary>
+    public PagePinLease Move()
+    {
+        PagePinLease moved = this;
+        this = default;
+        return moved;
+    }
+
+    public void Dispose()
+    {
+        if (_fallback is { } fallback)
+        {
+            this = default;
+            fallback.Dispose();
+            return;
+        }
+        if (_cache is { } cache)
+        {
+            FrameHandle frame = _frame;
+            byte bit = _leaseBit;
+            this = default;
+            cache.UnpinLease(frame, bit);
         }
     }
 }

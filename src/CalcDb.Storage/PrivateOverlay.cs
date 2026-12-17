@@ -185,6 +185,10 @@ public sealed class PrivateOverlay : IDisposable
     public PinResult Pin(ulong pageNumber, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default) =>
         _cache.PinThroughOverlay(this, pageNumber, admission, cancellation);
 
+    /// <summary>Zero-allocation value-type pin for the page as this locker sees it (II-03 §5.1, perf-pagepin-struct).</summary>
+    public PinLeaseResult PinLease(ulong pageNumber, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default) =>
+        _cache.PinLeaseThroughOverlay(this, pageNumber, admission, cancellation);
+
     /// <summary>Open a nested scope; returns its depth.</summary>
     public int BeginScope()
     {
@@ -570,6 +574,34 @@ public sealed partial class PageCache
             }
         }
         return target is { } image ? Pin(image, admission, cancellation) : Pin(pageNumber, admission, cancellation);
+    }
+
+    internal PinLeaseResult PinLeaseThroughOverlay(PrivateOverlay overlay, ulong pageNumber, AdmissionClass admission, CancellationToken cancellation)
+    {
+        ImageId? target;
+        lock (_latch)
+        {
+            ObjectDisposedException.ThrowIf(overlay.Disposed, overlay);
+            if (overlay.Pages.TryGetValue(pageNumber, out OverlayPage? page))
+            {
+                Seal(page.Current);
+                target = page.Current;
+            }
+            else if (overlay.View is { } view)
+            {
+                target = ResolveAt(view, pageNumber);
+                if (target is null)
+                {
+                    _noSource++;
+                    return new PinLeaseResult(PinFailureKind.NoSource, $"Page {pageNumber} has no image in the locker's view.");
+                }
+            }
+            else
+            {
+                target = null;
+            }
+        }
+        return target is { } image ? PinLease(image, admission, cancellation) : PinLease(pageNumber, admission, cancellation);
     }
 
     internal int BeginOverlayScope(PrivateOverlay overlay)

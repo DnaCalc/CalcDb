@@ -65,6 +65,10 @@ public readonly struct PageSource
     public PinResult Pin(ulong page, AdmissionClass admission = AdmissionClass.ReuseCandidate) =>
         Overlay is { } overlay ? overlay.Pin(page, admission) : Cache.Pin(page, admission);
 
+    /// <summary>Zero-allocation value-type pin for the page as this source sees it (II-03 §3.3, perf-pagepin-struct).</summary>
+    public PinLeaseResult PinLease(ulong page, AdmissionClass admission = AdmissionClass.ReuseCandidate) =>
+        Overlay is { } overlay ? overlay.PinLease(page, admission) : Cache.PinLease(page, admission);
+
     /// <summary>
     /// The image a pin of the page gives now: the overlay's private revision, else the current image; null when that is
     /// not known without a pin (an overlay over a registered read view), so a holder pins again.
@@ -81,131 +85,139 @@ public readonly struct PageSource
 }
 
 /// <summary>
-/// One page kept pinned for an owner that stays on it (II-03 §3.3; task 6p9q), over a <see cref="PageSource"/>: each use
-/// revalidates the held image against the page's current overlay and image in the source, so neither a publication, a
-/// private revision, nor an overlay appearing or ending (task hm8k) is read through an old pin. The pin returned is
-/// borrowed from the hold. Over the committed images this is the storage layer's <see cref="PageHold"/>.
+/// One page kept pinned for an owner that stays on it (II-03 §3.3; task 6p9q, perf-pagepin-struct), over a
+/// <see cref="PageSource"/>: each use revalidates the held image against the page's current overlay and image in the
+/// source, so neither a publication, a private revision, nor an overlay appearing or ending (task hm8k) is read
+/// through an old pin. Uses a value-type <see cref="PagePinLease"/> so page transitions allocate zero managed bytes.
 /// </summary>
 internal sealed class SourceHold(PageSource source) : IDisposable
 {
     private PageSource _source = source;
-    private PageHold? _committed = source.IsDynamic || source.Overlay is not null ? null : new PageHold(source.Cache);
-    private PagePin? _committedPin;
-    private ulong _committedPage;
-    private PagePin? _pin;
-    private PrivateOverlay? _pinOverlay;
+    private PagePinLease _lease;
+    private ulong _heldPage;
+    private PrivateOverlay? _heldOverlay;
     private long _generation = 1;
 
     public PageSource Source => _source;
 
-    /// <summary>Increments whenever the held pin is replaced or released so a borrower can detect invalidation.</summary>
+    /// <summary>Increments whenever the held lease is replaced or released so a borrower can detect invalidation.</summary>
     public long Generation => _generation;
 
-    /// <summary>Rebind this hold to a new page source, releasing any held pin.</summary>
+    /// <summary>Rebind this hold to a new page source, releasing any held lease.</summary>
     public void Rebind(PageSource source)
     {
         if (!_source.SameSource(source))
         {
             Release();
-            _committed = null;
             _source = source;
         }
     }
 
     /// <summary>
-    /// Borrow the already-pinned image of <paramref name="page"/> if this hold currently keeps its latest image pinned
-    /// (zero allocations, zero extra cache pin). The caller checks <see cref="Generation"/> before reusing the pin.
+    /// Borrow the already-pinned image bytes of <paramref name="page"/> if this hold currently keeps its latest image
+    /// pinned (zero allocations, zero extra cache pin). The caller checks <see cref="Generation"/> before reusing them.
     /// </summary>
-    public bool TryGetHeld(ulong page, out PagePin? pin, out long generation)
+    public bool TryGetHeld(ulong page, out ReadOnlyMemory<byte> bytes, out long generation)
     {
         PrivateOverlay? overlay = _source.Overlay;
         if (overlay is null)
         {
-            if (_committedPin is { } held && _committedPage == page && held.Image == _source.Cache.CurrentImage(page))
+            if (_lease.IsHeld && _heldOverlay is null && _heldPage == page && _lease.Image == _source.Cache.CurrentImage(page))
             {
-                pin = held;
+                bytes = _lease.Memory;
                 generation = _generation;
                 return true;
             }
-            pin = null;
+            bytes = default;
             generation = 0;
             return false;
         }
-        if (_pin is { } ovHeld && ReferenceEquals(overlay, _pinOverlay) && _source.CurrentImage(overlay, page) is { } current && ovHeld.Image == current)
+        if (_lease.IsHeld && ReferenceEquals(overlay, _heldOverlay) && _heldPage == page && _source.CurrentImage(overlay, page) is { } current && _lease.Image == current)
         {
-            pin = ovHeld;
+            bytes = _lease.Memory;
             generation = _generation;
             return true;
         }
-        pin = null;
+        bytes = default;
         generation = 0;
         return false;
     }
 
-    /// <summary>The page as the source shows it, pinned by this hold; or the failure, with nothing held.</summary>
-    public PinResult Get(ulong page, AdmissionClass admission = AdmissionClass.ReuseCandidate)
+    /// <summary>
+    /// The page as the source shows it, held by this hold's zero-allocation <see cref="PagePinLease"/>; returns false
+    /// with the failure reason and nothing held on failure.
+    /// </summary>
+    public bool TryGetBytes(
+        ulong page,
+        out ReadOnlyMemory<byte> bytes,
+        out PinFailureKind? failure,
+        out string? detail,
+        AdmissionClass admission = AdmissionClass.ReuseCandidate)
     {
         PrivateOverlay? overlay = _source.Overlay;
         if (overlay is null)
         {
-            if (_pin is not null)
+            ImageId current = _source.Cache.CurrentImage(page);
+            if (_lease.IsHeld && _heldOverlay is null && _heldPage == page && _lease.Image == current)
             {
-                _pin.Dispose();
-                _pin = null;
-                _pinOverlay = null;
-                _generation++;
+                bytes = _lease.Memory;
+                failure = null;
+                detail = null;
+                return true;
             }
-            PageHold committed = _committed ??= new PageHold(_source.Cache);
-            long pinsBefore = committed.Pins;
-            PinResult res = committed.Get(page, admission);
-            if (committed.Pins != pinsBefore || !ReferenceEquals(res.Pin, _committedPin))
+            Release();
+            PinLeaseResult pinned = _source.Cache.PinLease(page, admission);
+            if (!pinned.Succeeded)
             {
-                _generation++;
-                _committedPin = res.Pin;
-                _committedPage = res.Pin is not null ? page : 0;
+                bytes = default;
+                failure = pinned.Failure;
+                detail = pinned.Detail;
+                return false;
             }
-            return res;
-        }
-        if (_committedPin is not null)
-        {
-            _committed?.Release();
-            _committedPin = null;
-            _committedPage = 0;
+            _lease = pinned.TakeLease();
+            _heldPage = page;
+            _heldOverlay = null;
             _generation++;
+            bytes = _lease.Memory;
+            failure = null;
+            detail = null;
+            return true;
         }
-        if (_pin is { } held && ReferenceEquals(overlay, _pinOverlay) && _source.CurrentImage(overlay, page) is { } current && held.Image == current)
+        if (_lease.IsHeld && ReferenceEquals(overlay, _heldOverlay) && _heldPage == page && _source.CurrentImage(overlay, page) is { } overlayCurrent && _lease.Image == overlayCurrent)
         {
-            return new PinResult(held, null);
+            bytes = _lease.Memory;
+            failure = null;
+            detail = null;
+            return true;
         }
-        if (_pin is not null)
+        Release();
+        PinLeaseResult overlayPinned = overlay.PinLease(page, admission);
+        if (!overlayPinned.Succeeded)
         {
-            _pin.Dispose();
-            _pin = null;
-            _pinOverlay = null;
-            _generation++;
+            bytes = default;
+            failure = overlayPinned.Failure;
+            detail = overlayPinned.Detail;
+            return false;
         }
-        PinResult pinned = overlay.Pin(page, admission);
-        _pin = pinned.Pin;
-        _pinOverlay = pinned.Pin is not null ? overlay : null;
-        if (_pin is not null)
-        {
-            _generation++;
-        }
-        return pinned;
+        _lease = overlayPinned.TakeLease();
+        _heldPage = page;
+        _heldOverlay = overlay;
+        _generation++;
+        bytes = _lease.Memory;
+        failure = null;
+        detail = null;
+        return true;
     }
 
     public void Release()
     {
-        if (_committedPin is not null || _pin is not null)
+        if (_lease.IsHeld)
         {
             _generation++;
+            _lease.Dispose();
         }
-        _committed?.Release();
-        _committedPin = null;
-        _committedPage = 0;
-        _pin?.Dispose();
-        _pin = null;
-        _pinOverlay = null;
+        _heldPage = 0;
+        _heldOverlay = null;
     }
 
     public void Dispose() => Release();

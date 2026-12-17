@@ -92,11 +92,12 @@ public sealed class PageCacheScalingTests(ITestOutputHelper output)
         double allocRatio = m16k.BytesPerReservation / m2k.BytesPerReservation;
         output.WriteLine($"ReuseCandidate 16k/2k ratios: time={timeRatio:F2}x, alloc={allocRatio:F2}x");
 
-        // Load-independent bytes guard (680 B/res, 1.00x across 2k/4k/16k) plus time bound (1.18x after gx5w vs
+        // Load-independent bytes guard (tgpb: 96 B/res = PagePin heap handle only, down from 680-720 B/res after
+        // pooling LoadToken/ImageRecord/PageEntry and making Done/Unwanted lazy) plus time bound (1.18x after gx5w vs
         // 9.08x / 291 us/res before when ReserveFrame scanned every slot).
         Assert.Equal(m16k.Reservations, m16k.Evictions);
         Assert.True(allocRatio < 1.15, $"ReuseCandidate allocations/res grew {allocRatio:F2}x from 2k ({m2k.BytesPerReservation:F1}) to 16k ({m16k.BytesPerReservation:F1})");
-        Assert.True(m16k.BytesPerReservation < 1_024, $"ReuseCandidate allocated {m16k.BytesPerReservation:F1} B/res at 16k frames");
+        Assert.True(m16k.BytesPerReservation < 128, $"ReuseCandidate allocated {m16k.BytesPerReservation:F1} B/res at 16k frames");
         Assert.True(timeRatio < 5.0, $"ReuseCandidate time/res grew {timeRatio:F2}x from 2k ({m2k.UsPerReservation:F2} us) to 16k ({m16k.UsPerReservation:F2} us)");
     }
 
@@ -119,11 +120,83 @@ public sealed class PageCacheScalingTests(ITestOutputHelper output)
         double allocRatio = m16k.BytesPerReservation / m2k.BytesPerReservation;
         output.WriteLine($"Scan 16k/2k ratios: time={timeRatio:F2}x, alloc={allocRatio:F2}x");
 
-        // Load-independent bytes guard (680 B/res, 1.00x across 2k/4k/16k) plus time bound (<=2x after gx5w vs
-        // 14.11x / 463 us/res before when ReserveFrame scanned every slot).
+        // Load-independent bytes guard (tgpb: 96 B/res = PagePin heap handle only, down from 680-720 B/res) plus time
+        // bound (<=2x after gx5w vs 14.11x / 463 us/res before when ReserveFrame scanned every slot).
         Assert.Equal(m16k.Reservations, m16k.ScanEvictions);
         Assert.True(allocRatio < 1.15, $"Scan allocations/res grew {allocRatio:F2}x from 2k ({m2k.BytesPerReservation:F1}) to 16k ({m16k.BytesPerReservation:F1})");
-        Assert.True(m16k.BytesPerReservation < 1_024, $"Scan allocated {m16k.BytesPerReservation:F1} B/res at 16k frames");
+        Assert.True(m16k.BytesPerReservation < 128, $"Scan allocated {m16k.BytesPerReservation:F1} B/res at 16k frames");
         Assert.True(timeRatio < 5.0, $"Scan time/res grew {timeRatio:F2}x from 2k ({m2k.UsPerReservation:F2} us) to 16k ({m16k.UsPerReservation:F2} us)");
+    }
+
+    private static ReserveMeasurement MeasurePinLeaseReuse(int frameCount, AdmissionClass admission, int reservations = 2_000)
+    {
+        var source = new ControlledSource();
+        var cache = new PageCache(source, 1, PageSize, frameCount);
+
+        for (int i = 0; i < frameCount; i++)
+        {
+            using PinLeaseResult pin = cache.PinLease((ulong)i, admission);
+            Assert.True(pin.Succeeded);
+        }
+        Assert.Equal(frameCount, cache.Counters.ResidentImages);
+
+        // Warm one eviction so the internal pools (LoadToken, ImageRecord, PageEntry) hold steady-state capacity.
+        ulong nextPage = (ulong)frameCount;
+        using (PinLeaseResult warm = cache.PinLease(nextPage++, admission))
+        {
+            Assert.True(warm.Succeeded);
+        }
+
+        long evictionsBefore = cache.Counters.Evictions;
+        long scanEvictionsBefore = cache.Counters.ScanEvictions;
+        long bytesBefore = GC.GetAllocatedBytesForCurrentThread();
+        long start = Stopwatch.GetTimestamp();
+
+        for (int i = 0; i < reservations; i++)
+        {
+            PinLeaseResult res = cache.PinLease(nextPage++, admission);
+            if (!res.Succeeded)
+            {
+                throw new InvalidOperationException($"PinLease failed at {i}: {res.Failure} {res.Detail}");
+            }
+            res.Dispose();
+        }
+
+        long ticks = Stopwatch.GetTimestamp() - start;
+        long bytes = GC.GetAllocatedBytesForCurrentThread() - bytesBefore;
+        long evictions = cache.Counters.Evictions - evictionsBefore;
+        long scanEvictions = cache.Counters.ScanEvictions - scanEvictionsBefore;
+        Conservation.Settled(cache);
+
+        double usPerTick = 1_000_000.0 / Stopwatch.Frequency;
+        return new ReserveMeasurement(
+            frameCount,
+            reservations,
+            ticks * usPerTick / reservations,
+            bytes / (double)reservations,
+            evictions,
+            scanEvictions);
+    }
+
+    [Theory]
+    [InlineData(AdmissionClass.ReuseCandidate)]
+    [InlineData(AdmissionClass.Scan)]
+    public void PinLease_frame_reuse_allocates_zero_bytes_per_miss(AdmissionClass admission)
+    {
+        // W-03, tgpb, perf-pagepin-struct, The Plan §3.2: steady-state cache miss + eviction + reload through PinLease
+        // allocates 0 managed bytes per reservation across cache sizes.
+        _ = MeasurePinLeaseReuse(256, admission, 128);
+
+        ReserveMeasurement m2k = MeasurePinLeaseReuse(2_048, admission);
+        ReserveMeasurement m4k = MeasurePinLeaseReuse(4_096, admission);
+        ReserveMeasurement m16k = MeasurePinLeaseReuse(16_384, admission);
+
+        foreach (ReserveMeasurement m in new[] { m2k, m4k, m16k })
+        {
+            output.WriteLine(
+                $"PinLease {admission,-14} frames={m.FrameCount,5}: {m.UsPerReservation,6:F2} us/res, {m.BytesPerReservation,7:F1} B/res (evictions={m.Evictions}, scanEvictions={m.ScanEvictions})");
+            Assert.Equal(m.Reservations, m.Evictions);
+            Assert.Equal(0.0, m.BytesPerReservation);
+        }
     }
 }

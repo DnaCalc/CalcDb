@@ -21,7 +21,8 @@ public sealed record TraversalFailure(string Predicate, RowId? At, bool Resource
 /// </summary>
 public readonly struct RowView : IDisposable
 {
-    private readonly PagePin _pin;
+    private readonly PagePin? _pin;
+    private readonly ReadOnlyMemory<byte> _borrowedBytes;
     private readonly bool _borrowed;
 
     internal RowView(RowId root, RowId data, PagePin pin, SlotView slot, bool borrowed, ReadView? view)
@@ -29,8 +30,20 @@ public readonly struct RowView : IDisposable
         Root = root;
         Data = data;
         _pin = pin;
+        _borrowedBytes = default;
         Slot = slot;
         _borrowed = borrowed;
+        View = view;
+    }
+
+    internal RowView(RowId root, RowId data, ReadOnlyMemory<byte> borrowedBytes, SlotView slot, ReadView? view)
+    {
+        Root = root;
+        Data = data;
+        _pin = null;
+        _borrowedBytes = borrowedBytes;
+        Slot = slot;
+        _borrowed = true;
         View = view;
     }
 
@@ -48,14 +61,14 @@ public readonly struct RowView : IDisposable
 
     public SlotView Slot { get; }
 
-    public ReadOnlySpan<byte> Body => _pin.Bytes.Slice(Slot.Start, Slot.Length);
+    public ReadOnlySpan<byte> Body => (_borrowed && _pin is null ? _borrowedBytes.Span : _pin!.Bytes).Slice(Slot.Start, Slot.Length);
 
     /// <summary>Release the view's pin; a view borrowed from a page hold leaves the pin to its hold.</summary>
     public void Dispose()
     {
         if (!_borrowed)
         {
-            _pin.Dispose();
+            _pin?.Dispose();
         }
     }
 }
@@ -111,75 +124,82 @@ public static class RowResolver
                 return null;
             }
             seen[hop] = at;
-            PagePin? pin;
+            PagePin? ownedPin = null;
+            ReadOnlyMemory<byte> borrowedBytes = default;
             long hopSharedGen = 0;
-            if (hold is not null && sharedHold is not null && sharedHold.TryGetHeld(at.Page, out PagePin? sharedPin, out long gen))
+            if (hold is not null)
             {
-                pin = sharedPin;
-                hopSharedGen = gen;
+                if (sharedHold is not null && sharedHold.TryGetHeld(at.Page, out ReadOnlyMemory<byte> sharedMem, out long gen))
+                {
+                    borrowedBytes = sharedMem;
+                    hopSharedGen = gen;
+                }
+                else
+                {
+                    if (!hold.TryGetBytes(at.Page, out ReadOnlyMemory<byte> heldMem, out PinFailureKind? pinFailure, out string? pinDetail))
+                    {
+                        failure = new TraversalFailure($"page {at.Page}: {pinFailure} {pinDetail}", at);
+                        return null;
+                    }
+                    borrowedBytes = heldMem;
+                }
             }
             else
             {
-                PinResult pinned = hold is not null ? hold.Get(at.Page) : view is not null ? view.Pin(at.Page) : source!.Value.Pin(at.Page);
+                PinResult pinned = view is not null ? view.Pin(at.Page) : source!.Value.Pin(at.Page);
                 if (pinned.Pin is not { } p)
                 {
                     failure = new TraversalFailure($"page {at.Page}: {pinned.Failure} {pinned.Detail}", at);
                     return null;
                 }
-                pin = p;
+                ownedPin = p;
             }
-            ReadOnlySpan<byte> page = pin!.Bytes;
+            ReadOnlySpan<byte> page = ownedPin is not null ? ownedPin.Bytes : borrowedBytes.Span;
             if (atRoot && page[d.DataPage.Kind.Offset] == d.DataPage.ReleasedDataKind)
             {
                 // Emptied data page released by row delete when FreeMap held a lower page Q < P
                 // (evidence/r-q20-delete-pages/where-empty-all, dynaset-empty-all-asc; evidence/r-q19-growth-open/split-empty-right-leaf, split-empty-left-leaf): all rows on it are deleted.
-                Drop(pin, hold);
+                ownedPin?.Dispose();
                 return null;
             }
             if (page[d.DataPage.Kind.Offset] != 0x01 || DataPages.IsLvalPage(page, d))
             {
-                Drop(pin, hold);
+                ownedPin?.Dispose();
                 failure = new TraversalFailure($"page {at.Page} is not an ordinary data page", at);
                 return null;
             }
             SlotView? slot = DataPages.CheckedSlot(page, at.Row, d, out string? slotFailure);
             if (slot is not { } s)
             {
-                Drop(pin, hold);
+                ownedPin?.Dispose();
                 failure = new TraversalFailure(slotFailure!, at);
                 return null;
             }
             if (atRoot && s.Deleted)
             {
-                Drop(pin, hold);
+                ownedPin?.Dispose();
                 return null;
             }
             if (!s.Overflow)
             {
                 sharedGeneration = hopSharedGen;
-                return new RowView(root, at, pin, s, borrowed: hold is not null, view);
+                return ownedPin is not null
+                    ? new RowView(root, at, ownedPin, s, borrowed: false, view)
+                    : new RowView(root, at, borrowedBytes, s, view);
             }
             if (s.Length < 4)
             {
-                Drop(pin, hold);
+                ownedPin?.Dispose();
                 failure = new TraversalFailure($"overflow row of {s.Length} bytes cannot hold a locator", at);
                 return null;
             }
             RowLocator next = RowLocator.Decode(page.Slice(s.Start, 4));
-            Drop(pin, hold);
+            ownedPin?.Dispose();
             at = RowId.From(next);
             atRoot = false;
         }
         failure = new TraversalFailure($"more than {MaxOverflowHops} overflow hops", root, ResourceLimit: true);
         return null;
-    }
-
-    private static void Drop(PagePin pin, SourceHold? hold)
-    {
-        if (hold is null)
-        {
-            pin.Dispose();
-        }
     }
 
     /// <summary>
@@ -324,21 +344,34 @@ public static class UsageMaps
         var at = RowId.From(map);
         MapRules m = d.Map;
         uint refBitmapPage = 0;
-        PagePin? pin = (mapHold is not null ? mapHold.Get(map.Page) : cache.Pin(map.Page)).Pin;
-        if (pin is null)
+        ReadOnlyMemory<byte> mapMem;
+        using PinLeaseResult mapLease = mapHold is null ? cache.PinLease(map.Page) : default;
+        if (mapHold is not null)
         {
-            failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
-            return false;
+            if (!mapHold.TryGetBytes(map.Page, out mapMem, out _, out _))
+            {
+                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                return false;
+            }
         }
-        try
+        else
         {
-            SlotView? slot = DataPages.CheckedSlot(pin.Bytes, map.Row, d, out string? slotFailure);
+            if (!mapLease.Succeeded)
+            {
+                failure = new TraversalFailure($"map page {map.Page} could not be pinned", at);
+                return false;
+            }
+            mapMem = mapLease.Memory;
+        }
+        {
+            ReadOnlySpan<byte> mapBytes = mapMem.Span;
+            SlotView? slot = DataPages.CheckedSlot(mapBytes, map.Row, d, out string? slotFailure);
             if (slot is not { } s)
             {
                 failure = new TraversalFailure("map declaration: " + slotFailure, at);
                 return false;
             }
-            ReadOnlySpan<byte> declaration = pin.Bytes.Slice(s.Start, s.Length);
+            ReadOnlySpan<byte> declaration = mapBytes.Slice(s.Start, s.Length);
             if (declaration.Length < 1)
             {
                 failure = new TraversalFailure("map declaration: empty declaration", at);
@@ -376,38 +409,34 @@ public static class UsageMaps
             int pOff = (int)ptrOffset;
             refBitmapPage = (uint)(declaration[pOff] | (declaration[pOff + 1] << 8) | (declaration[pOff + 2] << 16) | (declaration[pOff + 3] << 24));
         }
-        finally
-        {
-            if (mapHold is null)
-            {
-                pin.Dispose();
-            }
-        }
         if (refBitmapPage == 0)
         {
             return false;
         }
         bitmapPage = refBitmapPage;
-        PagePin? bmpPin = (bitmapHold is not null ? bitmapHold.Get(refBitmapPage) : cache.Pin(refBitmapPage)).Pin;
-        if (bmpPin is null)
+        ReadOnlyMemory<byte> bmpMem;
+        using PinLeaseResult bmpLease = bitmapHold is null ? cache.PinLease(refBitmapPage) : default;
+        if (bitmapHold is not null)
         {
-            failure = new TraversalFailure($"bitmap page {refBitmapPage} could not be pinned", at);
-            return false;
-        }
-        try
-        {
-            ReadOnlySpan<byte> body = bmpPin.Bytes[m.BitmapPageBodyOffset..];
-            long perPageBits = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
-            long refBit = page % perPageBits;
-            int byteOffset = (int)(refBit / 8);
-            return byteOffset < body.Length && (body[byteOffset] & (1 << (int)(refBit % 8))) != 0;
-        }
-        finally
-        {
-            if (bitmapHold is null)
+            if (!bitmapHold.TryGetBytes(refBitmapPage, out bmpMem, out _, out _))
             {
-                bmpPin.Dispose();
+                failure = new TraversalFailure($"bitmap page {refBitmapPage} could not be pinned", at);
+                return false;
             }
         }
+        else
+        {
+            if (!bmpLease.Succeeded)
+            {
+                failure = new TraversalFailure($"bitmap page {refBitmapPage} could not be pinned", at);
+                return false;
+            }
+            bmpMem = bmpLease.Memory;
+        }
+        ReadOnlySpan<byte> body = bmpMem.Span[m.BitmapPageBodyOffset..];
+        long perPageBits = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
+        long refBit = page % perPageBits;
+        int byteOffset = (int)(refBit / 8);
+        return byteOffset < body.Length && (body[byteOffset] & (1 << (int)(refBit % 8))) != 0;
     }
 }

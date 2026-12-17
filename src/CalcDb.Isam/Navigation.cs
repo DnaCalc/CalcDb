@@ -162,14 +162,13 @@ public sealed class ScanNavigator : IDisposable
         while (pageIndex >= 0 && pageIndex < _pages.Count)
         {
             uint page = _pages[pageIndex];
-            // The scan stays on a page for many steps: the hold re-pins only when the page changes (task 6p9q).
-            PagePin? pin = _hold.Get(page).Pin;
-            if (pin is null)
+            // The scan stays on a page for many steps: the hold re-pins via a value-type lease only when the page changes (task 6p9q, perf-pagepin-struct).
+            if (!_hold.TryGetBytes(page, out ReadOnlyMemory<byte> mem, out _, out _))
             {
                 failure = new TraversalFailure($"page {page} could not be pinned", new RowId(page, 0));
                 return null;
             }
-            ReadOnlySpan<byte> bytes = pin.Bytes;
+            ReadOnlySpan<byte> bytes = mem.Span;
             if (Ours(bytes))
             {
                 PageVisits++;
@@ -231,13 +230,12 @@ public sealed class ScanNavigator : IDisposable
     {
         failure = null;
         uint page = _pages[ordinal];
-        PagePin? pin = _hold.Get(page).Pin;
-        if (pin is null)
+        if (!_hold.TryGetBytes(page, out ReadOnlyMemory<byte> mem, out _, out _))
         {
             failure = new TraversalFailure($"page {page} could not be pinned", new RowId(page, 0));
             return null;
         }
-        ReadOnlySpan<byte> bytes = pin.Bytes;
+        ReadOnlySpan<byte> bytes = mem.Span;
         int count = Ours(bytes) ? Math.Min((int)_d.DataPage.RowCount.Read(bytes), _d.DataPage.ReaderSlotCapacity) : 0;
         int seen = 0;
         for (int slot = 0; slot < count; slot++)
@@ -266,13 +264,12 @@ public sealed class ScanNavigator : IDisposable
         failure = null;
         before = 0;
         uint page = _pages[ordinal];
-        PagePin? pin = _hold.Get(page).Pin;
-        if (pin is null)
+        if (!_hold.TryGetBytes(page, out ReadOnlyMemory<byte> mem, out _, out _))
         {
             failure = new TraversalFailure($"page {page} could not be pinned", new RowId(page, 0));
             return null;
         }
-        ReadOnlySpan<byte> bytes = pin.Bytes;
+        ReadOnlySpan<byte> bytes = mem.Span;
         if (!Ours(bytes))
         {
             return 0;

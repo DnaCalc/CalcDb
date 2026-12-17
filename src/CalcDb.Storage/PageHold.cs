@@ -10,6 +10,7 @@ namespace CalcDb.Storage;
 public sealed class PageHold(PageCache cache) : IDisposable
 {
     private PagePin? _pin;
+    private PagePinLease _lease;
 
     public PageCache Cache { get; } = cache;
 
@@ -32,11 +33,52 @@ public sealed class PageHold(PageCache cache) : IDisposable
         return pinned;
     }
 
+    /// <summary>
+    /// Zero-allocation value-type hold for <paramref name="pageNumber"/> (II-03 §3.3, perf-pagepin-struct): returns a
+    /// borrowed <see cref="ReadOnlyMemory{T}"/> slice valid until this hold moves to another page or is released.
+    /// </summary>
+    public bool TryGetLease(
+        ulong pageNumber,
+        out ReadOnlyMemory<byte> bytes,
+        out ImageId image,
+        out PinFailureKind? failure,
+        out string? detail,
+        AdmissionClass admission = AdmissionClass.ReuseCandidate)
+    {
+        ImageId current = Cache.CurrentImage(pageNumber);
+        if (_lease.IsHeld && _lease.Image == current)
+        {
+            bytes = _lease.Memory;
+            image = _lease.Image;
+            failure = null;
+            detail = null;
+            return true;
+        }
+        Release();
+        PinLeaseResult pinned = Cache.PinLease(pageNumber, admission);
+        if (!pinned.Succeeded)
+        {
+            bytes = default;
+            image = default;
+            failure = pinned.Failure;
+            detail = pinned.Detail;
+            return false;
+        }
+        _lease = pinned.TakeLease();
+        Pins++;
+        bytes = _lease.Memory;
+        image = _lease.Image;
+        failure = null;
+        detail = null;
+        return true;
+    }
+
     /// <summary>Release the held pin (the next Get pins again).</summary>
     public void Release()
     {
         _pin?.Dispose();
         _pin = null;
+        _lease.Dispose();
     }
 
     public void Dispose() => Release();

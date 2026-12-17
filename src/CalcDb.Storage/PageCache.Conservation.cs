@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace CalcDb.Storage;
 
 /// <summary>
@@ -39,6 +41,10 @@ public sealed partial class PageCache
             {
                 FrameSlot f = _slots[i];
                 pins += f.Pins;
+                if (BitOperations.PopCount(f.LeaseMask) > f.Pins)
+                {
+                    violations.Add($"Frame {i} tracks {BitOperations.PopCount(f.LeaseMask)} active leases for {f.Pins} pins.");
+                }
                 if (f.State == FrameState.Immutable && f.Class == AdmissionClass.Scan)
                 {
                     scanFrames++;
@@ -47,7 +53,7 @@ public sealed partial class PageCache
                 {
                     case FrameState.Free:
                         free++;
-                        if (f.Record is not null || f.Pins != 0 || f.IoReferences != 0 || f.Handoff != 0)
+                        if (f.Record is not null || f.Pins != 0 || f.LeaseMask != 0 || f.IoReferences != 0 || f.Handoff != 0)
                         {
                             violations.Add($"Free frame {i} still has a binding, pins, I/O or a handoff.");
                         }

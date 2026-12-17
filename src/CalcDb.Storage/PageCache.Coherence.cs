@@ -48,6 +48,12 @@ public sealed class ReadView : IDisposable
             ? _cache.Pin(image, admission, cancellation)
             : new PinResult(null, PinFailureKind.NoSource, $"View {Serial} has no image of page {pageNumber}.");
 
+    /// <summary>Zero-allocation value-type pin for the image this view selects (II-03 §3.1, perf-pagepin-struct).</summary>
+    public PinLeaseResult PinLease(ulong pageNumber, AdmissionClass admission = AdmissionClass.ReuseCandidate, CancellationToken cancellation = default) =>
+        Resolve(pageNumber) is { } image
+            ? _cache.PinLease(image, admission, cancellation)
+            : new PinLeaseResult(PinFailureKind.NoSource, $"View {Serial} has no image of page {pageNumber}.");
+
     /// <summary>Extend this registered view to another owner (a clone or child, T-LOCK-21); allowed while fresh admission is held.</summary>
     public ReadView Clone() => _cache.CloneView(this);
 
@@ -1101,7 +1107,7 @@ public sealed partial class PageCache
                     Unreserve(slot.Value);
                 }
             }
-            wakeToken?.Done.Set();
+            wakeToken?.SignalDone();
             if (!load.Succeeded)
             {
                 return $"The preservation read of page {page.PageNumber} failed: {load.Failure}";
@@ -1927,7 +1933,7 @@ public sealed partial class PageCache
             {
                 CompleteLoad(token, load, retainedOnly: false);
             }
-            token.Done.Set();
+            token.SignalDone();
         }
         lock (_latch)
         {

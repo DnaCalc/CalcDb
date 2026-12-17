@@ -461,8 +461,8 @@ internal sealed class RowBinding : IDisposable
         {
             return null;
         }
-        using PagePin? pin = _source.Pin(root.Page).Pin;
-        return pin is not null && _d.DataPage.Owner.Read(pin.Bytes) == _table.FirstPage ? root : null;
+        using PinLeaseResult pin = _source.PinLease(root.Page);
+        return pin.Succeeded && _d.DataPage.Owner.Read(pin.Bytes) == _table.FirstPage ? root : null;
     }
 }
 
@@ -608,8 +608,8 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             PrivateOverlay? overlay = _cache.Overlay;
             if (serial != _rowCountSerial || overlay is not null || !ReferenceEquals(overlay, _rowCountOverlay))
             {
-                using PagePin? pin = (overlay is not null ? overlay.Pin(Table.FirstPage) : _cache.Cache.Pin(Table.FirstPage)).Pin;
-                if (pin is not null && pin.Bytes.Length == _d.PageSize && pin.Bytes[_d.DataPage.Kind.Offset] == 0x02)
+                using PinLeaseResult pin = overlay is not null ? overlay.PinLease(Table.FirstPage) : _cache.Cache.PinLease(Table.FirstPage);
+                if (pin.Succeeded && pin.Bytes.Length == _d.PageSize && pin.Bytes[_d.DataPage.Kind.Offset] == 0x02)
                 {
                     _rowCount = (long)_d.TableDef.RowCount.Read(pin.Bytes);
                 }
@@ -1485,8 +1485,8 @@ internal sealed class PopulationFamily : IDisposable
     /// <summary>True when page 0 positively selects the Jet 4 MDB profile (false for ACCDB or any rejected page 0).</summary>
     public bool IsMdbFile()
     {
-        using PagePin? page0 = _pages.Cache.Pin(0).Pin;
-        return page0 is not null
+        using PinLeaseResult page0 = _pages.Cache.PinLease(0);
+        return page0.Succeeded
             && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, _d) == ProfileRefusal.None
             && profile!.Format == FileFormat.Jet4;
     }
