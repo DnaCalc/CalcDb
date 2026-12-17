@@ -170,15 +170,36 @@ public sealed unsafe class Wave124ComJoinKeysetAdoFilterTests : ComManagedTestBa
         Assert.Equal(80, exprRows[1][1]);
         Assert.Equal("Bob", exprRows[1][2]);
 
-        // 1E: Deleting all remaining base rows leaves RecordCount == 0 and MoveLast -> 3021.
+        // 1E: Deleting all remaining base rows and stepping past EOF via MoveNext sets BOF=EOF=True,
+        // refuses MovePrevious/MoveLast with 3021, and leaves RecordCount == 0.
         Ok(Method(rsExpr, "MoveFirst"));
         Ok(Method(rsExpr, "Delete"));
         Ok(Method(rsExpr, "MoveNext"));
         Ok(Method(rsExpr, "Delete"));
-        Failure emptyLast = Fail(Method(rsExpr, "MoveLast"));
-        Assert.Equal(3021, emptyLast.Number);
+        Ok(Method(rsExpr, "MoveNext"));
+        Assert.True(BoolValue(Ok(Get(rsExpr, "BOF"))));
+        Assert.True(BoolValue(Ok(Get(rsExpr, "EOF"))));
+        Assert.Equal(3021, Fail(Method(rsExpr, "MovePrevious")).Number);
+        Assert.Equal(3021, Fail(Method(rsExpr, "MoveLast")).Number);
         Assert.Equal(0, Int32Value(Ok(Get(rsExpr, "RecordCount"))));
         Ok(Method(rsExpr, "Close"));
+
+        // 1F: LEFT JOIN ... ORDER BY after Delete() + MoveNext() keeps AbsolutePosition and PercentPosition
+        // refused cleanly instead of returning unadjusted raw ordinals/percentages.
+        Ok(Method(db, "Execute", "INSERT INTO Orders VALUES (10, 1, 10)", DbVersion120));
+        Ok(Method(db, "Execute", "INSERT INTO Orders VALUES (11, 2, 20)", DbVersion120));
+        const string leftJoinSql =
+            "SELECT Customers.CustomerID, Customers.CustName, Orders.OrderID " +
+            "FROM Customers LEFT JOIN Orders ON Customers.CustomerID = Orders.CustomerID " +
+            "ORDER BY Customers.CustomerID, Orders.OrderID";
+        SelectRecordsetObject rsLeft = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", leftJoinSql, DbOpenDynaset)));
+        Ok(Method(rsLeft, "Delete"));
+        Ok(Method(rsLeft, "MoveNext"));
+        Failure absFail = Fail(Get(rsLeft, "AbsolutePosition"));
+        Assert.Contains("NotModelled.QueryRecordsetAbsolutePosition", absFail.Description);
+        Failure pctFail = Fail(Get(rsLeft, "PercentPosition"));
+        Assert.Contains("NotModelled.QueryRecordsetPercentPosition", pctFail.Description);
+        Ok(Method(rsLeft, "Close"));
         Ok(Method(db, "Close"));
     }
 
@@ -366,6 +387,35 @@ public sealed unsafe class Wave124ComJoinKeysetAdoFilterTests : ComManagedTestBa
         Assert.True(BoolValue(Ok(Get(rs, "NoMatch"))));
         Assert.Equal(5, Int32Value(Ok(Get(Item(flds, "OrderID"), "Value"))));
 
+        // Forward FindFirst NoMatch populates _familyPopulatedHere so RecordCount succeeds on an unmoved join cursor.
+        SelectRecordsetObject rsNoMatchCount = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", joinSql, DbOpenDynaset)));
+        Ok(Method(rsNoMatchCount, "FindFirst", "OrderID = 999"));
+        Assert.True(BoolValue(Ok(Get(rsNoMatchCount, "NoMatch"))));
+        Assert.Equal(4, Int32Value(Ok(Get(rsNoMatchCount, "RecordCount"))));
+        Ok(Method(rsNoMatchCount, "Close"));
+
+        // Parent-only appended slot (Secondary == null) evaluates child columns as Null via AddedJoinExpressionRow.
+        const string parentOnlyJoinSql =
+            "SELECT Customers.CustomerID AS PID, Customers.CustName, Orders.OrderID, Orders.Freight " +
+            "FROM Customers INNER JOIN Orders ON Customers.CustomerID = Orders.CustomerID " +
+            "ORDER BY Orders.OrderID";
+        SelectRecordsetObject rsParentAdd = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", parentOnlyJoinSql, DbOpenDynaset)));
+        DispatchObject fldsParentAdd = Recover<DispatchObject>(Ok(Get(rsParentAdd, "Fields")));
+        Ok(Method(rsParentAdd, "AddNew"));
+        Ok(Put(Item(fldsParentAdd, "PID"), "Value", 99));
+        Ok(Put(Item(fldsParentAdd, "CustName"), "Value", "Zara"));
+        Ok(Method(rsParentAdd, "Update"));
+
+        Ok(Method(rsParentAdd, "FindFirst", "CustName = 'Zara' AND OrderID IS NULL"));
+        Assert.False(BoolValue(Ok(Get(rsParentAdd, "NoMatch"))));
+        Assert.Equal(99, Int32Value(Ok(Get(Item(fldsParentAdd, "PID"), "Value"))));
+        Assert.Equal("Zara", TextValue(Ok(Get(Item(fldsParentAdd, "CustName"), "Value"))));
+
+        Ok(Method(rsParentAdd, "FindLast", "PID = 99 AND Freight IS NULL"));
+        Assert.False(BoolValue(Ok(Get(rsParentAdd, "NoMatch"))));
+        Assert.Equal(99, Int32Value(Ok(Get(Item(fldsParentAdd, "PID"), "Value"))));
+        Ok(Method(rsParentAdd, "Close"));
+
         Ok(Method(rs, "Close"));
         Ok(Method(db, "Close"));
     }
@@ -466,6 +516,7 @@ public sealed unsafe class Wave124ComJoinKeysetAdoFilterTests : ComManagedTestBa
             ("((City = 'Paris') AND (Credit > 100)) OR ((City = 'Berlin') AND (Credit > 500))", [1, 3, 4]),
             ("(City = 'Rome' OR City = 'Berlin') OR ((City = 'Paris') AND (Tier = 2))", [3, 4, 5]),
             ("((City = 'Rome' OR (City = 'Berlin' AND Credit > 500)))", [4, 5]),
+            ("(City = 'Rome') OR (City = 'Paris') AND Credit > 100", [1, 3, 5]),
         ];
 
         foreach ((string filter, int[] expectedIds) in validCases)
@@ -494,6 +545,8 @@ public sealed unsafe class Wave124ComJoinKeysetAdoFilterTests : ComManagedTestBa
             "((City = 'Paris')",
             "(City = 'Paris') AND ",
             "(City = 'Paris') OR ",
+            "(BadCol = 1 OR City = 'Paris') AND Credit > 100",
+            new string('(', 65) + "City = 'Paris'" + new string(')', 65),
         ];
 
         foreach (string badFilter in invalidCases)
@@ -503,6 +556,12 @@ public sealed unsafe class Wave124ComJoinKeysetAdoFilterTests : ComManagedTestBa
             Assert.Equal("ADODB.Recordset", err.Source);
             Assert.Equal(2, Int32Value(Ok(Get(rs, "RecordCount"))));
         }
+
+        // Valid parenthesized syntax with an unknown column still resolves to 0x800A0CC1 after syntax validation.
+        Failure unknownCol = Fail(Put(rs, "Filter", "(BadCol = 1) AND (Credit > 100)"));
+        Assert.Equal(unchecked((int)0x800A0CC1), unknownCol.Scode);
+        Assert.Equal("ADODB.Recordset", unknownCol.Source);
+        Assert.Equal(2, Int32Value(Ok(Get(rs, "RecordCount"))));
 
         // Recordset.Find (singleClauseOnly: true) keeps rejecting parenthesized / compound criteria with 0x800A0BB9
         // (evidence/r-ado-1b/view-find-client).

@@ -1431,7 +1431,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return Fail(3219, DaoErrors.InvalidOperation);
         }
         if (_appendOnly || RecordsetType is not (2 or 4)
-            || _deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
+            || _deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetPercentPosition",
@@ -1539,7 +1539,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         EnsureFamilyPopulation();
         if (!_isSingleTableRowSelect)
         {
-            if (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
+            if (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetAbsolutePosition",
@@ -1740,11 +1740,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private void SyncEmptyAllDeleted()
     {
         if (!_deletedCurrent
-            && _isSingleTableRowSelect
+            && (_isSingleTableRowSelect || _isUpdatableJoin)
             && !_keyset.HasLiveAddedRows
-            && _deletedOrdinals is { Count: > 0 }
             && Cursor.RecordCount > 0
-            && _deletedOrdinals.Count >= Cursor.RecordCount
+            && ((_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Count >= Cursor.RecordCount)
+                || _deletedBaseCount >= Cursor.RecordCount)
             && (Cursor.Eof || Cursor.Bof))
         {
             _emptyAllDeleted = true;
@@ -2806,6 +2806,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         break;
                     }
                     ord++;
+                }
+                if (Cursor.Eof && Cursor.FetchFailure is null)
+                {
+                    _familyPopulatedHere = true;
+                    if (_selectFamily is not null)
+                    {
+                        _selectFamily.FullyPopulated = true;
+                    }
                 }
             }
             if ((_isSingleTableRowSelect || _isUpdatableJoin) && _keyset.HasLiveAddedRows)
