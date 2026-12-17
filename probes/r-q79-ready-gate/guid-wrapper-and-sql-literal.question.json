@@ -1,0 +1,154 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q79-ready-gate/guid-wrapper-and-sql-literal",
+  "bookRefs": ["R-FMT-2", "R-DAO-1", "R-SQL-1"],
+  "description": "On an ACCDB table G(ID LONG PK, U GUID): (1) SQL INSERT INTO G (ID, U) VALUES (10, {guid {11111111-0000-0000-0000-000000000001}}) and SELECT ID, U, CStr(U) WHERE U = {guid {...}}; (2) SQL INSERT 'not-a-guid' and UPDATE U = 'bad' with and without dbFailOnError (128), run while DBEngine.Errors is empty so any error added by Execute is unmistakable; (3) DAO AddNew assigning '{guid {22222222-3333-4444-5555-666666666666}}' vs '{33333333-4444-5555-6666-777777777777}' vs 'not-a-guid' to Field.Value; (4) full readback of all rows. Keeps full page bytes before open and after close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE G (ID LONG CONSTRAINT PK_G PRIMARY KEY, U GUID)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G (ID, U) VALUES (10, {guid {11111111-0000-0000-0000-000000000001}})"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ID, U, CStr(U) AS S FROM G WHERE U = {guid {11111111-0000-0000-0000-000000000001}}"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsq"},
+    {"op": "loopUntil", "target": "rsq", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsq", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsqf"},
+      {"op": "forEachItem", "target": "rsqf", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsqf"},
+      {"op": "invoke", "target": "rsq", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsq", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsq"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G (ID, U) VALUES (11, 'not-a-guid')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO G (ID, U) VALUES (12, 'not-a-guid')"}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE G SET U = 'bad' WHERE ID = 10"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE G SET U = 'bad' WHERE ID = 10"}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "G"}, {"type": "i4", "value": 2}], "bind": "rs"},
+    {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+    {"op": "invoke", "target": "fs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ID"}], "bind": "fid"},
+    {"op": "invoke", "target": "fs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "U"}], "bind": "fu"},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "fu", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "{guid {22222222-3333-4444-5555-666666666666}}"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "fu", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "{33333333-4444-5555-6666-777777777777}"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "fu", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "not-a-guid"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+    {"op": "invoke", "target": "rs", "member": "CancelUpdate", "kind": "method", "args": []},
+
+    {"op": "release", "target": "fu"}, {"op": "release", "target": "fid"}, {"op": "release", "target": "fs"},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ID, U, CStr(U) AS S FROM G ORDER BY ID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsa"},
+    {"op": "loopUntil", "target": "rsa", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsa", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsaf"},
+      {"op": "forEachItem", "target": "rsaf", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsaf"},
+      {"op": "invoke", "target": "rsa", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsa", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsa"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}

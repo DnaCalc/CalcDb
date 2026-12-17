@@ -1,0 +1,130 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q79-ready-gate/derived-table-aggregates-truth-table",
+  "bookRefs": ["R-SQL-1", "SQL-AGG"],
+  "description": "On an ACCDB table T(ID LONG, S SHORT, B BYTE, R SINGLE, D DOUBLE, C CURRENCY, Dt DATETIME, Tx TEXT(20)) with 3 rows including Nulls, records exact DAO Field Name, Type, Size, and Value via OpenRecordset(dbOpenSnapshot=4) for derived-table aggregates, saved-query (QSub) aggregates, and base-table control aggregates across Sum/Avg/Min/Max on Currency, Long, Short, Byte, Single, Double, DateTime, Text, plus SELECT DISTINCTROW sub.Tx, Sum(sub.C) GROUP BY sub.Tx.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG, S SHORT, B BYTE, R SINGLE, D DOUBLE, C CURRENCY, Dt DATETIME, Tx TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (1, 10, 2, 1.5, 2.5, 100.25, #2026-01-10#, 'alpha')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (2, 20, 4, 2.5, 3.5, Null, #2026-06-20#, 'beta')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T VALUES (Null, Null, Null, Null, Null, 50.25, Null, 'alpha')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [{"type": "bstr", "text": "QSub"}, {"type": "bstr", "text": "SELECT ID, S, B, R, D, C, Dt, Tx FROM T"}], "bind": "qsub"},
+    {"op": "release", "target": "qsub"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Sum(sub.C) AS SumC, Avg(sub.C) AS AvgC, Min(sub.C) AS MinC, Max(sub.C) AS MaxC, Sum(sub.ID) AS SumID, Sum(sub.S) AS SumS, Sum(sub.B) AS SumB, Avg(sub.ID) AS AvgID, Min(sub.ID) AS MinID, Max(sub.ID) AS MaxID, Sum(sub.R) AS SumR, Sum(sub.D) AS SumD, Min(sub.Dt) AS MinDt, Max(sub.Dt) AS MaxDt, Min(sub.Tx) AS MinTx, Max(sub.Tx) AS MaxTx FROM (SELECT ID, S, B, R, D, C, Dt, Tx FROM T) AS sub"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rs1"},
+    {"op": "loopUntil", "target": "rs1", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f1s"},
+      {"op": "forEachItem", "target": "f1s", "bind": "f", "maxItems": 24, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f1s"},
+      {"op": "invoke", "target": "rs1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Sum(QSub.C) AS SumC, Avg(QSub.C) AS AvgC, Min(QSub.C) AS MinC, Max(QSub.C) AS MaxC, Sum(QSub.ID) AS SumID, Sum(QSub.S) AS SumS, Sum(QSub.B) AS SumB, Avg(QSub.ID) AS AvgID, Min(QSub.ID) AS MinID, Max(QSub.ID) AS MaxID, Sum(QSub.R) AS SumR, Sum(QSub.D) AS SumD, Min(QSub.Dt) AS MinDt, Max(QSub.Dt) AS MaxDt, Min(QSub.Tx) AS MinTx, Max(QSub.Tx) AS MaxTx FROM QSub"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rs2"},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f2s"},
+      {"op": "forEachItem", "target": "f2s", "bind": "f", "maxItems": 24, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f2s"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Sum(T.C) AS SumC, Avg(T.C) AS AvgC, Min(T.C) AS MinC, Max(T.C) AS MaxC, Sum(T.ID) AS SumID, Sum(T.S) AS SumS, Sum(T.B) AS SumB, Avg(T.ID) AS AvgID, Min(T.ID) AS MinID, Max(T.ID) AS MaxID, Sum(T.R) AS SumR, Sum(T.D) AS SumD, Min(T.Dt) AS MinDt, Max(T.Dt) AS MaxDt, Min(T.Tx) AS MinTx, Max(T.Tx) AS MaxTx FROM T"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rs3"},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f3s"},
+      {"op": "forEachItem", "target": "f3s", "bind": "f", "maxItems": 24, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f3s"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT DISTINCTROW sub.Tx, Sum(sub.C) AS SumC FROM (SELECT Tx, C FROM T) AS sub GROUP BY sub.Tx ORDER BY sub.Tx"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rs4"},
+    {"op": "loopUntil", "target": "rs4", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f4s"},
+      {"op": "forEachItem", "target": "f4s", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f4s"},
+      {"op": "invoke", "target": "rs4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT DISTINCTROW QSub.Tx, Sum(QSub.C) AS SumC FROM QSub GROUP BY QSub.Tx ORDER BY QSub.Tx"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rs5"},
+    {"op": "loopUntil", "target": "rs5", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs5", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f5s"},
+      {"op": "forEachItem", "target": "f5s", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f5s"},
+      {"op": "invoke", "target": "rs5", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs5"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
