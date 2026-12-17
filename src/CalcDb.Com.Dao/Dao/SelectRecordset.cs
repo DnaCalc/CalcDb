@@ -1195,11 +1195,25 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (_isUpdatableJoin && _hasOrderBy && (_options & 256) == 0 && !_movedSinceOpen && !_keyset.HasAnyAddedSlots && Plan.Parameters.Count == 0)
         {
-            ulong serial = PrimarySession.Cache.PublishedSerial;
-            PrivateOverlay? currentOverlay = Database.Workspace.Transactions.OverlayOf(PrimarySession.Cache);
-            if (_keyset.CachedUnmovedJoinCount is { } cached
-                && cached.PublishedSerial == serial
-                && ReferenceEquals(cached.Overlay, currentOverlay))
+            ComDatabaseSession parentSession = PrimarySession;
+            ComDatabaseSession childSession = SessionOfSource(_joinChildSource, out _);
+            PrivateOverlay? parentOverlay = Database.Workspace.Transactions.OverlayOf(parentSession.Cache);
+            PrivateOverlay? childOverlay = ReferenceEquals(childSession, parentSession)
+                ? parentOverlay
+                : Database.Workspace.Transactions.OverlayOf(childSession.Cache);
+            bool hasActiveOverlay = parentOverlay is not null || childOverlay is not null;
+            ulong parentSerial = parentSession.Cache.PublishedSerial;
+            ulong childSerial = childSession.Cache.PublishedSerial;
+            if (hasActiveOverlay)
+            {
+                // Uncommitted overlay mutations (including in-transaction deletes via this cursor, sibling
+                // recordsets, or db.Execute) retain the same PrivateOverlay reference and PublishedSerial;
+                // bypass the cache while any participating overlay is active.
+                _keyset.CachedUnmovedJoinCount = null;
+            }
+            else if (_keyset.CachedUnmovedJoinCount is { } cached
+                && cached.ParentPublishedSerial == parentSerial
+                && cached.ChildPublishedSerial == childSerial)
             {
                 return Int32(cached.Count);
             }
@@ -1225,14 +1239,18 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                         ? Failure.NotModelled(fetch.NotModelled!, fetch.Message)
                         : Failure.Dao(fetch.Number, Source, fetch.Message));
                 }
-                if (lastOutcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
+                if (lastOutcome is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
+                    && !(lastOutcome == MoveOutcome.NoCurrentRecord && tmp.Bof && tmp.Eof))
                 {
                     return CallResult.Fail(Failure.NotModelled(
                         "NotModelled.QueryRecordCount",
                         $"RecordCount on join cursor MoveLast returned {lastOutcome}"));
                 }
                 int joinCount = (int)tmp.RecordCount;
-                _keyset.CachedUnmovedJoinCount = (serial, currentOverlay, joinCount);
+                if (!hasActiveOverlay)
+                {
+                    _keyset.CachedUnmovedJoinCount = (parentSerial, childSerial, joinCount);
+                }
                 return Int32(joinCount);
             }
             finally
@@ -1747,7 +1765,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return MoveAppendOnly(AppendOnlyMove.First);
         }
-        if (_deletedJoinChildRows is { Count: > 0 })
+        if (!_isUpdatableJoin && _deletedJoinChildRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetMoveAfterDelete", "Recordset.MoveFirst on a SELECT recordset after Delete (not recorded)"));
         }
@@ -1771,7 +1789,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
-        if (Cursor.Eof && Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
+        if (Cursor.Eof && Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
         {
             _emptyAllDeleted = true;
             _deletedCurrent = false;
@@ -1815,7 +1833,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return MoveAppendOnly(AppendOnlyMove.Last);
         }
-        if (_deletedJoinChildRows is { Count: > 0 })
+        if (!_isUpdatableJoin && _deletedJoinChildRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetMoveAfterDelete", "Recordset.MoveLast on a SELECT recordset after Delete (not recorded)"));
         }
@@ -1859,8 +1877,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         int prevOrdinalBeforeLast = _selectOrdinal;
         MoveOutcome lastOutcome = StepCursorLastNonDeleted(out int rawOrd);
-        if (Cursor.Bof && Cursor.FetchFailure is null && (_deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
+        if (Cursor.Bof && Cursor.FetchFailure is null && (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _keyset.HasAnyAddedSlots))
         {
+            _familyPopulatedHere = true;
+            if (_selectFamily is not null)
+            {
+                _selectFamily.FullyPopulated = true;
+            }
             _emptyAllDeleted = true;
             _deletedCurrent = false;
             _deletedCursorOrdinal = -1;
@@ -1900,7 +1923,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return MoveAppendOnly(AppendOnlyMove.Next);
         }
-        if (_deletedJoinChildRows is { Count: > 0 })
+        if (!_isUpdatableJoin && _deletedJoinChildRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetMoveAfterDelete", "Recordset.MoveNext on a SELECT recordset after Delete (not recorded)"));
         }
@@ -2053,7 +2076,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return MoveAppendOnly(AppendOnlyMove.Previous);
         }
-        if (_deletedJoinChildRows is { Count: > 0 })
+        if (!_isUpdatableJoin && _deletedJoinChildRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetMoveAfterDelete", "Recordset.MovePrevious on a SELECT recordset after Delete (not recorded)"));
         }
@@ -2192,10 +2215,28 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return result;
     }
 
-    private bool IsDeletedSingleTableCursorRow(int rawOrdinal) =>
-        _isSingleTableRowSelect
-        && ((_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(rawOrdinal))
-            || (_deletedRows is { Count: > 0 } && CurrentCursorSingleTableRowId() is { } rid && _deletedRows.Contains(rid)));
+    private bool IsDeletedCursorRow(int rawOrdinal)
+    {
+        if (_isSingleTableRowSelect)
+        {
+            return (_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(rawOrdinal))
+                || (_deletedRows is { Count: > 0 } && CurrentCursorSingleTableRowId() is { } rid && _deletedRows.Contains(rid));
+        }
+        if (_isUpdatableJoin && (_deletedOrdinals is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 }))
+        {
+            if (_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(rawOrdinal))
+            {
+                return true;
+            }
+            if (_deletedJoinChildRows is { Count: > 0 })
+            {
+                PositionJoinCursorSources();
+                return (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current is { } childRid
+                    && _deletedJoinChildRows.Contains(childRid);
+            }
+        }
+        return false;
+    }
 
     private MoveOutcome StepCursorFirstNonDeleted(out int rawOrdinal)
     {
@@ -2204,7 +2245,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         MoveOutcome outcome = Cursor.MoveFirst();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
-            && IsDeletedSingleTableCursorRow(rawOrdinal))
+            && IsDeletedCursorRow(rawOrdinal))
         {
             Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MoveNext();
@@ -2220,7 +2261,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         rawOrdinal = (int)Math.Max(0, Cursor.RecordCount - 1);
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
-            && IsDeletedSingleTableCursorRow(rawOrdinal))
+            && IsDeletedCursorRow(rawOrdinal))
         {
             Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MovePrevious();
@@ -2235,7 +2276,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         MoveOutcome outcome = Cursor.MoveNext();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
-            && IsDeletedSingleTableCursorRow(rawOrdinal))
+            && IsDeletedCursorRow(rawOrdinal))
         {
             Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MoveNext();
@@ -2250,7 +2291,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         MoveOutcome outcome = Cursor.MovePrevious();
         while (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary
             && !Cursor.Bof && !Cursor.Eof
-            && IsDeletedSingleTableCursorRow(rawOrdinal))
+            && IsDeletedCursorRow(rawOrdinal))
         {
             Database.Sql.ClearLastLinkedError();
             outcome = Cursor.MovePrevious();
@@ -2356,7 +2397,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
-        if (IsDeletedSingleTableCursorRow(_selectOrdinal))
+        if (IsDeletedCursorRow(_selectOrdinal))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetBookmarkDeleted",
@@ -2582,12 +2623,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetFind",
                 $"Recordset.Find{direction} on a non-dynaset or complex SELECT recordset (only single-table dynaset, ordered single-table snapshot and keyed 2-table join dynasets are recorded)"));
         }
-        if (_isUpdatableJoin && direction is not (FindDirection.First or FindDirection.Next))
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.QueryRecordsetFindDirection",
-                $"Recordset.Find{direction} on a keyed 2-table join SELECT recordset (only FindFirst and FindNext are recorded)"));
-        }
         ReadOnlySpan<char> text = argument != 0 && Args.TypeOf(argument) == VarType.Bstr
             ? Bstrs.Chars(Args.Cell(argument)->Pointer)
             : (Args.Text(argument) ?? "").AsSpan();
@@ -2773,10 +2808,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     ord++;
                 }
             }
-            if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } addTable)
+            if ((_isSingleTableRowSelect || _isUpdatableJoin) && _keyset.HasLiveAddedRows)
             {
                 int addedStart = direction == FindDirection.Next && scanFromAddedRow ? scanAddedIndex + 1 : 0;
-                if (TryFindInAddedRows(criteria, addTable, addedStart, step: 1, out CallResult? addFailure))
+                if (TryFindInAddedRows(criteria, addedStart, step: 1, out CallResult? addFailure))
                 {
                     if (addFailure is { } failAdd)
                     {
@@ -2806,14 +2841,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return CallResult.Nothing;
             }
 
-            if (_isSingleTableRowSelect && _keyset.HasLiveAddedRows && Plan.Sources[0].Table is { } addTable)
+            if ((_isSingleTableRowSelect || _isUpdatableJoin) && _keyset.HasLiveAddedRows)
             {
                 int? addedStart = direction == FindDirection.Last || savedAtEof
                     ? _keyset.SlotCount - 1
                     : savedAtAddedRow
                         ? savedAddedIndex - 1
                         : (savedDeletedCurrent && savedDeletedAddedIdx >= 0 ? savedDeletedAddedIdx - 1 : null);
-                if (addedStart is int startAdded && TryFindInAddedRows(criteria, addTable, startAdded, step: -1, out CallResult? addFailure))
+                if (addedStart is int startAdded && TryFindInAddedRows(criteria, startAdded, step: -1, out CallResult? addFailure))
                 {
                     if (addFailure is { } failAdd)
                     {
@@ -2840,6 +2875,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (direction == FindDirection.Last || savedAtEof || savedAtAddedRow || (savedDeletedCurrent && savedDeletedAddedIdx >= 0))
             {
                 backOutcome = Cursor.MoveLast();
+                if (Cursor.FetchFailure is null)
+                {
+                    _familyPopulatedHere = true;
+                    if (_selectFamily is not null)
+                    {
+                        _selectFamily.FullyPopulated = true;
+                    }
+                }
                 backOrd = (int)Math.Max(0, Cursor.RecordCount - 1);
             }
             else
@@ -2984,6 +3027,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else
         {
+            if (_deletedOrdinals is { Count: > 0 } && _deletedOrdinals.Contains(ord))
+            {
+                return false;
+            }
             PositionJoinCursorSources();
             if (_deletedJoinChildRows is not null
                 && (((IExpressionRow)Cursor).Source(_joinChildSource) as RowReader)?.Current is { } childRid
@@ -3020,10 +3067,43 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return false;
     }
 
-    private bool TryFindInAddedRows(BoundExpression criteria, TableDefinition table, int startIndex, int step, out CallResult? failureResult)
+    private sealed class AddedJoinExpressionRow(RowReader parentReader, RowReader childReader) : IExpressionRow
     {
+        private bool _hasParent;
+        private bool _hasChild;
+
+        public void Position(RowId? parent, RowId? child)
+        {
+            _hasParent = parent is not null;
+            if (_hasParent)
+            {
+                parentReader.Position(parent);
+            }
+            _hasChild = child is not null;
+            if (_hasChild)
+            {
+                childReader.Position(child);
+            }
+        }
+
+        public IRecordCursor? Source(int source) => source switch
+        {
+            0 => _hasParent ? parentReader : null,
+            1 => _hasChild ? childReader : null,
+            _ => null,
+        };
+
+        public NativeVariant Slot(int slot) => default;
+    }
+
+    private bool TryFindInAddedRows(BoundExpression criteria, int startIndex, int step, out CallResult? failureResult)
+    {
+        if (_isUpdatableJoin)
+        {
+            return TryFindInAddedJoinRows(criteria, startIndex, step, out failureResult);
+        }
         failureResult = null;
-        if (startIndex < 0 || startIndex >= _keyset.SlotCount)
+        if (startIndex < 0 || startIndex >= _keyset.SlotCount || Plan.Sources[0].Table is not { } table)
         {
             return false;
         }
@@ -3046,22 +3126,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 RowTest tested = criteria.Test(reader);
                 if (tested == RowTest.Match)
                 {
-                    if (!Cursor.Eof)
-                    {
-                        _ = Cursor.MoveLast();
-                        _ = Cursor.MoveNext();
-                    }
-                    _emptyAllDeleted = false;
-                    _deletedCurrent = false;
-                    _deletedCursorOrdinal = -1;
-                    _deletedAddedRowIndex = -1;
-                    _addedRowIndex = i;
-                    _addedRowBof = false;
-                    _addedRowEof = false;
-                    _noMatch = false;
-                    _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + i;
-                    _movedSinceOpen = true;
-                    CaptureSeeChangesRow();
+                    PositionOnMatchedAddedRow(i);
                     return true;
                 }
                 if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
@@ -3078,6 +3143,92 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             reader.Dispose();
         }
+    }
+
+    private bool TryFindInAddedJoinRows(BoundExpression criteria, int startIndex, int step, out CallResult? failureResult)
+    {
+        failureResult = null;
+        if (startIndex < 0 || startIndex >= _keyset.SlotCount
+            || Plan.Sources[0].Table is not { } parentTable
+            || Plan.Sources[_joinChildSource].Table is not { } childTable)
+        {
+            return false;
+        }
+        ComDatabaseSession parentSession = SessionOfSource(0, out _);
+        ulong parentExtent = PageAllocator.ExtentOf(parentSession.Cache, parentSession.PageCount, Database.Workspace.Transactions.OverlayOf(parentSession.Cache));
+        if (RowReader.Open(new PageSource(parentSession.Cache, Database.Workspace.Transactions), parentSession.Format, parentTable, parentExtent, out TraversalFailure? parentFail) is not { } parentReader)
+        {
+            failureResult = CallResult.Fail(Failure.NotImplemented("Find when the parent join table reader cannot be opened: " + parentFail?.Predicate));
+            return true;
+        }
+        ComDatabaseSession childSession = SessionOfSource(_joinChildSource, out _);
+        ulong childExtent = PageAllocator.ExtentOf(childSession.Cache, childSession.PageCount, Database.Workspace.Transactions.OverlayOf(childSession.Cache));
+        RowReader? childReader = RowReader.Open(new PageSource(childSession.Cache, Database.Workspace.Transactions), childSession.Format, childTable, childExtent, out TraversalFailure? childFail);
+        if (childReader is null)
+        {
+            parentReader.Dispose();
+            failureResult = CallResult.Fail(Failure.NotImplemented("Find when the child join table reader cannot be opened: " + childFail?.Predicate));
+            return true;
+        }
+        try
+        {
+            var joinRow = new AddedJoinExpressionRow(parentReader, childReader);
+            for (int i = startIndex; i >= 0 && i < _keyset.SlotCount; i += step)
+            {
+                if (_keyset.SlotAt(i) is not { } slot || (slot.Primary is null && slot.Secondary is null))
+                {
+                    continue;
+                }
+                joinRow.Position(slot.Primary, slot.Secondary);
+                RowTest tested = criteria.Test(joinRow);
+                if (tested == RowTest.Match)
+                {
+                    PositionOnMatchedAddedRow(i);
+                    return true;
+                }
+                if (tested == RowTest.Failed && criteria.LastFailure is { } evalFailure)
+                {
+                    failureResult = evalFailure.IsNotModelled
+                        ? CallResult.Fail(Failure.NotModelled(evalFailure.NotModelled!, evalFailure.Message))
+                        : Fail(evalFailure.Number, evalFailure.Message);
+                    return true;
+                }
+            }
+            return false;
+        }
+        finally
+        {
+            childReader.Dispose();
+            parentReader.Dispose();
+        }
+    }
+
+    private void PositionOnMatchedAddedRow(int slotIndex)
+    {
+        if (!Cursor.Eof)
+        {
+            _ = Cursor.MoveLast();
+            _ = Cursor.MoveNext();
+        }
+        if (Cursor.FetchFailure is null)
+        {
+            _familyPopulatedHere = true;
+            if (_selectFamily is not null)
+            {
+                _selectFamily.FullyPopulated = true;
+            }
+        }
+        _emptyAllDeleted = false;
+        _deletedCurrent = false;
+        _deletedCursorOrdinal = -1;
+        _deletedAddedRowIndex = -1;
+        _addedRowIndex = slotIndex;
+        _addedRowBof = false;
+        _addedRowEof = false;
+        _noMatch = false;
+        _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + slotIndex;
+        _movedSinceOpen = true;
+        CaptureSeeChangesRow();
     }
 
     private void RestoreNoMatchPosition(
@@ -3135,7 +3286,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowBof = false;
             _addedRowEof = false;
             _selectOrdinal = -1;
-            if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
+            if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
             {
                 _emptyAllDeleted = true;
             }
@@ -3149,6 +3300,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 _ = Cursor.MoveLast();
                 _ = Cursor.MoveNext();
+                if (Cursor.FetchFailure is null)
+                {
+                    _familyPopulatedHere = true;
+                    if (_selectFamily is not null)
+                    {
+                        _selectFamily.FullyPopulated = true;
+                    }
+                }
                 _emptyAllDeleted = false;
                 _deletedCurrent = false;
                 _deletedCursorOrdinal = -1;
@@ -3163,6 +3322,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return;
             }
             MoveOutcome lastOutcome = StepCursorLastNonDeleted(out int lastOrd);
+            if (Cursor.FetchFailure is null)
+            {
+                _familyPopulatedHere = true;
+                if (_selectFamily is not null)
+                {
+                    _selectFamily.FullyPopulated = true;
+                }
+            }
             if (lastOutcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary && !Cursor.Bof && !Cursor.Eof)
             {
                 _emptyAllDeleted = false;
@@ -3186,7 +3353,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowBof = false;
             _addedRowEof = false;
             _selectOrdinal = -1;
-            if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
+            if (Cursor.FetchFailure is null && !_keyset.HasLiveAddedRows && (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedOrdinals is { Count: > 0 } || _keyset.HasAnyAddedSlots))
             {
                 _emptyAllDeleted = true;
             }
@@ -3780,7 +3947,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return MoveAppendOnly(AppendOnlyMove.Relative, rows.Value);
         }
-        if (_deletedJoinChildRows is { Count: > 0 })
+        if (!_isUpdatableJoin && _deletedJoinChildRows is { Count: > 0 })
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetMoveAfterDelete", "Recordset.Move on a SELECT recordset after Delete (not recorded)"));
         }
@@ -3788,7 +3955,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return moveGuard;
         }
-        if (_deletedRows is { Count: > 0 } || _deletedCurrent || _keyset.HasAnyAddedSlots)
+        if (_deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 } || _deletedCurrent || _keyset.HasAnyAddedSlots)
         {
             if (rows.Value == 0)
             {
@@ -4247,7 +4414,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return true;
         }
         int nextOrdinal = _selectOrdinal < 0 ? 0 : _selectOrdinal + 1;
-        MoveOutcome move = _deletedOrdinals is { Count: > 0 } || _deletedRows is { Count: > 0 }
+        MoveOutcome move = _deletedOrdinals is { Count: > 0 } || _deletedRows is { Count: > 0 } || _deletedJoinChildRows is { Count: > 0 }
             ? StepCursorNextNonDeleted(ref nextOrdinal)
             : Cursor.MoveNext();
         if (Cursor.FetchFailure is { } fetch)
@@ -5695,6 +5862,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     Database.Engine.Changes.MarkPublished([drChange]);
                 }
+                _keyset.CachedUnmovedJoinCount = null;
                 _deletedAddedRowIndex = -1;
                 _deletedJoinChildRows ??= [];
                 _deletedJoinChildRows.Add(drDelRow);
@@ -5795,6 +5963,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             if (joinDelRes.Failure is null)
             {
+                _keyset.CachedUnmovedJoinCount = null;
                 if (deletingAddedJoin)
                 {
                     _deletedAddedRowIndex = _addedRowIndex;
@@ -5805,7 +5974,19 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     _deletedAddedRowIndex = -1;
                     _deletedJoinChildRows ??= [];
-                    _deletedJoinChildRows.Add(childRid);
+                    bool addedChild = _deletedJoinChildRows.Add(childRid);
+                    if (_selectOrdinal >= 0)
+                    {
+                        _deletedOrdinals ??= [];
+                        if (_deletedOrdinals.Add(_selectOrdinal))
+                        {
+                            _deletedBaseCount++;
+                        }
+                    }
+                    else if (addedChild)
+                    {
+                        _deletedBaseCount++;
+                    }
                 }
                 _deletedCurrent = true;
                 _deletedCursorOrdinal = deletingAddedJoin ? -1 : _selectOrdinal;
@@ -6136,6 +6317,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
                 if (addUpdateRes.Failure is null)
                 {
+                    _keyset.CachedUnmovedJoinCount = null;
                     if (insertedJoinParent is not null || insertedJoinChild is not null)
                     {
                         if (PopulateCursorCountPreservingPosition() is { } popFail)
@@ -6179,10 +6361,23 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             CallResult joinResult = EditPublication.Of(joinOutcome, Database);
             if (joinResult.Failure is null && targetFrame.Mode == EditMode.None)
             {
+                _keyset.CachedUnmovedJoinCount = null;
                 CallResult joinChildFlush = CommitComplexChildStageOnParentUpdate(out bool joinAbortedTransactions);
-                if (!joinAbortedTransactions && joinOutcome.Change is { } jChange && Database.Workspace.Transactions.Depth == 0)
+                if (!joinAbortedTransactions)
                 {
-                    Database.Engine.Changes.MarkPublished([jChange]);
+                    if (IsOnAddedRow)
+                    {
+                        int lmOrdinal = (int)Math.Max(0, Cursor.RecordCount) + _addedRowIndex;
+                        _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, lmOrdinal);
+                    }
+                    else if (_selectOrdinal >= 0)
+                    {
+                        _lastModifiedRow = KeysetBookmark.Encode(KeysetBookmark.FirstBase, _selectOrdinal);
+                    }
+                    if (joinOutcome.Change is { } jChange && Database.Workspace.Transactions.Depth == 0)
+                    {
+                        Database.Engine.Changes.MarkPublished([jChange]);
+                    }
                 }
                 _joinFrames?[1 - active]?.Discard();
                 _dirtyJoinSource = -1;
