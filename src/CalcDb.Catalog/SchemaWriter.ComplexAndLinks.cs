@@ -13,6 +13,14 @@ public sealed partial class SchemaWriter
     private const int LinkedClearSavePwdFlag = 0x00200000;
     private const int HiddenComplexTableFlags = CatalogObjectClassifier.HiddenComplexTableFlags;
     private const int VersionHistoryComplexTypeFlags = CatalogObjectClassifier.VersionHistoryComplexTypeFlags;
+    // R-COMPLEX-1 (evidence/r-cplx-rebuild/create-cx-types MByte, create-cx-attach T, create-cx-mv-text T,
+    // evidence/r-fix-cat-txn/create-cx-types-accdb MByte..MText, create-cx-history-accdb T,
+    // evidence/r-q2-ado-misc/create-cx T, evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb pg1->pg2..pg4,
+    // evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb pgc0->pgc1, pgh0->pgh1->pgh2,
+    // evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb pgcx0->pgcx1, pgh0->pgh1):
+    // ACE 16 sets bit 0x00040000 on the host table's MSysObjects.Flags while it carries any 0x12 complex or
+    // VersionHistory column, and clears bit 0x00040000 when the sole VersionHistory column is torn down.
+    private const int ComplexHostTableFlag = 0x00040000;
     private const int ComplexTypeByteObjectId = 23;
     private const int ComplexTypeShortObjectId = 25;
     private const int ComplexTypeLongObjectId = 27;
@@ -1175,7 +1183,8 @@ public sealed partial class SchemaWriter
             return work.NotWritten();
         }
 
-        // 3. Rewrite host table's MSysObjects.LvProp (AppendOnly = False; allow shrinking SingleRow LVAL back to inline).
+        // 3. Rewrite host table's MSysObjects.LvProp (AppendOnly = False; allow shrinking SingleRow LVAL back to inline)
+        //    and clear host complex bit 0x00040000 (r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb pgh1 -> pgh2).
         if (!ApplyObjectProperties(
             work,
             p.Overlay,
@@ -1186,7 +1195,8 @@ public sealed partial class SchemaWriter
             releasedAtClose,
             explicitNames: nextNames,
             allowShrinkToInline: true,
-            allowSharedLvalPage: true))
+            allowSharedLvalPage: true,
+            updatedFlags: entry.Flags & ~ComplexHostTableFlag))
         {
             return work.NotWritten();
         }
@@ -1331,7 +1341,7 @@ public sealed partial class SchemaWriter
             PhysicalIndexes = [.. baseSpec.PhysicalIndexes, newPhys],
             LogicalIndexes = [.. baseSpec.LogicalIndexes, newLog],
         };
-        if (!WriteTableDefAndUpdateDate(work, allocator, entry, table.FirstPage, updatedSpec, dateUpdateBits))
+        if (!WriteTableDefAndUpdateDate(work, allocator, entry, table.FirstPage, updatedSpec, dateUpdateBits, updatedFlags: entry.Flags | ComplexHostTableFlag))
         {
             return work.NotWritten();
         }
@@ -1584,7 +1594,8 @@ public sealed partial class SchemaWriter
         }
 
         // 4. Update T's MSysObjects.LvProp with AllowZeroLength=False, Required=False, AppendOnly=True on memoName
-        //    and AppendOnly=True on ObjectValues("") (complex-fields-and-column-history-accdb page 58).
+        //    and AppendOnly=True on ObjectValues("") (complex-fields-and-column-history-accdb page 58), and set host
+        //    complex bit 0x00040000 on T's MSysObjects.Flags (r-fix-cat-txn/create-cx-history-accdb, r-q65 pgh0->pgh1, r-q68 pgh0->pgh1).
         UpdateAppendOnlyPropertyMaps(baseNames, baseMaps, memoName, isNewMemoColumn);
         List<uint> releasedAtClose = [];
         if (!ApplyObjectProperties(
@@ -1596,7 +1607,8 @@ public sealed partial class SchemaWriter
             dateUpdateBits,
             releasedAtClose,
             explicitNames: baseNames,
-            allowSharedLvalPage: true))
+            allowSharedLvalPage: true,
+            updatedFlags: entry.Flags | ComplexHostTableFlag))
         {
             return work.NotWritten();
         }
@@ -2044,12 +2056,13 @@ public sealed partial class SchemaWriter
         CatalogEntry entry,
         uint tdefPage,
         TableDefSpec updatedSpec,
-        ulong dateUpdateBits)
+        ulong dateUpdateBits,
+        int? updatedFlags = null)
     {
         byte[] newTdefBytes = new byte[_d.PageSize];
         TableDefEncoder.Encode(newTdefBytes, updatedSpec, _d);
         return work.Apply(new PageEdit(tdefPage, new WholePage(newTdefBytes), PageRole.Catalog))
-            && work.SetDateUpdate(this, entry, dateUpdateBits, allocator.ExtentPages);
+            && work.SetDateUpdate(this, entry, dateUpdateBits, allocator.ExtentPages, updatedFlags);
     }
 
     private static void UpdateAppendOnlyPropertyMaps(List<string> names, List<PropertyMap> maps, string memoName, bool appendOnlyFirst)

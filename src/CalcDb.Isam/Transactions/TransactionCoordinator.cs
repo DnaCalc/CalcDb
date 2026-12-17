@@ -983,7 +983,63 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly HashSet<PageCache> _splitDeferredCloseEdits = [];
     private readonly Dictionary<(PageCache Cache, uint Page), int> _pendingDdlRollbackRowCountDeltas = [];
     private readonly Dictionary<(PageCache Cache, uint Page), List<int>> _pendingDdlRollbackUniqueEntryCounts = [];
+    private sealed class StagedCommitRemovals
+    {
+        public bool RemoveRolledBackPages { get; set; }
+        public List<(PageCache Cache, uint Page)>? CarryKeys { get; set; }
+        public List<PageEdit>? DeferredCloseEdits { get; set; }
+        public List<uint>? ReservedExtentUnusedPages { get; set; }
+    }
+
     private readonly Dictionary<PageCache, List<uint>> _pendingRolledBackPages = [];
+    private readonly Dictionary<PageCache, StagedCommitRemovals> _stagedCommitRemovals = [];
+
+    private bool IsRolledBackFreeStaged(PageCache cache) =>
+        _stagedCommitRemovals.TryGetValue(cache, out StagedCommitRemovals? staged) && staged.RemoveRolledBackPages;
+
+    private bool IsCarryKeyStaged((PageCache Cache, uint Page) key) =>
+        _stagedCommitRemovals.TryGetValue(key.Cache, out StagedCommitRemovals? staged)
+        && staged.CarryKeys is { } keys
+        && keys.Contains(key);
+
+    private bool IsDeferredCloseEditStaged(PageCache cache, PageEdit edit) =>
+        _stagedCommitRemovals.TryGetValue(cache, out StagedCommitRemovals? staged)
+        && staged.DeferredCloseEdits is { } edits
+        && edits.Contains(edit);
+
+    private void MergeStagedCommitRemovals(PageCache cache, StagedCommitRemovals incoming)
+    {
+        if (!_stagedCommitRemovals.TryGetValue(cache, out StagedCommitRemovals? existing))
+        {
+            _stagedCommitRemovals[cache] = incoming;
+            return;
+        }
+        if (incoming.RemoveRolledBackPages)
+        {
+            existing.RemoveRolledBackPages = true;
+        }
+        if (incoming.CarryKeys is { Count: > 0 } keys)
+        {
+            existing.CarryKeys ??= [];
+            existing.CarryKeys.AddRange(keys);
+        }
+        if (incoming.DeferredCloseEdits is { Count: > 0 } edits)
+        {
+            existing.DeferredCloseEdits ??= [];
+            existing.DeferredCloseEdits.AddRange(edits);
+        }
+        if (incoming.ReservedExtentUnusedPages is { Count: > 0 } unusedPages)
+        {
+            existing.ReservedExtentUnusedPages ??= [];
+            for (int ui = 0; ui < unusedPages.Count; ui++)
+            {
+                if (!existing.ReservedExtentUnusedPages.Contains(unusedPages[ui]))
+                {
+                    existing.ReservedExtentUnusedPages.Add(unusedPages[ui]);
+                }
+            }
+        }
+    }
     private readonly HashSet<PageCache> _pendingReservedGap = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingRetiredChainPages = [];
     private readonly Dictionary<(PageCache Cache, ulong Page), PageRole> _sideEffectRoles = [];
@@ -2304,7 +2360,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         // BEFORE popping _frames, committing baseline scopes, or queuing _pending changes (BUG-REV-017).
         List<(PageCache Cache, List<PageEdit> ReserveEdits, List<uint> UnusedPages)>? plannedCommitExtentReservations = null;
         List<(PageCache Cache, FileParticipant Participant, List<PageEdit> FreeEdits)>? plannedCommitFreeEdits = null;
-        if (_frames.Count == 1 && (top.Changes.Count > 0 || _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0)))
+        if (_frames.Count == 1 && _statement is null && (top.Changes.Count > 0 || _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0)))
         {
             if (top.HasAnySchemaChanges && Publisher is not null)
             {
@@ -2332,7 +2388,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 FormatDescriptor dRbFree = FormatDescriptor.Jet4Family;
                 foreach ((PageCache rbCache, List<uint> rbPages) in _pendingRolledBackPages)
                 {
-                    if (rbPages.Count == 0 || !_participants.TryGetValue(rbCache, out FileParticipant? p))
+                    if (rbPages.Count == 0 || IsRolledBackFreeStaged(rbCache) || !_participants.TryGetValue(rbCache, out FileParticipant? p))
                     {
                         continue;
                     }
@@ -2348,6 +2404,206 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     }
                     (plannedCommitFreeEdits ??= []).Add((rbCache, p, freeEdits));
                 }
+            }
+        }
+        // Stage all depth-1 pre-publish overlay edits inside per-participant scopes BEFORE popping _frames,
+        // committing baseline scopes, or mutating _pending / _pendingRolledBackPages / _pendingDdlRollback* / _deferredCloseEdits
+        // (BUG-CRB-078): any pre-effect edit failure rolls back every staged overlay edit cleanly, and removal of
+        // pending rollback/close entries (plus commit extent reservations) is deferred until CompletePublishedParticipant runs after native publication.
+        if (_frames.Count == 1)
+        {
+            List<FileParticipant> stagedScoped = [];
+            HashSet<FileParticipant> stagedScopedSet = [];
+            List<PageCache> stagedNewParticipants = [];
+            List<(PageCache Cache, ulong Page, PageRole Role)> stagedRoles = [];
+            Dictionary<PageCache, StagedCommitRemovals> localRemovals = [];
+
+            FileParticipant? BeginStagedScope(PageCache cache, bool ensure)
+            {
+                if (!_participants.TryGetValue(cache, out FileParticipant? fp))
+                {
+                    if (!ensure)
+                    {
+                        return null;
+                    }
+                    fp = EnsureParticipant(cache);
+                    stagedNewParticipants.Add(cache);
+                }
+                if (stagedScopedSet.Add(fp))
+                {
+                    fp.Overlay.BeginScope();
+                    stagedScoped.Add(fp);
+                }
+                return fp;
+            }
+
+            StagedCommitRemovals GetLocalRemoval(PageCache cache)
+            {
+                if (!localRemovals.TryGetValue(cache, out StagedCommitRemovals? rem))
+                {
+                    rem = new StagedCommitRemovals();
+                    localRemovals[cache] = rem;
+                }
+                return rem;
+            }
+
+            void RollbackStagedEdits()
+            {
+                for (int si = 0; si < stagedScoped.Count; si++)
+                {
+                    stagedScoped[si].Overlay.RollbackScope();
+                }
+                for (int ni = 0; ni < stagedNewParticipants.Count; ni++)
+                {
+                    if (_participants.Remove(stagedNewParticipants[ni], out FileParticipant? newFp))
+                    {
+                        newFp.Dispose();
+                    }
+                }
+            }
+
+            bool stagedCommitted = false;
+            try
+            {
+                // CUR-EDIT (evidence/r-q10-commit-counter-edits/addnew-cancel-once,
+                // evidence/r-q-cursor-dao/edit-addnew-counter-rollback-reopen): any unit-increment AutoNumber consumed inside
+                // BeginTrans that is not yet reflected in the overlay or on disk must reach TableDef 0x14 on outer CommitTrans
+                // so reopening never reissues it (e.g. BeginTrans -> AddNew -> CancelUpdate -> CommitTrans).
+                if (lostAutoNumbers is { Count: > 0 })
+                {
+                    FormatDescriptor d = FormatDescriptor.Jet4Family;
+                    foreach ((PageCache cache, uint tdefPage, uint value) in lostAutoNumbers)
+                    {
+                        FileParticipant participant = BeginStagedScope(cache, ensure: true)!;
+                        EditResult edited = participant.Edit(tdefPage, new TableDefCountsDelta(0, value, [], d));
+                        if (!edited.Succeeded)
+                        {
+                            RollbackStagedEdits();
+                            return new ResolutionOutcome(null, MutationOpen.Publication, $"TableDef page {tdefPage} could not take the consumed AutoNumber on CommitTrans: {edited.Failure} {edited.Detail}", top.Changes.Count);
+                        }
+                        stagedRoles.Add((cache, tdefPage, PageRole.Catalog));
+                    }
+                }
+
+                bool hasOuterWork = _statement is null && (top.Changes.Count > 0 || _participants.Values.Any(p => p.Overlay.ChangedPages.Count > 0));
+                if (hasOuterWork)
+                {
+                    if (plannedCommitExtentReservations is not null)
+                    {
+                        foreach ((PageCache resCache, List<PageEdit> reserveEdits, List<uint> unusedPages) in plannedCommitExtentReservations)
+                        {
+                            if (BeginStagedScope(resCache, ensure: false) is not { } p)
+                            {
+                                continue;
+                            }
+                            foreach (PageEdit re in reserveEdits)
+                            {
+                                EditResult resEdited = p.Edit(re.Page, re.Delta);
+                                if (!resEdited.Succeeded)
+                                {
+                                    RollbackStagedEdits();
+                                    return new ResolutionOutcome(null, MutationOpen.Publication, $"page {re.Page} could not take the CommitTrans extent reservation: {resEdited.Failure} {resEdited.Detail}", top.Changes.Count);
+                                }
+                                stagedRoles.Add((p.Cache, re.Page, PageRole.Map));
+                            }
+                            if (unusedPages.Count > 0)
+                            {
+                                (GetLocalRemoval(p.Cache).ReservedExtentUnusedPages ??= []).AddRange(unusedPages);
+                            }
+                        }
+                    }
+                    if (plannedCommitFreeEdits is not null)
+                    {
+                        foreach ((PageCache rbCache, FileParticipant _, List<PageEdit> freeEdits) in plannedCommitFreeEdits)
+                        {
+                            if (BeginStagedScope(rbCache, ensure: false) is not { } p)
+                            {
+                                continue;
+                            }
+                            foreach (PageEdit freeEdit in freeEdits)
+                            {
+                                EditResult freeRes = p.Edit(freeEdit.Page, freeEdit.Delta);
+                                if (!freeRes.Succeeded)
+                                {
+                                    RollbackStagedEdits();
+                                    return new ResolutionOutcome(null, MutationOpen.Publication, $"CommitTrans could not apply free on page {freeEdit.Page}: {freeRes.Failure} {freeRes.Detail}", top.Changes.Count);
+                                }
+                                stagedRoles.Add((rbCache, freeEdit.Page, PageRole.Map));
+                            }
+                            GetLocalRemoval(rbCache).RemoveRolledBackPages = true;
+                        }
+                    }
+                    if (_pendingDdlRollbackRowCountDeltas.Count > 0 || _pendingDdlRollbackUniqueEntryCounts.Count > 0)
+                    {
+                        FormatDescriptor dCarry = FormatDescriptor.Jet4Family;
+                        HashSet<(PageCache Cache, uint Page)> carryKeys = [.. _pendingDdlRollbackRowCountDeltas.Keys, .. _pendingDdlRollbackUniqueEntryCounts.Keys];
+                        foreach ((PageCache cCache, uint cPage) key in carryKeys)
+                        {
+                            if (!IsCarryKeyStaged(key) && _participants.TryGetValue(key.cCache, out FileParticipant? existingP) && existingP.Overlay.ChangedPages.Contains(key.cPage))
+                            {
+                                FileParticipant p = BeginStagedScope(key.cCache, ensure: false)!;
+                                int rcDelta = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key);
+                                int[] uqIncrements = _pendingDdlRollbackUniqueEntryCounts.TryGetValue(key, out List<int>? uqList) ? [.. uqList] : [];
+                                EditResult carryEdited = p.Edit(key.cPage, new TableDefCountsDelta(rcDelta, autoNumberFloor: null, uqIncrements, dCarry));
+                                if (!carryEdited.Succeeded)
+                                {
+                                    RollbackStagedEdits();
+                                    return new ResolutionOutcome(null, MutationOpen.Publication, $"page {key.cPage} could not apply carried-over DDL rollback counter delta: {carryEdited.Failure} {carryEdited.Detail}", top.Changes.Count);
+                                }
+                                (GetLocalRemoval(key.cCache).CarryKeys ??= []).Add(key);
+                            }
+                        }
+                    }
+                    if (_deferredCloseEdits.Count > 0 && Publisher is not null)
+                    {
+                        foreach ((PageCache dCache, List<PageEdit> closeEdits) in _deferredCloseEdits.ToArray())
+                        {
+                            if (_splitDeferredCloseEdits.Contains(dCache)
+                                || !_participants.TryGetValue(dCache, out FileParticipant? existingP))
+                            {
+                                continue;
+                            }
+                            for (int i = closeEdits.Count - 1; i >= 0; i--)
+                            {
+                                PageEdit ce = closeEdits[i];
+                                if (!IsDeferredCloseEditStaged(dCache, ce) && ce.Role == PageRole.Catalog && ce.Delta is not WholePage and not DataPageReplaceRowDelta and not TableDefCounterSnapshotDelta && existingP.Overlay.ChangedPages.Contains(ce.Page))
+                                {
+                                    FileParticipant p = BeginStagedScope(dCache, ensure: false)!;
+                                    EditResult foldEdited = p.Edit(ce.Page, ce.Delta);
+                                    if (!foldEdited.Succeeded)
+                                    {
+                                        RollbackStagedEdits();
+                                        return new ResolutionOutcome(null, MutationOpen.Publication, $"page {ce.Page} could not fold deferred close count edit into CommitTrans: {foldEdited.Failure} {foldEdited.Detail}", top.Changes.Count);
+                                    }
+                                    (GetLocalRemoval(dCache).DeferredCloseEdits ??= []).Add(ce);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (int si = 0; si < stagedScoped.Count; si++)
+                {
+                    stagedScoped[si].Overlay.CommitScope();
+                }
+                stagedCommitted = true;
+                for (int ri = 0; ri < stagedRoles.Count; ri++)
+                {
+                    (PageCache rc, ulong rPage, PageRole role) = stagedRoles[ri];
+                    _sideEffectRoles[(rc, rPage)] = role;
+                }
+                foreach ((PageCache remCache, StagedCommitRemovals rem) in localRemovals)
+                {
+                    MergeStagedCommitRemovals(remCache, rem);
+                }
+            }
+            catch
+            {
+                if (!stagedCommitted)
+                {
+                    RollbackStagedEdits();
+                }
+                throw;
             }
         }
         _frames.RemoveAt(_frames.Count - 1);
@@ -2414,24 +2670,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             return new ResolutionOutcome(ResolvedChanges: resolved);
         }
-        // CUR-EDIT (evidence/r-q10-commit-counter-edits/addnew-cancel-once,
-        // evidence/r-q-cursor-dao/edit-addnew-counter-rollback-reopen): any unit-increment AutoNumber consumed inside
-        // BeginTrans that is not yet reflected in the overlay or on disk must reach TableDef 0x14 on outer CommitTrans
-        // so reopening never reissues it (e.g. BeginTrans -> AddNew -> CancelUpdate -> CommitTrans).
-        if (lostAutoNumbers is { Count: > 0 })
-        {
-            FormatDescriptor d = FormatDescriptor.Jet4Family;
-            foreach ((PageCache cache, uint tdefPage, uint value) in lostAutoNumbers)
-            {
-                FileParticipant participant = EnsureParticipant(cache);
-                EditResult edited = participant.Edit(tdefPage, new TableDefCountsDelta(0, value, [], d));
-                if (!edited.Succeeded)
-                {
-                    return new ResolutionOutcome(null, MutationOpen.Publication, $"TableDef page {tdefPage} could not take the consumed AutoNumber on CommitTrans: {edited.Failure} {edited.Detail}", resolved);
-                }
-                _sideEffectRoles[(cache, tdefPage)] = PageRole.Catalog;
-            }
-        }
         _pending.AddRange(top.Changes);
         _unwrittenPendingCount += top.UnwrittenCount;
         if (top.RolledBackGlobalMapAllocations is { Count: > 0 } outerRolledAlloc)
@@ -2462,94 +2700,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return ResolveEmptyCommit(top, options == 1);
         }
-        List<(PageCache Cache, List<uint> UnusedPages)>? commitExtentReservations = null;
-        if (plannedCommitExtentReservations is not null)
-        {
-            foreach ((PageCache resCache, List<PageEdit> reserveEdits, List<uint> unusedPages) in plannedCommitExtentReservations)
-            {
-                if (!_participants.TryGetValue(resCache, out FileParticipant? p))
-                {
-                    continue;
-                }
-                foreach (PageEdit re in reserveEdits)
-                {
-                    EditResult resEdited = p.Edit(re.Page, re.Delta);
-                    if (!resEdited.Succeeded)
-                    {
-                        return new ResolutionOutcome(null, MutationOpen.Publication, $"page {re.Page} could not take the CommitTrans extent reservation: {resEdited.Failure} {resEdited.Detail}", resolved);
-                    }
-                    _sideEffectRoles[(p.Cache, re.Page)] = PageRole.Map;
-                }
-                if (unusedPages.Count > 0)
-                {
-                    (commitExtentReservations ??= []).Add((p.Cache, unusedPages));
-                }
-            }
-        }
-        if (plannedCommitFreeEdits is not null)
-        {
-            foreach ((PageCache rbCache, FileParticipant p, List<PageEdit> freeEdits) in plannedCommitFreeEdits)
-            {
-                foreach (PageEdit freeEdit in freeEdits)
-                {
-                    EditResult freeRes = p.Edit(freeEdit.Page, freeEdit.Delta);
-                    if (!freeRes.Succeeded)
-                    {
-                        return new ResolutionOutcome(null, MutationOpen.Publication, $"CommitTrans could not apply free on page {freeEdit.Page}: {freeRes.Failure} {freeRes.Detail}", resolved);
-                    }
-                    _sideEffectRoles[(rbCache, freeEdit.Page)] = PageRole.Map;
-                }
-                _pendingRolledBackPages.Remove(rbCache);
-            }
-        }
-        if (_pendingDdlRollbackRowCountDeltas.Count > 0 || _pendingDdlRollbackUniqueEntryCounts.Count > 0)
-        {
-            FormatDescriptor dCarry = FormatDescriptor.Jet4Family;
-            HashSet<(PageCache Cache, uint Page)> carryKeys = [.. _pendingDdlRollbackRowCountDeltas.Keys, .. _pendingDdlRollbackUniqueEntryCounts.Keys];
-            foreach ((PageCache cCache, uint cPage) key in carryKeys)
-            {
-                if (_participants.TryGetValue(key.cCache, out FileParticipant? p) && p.Overlay.ChangedPages.Contains(key.cPage))
-                {
-                    int rcDelta = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key);
-                    int[] uqIncrements = _pendingDdlRollbackUniqueEntryCounts.TryGetValue(key, out List<int>? uqList) ? [.. uqList] : [];
-                    EditResult carryEdited = p.Edit(key.cPage, new TableDefCountsDelta(rcDelta, autoNumberFloor: null, uqIncrements, dCarry));
-                    if (!carryEdited.Succeeded)
-                    {
-                        return new ResolutionOutcome(null, MutationOpen.Publication, $"page {key.cPage} could not apply carried-over DDL rollback counter delta: {carryEdited.Failure} {carryEdited.Detail}", resolved);
-                    }
-                    _pendingDdlRollbackRowCountDeltas.Remove(key);
-                    _pendingDdlRollbackUniqueEntryCounts.Remove(key);
-                }
-            }
-        }
-        if (_deferredCloseEdits.Count > 0 && Publisher is not null)
-        {
-            foreach ((PageCache dCache, List<PageEdit> closeEdits) in _deferredCloseEdits.ToArray())
-            {
-                if (_splitDeferredCloseEdits.Contains(dCache)
-                    || !_participants.TryGetValue(dCache, out FileParticipant? p))
-                {
-                    continue;
-                }
-                for (int i = closeEdits.Count - 1; i >= 0; i--)
-                {
-                    PageEdit ce = closeEdits[i];
-                    if (ce.Role == PageRole.Catalog && ce.Delta is not WholePage and not DataPageReplaceRowDelta and not TableDefCounterSnapshotDelta && p.Overlay.ChangedPages.Contains(ce.Page))
-                    {
-                        EditResult foldEdited = p.Edit(ce.Page, ce.Delta);
-                        if (!foldEdited.Succeeded)
-                        {
-                            return new ResolutionOutcome(null, MutationOpen.Publication, $"page {ce.Page} could not fold deferred close count edit into CommitTrans: {foldEdited.Failure} {foldEdited.Detail}", resolved);
-                        }
-                        closeEdits.RemoveAt(i);
-                    }
-                }
-                if (closeEdits.Count == 0)
-                {
-                    _deferredCloseEdits.Remove(dCache);
-                }
-            }
-        }
         // The level's pages stay held until its publication writes them (LockLifetime.UntilPublished).
         foreach (PageCache file in _locked)
         {
@@ -2569,24 +2719,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (open == MutationOpen.None)
         {
             top.ApplyPendingCounterReseed();
-            if (commitExtentReservations is not null)
-            {
-                foreach ((PageCache resCache, List<uint> unusedPages) in commitExtentReservations)
-                {
-                    _reservedExtent.Add(resCache);
-                    if (!_releaseAtClose.TryGetValue(resCache, out List<uint>? relList))
-                    {
-                        _releaseAtClose[resCache] = relList = [];
-                    }
-                    foreach (uint pg in unusedPages)
-                    {
-                        if (!relList.Contains(pg))
-                        {
-                            relList.Add(pg);
-                        }
-                    }
-                }
-            }
         }
         foreach (PopulationFamily pop in _populations)
         {
@@ -4291,6 +4423,49 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 SharedRollbackExtent.ActivateAfterGroup2(cache);
             }
         }
+        if (_stagedCommitRemovals.Remove(cache, out StagedCommitRemovals? staged))
+        {
+            if (staged.RemoveRolledBackPages)
+            {
+                _pendingRolledBackPages.Remove(cache);
+            }
+            if (staged.CarryKeys is { Count: > 0 } carryKeys)
+            {
+                for (int ki = 0; ki < carryKeys.Count; ki++)
+                {
+                    _pendingDdlRollbackRowCountDeltas.Remove(carryKeys[ki]);
+                    _pendingDdlRollbackUniqueEntryCounts.Remove(carryKeys[ki]);
+                }
+            }
+            if (staged.DeferredCloseEdits is { Count: > 0 } foldedCloseEdits
+                && _deferredCloseEdits.TryGetValue(cache, out List<PageEdit>? remainingCloseEdits))
+            {
+                for (int fi = 0; fi < foldedCloseEdits.Count; fi++)
+                {
+                    remainingCloseEdits.Remove(foldedCloseEdits[fi]);
+                }
+                if (remainingCloseEdits.Count == 0)
+                {
+                    _deferredCloseEdits.Remove(cache);
+                }
+            }
+            if (staged.ReservedExtentUnusedPages is { Count: > 0 } unusedPages)
+            {
+                _reservedExtent.Add(cache);
+                if (!_releaseAtClose.TryGetValue(cache, out List<uint>? relList))
+                {
+                    _releaseAtClose[cache] = relList = [];
+                }
+                for (int ui = 0; ui < unusedPages.Count; ui++)
+                {
+                    uint pg = unusedPages[ui];
+                    if (!relList.Contains(pg))
+                    {
+                        relList.Add(pg);
+                    }
+                }
+            }
+        }
         foreach ((PageCache Cache, ulong Page) key in _sideEffectRoles.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
         {
             _sideEffectRoles.Remove(key);
@@ -4631,6 +4806,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         _sideEffectRoles.Remove(key);
                     }
+                    _stagedCommitRemovals.Remove(cache);
                     unresolvedAttempt.Overlay.Dispose();
                     states.Add(new ParticipantResolutionState
                     {
@@ -6279,6 +6455,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         _lazyBursts.Clear();
         _sideEffectRoles.Clear();
+        _stagedCommitRemovals.Clear();
         _pendingCloseCommit.Clear();
         _pendingGroup2AllocatedPages.Clear();
         _statement = null;
@@ -7138,19 +7315,51 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             FormatDescriptor dCarry = FormatDescriptor.Jet4Family;
             HashSet<(PageCache Cache, uint Page)> carryKeys = [.. _pendingDdlRollbackRowCountDeltas.Keys, .. _pendingDdlRollbackUniqueEntryCounts.Keys];
-            foreach ((PageCache cCache, uint cPage) key in carryKeys)
+            StagedCommitRemovals? depth0CarryRemovals = null;
+            bool carryScoped = false;
+            bool carryCommitted = false;
+            try
             {
-                if (ReferenceEquals(key.cCache, file) && depth0Participant.Overlay.ChangedPages.Contains(key.cPage))
+                foreach ((PageCache cCache, uint cPage) key in carryKeys)
                 {
-                    int rcDelta = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key);
-                    int[] uqIncrements = _pendingDdlRollbackUniqueEntryCounts.TryGetValue(key, out List<int>? uqList) ? [.. uqList] : [];
-                    EditResult carryEdited = depth0Participant.Edit(key.cPage, new TableDefCountsDelta(rcDelta, autoNumberFloor: null, uqIncrements, dCarry));
-                    if (carryEdited.Succeeded)
+                    if (ReferenceEquals(key.cCache, file) && !IsCarryKeyStaged(key) && depth0Participant.Overlay.ChangedPages.Contains(key.cPage))
                     {
-                        _pendingDdlRollbackRowCountDeltas.Remove(key);
-                        _pendingDdlRollbackUniqueEntryCounts.Remove(key);
+                        if (!carryScoped)
+                        {
+                            depth0Participant.Overlay.BeginScope();
+                            carryScoped = true;
+                        }
+                        int rcDelta = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key);
+                        int[] uqIncrements = _pendingDdlRollbackUniqueEntryCounts.TryGetValue(key, out List<int>? uqList) ? [.. uqList] : [];
+                        EditResult carryEdited = depth0Participant.Edit(key.cPage, new TableDefCountsDelta(rcDelta, autoNumberFloor: null, uqIncrements, dCarry));
+                        if (!carryEdited.Succeeded)
+                        {
+                            depth0Participant.Overlay.RollbackScope();
+                            carryScoped = false;
+                            depth0CarryRemovals = null;
+                            break;
+                        }
+                        depth0CarryRemovals ??= new StagedCommitRemovals();
+                        (depth0CarryRemovals.CarryKeys ??= []).Add(key);
                     }
                 }
+                if (carryScoped)
+                {
+                    depth0Participant.Overlay.CommitScope();
+                    carryCommitted = true;
+                }
+            }
+            catch
+            {
+                if (carryScoped && !carryCommitted)
+                {
+                    depth0Participant.Overlay.RollbackScope();
+                }
+                throw;
+            }
+            if (depth0CarryRemovals is not null)
+            {
+                MergeStagedCommitRemovals(file, depth0CarryRemovals);
             }
         }
         if (Publisher is null || _unwrittenPendingCount > 0)
@@ -7477,6 +7686,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _pendingDdlRollbackUniqueEntryCounts.Remove(key);
         }
         _pendingRolledBackPages.Remove(cache);
+        _stagedCommitRemovals.Remove(cache);
         _pendingReservedGap.Remove(cache);
         _pendingRetiredChainPages.Remove(cache);
         cache.UnregisterRollbackExtentOwner(Locker);

@@ -783,8 +783,29 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// earlier change of the level or statement can have moved the row in its page or replaced another entry of a leaf
     /// (an Edit of a row this Workspace changed is refused before, PrivateRow).
     /// </summary>
-    public CompiledChange Compile(MutationSemantics semantics, RowId root, IReadOnlyList<NativeValue> values, PrivateOverlay? seen = null, bool inStatement = false, bool inExplicitTransaction = false, bool hasPriorGlobalMapActivity = false)
+    public CompiledChange Compile(
+        MutationSemantics semantics,
+        RowId root,
+        IReadOnlyList<NativeValue> values,
+        PrivateOverlay? seen = null,
+        bool inStatement = false,
+        bool inExplicitTransaction = false,
+        bool hasPriorGlobalMapActivity = false,
+        IReadOnlyList<uint>? sessionReservedPages = null,
+        bool reusableExtentSession = false,
+        bool allowNonContiguousReserved = false,
+        bool allowInteriorReserved = false,
+        bool allowPastExtentGap = false)
     {
+        PageAllocator CreateAllocator() => new(
+            _cache,
+            _d,
+            ExtentOf(seen),
+            sessionReservedPages,
+            allowNonContiguousReserved: allowNonContiguousReserved,
+            reusableExtentSession: reusableExtentSession,
+            allowInteriorReserved: allowInteriorReserved,
+            allowPastExtentGap: allowPastExtentGap);
         values = NormalizeMaskBooleans(values);
         using RowView? resolved = RowResolver.Resolve(Seen(seen), _d, root, out TraversalFailure? failure);
         if (resolved is not { } row)
@@ -892,7 +913,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         PageAllocator? allocator = null;
         if (rewrite)
         {
-            allocator = new PageAllocator(_cache, _d, ExtentOf(seen));
+            allocator = CreateAllocator();
             releasedAtClose = [];
             if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, releasedAtClose, out hasReservedExtent, out string? rewriteFailure) is not { } rewritten)
             {
@@ -930,7 +951,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (oldAllNull)
                 {
-                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, edits, footprint, out string? insFailure))
+                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, CreateAllocator, edits, footprint, out string? insFailure))
                     {
                         return NotWritten(insFailure!);
                     }
@@ -963,7 +984,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 continue;
             }
             int beforeEditCount = edits.Count;
-            allocator ??= new PageAllocator(_cache, _d, ExtentOf(seen));
+            allocator ??= CreateAllocator();
             releasedAtClose ??= [];
             int beforeReleasedCount = releasedAtClose.Count;
             if (!UpdateIndexEntryCrossLeaf(physical, at, oldEntry!, newEntry!, allocator, seen, edits, releasedAtClose, out string? updateIdxFailure))
@@ -1007,12 +1028,28 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
             }
         }
+        if (allocator is { ZeroGapPages.Count: > 0 })
+        {
+            foreach (uint gapPage in allocator.ZeroGapPages)
+            {
+                edits.Add(new PageEdit(gapPage, new WholePage(new byte[_d.PageSize]), PageRole.Data));
+                AddUnique(footprint, new LockResource(gapPage, LockPurpose.DataPage));
+            }
+        }
+        IReadOnlyList<uint> newlyReserved = allocator is { NewlyReservedExtentPages.Count: > 0 } ? [.. allocator.NewlyReservedExtentPages] : [];
+        if (newlyReserved.Count > 0)
+        {
+            releasedAtClose ??= [];
+            releasedAtClose.AddRange(newlyReserved);
+        }
         return new CompiledChange(new PhysicalChange(_cache, edits, footprint)
         {
             AllocatedGlobalMapPages = allocator is { AllocatedCount: > 0 } ? [.. allocator.AllocatedPages] : [],
             BaseExtentPages = allocator is { AllocatedCount: > 0 } ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0,
+            ConsumedReservedPages = allocator is { ConsumedReservedPages.Count: > 0 } ? [.. allocator.ConsumedReservedPages] : [],
             ReleasedAtClose = releasedAtClose ?? (IReadOnlyList<uint>)[],
-            HasReservedExtent = hasReservedExtent,
+            HasReservedExtent = hasReservedExtent || newlyReserved.Count > 0,
+            ReservedExtentPages = newlyReserved,
         }, null);
     }
 
@@ -2051,6 +2088,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         IReadOnlyList<NativeValue> values,
         PrivateOverlay? seen,
         ref PageAllocator? allocator,
+        Func<PageAllocator> createAllocator,
         List<PageEdit> edits,
         List<LockResource> footprint,
         out string? failure)
@@ -2089,7 +2127,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return true;
         }
         int before = edits.Count;
-        allocator ??= new PageAllocator(_cache, _d, ExtentOf(seen));
+        allocator ??= createAllocator();
         if (!GrownTree(physical, targetLeaf, leaf, entries, newEntry, allocator, seen, edits, out string? growFailure, allowUncoveredRecompress: true))
         {
             failure = $"{index.Logical.Name}: leaf {targetLeaf}: {insertFailure}; {growFailure} (W-05/growth-structural-closure)";
@@ -2384,7 +2422,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value inside an explicit transaction (BeginTrans) is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
                     }
-                    if (inStatement && hasPriorGlobalMapActivity)
+                    if (inStatement && (hasPriorGlobalMapActivity || allocator.HadSessionReservedPages))
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value after an earlier allocation, free, or page-1 reservation in the same session or statement is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;

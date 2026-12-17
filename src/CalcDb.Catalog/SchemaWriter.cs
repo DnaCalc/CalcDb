@@ -5755,6 +5755,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN on Complex (0x12) column '{col.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount);
         }
+        if (ScalarCodecs.IsCalculated(col, _d.Payload) || col.CalculatedResultType is not null)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlCalculatedColumn: ALTER TABLE ALTER COLUMN on calculated column '{col.Name}' is not recorded"), default, _pageCount);
+        }
         if (request.Kind == AlterColumnKind.ReseedCounter)
         {
             if (!col.IsAutoNumber)
@@ -12808,7 +12812,8 @@ public sealed partial class SchemaWriter
         bool allowInteriorReservedPages = false,
         List<uint>? retiredChainPages = null,
         bool isExclusiveSession = false,
-        bool allowFreeInsideExtent = false)
+        bool allowFreeInsideExtent = false,
+        int? updatedFlags = null)
     {
         TableDefinition objects = _catalog.ObjectTable;
         var source = new PageSource(_cache, overlay);
@@ -13351,7 +13356,8 @@ public sealed partial class SchemaWriter
             newLvPropField = LongValuePlan.EncodeReference(LongValueForm.Chain, (uint)blob.Length, new RowLocator(pages[0], 0), stamp);
         }
 
-        // Re-encode the MSysObjects row preserving every column other than DateUpdate (when requested) and LvProp byte-for-byte.
+        // Re-encode the MSysObjects row preserving every column other than DateUpdate (when requested), Flags (when requested), and LvProp byte-for-byte.
+        int flagsOrdinal = updatedFlags.HasValue ? Ordinal(objects, "Flags") : -1;
         var encodedFields = new EncodedField[objects.Columns.Count];
         for (int i = 0; i < objects.Columns.Count; i++)
         {
@@ -13360,6 +13366,12 @@ public sealed partial class SchemaWriter
                 byte[] dateBytes = new byte[8];
                 BitConverter.TryWriteBytes(dateBytes, dateUpdateBits);
                 encodedFields[i] = EncodedField.OfBytes(dateBytes);
+            }
+            else if (updatedFlags is int nextFlags && i == flagsOrdinal)
+            {
+                byte[] flagBytes = new byte[4];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(flagBytes, nextFlags);
+                encodedFields[i] = EncodedField.OfBytes(flagBytes);
             }
             else if (i == lvPropOrdinal)
             {
@@ -18147,13 +18159,20 @@ public sealed partial class SchemaWriter
         }
 
         /// <summary>The table's MSysObjects DateUpdate set in place, a same-width Edit of its row (r-q11 create-then-index).</summary>
-        public bool SetDateUpdate(SchemaWriter owner, CatalogEntry entry, ulong dateUpdateBits, ulong? extent = null) =>
+        public bool SetDateUpdate(SchemaWriter owner, CatalogEntry entry, ulong dateUpdateBits, ulong? extent = null, int? updatedFlags = null) =>
             UpdateRow(
                 owner,
                 owner._catalog.ObjectTable,
                 "MSysObjects",
                 entry.Root,
-                values => values[Ordinal(owner._catalog.ObjectTable, "DateUpdate")] = new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits },
+                values =>
+                {
+                    values[Ordinal(owner._catalog.ObjectTable, "DateUpdate")] = new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits };
+                    if (updatedFlags is int nextFlags)
+                    {
+                        values[Ordinal(owner._catalog.ObjectTable, "Flags")] = Long(nextFlags);
+                    }
+                },
                 extent);
 
         public CompiledChange NotWritten() => SchemaWriter.NotWritten(_failure);
