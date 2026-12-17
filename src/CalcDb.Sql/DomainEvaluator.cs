@@ -100,6 +100,11 @@ internal static unsafe class DomainEvaluator
                     $"{function} over saved query '{domainName}' (saved-query domain source is not recorded)");
                 return false;
             }
+            if (database.TryResolveLinkedTableFailure(domainName) is { } linkedFailure)
+            {
+                failure = FromSqlFailure(linkedFailure, site);
+                return false;
+            }
             failure = Ace(3078, SqlMessages.NoInputTable(domainName), site);
             return false;
         }

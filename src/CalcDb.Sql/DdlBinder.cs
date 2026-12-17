@@ -1373,7 +1373,9 @@ public static class DdlBinder
         DdlTypeKind.LongBinary => NativeTypes.Ole,
         DdlTypeKind.Memo => NativeTypes.Memo,
         DdlTypeKind.Guid => NativeTypes.Guid,
-        DdlTypeKind.Numeric => NativeTypes.Numeric,
+        DdlTypeKind.Numeric or DdlTypeKind.Decimal => NativeTypes.Numeric,
+        DdlTypeKind.BigInt => NativeTypes.BigInt,
+        DdlTypeKind.DateTime2 => NativeTypes.ExtendedDateTime,
         _ => 0,
     };
 
@@ -2484,10 +2486,16 @@ public static class DdlExecutor
         BoundDdl? plan = DdlBinder.Bind(stmt, database, out failure, route);
         if (plan is null)
         {
-            // Colliding SQL/ADO CREATE TABLE (3380) is not a no-op on ACE: it increments MSysObjects/MSysACEs
-            // UniqueEntryCount and writes two page-0 commits (r-q28-schema-write-open/pair-sql-*, pair-ado-*).
-            // Skip that side effect if the caller will refuse 3380 so nothing is written.
-            if (stmt is CreateTableStatement ct && failure is { IsNotModelled: false, Number: 3380 })
+            // Colliding SQL/ADO CREATE TABLE (3380) writes two page-0 commits and increments MSysObjects/MSysACEs
+            // UniqueEntryCount (r-q28-schema-write-open/pair-sql-*, pair-ado-*).
+            // Non-read-only depth-0 SQL CREATE TABLE 3010 writes page-0 commit counters and page-1 extent reservation
+            // / loop-rollback side effects (evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb
+            // 69b549cbae.a1 calls 125-144, 159-179; evidence/r-q67-ready-gate/coll-append-and-enum-mutation-accdb
+            // 9757512bd7.a1 calls 63[1..11]; BUG-CRB-042).
+            // Skip side effects if the caller will refuse the error so nothing is written.
+            if (stmt is CreateTableStatement ct
+                && failure is { IsNotModelled: false }
+                && (failure.Number == 3380 || (failure.Number == 3010 && route == SchemaRoute.Sql && database.Workspace.Depth == 0)))
             {
                 if (acceptsFailure is not null && !acceptsFailure(failure))
                 {
@@ -2523,6 +2531,10 @@ public static class DdlExecutor
             ct.TableName,
             [.. ct.Columns.Select(c => new NewField(c.Name, NewFieldType.Long))],
             route);
+        if (bindFailure.Number == 3010 && writer.Check(request)?.Error != 3010)
+        {
+            return ActionOutcome.Fail(bindFailure);
+        }
         SchemaOutcome outcome = writer.CreateTable(database.Workspace, request, schemaDb.NowDateBits(), schemaDb.NowDateBits());
         if (outcome.PublishedAny || outcome.Succeeded)
         {
@@ -2530,7 +2542,7 @@ public static class DdlExecutor
         }
         if (outcome.Refused is { } refused)
         {
-            if (refused.Error == 3380)
+            if (refused.Error == bindFailure.Number)
             {
                 return ActionOutcome.Fail(bindFailure);
             }

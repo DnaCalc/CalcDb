@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
+using CalcDb.Foundation;
 
 namespace CalcDb.Sql.Spill;
 
@@ -40,7 +41,9 @@ public sealed class SpillableHashTable : IDisposable
     private BudgetLease[] _entryPayloadLeases;
     private int _count;
     private int _resizeThreshold;
+    private long _insertionSequence;
     private bool _spilledToContinuation;
+    private bool _residentFrozen;
     private ExternalMergeSort? _spillSorter;
     private bool _finished;
     private bool _disposed;
@@ -52,6 +55,7 @@ public sealed class SpillableHashTable : IDisposable
         public NativeVariant[] Keys;
         public NativeVariant[] Payload;
         public long OrderToken;
+        public long InsertionSequence;
         public uint ProvenanceHandle;
     }
 
@@ -166,56 +170,55 @@ public sealed class SpillableHashTable : IDisposable
             return false;
         }
 
+        long insertionSeq = _insertionSequence++;
+
         if (_spilledToContinuation)
         {
-            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, provenanceHandle, out inserted, out failure);
+            if (_residentFrozen && !_allowDuplicates && _buckets.Length > 0)
+            {
+                if (RelationalHash.TryHashTuple(keyCells, _collation, _hashSeed, out ulong frozenHash, _keySpecs))
+                {
+                    int frozenBucket = (int)(frozenHash & (ulong)(_buckets.Length - 1));
+                    if (!TryProbeUniqueBucket(frozenBucket, frozenHash, keyCells, out bool foundDuplicate, out failure))
+                    {
+                        return false;
+                    }
+                    if (foundDuplicate)
+                    {
+                        inserted = false;
+                        return true;
+                    }
+                }
+                else
+                {
+                    // Unhashable key cannot probe the frozen hash directory; flush resident entries into the sorter.
+                    if (!FlushFrozenResidentToSorter(out failure))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out inserted, out failure);
         }
 
         if (!RelationalHash.TryHashTuple(keyCells, _collation, _hashSeed, out ulong hash, _keySpecs))
         {
-            if (!TransitionToSpillContinuation(out failure))
+            if (!TransitionToSpillContinuation(freezeResident: false, out failure))
             {
                 return false;
             }
-            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, provenanceHandle, out inserted, out failure);
+            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out inserted, out failure);
         }
 
         int bucketIdx = (int)(hash & (ulong)(_buckets.Length - 1));
         if (!_allowDuplicates)
         {
-            for (int entryIdx = _buckets[bucketIdx]; entryIdx >= 0; entryIdx = _entries[entryIdx].NextInBucket)
+            if (!TryProbeUniqueBucket(bucketIdx, hash, keyCells, out bool foundDuplicate, out failure))
             {
-                ref readonly HashEntry candidate = ref _entries[entryIdx];
-                if (candidate.Hash != hash)
-                {
-                    continue;
-                }
-                if (!_comparer.TryAreSqlKeysEqual(keyCells, candidate.Keys, out bool equal, out failure))
-                {
-                    return false;
-                }
-                if (!equal)
-                {
-                    HashCollisionCount++;
-                    continue;
-                }
-                if (_duplicateValidator is not null)
-                {
-                    NativeVariant[] incoming = CopyCells(keyCells);
-                    try
-                    {
-                        SqlFailure? dupFail = _duplicateValidator(candidate.Keys, incoming);
-                        if (dupFail is not null)
-                        {
-                            failure = dupFail;
-                            return false;
-                        }
-                    }
-                    finally
-                    {
-                        ReleaseCells(incoming);
-                    }
-                }
+                return false;
+            }
+            if (foundDuplicate)
+            {
                 inserted = false;
                 return true;
             }
@@ -251,11 +254,11 @@ public sealed class SpillableHashTable : IDisposable
                 }
                 if (budgetExhausted)
                 {
-                    if (!TransitionToSpillContinuation(out failure))
+                    if (!TransitionToSpillContinuation(freezeResident: !_allowDuplicates && _count > 0, out failure))
                     {
                         return false;
                     }
-                    return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, provenanceHandle, out inserted, out failure);
+                    return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out inserted, out failure);
                 }
             }
             bucketIdx = (int)(hash & (ulong)(_buckets.Length - 1));
@@ -268,11 +271,11 @@ public sealed class SpillableHashTable : IDisposable
         {
             ReleaseCells(ownedKeys);
             ReleaseCells(ownedPayload);
-            if (!TransitionToSpillContinuation(out failure))
+            if (!TransitionToSpillContinuation(freezeResident: !_allowDuplicates && _count > 0, out failure))
             {
                 return false;
             }
-            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, provenanceHandle, out inserted, out failure);
+            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out inserted, out failure);
         }
 
         int newIndex = _count++;
@@ -283,6 +286,7 @@ public sealed class SpillableHashTable : IDisposable
             Keys = ownedKeys,
             Payload = ownedPayload,
             OrderToken = orderToken,
+            InsertionSequence = insertionSeq,
             ProvenanceHandle = provenanceHandle,
         };
         _entryPayloadLeases[newIndex] = payloadLease;
@@ -318,8 +322,17 @@ public sealed class SpillableHashTable : IDisposable
 
         _finished = true;
 
-        if (!_spilledToContinuation)
+        bool drainResidentDirectly = !_spilledToContinuation
+            || (_residentFrozen && _count > 0 && (_spillSorter is null || (_spillSorter.SpilledRunCount == 0 && _spillSorter.ResidentCount == 0)));
+
+        if (drainResidentDirectly)
         {
+            if (_spillSorter is not null)
+            {
+                _spillSorter.Dispose();
+                _spillSorter = null;
+            }
+            _residentFrozen = false;
             if (_count == 0)
             {
                 ReleaseHashTables();
@@ -344,7 +357,13 @@ public sealed class SpillableHashTable : IDisposable
                     cmpFail = f;
                     return 0;
                 }
-                return c != 0 ? c : _entries[x].OrderToken.CompareTo(_entries[y].OrderToken);
+                if (c != 0)
+                {
+                    return c;
+                }
+                return _allowDuplicates
+                    ? _entries[x].OrderToken.CompareTo(_entries[y].OrderToken)
+                    : _entries[x].InsertionSequence.CompareTo(_entries[y].InsertionSequence);
             });
             if (cmpFail is not null)
             {
@@ -366,6 +385,16 @@ public sealed class SpillableHashTable : IDisposable
             return true;
         }
 
+        if (_residentFrozen)
+        {
+            if (!FlushFrozenResidentToSorter(out failure))
+            {
+                _spillSorter?.Dispose();
+                _spillSorter = null;
+                return false;
+            }
+        }
+
         if (_spillSorter is null)
         {
             cursor = HashDrainCursor.CreateEmpty(_comparer, _budget, _allowDuplicates, _duplicateValidator, _cancellation);
@@ -381,7 +410,15 @@ public sealed class SpillableHashTable : IDisposable
 
         _spillSorter.Dispose();
         _spillSorter = null;
-        cursor = HashDrainCursor.CreateSpilled(_comparer, _budget, _allowDuplicates, _duplicateValidator, mergeCursor!, _cancellation);
+        cursor = HashDrainCursor.CreateSpilled(
+            _comparer,
+            _budget,
+            _allowDuplicates,
+            _duplicateValidator,
+            mergeCursor!,
+            unwrapOrderToken: !_allowDuplicates,
+            originalPayloadCount: _payloadCount,
+            _cancellation);
         return true;
     }
 
@@ -445,7 +482,57 @@ public sealed class SpillableHashTable : IDisposable
         return true;
     }
 
-    private bool TransitionToSpillContinuation(out SqlFailure? failure)
+    private int ContinuationPayloadCount => _allowDuplicates ? _payloadCount : _payloadCount + 1;
+
+    private bool TryProbeUniqueBucket(
+        int bucketIdx,
+        ulong hash,
+        ReadOnlySpan<NativeVariant> keyCells,
+        out bool foundDuplicate,
+        out SqlFailure? failure)
+    {
+        foundDuplicate = false;
+        failure = null;
+        for (int entryIdx = _buckets[bucketIdx]; entryIdx >= 0; entryIdx = _entries[entryIdx].NextInBucket)
+        {
+            ref readonly HashEntry candidate = ref _entries[entryIdx];
+            if (candidate.Hash != hash)
+            {
+                continue;
+            }
+            if (!_comparer.TryAreSqlKeysEqual(keyCells, candidate.Keys, out bool equal, out failure))
+            {
+                return false;
+            }
+            if (!equal)
+            {
+                HashCollisionCount++;
+                continue;
+            }
+            if (_duplicateValidator is not null)
+            {
+                NativeVariant[] incoming = CopyCells(keyCells);
+                try
+                {
+                    SqlFailure? dupFail = _duplicateValidator(candidate.Keys, incoming);
+                    if (dupFail is not null)
+                    {
+                        failure = dupFail;
+                        return false;
+                    }
+                }
+                finally
+                {
+                    ReleaseCells(incoming);
+                }
+            }
+            foundDuplicate = true;
+            return true;
+        }
+        return true;
+    }
+
+    private bool TransitionToSpillContinuation(bool freezeResident, out SqlFailure? failure)
     {
         failure = null;
         if (_spilledToContinuation)
@@ -465,7 +552,7 @@ public sealed class SpillableHashTable : IDisposable
         _spillSorter = new ExternalMergeSort(
             _comparer,
             _keyCount,
-            _payloadCount,
+            ContinuationPayloadCount,
             _budget,
             _tempStore,
             _options,
@@ -475,11 +562,57 @@ public sealed class SpillableHashTable : IDisposable
             _executionIncarnation,
             _cancellation);
 
+        if (_count == 0)
+        {
+            ReleaseHashTables();
+            return true;
+        }
+
+        if (freezeResident && !_allowDuplicates)
+        {
+            // Keep the resident hash directory frozen so subsequent TryInsert calls probe already-resident keys first,
+            // preserving exact inserted-flag and _duplicateValidator equivalence without spilling resident duplicates
+            // (II-11 §20, T-SQL-60, BUG-CRB-050).
+            _residentFrozen = true;
+            return true;
+        }
+
+        return FlushFrozenResidentToSorter(out failure);
+    }
+
+    private bool FlushFrozenResidentToSorter(out SqlFailure? failure)
+    {
+        failure = null;
+        _residentFrozen = false;
         int acceptedCount = _count;
         if (acceptedCount == 0)
         {
             ReleaseHashTables();
             return true;
+        }
+        if (_spillSorter is null)
+        {
+            if (_tempStore is null)
+            {
+                failure = SqlFailure.ResourceExceeded(
+                    SqlPhase.Open,
+                    "Resource.HashBudgetExceeded",
+                    "hash table budget exhausted and no ISqlTempStore was provided for spill continuation");
+                ReleaseHashTables();
+                return false;
+            }
+            _spillSorter = new ExternalMergeSort(
+                _comparer,
+                _keyCount,
+                ContinuationPayloadCount,
+                _budget,
+                _tempStore,
+                _options,
+                tieSign: 1,
+                _keyDescriptorId,
+                _schemaVersion,
+                _executionIncarnation,
+                _cancellation);
         }
 
         // Release hash directory arrays/leases upfront, but keep each entry's payload BudgetLease active
@@ -498,10 +631,11 @@ public sealed class SpillableHashTable : IDisposable
         {
             for (; i < acceptedCount; i++)
             {
-                if (!_spillSorter.TryAdd(
+                if (!TryAddToSorter(
                         transferEntries[i].Keys,
                         transferEntries[i].Payload,
                         transferEntries[i].OrderToken,
+                        transferEntries[i].InsertionSequence,
                         transferEntries[i].ProvenanceHandle,
                         out failure))
                 {
@@ -530,10 +664,35 @@ public sealed class SpillableHashTable : IDisposable
         }
     }
 
+    private bool TryAddToSorter(
+        ReadOnlySpan<NativeVariant> keyCells,
+        ReadOnlySpan<NativeVariant> payloadCells,
+        long orderToken,
+        long insertionSeq,
+        uint provenanceHandle,
+        out SqlFailure? failure)
+    {
+        if (_allowDuplicates)
+        {
+            return _spillSorter!.TryAdd(keyCells, payloadCells, orderToken, provenanceHandle, out failure);
+        }
+
+        // Unique mode tie-breaks duplicates strictly by monotonic insertionSeq while carrying caller orderToken
+        // in the trailing payload slot so resident and spilled winners always match (II-11 §20, BUG-CRB-050).
+        var wrappedPayload = new NativeVariant[_payloadCount + 1];
+        if (_payloadCount > 0)
+        {
+            payloadCells.CopyTo(wrappedPayload);
+        }
+        wrappedPayload[_payloadCount] = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = orderToken };
+        return _spillSorter!.TryAdd(keyCells, wrappedPayload, insertionSeq, provenanceHandle, out failure);
+    }
+
     private bool TryInsertIntoContinuation(
         ReadOnlySpan<NativeVariant> keyCells,
         ReadOnlySpan<NativeVariant> payloadCells,
         long orderToken,
+        long insertionSeq,
         uint provenanceHandle,
         out bool inserted,
         out SqlFailure? failure)
@@ -553,7 +712,7 @@ public sealed class SpillableHashTable : IDisposable
             _spillSorter = new ExternalMergeSort(
                 _comparer,
                 _keyCount,
-                _payloadCount,
+                ContinuationPayloadCount,
                 _budget,
                 _tempStore,
                 _options,
@@ -563,9 +722,26 @@ public sealed class SpillableHashTable : IDisposable
                 _executionIncarnation,
                 _cancellation);
         }
-        if (!_spillSorter.TryAdd(keyCells, payloadCells, orderToken, provenanceHandle, out failure))
+        if (!TryAddToSorter(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out failure))
         {
-            return false;
+            if (_residentFrozen && failure?.Kind == SqlFailureKind.ResourceLimit)
+            {
+                // Budget pressure while frozen resident table is still held: flush frozen entries into the sorter
+                // to release directory memory and retry admitting the incoming record.
+                if (!FlushFrozenResidentToSorter(out SqlFailure? flushFail))
+                {
+                    failure = flushFail;
+                    return false;
+                }
+                if (!TryAddToSorter(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out failure))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
         }
         inserted = true;
         return true;
@@ -603,6 +779,7 @@ public sealed class SpillableHashTable : IDisposable
 
     private void ReleaseAll()
     {
+        _residentFrozen = false;
         ReleaseHashTables();
         _spillSorter?.Dispose();
         _spillSorter = null;
@@ -664,6 +841,8 @@ public sealed class HashDrainCursor : IDisposable
     private int _residentPos;
 
     private SortMergeCursor? _mergeCursor;
+    private bool _unwrapOrderToken;
+    private int _originalPayloadCount;
     private bool _hasPending;
     private SortSpillRecord _pending;
     private BudgetLease _pendingLease;
@@ -723,11 +902,15 @@ public sealed class HashDrainCursor : IDisposable
         bool allowDuplicates,
         Func<NativeVariant[], NativeVariant[], SqlFailure?>? duplicateValidator,
         SortMergeCursor mergeCursor,
+        bool unwrapOrderToken,
+        int originalPayloadCount,
         CancellationToken cancellation)
     {
         return new HashDrainCursor(comparer, budget, allowDuplicates, duplicateValidator, cancellation)
         {
             _mergeCursor = mergeCursor,
+            _unwrapOrderToken = unwrapOrderToken,
+            _originalPayloadCount = originalPayloadCount,
         };
     }
 
@@ -814,7 +997,6 @@ public sealed class HashDrainCursor : IDisposable
                 }
                 _pending = first;
                 _hasPending = true;
-                AcquirePendingLease(in _pending);
             }
 
             while (true)
@@ -829,6 +1011,9 @@ public sealed class HashDrainCursor : IDisposable
                     return false;
                 }
 
+                // Release the 1-record representative lease while advancing _mergeCursor so RunCursor's transient
+                // frame buffer can fit under tight budgets; AcquirePendingLease re-accounts for _pending on return.
+                _budget.Release(ref _pendingLease);
                 if (!_mergeCursor.TryNext(out SortSpillRecord next, out failure))
                 {
                     if (failure is not null)
@@ -911,6 +1096,17 @@ public sealed class HashDrainCursor : IDisposable
         _pending = default;
         _hasPending = false;
         _budget.Release(ref _pendingLease);
+        if (_unwrapOrderToken)
+        {
+            long origOrderToken = rec.PayloadCells[_originalPayloadCount].Int64;
+            NativeVariant[] trimmed = _originalPayloadCount == 0 ? [] : new NativeVariant[_originalPayloadCount];
+            if (_originalPayloadCount > 0)
+            {
+                Array.Copy(rec.PayloadCells, 0, trimmed, 0, _originalPayloadCount);
+            }
+            rec.PayloadCells = trimmed;
+            rec.OrderToken = origOrderToken;
+        }
         return rec;
     }
 

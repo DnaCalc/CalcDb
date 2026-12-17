@@ -181,6 +181,7 @@ public sealed class MultiParticipantOutcomeLedger
         public string? SettlementNote { get; set; }
         public bool IsDisconnected { get; set; }
         public bool ReplyLostAfterAccept { get; set; }
+        public bool RolledBackConfirmed { get; set; }
     }
 
     private readonly Dictionary<string, ParticipantEntry> _participants = new(StringComparer.OrdinalIgnoreCase);
@@ -270,6 +271,7 @@ public sealed class MultiParticipantOutcomeLedger
         entry.AcceptedOperationId = acceptedOperationId;
         entry.ObservedRowsAffected = provisionalRowsAffected;
         entry.Outcome = SourceParticipantOutcome.SubmittedWithAcceptedIdentity;
+        entry.RolledBackConfirmed = false;
     }
 
     public void RecordCommitSuccess(string participantId, long rowsAffected = 0, string? note = null)
@@ -277,6 +279,7 @@ public sealed class MultiParticipantOutcomeLedger
         ParticipantEntry entry = Require(participantId);
         entry.ObservedRowsAffected = rowsAffected;
         entry.Outcome = SourceParticipantOutcome.Succeeded;
+        entry.RolledBackConfirmed = false;
         entry.SettlementNote = note ?? "Committed";
     }
 
@@ -291,6 +294,7 @@ public sealed class MultiParticipantOutcomeLedger
         entry.FailureDetail = failureDetail;
         entry.ObservedRowsAffected = observedRowsAffected;
         entry.Outcome = SourceParticipantOutcome.FailedWithKnownEffect;
+        entry.RolledBackConfirmed = false;
         entry.SettlementNote = "FailedWithKnownEffect";
     }
 
@@ -365,17 +369,46 @@ public sealed class MultiParticipantOutcomeLedger
         entry.Outcome = observedCommitted
             ? SourceParticipantOutcome.Succeeded
             : SourceParticipantOutcome.FailedWithKnownEffect;
+        entry.RolledBackConfirmed = false;
         entry.SettlementNote = observationNote;
         return true;
     }
 
     /// <summary>
     /// Roll back local and transactional linked participants while preserving truthful outcomes for
-    /// nontransactional or disconnected sources (II-14 §18, T-PLAT-34).
+    /// nontransactional, already-committed, unconfirmed, or disconnected sources (II-14 §18, T-PLAT-34, BUG-CRB-042).
+    /// Requires explicit per-participant rollback confirmation; a null handler or throwing handler marks the
+    /// transactional participant <see cref="SourceParticipantOutcome.Unresolved"/>.
     /// </summary>
     public MultiParticipantLedgerReceipt RollbackAll(
         Action<string>? rollbackTransactionalSource = null,
+        LocalParticipantDisposition? simulatedLocalDisposition = null) =>
+        RollbackAllCore(
+            rollbackTransactionalSource is null
+                ? null
+                : id =>
+                {
+                    rollbackTransactionalSource(id);
+                    return true;
+                },
+            simulatedLocalDisposition);
+
+    /// <summary>
+    /// Roll back local and transactional linked participants using an explicit confirmation callback returning
+    /// <see langword="true"/> only when the transactional participant confirmed rollback (II-14 §18, T-PLAT-34, BUG-CRB-042).
+    /// Returning <see langword="false"/> or throwing transitions the participant to <see cref="SourceParticipantOutcome.Unresolved"/>.
+    /// </summary>
+    public MultiParticipantLedgerReceipt RollbackAll(
+        Func<string, bool> confirmTransactionalRollback,
         LocalParticipantDisposition? simulatedLocalDisposition = null)
+    {
+        ArgumentNullException.ThrowIfNull(confirmTransactionalRollback);
+        return RollbackAllCore(confirmTransactionalRollback, simulatedLocalDisposition);
+    }
+
+    private MultiParticipantLedgerReceipt RollbackAllCore(
+        Func<string, bool>? confirmTransactionalRollback,
+        LocalParticipantDisposition? simulatedLocalDisposition)
     {
         ResolutionOutcome? localRes = null;
         LocalParticipantDisposition localDisp;
@@ -428,15 +461,59 @@ public sealed class MultiParticipantOutcomeLedger
                 continue;
             }
 
-            if (entry.Outcome is SourceParticipantOutcome.SubmittedWithAcceptedIdentity or SourceParticipantOutcome.Succeeded)
+            if (entry.Outcome == SourceParticipantOutcome.Succeeded)
             {
-                rollbackTransactionalSource?.Invoke(id);
+                if (entry.RolledBackConfirmed)
+                {
+                    continue;
+                }
+                anyNonRolledBackEffect = true;
+                entry.Outcome = SourceParticipantOutcome.FailedWithKnownEffect;
+                entry.SettlementNote = "AlreadyCommittedParticipantCannotBeRolledBack: linked participant already committed before local rollback.";
+                continue;
+            }
+
+            if (entry.Outcome == SourceParticipantOutcome.SubmittedWithAcceptedIdentity)
+            {
+                if (confirmTransactionalRollback is null)
+                {
+                    anyUnresolved = true;
+                    entry.Outcome = SourceParticipantOutcome.Unresolved;
+                    entry.FailureDetail = "No rollback confirmation handler provided for transactional linked participant.";
+                    entry.SettlementNote = "RollbackConfirmationMissing: transactional linked participant cannot be declared rolled back without explicit rollback confirmation.";
+                    continue;
+                }
+
+                bool confirmed;
+                try
+                {
+                    confirmed = confirmTransactionalRollback(id);
+                }
+                catch (Exception ex)
+                {
+                    anyUnresolved = true;
+                    entry.Outcome = SourceParticipantOutcome.Unresolved;
+                    entry.FailureDetail = ex.Message;
+                    entry.SettlementNote = "RollbackFailed: transactional linked participant rollback threw; outcome unresolved pending observation.";
+                    continue;
+                }
+
+                if (!confirmed)
+                {
+                    anyUnresolved = true;
+                    entry.Outcome = SourceParticipantOutcome.Unresolved;
+                    entry.FailureDetail = "Transactional linked participant did not confirm rollback.";
+                    entry.SettlementNote = "RollbackUnconfirmed: transactional linked participant did not confirm rollback; outcome unresolved pending observation.";
+                    continue;
+                }
+
                 entry.Outcome = SourceParticipantOutcome.Succeeded;
+                entry.RolledBackConfirmed = true;
                 entry.SettlementNote = "Transactional linked participant rolled back.";
             }
         }
 
-        MultiParticipantCommitOutcome overall = anyUnresolved
+        MultiParticipantCommitOutcome overall = anyUnresolved || localDisp == LocalParticipantDisposition.Unresolved
             ? MultiParticipantCommitOutcome.UnresolvedRequiresObservation
             : anyNonRolledBackEffect || localDisp != LocalParticipantDisposition.RolledBack
                 ? MultiParticipantCommitOutcome.PartialOrMixedOutcome
@@ -483,7 +560,7 @@ public sealed class MultiParticipantOutcomeLedger
                 entry.Outcome = SourceParticipantOutcome.Unresolved;
                 entry.SettlementNote ??= "Disconnected or lost-reply participant commit outcome is unresolved.";
             }
-            else if (entry.Outcome != SourceParticipantOutcome.Succeeded)
+            else if (entry.Outcome != SourceParticipantOutcome.Succeeded || entry.RolledBackConfirmed)
             {
                 allLinkedSucceeded = false;
             }

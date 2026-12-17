@@ -365,6 +365,7 @@ public sealed class SpillableAggregateStore : IDisposable
     private BudgetLease _cleanupLease;
     private long _nextGroupOrdinal;
     private ulong _nextStateVersion = 1;
+    private long _maxObservedFrameBytes = AggregateStateCodec.EnvelopeHeaderBytes;
     private uint _nextRunId = 1;
     private bool _disposed;
 
@@ -465,12 +466,44 @@ public sealed class SpillableAggregateStore : IDisposable
         }
 
         // 2. Check immutable sorted state runs for greatest accepted StateVersion.
+        // Evict resident dirty groups first if opening StateRunReader would exceed remaining ordinary budget.
         AggregateGroupState? reloaded = null;
         if (_runs.Count > 0)
         {
+            if (_residentSorted.Count > 0 && _budget.OrdinaryRemainingBytes < _maxObservedFrameBytes)
+            {
+                if (!EvictResidentBatch(out failure))
+                {
+                    return false;
+                }
+                _ = TryFindResidentIndex(groupKeys, out _, out insertPos, out failure);
+                if (failure is not null)
+                {
+                    return false;
+                }
+            }
             if (!TryLoadLatestFromRuns(groupKeys, out reloaded, out failure))
             {
-                return false;
+                if (failure?.Kind == SqlFailureKind.ResourceLimit && _residentSorted.Count > 0)
+                {
+                    if (!EvictResidentBatch(out failure))
+                    {
+                        return false;
+                    }
+                    _ = TryFindResidentIndex(groupKeys, out _, out insertPos, out failure);
+                    if (failure is not null)
+                    {
+                        return false;
+                    }
+                    if (!TryLoadLatestFromRuns(groupKeys, out reloaded, out failure))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    return false;
+                }
             }
         }
 
@@ -652,15 +685,6 @@ public sealed class SpillableAggregateStore : IDisposable
             return true;
         }
 
-        if (_runs.Count >= 2
-            && (_runs.Count >= _options.MaxDirectoryEntries || _budget.OrdinaryRemainingBytes < (2 * RunDirectoryEntryBytes)))
-        {
-            if (!TryCompactRuns(out failure))
-            {
-                return false;
-            }
-        }
-
         if (!_budget.TryReserve(BudgetAccount.ResidentDirectories, RunDirectoryEntryBytes, out BudgetLease dirLease))
         {
             if (_runs.Count >= 2 && TryCompactRuns(out _))
@@ -691,11 +715,17 @@ public sealed class SpillableAggregateStore : IDisposable
         var payloadBuf = new List<byte>(Math.Max(256, toEvict.Count * 96));
         for (int i = 0; i < toEvict.Count; i++)
         {
+            int frameStart = payloadBuf.Count;
             if (!AggregateStateCodec.TryEncode(toEvict[i].State, _keyDescriptorId, payloadBuf, out failure, _codecContext, _cancellation))
             {
                 manifest.Abandon(_tempStore);
                 _budget.Release(ref dirLease);
                 return false;
+            }
+            long frameLen = payloadBuf.Count - frameStart;
+            if (frameLen > _maxObservedFrameBytes)
+            {
+                _maxObservedFrameBytes = frameLen;
             }
         }
 
@@ -749,6 +779,16 @@ public sealed class SpillableAggregateStore : IDisposable
             BudgetLease l = toEvict[i].Lease;
             _budget.Release(ref l);
         }
+
+        // Enforce run directory bound AFTER releasing evicted resident entries so compaction has full frame-buffer headroom.
+        if (_runs.Count >= 2
+            && (_runs.Count >= _options.MaxDirectoryEntries || _budget.OrdinaryRemainingBytes < (2 * RunDirectoryEntryBytes)))
+        {
+            if (!TryCompactRuns(out failure))
+            {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -764,7 +804,8 @@ public sealed class SpillableAggregateStore : IDisposable
             return true;
         }
 
-        int batchCount = Math.Min(_runs.Count, Math.Max(2, _options.MaxMergeFanIn));
+        int maxFanIn = ComputeAggregateMergeFanIn(needsOutputRun: true);
+        int batchCount = Math.Min(_runs.Count, maxFanIn);
         List<TempRunManifest> batch = _runs.GetRange(0, batchCount);
 
         var readers = new StateRunReader[batchCount];
@@ -782,6 +823,7 @@ public sealed class SpillableAggregateStore : IDisposable
                         _keyCount,
                         _aggCount,
                         _executionIncarnation,
+                        _budget,
                         _cancellation,
                         out StateRunReader? reader,
                         out failure))
@@ -951,7 +993,7 @@ public sealed class SpillableAggregateStore : IDisposable
             return false;
         }
 
-        while (_runs.Count > Math.Max(2, _options.MaxMergeFanIn))
+        while (_runs.Count > ComputeAggregateMergeFanIn(needsOutputRun: false))
         {
             if (!TryCompactRuns(out failure))
             {
@@ -974,6 +1016,7 @@ public sealed class SpillableAggregateStore : IDisposable
                         _keyCount,
                         _aggCount,
                         _executionIncarnation,
+                        _budget,
                         _cancellation,
                         out StateRunReader? r,
                         out failure))
@@ -1014,6 +1057,7 @@ public sealed class SpillableAggregateStore : IDisposable
             }
             _runs.Clear();
             _runDirLeases.Clear();
+            _codecContext.ReleaseChunkFiles();
         }
     }
 
@@ -1159,6 +1203,7 @@ public sealed class SpillableAggregateStore : IDisposable
                     _keyCount,
                     _aggCount,
                     _executionIncarnation,
+                    _budget,
                     _cancellation,
                     out StateRunReader? reader,
                     out failure))
@@ -1267,11 +1312,28 @@ public sealed class SpillableAggregateStore : IDisposable
         GC.SuppressFinalize(this);
     }
 
+    private int ComputeAggregateMergeFanIn(bool needsOutputRun)
+    {
+        long perReader = StateRunReader.BaseFrameBufferBytes;
+        long transientExtra = Math.Max(0L, _maxObservedFrameBytes - perReader);
+        long fixedOverhead = (needsOutputRun ? RunDirectoryEntryBytes : 0L) + transientExtra;
+        long available = _budget.OrdinaryRemainingBytes;
+        if (available <= fixedOverhead + (2L * perReader))
+        {
+            return 2;
+        }
+        long maxByBudget = (available - fixedOverhead) / perReader;
+        return (int)Math.Clamp(maxByBudget, 2, Math.Max(2, _options.MaxMergeFanIn));
+    }
+
     private sealed class StateRunReader : IDisposable
     {
+        internal const int BaseFrameBufferBytes = AggregateStateCodec.EnvelopeHeaderBytes;
+
         private readonly TempRunManifest _manifest;
         private readonly ISqlTempStore _store;
         private readonly TempCodecContext _codecContext;
+        private readonly SqlExecutionBudget _budget;
         private readonly uint _descriptorVersion;
         private readonly uint _keyDescriptorId;
         private readonly int _keyCount;
@@ -1283,6 +1345,7 @@ public sealed class SpillableAggregateStore : IDisposable
         private ulong _recordsRead;
         private uint _runningCrc;
         private byte[] _frameBuffer;
+        private BudgetLease _frameLease;
         private AggregateGroupState? _current;
         private bool _disposed;
 
@@ -1290,6 +1353,8 @@ public sealed class SpillableAggregateStore : IDisposable
             TempRunManifest manifest,
             ISqlTempStore store,
             TempCodecContext codecContext,
+            SqlExecutionBudget budget,
+            BudgetLease frameLease,
             uint descriptorVersion,
             uint keyDescriptorId,
             int keyCount,
@@ -1302,6 +1367,8 @@ public sealed class SpillableAggregateStore : IDisposable
             _manifest = manifest;
             _store = store;
             _codecContext = codecContext;
+            _budget = budget;
+            _frameLease = frameLease;
             _descriptorVersion = descriptorVersion;
             _keyDescriptorId = keyDescriptorId;
             _keyCount = keyCount;
@@ -1310,7 +1377,7 @@ public sealed class SpillableAggregateStore : IDisposable
             _fileOffset = payloadStart;
             _payloadEnd = payloadEnd;
             _expectedPayloadCrc = expectedPayloadCrc;
-            _frameBuffer = new byte[Math.Max(256, AggregateStateCodec.EnvelopeHeaderBytes)];
+            _frameBuffer = new byte[BaseFrameBufferBytes];
         }
 
         public bool HasCurrent => _current is not null;
@@ -1326,6 +1393,7 @@ public sealed class SpillableAggregateStore : IDisposable
             int keyCount,
             int aggCount,
             ulong executionIncarnation,
+            SqlExecutionBudget budget,
             CancellationToken cancellation,
             out StateRunReader? reader,
             out SqlFailure? failure)
@@ -1354,10 +1422,21 @@ public sealed class SpillableAggregateStore : IDisposable
             {
                 return false;
             }
+            int initialBytes = BaseFrameBufferBytes;
+            if (!budget.TryReserve(BudgetAccount.TempRecords, initialBytes, out BudgetLease frameLease))
+            {
+                failure = SqlFailure.ResourceExceeded(
+                    SqlPhase.Open,
+                    "Resource.AggregateMergeBufferBudget",
+                    $"insufficient budget for aggregate state run reader buffer ({initialBytes} bytes)");
+                return false;
+            }
             var r = new StateRunReader(
                 manifest,
                 store,
                 codecContext,
+                budget,
+                frameLease,
                 descriptorVersion,
                 keyDescriptorId,
                 keyCount,
@@ -1445,52 +1524,75 @@ public sealed class SpillableAggregateStore : IDisposable
                 return false;
             }
 
+            byte[] readBuf = _frameBuffer;
+            bool grewLease = false;
             if ((int)totalBytes > _frameBuffer.Length)
             {
-                byte[] grown = new byte[(int)totalBytes];
-                _frameBuffer.AsSpan(0, AggregateStateCodec.EnvelopeHeaderBytes).CopyTo(grown);
-                _frameBuffer = grown;
+                if (!_budget.TryResize(ref _frameLease, (long)totalBytes))
+                {
+                    failure = SqlFailure.ResourceExceeded(
+                        SqlPhase.Open,
+                        "Resource.AggregateMergeFrameBudget",
+                        $"aggregate state frame buffer ({totalBytes} bytes) exceeds ordinary execution budget");
+                    return false;
+                }
+                grewLease = true;
             }
 
-            int rest = (int)totalBytes - AggregateStateCodec.EnvelopeHeaderBytes;
-            if (rest > 0 && !TempStoreIo.TryReadExact(
-                    _store,
-                    _manifest.FileOwner,
-                    checked(_fileOffset + AggregateStateCodec.EnvelopeHeaderBytes),
-                    _frameBuffer.AsMemory(AggregateStateCodec.EnvelopeHeaderBytes, rest),
-                    _cancellation,
-                    out failure))
+            try
             {
-                return false;
+                if (grewLease)
+                {
+                    readBuf = new byte[(int)totalBytes];
+                    _frameBuffer.AsSpan(0, AggregateStateCodec.EnvelopeHeaderBytes).CopyTo(readBuf);
+                }
+                int rest = (int)totalBytes - AggregateStateCodec.EnvelopeHeaderBytes;
+                if (rest > 0 && !TempStoreIo.TryReadExact(
+                        _store,
+                        _manifest.FileOwner,
+                        checked(_fileOffset + AggregateStateCodec.EnvelopeHeaderBytes),
+                        readBuf.AsMemory(AggregateStateCodec.EnvelopeHeaderBytes, rest),
+                        _cancellation,
+                        out failure))
+                {
+                    return false;
+                }
+
+                ReadOnlySpan<byte> frame = readBuf.AsSpan(0, (int)totalBytes);
+                _runningCrc = TempCrc32.Update(_runningCrc, frame);
+
+                if (!AggregateStateCodec.TryDecode(
+                        frame,
+                        _descriptorVersion,
+                        _keyDescriptorId,
+                        _keyCount,
+                        _aggCount,
+                        out AggregateGroupState? decoded,
+                        out int consumed,
+                        out failure,
+                        _codecContext))
+                {
+                    return false;
+                }
+                if (consumed != (int)totalBytes)
+                {
+                    decoded?.Dispose();
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.AggregateFrameMismatch", "aggregate envelope consumed mismatch");
+                    return false;
+                }
+
+                _fileOffset = checked(_fileOffset + totalBytes);
+                _recordsRead++;
+                _current = decoded;
+                return true;
             }
-
-            ReadOnlySpan<byte> frame = _frameBuffer.AsSpan(0, (int)totalBytes);
-            _runningCrc = TempCrc32.Update(_runningCrc, frame);
-
-            if (!AggregateStateCodec.TryDecode(
-                    frame,
-                    _descriptorVersion,
-                    _keyDescriptorId,
-                    _keyCount,
-                    _aggCount,
-                    out AggregateGroupState? decoded,
-                    out int consumed,
-                    out failure,
-                    _codecContext))
+            finally
             {
-                return false;
+                if (grewLease)
+                {
+                    _ = _budget.TryResize(ref _frameLease, _frameBuffer.Length);
+                }
             }
-            if (consumed != (int)totalBytes)
-            {
-                decoded?.Dispose();
-                failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.AggregateFrameMismatch", "aggregate envelope consumed mismatch");
-                return false;
-            }
-
-            _fileOffset = checked(_fileOffset + totalBytes);
-            _recordsRead++;
-            _current = decoded;
-            return true;
         }
 
         public void Dispose()
@@ -1502,6 +1604,7 @@ public sealed class SpillableAggregateStore : IDisposable
             _disposed = true;
             _current?.Dispose();
             _current = null;
+            _budget.Release(ref _frameLease);
         }
     }
 }
