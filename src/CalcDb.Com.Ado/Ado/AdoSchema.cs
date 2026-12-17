@@ -2,6 +2,7 @@ using CalcDb.Catalog;
 using CalcDb.Com.Com;
 using CalcDb.Format;
 using CalcDb.Foundation;
+using CalcDb.Isam;
 using CalcDb.Sql;
 using CalcDb.Values;
 using CalcDb.Values.Scalar;
@@ -207,7 +208,7 @@ internal static class AdoSchema
         {
             return false;
         }
-        using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out _, ansi92Like: true);
+        using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out _, ansi92Like: true);
         return plan is not null && plan.Parameters.Count == 0;
     }
 
@@ -456,7 +457,7 @@ internal static class AdoSchema
                 {
                     continue;
                 }
-                using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out _, ansi92Like: true);
+                using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out _, ansi92Like: true);
                 if (plan is null || plan.Parameters.Count > 0)
                 {
                     continue;
@@ -464,7 +465,7 @@ internal static class AdoSchema
                 for (int i = 0; i < plan.Columns.Count; i++)
                 {
                     ResultColumn rc = plan.Columns[i];
-                    if (rc.SourceColumn is not { } src)
+                    if (ResolveViewColumnDescriptor(session, rc) is not { } colDesc)
                     {
                         refusal = Failure.NotModelled(
                             "NotModelled.AdoOpenSchemaViewExpressionColumn",
@@ -475,7 +476,7 @@ internal static class AdoSchema
                         sq.Name,
                         rc.Name,
                         ordinalOneBased: i + 1,
-                        src.Column,
+                        colDesc,
                         isView: true,
                         hasDefault: false,
                         defaultText: null,
@@ -1087,7 +1088,7 @@ internal static class AdoSchema
                 short procType;
                 if (sq.Family is QueryFamily.Select or QueryFamily.Union)
                 {
-                    using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? prepFailure, ansi92Like: true);
+                    using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out SqlFailure? prepFailure, ansi92Like: true);
                     if (plan is null)
                     {
                         refusal = Failure.NotModelled(
@@ -1182,7 +1183,7 @@ internal static class AdoSchema
                         $"adSchemaViews for saved query '{entry.Name}' whose SQL did not render: {rendered.NotModelled}");
                     return null;
                 }
-                using BoundSelect? plan = BoundSelect.Prepare(sql, session.Sql, out SqlFailure? prepFailure, ansi92Like: true);
+                using BoundSelect? plan = BoundSelect.Prepare(sql, session.SqlWithViews, out SqlFailure? prepFailure, ansi92Like: true);
                 if (plan is null)
                 {
                     refusal = Failure.NotModelled(
@@ -1905,5 +1906,34 @@ internal static class AdoSchema
             ]);
         }
         return MemoryRowSource.FromRows(TablesInfoColumns, rows);
+    }
+
+    private static ColumnDescriptor? ResolveViewColumnDescriptor(AdoOpenSession session, ResultColumn rc)
+    {
+        if (rc.SourceColumn is { } src)
+        {
+            return src.Column;
+        }
+        // Only direct base-column pass-throughs through nested saved views carry a bound DaoType, non-null stored Size,
+        // and base SourceTable/SourceField; single-column computed expressions (e.g. CStr(ID), ID + 1) set Size == null
+        // in SqlBinder.Computed and must stay refused as NotModelled.AdoOpenSchemaViewExpressionColumn.
+        if (rc.Origin == ColumnOrigin.DerivedColumn
+            && rc.TypeRule == ColumnTypeRule.Bound
+            && rc.Size is int colSize
+            && !string.IsNullOrEmpty(rc.SourceTable)
+            && !string.IsNullOrEmpty(rc.SourceField)
+            && session.SqlWithViews.Table(rc.SourceTable) is { } baseTable)
+        {
+            foreach (ColumnDescriptor col in baseTable.Columns)
+            {
+                if (string.Equals(col.Name, rc.SourceField, StringComparison.OrdinalIgnoreCase)
+                    && ColumnFacts.DaoType(col) == rc.FieldType
+                    && ColumnFacts.Size(col) == colSize)
+                {
+                    return col;
+                }
+            }
+        }
+        return null;
     }
 }

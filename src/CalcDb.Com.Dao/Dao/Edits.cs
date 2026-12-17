@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 using CalcDb.Com.Com;
 using CalcDb.Format;
@@ -356,7 +355,7 @@ internal sealed class UnpublishedChanges
 /// </summary>
 internal static unsafe class DaoLongValueChunks
 {
-    public static uint BstrByteLength(nint bstr) => bstr == 0 ? 0u : *(uint*)(bstr - 4);
+    public static uint BstrByteLength(nint bstr) => (uint)Bstrs.Bytes(bstr).Length;
 
     /// <summary>
     /// Rejects an odd-byte <c>VT_BSTR</c> assigned to a DAO <c>Text</c> or <c>Memo</c> <c>Field.Value</c>
@@ -397,18 +396,17 @@ internal static unsafe class DaoLongValueChunks
         {
             return false;
         }
-        uint byteLen = BstrByteLength(incoming.Pointer);
-        if (byteLen == 0)
+        ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(incoming.Pointer);
+        if (bstrBytes.Length == 0)
         {
             return false;
         }
-        if (column.TypeCode == NativeTypes.Binary && (column.Length <= 0 || byteLen > (uint)column.Length))
+        if (column.TypeCode == NativeTypes.Binary && (column.Length <= 0 || bstrBytes.Length > column.Length))
         {
             return false;
         }
-        nint array = SafeArrays.Create(VarType.UI1, (0, (int)byteLen));
-        new ReadOnlySpan<byte>((byte*)incoming.Pointer, (int)byteLen)
-            .CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), (int)byteLen));
+        nint array = SafeArrays.Create(VarType.UI1, (0, bstrBytes.Length));
+        bstrBytes.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bstrBytes.Length));
         wrapped = OwnedVariant.TakeArray(array, VarType.UI1);
         return true;
     }
@@ -614,7 +612,7 @@ internal static unsafe class DaoLongValueChunks
             {
                 if (!chunkStarted)
                 {
-                    nint emptyBstr = Marshal.StringToBSTR("");
+                    nint emptyBstr = Bstrs.Empty();
                     try
                     {
                         var emptyVar = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = emptyBstr };
@@ -625,7 +623,7 @@ internal static unsafe class DaoLongValueChunks
                     }
                     finally
                     {
-                        Marshal.FreeBSTR(emptyBstr);
+                        Bstrs.Free(emptyBstr);
                     }
                 }
                 return failField(3702, DaoErrors.UnicodeWidthEvenBytes);
@@ -634,7 +632,7 @@ internal static unsafe class DaoLongValueChunks
             {
                 return CallResult.Nothing;
             }
-            string chunk = new(new ReadOnlySpan<char>((char*)incoming.Pointer, (int)(byteLen / 2)));
+            string chunk = new(Bstrs.Chars(incoming.Pointer));
             if (chunkStarted && frame.Read(column) is { Succeeded: true, Value: { Kind: NativeKind.Text, Text: { } prev } })
             {
                 chunk = prev + chunk;
@@ -652,7 +650,7 @@ internal static unsafe class DaoLongValueChunks
             }
             finally
             {
-                Marshal.FreeBSTR(bstr);
+                Bstrs.Free(bstr);
             }
         }
         else
@@ -660,8 +658,8 @@ internal static unsafe class DaoLongValueChunks
             byte[]? appended;
             if (vt == VarType.Bstr)
             {
-                uint byteLen = BstrByteLength(incoming.Pointer);
-                appended = byteLen == 0 ? [] : new ReadOnlySpan<byte>((byte*)incoming.Pointer, (int)byteLen).ToArray();
+                ReadOnlySpan<byte> bstrBytes = Bstrs.Bytes(incoming.Pointer);
+                appended = bstrBytes.Length == 0 ? [] : bstrBytes.ToArray();
             }
             else if (vt == (VarType.Array | VarType.UI1))
             {

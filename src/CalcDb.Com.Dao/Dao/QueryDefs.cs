@@ -343,7 +343,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
         }
 
-        Dictionary<string, (NativeVariant Value, int DaoType)> priorValuesByName = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, (NativeVariant Value, int DaoType, bool UnusableText)> priorValuesByName = new(StringComparer.OrdinalIgnoreCase);
         if (BoundParameters is { } oldBound)
         {
             int count = Math.Min(oldBound.Count, _values.Length);
@@ -352,7 +352,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 if (_values[i] is { } existingValue)
                 {
                     int daoType = heldDaoTypeByBoundIndex.TryGetValue(i, out int heldType) ? heldType : oldBound[i].DaoType;
-                    priorValuesByName[Unbracketed(oldBound[i].Name)] = (existingValue, daoType);
+                    bool unusable = (uint)i < (uint)_unusableTextParameter.Length && _unusableTextParameter[i];
+                    string key = Unbracketed(oldBound[i].Name);
+                    if (priorValuesByName.TryGetValue(key, out var prior))
+                    {
+                        NativeVariant dup = prior.Value;
+                        SqlParameters.Release(ref dup);
+                    }
+                    priorValuesByName[key] = (existingValue, daoType, unusable);
                     _values[i] = null;
                 }
             }
@@ -432,9 +439,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 boundIndices.Add(newBoundIndex);
                 param.Rebind(newBoundIndex);
                 preserved[collectionOrdinal] = param;
-                if (priorValuesByName.Remove(oldName, out (NativeVariant Value, int DaoType) carried))
+                if (priorValuesByName.Remove(oldName, out (NativeVariant Value, int DaoType, bool UnusableText) carried))
                 {
                     _values[newBoundIndex] = carried.Value;
+                    _unusableTextParameter[newBoundIndex] = carried.UnusableText;
                 }
                 if (param.ParameterInfo.DaoType != newBound[newBoundIndex].DaoType)
                 {
@@ -456,9 +464,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 exactNames.Add(newBound[b].Name);
                 effectiveParams.Add(newBound[b]);
                 boundIndices.Add(b);
-                if (priorValuesByName.Remove(paramName, out (NativeVariant Value, int DaoType) carried))
+                if (priorValuesByName.Remove(paramName, out (NativeVariant Value, int DaoType, bool UnusableText) carried))
                 {
                     _values[b] = carried.Value;
+                    _unusableTextParameter[b] = carried.UnusableText;
                     if (carried.DaoType != newBound[b].DaoType)
                     {
                         _parameterTypeMismatch[b] = true;
@@ -483,7 +492,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     private static void InvalidatePriorParameters(
         List<(string Name, ParameterObject Param)> priorParams,
-        Dictionary<string, (NativeVariant Value, int DaoType)> priorValuesByName)
+        Dictionary<string, (NativeVariant Value, int DaoType, bool UnusableText)> priorValuesByName)
     {
         foreach ((_, ParameterObject param) in priorParams)
         {
@@ -492,9 +501,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
         ReleasePriorValues(priorValuesByName);
     }
 
-    private static void ReleasePriorValues(Dictionary<string, (NativeVariant Value, int DaoType)> priorValuesByName)
+    private static void ReleasePriorValues(Dictionary<string, (NativeVariant Value, int DaoType, bool UnusableText)> priorValuesByName)
     {
-        foreach ((NativeVariant value, _) in priorValuesByName.Values)
+        foreach ((NativeVariant value, _, _) in priorValuesByName.Values)
         {
             NativeVariant dropped = value;
             SqlParameters.Release(ref dropped);
@@ -1906,13 +1915,17 @@ internal sealed unsafe class ParameterObject : DaoObject
 /// bound columns in select-list order, Item by name or ordinal (3265 otherwise). After an open of the QueryDef its members
 /// are named: the records read them before one.
 /// </summary>
-internal sealed unsafe class QueryFieldsObject : DaoObject
+internal sealed unsafe class QueryFieldsObject : DaoObject, IDaoEnumerableCollection
 {
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Count", (self, args) => Live(self, f => Int16(f.ColumnCount)))
         .Get("Item", (self, args) => { nint index = args[0]; return Live(self, f => f.Item(index)); })
+        .Method("_NewEnum", (self, args) => Live(self, f => NewEnumResult(f)))
+        .Method("Append", (self, args) => Live(self, _ => CallResult.Fail(Failure.NotModelled(
+            "NotModelled.QueryDefFieldsAppend",
+            "QueryDef.Fields.Append is not recorded in evidence/r-dao-1b/coll-append-delete-unsupported"))))
         .Method("Delete", (self, args) => Live(self, f => f.Fail(3273, DaoErrors.MethodNotApplicable))) // r-dao-1b/coll-append-delete-unsupported call 38
         .Method("Refresh", (self, args) => Live(self, f => f.Refresh()));
 
@@ -1995,7 +2008,7 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         }
     }
 
-    private CallResult Item(nint index)
+    private void EnsureNamesSynced()
     {
         SyncSchemaAndRefreshHeld();
         IReadOnlyList<ResultColumn> cols = Columns;
@@ -2026,6 +2039,11 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
                 _names = new CollectionNames([.. unresolved.Select(u => u.Name)]);
             }
         }
+    }
+
+    private CallResult Item(nint index)
+    {
+        EnsureNamesSynced();
         int? ordinal = CollectionLookup.Find(index, _names!, out bool objectIndex);
         if (objectIndex)
         {
@@ -2052,6 +2070,28 @@ internal sealed unsafe class QueryFieldsObject : DaoObject
         {
             _held.Remove(ordinal);
         }
+    }
+
+    bool IDaoEnumerableCollection.IsEnumInvalid => Invalid;
+    string IDaoEnumerableCollection.EnumClosedSource => Source;
+    int IDaoEnumerableCollection.EnumCount => ColumnCount;
+    void IDaoEnumerableCollection.AddRefCollection() => AddRef();
+    void IDaoEnumerableCollection.ReleaseCollection() => Release();
+
+    nint IDaoEnumerableCollection.EnumDispatchAt(int index)
+    {
+        EnsureNamesSynced();
+        nint dispatch;
+        if (_held.TryGetValue(index, out QueryFieldObject? held))
+        {
+            held.QueryInterface(ComIids.IDispatch, &dispatch);
+            return dispatch;
+        }
+        var field = new QueryFieldObject(this, index);
+        _held[index] = field;
+        field.QueryInterface(ComIids.IDispatch, &dispatch);
+        field.Release();
+        return dispatch;
     }
 }
 

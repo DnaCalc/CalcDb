@@ -590,15 +590,6 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             _pendingExternalSchemaReload = false;
         }
 
-        if (extent > Cache.KnownExtentPages)
-        {
-            Cache.NoteExtent(extent);
-        }
-        if (pages.Length > 0)
-        {
-            Cache.RefreshFromFile(pages);
-        }
-
         if (!schemaReload)
         {
             foreach (ulong pg in pages)
@@ -607,6 +598,38 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
                 {
                     schemaReload = true;
                     break;
+                }
+            }
+        }
+
+        if (extent > Cache.KnownExtentPages)
+        {
+            Cache.NoteExtent(extent);
+        }
+
+        if (pages.Length > 0)
+        {
+            ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(pages);
+            if (receipt.SessionClosed)
+            {
+                return;
+            }
+            if (receipt.SkippedActiveLoadPages.Count > 0)
+            {
+                lock (_externalRefreshGate)
+                {
+                    foreach (ulong skipped in receipt.SkippedActiveLoadPages)
+                    {
+                        _pendingExternalPages.Add(skipped);
+                    }
+                    if (extent > _pendingExternalExtent)
+                    {
+                        _pendingExternalExtent = extent;
+                    }
+                    if (schemaReload)
+                    {
+                        _pendingExternalSchemaReload = true;
+                    }
                 }
             }
         }
@@ -627,7 +650,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
         _session.RefreshBeforeWrite(allPages);
     }
 
-    private void RecordExternalDiskWrite(IReadOnlyCollection<ulong> pages, ulong extentPages)
+    internal void RecordExternalDiskWrite(IReadOnlyCollection<ulong> pages, ulong extentPages)
     {
         lock (_externalRefreshGate)
         {
@@ -697,6 +720,33 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             _session.DisposeAll();
             _session.EncryptedFile?.Dispose();
             _pathCoordinator.UnregisterAndRelease(this);
+        }
+    }
+
+    internal bool HasPendingExternalPage(ulong page)
+    {
+        lock (_externalRefreshGate)
+        {
+            return _pendingExternalPages.Contains(page);
+        }
+    }
+
+    internal static OdbcOpenDatabase CreateFromSession(string fullPath, ComDatabaseSession session, SessionFile file, bool isReadOnly = true)
+    {
+        OdbcPathCoordinator coordinator = OdbcPathCoordinator.Acquire(fullPath);
+        try
+        {
+            var transactions = new TransactionCoordinator(ComDatabaseSession.NextLocker())
+            {
+                Publisher = null,
+                WaitPolicy = LockWaitPolicy.Default,
+            };
+            return new OdbcOpenDatabase(fullPath, isReadOnly, coordinator, session, file, transactions, isTableInUse: null);
+        }
+        catch
+        {
+            coordinator.UnregisterAndRelease(null);
+            throw;
         }
     }
 }
