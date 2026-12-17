@@ -1,5 +1,6 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 
 namespace CalcDb.Corpus;
 
@@ -70,9 +71,24 @@ public sealed record FixtureManifest
 
     private static void Field(IncrementalHash hash, string text)
     {
-        // UTF-16 code units exactly: no case folding, trimming or Unicode normalization.
-        byte[] bytes = Encoding.Unicode.GetBytes(text);
-        Count(hash, bytes.Length);
+        ArgumentNullException.ThrowIfNull(text);
+        // UTF-16LE code units exactly: no case folding, trimming, Unicode normalization, or surrogate replacement.
+        int byteLength = checked(text.Length * 2);
+        Count(hash, byteLength);
+        if (text.Length == 0)
+        {
+            return;
+        }
+        if (BitConverter.IsLittleEndian)
+        {
+            hash.AppendData(MemoryMarshal.AsBytes(text.AsSpan()));
+            return;
+        }
+        byte[] bytes = new byte[byteLength];
+        for (int i = 0; i < text.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(i * 2, 2), text[i]);
+        }
         hash.AppendData(bytes);
     }
 

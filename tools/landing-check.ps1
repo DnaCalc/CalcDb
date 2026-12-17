@@ -745,7 +745,11 @@ try {
                 $pubSw = [Diagnostics.Stopwatch]::StartNew()
                 $dirs = @((Closure 'CalcDb.Com') | ForEach-Object { $projects[$_].Dir }) + @('Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', 'global.json')
                 $sources = git -C $work ls-files -co --exclude-standard -- $dirs | Sort-Object
-                $text = ($sources | ForEach-Object { "$_ $((Get-FileHash (Join-Path $work $_) -Algorithm SHA256).Hash)" }) -join "`n"
+                $text = ($sources | ForEach-Object {
+                    $full = Join-Path $work $_
+                    if (Test-Path -LiteralPath $full -PathType Leaf) { "$_ $((Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash)" }
+                    else { "$_ <DELETED>" }
+                }) -join "`n"
                 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
                 $nativeDir = Join-Path $work "artifacts\native"
                 $stamp = Join-Path $nativeDir "calcdb-native-sources.sha256"

@@ -33,6 +33,7 @@ public sealed class BrokerEndpoint : IDisposable
     /// <exception cref="IOException">Another broker already listens on the name.</exception>
     public void Start()
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         NamedPipeServerStream first;
         try
         {
@@ -48,7 +49,20 @@ public sealed class BrokerEndpoint : IDisposable
     }
 
     /// <summary>Raise <see cref="ShutdownRequested"/> as a shutdown frame would (Ctrl+C at the broker's console).</summary>
-    public void RequestShutdown() => _shutdown.Set();
+    public void RequestShutdown()
+    {
+        if (Volatile.Read(ref _disposed))
+        {
+            return;
+        }
+        try
+        {
+            _shutdown.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 
     private NamedPipeServerStream Create(bool first)
     {
@@ -68,33 +82,57 @@ public sealed class BrokerEndpoint : IDisposable
             {
                 server.WaitForConnectionAsync(_stop.Token).GetAwaiter().GetResult();
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
                 server.Dispose();
                 return;
             }
             catch (IOException)
             {
-                // A client that connected and vanished at once: listen again.
+                // A client that connected and vanished at once: listen again unless stopping.
                 server.Dispose();
+                if (Volatile.Read(ref _disposed) || _stop.IsCancellationRequested)
+                {
+                    return;
+                }
                 server = Create(first: false);
                 continue;
             }
             NamedPipeServerStream connected = server;
-            new Thread(() => Serve(connected)) { IsBackground = true, Name = "broker connection" }.Start();
+            var sink = new ConnectionSink(connected);
+            bool accepted = false;
+            lock (_connectionsLock)
+            {
+                if (!_disposed)
+                {
+                    var thread = new Thread(() => Serve(connected, sink)) { IsBackground = true, Name = "broker connection" };
+                    _connections[sink] = thread;
+                    // Start while holding _connectionsLock so Dispose never sees an unstarted thread.
+                    thread.Start();
+                    accepted = true;
+                }
+            }
+            if (!accepted)
+            {
+                sink.Close();
+                return;
+            }
+            if (Volatile.Read(ref _disposed) || _stop.IsCancellationRequested)
+            {
+                return;
+            }
             server = Create(first: false);
         }
     }
 
-    private void Serve(NamedPipeServerStream stream)
+    private void Serve(NamedPipeServerStream stream, ConnectionSink sink)
     {
-        var sink = new ConnectionSink(stream);
         try
         {
-            while (true)
+            while (!Volatile.Read(ref _disposed))
             {
                 Frame? read = OracleFrames.Read(stream);
-                if (read is not { } frame || frame.Type == FrameType.Done)
+                if (read is not { } frame || frame.Type == FrameType.Done || Volatile.Read(ref _disposed))
                 {
                     return;
                 }
@@ -106,16 +144,30 @@ public sealed class BrokerEndpoint : IDisposable
                             sink.Send(FrameType.Hello, new HelloBody(OracleFrames.Protocol, "calcdb-oracle broker") { ProcessId = Environment.ProcessId });
                             break;
                         case FrameType.Submit:
-                            if (_broker.Submit(frame.Parse<ClientSubmitBody>(), sink) is { } error)
+                            ClientSubmitBody submit = frame.Parse<ClientSubmitBody>();
+                            if (Volatile.Read(ref _disposed))
+                            {
+                                return;
+                            }
+                            if (_broker.Submit(submit, sink.ForSubmit()) is { } error)
                             {
                                 sink.Send(FrameType.Error, error);
                             }
                             break;
                         case FrameType.Put:
-                            sink.Send(FrameType.Put, _broker.Put(frame.Parse<PutBody>()));
+                            PutBody put = frame.Parse<PutBody>();
+                            if (Volatile.Read(ref _disposed))
+                            {
+                                return;
+                            }
+                            sink.Send(FrameType.Put, _broker.Put(put));
                             break;
                         case FrameType.Get:
                             GetBody get = frame.Parse<GetBody>();
+                            if (Volatile.Read(ref _disposed))
+                            {
+                                return;
+                            }
                             if (_broker.Get(get) is { } chunk)
                             {
                                 sink.Send(FrameType.Get, chunk);
@@ -129,10 +181,14 @@ public sealed class BrokerEndpoint : IDisposable
                             sink.Send(FrameType.Pong, frame.Parse<SeqBody>());
                             break;
                         case FrameType.Status:
+                            if (Volatile.Read(ref _disposed))
+                            {
+                                return;
+                            }
                             sink.Send(FrameType.Status, _broker.Status());
                             break;
                         case FrameType.Shutdown:
-                            _shutdown.Set();
+                            RequestShutdown();
                             sink.Send(FrameType.Done, new DoneBody("shutdown", 0, 0));
                             break;
                         default:
@@ -142,28 +198,60 @@ public sealed class BrokerEndpoint : IDisposable
                 }
                 catch (Exception ex) when (ex is OracleProtocolException or FormatException or EvidenceFormatException)
                 {
-                    sink.Send(FrameType.Error, new ErrorBody("malformed", ex.Message));
+                    if (!Volatile.Read(ref _disposed))
+                    {
+                        sink.Send(FrameType.Error, new ErrorBody("malformed", ex.Message));
+                    }
                 }
             }
         }
         catch (OracleProtocolException ex)
         {
-            sink.Send(FrameType.Error, new ErrorBody("malformed", ex.Message));
+            if (!Volatile.Read(ref _disposed))
+            {
+                sink.Send(FrameType.Error, new ErrorBody("malformed", ex.Message));
+            }
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
-            // The client went away; answers for it are kept and a resend gets them.
+            // The client went away or the endpoint is shutting down; answers for it are kept and a resend gets them.
         }
         finally
         {
             sink.Close();
+            lock (_connectionsLock)
+            {
+                _connections.Remove(sink);
+            }
         }
     }
 
     public void Dispose()
     {
+        List<(ConnectionSink Sink, Thread Thread)> active;
+        lock (_connectionsLock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            active = [.. _connections.Select(kv => (kv.Key, kv.Value))];
+        }
         _stop.Cancel();
         _accept?.Join(TimeSpan.FromSeconds(5));
+        foreach ((ConnectionSink sink, _) in active)
+        {
+            sink.Close();
+        }
+        Thread current = Thread.CurrentThread;
+        foreach ((_, Thread thread) in active)
+        {
+            if (!ReferenceEquals(thread, current))
+            {
+                thread.Join(TimeSpan.FromSeconds(5));
+            }
+        }
         _stop.Dispose();
         _shutdown.Dispose();
     }
@@ -171,65 +259,205 @@ public sealed class BrokerEndpoint : IDisposable
     /// <summary>One connection's writer: frames from several threads, one at a time; environment entries once each.</summary>
     private sealed class ConnectionSink(Stream stream) : IAnswerSink
     {
+        private const int MaxErrorMessageLength = 4096;
+
         private readonly Lock _lock = new();
         private readonly HashSet<string> _envs = new(StringComparer.Ordinal);
-        private bool _closed;
+        private volatile bool _closed;
+        private int _streamDisposed;
+        private bool _directAborted;
+
+        public IAnswerSink ForSubmit() => new SubmitSink(this);
 
         public void Send<T>(FrameType type, T body)
         {
             lock (_lock)
             {
-                Write(type, body);
+                if (_closed)
+                {
+                    return;
+                }
+                Frame frame = Frame.Of(type, body);
+                if (!FitsFrame(frame, out string? oversize))
+                {
+                    WriteFrameCore(Frame.Of(FrameType.Error, new ErrorBody("protocol", Truncate(oversize!))));
+                    return;
+                }
+                WriteFrameCore(frame);
             }
         }
 
-        public void Answer(BrokerAnswer answer, EnvironmentEntry? environment)
+        public void Answer(BrokerAnswer answer, EnvironmentEntry? environment) =>
+            WriteSubmitAnswer(answer, environment, ref _directAborted);
+
+        public void Wait(WaitBody wait) =>
+            WriteSubmitWait(wait, ref _directAborted);
+
+        public void Done(DoneBody done) =>
+            WriteSubmitDone(done, ref _directAborted);
+
+        private void WriteSubmitAnswer(BrokerAnswer answer, EnvironmentEntry? environment, ref bool aborted)
         {
             lock (_lock)
             {
-                if (environment is not null && answer.EnvId is { } envId && !_closed && _envs.Add(envId))
+                if (_closed || aborted)
                 {
-                    Write(FrameType.Env, new EnvBody(envId, environment));
+                    return;
                 }
-                Write(FrameType.Answer, answer);
+
+                Frame? envFrame = null;
+                string? pendingEnvId = null;
+                if (environment is not null && answer.EnvId is { } envId && !_envs.Contains(envId))
+                {
+                    Frame candidateEnv = Frame.Of(FrameType.Env, new EnvBody(envId, environment));
+                    if (!FitsFrame(candidateEnv, out string? envOversize))
+                    {
+                        // Never mark envId sent, never emit an Answer referencing an unsent EnvId, and abort this
+                        // submit's remaining frames so Submit -> ... -> Done(Count) framing stays synchronized.
+                        aborted = true;
+                        WriteFrameCore(Frame.Of(FrameType.Error, new ErrorBody("protocol", Truncate(envOversize!))
+                        {
+                            Id = answer.Id,
+                            Seq = answer.Seq,
+                        }));
+                        return;
+                    }
+                    envFrame = candidateEnv;
+                    pendingEnvId = envId;
+                }
+
+                Frame answerFrame = Frame.Of(FrameType.Answer, answer);
+                if (!FitsFrame(answerFrame, out string? answerOversize))
+                {
+                    aborted = true;
+                    WriteFrameCore(Frame.Of(FrameType.Error, new ErrorBody("protocol", Truncate(answerOversize!))
+                    {
+                        Id = answer.Id,
+                        Seq = answer.Seq,
+                    }));
+                    return;
+                }
+
+                if (envFrame is { } ef)
+                {
+                    if (!WriteFrameCore(ef))
+                    {
+                        return;
+                    }
+                    // Record envId only after FrameType.Env succeeded on the wire.
+                    _envs.Add(pendingEnvId!);
+                }
+
+                WriteFrameCore(answerFrame);
             }
         }
 
-        public void Wait(WaitBody wait) => Send(FrameType.Wait, wait);
+        private void WriteSubmitWait(WaitBody wait, ref bool aborted)
+        {
+            lock (_lock)
+            {
+                if (_closed || aborted)
+                {
+                    return;
+                }
+                Frame frame = Frame.Of(FrameType.Wait, wait);
+                if (!FitsFrame(frame, out string? oversize))
+                {
+                    aborted = true;
+                    WriteFrameCore(Frame.Of(FrameType.Error, new ErrorBody("protocol", Truncate(oversize!))
+                    {
+                        Id = wait.Id,
+                        Seq = wait.Seq,
+                    }));
+                    return;
+                }
+                WriteFrameCore(frame);
+            }
+        }
 
-        public void Done(DoneBody done) => Send(FrameType.Done, done);
+        private void WriteSubmitDone(DoneBody done, ref bool aborted)
+        {
+            lock (_lock)
+            {
+                if (_closed || aborted)
+                {
+                    return;
+                }
+                Frame frame = Frame.Of(FrameType.Done, done);
+                if (!FitsFrame(frame, out string? oversize))
+                {
+                    aborted = true;
+                    WriteFrameCore(Frame.Of(FrameType.Error, new ErrorBody("protocol", Truncate(oversize!))
+                    {
+                        Id = done.Id,
+                        Seq = done.Seq,
+                    }));
+                    return;
+                }
+                WriteFrameCore(frame);
+            }
+        }
 
-        private void Write<T>(FrameType type, T body)
+        private static bool FitsFrame(Frame frame, out string? error)
+        {
+            int length = frame.Body.Length + 1;
+            if (length > OracleFrames.MaxFrame)
+            {
+                error = $"A {frame.Type} frame of {length} bytes exceeds {OracleFrames.MaxFrame}.";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        private static string Truncate(string message) =>
+            message.Length <= MaxErrorMessageLength ? message : message[..MaxErrorMessageLength] + "...";
+
+        private bool WriteFrameCore(Frame frame)
         {
             if (_closed)
             {
-                return;
+                return false;
             }
             try
             {
-                try
-                {
-                    OracleFrames.Write(stream, type, body);
-                }
-                catch (OracleProtocolException ex)
-                {
-                    // A body over the frame limit: say so instead.
-                    OracleFrames.Write(stream, FrameType.Error, new ErrorBody("protocol", ex.Message));
-                }
+                OracleFrames.Write(stream, frame);
+                return true;
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException)
             {
                 _closed = true;
+                return false;
             }
         }
 
         public void Close()
         {
-            lock (_lock)
+            _closed = true;
+            if (Interlocked.Exchange(ref _streamDisposed, 1) == 0)
             {
-                _closed = true;
                 stream.Dispose();
             }
         }
+
+        private sealed class SubmitSink(ConnectionSink owner) : IAnswerSink
+        {
+            private bool _aborted;
+
+            public void Answer(BrokerAnswer answer, EnvironmentEntry? environment) =>
+                owner.WriteSubmitAnswer(answer, environment, ref _aborted);
+
+            public void Wait(WaitBody wait) =>
+                owner.WriteSubmitWait(wait, ref _aborted);
+
+            public void Done(DoneBody done) =>
+                owner.WriteSubmitDone(done, ref _aborted);
+        }
     }
+
+    private readonly Lock _connectionsLock = new();
+
+    private readonly Dictionary<ConnectionSink, Thread> _connections = [];
+
+    private bool _disposed;
 }

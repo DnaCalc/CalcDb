@@ -257,11 +257,12 @@ public sealed record ScheduleExplorationResult
     public string? EvidenceFailureReason { get; init; }
 
     /// <summary>
-    /// True only when the bounded model frontier emptied without hitting any bound, exclusion, or evidence failure.
+    /// True only when the bounded model frontier emptied without hitting any bound, exclusion, divergence, or evidence failure.
     /// </summary>
     public bool ModelFrontierCompleted =>
         RemainingFrontier.Count == 0
         && ExcludedCombinations.Count == 0
+        && DivergentTrials.Count == 0
         && !HitTrialLimit
         && !EvidenceFailed;
 
@@ -375,10 +376,50 @@ public static class ScheduleExplorer
             // Admit alternatives from recorded enabled branch points.
             foreach (EnabledBranchPoint branch in result.RecordedEnabledChoices)
             {
-                if (branch.ParentExecutedCount < 0 || branch.ParentExecutedCount > result.ExecutedChoices.Count)
+                if (branch is null || branch.Chosen is null || branch.EnabledSet is null)
+                {
+                    evidenceFailed = true;
+                    evidenceFailureReason = "Recorded enabled branch point contains a null branch, chosen identity, or enabled set.";
+                    break;
+                }
+
+                if (branch.ParentExecutedCount < 0 || branch.ParentExecutedCount >= result.ExecutedChoices.Count)
                 {
                     evidenceFailed = true;
                     evidenceFailureReason = $"Branch ParentExecutedCount {branch.ParentExecutedCount} is out of bounds for {result.ExecutedChoices.Count} executed choices.";
+                    break;
+                }
+
+                ScheduleChoiceIdentity executedAtBranch = result.ExecutedChoices[branch.ParentExecutedCount];
+                if (!executedAtBranch.Equals(branch.Chosen))
+                {
+                    evidenceFailed = true;
+                    evidenceFailureReason = $"Branch at step {branch.ParentExecutedCount} recorded Chosen={branch.Chosen.FormatCompact()}, which does not match ExecutedChoices[{branch.ParentExecutedCount}]={executedAtBranch.FormatCompact()}.";
+                    break;
+                }
+
+                bool chosenInEnabledSet = false;
+                foreach (ScheduleChoiceIdentity enabled in branch.EnabledSet)
+                {
+                    if (enabled is null)
+                    {
+                        evidenceFailed = true;
+                        evidenceFailureReason = $"Branch at step {branch.ParentExecutedCount} contains a null identity in EnabledSet.";
+                        break;
+                    }
+                    if (enabled.Equals(branch.Chosen))
+                    {
+                        chosenInEnabledSet = true;
+                    }
+                }
+                if (evidenceFailed)
+                {
+                    break;
+                }
+                if (!chosenInEnabledSet)
+                {
+                    evidenceFailed = true;
+                    evidenceFailureReason = $"Branch at step {branch.ParentExecutedCount} recorded Chosen={branch.Chosen.FormatCompact()}, which is absent from EnabledSet.";
                     break;
                 }
 
@@ -413,11 +454,6 @@ public static class ScheduleExplorer
                             RecordExcluded(nextPrefix, budgetReason.Value, budgetDetail!, receipts, excluded);
                         }
                     }
-                }
-
-                if (evidenceFailed)
-                {
-                    break;
                 }
             }
 

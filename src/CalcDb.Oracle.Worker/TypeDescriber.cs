@@ -205,17 +205,24 @@ internal sealed unsafe class TypeDescriber(Dispatch dispatch, int lcid)
             ushort funcFlags = *(ushort*)(fd + 80);
             string[] names = Names(ti, memid, cParams + 1);
             var parameters = new List<ParameterInfo>();
-            for (int p = 0; p < cParams; p++)
+            if (cParams > 0 && paramsPtr == 0)
             {
-                nint elem = paramsPtr + (32 * p);
-                ushort pflags = *(ushort*)(elem + 24);
-                CapturedValue? def = null;
-                nint pdex = *(nint*)(elem + 16);
-                if ((pflags & 0x20) != 0 && pdex != 0)
+                _errors.Add($"GetFuncDesc({index}) returned null parameter array for {cParams} parameter(s).");
+            }
+            else
+            {
+                for (int p = 0; p < cParams; p++)
                 {
-                    def = dispatch.CaptureValue((Variant*)(pdex + 8));
+                    nint elem = paramsPtr + (32 * p);
+                    ushort pflags = *(ushort*)(elem + 24);
+                    CapturedValue? def = null;
+                    nint pdex = *(nint*)(elem + 16);
+                    if ((pflags & 0x20) != 0 && pdex != 0)
+                    {
+                        def = dispatch.CaptureValue((Variant*)(pdex + 8));
+                    }
+                    parameters.Add(new ParameterInfo(TypeName(ti, elem), pflags, p + 1 < names.Length ? names[p + 1] : null, def));
                 }
-                parameters.Add(new ParameterInfo(TypeName(ti, elem), pflags, p + 1 < names.Length ? names[p + 1] : null, def));
             }
             return new FunctionInfo(memid, names.Length > 0 ? names[0] : "?", invkind, funckind, callconv, oVft, funcFlags, ret, cParamsOpt, parameters);
         }
@@ -252,20 +259,7 @@ internal sealed unsafe class TypeDescriber(Dispatch dispatch, int lcid)
     }
 
     /// <summary>A readable form of a TYPEDESC: VT name, with PTR/SAFEARRAY/USERDEFINED expanded.</summary>
-    private string TypeName(nint ti, nint typedesc)
-    {
-        ushort vt = *(ushort*)(typedesc + 8);
-        nint inner = *(nint*)typedesc;
-        return vt switch
-        {
-            26 => "PTR " + TypeName(ti, inner),
-            27 => "SAFEARRAY " + TypeName(ti, inner),
-            29 => "USERDEFINED " + RefName(ti, (uint)(ulong)inner),
-            24 => "VT_VOID",
-            25 => "VT_HRESULT",
-            _ => CapturedValue.NameOf(vt),
-        };
-    }
+    private string TypeName(nint ti, nint typedesc) => TypeName(ti, typedesc, depth: 0);
 
     private string RefName(nint ti, uint href)
     {
@@ -286,19 +280,39 @@ internal sealed unsafe class TypeDescriber(Dispatch dispatch, int lcid)
 
     private static string[] Names(nint ti, int memid, int max)
     {
-        nint* names = stackalloc nint[Math.Max(max, 1)];
+        int count = Math.Max(max, 1);
+        nint[]? heap = count > StackAllocNameLimit ? new nint[count] : null;
+        Span<nint> buffer = heap is not null ? heap : stackalloc nint[count];
+        buffer.Clear();
         uint got = 0;
-        if (((delegate* unmanaged[Stdcall]<nint, int, nint*, uint, uint*, int>)Vtbl(ti)[7])(ti, memid, names, (uint)Math.Max(max, 1), &got) < 0)
+        fixed (nint* names = buffer)
         {
-            return [];
+            if (((delegate* unmanaged[Stdcall]<nint, int, nint*, uint, uint*, int>)Vtbl(ti)[7])(ti, memid, names, (uint)count, &got) < 0)
+            {
+                return [];
+            }
         }
-        var result = new string[got];
-        for (int i = 0; i < got; i++)
+        int returned = (int)Math.Min(got, (uint)count);
+        try
         {
-            result[i] = Marshal.PtrToStringBSTR(names[i]);
-            Native.SysFreeString(names[i]);
+            var result = new string[returned];
+            for (int i = 0; i < returned; i++)
+            {
+                result[i] = buffer[i] == 0 ? "" : Marshal.PtrToStringBSTR(buffer[i]);
+            }
+            return result;
         }
-        return result;
+        finally
+        {
+            for (int i = 0; i < returned; i++)
+            {
+                if (buffer[i] != 0)
+                {
+                    Native.SysFreeString(buffer[i]);
+                    buffer[i] = 0;
+                }
+            }
+        }
     }
 
     private static (string? Name, string? Help) Documentation(nint ti, int memid)
@@ -308,7 +322,27 @@ internal sealed unsafe class TypeDescriber(Dispatch dispatch, int lcid)
         {
             return (null, null);
         }
-        return (TakeBstr(name), TakeBstr(doc));
+        try
+        {
+            nint namePtr = name;
+            name = 0;
+            string? n = TakeBstr(namePtr);
+            nint docPtr = doc;
+            doc = 0;
+            string? h = TakeBstr(docPtr);
+            return (n, h);
+        }
+        finally
+        {
+            if (name != 0)
+            {
+                Native.SysFreeString(name);
+            }
+            if (doc != 0)
+            {
+                Native.SysFreeString(doc);
+            }
+        }
     }
 
     private static (string? Name, string? Help) LibDocumentation(nint lib, int index)
@@ -318,7 +352,27 @@ internal sealed unsafe class TypeDescriber(Dispatch dispatch, int lcid)
         {
             return (null, null);
         }
-        return (TakeBstr(name), TakeBstr(doc));
+        try
+        {
+            nint namePtr = name;
+            name = 0;
+            string? n = TakeBstr(namePtr);
+            nint docPtr = doc;
+            doc = 0;
+            string? h = TakeBstr(docPtr);
+            return (n, h);
+        }
+        finally
+        {
+            if (name != 0)
+            {
+                Native.SysFreeString(name);
+            }
+            if (doc != 0)
+            {
+                Native.SysFreeString(doc);
+            }
+        }
     }
 
     private static string? TakeBstr(nint b)
@@ -327,8 +381,40 @@ internal sealed unsafe class TypeDescriber(Dispatch dispatch, int lcid)
         {
             return null;
         }
-        string s = Marshal.PtrToStringBSTR(b);
-        Native.SysFreeString(b);
-        return s;
+        try
+        {
+            return Marshal.PtrToStringBSTR(b);
+        }
+        finally
+        {
+            Native.SysFreeString(b);
+        }
+    }
+
+    private const int StackAllocNameLimit = 64;
+
+    private const int MaxTypeDescDepth = 64;
+
+    private string TypeName(nint ti, nint typedesc, int depth)
+    {
+        if (typedesc == 0)
+        {
+            return "<null>";
+        }
+        if (depth >= MaxTypeDescDepth)
+        {
+            return "<max-depth>";
+        }
+        ushort vt = *(ushort*)(typedesc + 8);
+        nint inner = *(nint*)typedesc;
+        return vt switch
+        {
+            26 => inner == 0 ? "PTR <null>" : "PTR " + TypeName(ti, inner, depth + 1),
+            27 => inner == 0 ? "SAFEARRAY <null>" : "SAFEARRAY " + TypeName(ti, inner, depth + 1),
+            29 => "USERDEFINED " + RefName(ti, (uint)(ulong)inner),
+            24 => "VT_VOID",
+            25 => "VT_HRESULT",
+            _ => CapturedValue.NameOf(vt),
+        };
     }
 }

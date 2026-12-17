@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using CalcDb.Evidence;
+using System.Runtime.InteropServices;
 
 namespace CalcDb.Corpus;
 
@@ -481,9 +482,24 @@ public static class RowComparer
             Int(s, -1);
             return;
         }
-        byte[] bytes = Encoding.Unicode.GetBytes(text);
-        Int(s, bytes.Length);
-        s.Write(bytes);
+        // UTF-16LE code units exactly without surrogate replacement, matching NativeImageComparison.EncodeCanonicalRow (II-15 §§5, 13).
+        int byteLength = checked(text.Length * 2);
+        Int(s, byteLength);
+        if (text.Length == 0)
+        {
+            return;
+        }
+        if (BitConverter.IsLittleEndian)
+        {
+            s.Write(MemoryMarshal.AsBytes(text.AsSpan()));
+            return;
+        }
+        Span<byte> unit = stackalloc byte[2];
+        foreach (char ch in text)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(unit, ch);
+            s.Write(unit);
+        }
     }
 
     private static ComparisonRecord Record(string caseId, string oracle, string candidate, ComparisonRule rule, List<Difference> differences, bool truncated, IReadOnlyList<string> notes) => new()

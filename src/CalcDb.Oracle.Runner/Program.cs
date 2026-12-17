@@ -72,7 +72,7 @@ internal static partial class Program
             return DesktopRun.Run(args);
         }
         var options = Options.Parse(args.Skip(1));
-        string repo = args[0] == "verify-ace" && options.Get("repo") is { } explicitRepo
+        string repo = args[0] is "verify-ace" or "ask" && options.Get("repo") is { } explicitRepo
             ? Path.GetFullPath(explicitRepo)
             : RepositoryRoot();
         string evidenceDir = Path.Combine(repo, "evidence");
@@ -276,7 +276,7 @@ internal static partial class Program
     internal sealed record BatchOutcome(Question Question, CaptureManifest Manifest, Corpus.ComparisonRecord? Verdict, Capture? Oracle);
 
     /// <summary>What one question of a batch produced before anything about it is printed, appended or retained.</summary>
-    private sealed record BatchRun(Question Question, CaptureManifest Manifest, string Failed, Corpus.ComparisonRecord? Verdict, Capture? Oracle);
+    internal sealed record BatchRun(Question Question, CaptureManifest Manifest, string Failed, Corpus.ComparisonRecord? Verdict, Capture? Oracle);
 
     private static int Batch(JobStore store, Options options, string repo, string evidenceDir, string artifactsDir, Action<BatchOutcome>? observe = null)
     {
@@ -367,7 +367,7 @@ internal static partial class Program
     /// the retained oracle answer. It writes only its own job, attempt and the store's content cache, never the console
     /// or the store's ledgers, so batch lanes may run it for several questions at once.
     /// </summary>
-    private static BatchRun RunBatchQuestion(JobStore store, Options options, string repo, string evidenceDir, string environment, AttemptSetup setup, Question question, bool compare, Corpus.ComparisonRule rule)
+    internal static BatchRun RunBatchQuestion(JobStore store, Options options, string repo, string evidenceDir, string environment, AttemptSetup setup, Question question, bool compare, Corpus.ComparisonRule rule)
     {
         string token = TokenOf(question, environment);
         (JobRecord job, _) = store.SubmitOrQuery(token, question, environment);
@@ -407,8 +407,9 @@ internal static partial class Program
             }
         }
         bool keepObservedDbFiles = setup.Implementation is not null && ShouldKeepCandidateFiles(options, rule);
-        CaptureManifest manifest = existing is not null && !(unreadable && (options.Has("retry-unreadable") || options.Has("retry-when")))
-            ? existing
+        bool reused = existing is not null && !(unreadable && (options.Has("retry-unreadable") || options.Has("retry-when")));
+        CaptureManifest manifest = reused
+            ? existing!
             : RunAttempt(store, token, options, repo, setup, keepObservedDbFiles);
         string attemptDir = store.AttemptDirectory(manifest.AttemptId);
         var failures = new List<string>();
@@ -423,18 +424,19 @@ internal static partial class Program
             failures.AddRange(capture.Events.OfType<SyncEvent>().Where(s => s.TimedOut).Select(s => $"{who}await({s.Name}):timeout"));
         }
         bool pruneCandidate = compare && setup.Implementation is not null && !ShouldKeepCandidateFiles(options, rule);
+        bool preserveArtifacts = ShouldPreserveCandidateArtifacts(reused, manifest);
         if (!manifest.IsComplete || !compare)
         {
             if (pruneCandidate)
             {
-                PruneCandidateWorkingFiles(store, manifest.AttemptId);
+                PruneCandidateWorkingFiles(store, manifest.AttemptId, preserveArtifacts);
             }
             return new BatchRun(question, manifest, string.Join(" ", failures), null, null);
         }
         (Corpus.ComparisonRecord verdict, Capture? oracle) = CompareWithOracle(store, manifest, question, evidenceDir, rule);
         if (pruneCandidate)
         {
-            PruneCandidateWorkingFiles(store, manifest.AttemptId);
+            PruneCandidateWorkingFiles(store, manifest.AttemptId, preserveArtifacts);
         }
         return new BatchRun(question, manifest, string.Join(" ", failures), verdict, oracle);
     }
@@ -475,13 +477,13 @@ internal static partial class Program
     internal sealed record PruneAttemptResult(bool Pruned, long BytesRemoved, int FoldersFailed);
 
     /// <summary>
-    /// Removes disposable working files (<c>inputs/</c>, <c>work/</c>, <c>artifacts/</c>) from a sealed candidate attempt
-    /// after comparison completes (task w-store-prune), preserving <c>manifest.json</c>, <c>attempt.json</c>,
-    /// <c>question.json</c>, <c>capture*.json</c>, and <c>receipts/</c>. Refuses (no-op) for unsealed or non-candidate
-    /// (ACE) attempts, and never follows reparse points/junctions or touches <c>compare-sets/</c>, <c>cas/</c>, or
-    /// retained <c>evidence/</c>.
+    /// Removes disposable working files (<c>inputs/</c>, <c>work/</c>, and unless <paramref name="preserveArtifacts"/> is
+    /// set, <c>artifacts/</c>) from a sealed candidate attempt after comparison completes (task w-store-prune), preserving
+    /// <c>manifest.json</c>, <c>attempt.json</c>, <c>question.json</c>, <c>capture*.json</c>, and <c>receipts/</c>.
+    /// Refuses (no-op) for unsealed or non-candidate (ACE) attempts, and never follows reparse points/junctions or
+    /// touches <c>compare-sets/</c>, <c>cas/</c>, or retained <c>evidence/</c>.
     /// </summary>
-    internal static PruneAttemptResult PruneCandidateWorkingFiles(JobStore store, string attemptId)
+    internal static PruneAttemptResult PruneCandidateWorkingFiles(JobStore store, string attemptId, bool preserveArtifacts = false)
     {
         if (store.GetManifest(attemptId) is null)
         {
@@ -493,7 +495,7 @@ internal static partial class Program
         {
             return new PruneAttemptResult(false, 0, 0);
         }
-        return PruneAttemptWorkingDirectories(dir, logFailure: null);
+        return PruneAttemptWorkingDirectories(dir, logFailure: null, preserveArtifacts);
     }
 
     /// <summary>
@@ -710,7 +712,7 @@ internal static partial class Program
         return false;
     }
 
-    private static PruneAttemptResult PruneAttemptWorkingDirectories(string attemptDir, Action<string, Exception>? logFailure)
+    private static PruneAttemptResult PruneAttemptWorkingDirectories(string attemptDir, Action<string, Exception>? logFailure, bool preserveArtifacts = false)
     {
         if (!Directory.Exists(attemptDir) || (new DirectoryInfo(attemptDir).Attributes & FileAttributes.ReparsePoint) != 0)
         {
@@ -720,7 +722,8 @@ internal static partial class Program
         long bytes = 0;
         int failed = 0;
         var enumOptions = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
-        foreach (string sub in (string[])["inputs", "work", "artifacts"])
+        string[] subdirectories = preserveArtifacts ? ["inputs", "work"] : ["inputs", "work", "artifacts"];
+        foreach (string sub in subdirectories)
         {
             string path = Path.Combine(attemptDir, sub);
             if (!Directory.Exists(path))
@@ -1345,6 +1348,15 @@ internal static partial class Program
         process.WaitForExit();
         return process.ExitCode == 0 ? output : throw new InvalidOperationException($"git {arguments} failed.");
     }
+
+    /// <summary>
+    /// Preserves <c>artifacts/</c> when a <c>calls.trace</c> run reuses an already-sealed candidate attempt that
+    /// kept artifacts on disk (such as a prior <c>calls.structural</c> or <c>--keep-candidate-files</c> run with
+    /// <c>observed-db-snapshot</c> or output files), keeping <c>verify-ace</c> and subsequent <c>calls.structural</c>
+    /// runs warm until explicit <c>calcdb-oracle prune</c>.
+    /// </summary>
+    internal static bool ShouldPreserveCandidateArtifacts(bool reused, CaptureManifest manifest) =>
+        reused && manifest.Artifacts.Count > 0;
 }
 
 internal sealed class Options

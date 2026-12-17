@@ -397,15 +397,23 @@ public sealed record NativeOpen(string Bind, string File, uint Access, uint Shar
     internal void CheckReference(IReadOnlySet<string> inputRoles)
     {
         string[] parts = File.Split(':', 2);
-        bool ok = parts.Length == 2 && parts[0] switch
-        {
-            "input" or "lock" => inputRoles.Contains(parts[1]),
-            "work" => parts[1].Length > 0 && parts[1] == Path.GetFileName(parts[1]),
-            _ => false,
-        };
-        if (!ok)
+        if (parts.Length != 2)
         {
             throw new EvidenceFormatException($"Native file reference '{File}' is not input:<role>, lock:<role> or work:<name>.");
+        }
+        switch (parts[0])
+        {
+            case "input" or "lock":
+                if (!inputRoles.Contains(parts[1]))
+                {
+                    throw new EvidenceFormatException($"Native file reference '{File}' is not input:<role>, lock:<role> or work:<name>.");
+                }
+                break;
+            case "work":
+                FileNames.RequireSimple(parts[1]);
+                break;
+            default:
+                throw new EvidenceFormatException($"Native file reference '{File}' is not input:<role>, lock:<role> or work:<name>.");
         }
     }
 }
@@ -854,7 +862,11 @@ internal static class FileNames
 {
     public static void RequireSimple(string name)
     {
-        if (string.IsNullOrEmpty(name) || name != Path.GetFileName(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name is "." or "..")
+        if (string.IsNullOrEmpty(name)
+            || name != Path.GetFileName(name)
+            || name.IndexOfAny(['/', '\\']) >= 0
+            || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+            || name is "." or "..")
         {
             throw new EvidenceFormatException($"'{name}' is not a simple file name.");
         }

@@ -133,7 +133,7 @@ internal static partial class Program
     /// get and compares it under <c>calls.trace</c> with the fresh answer retained in DIR for the same program (the reuse
     /// comparison). The one-attempt path (<c>run</c>, <c>batch</c>, <c>compare-set</c>) is unchanged.
     /// </summary>
-    private static int AskCommand(JobStore store, Options options, string artifactsDir)
+    internal static int AskCommand(JobStore store, Options options, string artifactsDir)
     {
         if (options.Get("via") != "broker")
         {
@@ -148,6 +148,8 @@ internal static partial class Program
         {
             q.Validate();
         }
+        // Fail fast before opening a broker connection if any required input fixture cannot be resolved locally.
+        List<(string Sha256, string Path)> requiredInputs = ResolveRequiredInputPaths(store, options, artifactsDir, questions);
         string pipe = options.Get("pipe") ?? BrokerFrames.DefaultPipe;
         string id = options.Get("id") ?? "ask-" + DateTime.UtcNow.ToString("MMddHHmmssfff", CultureInfo.InvariantCulture);
         int seq = int.Parse(options.Get("seq") ?? "1", CultureInfo.InvariantCulture);
@@ -156,12 +158,9 @@ internal static partial class Program
         using BrokerClient client = BrokerClient.Connect(pipe, TimeSpan.FromSeconds(5), "calcdb-oracle ask");
 
         // Fixtures travel by hash: the broker answers complete at once for content it already holds.
-        foreach (string sha in questions.SelectMany(q => q.Inputs).Select(i => i.Sha256).Distinct(StringComparer.Ordinal))
+        foreach ((string sha, string path) in requiredInputs)
         {
-            if (store.FindContent(sha) is { } path)
-            {
-                client.Put(File.ReadAllBytes(path), wait);
-            }
+            client.Put(ReadInputBytes(path, sha), wait);
         }
         var items = new List<SubmitItem>();
         foreach (Question q in questions)
@@ -294,5 +293,52 @@ internal static partial class Program
         }
         Console.WriteLine($"{Corpus.CallTraceComparison.Rule.Key} against fresh: " + string.Join(", ", counts.Select(kv => $"{kv.Value} {kv.Key}")));
         return counts.Where(kv => kv.Key != nameof(Corpus.ComparisonStatus.Matched)).Sum(kv => kv.Value);
+    }
+
+    internal static List<(string Sha256, string Path)> ResolveRequiredInputPaths(
+        JobStore store,
+        Options options,
+        string artifactsDir,
+        IReadOnlyList<Question> questions)
+    {
+        ArtifactStore? fallbackArtifacts = options.Get("repo") is { } explicitRepo
+            ? new ArtifactStore(Path.Combine(Path.GetFullPath(explicitRepo), "evidence", "artifacts"), Path.Combine(store.Root, "cas"))
+            : Directory.Exists(artifactsDir)
+                ? new ArtifactStore(artifactsDir, Path.Combine(store.Root, "cas"))
+                : null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var resolved = new List<(string Sha256, string Path)>();
+        foreach (FixtureInput input in questions.SelectMany(q => q.Inputs))
+        {
+            if (!seen.Add(input.Sha256))
+            {
+                continue;
+            }
+            string? path = store.FindContent(input.Sha256) ?? fallbackArtifacts?.Locate(input.Sha256);
+            if (path is null)
+            {
+                throw new FileNotFoundException(
+                    $"Input '{input.Role}' ('{input.FileName}') content {input.Sha256} was not found in the local store or retained artifacts.");
+            }
+            resolved.Add((input.Sha256, path));
+        }
+        return resolved;
+    }
+
+    internal static byte[] ReadInputBytes(string path, string expectedSha256)
+    {
+        byte[] bytes;
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            using var buffer = new MemoryStream(stream.CanSeek && stream.Length <= int.MaxValue ? (int)stream.Length : 0);
+            stream.CopyTo(buffer);
+            bytes = buffer.ToArray();
+        }
+        string actual = Hashing.Sha256Hex(bytes);
+        if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new IOException($"Input content at '{path}' hashes to {actual}, expected {expectedSha256}.");
+        }
+        return bytes;
     }
 }
