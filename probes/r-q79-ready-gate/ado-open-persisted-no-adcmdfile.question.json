@@ -1,0 +1,100 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q79-ready-gate/ado-open-persisted-no-adcmdfile",
+  "bookRefs": ["R-ADO-1", "ADO-PERSIST"],
+  "description": "Saves an ADO Recordset (ID, L Long, S Text, C Currency, Dt Date, Y YesNo, including Nulls) to work/out.adtg (adPersistADTG=0) and work/out.xml (adPersistXML=1), then reopens both with 1-argument rs.Open(path) without ActiveConnection or adCmdFile=256, reading State, RecordCount, CursorLocation, CursorType, LockType, BOF, EOF, and all field names/types/values. Also tests 1-argument rs.Open on a non-existent path.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-ado-1b-main.accdb",
+      "sha256": "612dea90cd639ee52fd6abacf9033b19957eb30aa50f187b3774d50a74e33ea7",
+      "length": 262144,
+      "provenance": "r-ado-1b.create-main.345be244f8.a1 qk1-345be244f8ea46a4e916e99600097e9e3a742dfd617cb0b8b79fe296f3ac72f8 output:r-ado-1b-main.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": false},
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cds"},
+    {"op": "invoke", "target": "cds", "member": "Value", "kind": "propertyPut", "args": [{"type": "inputPath", "role": "main"}]},
+    {"op": "release", "target": "cds"},
+    {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Mode", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rs"},
+    {"op": "invoke", "target": "rs", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rs", "member": "Open", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ID, L, S, C, Dt, Y FROM T ORDER BY ID"},
+      {"type": "object", "name": "cn"},
+      {"type": "i4", "value": 3},
+      {"type": "i4", "value": 1},
+      {"type": "i4", "value": 1}
+    ]},
+    {"op": "invoke", "target": "rs", "member": "Save", "kind": "method", "args": [{"type": "outputPath", "fileName": "out.adtg"}, {"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "Save", "kind": "method", "args": [{"type": "outputPath", "fileName": "out.xml"}, {"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs"},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "cn"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rs2"},
+    {"op": "invoke", "target": "rs2", "member": "Open", "kind": "method", "args": [{"type": "outputPath", "fileName": "out.adtg"}]},
+    {"op": "invoke", "target": "rs2", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs2", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs2", "member": "CursorLocation", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs2", "member": "CursorType", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs2", "member": "LockType", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs2", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs2", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f2s"},
+      {"op": "forEachItem", "target": "f2s", "bind": "f2", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f2", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f2", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f2", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f2s"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs2"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rs3"},
+    {"op": "invoke", "target": "rs3", "member": "Open", "kind": "method", "args": [{"type": "outputPath", "fileName": "out.xml"}]},
+    {"op": "invoke", "target": "rs3", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs3", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs3", "member": "CursorLocation", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs3", "member": "CursorType", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs3", "member": "LockType", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs3", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs3", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "f3s"},
+      {"op": "forEachItem", "target": "f3s", "bind": "f3", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f3", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f3", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f3", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "f3s"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs3"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rs4"},
+    {"op": "invoke", "target": "rs4", "member": "Open", "kind": "method", "args": [{"type": "outputPath", "fileName": "does-not-exist.adtg"}]},
+    {"op": "invoke", "target": "rs4", "member": "State", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "rs4"},
+
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": false}
+  ]
+}

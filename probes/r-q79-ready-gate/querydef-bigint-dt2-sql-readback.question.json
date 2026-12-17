@@ -1,0 +1,143 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q79-ready-gate/querydef-bigint-dt2-sql-readback",
+  "bookRefs": ["R-CAT-1", "R-SQL-3"],
+  "description": "On ACCDB, creates T(ID LONG PK, B BIGINT, D DATETIME2) with 3 rows (including small BigInt 42 and large BigInt 5000000000), creates QueryDefs QBi (PARAMETERS p BigInt; ...), QBiProj (PARAMETERS p BigInt; SELECT ID, B, p AS pv FROM T ORDER BY ID;), and QDt (PARAMETERS p DateTime2; ...), closes & reopens database, reads back QueryDef.SQL, Parameters(0).Name/Type, tests Parameter.Value assignment & readback (BSTR '5000000000', I4 42 on QBi/QBiProj; BSTR '2026-06-15 12:34:56.1234567', BSTR '2026-06-15', I4 42, and DATE on QDt), and executes via OpenRecordset(4). Keeps full page bytes before open, after CreateQueryDef close, and after execution close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-cat-1-accdb-empty.accdb",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, B BIGINT, D DATETIME2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (ID, B, D) VALUES (1, 5000000000, '2026-06-15 12:34:56.1234567')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (ID, B, D) VALUES (2, 42, '2026-06-15 00:00:00.0000000')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "QBi"},
+      {"type": "bstr", "text": "PARAMETERS p BigInt; SELECT ID, B, p AS pv FROM T WHERE B = p ORDER BY ID;"}
+    ], "bind": "q1"},
+    {"op": "release", "target": "q1"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "QBiProj"},
+      {"type": "bstr", "text": "PARAMETERS p BigInt; SELECT ID, B, p AS pv FROM T ORDER BY ID;"}
+    ], "bind": "q1p"},
+    {"op": "release", "target": "q1p"},
+
+    {"op": "invoke", "target": "db", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "QDt"},
+      {"type": "bstr", "text": "PARAMETERS p DateTime2; SELECT ID, D, p AS pv FROM T WHERE D = p ORDER BY ID;"}
+    ], "bind": "q2"},
+    {"op": "release", "target": "q2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-create-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T"}], "bind": "td"},
+    {"op": "invoke", "target": "td", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tdf"},
+    {"op": "invoke", "target": "tdf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "B"}], "bind": "fb"},
+    {"op": "invoke", "target": "fb", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "tdf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "D"}], "bind": "fd"},
+    {"op": "invoke", "target": "fd", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "fd"}, {"op": "release", "target": "fb"}, {"op": "release", "target": "tdf"}, {"op": "release", "target": "td"}, {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "db2", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds"},
+
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "QBi"}], "bind": "qbi"},
+    {"op": "invoke", "target": "qbi", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qbi", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qbip"},
+    {"op": "invoke", "target": "qbip", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qbip", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "pb0"},
+    {"op": "invoke", "target": "pb0", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pb0", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pb0", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "5000000000"}]},
+    {"op": "invoke", "target": "pb0", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qbi", "member": "OpenRecordset", "kind": "method", "args": [{"type": "i4", "value": 4}], "bind": "rsb1"},
+    {"op": "invoke", "target": "rsb1", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rsb1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsb1"},
+    {"op": "invoke", "target": "pb0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 42}]},
+    {"op": "invoke", "target": "pb0", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qbi", "member": "OpenRecordset", "kind": "method", "args": [{"type": "i4", "value": 4}], "bind": "rsb2"},
+    {"op": "loopUntil", "target": "rsb2", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsb2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsbf"},
+      {"op": "forEachItem", "target": "rsbf", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsbf"},
+      {"op": "invoke", "target": "rsb2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsb2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsb2"},
+    {"op": "release", "target": "pb0"}, {"op": "release", "target": "qbip"}, {"op": "release", "target": "qbi"},
+
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "QBiProj"}], "bind": "qbipr"},
+    {"op": "invoke", "target": "qbipr", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qprp"},
+    {"op": "invoke", "target": "qprp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "ppr0"},
+    {"op": "invoke", "target": "ppr0", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "5000000000"}]},
+    {"op": "invoke", "target": "qbipr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "i4", "value": 4}], "bind": "rspr"},
+    {"op": "loopUntil", "target": "rspr", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rspr", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rsprf"},
+      {"op": "forEachItem", "target": "rsprf", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rsprf"},
+      {"op": "invoke", "target": "rspr", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rspr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rspr"},
+    {"op": "release", "target": "ppr0"}, {"op": "release", "target": "qprp"}, {"op": "release", "target": "qbipr"},
+
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "QDt"}], "bind": "qdt"},
+    {"op": "invoke", "target": "qdt", "member": "SQL", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qdt", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qdtp"},
+    {"op": "invoke", "target": "qdtp", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qdtp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "pd0"},
+    {"op": "invoke", "target": "pd0", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pd0", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pd0", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "2026-06-15 12:34:56.1234567"}]},
+    {"op": "invoke", "target": "pd0", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "2026-06-15"}]},
+    {"op": "invoke", "target": "pd0", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 42}]},
+    {"op": "invoke", "target": "pd0", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "qdt", "member": "OpenRecordset", "kind": "method", "args": [{"type": "i4", "value": 4}], "bind": "rsd"},
+    {"op": "invoke", "target": "rsd", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rsd", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsd"},
+    {"op": "release", "target": "pd0"}, {"op": "release", "target": "qdtp"}, {"op": "release", "target": "qdt"},
+
+    {"op": "release", "target": "qds"},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db2"},
+    {"op": "observeFiles", "label": "after-exec-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "input:main", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
