@@ -24,6 +24,7 @@ internal static class CompareStops
     internal const string FileDiffStop = "(file-diff)";
     internal const string FileDiffNoOracleBytesStop = "(file-diff:no-oracle-bytes)";
     internal const string FileDiffNoOracleBytesPlusOtherStop = "(file-diff:no-oracle-bytes+other)";
+    internal const string FileDiffUnresolvedPlusOtherStop = "(file-diff:unresolved+other)";
     internal const string FileDiffStructuralFaultStop = "(file-diff:structural-fault)";
     internal const string ValidStandaloneStop = CompareSet.ValidStandaloneStop;
     internal const string NoDetail = "(no detail)";
@@ -85,7 +86,7 @@ internal static class CompareStops
 
     internal readonly record struct AttemptMeta(DateTimeOffset PreparedUtc, string? ModuleSha256);
 
-    internal readonly record struct ParsedFirstDifference(string? ProgramPath, string? FieldPath, string Kind);
+    internal readonly record struct ParsedFirstDifference(string? ProgramPath, string? FieldPath, string Kind, string? Participant = null);
 
     /// <summary>Classify every non-matching question of <paramref name="run"/> against the attempts in <paramref name="store"/>.</summary>
     public static Report Analyze(JobStore store, CompareSet.Run run)
@@ -341,7 +342,7 @@ internal static class CompareStops
         }
         if (entry.Status == nameof(ComparisonStatus.Unresolved))
         {
-            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, UnresolvedStop, null);
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, UnresolvedStop, null, ExtractStructuralFaultDetail(entry.First));
         }
         if (entry.IsValidStandalone)
         {
@@ -360,7 +361,11 @@ internal static class CompareStops
             return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, AttemptMissingStop, null);
         }
 
-        string capturePath = Path.Combine(store.AttemptDirectory(attemptId), "capture.json");
+        string captureFile = string.IsNullOrEmpty(parsed.Participant)
+            || string.Equals(parsed.Participant, "a", StringComparison.OrdinalIgnoreCase)
+            ? "capture.json"
+            : $"capture.{parsed.Participant}.json";
+        string capturePath = Path.Combine(store.AttemptDirectory(attemptId), captureFile);
         if (!File.Exists(capturePath))
         {
             return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, AttemptMissingStop, attemptId);
@@ -425,6 +430,12 @@ internal static class CompareStops
                     string? code = ExtractStandaloneCode(firstDifference, "candidate-unresolved-standalone:");
                     return (code ?? FileDiffNoOracleBytesStop, ExtractStructuralFaultDetail(firstDifference));
                 }
+                if (firstDifference.Contains("unresolved-structural:", StringComparison.Ordinal))
+                {
+                    // ClassifyEntry returns UnresolvedStop directly for Status == "Unresolved"; reaching here means
+                    // Status == "Mismatched" (a definite later mismatch also occurred).
+                    return (FileDiffUnresolvedPlusOtherStop, ExtractStructuralFaultDetail(firstDifference));
+                }
                 if (firstDifference.Contains("candidate-structural-fault:", StringComparison.Ordinal)
                     || firstDifference.Contains("structural-fault:", StringComparison.Ordinal))
                 {
@@ -455,22 +466,28 @@ internal static class CompareStops
             string code = rest[..atIdx].Trim();
             return code.Length > 0 ? code : null;
         }
-        int end = rest.IndexOfAny([' ', ';', '"']);
-        string token = end > 0 ? rest[..end].Trim() : rest.Trim();
+        int end = rest.IndexOfAny([' ', ';', '"', '…']);
+        string token = (end > 0 ? rest[..end] : rest).Trim().TrimEnd('…');
         return token.Length > 0 ? token : null;
     }
 
     private static string? ExtractStructuralFaultDetail(string firstDifference)
     {
         const string candidatePrefix = "candidate-structural-fault:";
-        const string unresolvedPrefix = "candidate-unresolved-standalone:";
+        const string unresolvedStandalonePrefix = "candidate-unresolved-standalone:";
+        const string unresolvedPairPrefix = "unresolved-structural:";
         const string pairPrefix = "structural-fault:";
         int idx = firstDifference.IndexOf(candidatePrefix, StringComparison.Ordinal);
         int prefixLen = candidatePrefix.Length;
         if (idx < 0)
         {
-            idx = firstDifference.IndexOf(unresolvedPrefix, StringComparison.Ordinal);
-            prefixLen = unresolvedPrefix.Length;
+            idx = firstDifference.IndexOf(unresolvedStandalonePrefix, StringComparison.Ordinal);
+            prefixLen = unresolvedStandalonePrefix.Length;
+        }
+        if (idx < 0)
+        {
+            idx = firstDifference.IndexOf(unresolvedPairPrefix, StringComparison.Ordinal);
+            prefixLen = unresolvedPairPrefix.Length;
         }
         if (idx < 0)
         {
@@ -482,16 +499,18 @@ internal static class CompareStops
             return null;
         }
         string rest = firstDifference[(idx + prefixLen)..].TrimStart();
+        int actualIdx = rest.IndexOf(" actual ", StringComparison.Ordinal);
+        if (actualIdx >= 0)
+        {
+            rest = rest[..actualIdx];
+        }
         int semi = rest.IndexOf(';');
         if (semi >= 0)
         {
             rest = rest[..semi];
         }
-        else if (rest.EndsWith('"'))
-        {
-            rest = rest[..^1];
-        }
-        return rest.Length > 0 ? rest.Trim() : null;
+        rest = rest.Trim().TrimEnd('"', '…').Trim();
+        return rest.Length > 0 ? rest : null;
     }
 
     /// <summary>
@@ -581,18 +600,24 @@ internal static class CompareStops
         {
             return new ParsedFirstDifference(null, null, kind);
         }
-        if (pathPart.StartsWith("event ", StringComparison.Ordinal))
+        CompareSet.TrySplitParticipantPrefix(pathPart, out string? participant, out string innerPathPart);
+        if (innerPathPart.StartsWith("event ", StringComparison.Ordinal))
         {
-            int open = pathPart.IndexOf('(');
-            int close = open >= 0 ? pathPart.IndexOf(')', open + 1) : -1;
-            string? prog = open >= 0 && close > open ? pathPart[(open + 1)..close] : null;
-            return new ParsedFirstDifference(prog, null, kind);
+            int open = innerPathPart.IndexOf('(');
+            int close = open >= 0 ? innerPathPart.IndexOf(')', open + 1) : -1;
+            string? prog = open >= 0 && close > open ? innerPathPart[(open + 1)..close] : null;
+            if (prog is not null && CompareSet.TrySplitParticipantPrefix(prog, out string? innerParticipant, out string stripped))
+            {
+                participant ??= innerParticipant;
+                prog = stripped;
+            }
+            return new ParsedFirstDifference(prog, null, kind, participant);
         }
 
-        int space = pathPart.IndexOf(' ');
+        int space = innerPathPart.IndexOf(' ');
         return space > 0
-            ? new ParsedFirstDifference(pathPart[..space], pathPart[(space + 1)..], kind)
-            : new ParsedFirstDifference(pathPart, null, kind);
+            ? new ParsedFirstDifference(innerPathPart[..space], innerPathPart[(space + 1)..], kind, participant)
+            : new ParsedFirstDifference(innerPathPart, null, kind, participant);
     }
 
     private static bool IsErrorChannelField(string? fieldPath) => fieldPath is not null
@@ -702,16 +727,36 @@ internal static class CompareStops
             }
             if (startIndex < 0 && tailFloor > 0)
             {
-                // Binary search for the highest index with preparedUtc < cutoff.
+                // Binary search for the highest index with non-null metadata and preparedUtc < cutoff.
+                // When MetaOf(attempts[mid]) is null (pruned/missing attempt.json), probe right inside (mid, hi]
+                // before narrowing hi to mid - 1 so valid newer attempts in (mid, hi] are never discarded.
                 int lo = 0, hi = tailFloor - 1;
                 while (lo <= hi)
                 {
                     int mid = lo + ((hi - lo) / 2);
-                    AttemptMeta? m = MetaOf(attempts[mid]);
-                    if (m is { } mm && mm.PreparedUtc < cutoff)
+                    int probe = mid;
+                    AttemptMeta? m = MetaOf(attempts[probe]);
+                    if (m is null)
                     {
-                        startIndex = mid;
-                        lo = mid + 1;
+                        int right = mid + 1;
+                        while (right <= hi && (m = MetaOf(attempts[right])) is null)
+                        {
+                            right++;
+                        }
+                        if (m is not null)
+                        {
+                            probe = right;
+                        }
+                        else
+                        {
+                            hi = mid - 1;
+                            continue;
+                        }
+                    }
+                    if (m.Value.PreparedUtc < cutoff)
+                    {
+                        startIndex = probe;
+                        lo = probe + 1;
                     }
                     else
                     {

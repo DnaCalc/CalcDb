@@ -881,12 +881,26 @@ internal static partial class Program
             {
                 throw new InvalidOperationException($"Worker process {id} of {attemptId} is still running; it is not settled.");
             }
+            if (participant == "a")
+            {
+                string sessionPath = Path.Combine(dir, "receipts", "session.json");
+                WorkerSession? session = File.Exists(sessionPath) ? EvidenceJson.Read<WorkerSession>(sessionPath) : null;
+                if (session is not null && session.ProcessId != pid)
+                {
+                    DateTimeOffset sessionWrittenUtc = new(File.GetLastWriteTimeUtc(sessionPath), TimeSpan.Zero);
+                    if (isWorkerAlive(session.ProcessId, sessionWrittenUtc))
+                    {
+                        throw new InvalidOperationException($"Pooled worker process {session.ProcessId} of {attemptId} is still running; it is not settled.");
+                    }
+                    pid ??= session.ProcessId;
+                }
+            }
             owners.Add(new OwnerReport
             {
                 Participant = participant,
                 ProcessId = pid,
                 Ownership = "lost: the owning runner exited before sealing",
-                LaunchError = pid is null ? "No started receipt: the worker never admitted the program." : null,
+                LaunchError = receipt is null ? "No started receipt: the worker never admitted the program." : null,
             });
         }
         return (attempt, owners);

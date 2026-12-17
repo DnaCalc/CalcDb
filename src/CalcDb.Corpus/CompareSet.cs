@@ -57,14 +57,14 @@ public static partial class CompareSet
     public sealed record Run(string Name, string Rule, string CandidateModuleSha256, string Source, DateTimeOffset At, IReadOnlyList<Entry> Entries);
 
     /// <summary>The entry of a compared question; <paramref name="oracle"/> names the member the first difference stops at.</summary>
-    public static Entry FromComparison(string folder, ComparisonRecord record, Capture? oracle)
+    public static Entry FromComparison(string folder, ComparisonRecord record, Capture? oracle, IReadOnlyDictionary<string, Capture>? participants = null)
     {
         string stop = record.Status == ComparisonStatus.Mismatched
             && record.Differences.Count > 0
             && !record.DifferencesTruncated
             && record.Differences.All(CallTraceComparison.IsValidStandaloneFileDifference)
             ? ValidStandaloneStop
-            : StopAt(record.FirstDifference, oracle);
+            : StopAt(record.FirstDifference, oracle, participants);
         return new(folder, record.CaseId, record.Status.ToString(), record.Differences.Count, stop, Render(record.FirstDifference));
     }
 
@@ -72,8 +72,39 @@ public static partial class CompareSet
     public static Entry Incomplete(string folder, string caseId, string execution) =>
         new(folder, caseId, CandidateIncomplete, 0, "(incomplete)", "candidate attempt " + execution);
 
-    /// <summary>The oracle event's member at a difference path (<c>"7 $.result"</c>, <c>"event 9 (9[2].0)"</c>), else its kind.</summary>
-    public static string StopAt(Difference? first, Capture? oracle)
+    /// <summary>
+    /// Strip an optional <c>&lt;participant&gt;:</c> prefix (for example <c>"b:7 $.invokeHresult"</c> or
+    /// <c>"b:event 3 (3)"</c>) without misinterpreting Windows drive paths such as <c>"C:\..."</c>.
+    /// </summary>
+    public static bool TrySplitParticipantPrefix(string path, out string? participant, out string innerPath)
+    {
+        participant = null;
+        innerPath = path;
+        int colon = path.IndexOf(':');
+        if (colon <= 0 || colon + 1 >= path.Length)
+        {
+            return false;
+        }
+        char after = path[colon + 1];
+        if (after is '\\' or '/')
+        {
+            return false;
+        }
+        for (int i = 0; i < colon; i++)
+        {
+            char c = path[i];
+            if (!(char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+            {
+                return false;
+            }
+        }
+        participant = path[..colon];
+        innerPath = path[(colon + 1)..];
+        return true;
+    }
+
+    /// <summary>The oracle event's member at a difference path (<c>"7 $.result"</c>, <c>"b:7 $.result"</c>, <c>"event 9 (9[2].0)"</c>, <c>"b:event 3 (3)"</c>), else its kind.</summary>
+    public static string StopAt(Difference? first, Capture? oracle, IReadOnlyDictionary<string, Capture>? participants = null)
     {
         if (first is null)
         {
@@ -83,11 +114,38 @@ public static partial class CompareSet
         {
             return "(provenance)";
         }
-        string path = first.Path;
-        string programPath = path.StartsWith("event ", StringComparison.Ordinal) && path.IndexOf('(') is > 0 and var open
-            ? path[(open + 1)..path.IndexOf(')', open)]
-            : path.Split(' ')[0];
-        CaptureEvent? at = oracle?.Events.FirstOrDefault(e => e is not ModulesEvent && e.ProgramPath == programPath);
+        TrySplitParticipantPrefix(first.Path, out string? participant, out string path);
+        string programPath;
+        if (path.StartsWith("event ", StringComparison.Ordinal)
+            && path.IndexOf('(') is > 0 and var open
+            && path.IndexOf(')', open) is > 0 and var close)
+        {
+            programPath = path[(open + 1)..close];
+            if (TrySplitParticipantPrefix(programPath, out string? innerParticipant, out string stripped))
+            {
+                participant ??= innerParticipant;
+                programPath = stripped;
+            }
+        }
+        else
+        {
+            programPath = path.Split(' ')[0];
+        }
+
+        Capture? targetOracle = oracle;
+        if (participant is not null && !string.Equals(participant, "a", StringComparison.OrdinalIgnoreCase))
+        {
+            if (participants is not null && participants.TryGetValue(participant, out Capture? peerCapture))
+            {
+                targetOracle = peerCapture;
+            }
+            else if (oracle is null || !string.Equals(oracle.Participant, participant, StringComparison.OrdinalIgnoreCase))
+            {
+                targetOracle = null;
+            }
+        }
+
+        CaptureEvent? at = targetOracle?.Events.FirstOrDefault(e => e is not ModulesEvent && e.ProgramPath == programPath);
         return at switch
         {
             InvokeEvent invoke => invoke.Member,
@@ -96,8 +154,85 @@ public static partial class CompareSet
         };
     }
 
-    private static string Render(Difference? d) =>
-        d is null ? "" : Clip($"{d.Path} [{d.Kind}]: expected {d.Expected} actual {d.Actual}", 240);
+    private const int RenderMaxLength = 240;
+
+    internal static string Render(Difference? d)
+    {
+        if (d is null)
+        {
+            return "";
+        }
+        string full = $"{d.Path} [{d.Kind}]: expected {d.Expected} actual {d.Actual}";
+        if (full.Length <= RenderMaxLength)
+        {
+            return full;
+        }
+        string prefix = $"{d.Path} [{d.Kind}]: expected ";
+        const string mid = " actual ";
+        int budget = Math.Max(40, RenderMaxLength - prefix.Length - mid.Length);
+        int half = budget / 2;
+        int expMax;
+        int actMax;
+        if (d.Expected.Length <= half)
+        {
+            expMax = d.Expected.Length;
+            actMax = budget - expMax;
+        }
+        else if (d.Actual.Length <= half)
+        {
+            actMax = d.Actual.Length;
+            expMax = budget - actMax;
+        }
+        else
+        {
+            expMax = half;
+            actMax = budget - expMax;
+        }
+        expMax = Math.Max(expMax, MinimumStructuralMarkerLength(d.Expected));
+        actMax = Math.Max(actMax, MinimumStructuralMarkerLength(d.Actual));
+        return $"{prefix}{Clip(d.Expected, expMax)}{mid}{Clip(d.Actual, actMax)}";
+    }
+
+    private static int MinimumStructuralMarkerLength(string text)
+    {
+        int min = 0;
+        foreach (string marker in (ReadOnlySpan<string>)[
+            "oracle bytes not retained",
+            "candidate-valid-standalone",
+            "candidate-structural-fault:",
+            "candidate-unresolved-standalone:",
+            "structural-fault:",
+            "unresolved-structural:",
+        ])
+        {
+            int idx = text.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0)
+            {
+                continue;
+            }
+            int needed = idx + marker.Length;
+            if (marker.EndsWith(':'))
+            {
+                // Keep the finding code token immediately following the colon (up to " at " or ';' or 64 chars).
+                int after = needed;
+                while (after < text.Length && text[after] == ' ')
+                {
+                    after++;
+                }
+                int codeEnd = after;
+                while (codeEnd < text.Length && codeEnd - after < 64 && text[codeEnd] is not (' ' or ';' or '"'))
+                {
+                    codeEnd++;
+                }
+                needed = Math.Max(needed, codeEnd);
+            }
+            if (needed > min)
+            {
+                min = needed;
+            }
+        }
+        return min;
+    }
 
     private static string Clip(string text, int max) => text.Length <= max ? text : text[..max] + "…";
 

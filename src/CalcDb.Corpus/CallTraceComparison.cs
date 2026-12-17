@@ -80,6 +80,16 @@ public static class CallTraceComparison
         && difference.Actual.Contains("candidate-valid-standalone", StringComparison.Ordinal);
 
     /// <summary>
+    /// True when <paramref name="difference"/> is a <c>calls.structural@2</c> file or handle-read difference produced
+    /// by an <see cref="ComparisonStatus.Unresolved"/> structural comparison (for example unauthenticated encryption
+    /// or an unmodelled sort order/codec).
+    /// </summary>
+    public static bool IsUnresolvedStructuralDifference(Difference difference) =>
+        difference.Kind is "files" or "HandleEvent"
+        && difference.Expected.Contains("unresolved-structural:", StringComparison.Ordinal)
+        && difference.Actual.Contains("unresolved-structural:", StringComparison.Ordinal);
+
+    /// <summary>
     /// Structural trace rule (<c>calls.structural@2</c>; II-15 §14): preserves all call-level API, value, error,
     /// and identity-graph comparisons of <see cref="Rule"/>, while judging database file-image observations
     /// (<see cref="FilesEvent"/> and mid-run <see cref="HandleEvent"/> <c>nativeRead</c>s) by
@@ -259,6 +269,8 @@ public static class CallTraceComparison
                             actualNodes[k],
                             oracleFiles,
                             candidateFiles,
+                            oracle.Environment.AttemptDirectory,
+                            candidate.Environment.AttemptDirectory,
                             reconstructedOracleBySha,
                             reconstructedCandidateBySha,
                             blockFiles,
@@ -287,6 +299,8 @@ public static class CallTraceComparison
                             actualNodes[k],
                             oracleFiles,
                             candidateFiles,
+                            oracle.Environment.AttemptDirectory,
+                            candidate.Environment.AttemptDirectory,
                             reconstructedOracleBySha,
                             reconstructedCandidateBySha,
                             blockFiles,
@@ -299,10 +313,12 @@ public static class CallTraceComparison
                 i = subEnd + 1;
             }
         }
-        bool anyNonValidStandaloneDiff = differences.Any(d => !IsValidStandaloneFileDifference(d));
+        bool IsSoftStructural(Difference d) =>
+            structural && (IsValidStandaloneFileDifference(d) || IsUnresolvedStructuralDifference(d));
+        bool anyDefiniteMismatch = differences.Any(d => !IsSoftStructural(d));
         for (int i = 0; i < Math.Max(expected.Length, actual.Length); i++)
         {
-            if (differences.Count >= maxDifferences && (!structural || anyNonValidStandaloneDiff))
+            if (differences.Count >= maxDifferences && (!structural || anyDefiniteMismatch))
             {
                 truncated = true;
                 break;
@@ -311,7 +327,7 @@ public static class CallTraceComparison
             {
                 CaptureEvent present = i < expected.Length ? expected[i] : actual[i];
                 var countDiff = new Difference($"event {i} ({present.ProgramPath})", i < expected.Length ? Render(expected[i]) : "(none)", i < actual.Length ? Render(actual[i]) : "(none)", "event-count");
-                anyNonValidStandaloneDiff = true;
+                anyDefiniteMismatch = true;
                 if (differences.Count < maxDifferences)
                 {
                     differences.Add(countDiff);
@@ -330,30 +346,30 @@ public static class CallTraceComparison
             if (FirstDifference(expectedNodes[i], actualNodes[i], "$") is { } path)
             {
                 var diff = new Difference($"{expected[i].ProgramPath} {path.Path}", path.Expected, path.Actual, KindOf(expected[i]));
-                bool isValidStandalone = structural && IsValidStandaloneFileDifference(diff);
-                if (!isValidStandalone)
+                bool isSoft = IsSoftStructural(diff);
+                if (!isSoft)
                 {
-                    anyNonValidStandaloneDiff = true;
+                    anyDefiniteMismatch = true;
                 }
-                if (differences.Count < maxDifferences || (structural && isValidStandalone && !anyNonValidStandaloneDiff))
+                if (differences.Count < maxDifferences || (maxDifferences > 0 && isSoft && !anyDefiniteMismatch))
                 {
                     differences.Add(diff);
                 }
                 else
                 {
-                    if (maxDifferences > 0 && !isValidStandalone)
+                    if (maxDifferences > 0 && !isSoft)
                     {
                         differences.Add(diff);
                     }
                     truncated = true;
                     break;
                 }
-                if (structural && isValidStandalone
+                if (isSoft
                     && expectedNodes[i]["files"] is JsonArray ea && actualNodes[i]["files"] is JsonArray aa)
                 {
-                    // Ensure a secondary non-valid-standalone file difference (either on another files[f] entry or on a
+                    // Ensure a secondary non-soft file difference (either on another files[f] entry or on a
                     // non-sha256 field such as attributes/error on the same files[f] entry) is never hidden behind a
-                    // valid-standalone diff.
+                    // valid-standalone or unresolved-structural diff.
                     bool stopExtra = false;
                     for (int f = 0; f < Math.Max(ea.Count, aa.Count) && !stopExtra; f++)
                     {
@@ -371,9 +387,9 @@ public static class CallTraceComparison
                                     if (FirstDifference(eo[key], ao[key], entryPath + "." + key) is { } sibling)
                                     {
                                         var siblingDiff = new Difference($"{expected[i].ProgramPath} {sibling.Path}", sibling.Expected, sibling.Actual, KindOf(expected[i]));
-                                        if (!IsValidStandaloneFileDifference(siblingDiff))
+                                        if (!IsSoftStructural(siblingDiff))
                                         {
-                                            anyNonValidStandaloneDiff = true;
+                                            anyDefiniteMismatch = true;
                                             if (differences.Count < maxDifferences)
                                             {
                                                 differences.Add(siblingDiff);
@@ -397,9 +413,9 @@ public static class CallTraceComparison
                         if (FirstDifference(f < ea.Count ? ea[f] : null, f < aa.Count ? aa[f] : null, entryPath) is { } extra)
                         {
                             var extraDiff = new Difference($"{expected[i].ProgramPath} {extra.Path}", extra.Expected, extra.Actual, KindOf(expected[i]));
-                            if (!IsValidStandaloneFileDifference(extraDiff))
+                            if (!IsSoftStructural(extraDiff))
                             {
-                                anyNonValidStandaloneDiff = true;
+                                anyDefiniteMismatch = true;
                                 if (differences.Count < maxDifferences)
                                 {
                                     differences.Add(extraDiff);
@@ -414,13 +430,28 @@ public static class CallTraceComparison
                                     break;
                                 }
                             }
+                            else if (IsUnresolvedStructuralDifference(extraDiff) && !anyDefiniteMismatch && maxDifferences > 0)
+                            {
+                                differences.Add(extraDiff);
+                            }
                         }
                     }
                 }
             }
         }
-        ComparisonStatus status = differences.Count > 0 ? ComparisonStatus.Mismatched
+        if (!anyDefiniteMismatch && anyUnresolvedStructural && differences.Count > 1 && !IsUnresolvedStructuralDifference(differences[0]))
+        {
+            int unresolvedIdx = differences.FindIndex(IsUnresolvedStructuralDifference);
+            if (unresolvedIdx > 0)
+            {
+                Difference firstUnresolved = differences[unresolvedIdx];
+                differences.RemoveAt(unresolvedIdx);
+                differences.Insert(0, firstUnresolved);
+            }
+        }
+        ComparisonStatus status = anyDefiniteMismatch ? ComparisonStatus.Mismatched
             : anyUnresolvedStructural ? ComparisonStatus.Unresolved
+            : differences.Count > 0 ? ComparisonStatus.Mismatched
             : accepted.Count > 0 ? ComparisonStatus.AcceptedDifference
             : ComparisonStatus.Matched;
         return Result(status, differences, truncated, [.. accepted, .. normalized]);
@@ -536,6 +567,7 @@ public static class CallTraceComparison
         Unresolved,
         Fault,
         CandidateValidStandalone,
+        CandidateUnresolvedStandalone,
     }
 
     private sealed record StructuralBlockVerdict(
@@ -543,7 +575,9 @@ public static class CallTraceComparison
         byte[]? ExpectedBytes,
         byte[]? ActualBytes,
         long? ExpectedLength,
-        bool EmittedFilesEventDiff);
+        bool EmittedFilesEventDiff,
+        int FilesEventIndex = -1,
+        string? FaultSummary = null);
 
     private static bool IsDatabasePath(string relativePath) =>
         relativePath.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
@@ -688,6 +722,8 @@ public static class CallTraceComparison
         JsonNode actual,
         Func<string, byte[]?>? oracleFiles,
         Func<string, byte[]?>? candidateFiles,
+        string? oracleAttemptDirectory,
+        string? candidateAttemptDirectory,
         Dictionary<string, byte[]> reconstructedOracleBySha,
         Dictionary<string, byte[]> reconstructedCandidateBySha,
         Dictionary<string, VerifiedFilePair> blockFiles,
@@ -759,20 +795,22 @@ public static class CallTraceComparison
                 x["sha256"] = $"oracle bytes not retained; {xs}";
                 if (standalone.Faults.FirstOrDefault() is { } ff)
                 {
-                    blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, null, yb, xLength, EmittedFilesEventDiff: true);
-                    y["sha256"] = $"candidate-structural-fault: {ff.Code} at {ff.Path}: {ff.Message}; {ys}";
+                    string summary = $"{ff.Code} at {ff.Path}: {ff.Message}";
+                    blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, null, yb, xLength, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex, FaultSummary: summary);
+                    y["sha256"] = $"candidate-structural-fault: {summary}; {ys}";
                     notes.AddRange(standalone.Findings.Take(8).Select(f => $"{label}: candidate-standalone {f.View}/{f.Code} at {f.Path}: {f.Message}"));
                 }
                 else if (standalone.Findings.Count > 0)
                 {
-                    blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, null, yb, xLength, EmittedFilesEventDiff: true);
                     StructuralFinding uf = standalone.Findings[0];
-                    y["sha256"] = $"candidate-unresolved-standalone: {uf.Code} at {uf.Path}: {uf.Message}; oracle bytes not retained; {ys}";
+                    string summary = $"{uf.Code} at {uf.Path}: {uf.Message}";
+                    blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.CandidateUnresolvedStandalone, null, yb, xLength, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex, FaultSummary: summary);
+                    y["sha256"] = $"candidate-unresolved-standalone: {summary}; oracle bytes not retained; {ys}";
                     notes.AddRange(standalone.Findings.Take(8).Select(f => $"{label}: candidate-standalone [{f.Severity}] {f.View}/{f.Code} at {f.Path}: {f.Message}"));
                 }
                 else
                 {
-                    blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.CandidateValidStandalone, null, yb, xLength, EmittedFilesEventDiff: true);
+                    blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.CandidateValidStandalone, null, yb, xLength, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex);
                     y["sha256"] = $"candidate-valid-standalone; oracle bytes not retained; {ys}";
                     notes.Add(detail is null
                         ? $"{label}: candidate-valid-standalone; oracle bytes not retained"
@@ -804,12 +842,14 @@ public static class CallTraceComparison
             NativeImageVerdict verdict = NativeImageComparison.Compare(
                 xb,
                 yb,
-                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen, Passwords: pairPasswords));
+                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen, Passwords: pairPasswords),
+                oracleAttemptDirectory: oracleAttemptDirectory,
+                candidateAttemptDirectory: candidateAttemptDirectory);
             x.Remove("pageHashes");
             y.Remove("pageHashes");
             if (verdict.Matched)
             {
-                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Matched, xb, yb, xLength, EmittedFilesEventDiff: false);
+                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Matched, xb, yb, xLength, EmittedFilesEventDiff: false, FilesEventIndex: eventIndex);
                 if (xLength != yLength)
                 {
                     x["length"] = EqualStructurally;
@@ -822,26 +862,28 @@ public static class CallTraceComparison
             else if (verdict.Status == ComparisonStatus.Unresolved)
             {
                 anyUnresolved = true;
-                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Unresolved, xb, yb, xLength, EmittedFilesEventDiff: false);
-                if (xLength != yLength)
-                {
-                    x["length"] = "(unresolved structural)";
-                    y["length"] = "(unresolved structural)";
-                }
-                x["sha256"] = "(unresolved structural)";
-                y["sha256"] = "(unresolved structural)";
-                notes.AddRange(verdict.Findings.Select(f => $"{label}: [{f.Severity}] {f.Code} at {f.Path}: {f.Message}"));
-            }
-            else
-            {
-                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, xb, yb, xLength, EmittedFilesEventDiff: true);
+                StructuralFinding? uf = verdict.FirstFinding;
+                string summary = uf is null ? "Unresolved" : $"{uf.Code} at {uf.Path}: {uf.Message}";
+                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Unresolved, xb, yb, xLength, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex, FaultSummary: summary);
                 if (xLength != yLength)
                 {
                     x["length"] = "(structural-compare)";
                     y["length"] = "(structural-compare)";
                 }
+                x["sha256"] = $"unresolved-structural: {summary}; {xs}";
+                y["sha256"] = $"unresolved-structural: {summary}; {ys}";
+                notes.AddRange(verdict.Findings.Select(f => $"{label}: [{f.Severity}] {f.Code} at {f.Path}: {f.Message}"));
+            }
+            else
+            {
                 StructuralFinding? ff = verdict.FirstFinding;
                 string summary = ff is null ? verdict.Status.ToString() : $"{ff.Code} at {ff.Path}: {ff.Message}";
+                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, xb, yb, xLength, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex, FaultSummary: summary);
+                if (xLength != yLength)
+                {
+                    x["length"] = "(structural-compare)";
+                    y["length"] = "(structural-compare)";
+                }
                 x["sha256"] = $"structural-fault: {summary}{(ff?.Expected is not null ? $" ({ff.Expected})" : "")}; {xs}";
                 y["sha256"] = $"structural-fault: {summary}{(ff?.Actual is not null ? $" ({ff.Actual})" : "")}; {ys}";
                 notes.AddRange(verdict.Findings.Take(8).Select(f => $"{label}: {f.View}/{f.Code} at {f.Path}: {f.Message}"));
@@ -876,6 +918,8 @@ public static class CallTraceComparison
         JsonNode actualNode,
         Func<string, byte[]?>? oracleFiles,
         Func<string, byte[]?>? candidateFiles,
+        string? oracleAttemptDirectory,
+        string? candidateAttemptDirectory,
         Dictionary<string, byte[]> reconstructedOracleBySha,
         Dictionary<string, byte[]> reconstructedCandidateBySha,
         Dictionary<string, VerifiedFilePair> blockFiles,
@@ -929,7 +973,23 @@ public static class CallTraceComparison
                 && VerifyHandleReadMatchesImage(ah, blockVerdict.ActualBytes))
             {
                 anyUnresolvedStructural = true;
-                NormalizeHandleReadEqual(xo, yo, eLen != aLen, "(unresolved structural)");
+                if (blockVerdict.EmittedFilesEventDiff && (blockVerdict.FilesEventIndex < 0 || eventIndex > blockVerdict.FilesEventIndex))
+                {
+                    NormalizeHandleReadEqual(xo, yo, eLen != aLen, "(covered by unresolved-structural observation)");
+                }
+                else
+                {
+                    if (eLen != aLen)
+                    {
+                        xo["bytesRead"] = "(structural-compare)";
+                        yo["bytesRead"] = "(structural-compare)";
+                    }
+                    xo.Remove("bytes");
+                    yo.Remove("bytes");
+                    string summary = blockVerdict.FaultSummary ?? "Unresolved";
+                    xo["bytesSha256"] = $"unresolved-structural: {summary}; {eh.BytesSha256 ?? "(eof)"}";
+                    yo["bytesSha256"] = $"unresolved-structural: {summary}; {ah.BytesSha256 ?? "(eof)"}";
+                }
                 return;
             }
             if (blockVerdict.Kind == StructuralBlockKind.CandidateValidStandalone
@@ -957,9 +1017,39 @@ public static class CallTraceComparison
                 }
                 return;
             }
+            if (blockVerdict.Kind == StructuralBlockKind.CandidateUnresolvedStandalone)
+            {
+                if (blockVerdict.FilesEventIndex >= 0 && eventIndex < blockVerdict.FilesEventIndex && blockVerdict.FaultSummary is { } unresolvedSummary)
+                {
+                    if (eLen != aLen)
+                    {
+                        xo["bytesRead"] = "(structural-compare)";
+                        yo["bytesRead"] = "(structural-compare)";
+                    }
+                    xo.Remove("bytes");
+                    yo.Remove("bytes");
+                    xo["bytesSha256"] = $"oracle bytes not retained; {eh.BytesSha256 ?? "(eof)"}";
+                    yo["bytesSha256"] = $"candidate-unresolved-standalone: {unresolvedSummary}; oracle bytes not retained; {ah.BytesSha256 ?? "(eof)"}";
+                }
+                return;
+            }
             if (blockVerdict.Kind == StructuralBlockKind.Fault)
             {
                 // Enclosing FilesEvent already recorded a real structural fault; never normalize away.
+                // When this HandleEvent precedes the FilesEvent in the sub-block, annotate it with the fault summary
+                // so FirstDifference carries the structural-fault marker rather than raw bytesSha256.
+                if (blockVerdict.FilesEventIndex >= 0 && eventIndex < blockVerdict.FilesEventIndex && blockVerdict.FaultSummary is { } faultSummary)
+                {
+                    if (eLen != aLen)
+                    {
+                        xo["bytesRead"] = "(structural-compare)";
+                        yo["bytesRead"] = "(structural-compare)";
+                    }
+                    xo.Remove("bytes");
+                    yo.Remove("bytes");
+                    xo["bytesSha256"] = $"structural-fault: {faultSummary}; {eh.BytesSha256 ?? "(eof)"}";
+                    yo["bytesSha256"] = $"structural-fault: {faultSummary}; {ah.BytesSha256 ?? "(eof)"}";
+                }
                 return;
             }
         }
@@ -986,10 +1076,12 @@ public static class CallTraceComparison
             NativeImageVerdict verdict = NativeImageComparison.Compare(
                 ebFull,
                 abFull,
-                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen, Passwords: passwords));
+                options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: bothOpen, Passwords: passwords),
+                oracleAttemptDirectory: oracleAttemptDirectory,
+                candidateAttemptDirectory: candidateAttemptDirectory);
             if (verdict.Matched)
             {
-                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Matched, ebFull, abFull, ebFull.Length, EmittedFilesEventDiff: false);
+                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Matched, ebFull, abFull, ebFull.Length, EmittedFilesEventDiff: false, FilesEventIndex: eventIndex);
                 NormalizeHandleReadEqual(xo, yo, eLen != aLen, EqualStructurally);
                 notes.Add($"{label}: matched structurally ({string.Join("; ", verdict.Notes)})");
                 return;
@@ -997,12 +1089,24 @@ public static class CallTraceComparison
             if (verdict.Status == ComparisonStatus.Unresolved)
             {
                 anyUnresolvedStructural = true;
-                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Unresolved, ebFull, abFull, ebFull.Length, EmittedFilesEventDiff: false);
-                NormalizeHandleReadEqual(xo, yo, eLen != aLen, "(unresolved structural)");
+                StructuralFinding? uf = verdict.FirstFinding;
+                string summary = uf is null ? "Unresolved" : $"{uf.Code} at {uf.Path}: {uf.Message}";
+                blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Unresolved, ebFull, abFull, ebFull.Length, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex, FaultSummary: summary);
+                if (eLen != aLen)
+                {
+                    xo["bytesRead"] = "(structural-compare)";
+                    yo["bytesRead"] = "(structural-compare)";
+                }
+                xo.Remove("bytes");
+                yo.Remove("bytes");
+                xo["bytesSha256"] = $"unresolved-structural: {summary}; {eh.BytesSha256}";
+                yo["bytesSha256"] = $"unresolved-structural: {summary}; {ah.BytesSha256}";
                 notes.AddRange(verdict.Findings.Select(f => $"{label}: [{f.Severity}] {f.Code} at {f.Path}: {f.Message}"));
                 return;
             }
-            blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, ebFull, abFull, ebFull.Length, EmittedFilesEventDiff: false);
+            StructuralFinding? ff = verdict.FirstFinding;
+            string faultSummary = ff is null ? verdict.Status.ToString() : $"{ff.Code} at {ff.Path}: {ff.Message}";
+            blockStructural[relPath] = new StructuralBlockVerdict(StructuralBlockKind.Fault, ebFull, abFull, ebFull.Length, EmittedFilesEventDiff: true, FilesEventIndex: eventIndex, FaultSummary: faultSummary);
             if (eLen != aLen)
             {
                 xo["bytesRead"] = "(structural-compare)";
@@ -1010,10 +1114,8 @@ public static class CallTraceComparison
             }
             xo.Remove("bytes");
             yo.Remove("bytes");
-            StructuralFinding? ff = verdict.FirstFinding;
-            string summary = ff is null ? verdict.Status.ToString() : $"{ff.Code} at {ff.Path}: {ff.Message}";
-            xo["bytesSha256"] = $"structural-fault: {summary}{(ff?.Expected is not null ? $" ({ff.Expected})" : "")}; {eh.BytesSha256}";
-            yo["bytesSha256"] = $"structural-fault: {summary}{(ff?.Actual is not null ? $" ({ff.Actual})" : "")}; {ah.BytesSha256}";
+            xo["bytesSha256"] = $"structural-fault: {faultSummary}{(ff?.Expected is not null ? $" ({ff.Expected})" : "")}; {eh.BytesSha256}";
+            yo["bytesSha256"] = $"structural-fault: {faultSummary}{(ff?.Actual is not null ? $" ({ff.Actual})" : "")}; {ah.BytesSha256}";
             notes.AddRange(verdict.Findings.Take(8).Select(f => $"{label}: {f.View}/{f.Code} at {f.Path}: {f.Message}"));
             return;
         }
@@ -1340,6 +1442,27 @@ public static class CallTraceComparison
         return false;
     }
 
+    /// <summary>
+    /// Extract candidate database passwords observed in one or two captures (from <c>NewPassword</c> calls,
+    /// connection-string arguments/writebacks/results including <c>PWD</c>, <c>Password</c>,
+    /// <c>Jet OLEDB:Database Password</c>, and <c>Jet OLEDB:New Database Password</c>, with brace- and quote-aware
+    /// key/value parsing). Reused across <see cref="CallTraceComparison"/> and runner verification commands.
+    /// </summary>
+    public static IReadOnlyList<string> ExtractTracePasswords(Capture? primary, Capture? secondary = null)
+    {
+        var list = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        if (primary is not null)
+        {
+            CollectTracePasswords(primary.Events, primary.Events.Count - 1, seen, list);
+        }
+        if (secondary is not null)
+        {
+            CollectTracePasswords(secondary.Events, secondary.Events.Count - 1, seen, list);
+        }
+        return list;
+    }
+
     private static IReadOnlyList<string> ExtractTracePasswords(CaptureEvent[] primaryEvents, CaptureEvent[] secondaryEvents, int upToIndex)
     {
         var list = new List<string>();
@@ -1349,9 +1472,9 @@ public static class CallTraceComparison
         return list;
     }
 
-    private static void CollectTracePasswords(CaptureEvent[] events, int upToIndex, HashSet<string> seen, List<string> list)
+    private static void CollectTracePasswords(IReadOnlyList<CaptureEvent> events, int upToIndex, HashSet<string> seen, List<string> list)
     {
-        int limit = Math.Min(upToIndex, events.Length - 1);
+        int limit = Math.Min(upToIndex, events.Count - 1);
         for (int i = 0; i <= limit; i++)
         {
             if (events[i] is not InvokeEvent inv)
@@ -1362,12 +1485,17 @@ public static class CallTraceComparison
             {
                 continue;
             }
-            if (string.Equals(inv.Member, "NewPassword", StringComparison.OrdinalIgnoreCase)
-                && inv.Args.Count >= 2
-                && inv.Args[1].Text is { Length: > 0 } newPwd
-                && seen.Add(newPwd))
+            if (string.Equals(inv.Member, "NewPassword", StringComparison.OrdinalIgnoreCase))
             {
-                list.Add(newPwd);
+                // NewPassword(oldPassword, newPassword): add newPassword first, then oldPassword (so earlier snapshots in the same attempt also authenticate).
+                if (inv.Args.Count >= 2 && inv.Args[1].Text is { Length: > 0 } newPwd && seen.Add(newPwd))
+                {
+                    list.Add(newPwd);
+                }
+                if (inv.Args.Count >= 1 && inv.Args[0].Text is { Length: > 0 } oldPwd && seen.Add(oldPwd))
+                {
+                    list.Add(oldPwd);
+                }
             }
             foreach (CapturedValue arg in inv.Args)
             {
@@ -1376,39 +1504,151 @@ public static class CallTraceComparison
                     ExtractConnectStringPasswords(text, seen, list);
                 }
             }
+            if (inv.ByRefAfter is { Count: > 0 } writebacks)
+            {
+                foreach (ByRefWriteback wb in writebacks)
+                {
+                    if (wb.After.Text is { Length: > 0 } wbText)
+                    {
+                        ExtractConnectStringPasswords(wbText, seen, list);
+                    }
+                }
+            }
+            if (inv.Result?.Text is { Length: > 0 } resultText)
+            {
+                ExtractConnectStringPasswords(resultText, seen, list);
+            }
         }
     }
 
-    private static void ExtractConnectStringPasswords(string text, HashSet<string> seen, List<string> list)
+    internal static void ExtractConnectStringPasswords(string text, HashSet<string> seen, List<string> list)
     {
         if (!text.Contains('='))
         {
             return;
         }
-        foreach (string part in text.Split(';'))
+        int start = 0;
+        bool seenEquals = false;
+        bool atValueStart = false;
+        char quote = '\0';
+        bool inBraces = false;
+        for (int i = 0; i <= text.Length; i++)
         {
+            if (i < text.Length)
+            {
+                char ch = text[i];
+                if (quote != '\0')
+                {
+                    if (ch == quote)
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == quote)
+                        {
+                            i++;
+                        }
+                        else
+                        {
+                            quote = '\0';
+                        }
+                    }
+                    continue;
+                }
+                if (inBraces)
+                {
+                    if (ch == '}')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '}')
+                        {
+                            i++;
+                        }
+                        else
+                        {
+                            inBraces = false;
+                        }
+                    }
+                    continue;
+                }
+                if (!seenEquals)
+                {
+                    if (ch == '=')
+                    {
+                        seenEquals = true;
+                        atValueStart = true;
+                        continue;
+                    }
+                    if (ch != ';')
+                    {
+                        continue;
+                    }
+                }
+                else if (atValueStart)
+                {
+                    if (char.IsWhiteSpace(ch))
+                    {
+                        continue;
+                    }
+                    atValueStart = false;
+                    if (ch is '\'' or '"')
+                    {
+                        quote = ch;
+                        continue;
+                    }
+                    if (ch == '{')
+                    {
+                        inBraces = true;
+                        continue;
+                    }
+                    if (ch != ';')
+                    {
+                        continue;
+                    }
+                }
+                else if (ch != ';')
+                {
+                    continue;
+                }
+            }
+
+            ReadOnlySpan<char> part = text.AsSpan(start, i - start);
+            start = i + 1;
+            seenEquals = false;
+            atValueStart = false;
+            quote = '\0';
+            inBraces = false;
             int eq = part.IndexOf('=');
             if (eq <= 0)
             {
                 continue;
             }
-            ReadOnlySpan<char> key = part.AsSpan(0, eq).Trim();
+            ReadOnlySpan<char> key = part[..eq].Trim();
             if (key.Equals("pwd", StringComparison.OrdinalIgnoreCase)
                 || key.Equals("password", StringComparison.OrdinalIgnoreCase)
-                || key.Equals("jet oledb:database password", StringComparison.OrdinalIgnoreCase))
+                || key.Equals("jet oledb:database password", StringComparison.OrdinalIgnoreCase)
+                || key.Equals("jet oledb:new database password", StringComparison.OrdinalIgnoreCase))
             {
-                ReadOnlySpan<char> rawVal = part.AsSpan(eq + 1).Trim();
-                if (rawVal.Length >= 2 && ((rawVal[0] == '\'' && rawVal[^1] == '\'') || (rawVal[0] == '"' && rawVal[^1] == '"')))
-                {
-                    rawVal = rawVal[1..^1];
-                }
-                string value = rawVal.ToString();
+                string value = UnwrapConnectValue(part[(eq + 1)..].Trim());
                 if (value.Length > 0 && seen.Add(value))
                 {
                     list.Add(value);
                 }
             }
         }
+    }
+
+    private static string UnwrapConnectValue(ReadOnlySpan<char> rawVal)
+    {
+        if (rawVal.Length >= 2 && rawVal[0] == '\'' && rawVal[^1] == '\'')
+        {
+            return rawVal[1..^1].ToString().Replace("''", "'", StringComparison.Ordinal);
+        }
+        if (rawVal.Length >= 2 && rawVal[0] == '"' && rawVal[^1] == '"')
+        {
+            return rawVal[1..^1].ToString().Replace("\"\"", "\"", StringComparison.Ordinal);
+        }
+        if (rawVal.Length >= 2 && rawVal[0] == '{' && rawVal[^1] == '}')
+        {
+            return rawVal[1..^1].ToString().Replace("}}", "}", StringComparison.Ordinal);
+        }
+        return rawVal.ToString();
     }
 
     /// <summary>
