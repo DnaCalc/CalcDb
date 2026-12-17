@@ -3421,6 +3421,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 return null;
             }
             // Client (3,3,3) immediate optimistic: navigating away flushes immediately.
+            if (TryEnsureClientBufferBoundForWrite(cb, out bool isBindProviderError) is { } immediateBindFail)
+            {
+                providerFailed = isBindProviderError;
+                return immediateBindFail;
+            }
             AdoEvents.WillChangeRecord(_events, AdoEventReason.Update, 1, this);
             BatchRowOutcome outcome = cb.Buffer.FlushImmediateRow(row, CurrentUpdateCriteria, CurrentUpdateResync);
             if (!outcome.Succeeded)
@@ -3837,6 +3842,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Nothing;
         }
 
+        TryRefreshClientBufferBinding(cb);
         if (!cb.Buffer.TryStageFieldPut(newRow, targetOrdinal, valueArg, Decl.Iid, out MappedProviderError? putErr, out Failure? putRefusal))
         {
             cb.Buffer.CancelRow(newRow);
@@ -3890,6 +3896,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 return FailAdo(AdoErrors.NoCurrentRecord);
             }
+            TryRefreshClientBufferBinding(cb);
             if (!cb.Buffer.TryStageFieldPut(targetRow, ordinal, valueArg, Decl.Iid, out MappedProviderError? putErr, out Failure? putRefusal))
             {
                 if (putErr is { } pe)
@@ -3958,6 +3965,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!row.IsPending)
         {
             return CallResult.Nothing;
+        }
+        if (TryEnsureClientBufferBoundForWrite(cb, out _) is { } updBindFail)
+        {
+            return updBindFail;
         }
         AdoEvents.WillChangeRecord(_events, AdoEventReason.Update, 1, this);
         BatchRowOutcome outcome = cb.Buffer.FlushImmediateRow(row, CurrentUpdateCriteria, CurrentUpdateResync);
@@ -4089,6 +4100,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Nothing;
         }
 
+        if (TryEnsureClientBufferBoundForWrite(cb, out _) is { } delBindFail)
+        {
+            return delBindFail;
+        }
         ClientRowState prevState = row.State;
         row.State = ClientRowState.Deleted;
         BatchRowOutcome outcome = cb.Buffer.FlushImmediateRow(row, CurrentUpdateCriteria, CurrentUpdateResync);
@@ -4172,10 +4187,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return NotImplemented("Recordset.UpdateBatch on a non-ACE connection (not recorded)");
         }
-        if (cb.Buffer.IsDisconnected)
+        if (cb.Buffer.NeedsSessionBind(_activeConnection.OpenSession, CurrentUniqueTable))
         {
             // r-ado-1b/persist-reconnect-adtg #41-57, r-ado-1b/persist-reconnect-xml #41-57:
-            // reconnected persisted Recordset binds to the live ACE table (Unique Table override or persisted base table).
+            // reconnected or connection-switched persisted Recordset binds to the live ACE table (Unique Table override or persisted base table).
             if (!cb.Buffer.TryBindToSession(_activeConnection.OpenSession, CurrentUniqueTable, out MappedProviderError? bindErr, out Failure? bindRefusal))
             {
                 if (bindErr is { } pe)
@@ -4471,6 +4486,22 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (_activeConnection is null || !_activeConnection.IsOpen)
             {
                 return FailAdo(AdoErrors.ConnectionCannotBeUsed);
+            }
+            if (_activeConnection.OpenSession is null)
+            {
+                return NotImplemented("Recordset.Resync on a non-ACE connection (not recorded)");
+            }
+            if (cb.Buffer.NeedsSessionBind(_activeConnection.OpenSession, CurrentUniqueTable))
+            {
+                if (!cb.Buffer.TryBindToSession(_activeConnection.OpenSession, CurrentUniqueTable, out MappedProviderError? bindErr, out Failure? bindRefusal))
+                {
+                    if (bindErr is { } pe)
+                    {
+                        ReportProviderError(pe);
+                        return CallResult.Fail(pe.ComFailure);
+                    }
+                    return CallResult.Fail(bindRefusal!);
+                }
             }
 
             SyncClientBatchPosition();
@@ -5965,32 +5996,104 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult GetActiveConnection() => _activeConnection is null ? Results.NullObject : Object(_activeConnection);
 
+    private void TryRefreshClientBufferBinding(ClientBatchRowSource cb)
+    {
+        if (cb.Buffer.IsFabricated)
+        {
+            return;
+        }
+        if (_activeConnection is { IsOpen: true, OpenSession: { } liveSession }
+            && cb.Buffer.NeedsSessionBind(liveSession, CurrentUniqueTable))
+        {
+            if (!cb.Buffer.TryBindToSession(liveSession, CurrentUniqueTable, out _, out _)
+                && cb.Buffer.Session is not null
+                && !ReferenceEquals(cb.Buffer.Session, liveSession))
+            {
+                cb.Buffer.ClearSessionBinding();
+            }
+        }
+    }
+
+    private CallResult? TryEnsureClientBufferBoundForWrite(ClientBatchRowSource cb, out bool isProviderError)
+    {
+        isProviderError = false;
+        if (cb.Buffer.IsFabricated)
+        {
+            return null;
+        }
+        if (_activeConnection is { IsOpen: true, OpenSession: { } liveSession }
+            && cb.Buffer.NeedsSessionBind(liveSession, CurrentUniqueTable))
+        {
+            if (!cb.Buffer.TryBindToSession(liveSession, CurrentUniqueTable, out MappedProviderError? bindErr, out Failure? bindRefusal))
+            {
+                if (bindErr is { } pe)
+                {
+                    isProviderError = true;
+                    ReportProviderError(pe);
+                    return CallResult.Fail(pe.ComFailure);
+                }
+                return CallResult.Fail(bindRefusal!);
+            }
+        }
+        return null;
+    }
+
     private CallResult PutActiveConnectionRef(nint arg)
     {
         NativeVariant deref = arg != 0 ? ByRefValues.Dereference(Args.Cell(arg)) : default;
         if (IsOpen)
         {
-            if (IsClientCursor && AdoArgs.ObjectOf<ConnectionObject>((nint)(&deref)) is { } openCn)
+            if (IsClientCursor)
             {
-                if (ReferenceEquals(openCn, _activeConnection))
+                if (arg == 0 || ((VarType)deref.Vt is VarType.Dispatch or VarType.Unknown && deref.Pointer == 0))
                 {
-                    // r-q2-ado-misc/disconnect-null-binding #57: re-binding an open client Recordset to its active Connection succeeds.
-                    return CallResult.Nothing;
+                    // r-q2-ado-misc/disconnect-null-binding skipped null binding (#36); detaching an open client
+                    // Recordset via Set ActiveConnection = Nothing is unrecorded and refuses honestly by name.
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoDisconnect",
+                        "Disconnecting an open client Recordset via Set ActiveConnection = Nothing is not recorded"));
                 }
-                if (_rows is ClientBatchRowSource { IsPersisted: true })
+                if (AdoArgs.ObjectOf<ConnectionObject>((nint)(&deref)) is { } openCn)
                 {
-                    if (!openCn.TryEnsureConnected(out CallResult? connRes))
+                    if (ReferenceEquals(openCn, _activeConnection))
                     {
-                        return connRes!.Value;
-                    }
-                    if (openCn.IsOpen && openCn.OpenSession is not null)
-                    {
-                        // r-ado-1b/persist-reconnect-adtg #41, r-ado-1b/persist-reconnect-xml #41:
-                        // reconnecting an open persisted client Recordset to an open ACE Connection succeeds.
-                        _activeConnection?.OpenSession?.UnregisterRecordset(this);
-                        SetActiveConnectionInternal(openCn);
-                        openCn.OpenSession.RegisterRecordset(this);
+                        if (_rows is ClientBatchRowSource cbSame
+                            && !cbSame.Buffer.IsFabricated
+                            && openCn.IsOpen
+                            && openCn.OpenSession is { } sameSession
+                            && cbSame.Buffer.NeedsSessionBind(sameSession, CurrentUniqueTable))
+                        {
+                            if (!cbSame.Buffer.TryBindToSession(sameSession, CurrentUniqueTable, out _, out _))
+                            {
+                                cbSame.Buffer.ClearSessionBinding();
+                            }
+                        }
+                        // r-q2-ado-misc/disconnect-null-binding #57: re-binding an open client Recordset to its active Connection succeeds.
                         return CallResult.Nothing;
+                    }
+                    if (_rows is ClientBatchRowSource cb && cb.IsPersisted)
+                    {
+                        if (!openCn.TryEnsureConnected(out CallResult? connRes))
+                        {
+                            return connRes!.Value;
+                        }
+                        if (openCn.IsOpen && openCn.OpenSession is { } newSession)
+                        {
+                            // r-ado-1b/persist-reconnect-adtg #41, r-ado-1b/persist-reconnect-xml #41:
+                            // reconnecting or switching an open persisted client Recordset to an open ACE Connection
+                            // binds/rebinds ClientRowBuffer to the new live session (or clears stale binding if awaiting Unique Table).
+                            _activeConnection?.OpenSession?.UnregisterRecordset(this);
+                            SetActiveConnectionInternal(openCn);
+                            newSession.RegisterRecordset(this);
+                            if (cb.Buffer.NeedsSessionBind(newSession, CurrentUniqueTable))
+                            {
+                                if (!cb.Buffer.TryBindToSession(newSession, CurrentUniqueTable, out _, out _))
+                                {
+                                    cb.Buffer.ClearSessionBinding();
+                                }
+                            }
+                            return CallResult.Nothing;
+                        }
                     }
                 }
             }
@@ -9377,6 +9480,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 AdoEvents.WillChangeRecord(_events, AdoEventReason.FirstChange, 1, this);
             }
             AdoEvents.WillChangeField(_events, field, this);
+            TryRefreshClientBufferBinding(cb);
             if (!cb.Buffer.TryStageFieldPut(targetRow, ordinal, arg, AdoTypes.Field.Iid, out MappedProviderError? putErr, out Failure? putRefusal))
             {
                 if (putErr is { } clientPutErr)

@@ -1193,6 +1193,7 @@ public static unsafe class ComDispatchTypeInfoImporter
         // Inspect parameters, ignoring [lcid] and extracting [retval] if present on a vtable FUNCDESC.
         VarType returnType = ResolveVarType(typeInfo, fd + 48, out _);
         int effectiveCount = 0;
+        int lcidCount = 0;
         for (int p = 0; p < cParams; p++)
         {
             nint elem = paramsPtr + (32 * p);
@@ -1204,34 +1205,49 @@ public static unsafe class ComDispatchTypeInfoImporter
             }
             if ((pflags & ParamFlagFLcid) != 0)
             {
+                lcidCount++;
                 continue;
             }
             effectiveCount++;
         }
 
+        // Some ITypeInfo implementations (and dual-interface GetNames) omit [lcid] from rgszNames while
+        // CreateTypeLib2/MSFT dispinterfaces retain the [lcid] slot in rgszNames; detect from returned name count.
+        int putOmitted = invokeKind is InvokeKind.PropertyPut or InvokeKind.PropertyPutRef ? 1 : 0;
+        bool namesOmitLcid = lcidCount > 0 && names.Length == Math.Max(1, 1 + effectiveCount - putOmitted);
+
         bool isVariadic = cParamsOpt == -1;
         var contracts = new List<ArgumentContract>(effectiveCount);
         var paramNames = new List<string>(effectiveCount);
         int logicalIndex = 0;
+        int nonRetvalIndex = 0;
 
         for (int p = 0; p < cParams; p++)
         {
             nint elem = paramsPtr + (32 * p);
             ushort pflags = *(ushort*)(elem + 24);
-            if ((pflags & (ParamFlagFRetval | ParamFlagFLcid)) != 0)
+            if ((pflags & ParamFlagFRetval) != 0)
             {
                 continue;
             }
+            if ((pflags & ParamFlagFLcid) != 0)
+            {
+                nonRetvalIndex++;
+                continue;
+            }
 
-            string paramName = p + 1 < names.Length && !string.IsNullOrWhiteSpace(names[p + 1])
-                ? names[p + 1]
+            int nameSlot = (namesOmitLcid ? logicalIndex : nonRetvalIndex) + 1;
+            nonRetvalIndex++;
+            string paramName = nameSlot < names.Length && !string.IsNullOrWhiteSpace(names[nameSlot])
+                ? names[nameSlot]
                 : $"arg{logicalIndex}";
 
-            VarType declaredType = ResolveVarType(typeInfo, elem, out bool isPointer);
+            VarType declaredType = ResolveVarType(typeInfo, elem, out int pointerDepth);
             bool isOut = (pflags & ParamFlagFOut) != 0;
-            ArgumentDirection direction = (isPointer || isOut) && declaredType != VarType.Dispatch && declaredType != VarType.Unknown
-                ? ArgumentDirection.ByRef
-                : ArgumentDirection.ByVal;
+            bool isObjectInterface = declaredType is VarType.Dispatch or VarType.Unknown;
+            ArgumentDirection direction = isObjectInterface
+                ? (pointerDepth >= 2 ? ArgumentDirection.ByRef : ArgumentDirection.ByVal)
+                : ((pointerDepth >= 1 || isOut) ? ArgumentDirection.ByRef : ArgumentDirection.ByVal);
 
             bool isOptional = (pflags & ParamFlagFOpt) != 0
                 || (cParamsOpt > 0 && logicalIndex >= effectiveCount - cParamsOpt)
@@ -1331,8 +1347,9 @@ public static unsafe class ComDispatchTypeInfoImporter
 
         return vt switch
         {
-            VarType.Empty => (OptionalDefaultKind.TypedDefault, null),
-            VarType.Null => (OptionalDefaultKind.TypedDefault, DBNull.Value),
+            VarType.Empty => (OptionalDefaultKind.TypedDefault, OptionalDefaultValue.Empty),
+            VarType.Null => (OptionalDefaultKind.TypedDefault, OptionalDefaultValue.Null),
+            VarType.Error => (OptionalDefaultKind.TypedDefault, OptionalDefaultValue.FromError(unchecked((int)defVar->Int64))),
             VarType.I2 => (OptionalDefaultKind.TypedDefault, unchecked((short)defVar->Int64)),
             VarType.I4 => (OptionalDefaultKind.TypedDefault, unchecked((int)defVar->Int64)),
             VarType.UI1 => (OptionalDefaultKind.TypedDefault, unchecked((byte)defVar->Int64)),
@@ -1340,26 +1357,34 @@ public static unsafe class ComDispatchTypeInfoImporter
             VarType.R4 => (OptionalDefaultKind.TypedDefault, *(float*)&defVar->Int64),
             VarType.R8 => (OptionalDefaultKind.TypedDefault, defVar->Double),
             VarType.Bool => (OptionalDefaultKind.TypedDefault, unchecked((short)defVar->Int64) != 0),
-            VarType.Decimal => (OptionalDefaultKind.TypedDefault, OwnedVariant.ReadDecimal(*defVar).ToDecimal()),
-            VarType.Currency => (OptionalDefaultKind.TypedDefault, decimal.FromOACurrency(defVar->Int64)),
-            VarType.Bstr => (OptionalDefaultKind.TypedDefault, defVar->Pointer == 0 ? "" : Marshal.PtrToStringBSTR(defVar->Pointer)),
-            VarType.Date => (OptionalDefaultKind.TypedDefault, DateTime.FromOADate(defVar->Double)),
+            VarType.Decimal => (OptionalDefaultKind.TypedDefault, OptionalDefaultValue.FromDecimal(OwnedVariant.ReadDecimal(*defVar))),
+            VarType.Currency => (OptionalDefaultKind.TypedDefault, OptionalDefaultValue.FromCurrency(defVar->Int64)),
+            VarType.Bstr => (OptionalDefaultKind.TypedDefault, defVar->Pointer == 0
+                ? OptionalDefaultValue.NullBstr
+                : OptionalDefaultValue.FromBstrBytes(Bstrs.Bytes(defVar->Pointer))),
+            VarType.Date => (OptionalDefaultKind.TypedDefault, OptionalDefaultValue.FromDateBits(defVar->Int64)),
             _ => declaredType == VarType.Variant
                 ? (OptionalDefaultKind.MissingMarker, null)
                 : throw new NotSupportedException($"Unsupported COM optional parameter default VarType {vt}."),
         };
     }
 
-    private static VarType ResolveVarType(nint typeInfo, nint typeDesc, out bool isPointer)
+    private static VarType ResolveVarType(nint typeInfo, nint typeDesc, out int pointerDepth)
     {
-        isPointer = false;
+        pointerDepth = 0;
         ushort vt = *(ushort*)(typeDesc + 8);
         nint inner = *(nint*)typeDesc;
 
         if (vt == 26) // VT_PTR
         {
-            isPointer = true;
-            return inner == 0 ? VarType.Variant : ResolveVarType(typeInfo, inner, out _);
+            if (inner == 0)
+            {
+                pointerDepth = 1;
+                return VarType.Variant;
+            }
+            VarType target = ResolveVarType(typeInfo, inner, out int innerDepth);
+            pointerDepth = innerDepth + 1;
+            return target;
         }
         if (vt == 27) // VT_SAFEARRAY
         {
@@ -1368,7 +1393,19 @@ public static unsafe class ComDispatchTypeInfoImporter
         }
         if (vt == 29) // VT_USERDEFINED
         {
-            return ResolveUserDefinedType(typeInfo, (uint)(ulong)inner);
+            return ResolveUserDefinedType(typeInfo, (uint)(ulong)inner, out pointerDepth);
+        }
+        if (vt == (ushort)VarType.Dispatch)
+        {
+            // VT_DISPATCH implicitly represents IDispatch* (single indirection); VT_PTR -> VT_DISPATCH yields pointerDepth == 2 (IDispatch**).
+            pointerDepth = 1;
+            return VarType.Dispatch;
+        }
+        if (vt == (ushort)VarType.Unknown)
+        {
+            // VT_UNKNOWN implicitly represents IUnknown* (single indirection); VT_PTR -> VT_UNKNOWN yields pointerDepth == 2 (IUnknown**).
+            pointerDepth = 1;
+            return VarType.Unknown;
         }
         return vt switch
         {
@@ -1380,8 +1417,9 @@ public static unsafe class ComDispatchTypeInfoImporter
         };
     }
 
-    private static VarType ResolveUserDefinedType(nint typeInfo, uint hRefType)
+    private static VarType ResolveUserDefinedType(nint typeInfo, uint hRefType, out int pointerDepth)
     {
+        pointerDepth = 0;
         nint refTi = 0;
         if (((delegate* unmanaged<nint, uint, nint*, int>)(*(nint**)typeInfo)[14])(typeInfo, hRefType, &refTi) < 0 || refTi == 0)
         {
@@ -1402,7 +1440,7 @@ public static unsafe class ComDispatchTypeInfoImporter
                     TkindEnum => VarType.I4,
                     TkindDispatch or TkindCoclass => VarType.Dispatch,
                     TkindInterface => VarType.Unknown,
-                    TkindAlias => ResolveVarType(refTi, attr + 64, out _), // TYPEATTR.tdescAlias at x64 offset 64
+                    TkindAlias => ResolveVarType(refTi, attr + 64, out pointerDepth), // TYPEATTR.tdescAlias at x64 offset 64
                     _ => VarType.Variant,
                 };
             }

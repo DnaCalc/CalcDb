@@ -6,6 +6,7 @@ using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Values;
@@ -192,6 +193,8 @@ internal readonly record struct BatchRowOutcome(
 internal sealed unsafe class ClientRowBuffer
 {
     private AdoOpenSession? _session;
+    private readonly string _persistedTableName;
+    private readonly int[] _persistedPkSelectedOrdinals;
     private string _tableName;
     private TableDefinition? _table;
     private TableEditContext? _editContext;
@@ -224,6 +227,8 @@ internal sealed unsafe class ClientRowBuffer
         bool isFabricated = false)
     {
         _session = session;
+        _persistedTableName = tableName;
+        _persistedPkSelectedOrdinals = pkSelectedOrdinals;
         _tableName = tableName;
         _table = table;
         _editContext = editContext;
@@ -315,7 +320,8 @@ internal sealed unsafe class ClientRowBuffer
         }
 
         PrivateOverlay? overlay = session.Transactions.OverlayOf(session.Cache);
-        using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, session.PageCount, out TraversalFailure? tf);
+        ulong extent = PageAllocator.ExtentOf(session.Cache, session.PageCount, overlay);
+        using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? tf);
         if (reader is null)
         {
             refusal = Failure.NotImplemented($"Client batch table scan failure for '{tableName}': {tf?.Predicate}");
@@ -487,7 +493,8 @@ internal sealed unsafe class ClientRowBuffer
             }
 
             PrivateOverlay? overlay = session.Transactions.OverlayOf(session.Cache);
-            using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, session.PageCount, out TraversalFailure? tf);
+            ulong extent = PageAllocator.ExtentOf(session.Cache, session.PageCount, overlay);
+            using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? tf);
             if (reader is null)
             {
                 refusal = Failure.NotImplemented($"Client batch RowReader failure for '{tableName}': {tf?.Predicate}");
@@ -627,7 +634,56 @@ internal sealed unsafe class ClientRowBuffer
             isFabricated: true);
 
     /// <summary>
-    /// Bind a disconnected persisted <see cref="ClientRowBuffer"/> to an open ACE session before <c>UpdateBatch</c>
+    /// Whether this buffer requires binding or rebinding to <paramref name="session"/> (for example a disconnected
+    /// persisted snapshot, a switched <c>ActiveConnection</c>, or a changed/cleared <c>Unique Table</c> override).
+    /// </summary>
+    public bool NeedsSessionBind(AdoOpenSession session, string? uniqueTableOverride)
+    {
+        if (_session is null
+            || !ReferenceEquals(_session, session)
+            || _table is null
+            || _editContext is null
+            || _columnMap is null)
+        {
+            return true;
+        }
+        string expectedTable = !string.IsNullOrWhiteSpace(uniqueTableOverride)
+            ? uniqueTableOverride
+            : _persistedTableName;
+        return !string.IsNullOrWhiteSpace(expectedTable)
+            && !string.Equals(_tableName, expectedTable, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void ClearStoredRowIds()
+    {
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            _rows[i].StoredRowId = null;
+        }
+        for (int i = 0; i < _purgedRows.Count; i++)
+        {
+            _purgedRows[i].StoredRowId = null;
+        }
+    }
+
+    /// <summary>
+    /// Detach any previous session binding (preserving original persisted table/key metadata and clearing cached
+    /// physical <see cref="ClientRow.StoredRowId"/> pointers) so switching <c>ActiveConnection</c> or target table
+    /// never leaves <see cref="_session"/> or physical row addresses pointing to a stale connection/table.
+    /// </summary>
+    public void ClearSessionBinding()
+    {
+        _session = null;
+        _table = null;
+        _editContext = null;
+        _columnMap = null;
+        _tableName = _persistedTableName;
+        _pkSelectedOrdinals = _persistedPkSelectedOrdinals;
+        ClearStoredRowIds();
+    }
+
+    /// <summary>
+    /// Bind a disconnected or connection-switched persisted <see cref="ClientRowBuffer"/> to an open ACE session
     /// (r-ado-1b/persist-reconnect-adtg #41-57, r-ado-1b/persist-reconnect-xml #41-57).
     /// </summary>
     public bool TryBindToSession(
@@ -638,9 +694,15 @@ internal sealed unsafe class ClientRowBuffer
     {
         providerError = null;
         refusal = null;
-        string targetTable = !string.IsNullOrWhiteSpace(uniqueTableOverride) ? uniqueTableOverride : _tableName;
+        string targetTable = !string.IsNullOrWhiteSpace(uniqueTableOverride)
+            ? uniqueTableOverride
+            : (!string.IsNullOrWhiteSpace(_persistedTableName) ? _persistedTableName : _tableName);
         if (string.IsNullOrWhiteSpace(targetTable))
         {
+            if (_session is not null && !ReferenceEquals(_session, session))
+            {
+                ClearSessionBinding();
+            }
             refusal = Failure.NotModelled(
                 "NotModelled.AdoPersistReconnectNoTable",
                 "UpdateBatch on a reconnected persisted Recordset without base table metadata or Unique Table is not recorded");
@@ -649,18 +711,30 @@ internal sealed unsafe class ClientRowBuffer
         CatalogEntry? entry = FindLocalTable(session, targetTable);
         if (entry is null)
         {
+            if (_session is not null && !ReferenceEquals(_session, session))
+            {
+                ClearSessionBinding();
+            }
             providerError = AdoSqlErrors.TableOrQueryNotFound(targetTable);
             return false;
         }
         TableDefinition? table = session.Definition(entry, out string? defFail);
         if (table is null)
         {
+            if (_session is not null && !ReferenceEquals(_session, session))
+            {
+                ClearSessionBinding();
+            }
             refusal = Failure.NotImplemented($"Persisted reconnect table definition failure for '{targetTable}': {defFail}");
             return false;
         }
         TableEditContext? editContext = session.EditContext(entry, out string? editFail);
         if (editContext is null)
         {
+            if (_session is not null && !ReferenceEquals(_session, session))
+            {
+                ClearSessionBinding();
+            }
             refusal = Failure.NotImplemented($"Persisted reconnect edit context failure for '{targetTable}': {editFail}");
             return false;
         }
@@ -680,6 +754,10 @@ internal sealed unsafe class ClientRowBuffer
             }
             if (matched is null)
             {
+                if (_session is not null && !ReferenceEquals(_session, session))
+                {
+                    ClearSessionBinding();
+                }
                 refusal = Failure.NotModelled(
                     "NotModelled.AdoPersistReconnectColumnMismatch",
                     $"Persisted column '{lookupName}' was not found in target table '{targetTable}'");
@@ -689,14 +767,17 @@ internal sealed unsafe class ClientRowBuffer
         }
 
         int[] resolvedPk = ResolvePrimaryKeyOrdinals(table, session.Format, columnMap);
+        bool targetChanged = !ReferenceEquals(_session, session)
+            || !string.Equals(_tableName, targetTable, StringComparison.OrdinalIgnoreCase);
         _session = session;
         _tableName = targetTable;
         _table = table;
         _editContext = editContext;
         _columnMap = columnMap;
-        if (resolvedPk.Length > 0)
+        _pkSelectedOrdinals = resolvedPk.Length > 0 ? resolvedPk : _persistedPkSelectedOrdinals;
+        if (targetChanged)
         {
-            _pkSelectedOrdinals = resolvedPk;
+            ClearStoredRowIds();
         }
         return true;
     }
@@ -1014,7 +1095,8 @@ internal sealed unsafe class ClientRowBuffer
 
         _session.Core.RefreshExternallyModifiedPages();
         PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
-        using RowReader? reader = RowReader.Open(new PageSource(_session.Cache, overlay), _session.Format, _table, _session.PageCount, out TraversalFailure? tf);
+        ulong extent = PageAllocator.ExtentOf(_session.Cache, _session.PageCount, overlay);
+        using RowReader? reader = RowReader.Open(new PageSource(_session.Cache, overlay), _session.Format, _table, extent, out TraversalFailure? tf);
         if (reader is null)
         {
             refusal = Failure.NotImplemented($"Client Resync RowReader failure for '{_tableName}': {tf?.Predicate}");
@@ -1257,7 +1339,8 @@ internal sealed unsafe class ClientRowBuffer
         TableEditContext editContext = _editContext!;
         ColumnDescriptor[] columnMap = _columnMap!;
         PrivateOverlay? overlay = session.Transactions.OverlayOf(session.Cache);
-        using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, session.PageCount, out TraversalFailure? tf);
+        ulong extent = PageAllocator.ExtentOf(session.Cache, session.PageCount, overlay);
+        using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? tf);
         if (reader is null)
         {
             return new BatchRowOutcome(row, false, null, Failure.NotImplemented($"Client UpdateBatch RowReader failure for '{_tableName}': {tf?.Predicate}"));
@@ -1350,7 +1433,8 @@ internal sealed unsafe class ClientRowBuffer
         TableDefinition table = _table!;
         TableEditContext editContext = _editContext!;
         PrivateOverlay? overlay = session.Transactions.OverlayOf(session.Cache);
-        using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, session.PageCount, out TraversalFailure? tf);
+        ulong extent = PageAllocator.ExtentOf(session.Cache, session.PageCount, overlay);
+        using RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? tf);
         if (reader is null)
         {
             return new BatchRowOutcome(row, false, null, Failure.NotImplemented($"Client Delete RowReader failure for '{_tableName}': {tf?.Predicate}"));
@@ -2248,6 +2332,7 @@ internal sealed unsafe class ClientRowBuffer
         private RowId? _currentRow = currentRow;
         private RowReader? _reader;
         private PrivateOverlay? _readerOverlay;
+        private ulong _readerExtent;
 
         public TableDefinition Table => table;
 
@@ -2326,21 +2411,25 @@ internal sealed unsafe class ClientRowBuffer
             _reader?.Dispose();
             _reader = null;
             _readerOverlay = null;
+            _readerExtent = 0;
         }
 
         private RowReader? EnsureReader(out string? openDetail)
         {
             openDetail = null;
             PrivateOverlay? live = session.Transactions.OverlayOf(session.Cache);
-            if (!ReferenceEquals(live, _readerOverlay) || _reader is null)
+            ulong liveExtent = PageAllocator.ExtentOf(session.Cache, session.PageCount, live);
+            if (!ReferenceEquals(live, _readerOverlay) || liveExtent != _readerExtent || _reader is null)
             {
                 _reader?.Dispose();
                 _reader = null;
                 _readerOverlay = live;
-                _reader = RowReader.Open(new PageSource(session.Cache, live), session.Format, table, session.PageCount, out TraversalFailure? fail);
+                _readerExtent = liveExtent;
+                _reader = RowReader.Open(new PageSource(session.Cache, live), session.Format, table, liveExtent, out TraversalFailure? fail);
                 if (_reader is null)
                 {
                     _readerOverlay = null;
+                    _readerExtent = 0;
                     openDetail = fail?.ToString() ?? "RowReader.Open returned null";
                 }
             }

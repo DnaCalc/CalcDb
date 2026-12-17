@@ -125,10 +125,14 @@ internal static unsafe class AdoBulk
             {
                 for (int r = 0; r < rowCount; r++)
                 {
-                    if (!rs.TrySeekView(startIndex + r, out Failure? seekFail))
+                    if (!rs.TrySeekView(startIndex + r, out MappedProviderError? seekProvErr, out Failure? seekFail))
                     {
                         OleAut.SafeArrayDestroy(psaDirect);
-                        return CallResult.Fail(seekFail ?? Failure.NotImplemented("Recordset.GetRows seek failure"));
+                        if (seekProvErr is { } seekErr)
+                        {
+                            rs.ReportProviderError(seekErr);
+                        }
+                        return CallResult.Fail(seekFail ?? (seekProvErr is { } pe ? pe.ComFailure : Failure.NotImplemented("Recordset.GetRows seek failure")));
                     }
                     for (int c = 0; c < colCount; c++)
                     {
@@ -162,12 +166,16 @@ internal static unsafe class AdoBulk
         {
             while (fetchedRows < limit)
             {
-                if (!rs.TrySeekView(current, out Failure? seekFail))
+                if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
                 {
-                    if (seekFail is not null)
+                    if (seekProvErr is { } seekErr)
+                    {
+                        rs.ReportProviderError(seekErr);
+                    }
+                    if (seekFail is not null || seekProvErr is not null)
                     {
                         ClearCells(flatCells);
-                        return CallResult.Fail(seekFail);
+                        return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
                     }
                     break;
                 }
@@ -299,11 +307,15 @@ internal static unsafe class AdoBulk
 
         while (count < limit)
         {
-            if (!rs.TrySeekView(current, out Failure? seekFail))
+            if (!rs.TrySeekView(current, out MappedProviderError? seekProvErr, out Failure? seekFail))
             {
-                if (seekFail is not null)
+                if (seekProvErr is { } seekErr)
                 {
-                    return CallResult.Fail(seekFail);
+                    rs.ReportProviderError(seekErr);
+                }
+                if (seekFail is not null || seekProvErr is not null)
+                {
+                    return CallResult.Fail(seekFail ?? seekProvErr!.Value.ComFailure);
                 }
                 break;
             }

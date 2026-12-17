@@ -96,6 +96,136 @@ public enum OptionalDefaultKind : byte
     TypedDefault = 2,
 }
 
+/// <summary>
+/// Lossless COM <see cref="VarType"/> and raw payload for an optional parameter default imported from
+/// <c>ITypeInfo</c> (<c>PARAMDESCEX.varDefaultValue</c>) or constructed explicitly
+/// (W-06/host-extension, II-02 §§3–4, II-10 §24, F-93, T-INT-35/36, BUG-CRB-067):
+/// preserves <c>VT_CY</c> scaled 64-bit units, full 96-bit+scale+sign <see cref="DecimalValue"/>, exact IEEE-754
+/// <c>VT_DATE</c> double bits (without <see cref="DateTime.FromOADate"/>/<see cref="DateTime.ToOADate"/> flipping
+/// negative fractional dates like <c>-0.5</c> or throwing on out-of-range OA dates), raw <c>byte[]</c> for odd-byte /
+/// null / empty <c>VT_BSTR</c> payloads, explicit <c>VT_ERROR</c> SCODEs, and distinct <c>VT_EMPTY</c> vs
+/// <c>VT_NULL</c>.
+/// </summary>
+public sealed class OptionalDefaultValue : IEquatable<OptionalDefaultValue>
+{
+    private readonly byte[]? _bstrBytes;
+
+    private OptionalDefaultValue(
+        VarType varType,
+        long rawInt64 = 0,
+        DecimalValue? decimalValue = null,
+        byte[]? bstrBytes = null,
+        bool isNullBstr = false)
+    {
+        VarType = varType;
+        RawInt64 = rawInt64;
+        DecimalValue = decimalValue;
+        _bstrBytes = bstrBytes;
+        IsNullBstr = isNullBstr;
+    }
+
+    public VarType VarType { get; }
+
+    public long RawInt64 { get; }
+
+    public DecimalValue? DecimalValue { get; }
+
+    public ReadOnlySpan<byte> BstrBytes => _bstrBytes;
+
+    public bool IsNullBstr { get; }
+
+    public static OptionalDefaultValue Empty { get; } = new(VarType.Empty);
+
+    public static OptionalDefaultValue Null { get; } = new(VarType.Null);
+
+    public static OptionalDefaultValue NullBstr { get; } = new(VarType.Bstr, isNullBstr: true);
+
+    public static OptionalDefaultValue FromInt16(short value) => new(VarType.I2, rawInt64: value);
+
+    public static OptionalDefaultValue FromInt32(int value) => new(VarType.I4, rawInt64: value);
+
+    public static OptionalDefaultValue FromByte(byte value) => new(VarType.UI1, rawInt64: value);
+
+    public static OptionalDefaultValue FromInt64(long value) => new(VarType.I8, rawInt64: value);
+
+    public static OptionalDefaultValue FromSingle(float value) => new(VarType.R4, rawInt64: BitConverter.SingleToInt32Bits(value));
+
+    public static OptionalDefaultValue FromDouble(double value) => new(VarType.R8, rawInt64: BitConverter.DoubleToInt64Bits(value));
+
+    public static OptionalDefaultValue FromBoolean(bool value) => new(VarType.Bool, rawInt64: value ? -1 : 0);
+
+    /// <summary>Exact <c>VT_CY</c> default from its scaled 64-bit integer (amount × 10,000).</summary>
+    public static OptionalDefaultValue FromCurrency(long scaledUnits) => new(VarType.Currency, rawInt64: scaledUnits);
+
+    /// <summary>Exact <c>VT_DECIMAL</c> default preserving 96-bit mantissa, scale (0..28), and sign (including -0).</summary>
+    public static OptionalDefaultValue FromDecimal(DecimalValue value) => new(VarType.Decimal, decimalValue: value);
+
+    /// <summary>Exact <c>VT_DATE</c> default from its raw OLE Automation IEEE-754 double value.</summary>
+    public static OptionalDefaultValue FromDate(double oaDate) => new(VarType.Date, rawInt64: BitConverter.DoubleToInt64Bits(oaDate));
+
+    /// <summary>Exact <c>VT_DATE</c> default from its raw 64-bit IEEE-754 bit pattern.</summary>
+    public static OptionalDefaultValue FromDateBits(long bits) => new(VarType.Date, rawInt64: bits);
+
+    /// <summary>Exact allocated <c>VT_BSTR</c> default from raw bytes (preserving odd byte counts, embedded NULs, lone surrogates, and empty allocated BSTR).</summary>
+    public static OptionalDefaultValue FromBstrBytes(ReadOnlySpan<byte> bytes) =>
+        new(VarType.Bstr, bstrBytes: bytes.IsEmpty ? [] : bytes.ToArray(), isNullBstr: false);
+
+    /// <summary>Exact <c>VT_ERROR</c> default preserving its 32-bit SCODE.</summary>
+    public static OptionalDefaultValue FromError(int scode) => new(VarType.Error, rawInt64: scode);
+
+    public OwnedVariant ToOwnedVariant() => VarType switch
+    {
+        VarType.Empty => OwnedVariant.Empty(),
+        VarType.Null => OwnedVariant.Null(),
+        VarType.I2 => OwnedVariant.FromInt16(unchecked((short)RawInt64)),
+        VarType.I4 => OwnedVariant.FromInt32(unchecked((int)RawInt64)),
+        VarType.UI1 => OwnedVariant.FromByte(unchecked((byte)RawInt64)),
+        VarType.I8 => OwnedVariant.FromInt64(RawInt64),
+        VarType.R4 => OwnedVariant.FromSingle(BitConverter.Int32BitsToSingle(unchecked((int)RawInt64))),
+        VarType.R8 => OwnedVariant.FromDouble(BitConverter.Int64BitsToDouble(RawInt64)),
+        VarType.Bool => OwnedVariant.FromBoolean(RawInt64 != 0),
+        VarType.Currency => OwnedVariant.FromCurrency(RawInt64),
+        VarType.Decimal => OwnedVariant.FromDecimal(DecimalValue!.Value),
+        VarType.Date => OwnedVariant.FromDate(BitConverter.Int64BitsToDouble(RawInt64)),
+        VarType.Bstr => IsNullBstr ? OwnedVariant.NullBstr() : OwnedVariant.FromBstrBytes(_bstrBytes ?? []),
+        VarType.Error => OwnedVariant.FromError(unchecked((int)RawInt64)),
+        _ => throw new NotSupportedException($"Unsupported OptionalDefaultValue VarType {VarType}."),
+    };
+
+    public bool Equals(OptionalDefaultValue? other)
+    {
+        if (other is null || VarType != other.VarType || RawInt64 != other.RawInt64 || IsNullBstr != other.IsNullBstr)
+        {
+            return false;
+        }
+        if (DecimalValue != other.DecimalValue)
+        {
+            return false;
+        }
+        if (_bstrBytes is null || other._bstrBytes is null)
+        {
+            return _bstrBytes is null && other._bstrBytes is null;
+        }
+        return _bstrBytes.AsSpan().SequenceEqual(other._bstrBytes);
+    }
+
+    public override bool Equals(object? obj) => Equals(obj as OptionalDefaultValue);
+
+    public override int GetHashCode()
+    {
+        var hc = new HashCode();
+        hc.Add(VarType);
+        hc.Add(RawInt64);
+        hc.Add(DecimalValue);
+        hc.Add(IsNullBstr);
+        if (_bstrBytes is not null)
+        {
+            hc.AddBytes(_bstrBytes);
+        }
+        return hc.ToHashCode();
+    }
+}
+
 /// <summary>Immutable argument contract derived from signature metadata (II-10 §24).</summary>
 public sealed record ArgumentContract(
     string Name,

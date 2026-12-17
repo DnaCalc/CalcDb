@@ -6,6 +6,7 @@ using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Values;
@@ -39,6 +40,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private readonly bool _fromSavedQuery;
     private RowReader? _reader;
     private PrivateOverlay? _readerOverlay;
+    private ulong _readerExtent;
     private int _currentIndex;
     private bool _deletedCurrent;
     private int _deletedAtDepth = -1;
@@ -64,6 +66,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         List<RowId> rowIds,
         RowReader reader,
         PrivateOverlay? readerOverlay,
+        ulong readerExtent,
         TableEditContext? editContext,
         bool lockPessimistic,
         bool fromTable,
@@ -82,6 +85,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         _reader = reader;
         _readerOverlay = readerOverlay;
+        _readerExtent = readerExtent;
         _currentIndex = rowIds.Count > 0 ? 0 : -1;
         _lockPessimistic = lockPessimistic;
         _fromTable = fromTable;
@@ -120,7 +124,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return null;
         }
         PrivateOverlay? overlay = session.Transactions.OverlayOf(session.Cache);
-        RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, session.PageCount, out TraversalFailure? tf);
+        ulong extent = PageAllocator.ExtentOf(session.Cache, session.PageCount, overlay);
+        RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? tf);
         if (reader is null)
         {
             refusal = Failure.NotImplemented($"Keyset table scan failure for '{tableName}': {tf?.Predicate}");
@@ -162,7 +167,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return AdoFieldDescriptor.FromTableColumn(c, complexInfo: info, baseTableName: tableName).WithServerKeysetUpdatable(updatable);
         })];
         ColumnDescriptor[] columnMap = [.. table.Columns];
-        return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);
+        return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, extent, editContext, lockPessimistic, fromTable: true, fromSavedQuery: false);
     }
 
     /// <summary>
@@ -285,7 +290,8 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             }
 
             PrivateOverlay? overlay = session.Transactions.OverlayOf(session.Cache);
-            RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, session.PageCount, out TraversalFailure? tf);
+            ulong extent = PageAllocator.ExtentOf(session.Cache, session.PageCount, overlay);
+            RowReader? reader = RowReader.Open(new PageSource(session.Cache, overlay), session.Format, table, extent, out TraversalFailure? tf);
             if (reader is null)
             {
                 refusal = Failure.NotImplemented($"Keyset RowReader failure for '{tableName}': {tf?.Predicate}");
@@ -304,7 +310,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 }
             }
 
-            return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, editContext, lockPessimistic, fromTable: false, fromSavedQuery: isSavedQuery);
+            return new KeysetRowSource(session, tableName, table, columns, columnMap, rowIds, reader, overlay, extent, editContext, lockPessimistic, fromTable: false, fromSavedQuery: isSavedQuery);
         }
         finally
         {
@@ -1319,21 +1325,25 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _reader?.Dispose();
         _reader = null;
         _readerOverlay = null;
+        _readerExtent = 0;
     }
 
     private RowReader? EnsureLiveReader(out string? openDetail)
     {
         openDetail = null;
         PrivateOverlay? live = _session.Transactions.OverlayOf(_session.Cache);
-        if (!ReferenceEquals(live, _readerOverlay) || _reader is null)
+        ulong liveExtent = PageAllocator.ExtentOf(_session.Cache, _session.PageCount, live);
+        if (!ReferenceEquals(live, _readerOverlay) || liveExtent != _readerExtent || _reader is null)
         {
             _reader?.Dispose();
             _reader = null;
             _readerOverlay = live;
-            _reader = RowReader.Open(new PageSource(_session.Cache, live), _session.Format, _table, _session.PageCount, out TraversalFailure? fail);
+            _readerExtent = liveExtent;
+            _reader = RowReader.Open(new PageSource(_session.Cache, live), _session.Format, _table, liveExtent, out TraversalFailure? fail);
             if (_reader is null)
             {
                 _readerOverlay = null;
+                _readerExtent = 0;
                 openDetail = fail?.ToString() ?? "RowReader.Open returned null";
             }
         }

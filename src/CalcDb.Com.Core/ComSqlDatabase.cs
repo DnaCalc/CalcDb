@@ -536,6 +536,9 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     public bool IsLinkedTargetTable(TableDefinition table) =>
         _linkedTableSessions.ContainsKey(table) || _linkedTableTargets.ContainsKey(table);
 
+    private ulong LocalExtent =>
+        PageAllocator.ExtentOf(host.Cache, host.PageCount, host.Transactions.OverlayOf(host.Cache));
+
     private (PageSource Source, FormatDescriptor Format, ulong PageCount) SourceFor(TableDefinition table)
     {
         if (_linkedTableSessions.TryGetValue(table, out var pooled))
@@ -550,7 +553,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         {
             return (linked.Source, linked.Format, linked.PageCount);
         }
-        return (Source, host.Format, host.PageCount);
+        return (Source, host.Format, LocalExtent);
     }
 
     public RowReader? OpenRows(TableDefinition table, out string? failure)
@@ -596,7 +599,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         return cursor;
     }
 
-    public ulong PageCount => host.PageCount;
+    public ulong PageCount => LocalExtent;
 
     public SchemaWriter? OpenSchemaWriter(out string? failure) => host.OpenSchemaWriter(out failure);
 
@@ -663,13 +666,15 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         if (_linkedTableSessions.TryGetValue(table, out var linked))
         {
             ComDatabaseSession s = linked.Session;
-            return ComplexColumnsCatalog.ReadForTable(s.Cache, s.Format, s.Catalog, s.PageCount, (int)table.FirstPage, out failure, host.Transactions.OverlayOf(s.Cache));
+            PrivateOverlay? linkedOverlay = host.Transactions.OverlayOf(s.Cache);
+            ulong linkedExtent = PageAllocator.ExtentOf(s.Cache, s.PageCount, linkedOverlay);
+            return ComplexColumnsCatalog.ReadForTable(s.Cache, s.Format, s.Catalog, linkedExtent, (int)table.FirstPage, out failure, linkedOverlay);
         }
         return ComplexColumnsCatalog.ReadForTable(
             host.Cache,
             host.Format,
             host.Catalog,
-            host.PageCount,
+            LocalExtent,
             (int)table.FirstPage,
             out failure,
             host.Transactions.OverlayOf(host.Cache));

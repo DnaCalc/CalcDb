@@ -379,9 +379,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             overlay: Transactions.OverlayOf(Cache)) ?? _shared.Core.Catalog
         : _shared.Core.Catalog;
 
-    public ulong PageCount => Transactions.OverlayOf(_shared.Core.Cache) is { } overlay
-        ? PageAllocator.ExtentOf(_shared.Core.Cache, _shared.Core.PageCount, overlay)
-        : _shared.Core.PageCount;
+    public ulong PageCount =>
+        PageAllocator.ExtentOf(_shared.Core.Cache, _shared.Core.PageCount, Transactions.OverlayOf(_shared.Core.Cache));
 
     public bool ReadOnly { get; }
 

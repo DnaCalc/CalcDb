@@ -1652,12 +1652,45 @@ public static unsafe class HostInvocation
             if (contract.DefaultKind == OptionalDefaultKind.TypedDefault)
             {
                 OwnedVariant defVal = MaterializeDefault(contract.DefaultValue, contract.DeclaredType);
+                bool wasCoerced = false;
+                if (contract.DeclaredType != VarType.Variant
+                    && contract.CoercionRule != ArgumentCoercionRule.Variant
+                    && defVal.Type != contract.DeclaredType)
+                {
+                    if (contract.CoercionRule == ArgumentCoercionRule.Exact || defVal.Type == VarType.Null)
+                    {
+                        defVal.Dispose();
+                        failure = MapCoercionFailure(DispETypeMismatch, route, mapping.ExpressionNodeId);
+                        cause = SandboxAdmissionCause.BindingTypeFailure;
+                        return false;
+                    }
+                    OwnedVariant? coercedDef = OwnedVariant.ChangeType(defVal.Pointer, contract.DeclaredType, lcid, out int defHr);
+                    defVal.Dispose();
+                    if (coercedDef is null)
+                    {
+                        failure = MapCoercionFailure(defHr, route, mapping.ExpressionNodeId);
+                        cause = SandboxAdmissionCause.BindingTypeFailure;
+                        return false;
+                    }
+                    defVal = coercedDef;
+                    wasCoerced = true;
+                }
                 CallFrameArgumentKind kind = contract.Direction == ArgumentDirection.ByRef
                     ? CallFrameArgumentKind.ByRefTemporary
-                    : CallFrameArgumentKind.Scalar;
+                    : (contract.DeclaredType == VarType.Variant || contract.CoercionRule == ArgumentCoercionRule.Variant)
+                        ? defVal.Type switch
+                        {
+                            VarType.Empty => CallFrameArgumentKind.ExplicitEmpty,
+                            VarType.Null => CallFrameArgumentKind.ExplicitNull,
+                            VarType.Error => unchecked((int)defVal.Pointer->Int64) == DispEParamNotFound && contract.IsOptional
+                                ? CallFrameArgumentKind.MissingOptional
+                                : CallFrameArgumentKind.ExplicitError,
+                            _ => CallFrameArgumentKind.Scalar,
+                        }
+                        : CallFrameArgumentKind.Scalar;
                 prepared = new CallFrameArgument(
                     logicalIndex, mapping.DispparamsIndex, mapping.ExpressionNodeId, contract.Name,
-                    contract, kind, defVal, null, CaptureBranch.NoForeignCode, wasCoerced: false);
+                    contract, kind, defVal, null, CaptureBranch.NoForeignCode, wasCoerced: wasCoerced);
                 return true;
             }
             prepared = new CallFrameArgument(
@@ -1854,6 +1887,10 @@ public static unsafe class HostInvocation
 
     private static OwnedVariant MaterializeDefault(object? value, VarType declaredType)
     {
+        if (value is OptionalDefaultValue exact)
+        {
+            return exact.ToOwnedVariant();
+        }
         if (value is null)
         {
             return declaredType == VarType.Variant ? OwnedVariant.Empty() : OwnedVariant.Null();
@@ -1864,6 +1901,11 @@ public static unsafe class HostInvocation
         }
         return value switch
         {
+            CurrencyProjection cy => cy.ToOwnedVariant(),
+            OleDateProjection od => od.ToOwnedVariant(),
+            BstrProjection bs => bs.ToOwnedVariant(),
+            DecimalValue dv => OwnedVariant.FromDecimal(dv),
+            ManagedVariantProjection mvp => mvp.ToOwnedVariant(),
             int i4 => OwnedVariant.FromInt32(i4),
             short i2 => OwnedVariant.FromInt16(i2),
             byte ui1 => OwnedVariant.FromByte(ui1),
