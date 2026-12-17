@@ -126,7 +126,7 @@ internal sealed unsafe class OleDbSessionObject : ComObject
             LockerId locker = ComDatabaseSession.NextLocker();
             tx = new TransactionCoordinator(locker)
             {
-                Publisher = db.IsReadOnly ? null : new LockerAttributedPublicationTarget(db.Session, locker),
+                Publisher = db.IsReadOnly ? null : new PoolCoordinatedPublicationTarget(db.FullPath, new LockerAttributedPublicationTarget(db.Session, locker), "OLE DB"),
                 WaitPolicy = LockWaitPolicy.Default,
             };
             var host = new OleDbSqlSessionHost(db, tx, _ => false, () => _sql?.Forget());

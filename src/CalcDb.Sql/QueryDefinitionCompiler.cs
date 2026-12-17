@@ -197,7 +197,7 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING without GROUP BY (undecided in r-q39 / r-cat-1)");
         }
-        if (ValidateParameters(select.Parameters) is { } paramRefusal)
+        if (ValidateParameters(select.Parameters, allowBigIntAndDateTime2: startFlag == 0) is { } paramRefusal)
         {
             return paramRefusal;
         }
@@ -206,15 +206,22 @@ public static class QueryDefinitionCompiler
         bool isBareStar = select.Items is [{ Star: true, StarSource: null }];
         if (isBareStar)
         {
+            bool hasUnrecordedStarParams = select.Parameters.Count > 0
+                && (startFlag != 0
+                    || select.Where is null
+                    || select.Parameters.Count != 1
+                    || select.Parameters[0].DaoType is not (NativeTypes.Long or NativeTypes.Currency)
+                    || select.Parameters[0].FieldType != select.Parameters[0].DaoType
+                    || select.Parameters[0].TextSize is not null);
             if (select.Predicate != SelectPredicate.All
                 || select.Top is not null
                 || select.GroupBy.Count > 0
                 || select.Having is not null
-                || select.Parameters.Count > 0
+                || hasUnrecordedStarParams
                 || select.OrderBy.Count > 0
                 || select.WithOwnerAccess)
             {
-                return Open("NotModelled.QueryDefStarWithClauses", "CreateQueryDef of SELECT * with DISTINCT/TOP/GROUP BY/HAVING/PARAMETERS/ORDER BY/WITH OWNERACCESS OPTION (only SELECT * FROM T [WHERE ...] is recorded in r-q39/select-star-* and r-fix-wire-ado/create-ado5 QEmpty)");
+                return Open("NotModelled.QueryDefStarWithClauses", "CreateQueryDef of SELECT * with DISTINCT/TOP/GROUP BY/HAVING/ORDER BY/WITH OWNERACCESS OPTION or unrecorded PARAMETERS shape (only DAO SELECT * FROM T [WHERE ...] and single Long/Currency PARAMETERS ...; SELECT * FROM T WHERE ... are recorded in r-q39/select-star-*, r-fix-wire-ado/create-ado5, r-fmt-1/create-*-querydef, r-fmt-2-pres-1/create-pres*-accdb, and r-cplx-rebuild/create-rb-rich-*)");
             }
             if (ValidateSingleSource(select, out string? starTable) is { } starSourceRefusal)
             {
@@ -222,7 +229,11 @@ public static class QueryDefinitionCompiler
             }
             // r-q39-querydef-bytes/select-star-accdb/mdb: [0x00, 0xFF, 0x05(Name1=T), 0x03(Flag=1)].
             // r-fix-wire-ado/create-ado5 QEmpty (`SELECT * FROM K WHERE 1=0;`): [0x00, 0xFF, 0x05(Name1=K), 0x08(Expr), 0x03(Flag=1)].
+            // r-cplx-rebuild/create-rb-rich-accdb (pg 55 slots 0..5), create-rb-rich-mdb (pg 32 slots 0..5),
+            // r-fmt-1/create-accdb-querydef (pg 46 slots 6..11), create-mdb-querydef (pg 23 slots 6..11),
+            // r-fmt-2-pres-1/create-pres-accdb: [0x00, 0xFF, 0x02(Parameter)*, 0x05(Name1=T), 0x08(Expr), 0x03(Flag=1)].
             var sb = new RowBuilder(startFlag);
+            EmitParameters(sb, select.Parameters);
             sb.Add(QueryAttributes.Source, name1: starTable);
             if (select.Where is { } starWhere)
             {
@@ -554,7 +565,7 @@ public static class QueryDefinitionCompiler
             {
                 return Open("NotModelled.QueryDefActionParameters", $"CreateQueryDef of {action.Kind} with PARAMETERS (only UPDATE, INSERT VALUES, and DELETE are recorded in r-cat-1b/create-qd, r-ado-1b/create-main, r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-*, and r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl)");
             }
-            if (ValidateParameters(action.Parameters) is { } actionParamRefusal)
+            if (ValidateParameters(action.Parameters, allowBigIntAndDateTime2: startFlag == 0 && action.Kind == ActionKind.InsertValues) is { } actionParamRefusal)
             {
                 return actionParamRefusal;
             }
@@ -834,7 +845,9 @@ public static class QueryDefinitionCompiler
         }
     }
 
-    private static QueryDefinitionCompilation? ValidateParameters(IReadOnlyList<ParameterDeclaration> parameters)
+    private static QueryDefinitionCompilation? ValidateParameters(
+        IReadOnlyList<ParameterDeclaration> parameters,
+        bool allowBigIntAndDateTime2 = false)
     {
         foreach (ParameterDeclaration p in parameters)
         {
@@ -852,7 +865,18 @@ public static class QueryDefinitionCompiler
             {
                 continue;
             }
-            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (field {p.FieldType?.ToString() ?? "null"}, size {p.TextSize?.ToString() ?? "none"}): not recorded in r-q39/r-q75");
+            // r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb & bi-params-ado-cmd-accdb (page 47: QBiSel, QBiRange, QBiIns):
+            // DAO CreateQueryDef PARAMETERS p BigInt (DaoType=19=NativeTypes.BigInt, FieldType=16=dbBigInt) writes Attribute=0x02, Flag=19 (0x0013), LvExtra=Null.
+            // r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb & dt2-params-ado-cmd-accdb (page 47: QDtSel, QDtRange, QDtIns):
+            // DAO CreateQueryDef PARAMETERS p DateTime2 (DaoType=20=NativeTypes.ExtendedDateTime, FieldType=26=dbDateTimeExtended) writes Attribute=0x02, Flag=20 (0x0014), LvExtra=Null.
+            if (allowBigIntAndDateTime2
+                && ((p.DaoType == NativeTypes.BigInt && p.FieldType == 16)
+                    || (p.DaoType == NativeTypes.ExtendedDateTime && p.FieldType == 26))
+                && p.TextSize is null)
+            {
+                continue;
+            }
+            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (field {p.FieldType?.ToString() ?? "null"}, size {p.TextSize?.ToString() ?? "none"}): not recorded in r-q39/r-q47/r-q49/r-q75");
         }
         return null;
     }

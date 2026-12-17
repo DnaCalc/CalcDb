@@ -7,6 +7,7 @@ using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
+using CalcDb.Storage.Windows;
 using CalcDb.Values.Scalar;
 
 namespace CalcDb.Com.Odbc;
@@ -251,7 +252,16 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             return false;
         }
 
-        if (SessionFile.OpenReader(fullPath, out var openResult) is not { } file)
+        if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
+            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive: false, readOnly: isReadOnly, out _, out _, out _, out _))
+        {
+            sqlState = "HY000";
+            nativeError = -1032;
+            message = $"Could not use '{fullPath}'; file already in use.";
+            return false;
+        }
+
+        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out var openResult) is not { } file)
         {
             sqlState = "HY000";
             nativeError = -1032;
@@ -338,7 +348,7 @@ internal sealed class OdbcOpenDatabase : ISqlSessionHost, IDisposable
             LockerId locker = ComDatabaseSession.NextLocker();
             transactions = new TransactionCoordinator(locker)
             {
-                Publisher = isReadOnly ? null : new LockerAttributedPublicationTarget(session, locker),
+                Publisher = isReadOnly ? null : new PoolCoordinatedPublicationTarget(fullPath, new LockerAttributedPublicationTarget(session, locker), "ODBC"),
                 WaitPolicy = LockWaitPolicy.Default,
             };
 

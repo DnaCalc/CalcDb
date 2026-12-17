@@ -4237,6 +4237,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     CallResult cell = SelectFieldObject.ReadValue(this, c);
                     if (cell.Failure is { } failure)
                     {
+                        if (failure.Kind == FailureKind.NotModelled)
+                        {
+                            return cell;
+                        }
                         if (failure.Kind != FailureKind.Dao)
                         {
                             return CallResult.Fail(Failure.NotModelled("NotModelled.GetRowsCell", "GetRows of a cell Field.Value refuses: " + failure.Description));

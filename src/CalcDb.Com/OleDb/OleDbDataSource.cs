@@ -5,6 +5,7 @@ using CalcDb.Com.Host;
 using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Storage;
+using CalcDb.Storage.Windows;
 
 namespace CalcDb.Com.OleDb;
 
@@ -219,7 +220,23 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
             return OleDbHResults.E_FAIL;
         }
 
-        if (SessionFile.OpenReader(fullPath, out _) is not { } file)
+        bool isReadOnly = (_properties.Mode & (OleDbConstants.DB_MODE_READ | OleDbConstants.DB_MODE_WRITE)) == OleDbConstants.DB_MODE_READ;
+        bool isExclusive = (_properties.Mode & OleDbConstants.DB_MODE_SHARE_EXCLUSIVE) == OleDbConstants.DB_MODE_SHARE_EXCLUSIVE;
+
+        if (FileSessionPool.FindCoordinator(fullPath) is { } existingCoord
+            && existingCoord.HasExclusiveConflict(EngineKind.Ado, exclusive: isExclusive, readOnly: isReadOnly, out _, out _, out _, out _))
+        {
+            OleDbErrorPublisher.PublishSingle(OleDbHResults.E_FAIL, OleDbIids.IDBInitialize, $"Could not use '{fullPath}'; file already in use.", clsid: IdentityInfo.Clsid);
+            return OleDbHResults.E_FAIL;
+        }
+
+        Admission admission = (isExclusive, isReadOnly) switch
+        {
+            (true, false) => Admission.Exclusive,
+            (true, true) => Admission.ReaderOnly,
+            (false, _) => Admission.SharedReadOnly,
+        };
+        if (SessionFile.Open(fullPath, admission, out _) is not { } file)
         {
             return OleDbHResults.E_FAIL;
         }
@@ -257,9 +274,6 @@ internal sealed unsafe class OleDbDataSourceObject : ComObject
                 OleDbErrorPublisher.PublishSingle(OleDbHResults.DB_SEC_E_AUTH_FAILED, OleDbIids.IDBInitialize, "Not a valid password.", clsid: IdentityInfo.Clsid);
                 return OleDbHResults.DB_SEC_E_AUTH_FAILED;
             }
-
-            bool isReadOnly = (_properties.Mode & (OleDbConstants.DB_MODE_READ | OleDbConstants.DB_MODE_WRITE)) == OleDbConstants.DB_MODE_READ;
-            bool isExclusive = (_properties.Mode & OleDbConstants.DB_MODE_SHARE_EXCLUSIVE) == OleDbConstants.DB_MODE_SHARE_EXCLUSIVE;
 
             DatabaseHeader header = DatabaseHeader.Decode(headerBytes, format);
             ulong pageCount = file.GetExtent() / (ulong)format.PageSize;
