@@ -240,22 +240,62 @@ public static class ConservativeRepairer
             retainedTables.Add(new DatabaseCompactor.SourceUserTable(at.ObjectRow, finalDef, rows));
         }
 
-        // Filter orphaned Type = 9 SQL CHECK constraints referencing suppressed tables (before building retainedObjects/retainedAces).
-        if (suppressedNames.Count > 0)
+        // Build positive allowlist of retained table names (retained user tables + retained linked tables + retained system tables),
+        // plus sourceTableNames (all table names present in MSysObjects before salvage suppression) to avoid duplicate manifest entries
+        // for links already reported as pre-existing orphans by DamageClassifier.Audit.
+        var sourceTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var retainedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (DatabaseCompactor.SourceUserTable t in retainedTables)
         {
-            foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+            retainedTableNames.Add(t.Object.Name);
+        }
+        foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+        {
+            if (o.Type == d.Catalog.LocalTableType || o.Type is 4 or 6)
             {
-                if (suppressedIds.Contains(o.Id) || o.Type != CheckConstraintCatalog.ObjectType)
+                sourceTableNames.Add(o.Name);
+            }
+            if (suppressedIds.Contains(o.Id))
+            {
+                continue;
+            }
+            if (o.Type is 4 or 6)
+            {
+                retainedTableNames.Add(o.Name);
+            }
+            else if (o.Type == d.Catalog.LocalTableType
+                && (DatabaseCompactor.CoreSystemTableIds.Contains(o.Id)
+                    || (audit.Format == FileFormat.Ace2007
+                        && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(o.Id)
+                        && o.Name.StartsWith("MSysComplex", StringComparison.Ordinal))))
+            {
+                retainedTableNames.Add(o.Name);
+            }
+        }
+
+        // Filter orphaned Type = 9 SQL CHECK constraints against positive retainedTableNames allowlist (never relying on suppressedNames).
+        foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+        {
+            if (suppressedIds.Contains(o.Id) || o.Type != CheckConstraintCatalog.ObjectType)
+            {
+                continue;
+            }
+            string? targetTable = null;
+            if (o.ForeignNameBytes is { Length: > 0 })
+            {
+                TextDecode dec = TextCodec.Decode(o.ForeignNameBytes, allowCompressed: o.ForeignNameAllowCompressed);
+                if (dec.Succeeded && dec.Text is not null)
                 {
-                    continue;
+                    targetTable = dec.Text.TrimEnd('\0');
                 }
-                string? targetTable = o.ForeignNameBytes is { Length: > 0 }
-                    ? DatabaseCompactor.DecodeJetText(o.ForeignNameBytes).TrimEnd('\0')
-                    : null;
-                if (!string.IsNullOrEmpty(targetTable) && suppressedNames.Contains(targetTable))
+            }
+            if (string.IsNullOrEmpty(targetTable) || !retainedTableNames.Contains(targetTable))
+            {
+                suppressedIds.Add(o.Id);
+                suppressedCount++;
+                // Pre-existing orphans (target absent from sourceTableNames) were already logged by DamageClassifier.Audit.
+                if (!string.IsNullOrEmpty(targetTable) && sourceTableNames.Contains(targetTable))
                 {
-                    suppressedIds.Add(o.Id);
-                    suppressedCount++;
                     entries.Add(new SalvageEntry(
                         StartOffset: 2L * d.PageSize,
                         Length: d.PageSize,
@@ -266,34 +306,35 @@ public static class ConservativeRepairer
                         OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                         RecoveryAction: "SuppressOrphanedCheckConstraint",
                         DestinationAssociation: null,
-                        DefectEvidence: $"SQL CHECK constraint '{o.Name}' (id={o.Id}) references suppressed table '{targetTable}'; constraint suppressed."));
+                        DefectEvidence: $"SQL CHECK constraint '{o.Name}' (id={o.Id}) references table '{targetTable}' which was suppressed; constraint suppressed."));
                 }
             }
         }
 
-        // Filter MSysObjects, MSysACEs, MSysQueries, MSysRelationships, and MSysComplexColumns consistently.
+        // Filter MSysObjects, then build positive allowlists for MSysACEs, MSysQueries, MSysRelationships, and MSysComplexColumns.
         List<DatabaseCompactor.SourceObjectRow> retainedObjects =
         [
             .. audit.SourceObjects.Where(o =>
                 !suppressedIds.Contains(o.Id)
                 && !(o.Type == d.Catalog.QueryObjectType && audit.SuppressedQueryIds.Contains(o.Id))),
         ];
+        var retainedObjectIds = new HashSet<int>(retainedObjects.Select(static o => o.Id));
+        var retainedQueryIds = new HashSet<int>(retainedObjects.Where(o => o.Type == d.Catalog.QueryObjectType).Select(static o => o.Id));
+        var retainedLocalTableIds = new HashSet<int>(retainedTables.Select(static t => t.Object.Id));
 
         List<DatabaseCompactor.SourceAceRow> retainedAces =
         [
-            .. audit.SourceAces.Where(a =>
-                !suppressedIds.Contains(a.ObjectId)
-                && !audit.SuppressedQueryIds.Contains(a.ObjectId)),
+            .. audit.SourceAces.Where(a => retainedObjectIds.Contains(a.ObjectId)),
         ];
 
         List<DatabaseCompactor.SourceRawRow> retainedQueries = FilterQueries(
-            audit.QueriesDef!, audit.QueriesRows, suppressedIds, audit.SuppressedQueryIds);
+            audit.QueriesDef!, audit.QueriesRows, retainedQueryIds);
 
         List<DatabaseCompactor.SourceRawRow> retainedRels = FilterRelationships(
-            audit.RelationshipsDef!, audit.RelationshipsRows, suppressedNames, d, entries, ref suppressedCount);
+            audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, sourceTableNames, d, entries, ref suppressedCount);
 
         List<DatabaseCompactor.SourceRawRow> retainedComplexCols = FilterComplexColumns(
-            audit.ComplexColsDef, audit.ComplexColsRows, suppressedIds);
+            audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds);
 
         ushort requestedCp = audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage;
         if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(audit.SortOrder, requestedCp, out ushort targetCp))
@@ -665,11 +706,12 @@ public static class ConservativeRepairer
             objectById.TryAdd(obj.Id, obj);
         }
 
-        var complexPairs = new List<(int ConceptualId, int FlatId, string? ColumnName)>();
+        var complexPairs = new List<(int ConceptualId, int FlatId, int TypeId, string? ColumnName)>();
         if (audit.ComplexColsDef is { } ccDef && audit.ComplexColsRows.Count > 0)
         {
             ColumnDescriptor? colConc = ccDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
             ColumnDescriptor? colFlat = ccDef.Columns.SingleOrDefault(c => c.Name == "FlatTableID");
+            ColumnDescriptor? colType = ccDef.Columns.SingleOrDefault(c => c.Name == "ComplexTypeObjectID");
             ColumnDescriptor? colName = ccDef.Columns.SingleOrDefault(c => c.Name == "ColumnName");
             if (colConc is not null && colFlat is not null)
             {
@@ -677,8 +719,9 @@ public static class ConservativeRepairer
                 {
                     int cId = DatabaseCompactor.ReadInt32(row, colConc);
                     int fId = DatabaseCompactor.ReadInt32(row, colFlat);
+                    int tId = colType is not null ? DatabaseCompactor.ReadInt32(row, colType) : 0;
                     string? colNameVal = colName is not null ? DatabaseCompactor.ReadText(row, colName) : null;
-                    complexPairs.Add((cId, fId, colNameVal));
+                    complexPairs.Add((cId, fId, tId, colNameVal));
                 }
             }
         }
@@ -689,6 +732,14 @@ public static class ConservativeRepairer
             && auditedById.TryGetValue(tableId, out AuditedTable? at)
             && !at.IsSuppressed
             && at.Definition is not null;
+
+        bool IsRetainedComplexType(int typeId) =>
+            typeId == 0
+            || DatabaseCompactor.AccdbComplexSystemTableIds.Contains(typeId)
+            || IsRetainedTable(typeId);
+
+        bool IsDynamicComplexTypeTable(int tableId) =>
+            tableId > 0 && !DatabaseCompactor.AccdbComplexSystemTableIds.Contains(tableId);
 
         bool SuppressTableById(int tableId, string recoveryAction, string defectEvidence, ref int count)
         {
@@ -728,30 +779,49 @@ public static class ConservativeRepairer
         {
             changed = false;
 
-            // 1. Propagate suppression bidirectionally across MSysComplexColumns (ConceptualTableID <-> FlatTableID).
-            foreach ((int cId, int fId, _) in complexPairs)
+            // 1. Propagate suppression atomically across MSysComplexColumns (ConceptualTableID <-> FlatTableID <-> dynamic ComplexTypeObjectID).
+            foreach ((int cId, int fId, int tId, _) in complexPairs)
             {
                 bool concAlive = IsRetainedTable(cId);
                 bool flatAlive = IsRetainedTable(fId);
-                if (!concAlive && flatAlive)
+                bool typeAlive = IsRetainedComplexType(tId);
+                bool allAlive = concAlive && flatAlive && typeAlive;
+                if (allAlive)
+                {
+                    continue;
+                }
+
+                if (flatAlive)
                 {
                     string flatName = auditedById.TryGetValue(fId, out AuditedTable? flatAt) ? flatAt.ObjectRow.Name : $"Table#{fId}";
                     if (SuppressTableById(
                         fId,
                         "SuppressOrphanedComplexFlatTable",
-                        $"Hidden complex backing table '{flatName}' (id={fId}) suppressed atomically because conceptual table id={cId} is suppressed or absent.",
+                        $"Hidden complex backing table '{flatName}' (id={fId}) suppressed atomically because conceptual table id={cId} or complex type table id={tId} is suppressed or absent.",
                         ref suppressedCount))
                     {
                         changed = true;
                     }
                 }
-                else if (concAlive && !flatAlive)
+                if (concAlive)
                 {
                     string concName = auditedById.TryGetValue(cId, out AuditedTable? concAt) ? concAt.ObjectRow.Name : $"Table#{cId}";
                     if (SuppressTableById(
                         cId,
                         "SuppressComplexConceptualTableWithDamagedBacking",
-                        $"Conceptual table '{concName}' (id={cId}) suppressed atomically because its complex backing table id={fId} is suppressed or absent.",
+                        $"Conceptual table '{concName}' (id={cId}) suppressed atomically because its complex backing table id={fId} or complex type table id={tId} is suppressed or absent.",
+                        ref suppressedCount))
+                    {
+                        changed = true;
+                    }
+                }
+                if (IsDynamicComplexTypeTable(tId) && IsRetainedTable(tId))
+                {
+                    string typeName = auditedById.TryGetValue(tId, out AuditedTable? typeAt) ? typeAt.ObjectRow.Name : $"Table#{tId}";
+                    if (SuppressTableById(
+                        tId,
+                        "SuppressOrphanedComplexTypeTable",
+                        $"Dynamic complex type table '{typeName}' (id={tId}) suppressed atomically because conceptual table id={cId} or flat table id={fId} is suppressed or absent.",
                         ref suppressedCount))
                     {
                         changed = true;
@@ -772,21 +842,78 @@ public static class ConservativeRepairer
                     {
                         continue;
                     }
-                    bool hasRetainedBacking = complexPairs.Any(p =>
-                        p.ConceptualId == at.ObjectRow.Id
-                        && IsRetainedTable(p.FlatId)
-                        && (string.IsNullOrEmpty(p.ColumnName) || string.Equals(p.ColumnName, col.Name, StringComparison.OrdinalIgnoreCase)));
+                    bool hasRetainedBacking = audit.ComplexColsDef is not null
+                        && complexPairs.Any(p =>
+                            p.ConceptualId == at.ObjectRow.Id
+                            && IsRetainedTable(p.FlatId)
+                            && IsRetainedComplexType(p.TypeId)
+                            && (string.IsNullOrEmpty(p.ColumnName) || string.Equals(p.ColumnName, col.Name, StringComparison.OrdinalIgnoreCase)));
                     if (!hasRetainedBacking)
                     {
                         if (SuppressTableById(
                             at.ObjectRow.Id,
                             "SuppressComplexConceptualTableWithMissingBacking",
-                            $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) lacks a retained backing flat table in MSysComplexColumns; table suppressed atomically.",
+                            audit.ComplexColsDef is null
+                                ? $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) suppressed because MSysComplexColumns (page 18) could not be recovered."
+                                : $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) lacks a retained backing flat table in MSysComplexColumns; table suppressed atomically.",
                             ref suppressedCount))
                         {
                             changed = true;
                         }
                         break;
+                    }
+                }
+            }
+
+            // 3. Any hidden f_<32hex>_* complex flat table or dynamic MSysComplexTypeVH_* table requires a recovered
+            //    MSysComplexColumns and a retained conceptual+flat pair referencing it.
+            if (audit.Format == FileFormat.Ace2007)
+            {
+                foreach (AuditedTable at in audit.AuditedTables)
+                {
+                    if (!IsRetainedTable(at.ObjectRow.Id))
+                    {
+                        continue;
+                    }
+                    if (CatalogObjectClassifier.IsHiddenComplexFlatTableName(at.ObjectRow.Name))
+                    {
+                        bool hasRetainedConceptual = audit.ComplexColsDef is not null
+                            && complexPairs.Any(p => p.FlatId == at.ObjectRow.Id && IsRetainedTable(p.ConceptualId) && IsRetainedComplexType(p.TypeId));
+                        if (!hasRetainedConceptual)
+                        {
+                            if (SuppressTableById(
+                                at.ObjectRow.Id,
+                                audit.ComplexColsDef is null
+                                    ? "SuppressOrphanedComplexFlatTableWithoutComplexCatalog"
+                                    : "SuppressOrphanedComplexFlatTable",
+                                audit.ComplexColsDef is null
+                                    ? $"Hidden complex flat table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) suppressed because MSysComplexColumns (page 18) could not be recovered."
+                                    : $"Hidden complex flat table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) lacks a retained conceptual table in MSysComplexColumns; suppressed atomically.",
+                                ref suppressedCount))
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    else if (at.ObjectRow.Name.StartsWith("MSysComplexTypeVH_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool hasRetainedPair = audit.ComplexColsDef is not null
+                            && complexPairs.Any(p => p.TypeId == at.ObjectRow.Id && IsRetainedTable(p.ConceptualId) && IsRetainedTable(p.FlatId));
+                        if (!hasRetainedPair)
+                        {
+                            if (SuppressTableById(
+                                at.ObjectRow.Id,
+                                audit.ComplexColsDef is null
+                                    ? "SuppressOrphanedComplexTypeTableWithoutComplexCatalog"
+                                    : "SuppressOrphanedComplexTypeTable",
+                                audit.ComplexColsDef is null
+                                    ? $"Dynamic complex type table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) suppressed because MSysComplexColumns (page 18) could not be recovered."
+                                    : $"Dynamic complex type table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) lacks a retained complex column pair in MSysComplexColumns; suppressed atomically.",
+                                ref suppressedCount))
+                            {
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -796,16 +923,15 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterQueries(
         TableDefinition queriesDef,
         List<DatabaseCompactor.SourceRawRow> queriesRows,
-        HashSet<int> suppressedIds,
-        HashSet<int> suppressedQueryIds)
+        HashSet<int> retainedQueryIds)
     {
         ColumnDescriptor? colObj = queriesDef.Columns.SingleOrDefault(c => c.Name == "ObjectId");
-        if (colObj is null) return queriesRows;
+        if (colObj is null) return [];
         var filtered = new List<DatabaseCompactor.SourceRawRow>(queriesRows.Count);
         foreach (DatabaseCompactor.SourceRawRow r in queriesRows)
         {
             int objId = DatabaseCompactor.ReadInt32(r, colObj);
-            if (suppressedIds.Contains(objId) || suppressedQueryIds.Contains(objId)) continue;
+            if (!retainedQueryIds.Contains(objId)) continue;
             filtered.Add(r);
         }
         return filtered;
@@ -814,37 +940,47 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterRelationships(
         TableDefinition relsDef,
         List<DatabaseCompactor.SourceRawRow> relsRows,
-        HashSet<string> suppressedNames,
+        HashSet<string> retainedTableNames,
+        HashSet<string> sourceTableNames,
         FormatDescriptor d,
         List<SalvageEntry> entries,
         ref int suppressedCount)
     {
-        if (suppressedNames.Count == 0) return relsRows;
+        if (relsRows.Count == 0) return relsRows;
         ColumnDescriptor? colObj = relsDef.Columns.SingleOrDefault(c => c.Name == "szObject");
         ColumnDescriptor? colRef = relsDef.Columns.SingleOrDefault(c => c.Name == "szReferencedObject");
         ColumnDescriptor? colName = relsDef.Columns.SingleOrDefault(c => c.Name == "szRelationship");
-        if (colObj is null || colRef is null) return relsRows;
+        if (colObj is null || colRef is null) return [];
 
         var filtered = new List<DatabaseCompactor.SourceRawRow>(relsRows.Count);
         foreach (DatabaseCompactor.SourceRawRow r in relsRows)
         {
-            string obj = DatabaseCompactor.ReadText(r, colObj) ?? "";
-            string refObj = DatabaseCompactor.ReadText(r, colRef) ?? "";
-            if (suppressedNames.Contains(obj) || suppressedNames.Contains(refObj))
+            bool objOk = DatabaseCompactor.TryReadText(r, colObj, out string? obj, out _);
+            bool refOk = DatabaseCompactor.TryReadText(r, colRef, out string? refObj, out _);
+            if (!objOk || !refOk
+                || string.IsNullOrEmpty(obj) || !retainedTableNames.Contains(obj)
+                || string.IsNullOrEmpty(refObj) || !retainedTableNames.Contains(refObj))
             {
-                string relName = colName is not null ? (DatabaseCompactor.ReadText(r, colName) ?? "<unnamed>") : "<unnamed>";
                 suppressedCount++;
-                entries.Add(new SalvageEntry(
-                    StartOffset: 5L * d.PageSize,
-                    Length: d.PageSize,
-                    PageNumbers: [5u],
-                    NativeObjectId: 5,
-                    ObjectName: relName,
-                    DamageClass: DamageClass.BrokenCatalogLink,
-                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
-                    RecoveryAction: "SuppressBrokenRelationship",
-                    DestinationAssociation: null,
-                    DefectEvidence: $"Relationship '{relName}' ({obj} -> {refObj}) references a suppressed table; relationship suppressed."));
+                // Pre-existing orphaned relationships (endpoint absent from sourceTableNames) were already logged by DamageClassifier.Audit.
+                bool bothExistedInSource = objOk && refOk
+                    && !string.IsNullOrEmpty(obj) && sourceTableNames.Contains(obj)
+                    && !string.IsNullOrEmpty(refObj) && sourceTableNames.Contains(refObj);
+                if (bothExistedInSource)
+                {
+                    string relName = colName is not null ? (DatabaseCompactor.ReadText(r, colName) ?? "<unnamed>") : "<unnamed>";
+                    entries.Add(new SalvageEntry(
+                        StartOffset: 5L * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [5u],
+                        NativeObjectId: 5,
+                        ObjectName: relName,
+                        DamageClass: DamageClass.BrokenCatalogLink,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressBrokenRelationship",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"Relationship '{relName}' ({obj} -> {refObj}) references a suppressed table; relationship suppressed."));
+                }
                 continue;
             }
             filtered.Add(r);
@@ -855,17 +991,23 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterComplexColumns(
         TableDefinition? ccDef,
         List<DatabaseCompactor.SourceRawRow> ccRows,
-        HashSet<int> suppressedIds)
+        HashSet<int> retainedLocalTableIds)
     {
-        if (ccDef is null || ccRows.Count == 0 || suppressedIds.Count == 0) return ccRows;
+        if (ccDef is null || ccRows.Count == 0) return [];
         ColumnDescriptor? colConc = ccDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
         ColumnDescriptor? colFlat = ccDef.Columns.SingleOrDefault(c => c.Name == "FlatTableID");
+        ColumnDescriptor? colType = ccDef.Columns.SingleOrDefault(c => c.Name == "ComplexTypeObjectID");
+        if (colConc is null || colFlat is null) return [];
         var filtered = new List<DatabaseCompactor.SourceRawRow>(ccRows.Count);
         foreach (DatabaseCompactor.SourceRawRow r in ccRows)
         {
-            int cId = colConc is not null ? DatabaseCompactor.ReadInt32(r, colConc) : 0;
-            int fId = colFlat is not null ? DatabaseCompactor.ReadInt32(r, colFlat) : 0;
-            if (suppressedIds.Contains(cId) || suppressedIds.Contains(fId)) continue;
+            int cId = DatabaseCompactor.ReadInt32(r, colConc);
+            int fId = DatabaseCompactor.ReadInt32(r, colFlat);
+            int tId = colType is not null ? DatabaseCompactor.ReadInt32(r, colType) : 0;
+            bool typeRetained = colType is null
+                || DatabaseCompactor.AccdbComplexSystemTableIds.Contains(tId)
+                || retainedLocalTableIds.Contains(tId);
+            if (!retainedLocalTableIds.Contains(cId) || !retainedLocalTableIds.Contains(fId) || !typeRetained) continue;
             filtered.Add(r);
         }
         return filtered;

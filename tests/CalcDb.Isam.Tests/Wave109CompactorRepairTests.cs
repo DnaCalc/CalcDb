@@ -981,7 +981,9 @@ public sealed class Wave109CompactorRepairTests
     [Fact]
     public void NormalizeLinkedConnectPayload_handles_leading_DATABASE_and_preserves_compression()
     {
-        string workDir = Path.Combine(Path.GetTempPath(), "calcdb-w109-workdir");
+        // Keep the expanded Connect string <= 64 bytes (Inline LVAL) so inline compression preservation is tested
+        // on MSysObjects.Connect (ExtendedFlags=0x00, where SingleRow LVALs must stay uncompressed UTF-16LE).
+        string workDir = Path.Combine(Path.GetPathRoot(Path.GetTempPath()) ?? Path.DirectorySeparatorChar.ToString(), "w109");
         string expectedFull = Path.GetFullPath(Path.Combine(workDir, @"sub\back.accdb"));
 
         byte[] baseDb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp), D);
@@ -1051,6 +1053,15 @@ public sealed class Wave109CompactorRepairTests
 
         Assert.Equal($";DATABASE={expectedFull}", connectByName["LnkInfix"].Text);
         Assert.Equal(@"MYDATABASE=sub\back.accdb", connectByName["LnkUnrelated"].Text);
+
+        // CatalogBootstrap.Open (via FieldDecoder.Read + AllowCompressedText) must decode every normalized Connect cleanly.
+        CatalogSnapshot? dstCat = CatalogBootstrap.Open(dstCache, D, dstMem.PageCount, out CatalogFailure? catFail, readProperties: false);
+        Assert.Null(catFail);
+        Assert.NotNull(dstCat);
+        Assert.Equal($"DATABASE={expectedFull};PWD=secret", dstCat!.Entries.Single(e => e.Name == "LnkLeading").Connect);
+        Assert.Equal($"DATABASE={expectedFull}", dstCat.Entries.Single(e => e.Name == "LnkCompressed").Connect);
+        Assert.Equal($";DATABASE={expectedFull}", dstCat.Entries.Single(e => e.Name == "LnkInfix").Connect);
+        Assert.Equal(@"MYDATABASE=sub\back.accdb", dstCat.Entries.Single(e => e.Name == "LnkUnrelated").Connect);
     }
 
     // -------------------------------------------------------------------------

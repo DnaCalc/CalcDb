@@ -1009,6 +1009,10 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         {
             return CursorFailure.OutOfRange;
         }
+        if (!float.IsFinite(percent))
+        {
+            return CursorFailure.OutOfRange;
+        }
         TableOccurrence? landing;
         if (_index is { } index)
         {
@@ -1019,7 +1023,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             if (leafCount > 1)
             {
                 double t = percent * (double)leafCount / 100.0;
-                if (float.IsNaN(percent) || t < 0 || t > leafCount)
+                if (t < 0 || t > leafCount)
                 {
                     return CursorFailure.OutOfRange;
                 }
@@ -1030,7 +1034,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             {
                 long count = RecordCount;
                 double target = Math.Truncate(percent * (double)count / 100.0);
-                if (float.IsNaN(percent) || target < 0 || target > count)
+                if (target < 0 || target > count)
                 {
                     return CursorFailure.OutOfRange;
                 }
@@ -1264,6 +1268,11 @@ internal static class StoragePercentLanding
     public static RowId? Approximate(ScanNavigator scan, float percent, out CursorFailure? refusal)
     {
         refusal = null;
+        if (!float.IsFinite(percent))
+        {
+            refusal = CursorFailure.OutOfRange;
+            return null;
+        }
         int pages = scan.PageCount;
         int? firstNonEmptyLive = null;
         int? minNonEmptyLive = null;
@@ -2416,6 +2425,10 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         if (_position.Current is null)
         {
             return CursorFailure.NoCurrentRecord;
+        }
+        if (!float.IsFinite(percent))
+        {
+            return CursorFailure.OutOfRange;
         }
         long count = _family.Store.ObservedCount;
         double target = Math.Truncate(percent * (double)count / 100.0);

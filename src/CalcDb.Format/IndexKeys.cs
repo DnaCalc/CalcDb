@@ -202,12 +202,16 @@ public static class IndexKeys
             written = 1;
             return true;
         }
-        if (value.Kind != KeyValueKind.Text)
+        if (value.Kind != KeyValueKind.Text || key.Length < 1)
         {
             return false;
         }
         ReadOnlySpan<char> units = TextKeys.KeyUnits(value.Text.Span, extent);
         int needed = 1 + TextKeys.MaxPayloadBytes(sort, units.Length);
+        if (needed <= 0)
+        {
+            return false;
+        }
         if (key.Length >= needed)
         {
             key[0] = ascending ? (byte)0x7F : (byte)0x80;
@@ -284,19 +288,19 @@ public static class IndexKeys
                 width = 8;
                 break;
             case NativeTypes.Single when value.Kind == KeyValueKind.FloatBits:
-            {
-                uint bits = (uint)value.Bits;
-                BinaryPrimitives.WriteUInt32BigEndian(payload, (bits & 0x8000_0000u) != 0 ? ~bits : bits ^ 0x8000_0000u);
-                width = 4;
-                break;
-            }
+                {
+                    uint bits = (uint)value.Bits;
+                    BinaryPrimitives.WriteUInt32BigEndian(payload, (bits & 0x8000_0000u) != 0 ? ~bits : bits ^ 0x8000_0000u);
+                    width = 4;
+                    break;
+                }
             case NativeTypes.Double or NativeTypes.DateTime when value.Kind == KeyValueKind.FloatBits:
-            {
-                ulong bits = value.Bits;
-                BinaryPrimitives.WriteUInt64BigEndian(payload, (bits & 0x8000_0000_0000_0000ul) != 0 ? ~bits : bits ^ 0x8000_0000_0000_0000ul);
-                width = 8;
-                break;
-            }
+                {
+                    ulong bits = value.Bits;
+                    BinaryPrimitives.WriteUInt64BigEndian(payload, (bits & 0x8000_0000_0000_0000ul) != 0 ? ~bits : bits ^ 0x8000_0000_0000_0000ul);
+                    width = 8;
+                    break;
+                }
             case NativeTypes.Boolean when value.Kind == KeyValueKind.Boolean:
                 payload[0] = value.Boolean ? (byte)0x00 : (byte)0xFF;
                 width = 1;

@@ -544,11 +544,19 @@ public sealed class ConservativeRepairTests
         Assert.Equal(RepairStatus.SalvagedWithManifest, result.Manifest.Status);
         Assert.False(result.Manifest.IsLossless);
 
-        SalvageEntry orphanEntry = Assert.Single(result.Manifest.Entries, e => e.DamageClass == DamageClass.BrokenCatalogLink);
-        Assert.Equal(SalvageOutcomeKind.Uncertain, orphanEntry.OutcomeKind);
+        SalvageEntry orphanEntry = Assert.Single(
+            result.Manifest.Entries,
+            e => e.DamageClass == DamageClass.BrokenCatalogLink && e.OutcomeKind == SalvageOutcomeKind.Uncertain);
         Assert.Null(orphanEntry.ObjectName); // Never invents object name!
         Assert.Contains(orphanTdefPage, orphanEntry.PageNumbers);
         Assert.Contains($"candidate-orphan-tdef-page:{orphanTdefPage}", orphanEntry.DestinationAssociation);
+
+        // BUG-CRB-069: cross-table catalog audit also catches Other's now-dangling MSysACEs entry.
+        SalvageEntry orphanAceEntry = Assert.Single(
+            result.Manifest.Entries,
+            e => e.DamageClass == DamageClass.BrokenCatalogLink && e.RecoveryAction == "ReportOrphanedAceCatalogLink");
+        Assert.Equal(SalvageOutcomeKind.EvidencedLoss, orphanAceEntry.OutcomeKind);
+        Assert.Equal((int)orphanTdefPage, orphanAceEntry.NativeObjectId);
 
         Assert.NotNull(result.DestinationImage);
         InspectionReport inspect = Inspector.Inspect(result.DestinationImage!, D);
@@ -1256,7 +1264,7 @@ public sealed class ConservativeRepairTests
         session.Close();
 
         (TableDefinition pDef, TableEditContext pCtx, _) = session.OpenTable("Parents");
-        using (var pCur = TableCursor.Open(new PageSource(session.Cache), D, pDef, session.Pages, 1, out _)! )
+        using (var pCur = TableCursor.Open(new PageSource(session.Cache), D, pDef, session.Pages, 1, out _)!)
         using (var pFrame = new EditFrame(pCtx, pCur, session.Workspace))
         {
             Assert.True(pFrame.AddNew().Succeeded);
@@ -1266,7 +1274,7 @@ public sealed class ConservativeRepairTests
         session.Close();
 
         (TableDefinition cDef, TableEditContext cCtx, _) = session.OpenTable("Children");
-        using (var cCur = TableCursor.Open(new PageSource(session.Cache), D, cDef, session.Pages, 1, out _)! )
+        using (var cCur = TableCursor.Open(new PageSource(session.Cache), D, cDef, session.Pages, 1, out _)!)
         using (var cFrame = new EditFrame(cCtx, cCur, session.Workspace))
         {
             Assert.True(cFrame.AddNew().Succeeded);

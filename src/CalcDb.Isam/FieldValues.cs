@@ -154,20 +154,20 @@ public static class FieldEncoder
                 BinaryPrimitives.WriteUInt64LittleEndian(bytes, value.Bits);
                 return true;
             case (NativeTypes.Text, NativeKind.Text):
-            {
-                // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 pan1 AnsiT1.C_NChar):
-                // Fixed-width Text NCHAR(n) writes uncompressed UTF-16LE right-padded with spaces (U+0020) to column.Length bytes.
-                string text = value.Text ?? "";
-                int maxChars = bytes.Length / 2;
-                if (text.Length > maxChars)
                 {
-                    failure = $"a {text.Length}-char text value exceeds fixed Text({maxChars})";
-                    return false;
+                    // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 pan1 AnsiT1.C_NChar):
+                    // Fixed-width Text NCHAR(n) writes uncompressed UTF-16LE right-padded with spaces (U+0020) to column.Length bytes.
+                    string text = value.Text ?? "";
+                    int maxChars = bytes.Length / 2;
+                    if (text.Length > maxChars)
+                    {
+                        failure = $"a {text.Length}-char text value exceeds fixed Text({maxChars})";
+                        return false;
+                    }
+                    int written = Encoding.Unicode.GetBytes(text, bytes);
+                    MemoryMarshal.Cast<byte, char>(bytes[written..]).Fill(' ');
+                    return true;
                 }
-                int written = Encoding.Unicode.GetBytes(text, bytes);
-                MemoryMarshal.Cast<byte, char>(bytes[written..]).Fill(' ');
-                return true;
-            }
             case (NativeTypes.Binary, NativeKind.Binary) when value.Bytes is { Length: > 0 } raw && raw.Length <= bytes.Length:
                 // Fixed-width BINARY(n) (evidence/r-oledb-odbc r-oledb-odbc-v2-accdb.accdb Items.Bin): right-zero-padded to column.Length.
                 bytes.Clear();
@@ -424,7 +424,7 @@ public static class FieldDecoder
     /// so a leading <c>FF FE</c> decodes as compressed whenever <see cref="TextCodec.WillCompressUtf16Le"/> is false
     /// (<c>feff-ascii-*</c> TU, <c>feff-content-*</c> TU, <c>feff-accdb-dao-put-refetch</c> #316/#724).
     /// </summary>
-    private static bool AllowCompressedText(ColumnDescriptor column, ReadOnlySpan<byte> bytes, LongValueForm? memoForm = null, bool queryTextRoundTrip = false) =>
+    public static bool AllowCompressedText(ColumnDescriptor column, ReadOnlySpan<byte> bytes, LongValueForm? memoForm = null, bool queryTextRoundTrip = false) =>
         column.TypeCode switch
         {
             NativeTypes.Text when (column.ExtendedFlags & 0x01) != 0 => true,
@@ -580,39 +580,39 @@ public static class FieldDecoder
         switch (column.TypeCode)
         {
             case NativeTypes.Memo:
-            {
-                LongValuePlan? plan = LongValuePlan.Inspect(bytes, out string? planFailure);
-                if (plan is null)
                 {
-                    return NativeValue.Fail(planFailure!);
-                }
-                if (plan.Form == LongValueForm.Inline)
-                {
-                    if (plan.Length > longValueBudget)
+                    LongValuePlan? plan = LongValuePlan.Inspect(bytes, out string? planFailure);
+                    if (plan is null)
                     {
-                        return NativeValue.Fail($"long value of {plan.Length} bytes exceeds the {longValueBudget}-byte budget");
+                        return NativeValue.Fail(planFailure!);
                     }
-                    ReadOnlySpan<byte> inline = bytes.Slice(plan.InlineStart, (int)plan.Length);
-                    CostCounters.Current.LongValuePayloadBytes += inline.Length;
-                    return DecodeText(inline, AllowCompressedText(column, inline, LongValueForm.Inline, queryTextRoundTrip));
+                    if (plan.Form == LongValueForm.Inline)
+                    {
+                        if (plan.Length > longValueBudget)
+                        {
+                            return NativeValue.Fail($"long value of {plan.Length} bytes exceeds the {longValueBudget}-byte budget");
+                        }
+                        ReadOnlySpan<byte> inline = bytes.Slice(plan.InlineStart, (int)plan.Length);
+                        CostCounters.Current.LongValuePayloadBytes += inline.Length;
+                        return DecodeText(inline, AllowCompressedText(column, inline, LongValueForm.Inline, queryTextRoundTrip));
+                    }
+                    byte[]? payload = LongValueReader.Read(plan, bytes, cache, d, longValueBudget, out TraversalFailure? lvFailure, row.View);
+                    if (payload is null)
+                    {
+                        return NativeValue.Fail(lvFailure!.Predicate);
+                    }
+                    CostCounters.Current.LongValuePayloadBytes += payload.Length;
+                    return DecodeText(payload, AllowCompressedText(column, payload, plan.Form, queryTextRoundTrip));
                 }
-                byte[]? payload = LongValueReader.Read(plan, bytes, cache, d, longValueBudget, out TraversalFailure? lvFailure, row.View);
-                if (payload is null)
-                {
-                    return NativeValue.Fail(lvFailure!.Predicate);
-                }
-                CostCounters.Current.LongValuePayloadBytes += payload.Length;
-                return DecodeText(payload, AllowCompressedText(column, payload, plan.Form, queryTextRoundTrip));
-            }
             case NativeTypes.Ole:
-            {
-                byte[]? payload = LongValue(bytes, cache, row.View, d, longValueBudget, out _, out string? failure);
-                if (payload is null)
                 {
-                    return NativeValue.Fail(failure!);
+                    byte[]? payload = LongValue(bytes, cache, row.View, d, longValueBudget, out _, out string? failure);
+                    if (payload is null)
+                    {
+                        return NativeValue.Fail(failure!);
+                    }
+                    return new NativeValue(NativeKind.LongBinary) { Bytes = payload };
                 }
-                return new NativeValue(NativeKind.LongBinary) { Bytes = payload };
-            }
             default:
                 return Decode(bytes, column.TypeCode, column.NumericScale, d, AllowCompressedText(column, bytes, queryTextRoundTrip: queryTextRoundTrip));
         }
