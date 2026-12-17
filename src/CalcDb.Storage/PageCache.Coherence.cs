@@ -543,7 +543,7 @@ public sealed partial class PageCache
             List<PageVersion> versions = entry.Versions!;
             for (int i = 0; i < versions.Count - 1; i++)
             {
-                if (!AnyView(versions[i].From, versions[i + 1].From))
+                if (!AnyNonLostViewUnderLatch(pageNumber, versions[i].From, versions[i + 1].From))
                 {
                     ReleaseOwner(versions[i].Image);
                     versions.RemoveAt(i);
@@ -2109,5 +2109,18 @@ public sealed partial class PageCache
         {
             throw new InvalidOperationException($"The attempt is at {attempt.Step}; this step follows {step}.");
         }
+    }
+
+    /// <summary>Whether a registered view in [<paramref name="from"/>, <paramref name="toExclusive"/>) can still resolve <paramref name="pageNumber"/> (not in a lost range). Under the latch.</summary>
+    private bool AnyNonLostViewUnderLatch(ulong pageNumber, ulong from, ulong toExclusive)
+    {
+        foreach (ulong serial in _viewSerials.Keys)
+        {
+            if (serial >= from && serial < toExclusive && !IsLostForViewUnderLatch(pageNumber, serial))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

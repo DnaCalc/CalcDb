@@ -174,8 +174,8 @@ public sealed record StorageProfileDescriptor
     public StorageOperationAdmission EvaluateOperation(StorageOperationKind operation) => operation switch
     {
         StorageOperationKind.PositionedRead =>
-            ByteTransfers is not ByteTransferSemantics.None and not ByteTransferSemantics.SequentialStreamOnly &&
-            IncarnationIdentity != IncarnationIdentitySemantics.None
+            ByteTransfers is ByteTransferSemantics.PositionedReadOnly or ByteTransferSemantics.PositionedReadWriteConservative or ByteTransferSemantics.PositionedReadWriteWithProvedPrefix &&
+            IncarnationIdentity is IncarnationIdentitySemantics.CanonicalEntryKeyAndSessionIncarnation or IncarnationIdentitySemantics.NativeFileIdentity
                 ? new StorageOperationAdmission(true, null, "Positioned byte reads admitted under verified incarnation.")
                 : new StorageOperationAdmission(false, "UnsupportedStorageCapability.PositionedRead", $"ByteTransfers={ByteTransfers}, IncarnationIdentity={IncarnationIdentity} cannot service positioned reads."),
 
@@ -1084,63 +1084,44 @@ public sealed class PortableDomainBootstrapper
 
         BootstrapAttempt? attempt = null;
         bool budgetReserved = false;
+        ActiveDeploymentBinding? publishedBinding = null;
 
         try
         {
-            if (hostAuthority.IsEngineLatchHeld())
+            try
             {
-                attempt = new BootstrapAttempt(attemptId, 0);
-                BootstrapFailure latchFailure = new(
-                    BootstrapFailureKind.EngineLatchHeld,
-                    "Bootstrap.EngineLatchHeld",
-                    "No engine latch may be held across asynchronous preparation or foreign service initialization (II-14 §1).");
-                attempt.FailAndRecordCleanup(latchFailure, []);
-                return new BootstrapOutcome(false, null, attempt, latchFailure);
-            }
+                if (hostAuthority.IsEngineLatchHeld())
+                {
+                    attempt = new BootstrapAttempt(attemptId, 0);
+                    BootstrapFailure latchFailure = new(
+                        BootstrapFailureKind.EngineLatchHeld,
+                        "Bootstrap.EngineLatchHeld",
+                        "No engine latch may be held across asynchronous preparation or foreign service initialization (II-14 §1).");
+                    attempt.FailAndRecordCleanup(latchFailure, []);
+                    return new BootstrapOutcome(false, null, attempt, latchFailure);
+                }
 
-            if (requiredAttemptBytes <= 0 || !attemptBudget.TryReserve(requiredAttemptBytes))
-            {
-                attempt = new BootstrapAttempt(attemptId, 0);
-                BootstrapFailure budgetFailure = new(
-                    BootstrapFailureKind.BudgetExhausted,
-                    "Bootstrap.BudgetExhausted",
-                    $"Unable to reserve {requiredAttemptBytes} bytes for BootstrapAttempt before host preparation (Remaining={attemptBudget.Remaining}).");
-                attempt.FailAndRecordCleanup(budgetFailure, []);
-                return new BootstrapOutcome(false, null, attempt, budgetFailure);
-            }
+                if (requiredAttemptBytes <= 0 || !attemptBudget.TryReserve(requiredAttemptBytes))
+                {
+                    attempt = new BootstrapAttempt(attemptId, 0);
+                    BootstrapFailure budgetFailure = new(
+                        BootstrapFailureKind.BudgetExhausted,
+                        "Bootstrap.BudgetExhausted",
+                        $"Unable to reserve {requiredAttemptBytes} bytes for BootstrapAttempt before host preparation (Remaining={attemptBudget.Remaining}).");
+                    attempt.FailAndRecordCleanup(budgetFailure, []);
+                    return new BootstrapOutcome(false, null, attempt, budgetFailure);
+                }
 
-            budgetReserved = true;
-            attempt = new BootstrapAttempt(attemptId, requiredAttemptBytes);
+                budgetReserved = true;
+                attempt = new BootstrapAttempt(attemptId, requiredAttemptBytes);
 
-            cancellationToken.ThrowIfCancellationRequested();
+                cancellationToken.ThrowIfCancellationRequested();
 
-            // 1. Prepare code and host services asynchronously on the available event loop.
-            attempt.AdvanceTo(BootstrapStage.PreparingHostServices);
-            PreparationStepOutcome hostPrep = await hostAuthority.PrepareHostServicesAsync(plan, attempt, cancellationToken);
-            attempt.RecordStepOwners(hostPrep.AcquiredOwners, hostPrep.AuxiliaryPreparationOwners);
-            if (!hostPrep.Succeeded)
-            {
-                return await FailAndRollbackAsync(
-                    attempt,
-                    hostAuthority,
-                    attemptBudget,
-                    requiredAttemptBytes,
-                    budgetReserved,
-                    new BootstrapFailure(
-                        BootstrapFailureKind.HostPreparationFailed,
-                        "Bootstrap.HostPreparationFailed",
-                        hostPrep.FailureDetail ?? "Host service preparation failed."),
-                    cancellationToken);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // 2. Shared-memory cell exchange probe (never trust matching origin string alone, II-14 §4).
-            if (plan.ExecutionProfile.RequiresSharedMemoryProbe)
-            {
-                attempt.AdvanceTo(BootstrapStage.ProbingSharedMemory);
-                CrossOriginIsolationProbeResult probe = await hostAuthority.ProbeSharedMemoryCellAsync(plan, attempt, cancellationToken);
-                if (!probe.IsQualified)
+                // 1. Prepare code and host services asynchronously on the available event loop.
+                attempt.AdvanceTo(BootstrapStage.PreparingHostServices);
+                PreparationStepOutcome hostPrep = await hostAuthority.PrepareHostServicesAsync(plan, attempt, cancellationToken);
+                attempt.RecordStepOwners(hostPrep.AcquiredOwners, hostPrep.AuxiliaryPreparationOwners);
+                if (!hostPrep.Succeeded)
                 {
                     return await FailAndRollbackAsync(
                         attempt,
@@ -1149,24 +1130,292 @@ public sealed class PortableDomainBootstrapper
                         requiredAttemptBytes,
                         budgetReserved,
                         new BootstrapFailure(
-                            BootstrapFailureKind.SharedCellProbeFailed,
-                            "Bootstrap.SharedCellProbeFailed",
-                            probe.FailureDetail ?? $"Shared-memory cell probe failed (OriginMatches={probe.CallerOriginMatchesBroker}, SameAgentCluster={probe.SameAgentCluster}, CrossOriginIsolated={probe.EffectiveCrossOriginIsolated}, SharedCellWriteObserved={probe.SharedCellWriteObserved}, AtomicsWait={probe.AtomicsWaitSupported}); matching origin string alone does not qualify shared memory (II-14 §4)."),
+                            BootstrapFailureKind.HostPreparationFailed,
+                            "Bootstrap.HostPreparationFailed",
+                            hostPrep.FailureDetail ?? "Host service preparation failed."),
                         cancellationToken);
                 }
-            }
 
-            // 3. Validate target kind consistency, memory/call/allocator domains, execution policy and target declarations.
-            attempt.AdvanceTo(BootstrapStage.ValidatingDomains);
-            string expectedTargetName = plan.TargetKind switch
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // 2. Shared-memory cell exchange probe (never trust matching origin string alone, II-14 §4).
+                if (plan.ExecutionProfile.RequiresSharedMemoryProbe)
+                {
+                    if (hostAuthority.IsEngineLatchHeld())
+                    {
+                        return await FailAndRollbackAsync(
+                            attempt,
+                            hostAuthority,
+                            attemptBudget,
+                            requiredAttemptBytes,
+                            budgetReserved,
+                            new BootstrapFailure(
+                                BootstrapFailureKind.EngineLatchHeld,
+                                "Bootstrap.EngineLatchHeld",
+                                "No engine latch may be held before probing shared-memory isolation (II-14 §1)."),
+                            cancellationToken);
+                    }
+
+                    attempt.AdvanceTo(BootstrapStage.ProbingSharedMemory);
+                    CrossOriginIsolationProbeResult probe = await hostAuthority.ProbeSharedMemoryCellAsync(plan, attempt, cancellationToken);
+                    if (!probe.IsQualified)
+                    {
+                        return await FailAndRollbackAsync(
+                            attempt,
+                            hostAuthority,
+                            attemptBudget,
+                            requiredAttemptBytes,
+                            budgetReserved,
+                            new BootstrapFailure(
+                                BootstrapFailureKind.SharedCellProbeFailed,
+                                "Bootstrap.SharedCellProbeFailed",
+                                probe.FailureDetail ?? $"Shared-memory cell probe failed (OriginMatches={probe.CallerOriginMatchesBroker}, SameAgentCluster={probe.SameAgentCluster}, CrossOriginIsolated={probe.EffectiveCrossOriginIsolated}, SharedCellWriteObserved={probe.SharedCellWriteObserved}, AtomicsWait={probe.AtomicsWaitSupported}); matching origin string alone does not qualify shared memory (II-14 §4)."),
+                            cancellationToken);
+                    }
+                }
+
+                // 3. Validate target kind consistency, memory/call/allocator domains, execution policy and target declarations.
+                attempt.AdvanceTo(BootstrapStage.ValidatingDomains);
+                string expectedTargetName = plan.TargetKind switch
+                {
+                    DeploymentTargetKind.WindowsX64 => TargetDeclarations.WindowsX64.Target,
+                    DeploymentTargetKind.Wasm32Browser => TargetDeclarations.Wasm32Ilp32.Target,
+                    DeploymentTargetKind.PortableNativeNonWindows => TargetDeclarations.PortableNativeLp64.Target,
+                    _ => string.Empty,
+                };
+                if (!string.Equals(plan.ExpectedTarget.Target, expectedTargetName, StringComparison.Ordinal))
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.DomainValidationFailed,
+                            "Bootstrap.TargetKindMismatch",
+                            $"Deployment TargetKind '{plan.TargetKind}' requires expected target '{expectedTargetName}', not '{plan.ExpectedTarget.Target}'."),
+                        cancellationToken);
+                }
+
+                if (plan.TargetKind == DeploymentTargetKind.Wasm32Browser &&
+                    plan.ExecutionProfile.DefaultDatabaseRoute == StorageRouteKind.NativePositionedFile)
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.ExecutionPolicyRefused,
+                            "Bootstrap.InvalidRouteForBrowserTarget",
+                            "Wasm32Browser deployment cannot select StorageRouteKind.NativePositionedFile; use DirectPreparedHandle, BrokerOwnedHandle, or PrestagedDirectOnly."),
+                        cancellationToken);
+                }
+
+                TargetCompatibilityResult abiResult = TargetDeclarationValidator.ValidateCompatibility(plan.ExpectedTarget, plan.ActualTarget);
+                if (!abiResult.IsCompatible)
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.TargetAbiMismatch,
+                            "Bootstrap.TargetAbiMismatch",
+                            $"Target declaration validation failed with {abiResult.Mismatches.Count} mismatch(es): {abiResult.Mismatches[0].Field}.",
+                            abiResult.Mismatches),
+                        cancellationToken);
+                }
+
+                if (string.IsNullOrWhiteSpace(plan.Origin))
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.DomainValidationFailed,
+                            "Bootstrap.InvalidOrigin",
+                            "Deployment plan Origin must be a non-empty, non-whitespace origin identity (II-14 §§1, 4)."),
+                        cancellationToken);
+                }
+
+                if (!plan.MemoryDomain.IsValid || !plan.CallDomain.IsValid || !plan.RuntimeOwner.IsValid || !plan.Allocators.IsComplete)
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.DomainValidationFailed,
+                            "Bootstrap.InvalidDomainIdentities",
+                            "MemoryDomain, CallDomain, RuntimeOwner and all four AllocatorDomainDescriptor identities must be assigned."),
+                        cancellationToken);
+                }
+
+                ExecutionPolicyValidationResult policyResult = ExecutionModelPolicy.ValidateProfile(plan.ExecutionProfile, plan.StorageProfile);
+                if (!policyResult.IsAdmitted)
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.ExecutionPolicyRefused,
+                            policyResult.RefusalCode ?? "Bootstrap.ExecutionPolicyRefused",
+                            policyResult.Detail),
+                        cancellationToken);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Allocate candidate generation for runtime binding (assigned only on publish).
+                ProgramGenerationId candidateGeneration;
+                HostBindingId candidateHostBinding;
+                lock (_gate)
+                {
+                    candidateGeneration = new ProgramGenerationId(_nextGenerationId);
+                    candidateHostBinding = new HostBindingId(_nextHostBindingId);
+                }
+
+                // 4. Bind portable activation and the selected runtime owner.
+                if (hostAuthority.IsEngineLatchHeld())
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.EngineLatchHeld,
+                            "Bootstrap.EngineLatchHeld",
+                            "No engine latch may be held before binding the runtime owner (II-14 §1)."),
+                        cancellationToken);
+                }
+
+                attempt.AdvanceTo(BootstrapStage.BindingRuntime);
+                PreparationStepOutcome runtimePrep = await hostAuthority.BindRuntimeOwnerAsync(plan, candidateGeneration, attempt, cancellationToken);
+                attempt.RecordStepOwners(runtimePrep.AcquiredOwners, runtimePrep.AuxiliaryPreparationOwners);
+                if (!runtimePrep.Succeeded)
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.RuntimeBindingFailed,
+                            "Bootstrap.RuntimeBindingFailed",
+                            runtimePrep.FailureDetail ?? "Runtime owner binding failed."),
+                        cancellationToken);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // 5. Prepare direct handles and broker/reader capabilities for this profile.
+                if (hostAuthority.IsEngineLatchHeld())
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.EngineLatchHeld,
+                            "Bootstrap.EngineLatchHeld",
+                            "No engine latch may be held before preparing storage routes (II-14 §1)."),
+                        cancellationToken);
+                }
+
+                attempt.AdvanceTo(BootstrapStage.PreparingStorage);
+                PreparationStepOutcome storagePrep = await hostAuthority.PrepareStorageRoutesAsync(plan, attempt, cancellationToken);
+                attempt.RecordStepOwners(storagePrep.AcquiredOwners, storagePrep.AuxiliaryPreparationOwners);
+                if (!storagePrep.Succeeded)
+                {
+                    return await FailAndRollbackAsync(
+                        attempt,
+                        hostAuthority,
+                        attemptBudget,
+                        requiredAttemptBytes,
+                        budgetReserved,
+                        new BootstrapFailure(
+                            BootstrapFailureKind.StoragePreparationFailed,
+                            "Bootstrap.StoragePreparationFailed",
+                            storagePrep.FailureDetail ?? "Storage route preparation failed."),
+                        cancellationToken);
+                }
+
+                // Verify all plan.RequiredHostServices were retained before publishing the immutable binding (II-14 §1, F-158).
+                if (plan.RequiredHostServices is { Count: > 0 })
+                {
+                    HashSet<string> retainedSet = new(attempt.RetainedOwners, StringComparer.Ordinal);
+                    List<string>? missingServices = null;
+                    foreach (string requiredService in plan.RequiredHostServices)
+                    {
+                        if (string.IsNullOrWhiteSpace(requiredService) || !retainedSet.Contains(requiredService))
+                        {
+                            (missingServices ??= []).Add(string.IsNullOrWhiteSpace(requiredService) ? "<empty>" : requiredService);
+                        }
+                    }
+
+                    if (missingServices is not null)
+                    {
+                        return await FailAndRollbackAsync(
+                            attempt,
+                            hostAuthority,
+                            attemptBudget,
+                            requiredAttemptBytes,
+                            budgetReserved,
+                            new BootstrapFailure(
+                                BootstrapFailureKind.HostPreparationFailed,
+                                "Bootstrap.MissingRequiredHostServices",
+                                $"Required host services were not retained before publication: {string.Join(", ", missingServices)} (II-14 §1, F-158)."),
+                            cancellationToken);
+                    }
+                }
+
+                // 6. Publish ONE ActiveDeploymentBinding only after all required owners are retained.
+                attempt.AdvanceTo(BootstrapStage.PublishingBinding);
+                ActiveDeploymentBinding binding = new()
+                {
+                    HostBinding = candidateHostBinding,
+                    ProgramGeneration = candidateGeneration,
+                    TargetKind = plan.TargetKind,
+                    TargetDeclaration = plan.ActualTarget,
+                    MemoryDomain = plan.MemoryDomain,
+                    CallDomain = plan.CallDomain,
+                    Allocators = plan.Allocators,
+                    RuntimeOwner = plan.RuntimeOwner,
+                    ExecutionProfile = plan.ExecutionProfile,
+                    StorageProfile = plan.StorageProfile,
+                    RetainedOwners = [.. attempt.RetainedOwners],
+                };
+
+                lock (_gate)
+                {
+                    _nextHostBindingId++;
+                    _nextGenerationId++;
+                    _activeBinding = binding;
+                }
+
+                publishedBinding = binding;
+            }
+            catch (OperationCanceledException)
             {
-                DeploymentTargetKind.WindowsX64 => TargetDeclarations.WindowsX64.Target,
-                DeploymentTargetKind.Wasm32Browser => TargetDeclarations.Wasm32Ilp32.Target,
-                DeploymentTargetKind.PortableNativeNonWindows => TargetDeclarations.PortableNativeLp64.Target,
-                _ => string.Empty,
-            };
-            if (!string.Equals(plan.ExpectedTarget.Target, expectedTargetName, StringComparison.Ordinal))
-            {
+                attempt ??= new BootstrapAttempt(attemptId, budgetReserved ? requiredAttemptBytes : 0);
                 return await FailAndRollbackAsync(
                     attempt,
                     hostAuthority,
@@ -1174,15 +1423,21 @@ public sealed class PortableDomainBootstrapper
                     requiredAttemptBytes,
                     budgetReserved,
                     new BootstrapFailure(
-                        BootstrapFailureKind.DomainValidationFailed,
-                        "Bootstrap.TargetKindMismatch",
-                        $"Deployment TargetKind '{plan.TargetKind}' requires expected target '{expectedTargetName}', not '{plan.ExpectedTarget.Target}'."),
-                    cancellationToken);
+                        BootstrapFailureKind.Cancelled,
+                        "Bootstrap.Cancelled",
+                        "Bootstrap was cancelled before publication; partial owners retired and no binding published."),
+                    CancellationToken.None);
             }
-
-            if (plan.TargetKind == DeploymentTargetKind.Wasm32Browser &&
-                plan.ExecutionProfile.DefaultDatabaseRoute == StorageRouteKind.NativePositionedFile)
+            catch (Exception ex)
             {
+                attempt ??= new BootstrapAttempt(attemptId, budgetReserved ? requiredAttemptBytes : 0);
+                BootstrapFailureKind stageFailureKind = attempt.Stage switch
+                {
+                    BootstrapStage.ProbingSharedMemory => BootstrapFailureKind.SharedCellProbeFailed,
+                    BootstrapStage.BindingRuntime => BootstrapFailureKind.RuntimeBindingFailed,
+                    BootstrapStage.PreparingStorage => BootstrapFailureKind.StoragePreparationFailed,
+                    _ => BootstrapFailureKind.HostPreparationFailed,
+                };
                 return await FailAndRollbackAsync(
                     attempt,
                     hostAuthority,
@@ -1190,187 +1445,38 @@ public sealed class PortableDomainBootstrapper
                     requiredAttemptBytes,
                     budgetReserved,
                     new BootstrapFailure(
-                        BootstrapFailureKind.ExecutionPolicyRefused,
-                        "Bootstrap.InvalidRouteForBrowserTarget",
-                        "Wasm32Browser deployment cannot select StorageRouteKind.NativePositionedFile; use DirectPreparedHandle, BrokerOwnedHandle, or PrestagedDirectOnly."),
-                    cancellationToken);
+                        stageFailureKind,
+                        $"Bootstrap.{stageFailureKind}",
+                        $"Host preparation threw {ex.GetType().Name}: {ex.Message}"),
+                    CancellationToken.None);
             }
 
-            TargetCompatibilityResult abiResult = TargetDeclarationValidator.ValidateCompatibility(plan.ExpectedTarget, plan.ActualTarget);
-            if (!abiResult.IsCompatible)
-            {
-                return await FailAndRollbackAsync(
-                    attempt,
-                    hostAuthority,
-                    attemptBudget,
-                    requiredAttemptBytes,
-                    budgetReserved,
-                    new BootstrapFailure(
-                        BootstrapFailureKind.TargetAbiMismatch,
-                        "Bootstrap.TargetAbiMismatch",
-                        $"Target declaration validation failed with {abiResult.Mismatches.Count} mismatch(es): {abiResult.Mismatches[0].Field}.",
-                        abiResult.Mismatches),
-                    cancellationToken);
-            }
-
-            if (!plan.MemoryDomain.IsValid || !plan.CallDomain.IsValid || !plan.RuntimeOwner.IsValid || !plan.Allocators.IsComplete)
-            {
-                return await FailAndRollbackAsync(
-                    attempt,
-                    hostAuthority,
-                    attemptBudget,
-                    requiredAttemptBytes,
-                    budgetReserved,
-                    new BootstrapFailure(
-                        BootstrapFailureKind.DomainValidationFailed,
-                        "Bootstrap.InvalidDomainIdentities",
-                        "MemoryDomain, CallDomain, RuntimeOwner and all four AllocatorDomainDescriptor identities must be assigned."),
-                    cancellationToken);
-            }
-
-            ExecutionPolicyValidationResult policyResult = ExecutionModelPolicy.ValidateProfile(plan.ExecutionProfile, plan.StorageProfile);
-            if (!policyResult.IsAdmitted)
-            {
-                return await FailAndRollbackAsync(
-                    attempt,
-                    hostAuthority,
-                    attemptBudget,
-                    requiredAttemptBytes,
-                    budgetReserved,
-                    new BootstrapFailure(
-                        BootstrapFailureKind.ExecutionPolicyRefused,
-                        policyResult.RefusalCode ?? "Bootstrap.ExecutionPolicyRefused",
-                        policyResult.Detail),
-                    cancellationToken);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // Allocate candidate generation for runtime binding (assigned only on publish).
-            ProgramGenerationId candidateGeneration;
-            HostBindingId candidateHostBinding;
-            lock (_gate)
-            {
-                candidateGeneration = new ProgramGenerationId(_nextGenerationId);
-                candidateHostBinding = new HostBindingId(_nextHostBindingId);
-            }
-
-            // 4. Bind portable activation and the selected runtime owner.
-            attempt.AdvanceTo(BootstrapStage.BindingRuntime);
-            PreparationStepOutcome runtimePrep = await hostAuthority.BindRuntimeOwnerAsync(plan, candidateGeneration, attempt, cancellationToken);
-            attempt.RecordStepOwners(runtimePrep.AcquiredOwners, runtimePrep.AuxiliaryPreparationOwners);
-            if (!runtimePrep.Succeeded)
-            {
-                return await FailAndRollbackAsync(
-                    attempt,
-                    hostAuthority,
-                    attemptBudget,
-                    requiredAttemptBytes,
-                    budgetReserved,
-                    new BootstrapFailure(
-                        BootstrapFailureKind.RuntimeBindingFailed,
-                        "Bootstrap.RuntimeBindingFailed",
-                        runtimePrep.FailureDetail ?? "Runtime owner binding failed."),
-                    cancellationToken);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // 5. Prepare direct handles and broker/reader capabilities for this profile.
-            attempt.AdvanceTo(BootstrapStage.PreparingStorage);
-            PreparationStepOutcome storagePrep = await hostAuthority.PrepareStorageRoutesAsync(plan, attempt, cancellationToken);
-            attempt.RecordStepOwners(storagePrep.AcquiredOwners, storagePrep.AuxiliaryPreparationOwners);
-            if (!storagePrep.Succeeded)
-            {
-                return await FailAndRollbackAsync(
-                    attempt,
-                    hostAuthority,
-                    attemptBudget,
-                    requiredAttemptBytes,
-                    budgetReserved,
-                    new BootstrapFailure(
-                        BootstrapFailureKind.StoragePreparationFailed,
-                        "Bootstrap.StoragePreparationFailed",
-                        storagePrep.FailureDetail ?? "Storage route preparation failed."),
-                    cancellationToken);
-            }
-
-            // 6. Publish ONE ActiveDeploymentBinding only after all required owners are retained.
-            attempt.AdvanceTo(BootstrapStage.PublishingBinding);
-            ActiveDeploymentBinding binding = new()
-            {
-                HostBinding = candidateHostBinding,
-                ProgramGeneration = candidateGeneration,
-                TargetKind = plan.TargetKind,
-                TargetDeclaration = plan.ActualTarget,
-                MemoryDomain = plan.MemoryDomain,
-                CallDomain = plan.CallDomain,
-                Allocators = plan.Allocators,
-                RuntimeOwner = plan.RuntimeOwner,
-                ExecutionProfile = plan.ExecutionProfile,
-                StorageProfile = plan.StorageProfile,
-                RetainedOwners = [.. attempt.RetainedOwners],
-            };
-
-            lock (_gate)
-            {
-                _nextHostBindingId++;
-                _nextGenerationId++;
-                _activeBinding = binding;
-            }
-
-            // Retire auxiliary preparation-only owners outside the publication gate.
+            // Post-publish cleanup runs strictly outside the pre-publish rollback try/catch so once
+            // _activeBinding is published, no auxiliary cleanup or budget fault can ever roll back the live binding
+            // or retire its RetainedOwners (II-14 §1, T-PLAT-03, BUG-CRB-060).
             IReadOnlyList<string> unresolvedAux = [];
             if (attempt.AuxiliaryOwners.Count > 0)
             {
-                unresolvedAux = await hostAuthority.RetireOwnersAsync([.. attempt.AuxiliaryOwners], CancellationToken.None);
+                string[] auxToRetire = [.. attempt.AuxiliaryOwners];
+                try
+                {
+                    unresolvedAux = await hostAuthority.RetireOwnersAsync(auxToRetire, CancellationToken.None) ?? [];
+                }
+                catch (Exception)
+                {
+                    unresolvedAux = auxToRetire;
+                }
+
                 attempt.MarkAuxiliaryRetired(unresolvedAux);
             }
 
             attempt.AdvanceTo(BootstrapStage.Published);
-            if (unresolvedAux.Count == 0)
+            if (unresolvedAux.Count == 0 && attempt.UnresolvedCleanup.Count == 0)
             {
                 attemptBudget.Release(requiredAttemptBytes);
             }
 
-            return new BootstrapOutcome(true, binding, attempt, null);
-        }
-        catch (OperationCanceledException)
-        {
-            attempt ??= new BootstrapAttempt(attemptId, budgetReserved ? requiredAttemptBytes : 0);
-            return await FailAndRollbackAsync(
-                attempt,
-                hostAuthority,
-                attemptBudget,
-                requiredAttemptBytes,
-                budgetReserved,
-                new BootstrapFailure(
-                    BootstrapFailureKind.Cancelled,
-                    "Bootstrap.Cancelled",
-                    "Bootstrap was cancelled before publication; partial owners retired and no binding published."),
-                CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            attempt ??= new BootstrapAttempt(attemptId, budgetReserved ? requiredAttemptBytes : 0);
-            BootstrapFailureKind stageFailureKind = attempt.Stage switch
-            {
-                BootstrapStage.ProbingSharedMemory => BootstrapFailureKind.SharedCellProbeFailed,
-                BootstrapStage.BindingRuntime => BootstrapFailureKind.RuntimeBindingFailed,
-                BootstrapStage.PreparingStorage => BootstrapFailureKind.StoragePreparationFailed,
-                _ => BootstrapFailureKind.HostPreparationFailed,
-            };
-            return await FailAndRollbackAsync(
-                attempt,
-                hostAuthority,
-                attemptBudget,
-                requiredAttemptBytes,
-                budgetReserved,
-                new BootstrapFailure(
-                    stageFailureKind,
-                    $"Bootstrap.{stageFailureKind}",
-                    $"Host preparation threw {ex.GetType().Name}: {ex.Message}"),
-                CancellationToken.None);
+            return new BootstrapOutcome(true, publishedBinding, attempt, null);
         }
         finally
         {
@@ -1391,13 +1497,22 @@ public sealed class PortableDomainBootstrapper
         CancellationToken cancellationToken)
     {
         List<string> toRetire = [.. attempt.RetainedOwners, .. attempt.AuxiliaryOwners];
-        IReadOnlyList<string> unresolved = toRetire.Count > 0
-            ? await hostAuthority.RetireOwnersAsync(toRetire, CancellationToken.None)
-            : [];
+        IReadOnlyList<string> unresolved = [];
+        if (toRetire.Count > 0)
+        {
+            try
+            {
+                unresolved = await hostAuthority.RetireOwnersAsync(toRetire, CancellationToken.None) ?? [];
+            }
+            catch (Exception)
+            {
+                unresolved = toRetire;
+            }
+        }
 
         attempt.FailAndRecordCleanup(failure, unresolved);
 
-        if (budgetReserved && unresolved.Count == 0)
+        if (budgetReserved && unresolved.Count == 0 && attempt.UnresolvedCleanup.Count == 0)
         {
             attemptBudget.Release(requiredAttemptBytes);
         }

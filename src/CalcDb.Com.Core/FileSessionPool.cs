@@ -418,34 +418,8 @@ public sealed class InProcessFileCoordinator
     /// refreshed. When <paramref name="filterPages"/> is non-null, only matching pages are taken (leaving other pending
     /// pages stale for subsequent reads, matching ACE per-page cache refresh in <c>vis-two-ado-txn</c>).
     /// </summary>
-    public ulong[] TakeExternallyModifiedPages(ComDatabaseSession reader, IReadOnlyCollection<ulong>? filterPages, out ulong diskExtentPages)
-    {
-        lock (_gate)
-        {
-            diskExtentPages = _diskExtentPages;
-            if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
-            {
-                return [];
-            }
-            if (filterPages is null)
-            {
-                ulong[] all = [.. pending];
-                pending.Clear();
-                _conflictPendingPages.Remove(reader);
-                _sessionVersions[reader] = _diskVersion;
-                return all;
-            }
-            List<ulong>? matched = null;
-            foreach (ulong page in filterPages)
-            {
-                if (pending.Remove(page))
-                {
-                    (matched ??= []).Add(page);
-                }
-            }
-            return matched is null ? [] : [.. matched];
-        }
-    }
+    public ulong[] TakeExternallyModifiedPages(ComDatabaseSession reader, IReadOnlyCollection<ulong>? filterPages, out ulong diskExtentPages) =>
+        TakeExternallyModifiedPages(reader, filterPages, out diskExtentPages, out _);
 
     /// <summary>Whether any other in-process session has written any of <paramref name="pages"/> to disk that <paramref name="reader"/> has not refreshed yet.</summary>
     public bool HasPendingExternalPages(ComDatabaseSession reader, IReadOnlyCollection<ulong> pages)
@@ -557,6 +531,108 @@ public sealed class InProcessFileCoordinator
         lock (_gate)
         {
             return _sessionExternallyDroppedTables.TryGetValue(reader, out HashSet<string>? dropped) && dropped.Contains(tableName);
+        }
+    }
+
+    /// <summary>
+    /// Re-queue pages that <see cref="PageCache.RefreshFromFile"/> had to skip due to an active load or publication
+    /// so subsequent refreshes do not drop them permanently (BUG-CRB-068).
+    /// </summary>
+    public void RequeueExternallyModifiedPages(ComDatabaseSession reader, IReadOnlyCollection<ulong> pages)
+    {
+        if (pages.Count == 0)
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
+            {
+                foreach (ulong page in pages)
+                {
+                    pending.Add(page);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Re-queue conflict-invalidated pages that <see cref="PageCache.RefreshFromFile"/> had to skip due to an active
+    /// load or publication so the next conflict refresh still evicts them (BUG-CRB-068).
+    /// </summary>
+    public void RequeueConflictInvalidatedPages(ComDatabaseSession reader, IReadOnlyCollection<ulong> pages, ulong extentPages)
+    {
+        if (pages.Count == 0)
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (!_sessions.ContainsKey(reader))
+            {
+                return;
+            }
+            if (!_conflictPendingPages.TryGetValue(reader, out (HashSet<ulong> Pages, ulong ExtentPages) entry))
+            {
+                entry = ([], Math.Max(extentPages, _diskExtentPages));
+            }
+            else if (extentPages > entry.ExtentPages)
+            {
+                entry = (entry.Pages, extentPages);
+            }
+            foreach (ulong page in pages)
+            {
+                entry.Pages.Add(page);
+            }
+            _conflictPendingPages[reader] = entry;
+            if (_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending))
+            {
+                foreach (ulong page in pages)
+                {
+                    pending.Add(page);
+                }
+            }
+        }
+    }
+
+    internal ulong[] TakeExternallyModifiedPages(
+        ComDatabaseSession reader,
+        IReadOnlyCollection<ulong>? filterPages,
+        out ulong diskExtentPages,
+        out HashSet<ulong>? clearedConflictPages)
+    {
+        clearedConflictPages = null;
+        lock (_gate)
+        {
+            diskExtentPages = _diskExtentPages;
+            if (!_sessionPendingPages.TryGetValue(reader, out HashSet<ulong>? pending) || pending.Count == 0)
+            {
+                if (filterPages is null && _conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) orphanConflict) && orphanConflict.Pages.Count > 0)
+                {
+                    clearedConflictPages = orphanConflict.Pages;
+                }
+                return [];
+            }
+            if (filterPages is null)
+            {
+                ulong[] all = [.. pending];
+                pending.Clear();
+                if (_conflictPendingPages.Remove(reader, out (HashSet<ulong> Pages, ulong ExtentPages) conflictEntry) && conflictEntry.Pages.Count > 0)
+                {
+                    clearedConflictPages = conflictEntry.Pages;
+                }
+                _sessionVersions[reader] = _diskVersion;
+                return all;
+            }
+            List<ulong>? matched = null;
+            foreach (ulong page in filterPages)
+            {
+                if (pending.Remove(page))
+                {
+                    (matched ??= []).Add(page);
+                }
+            }
+            return matched is null ? [] : [.. matched];
         }
     }
 }
