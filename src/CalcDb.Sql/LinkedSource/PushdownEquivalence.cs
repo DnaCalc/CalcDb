@@ -641,6 +641,8 @@ public static class PushdownEquivalenceChecker
                         demand.FilterSyntax,
                         demand.SqlContext,
                         binding,
+                        hasErroringProjection,
+                        demandHasHostOrDomainCall: HasHostOrDomainDependency(demand, out _),
                         out int delegatedConjunctCount,
                         out IReadOnlyList<string> residualConjuncts))
                 {
@@ -898,6 +900,8 @@ public static class PushdownEquivalenceChecker
         SyntaxNode filterSyntax,
         ExpressionContext context,
         SourceBinding binding,
+        bool hasErroringProjection,
+        bool demandHasHostOrDomainCall,
         out int delegatedConjunctCount,
         out IReadOnlyList<string> residualConjuncts)
     {
@@ -911,15 +915,18 @@ public static class PushdownEquivalenceChecker
         }
 
         // Only a contiguous left-to-right prefix of conjuncts can be pushed without skipping earlier serial errors/host calls;
-        // if any conjunct has an erroring evaluation whose short-circuit/demand order is unproven (F-170(b)), keep full filter local.
+        // under Access 3-valued logic, Null AND rhs still evaluates rhs (surfacing errors and calling host UDFs, F-170(b)/(e)).
         CandidateFilterCapability filterCap = binding.Capabilities.Filter;
+        SourceSchema schema = binding.Schema;
         if (!filterCap.NullPropagationMatchesThreeValuedLogic)
         {
             delegatedConjunctCount = 0;
             residualConjuncts = Array.Empty<string>();
             return false;
         }
-        if (!filterCap.PreservesShortCircuitAndErrorOrder && conjuncts.Any(ContainsPotentiallyErroringEvaluation))
+        bool anyHostCall = demandHasHostOrDomainCall || conjuncts.Any(static c => ContainsHostOrUnknownCall(c, out _));
+        bool anyErrorSensitive = hasErroringProjection || conjuncts.Any(ContainsPotentiallyErroringEvaluation);
+        if (!filterCap.PreservesShortCircuitAndErrorOrder && (anyErrorSensitive || anyHostCall))
         {
             delegatedConjunctCount = 0;
             residualConjuncts = Array.Empty<string>();
@@ -935,6 +942,10 @@ public static class PushdownEquivalenceChecker
                 break;
             }
             if (ContainsPotentiallyErroringEvaluation(c) && !filterCap.PreservesShortCircuitAndErrorOrder)
+            {
+                break;
+            }
+            if (!AllColumnsResolvedAndSupported(c, schema, filterCap))
             {
                 break;
             }
@@ -956,6 +967,41 @@ public static class PushdownEquivalenceChecker
             return false;
         }
 
+        // Access 3VL (F-170(b)/(e)): if any residual conjunct or projection is error-sensitive or invokes a host/domain
+        // function, a pushed prefix conjunct P MUST either never evaluate to Null (all referenced columns proven NOT NULL
+        // in SourceSchema and P cannot produce Null on non-null inputs) or explicitly retain Null rows via (P0 OR col IS NULL).
+        bool residualSensitive = hasErroringProjection || demandHasHostOrDomainCall;
+        if (!residualSensitive)
+        {
+            for (int i = safePrefix; i < conjuncts.Count; i++)
+            {
+                if (ContainsPotentiallyErroringEvaluation(conjuncts[i]) || ContainsHostOrUnknownCall(conjuncts[i], out _))
+                {
+                    residualSensitive = true;
+                    break;
+                }
+            }
+        }
+        if (residualSensitive)
+        {
+            int nullSafePrefix = 0;
+            for (int i = 0; i < safePrefix; i++)
+            {
+                if (!IsProvenNonNullOrNullRetainingPredicate(conjuncts[i], schema, filterCap.SupportsNullPredicates))
+                {
+                    break;
+                }
+                nullSafePrefix++;
+            }
+            safePrefix = nullSafePrefix;
+            if (safePrefix == 0)
+            {
+                delegatedConjunctCount = 0;
+                residualConjuncts = Array.Empty<string>();
+                return false;
+            }
+        }
+
         var residuals = new List<string>(conjuncts.Count - safePrefix);
         for (int i = safePrefix; i < conjuncts.Count; i++)
         {
@@ -964,6 +1010,181 @@ public static class PushdownEquivalenceChecker
         delegatedConjunctCount = safePrefix;
         residualConjuncts = residuals;
         return true;
+    }
+
+    private static bool AllColumnsResolvedAndSupported(SyntaxNode node, SourceSchema schema, CandidateFilterCapability filterCap)
+    {
+        if (node.Kind == SyntaxKind.Name && node.Text is { } name)
+        {
+            string bare = ExtractBareColumnName(name);
+            if (!schema.TryGetColumn(bare, out SourceColumnSchema? col) || col is null)
+            {
+                return false;
+            }
+            if (!filterCap.SupportedNativeTypes.Contains(col.LocalNativeType))
+            {
+                return false;
+            }
+        }
+        if (node.Left is not null && !AllColumnsResolvedAndSupported(node.Left, schema, filterCap))
+        {
+            return false;
+        }
+        if (node.Right is not null && !AllColumnsResolvedAndSupported(node.Right, schema, filterCap))
+        {
+            return false;
+        }
+        foreach (SyntaxNode item in node.Items)
+        {
+            if (!AllColumnsResolvedAndSupported(item, schema, filterCap))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsProvenNonNullOrNullRetainingPredicate(SyntaxNode node, SourceSchema schema, bool supportsNullPredicates)
+    {
+        if (IsProvenNonNullPredicate(node, schema))
+        {
+            return true;
+        }
+        if (!supportsNullPredicates)
+        {
+            return false;
+        }
+        // Explicitly null-retaining disjunction: (P) OR (col IS NULL) covering every nullable column referenced by P.
+        var disjuncts = new List<SyntaxNode>();
+        FlattenOr(node, disjuncts);
+        if (disjuncts.Count < 2)
+        {
+            return false;
+        }
+        var coveredNullableColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var otherBranches = new List<SyntaxNode>();
+        foreach (SyntaxNode d in disjuncts)
+        {
+            if (d is { Kind: SyntaxKind.IsNull, Negated: false, Left: { Kind: SyntaxKind.Name, Text: { } colName } })
+            {
+                string bare = ExtractBareColumnName(colName);
+                if (schema.TryGetColumn(bare, out SourceColumnSchema? col) && col is not null)
+                {
+                    coveredNullableColumns.Add(col.ExternalName);
+                    continue;
+                }
+            }
+            otherBranches.Add(d);
+        }
+        if (coveredNullableColumns.Count == 0 || otherBranches.Count == 0)
+        {
+            return false;
+        }
+        foreach (SyntaxNode branch in otherBranches)
+        {
+            if (!IsSimpleNonNullGivenNotNullColumns(branch, schema, coveredNullableColumns))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void FlattenOr(SyntaxNode node, List<SyntaxNode> disjuncts)
+    {
+        if (node.Kind == SyntaxKind.Binary && node.Operation == ScalarOperation.Or && node.Left is not null && node.Right is not null)
+        {
+            FlattenOr(node.Left, disjuncts);
+            FlattenOr(node.Right, disjuncts);
+            return;
+        }
+        disjuncts.Add(node);
+    }
+
+    private static bool IsProvenNonNullPredicate(SyntaxNode node, SourceSchema schema) =>
+        IsSimpleNonNullGivenNotNullColumns(node, schema, coveredNullableColumns: null);
+
+    private static bool IsSimpleNonNullGivenNotNullColumns(
+        SyntaxNode node,
+        SourceSchema schema,
+        HashSet<string>? coveredNullableColumns)
+    {
+        switch (node.Kind)
+        {
+            case SyntaxKind.IsNull:
+                return true;
+
+            case SyntaxKind.Unary when node.Operation == ScalarOperation.Not && node.Left is not null:
+                return IsSimpleNonNullGivenNotNullColumns(node.Left, schema, coveredNullableColumns);
+
+            case SyntaxKind.Binary when node.Operation is ScalarOperation.And or ScalarOperation.Or:
+                return node.Left is not null
+                    && node.Right is not null
+                    && IsSimpleNonNullGivenNotNullColumns(node.Left, schema, coveredNullableColumns)
+                    && IsSimpleNonNullGivenNotNullColumns(node.Right, schema, coveredNullableColumns);
+
+            case SyntaxKind.Binary when node.Operation is ScalarOperation.Equal or ScalarOperation.NotEqual
+                or ScalarOperation.Less or ScalarOperation.LessOrEqual or ScalarOperation.Greater or ScalarOperation.GreaterOrEqual:
+                return node.Left is not null
+                    && node.Right is not null
+                    && IsSimplePushableNonNullScalar(node.Left, schema, coveredNullableColumns)
+                    && IsSimplePushableNonNullScalar(node.Right, schema, coveredNullableColumns);
+
+            case SyntaxKind.Between:
+                return node.Left is not null
+                    && node.Items.Count == 2
+                    && IsSimplePushableNonNullScalar(node.Left, schema, coveredNullableColumns)
+                    && IsSimplePushableNonNullScalar(node.Items[0], schema, coveredNullableColumns)
+                    && IsSimplePushableNonNullScalar(node.Items[1], schema, coveredNullableColumns);
+
+            case SyntaxKind.In:
+                return node.Left is not null
+                    && node.Items.Count > 0
+                    && IsSimplePushableNonNullScalar(node.Left, schema, coveredNullableColumns)
+                    && node.Items.All(item => IsSimplePushableNonNullScalar(item, schema, coveredNullableColumns));
+
+            case SyntaxKind.Like:
+                return node.Left is not null
+                    && node.Right is not null
+                    && IsSimplePushableNonNullScalar(node.Left, schema, coveredNullableColumns)
+                    && IsSimplePushableNonNullScalar(node.Right, schema, coveredNullableColumns);
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsSimplePushableNonNullScalar(
+        SyntaxNode node,
+        SourceSchema schema,
+        HashSet<string>? coveredNullableColumns)
+    {
+        switch (node.Kind)
+        {
+            case SyntaxKind.Literal:
+                return node.Literal != LiteralKind.Null;
+
+            case SyntaxKind.Name when node.Text is { } name:
+                string bare = ExtractBareColumnName(name);
+                if (!schema.TryGetColumn(bare, out SourceColumnSchema? col) || col is null)
+                {
+                    return false;
+                }
+                return !col.SqlType.Nullable
+                    || (coveredNullableColumns is not null && coveredNullableColumns.Contains(col.ExternalName));
+
+            case SyntaxKind.Unary when node.Operation == ScalarOperation.Negate && node.Left is not null:
+                return IsSimplePushableNonNullScalar(node.Left, schema, coveredNullableColumns);
+
+            case SyntaxKind.Binary when node.Operation is ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply or ScalarOperation.Concatenate:
+                return node.Left is not null
+                    && node.Right is not null
+                    && IsSimplePushableNonNullScalar(node.Left, schema, coveredNullableColumns)
+                    && IsSimplePushableNonNullScalar(node.Right, schema, coveredNullableColumns);
+
+            default:
+                return false;
+        }
     }
 
     private static void FlattenLeftToRightAnd(SyntaxNode node, List<SyntaxNode> conjuncts)
@@ -989,6 +1210,22 @@ public static class PushdownEquivalenceChecker
 
         switch (node.Kind)
         {
+            case SyntaxKind.Name when node.Text is { } name:
+                string bareName = ExtractBareColumnName(name);
+                if (!binding.Schema.TryGetColumn(bareName, out SourceColumnSchema? schemaCol) || schemaCol is null)
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                    reasons.Add($"Column '{name}' is not present in bound source schema '{binding.Schema.SourceTableName}'.");
+                    localResiduals.Add($"LocalUnknownColumn:{bareName}");
+                }
+                else if (!filterCap.SupportedNativeTypes.Contains(schemaCol.LocalNativeType))
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                    reasons.Add($"Field '{schemaCol.ExternalName}' (native type {schemaCol.LocalNativeType}) is outside source filter supported types.");
+                    localResiduals.Add($"LocalFilterField:{schemaCol.ExternalName}");
+                }
+                break;
+
             case SyntaxKind.Like:
                 bool ansi92Like = context.Ansi92Like || node.Alike;
                 if (filterCap.LikeDialect == SourceLikeDialect.Unknown
@@ -1238,7 +1475,8 @@ public static class PushdownEquivalenceChecker
     private static string ExtractBareColumnName(string rawName)
     {
         int dot = rawName.LastIndexOf('.');
-        return dot >= 0 && dot + 1 < rawName.Length ? rawName[(dot + 1)..] : rawName;
+        string bare = dot >= 0 && dot + 1 < rawName.Length ? rawName[(dot + 1)..] : rawName;
+        return bare.Length >= 2 && bare[0] == '[' && bare[^1] == ']' ? bare[1..^1] : bare;
     }
 
     private static bool ContainsPotentiallyErroringEvaluation(SyntaxNode node)
@@ -1507,21 +1745,63 @@ public sealed record SourceParameterBinding(
 
         if (baseVt == VarType.Date)
         {
-            if (!double.IsFinite(localValue.Double))
+            double oaDate = localValue.Double;
+            if (!double.IsFinite(oaDate) || oaDate <= -657435.0 || oaDate >= 2958466.0)
             {
                 bound = null;
                 failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
                 return false;
             }
-            if ((TimePrecision ?? SourceSqlType.TimePrecision) is int timePrec && timePrec == 0
-                && Math.Abs(localValue.Double - Math.Truncate(localValue.Double)) > 0d)
+            bool isDateOnlyTarget = string.Equals(SourceSqlType.SourceTypeName, "DATE", StringComparison.OrdinalIgnoreCase)
+                || SourceSqlType.SourceSqlTypeCode == 91; // ODBC SQL_TYPE_DATE
+            if (isDateOnlyTarget)
             {
-                bound = null;
-                failure = SqlFailure.Open(
-                    SqlPhase.Bind,
-                    "NotModelled.LinkedSource.SubDayTimePrecisionTruncation",
-                    $"Parameter '{Name}': time precision 0 would truncate fractional Date/Time value.");
-                return false;
+                if (Math.Abs(oaDate - Math.Truncate(oaDate)) > 0d)
+                {
+                    bound = null;
+                    failure = SqlFailure.Open(
+                        SqlPhase.Bind,
+                        "NotModelled.LinkedSource.SubDayTimePrecisionTruncation",
+                        $"Parameter '{Name}': DATE target would truncate sub-day time component.");
+                    return false;
+                }
+            }
+            else if ((TimePrecision ?? SourceSqlType.TimePrecision) is int timePrec)
+            {
+                // r-q49-dt2-draftprops: TimePrecision 0..7 specifies fractional-second digits (0 = whole seconds,
+                // 7 = 100ns ticks), never day-only truncation. Check sub-second ticks against 10^(7 - timePrec) for 0..6.
+                if (timePrec is < 0 or > 7)
+                {
+                    bound = null;
+                    failure = SqlFailure.Open(
+                        SqlPhase.Bind,
+                        "NotModelled.LinkedSource.TimePrecisionTruncation",
+                        $"Parameter '{Name}': unsupported TimePrecision {timePrec}.");
+                    return false;
+                }
+                if (timePrec < 7)
+                {
+                    long subSecondTicks = DateTime.FromOADate(oaDate).Ticks % TimeSpan.TicksPerSecond;
+                    long quantum = timePrec switch
+                    {
+                        0 => 10_000_000L,
+                        1 => 1_000_000L,
+                        2 => 100_000L,
+                        3 => 10_000L,
+                        4 => 1_000L,
+                        5 => 100L,
+                        _ => 10L,
+                    };
+                    if (subSecondTicks % quantum != 0)
+                    {
+                        bound = null;
+                        failure = SqlFailure.Open(
+                            SqlPhase.Bind,
+                            "NotModelled.LinkedSource.TimePrecisionTruncation",
+                            $"Parameter '{Name}': time precision {timePrec} would truncate fractional seconds.");
+                        return false;
+                    }
+                }
             }
         }
 
@@ -1544,8 +1824,9 @@ public sealed record SourceParameterBinding(
             }
             if (targetVt == VarType.R8)
             {
-                double d = (double)dv.ToDecimal();
-                if (!double.IsFinite(d))
+                decimal decVal = dv.ToDecimal();
+                double d = (double)decVal;
+                if (!double.IsFinite(d) || (decimal)d != decVal)
                 {
                     bound = null;
                     failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
@@ -1557,8 +1838,9 @@ public sealed record SourceParameterBinding(
             }
             if (targetVt == VarType.R4)
             {
-                float f = (float)dv.ToDecimal();
-                if (!float.IsFinite(f))
+                decimal decVal = dv.ToDecimal();
+                float f = (float)decVal;
+                if (!float.IsFinite(f) || (decimal)f != decVal)
                 {
                     bound = null;
                     failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
@@ -1631,12 +1913,27 @@ public sealed record SourceParameterBinding(
             if (targetVt is VarType.R8 or VarType.R4)
             {
                 decimal unscaled = decimal.FromOACurrency(rawCy);
-                double d = targetVt == VarType.R4 ? (double)(float)unscaled : (double)unscaled;
-                if (!double.IsFinite(d))
+                double d;
+                if (targetVt == VarType.R4)
                 {
-                    bound = null;
-                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
-                    return false;
+                    float f = (float)unscaled;
+                    if (!float.IsFinite(f) || (decimal)f != unscaled)
+                    {
+                        bound = null;
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
+                    d = f;
+                }
+                else
+                {
+                    d = (double)unscaled;
+                    if (!double.IsFinite(d) || (decimal)d != unscaled)
+                    {
+                        bound = null;
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
                 }
                 bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, 0, d, null);
                 failure = null;
@@ -1703,6 +2000,12 @@ public sealed record SourceParameterBinding(
                 double d = baseVt == VarType.R4
                     ? BitConverter.Int32BitsToSingle(unchecked((int)localValue.Int64))
                     : localValue.Double;
+                if (!double.IsFinite(d))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
                 if (targetVt == VarType.R4)
                 {
                     float f = (float)d;
@@ -1720,7 +2023,28 @@ public sealed record SourceParameterBinding(
             }
             if (TryReadSignedScalarInt64(localValue, baseVt, out long intForFloat))
             {
-                double d = targetVt == VarType.R4 ? (double)(float)intForFloat : intForFloat;
+                double d;
+                if (targetVt == VarType.R4)
+                {
+                    float f = (float)intForFloat;
+                    if (!IsExactInt64InSingle(intForFloat, f))
+                    {
+                        bound = null;
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
+                    d = f;
+                }
+                else
+                {
+                    d = (double)intForFloat;
+                    if (!IsExactInt64InDouble(intForFloat, d))
+                    {
+                        bound = null;
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
+                }
                 bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, 0, d, null);
                 failure = null;
                 return true;
@@ -1767,8 +2091,14 @@ public sealed record SourceParameterBinding(
             }
             if (baseVt == VarType.R4)
             {
-                double widened = BitConverter.Int32BitsToSingle(unchecked((int)localValue.Int64));
-                bound = new BoundSourceParameter(Index, Name, SourceSqlType, baseVt, false, 0, widened, null);
+                float f = BitConverter.Int32BitsToSingle(unchecked((int)localValue.Int64));
+                if (!float.IsFinite(f))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, baseVt, false, 0, f, null);
                 failure = null;
                 return true;
             }
@@ -1786,6 +2116,12 @@ public sealed record SourceParameterBinding(
             }
             if (baseVt is VarType.R8 or VarType.Date)
             {
+                if (!double.IsFinite(localValue.Double))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
                 bound = new BoundSourceParameter(Index, Name, SourceSqlType, baseVt, false, localValue.Int64, localValue.Double, null);
                 failure = null;
                 return true;
@@ -1802,6 +2138,18 @@ public sealed record SourceParameterBinding(
         failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
         return false;
     }
+
+    private static bool IsExactInt64InSingle(long value, float single) =>
+        float.IsFinite(single)
+        && single >= -9223372036854775808.0f
+        && single < 9223372036854775808.0f
+        && (long)single == value;
+
+    private static bool IsExactInt64InDouble(long value, double dbl) =>
+        double.IsFinite(dbl)
+        && dbl >= -9223372036854775808.0
+        && dbl < 9223372036854775808.0
+        && (long)dbl == value;
 
     private static bool TryReadSignedScalarInt64(in NativeVariant localValue, VarType baseVt, out long value)
     {

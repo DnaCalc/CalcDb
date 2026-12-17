@@ -177,10 +177,15 @@ public sealed unsafe class Wave75SqlCatalogFixesTests
         Assert.False(dt2ZeroPrec.TryBindValue(*textVal.Pointer, db.Context, out _, out SqlFailure? dt2Fail));
         Assert.Equal(3464, dt2Fail?.Number);
 
-        // Actual fractional VT_DATE on TimePrecision = 0 still refuses SubDayTimePrecisionTruncation.
-        var fracDate = new NativeVariant { Vt = (ushort)VarType.Date, Double = 46174.5 };
-        Assert.False(dt2ZeroPrec.TryBindValue(fracDate, db.Context, out _, out SqlFailure? truncFail));
-        Assert.Equal("NotModelled.LinkedSource.SubDayTimePrecisionTruncation", truncFail?.NotModelled);
+        // Whole-second VT_DATE (#2026-06-01 12:00:00#) succeeds on DATETIME2(0) (TimePrecision = 0 means 0 fractional-second
+        // digits, not day-only DATE truncation; BUG-CRB-084/093, r-q49-dt2-draftprops), while sub-second VT_DATE refuses cleanly.
+        var noonDate = new NativeVariant { Vt = (ushort)VarType.Date, Double = 46174.5 };
+        Assert.True(dt2ZeroPrec.TryBindValue(noonDate, db.Context, out BoundSourceParameter? boundNoon, out SqlFailure? noonFail), noonFail?.ToString());
+        Assert.Equal(46174.5, boundNoon!.DoubleBits);
+
+        var subSecDate = new NativeVariant { Vt = (ushort)VarType.Date, Double = 46174.5 + (0.5 / 86_400.0) };
+        Assert.False(dt2ZeroPrec.TryBindValue(subSecDate, db.Context, out _, out SqlFailure? truncFail));
+        Assert.Equal("NotModelled.LinkedSource.TimePrecisionTruncation", truncFail?.NotModelled);
     }
 
     [Fact]

@@ -448,7 +448,8 @@ public sealed class MultiParticipantOutcomeLedger
             {
                 continue;
             }
-            if (entry.IsDisconnected || entry.Outcome == SourceParticipantOutcome.Unresolved)
+            if (entry.Outcome == SourceParticipantOutcome.Unresolved
+                || (entry.IsDisconnected && entry.Outcome == SourceParticipantOutcome.SubmittedWithAcceptedIdentity))
             {
                 anyUnresolved = true;
                 entry.Outcome = SourceParticipantOutcome.Unresolved;
@@ -566,7 +567,12 @@ public sealed class MultiParticipantOutcomeLedger
         foreach (string id in _order)
         {
             ParticipantEntry entry = _participants[id];
-            if (entry.IsDisconnected || entry.Outcome == SourceParticipantOutcome.Unresolved)
+            if (entry.Outcome == SourceParticipantOutcome.NotSubmitted)
+            {
+                continue;
+            }
+            if (entry.Outcome == SourceParticipantOutcome.Unresolved
+                || (entry.IsDisconnected && entry.Outcome == SourceParticipantOutcome.SubmittedWithAcceptedIdentity))
             {
                 anyUnresolved = true;
                 allLinkedSucceeded = false;

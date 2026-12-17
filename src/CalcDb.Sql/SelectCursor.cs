@@ -189,6 +189,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     private readonly NativeVariant[] _parameters;
     private readonly NativeVariant[] _outerValues;
     private readonly NativeVariant[]? _subqueryCells;
+    private readonly bool[]? _cachedValid;
     private readonly bool _isSubquery;
     private readonly IOrderedSource<ResultRow> _producer;
     private readonly OccurrenceStore<ResultRow> _store;
@@ -238,6 +239,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         _parameters = prepared.Parameters;
         _outerValues = prepared.OuterValues;
         _subqueryCells = prepared.SubqueryCells;
+        _cachedValid = prepared.CachedValid;
         _isSubquery = prepared.IsSubquery;
         _constants = prepared.Constants;
         _constantIsGuid = prepared.ConstantIsGuid;
@@ -440,7 +442,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         CancellationToken cancellationToken = default) =>
         OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, executionOptions: executionOptions, cancellationToken: cancellationToken);
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, CancellationToken cancellationToken = default)
+    private static bool CheckOwnerAccessAndParametersFailure(BoundSelect plan, out SqlFailure? failure)
     {
         if (plan.WithOwnerAccess && !plan.IsCrosstab)
         {
@@ -460,7 +462,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (!plainOwnerAccess)
             {
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.WithOwnerAccessOption", "WITH OWNERACCESS OPTION on a query with clauses beyond plain single-table SELECT");
-                return null;
+                return false;
             }
         }
         if (plan.ParametersFailure is not null)
@@ -469,9 +471,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 // r-sql-1/b-parameters call 51: opening a query that declares one parameter with two types fails 3060.
                 failure = plan.ParametersFailure with { Phase = SqlPhase.Open };
-                return null;
+                return false;
             }
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterDeclarations", $"an open of a statement with deferred parameter failure {plan.ParametersFailure.Number}");
+            return false;
+        }
+        failure = null;
+        return true;
+    }
+
+    private static bool CheckBigIntParameters(BoundSelect plan, out SqlFailure? failure)
+    {
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            if (plan.Parameters[i].DaoType == 19)
+            {
+                // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, bi-params-ado-cmd-accdb:
+                // ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0 during query execution; refuse execution explicitly.
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.BigIntParameterExecution", $"executing a SELECT with bound BigInt parameter '{plan.Parameters[i].Name}' (ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0)");
+                return false;
+            }
+        }
+        failure = null;
+        return true;
+    }
+
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, CancellationToken cancellationToken = default)
+    {
+        if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
+        {
             return null;
         }
         if (!derived && database is ISqlActionDatabase actionDb && actionDb.Workspace.Depth > TransactionCoordinator.MaxWriteDepth)
@@ -526,15 +554,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = unionFail;
             return null;
         }
-        for (int i = 0; i < plan.Parameters.Count; i++)
+        if (!CheckBigIntParameters(plan, out failure))
         {
-            if (plan.Parameters[i].DaoType == 19)
-            {
-                // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, bi-params-ado-cmd-accdb:
-                // ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0 during query execution; refuse execution explicitly.
-                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.BigIntParameterExecution", $"executing a SELECT with bound BigInt parameter '{plan.Parameters[i].Name}' (ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0)");
-                return null;
-            }
+            return null;
         }
         var values = new NativeVariant[plan.Parameters.Count];
         for (int i = 0; i < values.Length; i++)
@@ -600,6 +622,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[]? outerValues,
         out SqlFailure? failure)
     {
+        if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
+        {
+            return null;
+        }
         if (plan.HasImplicitAggregateParameter)
         {
             failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.AggregateArgumentType", $"aggregate over implicit parameter in subquery with {plan.Parameters.Count} parameter(s) bound");
@@ -608,6 +634,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (plan.UnionTypeFailure is { } unionFail)
         {
             failure = unionFail;
+            return null;
+        }
+        if (!CheckBigIntParameters(plan, out failure))
+        {
             return null;
         }
         var values = new NativeVariant[plan.Parameters.Count];
@@ -864,10 +894,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
         ResultColumn col = _plan.ColumnList[column];
-        if (_subqueryCells is not null && col.Program.UsesSubqueries)
+        if (_cachedValid is not null)
         {
-            value = _subqueryCells[(row.Index * _plan.ColumnList.Count) + column];
-            return true;
+            int cellIdx = (row.Index * _plan.ColumnList.Count) + column;
+            if (_cachedValid[cellIdx])
+            {
+                value = _subqueryCells![cellIdx];
+                LastReadIsGuid = _types[column] == 15;
+                return true;
+            }
         }
         Stand(row);
         if (Kind == ResultKind.Dynaset
@@ -951,6 +986,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         failure = null;
         if (fieldType is not int ft || source.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
         {
+            return false;
+        }
+        if (ft == 10 && source.Vt == (ushort)VarType.Bstr)
+        {
+            ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(source.Pointer);
+            if ((rawBytes.Length & 1) != 0)
+            {
+                // evidence/r-expr-1/inv-string-functions (#130 MidB('abcd', 2): 7B -> 6B 006200630064),
+                // evidence/r-expr-1b/str-strconv-modes (#178 StrConv('abc', 128): 3B -> 2B 6162):
+                // projecting an odd-byte BSTR to a DAO Text (Field.Type = 10) column truncates the trailing odd byte
+                // to whole UTF-16 code units.
+                nint evenBstr = Bstrs.FromBytes(rawBytes[..(rawBytes.Length & ~1)]);
+                converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = evenBstr };
+                return true;
+            }
             return false;
         }
         if (ft == 10 && source.Vt == (ushort)VarType.Bool)
@@ -1620,6 +1670,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public NativeVariant[]? SubqueryCells { get; init; }
 
+        public bool[]? CachedValid { get; init; }
+
         public bool IsSubquery { get; init; }
 
         public bool JoinOrderIdentified { get; init; }
@@ -1921,6 +1973,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private NativeVariant[] _constants = [];
         private bool[] _constantIsGuid = [];
         private NativeVariant[]? _subqueryCells;
+        private bool[]? _cachedValid;
+        private Dictionary<int, NativeVariant[]>? _sortedCachedColumns;
+        private Dictionary<int, bool[]>? _sortedCachedValid;
         private IReadOnlyList<ResultColumn> _columns = plan.ColumnList;
         private NativeVariant[]? _pivotCells;
         private int _rowHeadingCount;
@@ -1994,6 +2049,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     SelectValues.Clear(ref _subqueryCells[i]);
                 }
             }
+            ClearSortedColumnCache();
             if (_pivotCells is not null)
             {
                 for (int i = 0; i < _pivotCells.Length; i++)
@@ -2006,6 +2062,135 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private SqlFailure At(ExpressionFailure f) => SqlFailure.Of(f, SqlPhase.Open, plan.Source, 0, plan.Source.Length);
 
         private static NativeVariant Copy(in NativeVariant v) => SelectValues.Copy(v);
+
+        private static bool IsVolatileOrExternalColumn(ResultColumn col) =>
+            col.Program.UsesSubqueries
+            || col.Program.BoundHostFunctions.Count > 0
+            || col.Program.UsesDomainFunctions
+            || (col.Root is not null && CallsVolatileFunction(col.Root));
+
+        private static bool CallsVolatileFunction(SyntaxNode root) =>
+            BoundSelect.Walk(root).Any(static n =>
+                n.Kind == SyntaxKind.Call
+                && n.Text is not null
+                && n.Text.Equals("Rnd", StringComparison.OrdinalIgnoreCase));
+
+        private void ClearSortedColumnCache()
+        {
+            if (_sortedCachedColumns is not null)
+            {
+                foreach (NativeVariant[] vals in _sortedCachedColumns.Values)
+                {
+                    for (int i = 0; i < vals.Length; i++)
+                    {
+                        SelectValues.Clear(ref vals[i]);
+                    }
+                }
+                _sortedCachedColumns = null;
+                _sortedCachedValid = null;
+            }
+        }
+
+        private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, out NativeVariant owned)
+        {
+            owned = default;
+            if (IsBarePrecision38DecimalRead(col, raw))
+            {
+                return false;
+            }
+            if (col.Origin == ColumnOrigin.Expression)
+            {
+                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure))
+                {
+                    owned = projected;
+                    return true;
+                }
+                if (projFailure is not null)
+                {
+                    return false;
+                }
+            }
+            else if (col.Origin == ColumnOrigin.Parameter && TryProjectParameterValue(raw, _types[column], out NativeVariant paramProjected))
+            {
+                owned = paramProjected;
+                return true;
+            }
+            owned = Copy(raw);
+            return true;
+        }
+
+        private static void ClearSortCaches(
+            Dictionary<int, NativeVariant[]>? rawCache,
+            Dictionary<int, NativeVariant[]>? projectedCache)
+        {
+            if (rawCache is not null)
+            {
+                foreach (NativeVariant[] vals in rawCache.Values)
+                {
+                    for (int i = 0; i < vals.Length; i++)
+                    {
+                        SelectValues.Clear(ref vals[i]);
+                    }
+                }
+            }
+            if (projectedCache is not null)
+            {
+                foreach (NativeVariant[] vals in projectedCache.Values)
+                {
+                    for (int i = 0; i < vals.Length; i++)
+                    {
+                        SelectValues.Clear(ref vals[i]);
+                    }
+                }
+            }
+        }
+
+        private void SaveSortedColumnCache(
+            int[] order,
+            Dictionary<int, NativeVariant[]>? rawCache,
+            Dictionary<int, NativeVariant[]>? projectedCache,
+            Dictionary<int, bool[]>? projectedValid)
+        {
+            if (rawCache is not null)
+            {
+                foreach (NativeVariant[] vals in rawCache.Values)
+                {
+                    for (int i = 0; i < vals.Length; i++)
+                    {
+                        SelectValues.Clear(ref vals[i]);
+                    }
+                }
+            }
+            ClearSortedColumnCache();
+            if (projectedCache is null || projectedValid is null)
+            {
+                return;
+            }
+            _sortedCachedColumns = new Dictionary<int, NativeVariant[]>(projectedCache.Count);
+            _sortedCachedValid = new Dictionary<int, bool[]>(projectedCache.Count);
+            foreach ((int oc, NativeVariant[] srcVals) in projectedCache)
+            {
+                bool[] srcValid = projectedValid[oc];
+                var orderedVals = new NativeVariant[order.Length];
+                var orderedValid = new bool[order.Length];
+                for (int i = 0; i < order.Length; i++)
+                {
+                    int orig = order[i];
+                    if (srcValid[orig])
+                    {
+                        orderedVals[i] = srcVals[orig];
+                        srcVals[orig] = default;
+                        orderedValid[i] = true;
+                    }
+                }
+                for (int i = 0; i < srcVals.Length; i++)
+                {
+                    SelectValues.Clear(ref srcVals[i]);
+                }
+                _sortedCachedColumns[oc] = orderedVals;
+                _sortedCachedValid[oc] = orderedValid;
+            }
+        }
 
         /// <summary>
         /// Evaluates a row-dependent column and applies the same static DAO Field.Type projection as <see cref="Read"/>,
@@ -2214,11 +2399,45 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     rows[i] = rows[i] with { Index = i };
                 }
+                if (_sortedCachedColumns is not null)
+                {
+                    if (rows.Count > 0)
+                    {
+                        _subqueryCells ??= new NativeVariant[rows.Count * n];
+                        _cachedValid ??= new bool[rows.Count * n];
+                        foreach ((int oc, NativeVariant[] vals) in _sortedCachedColumns)
+                        {
+                            bool[] validArr = _sortedCachedValid![oc];
+                            int take = Math.Min(rows.Count, vals.Length);
+                            for (int r = 0; r < take; r++)
+                            {
+                                if (validArr[r])
+                                {
+                                    int cellIdx = (r * n) + oc;
+                                    _subqueryCells[cellIdx] = vals[r];
+                                    vals[r] = default;
+                                    _cachedValid[cellIdx] = true;
+                                }
+                            }
+                            for (int r = take; r < vals.Length; r++)
+                            {
+                                SelectValues.Clear(ref vals[r]);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ClearSortedColumnCache();
+                    }
+                    _sortedCachedColumns = null;
+                    _sortedCachedValid = null;
+                }
                 // r-q53-conv-abspos-subq-loc/subq-scalar-corr-dao-*, r-sql-1/sub-scalar:
                 // evaluate SELECT-list subqueries at Open so multi-row scalar 3354 fails OpenRecordset.
                 if (hasSelectSubquery && rows.Count > 0)
                 {
-                    _subqueryCells = new NativeVariant[rows.Count * n];
+                    _subqueryCells ??= new NativeVariant[rows.Count * n];
+                    _cachedValid ??= new bool[rows.Count * n];
                     for (int r = 0; r < rows.Count; r++)
                     {
                         Stand(rows[r]);
@@ -2228,11 +2447,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             {
                                 continue;
                             }
+                            int cellIdx = (r * n) + c;
+                            if (_cachedValid[cellIdx])
+                            {
+                                continue;
+                            }
                             if (!EvaluateProjected(c, SqlPhase.Open, out NativeVariant cell, out failure))
                             {
                                 return null;
                             }
-                            _subqueryCells[(r * n) + c] = cell;
+                            _subqueryCells[cellIdx] = cell;
+                            _cachedValid[cellIdx] = true;
                         }
                     }
                 }
@@ -2303,6 +2528,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 Parameters = parameters,
                 OuterValues = outerValues,
                 SubqueryCells = _subqueryCells,
+                CachedValid = _cachedValid,
                 IsSubquery = isSubquery,
                 JoinOrderIdentified = _joinOrderIdentified,
                 Ambiguity = ambiguity,
@@ -2904,30 +3130,68 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int n = plan.ColumnList.Count;
             var first = new NativeVariant[n];
             var firstOk = new bool[n];
+            var firstOwned = new bool[n];
             foreach ((int start, int count, string reason) in _runs)
             {
                 var columns = new bool[n];
                 for (int c = 0; c < n; c++)
                 {
-                    if (_constants[c].Vt != (ushort)VarType.Empty)
+                    if (_constants[c].Vt != (ushort)VarType.Empty || _reads[c] is not null)
                     {
                         continue;
                     }
+                    ResultColumn col = plan.ColumnList[c];
+                    bool cacheVolatile = IsVolatileOrExternalColumn(col);
+                    firstOwned[c] = false;
                     for (int i = start; i < start + count && !columns[c]; i++)
                     {
-                        Stand(rows[i]);
-                        bool ok = EvaluateProjected(c, SqlPhase.Read, out NativeVariant v, out _);
+                        int cellIdx = (rows[i].Index * n) + c;
+                        bool ok;
+                        NativeVariant v;
+                        bool owned;
+                        if (_cachedValid is not null && _cachedValid[cellIdx])
+                        {
+                            ok = true;
+                            v = _subqueryCells![cellIdx];
+                            owned = false;
+                        }
+                        else
+                        {
+                            Stand(rows[i]);
+                            ok = EvaluateProjected(c, SqlPhase.Read, out v, out _);
+                            if (ok && cacheVolatile)
+                            {
+                                _subqueryCells ??= new NativeVariant[rows.Count * n];
+                                _cachedValid ??= new bool[rows.Count * n];
+                                _subqueryCells[cellIdx] = v;
+                                _cachedValid[cellIdx] = true;
+                                owned = false;
+                            }
+                            else
+                            {
+                                owned = ok;
+                            }
+                        }
                         if (i == start)
                         {
                             firstOk[c] = ok;
                             first[c] = v;
+                            firstOwned[c] = owned;
                             continue;
                         }
                         // A row whose read fails, beside one whose read succeeds, differs from it.
                         columns[c] = ok != firstOk[c] || (ok && !Same(first[c], v));
-                        SelectValues.Clear(ref v);
+                        if (owned)
+                        {
+                            SelectValues.Clear(ref v);
+                        }
                     }
-                    SelectValues.Clear(ref first[c]);
+                    if (firstOwned[c])
+                    {
+                        SelectValues.Clear(ref first[c]);
+                    }
+                    first[c] = default;
+                    firstOwned[c] = false;
                 }
                 if (!columns.Any(d => d))
                 {
@@ -5277,6 +5541,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     failure = read with { Phase = SqlPhase.Open };
                                     return null;
                                 }
+                                // Mixed UNION / UNION ALL failing arms have no retained oracle record (evidence/r-sql-1/union-error-order
+                                // and evidence/r-par-1/err-union-bad-late-arm cover pure UNION and pure UNION ALL only), so any
+                                // statement containing UNION ALL outside those recorded shapes stays refused as NotModelled.UnionAllRowFailure.
                                 failure = read.IsNotModelled ? read with { Phase = SqlPhase.Open }
                                     : plan.ArmAll.Any(all => all) ? SqlFailure.Open(SqlPhase.Open, "NotModelled.UnionAllRowFailure", $"a failing value in a UNION ALL arm ({read}): ACE raises 3071 at MoveNext and reads Null")
                                     : read with { Phase = SqlPhase.Open };
@@ -5660,21 +5927,82 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             int k = plan.Order.Count;
             ClearSlots(_keys);
-            foreach (ResultRow row in rows)
+            Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
+            Dictionary<int, bool[]>? sortRowPopulated = null;
+            Dictionary<int, NativeVariant[]>? sortProjectedCache = null;
+            Dictionary<int, bool[]>? sortProjectedValid = null;
+            for (int j = 0; j < k; j++)
             {
-                Stand(row);
-                foreach (OrderKey key in plan.Order)
+                int oc = plan.Order[j].OutputColumnIndex;
+                if (oc >= 0
+                    && oc < plan.ColumnList.Count
+                    && _constants[oc].Vt == (ushort)VarType.Empty
+                    && _reads[oc] is null
+                    && IsVolatileOrExternalColumn(plan.ColumnList[oc]))
                 {
-                    if (!key.Program.Evaluate(this))
+                    sortRawKeyCache ??= [];
+                    sortRowPopulated ??= [];
+                    sortProjectedCache ??= [];
+                    sortProjectedValid ??= [];
+                    if (!sortRawKeyCache.ContainsKey(oc))
                     {
-                        failure = At(key.Program.LastFailure!);
-                        return null;
+                        sortRawKeyCache[oc] = new NativeVariant[rows.Count];
+                        sortRowPopulated[oc] = new bool[rows.Count];
+                        sortProjectedCache[oc] = new NativeVariant[rows.Count];
+                        sortProjectedValid[oc] = new bool[rows.Count];
                     }
-                    NativeVariant kv = key.Program.Value;
+                }
+            }
+            for (int r = 0; r < rows.Count; r++)
+            {
+                ResultRow row = rows[r];
+                Stand(row);
+                for (int j = 0; j < k; j++)
+                {
+                    OrderKey key = plan.Order[j];
+                    int oc = key.OutputColumnIndex;
+                    NativeVariant kv;
+                    if (oc >= 0 && oc < _constants.Length && _constants[oc].Vt != (ushort)VarType.Empty)
+                    {
+                        kv = _constants[oc];
+                    }
+                    else if (oc >= 0 && sortRawKeyCache is not null && sortRawKeyCache.TryGetValue(oc, out NativeVariant[]? rawArr))
+                    {
+                        bool[] popArr = sortRowPopulated![oc];
+                        if (!popArr[r])
+                        {
+                            ResultColumn col = plan.ColumnList[oc];
+                            if (!col.Program.Evaluate(this))
+                            {
+                                ClearSortCaches(sortRawKeyCache, sortProjectedCache);
+                                failure = At(col.Program.LastFailure!);
+                                return null;
+                            }
+                            rawArr[r] = Copy(col.Program.Value);
+                            popArr[r] = true;
+                            if (TryProjectSortedColumnValue(col, oc, col.Program.Value, out NativeVariant projected))
+                            {
+                                sortProjectedCache![oc][r] = projected;
+                                sortProjectedValid![oc][r] = true;
+                            }
+                        }
+                        kv = rawArr[r];
+                    }
+                    else
+                    {
+                        if (!key.Program.Evaluate(this))
+                        {
+                            ClearSortCaches(sortRawKeyCache, sortProjectedCache);
+                            failure = At(key.Program.LastFailure!);
+                            return null;
+                        }
+                        kv = key.Program.Value;
+                    }
                     if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr)
                     {
                         if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure))
                         {
+                            ClearSortCaches(sortRawKeyCache, sortProjectedCache);
                             failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
                             return null;
                         }
@@ -5695,6 +6023,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool allEqual = AreAllOrderKeysEqual(rows.Count, k, ref refused);
                 if (refused)
                 {
+                    ClearSortCaches(sortRawKeyCache, sortProjectedCache);
                     _compositeSlab = null;
                     _compositeOffsets = null;
                     failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY over values of types the relational order does not rank against each other (text and number, Decimal)");
@@ -5706,6 +6035,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         // evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1):
                         // TMemo18 (18 rows sharing a 255-char prefix) preserves insertion/PK order (+1) for ASC and DESC.
+                        SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                         _ordered = order;
                         return [.. order.Select(i => rows[i])];
                     }
@@ -5716,6 +6046,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (allEqual)
                     {
                         ApplyAceSnapshotAllEqualSort(order);
+                        SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                         _ordered = order;
                         return [.. order.Select(i => rows[i])];
                     }
@@ -5729,11 +6060,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             });
             if (refused)
             {
+                ClearSortCaches(sortRawKeyCache, sortProjectedCache);
                 _compositeSlab = null;
                 _compositeOffsets = null;
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY over values of types the relational order does not rank against each other (text and number, Decimal)");
                 return null;
             }
+            SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
             _ordered = order;
             List<ResultRow> sorted = [.. order.Select(i => rows[i])];
             if (tieOpen is not null)
@@ -5794,13 +6127,39 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     for (int j = 0; j < k; j++)
                     {
                         OrderKey key = plan.Order[j];
-                        if (!key.Program.Evaluate(this))
+                        int oc = key.OutputColumnIndex;
+                        int reusedPrior = -1;
+                        if (oc >= 0)
                         {
-                            ClearProbe(keyRow, j);
-                            failure = At(key.Program.LastFailure!);
-                            return null;
+                            for (int prev = 0; prev < j; prev++)
+                            {
+                                if (plan.Order[prev].OutputColumnIndex == oc && plan.Order[prev].CoerceToText == key.CoerceToText)
+                                {
+                                    reusedPrior = prev;
+                                    break;
+                                }
+                            }
                         }
-                        NativeVariant kv = key.Program.Value;
+                        if (reusedPrior >= 0)
+                        {
+                            keyRow[j] = Copy(keyRow[reusedPrior]);
+                            continue;
+                        }
+                        NativeVariant kv;
+                        if (oc >= 0 && oc < _constants.Length && _constants[oc].Vt != (ushort)VarType.Empty)
+                        {
+                            kv = _constants[oc];
+                        }
+                        else
+                        {
+                            if (!key.Program.Evaluate(this))
+                            {
+                                ClearProbe(keyRow, j);
+                                failure = At(key.Program.LastFailure!);
+                                return null;
+                            }
+                            kv = key.Program.Value;
+                        }
                         if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr)
                         {
                             if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure))

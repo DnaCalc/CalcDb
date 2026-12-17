@@ -664,16 +664,27 @@ public sealed class LinkedSourcePushdownTests
             Assert.Equal(SourceParticipantOutcome.Unresolved, receipt.LinkedParticipants[0].Outcome);
             Assert.True(receipt.LinkedParticipants[0].IsDisconnected);
 
-            // Disconnected participant in SettleCommit also reports UnresolvedRequiresObservation.
+            // Post-commit disconnect preserves Succeeded (BUG-CRB-084/093); in-flight disconnect reports UnresolvedRequiresObservation.
             var ledger5 = new MultiParticipantOutcomeLedger();
             ledger5.EnlistParticipant("odbcD2", discOdbc, odbcWs2Iso1CredA);
             Assert.True(ledger5.TryBeginTransaction(out _));
             ledger5.MarkSubmitted("odbcD2", acceptedOperationId: 4002, provisionalRowsAffected: 1);
             ledger5.RecordCommitSuccess("odbcD2", 1);
-            ledger5.RecordDisconnect("odbcD2", "socket closed before local commit");
+            ledger5.RecordDisconnect("odbcD2", "socket closed after remote commit");
             MultiParticipantLedgerReceipt discCommit = ledger5.SettleCommit(LocalParticipantDisposition.Committed);
-            Assert.Equal(MultiParticipantCommitOutcome.UnresolvedRequiresObservation, discCommit.OverallOutcome);
-            Assert.Equal(SourceParticipantOutcome.Unresolved, discCommit.LinkedParticipants[0].Outcome);
+            Assert.Equal(MultiParticipantCommitOutcome.AllCommitted, discCommit.OverallOutcome);
+            Assert.Equal(SourceParticipantOutcome.Succeeded, discCommit.LinkedParticipants[0].Outcome);
+            Assert.True(discCommit.LinkedParticipants[0].IsDisconnected);
+
+            var ledger6 = new MultiParticipantOutcomeLedger();
+            ledger6.EnlistParticipant("odbcD3", discOdbc, odbcWs2Iso1CredA);
+            Assert.True(ledger6.TryBeginTransaction(out _));
+            ledger6.MarkSubmitted("odbcD3", acceptedOperationId: 4003, provisionalRowsAffected: 1);
+            ledger6.RecordDisconnect("odbcD3", "socket closed while submitted commit in flight");
+            MultiParticipantLedgerReceipt inFlightDiscCommit = ledger6.SettleCommit(LocalParticipantDisposition.Committed);
+            Assert.Equal(MultiParticipantCommitOutcome.UnresolvedRequiresObservation, inFlightDiscCommit.OverallOutcome);
+            Assert.Equal(SourceParticipantOutcome.Unresolved, inFlightDiscCommit.LinkedParticipants[0].Outcome);
+            Assert.True(inFlightDiscCommit.LinkedParticipants[0].IsDisconnected);
         }
     }
 

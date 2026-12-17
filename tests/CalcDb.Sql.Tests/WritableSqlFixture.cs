@@ -195,6 +195,12 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     public bool IsQuery(string name) =>
         _catalog.TablesContainer is int container && _catalog.Entries.Any(e => e.ParentId == container && e.Type == 5 && NamesEqual(e.Name, name));
 
+    public bool IsSystemTable(string name, TableDefinition table) =>
+        table.TableType == 0x53
+        || CatalogObjectClassifier.IsRestrictedComplexSystemTableName(name)
+        || (_catalog.LocalTables(D).FirstOrDefault(e => NamesEqual(e.Name, name)) is { } entry
+            && (entry.Flags & unchecked((int)0x80000000)) != 0);
+
     public SavedQuery? SavedQuery(string name) =>
         _queries?.Queries.FirstOrDefault(q => NamesEqual(q.Name, name));
 
