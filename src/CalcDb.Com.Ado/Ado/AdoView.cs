@@ -434,6 +434,8 @@ internal sealed unsafe class AdoFilterExpression
         private readonly bool _singleClauseOnly = singleClauseOnly;
         private int _pos = 0;
 
+        private const int MaxParenDepth = 64;
+
         public List<List<AdoFilterPredicate>>? ParseAll(out AdoError? adoError, out Failure? refusal)
         {
             adoError = null;
@@ -445,54 +447,21 @@ internal sealed unsafe class AdoFilterExpression
                 return null;
             }
 
-            var branches = new List<List<AdoFilterPredicate>>();
-            while (true)
+            List<List<AdoFilterPredicate>>? branches;
+            if (_singleClauseOnly)
             {
-                SkipWhitespace();
-                bool grouped = false;
-                if (!_singleClauseOnly && _pos < _src.Length && _src[_pos] == '(')
+                if (!TryParsePredicate(out AdoFilterPredicate single, out adoError, out refusal))
                 {
-                    grouped = true;
-                    _pos++;
+                    return null;
                 }
-
-                var andBranch = new List<AdoFilterPredicate>();
-                while (true)
+                branches = [[single]];
+            }
+            else
+            {
+                branches = ParseOrExpr(depth: 0, out adoError, out refusal);
+                if (branches is null)
                 {
-                    if (!TryParsePredicate(out AdoFilterPredicate pred, out adoError, out refusal))
-                    {
-                        return null;
-                    }
-                    andBranch.Add(pred);
-                    SkipWhitespace();
-                    if (_singleClauseOnly)
-                    {
-                        break;
-                    }
-                    if (!TryConsumeKeyword("AND"))
-                    {
-                        break;
-                    }
-                }
-                if (grouped)
-                {
-                    SkipWhitespace();
-                    if (_pos >= _src.Length || _src[_pos] != ')')
-                    {
-                        adoError = AdoErrors.ArgumentsWrongType;
-                        return null;
-                    }
-                    _pos++;
-                }
-                branches.Add(andBranch);
-                SkipWhitespace();
-                if (_singleClauseOnly)
-                {
-                    break;
-                }
-                if (!TryConsumeKeyword("OR"))
-                {
-                    break;
+                    return null;
                 }
             }
 
@@ -503,6 +472,104 @@ internal sealed unsafe class AdoFilterExpression
                 return null;
             }
             return branches;
+        }
+
+        private List<List<AdoFilterPredicate>>? ParseOrExpr(int depth, out AdoError? adoError, out Failure? refusal)
+        {
+            List<List<AdoFilterPredicate>>? first = ParseAndOrGroup(allowOr: true, depth, out adoError, out refusal);
+            if (first is null)
+            {
+                return null;
+            }
+            List<List<AdoFilterPredicate>> branches = first;
+            while (true)
+            {
+                SkipWhitespace();
+                if (!TryConsumeKeyword("OR"))
+                {
+                    break;
+                }
+                List<List<AdoFilterPredicate>>? next = ParseAndOrGroup(allowOr: true, depth, out adoError, out refusal);
+                if (next is null)
+                {
+                    return null;
+                }
+                branches.AddRange(next);
+            }
+            return branches;
+        }
+
+        private List<List<AdoFilterPredicate>>? ParseAndOrGroup(bool allowOr, int depth, out AdoError? adoError, out Failure? refusal)
+        {
+            List<List<AdoFilterPredicate>>? left = ParseAtom(allowOr, depth, out adoError, out refusal);
+            if (left is null)
+            {
+                return null;
+            }
+            SkipWhitespace();
+            if (!TryConsumeKeyword("AND"))
+            {
+                return left;
+            }
+            // ADO Filter requires DNF: OR may not be nested inside AND
+            // (evidence/r-ado-1b/view-filter-operators call 42: "(L = 20 OR L = 30) AND S <> 'alpha'" -> 0x800A0BB9).
+            if (left.Count > 1)
+            {
+                adoError = AdoErrors.ArgumentsWrongType;
+                return null;
+            }
+            List<AdoFilterPredicate> conjunct = left[0];
+            while (true)
+            {
+                List<List<AdoFilterPredicate>>? right = ParseAtom(allowOr: false, depth, out adoError, out refusal);
+                if (right is null)
+                {
+                    return null;
+                }
+                conjunct.AddRange(right[0]);
+                SkipWhitespace();
+                if (!TryConsumeKeyword("AND"))
+                {
+                    break;
+                }
+            }
+            return [conjunct];
+        }
+
+        private List<List<AdoFilterPredicate>>? ParseAtom(bool allowOr, int depth, out AdoError? adoError, out Failure? refusal)
+        {
+            adoError = null;
+            refusal = null;
+            SkipWhitespace();
+            if (_pos < _src.Length && _src[_pos] == '(')
+            {
+                if (depth >= MaxParenDepth)
+                {
+                    adoError = AdoErrors.ArgumentsWrongType;
+                    return null;
+                }
+                _pos++;
+                List<List<AdoFilterPredicate>>? inner = allowOr
+                    ? ParseOrExpr(depth + 1, out adoError, out refusal)
+                    : ParseAndOrGroup(allowOr: false, depth + 1, out adoError, out refusal);
+                if (inner is null)
+                {
+                    return null;
+                }
+                SkipWhitespace();
+                if (_pos >= _src.Length || _src[_pos] != ')')
+                {
+                    adoError = AdoErrors.ArgumentsWrongType;
+                    return null;
+                }
+                _pos++;
+                return inner;
+            }
+            if (!TryParsePredicate(out AdoFilterPredicate pred, out adoError, out refusal))
+            {
+                return null;
+            }
+            return [[pred]];
         }
 
         private bool TryParsePredicate(out AdoFilterPredicate pred, out AdoError? adoError, out Failure? refusal)

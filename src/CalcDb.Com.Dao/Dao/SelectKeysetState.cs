@@ -33,10 +33,11 @@ internal sealed class SelectKeysetState
 
     public bool HasLiveAddedRows => _liveCount > 0;
 
-    public (ulong PublishedSerial, PrivateOverlay? Overlay, int Count)? CachedUnmovedJoinCount { get; set; }
+    public (ulong ParentPublishedSerial, ulong ChildPublishedSerial, int Count)? CachedUnmovedJoinCount { get; set; }
 
     public int AppendInserted(RowId? primary, RowId? secondary = null, ExplicitFrame? addedInFrame = null)
     {
+        CachedUnmovedJoinCount = null;
         _slots ??= [];
         _slots.Add(new SlotEntry(new AppendedKeysetRow(primary, secondary), addedInFrame));
         _liveCount++;
@@ -54,6 +55,7 @@ internal sealed class SelectKeysetState
     {
         if (_slots is not null && slotIndex >= 0 && slotIndex < _slots.Count && _slots[slotIndex].Row is { } existing)
         {
+            CachedUnmovedJoinCount = null;
             removed = existing;
             _slots[slotIndex] = _slots[slotIndex] with { Row = null };
             _liveCount--;
@@ -69,6 +71,7 @@ internal sealed class SelectKeysetState
     /// </summary>
     public void PromoteFrame(ExplicitFrame committed, ExplicitFrame? parent)
     {
+        CachedUnmovedJoinCount = null;
         if (_slots is null)
         {
             return;
