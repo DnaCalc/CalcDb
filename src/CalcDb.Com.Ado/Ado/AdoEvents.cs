@@ -73,7 +73,7 @@ internal static unsafe class AdoEvents
         args[1] = Unknown(error);
         args[2] = ByRefInt32(&adStatus);
         args[3] = Unknown(connection);
-        InvokeWithError(point, DispIdBeginTransComplete, args, error);
+        InvokeRetained(point, DispIdBeginTransComplete, args, connection, error);
     }
 
     public static void RollbackTransComplete(ConnectionPoint point, AdoErrorObject? error, int status, ConnectionObject connection)
@@ -87,7 +87,7 @@ internal static unsafe class AdoEvents
         args[0] = Unknown(error);
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(connection);
-        InvokeWithError(point, DispIdRollbackTransComplete, args, error);
+        InvokeRetained(point, DispIdRollbackTransComplete, args, connection, error);
     }
 
     public static void CommitTransComplete(ConnectionPoint point, AdoErrorObject? error, int status, ConnectionObject connection)
@@ -101,7 +101,7 @@ internal static unsafe class AdoEvents
         args[0] = Unknown(error);
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(connection);
-        InvokeWithError(point, DispIdCommitTransComplete, args, error);
+        InvokeRetained(point, DispIdCommitTransComplete, args, connection, error);
     }
 
     public static void WillConnect(
@@ -130,7 +130,7 @@ internal static unsafe class AdoEvents
             args[3] = ByRefInt32(&opt);
             args[4] = ByRefInt32(&adStatus);
             args[5] = Unknown(connection);
-            point.Invoke(DispIdWillConnect, args);
+            InvokeRetained(point, DispIdWillConnect, args, connection);
         }
         finally
         {
@@ -151,7 +151,7 @@ internal static unsafe class AdoEvents
         args[0] = Unknown(error);
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(connection);
-        InvokeWithError(point, DispIdConnectComplete, args, error);
+        InvokeRetained(point, DispIdConnectComplete, args, connection, error);
     }
 
     public static void Disconnect(ConnectionPoint point, ConnectionObject connection)
@@ -164,7 +164,7 @@ internal static unsafe class AdoEvents
         Span<NativeVariant> args = stackalloc NativeVariant[2];
         args[0] = ByRefInt32(&adStatus);
         args[1] = Unknown(connection);
-        point.Invoke(DispIdDisconnect, args);
+        InvokeRetained(point, DispIdDisconnect, args, connection);
     }
 
     public static void WillExecute(
@@ -197,7 +197,7 @@ internal static unsafe class AdoEvents
             args[5] = Unknown(command);
             args[6] = Unknown(recordset);
             args[7] = Unknown(connection);
-            point.Invoke(DispIdWillExecute, args);
+            InvokeRetained(point, DispIdWillExecute, args, connection, command, recordset);
         }
         finally
         {
@@ -226,7 +226,7 @@ internal static unsafe class AdoEvents
         args[3] = Unknown(command);
         args[4] = Unknown(recordset);
         args[5] = Unknown(connection);
-        InvokeWithError(point, DispIdExecuteComplete, args, error);
+        InvokeRetained(point, DispIdExecuteComplete, args, connection, command, recordset, error);
     }
 
     // ---- RecordsetEvents ----
@@ -246,7 +246,7 @@ internal static unsafe class AdoEvents
             args[1] = DispatchArray(psa);
             args[2] = ByRefInt32(&adStatus);
             args[3] = Unknown(recordset);
-            point.Invoke(DispIdWillChangeField, args);
+            InvokeRetained(point, DispIdWillChangeField, args, recordset);
         }
         finally
         {
@@ -273,7 +273,7 @@ internal static unsafe class AdoEvents
             args[2] = Unknown(error);
             args[3] = ByRefInt32(&adStatus);
             args[4] = Unknown(recordset);
-            InvokeWithError(point, DispIdFieldChangeComplete, args, error);
+            InvokeRetained(point, DispIdFieldChangeComplete, args, recordset, error);
         }
         finally
         {
@@ -296,7 +296,7 @@ internal static unsafe class AdoEvents
         args[1] = Int32(recordCount);
         args[2] = ByRefInt32(&adStatus);
         args[3] = Unknown(recordset);
-        point.Invoke(DispIdWillChangeRecord, args);
+        InvokeRetained(point, DispIdWillChangeRecord, args, recordset);
     }
 
     public static void RecordChangeComplete(ConnectionPoint point, int reason, int recordCount, AdoErrorObject? error, int status, RecordsetObject recordset)
@@ -312,7 +312,7 @@ internal static unsafe class AdoEvents
         args[2] = Unknown(error);
         args[3] = ByRefInt32(&adStatus);
         args[4] = Unknown(recordset);
-        InvokeWithError(point, DispIdRecordChangeComplete, args, error);
+        InvokeRetained(point, DispIdRecordChangeComplete, args, recordset, error);
     }
 
     public static void WillChangeRecordset(ConnectionPoint point, int reason, RecordsetObject recordset)
@@ -326,7 +326,7 @@ internal static unsafe class AdoEvents
         args[0] = Int32(reason);
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(recordset);
-        point.Invoke(DispIdWillChangeRecordset, args);
+        InvokeRetained(point, DispIdWillChangeRecordset, args, recordset);
     }
 
     public static void RecordsetChangeComplete(ConnectionPoint point, int reason, AdoErrorObject? error, int status, RecordsetObject recordset)
@@ -341,7 +341,7 @@ internal static unsafe class AdoEvents
         args[1] = Unknown(error);
         args[2] = ByRefInt32(&adStatus);
         args[3] = Unknown(recordset);
-        InvokeWithError(point, DispIdRecordsetChangeComplete, args, error);
+        InvokeRetained(point, DispIdRecordsetChangeComplete, args, recordset, error);
     }
 
     public static void WillMove(ConnectionPoint point, int reason, int status, RecordsetObject recordset)
@@ -355,7 +355,7 @@ internal static unsafe class AdoEvents
         args[0] = Int32(reason);
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(recordset);
-        point.Invoke(DispIdWillMove, args);
+        InvokeRetained(point, DispIdWillMove, args, recordset);
     }
 
     public static void MoveComplete(ConnectionPoint point, int reason, AdoErrorObject? error, int status, RecordsetObject recordset)
@@ -370,7 +370,7 @@ internal static unsafe class AdoEvents
         args[1] = Unknown(error);
         args[2] = ByRefInt32(&adStatus);
         args[3] = Unknown(recordset);
-        InvokeWithError(point, DispIdMoveComplete, args, error);
+        InvokeRetained(point, DispIdMoveComplete, args, recordset, error);
     }
 
     public static void EndOfRecordset(ConnectionPoint point, RecordsetObject recordset)
@@ -385,22 +385,37 @@ internal static unsafe class AdoEvents
         args[0] = ByRefBool(&moreData);
         args[1] = ByRefInt32(&adStatus);
         args[2] = Unknown(recordset);
-        point.Invoke(DispIdEndOfRecordset, args);
+        InvokeRetained(point, DispIdEndOfRecordset, args, recordset);
     }
 
     // ---- VARIANT & SAFEARRAY helpers ----
 
-    private static void InvokeWithError(ConnectionPoint point, int dispId, ReadOnlySpan<NativeVariant> args, AdoErrorObject? error)
+    private static void InvokeRetained(
+        ConnectionPoint point,
+        int dispId,
+        ReadOnlySpan<NativeVariant> args,
+        ComObject? obj1,
+        ComObject? obj2 = null,
+        ComObject? obj3 = null,
+        ComObject? obj4 = null)
     {
-        // Retain pError across multi-sink synchronous dispatch so a sink clearing Connection.Errors cannot free it early.
-        error?.AddRef();
+        // BUG-CRB-059 (II-13 §§11, 15; R-ADO-1 ADO-EVENT): retain event-source and error COM objects across
+        // synchronous multi-sink dispatch so a first sink releasing the last external reference (or clearing
+        // Connection.Errors) cannot free an argument before subsequent sinks run.
+        obj1?.AddRef();
+        obj2?.AddRef();
+        obj3?.AddRef();
+        obj4?.AddRef();
         try
         {
             point.Invoke(dispId, args);
         }
         finally
         {
-            error?.Release();
+            obj4?.Release();
+            obj3?.Release();
+            obj2?.Release();
+            obj1?.Release();
         }
     }
 
@@ -482,18 +497,27 @@ internal static unsafe class AdoEvents
             return 0;
         }
         void* data = null;
-        if (OleAut.SafeArrayAccessData(psa, &data) >= 0 && data is not null)
+        int hr = OleAut.SafeArrayAccessData(psa, &data);
+        if (hr < 0)
         {
-            try
-            {
-                nint disp = field.Head(0);
-                field.AddRef();
-                *(nint*)data = disp;
-            }
-            finally
-            {
-                OleAut.SafeArrayUnaccessData(psa);
-            }
+            OleAut.SafeArrayDestroy(psa);
+            return 0;
+        }
+        if (data is null)
+        {
+            OleAut.SafeArrayUnaccessData(psa);
+            OleAut.SafeArrayDestroy(psa);
+            return 0;
+        }
+        try
+        {
+            nint disp = field.Head(0);
+            field.AddRef();
+            *(nint*)data = disp;
+        }
+        finally
+        {
+            OleAut.SafeArrayUnaccessData(psa);
         }
         return psa;
     }

@@ -173,7 +173,7 @@ public sealed unsafe class Wave48TrackAComTests : IDisposable
         _held.Add((adoConn, adoPtr));
         Ok(Method(adoConn, "Open", $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={path};", null, null, -1));
         Ok(Method(adoConn, "Execute",
-            "CREATE TABLE TDefAttached (ID COUNTER CONSTRAINT PK_TDefAtt PRIMARY KEY, Req TEXT(20) NOT NULL, FByte BYTE, FInt SHORT, FLng LONG, FSng SINGLE, FDbl DOUBLE, FCur CURRENCY, FDateConst DATETIME, FDateFn DATETIME, FBool YESNO, FTxt TEXT(20), FMem MEMO, FDec DECIMAL(18, 0))",
+            "CREATE TABLE TDefAttached (ID COUNTER CONSTRAINT PK_TDefAtt PRIMARY KEY, Req TEXT(20) NOT NULL, FByte BYTE, FInt SHORT, FLng LONG, FSng SINGLE, FDbl DOUBLE, FCur CURRENCY, FDateConst DATETIME, FDateFn DATETIME, FBool YESNO, FTxt TEXT(20), FMem MEMO, FDec DECIMAL(18, 2))",
             null,
             128));
         Ok(Method(adoConn, "Close"));

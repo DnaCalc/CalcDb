@@ -90,18 +90,25 @@ internal sealed unsafe class ContainerObject : DaoObject
     {
         // evidence/r-q68-ready-gate/mdb-pos-create-pages-and-date-append-accdb (27023f7cfd.a1 calls 82-92):
         // Held Document survives DROP TABLE until Documents.Refresh(), then stays 3420 permanently even after CREATE TABLE.
+        // BUG-CRB-059 (II-12 §§16, 20; R-DAO-1 DAO-META): match live documents by Entry.Id so in-place table/query
+        // renames rebind Document._entry (updating Name, LastUpdated, Properties) instead of falsely becoming 3420.
+        CatalogSnapshot catalog = Database.Catalog;
         foreach ((_, DaoObject wrapper) in held)
         {
             if (wrapper is DocumentObject doc && !doc.Invalid)
             {
-                bool stillPresent = Database.Catalog.Entries.Any(e =>
+                CatalogEntry? live = catalog.Entries.FirstOrDefault(e =>
                     e.Id == doc.Entry.Id
                     && e.ParentId == _entry.Id
-                    && (e.Flags & DatabaseObject.HiddenFromTableDefs) == 0
-                    && string.Equals(e.Name, doc.Entry.Name, StringComparison.OrdinalIgnoreCase));
-                if (!stillPresent)
+                    && (e.Flags & DatabaseObject.HiddenFromTableDefs) == 0);
+                if (live is null)
                 {
                     doc.InvalidateDropped();
+                }
+                else
+                {
+                    doc.Rebind(live);
+                    _documents?.RegisterHeld(live.Name, doc);
                 }
             }
         }
@@ -147,7 +154,7 @@ internal sealed unsafe class DocumentObject : DaoObject
 
     private readonly DefinitionCollection _owner;
     private readonly ContainerObject _container;
-    private readonly CatalogEntry _entry;
+    private CatalogEntry _entry;
     private PropertiesObject? _properties;
     private bool _permissionsPutAttempted;
     private bool _dropped;
@@ -209,6 +216,13 @@ internal sealed unsafe class DocumentObject : DaoObject
         _owner.Released(this);
         _owner.Release();
     }
+
+    internal void Rebind(CatalogEntry updated)
+    {
+        _entry = updated;
+        _properties?.Release();
+        _properties = null;
+    }
 }
 
 /// <summary>
@@ -232,6 +246,7 @@ internal sealed unsafe class RelationObject : DaoObject
     private readonly Relationship _relationship;
     private DefinitionCollection? _fields;
     private PropertiesObject? _properties;
+    private bool _dropped;
 
     public RelationObject(DefinitionCollection owner, Relationship relationship) : base(Decl, Vtable, owner.Engine, "DAO.Relation")
     {
@@ -240,7 +255,7 @@ internal sealed unsafe class RelationObject : DaoObject
         owner.AddRef();
     }
 
-    public override bool Invalid => _owner.Database.Closed;
+    public override bool Invalid => _dropped || _owner.Database.Closed;
 
     protected override OperationTable Table => Operations;
 
@@ -256,6 +271,7 @@ internal sealed unsafe class RelationObject : DaoObject
         _fields ??= new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _owner.Database, [.. _relationship.Columns.Select(c => c.Referenced)],
             (c, i) => new RelationFieldObject(c, _relationship.Columns[i], i))
         {
+            IsOwnerInvalid = () => Invalid,
             Deleter = static (c, _) => c.Fail(3219, DaoErrors.InvalidOperation), // r-dao-1b/coll-append-delete-unsupported call 37
         };
 
@@ -269,6 +285,13 @@ internal sealed unsafe class RelationObject : DaoObject
         _owner.Released(this);
         _owner.Release();
     }
+
+    internal Relationship Relationship => _relationship;
+
+    internal string Name => _relationship.Name;
+
+    internal void InvalidateDropped() => _dropped = true;
+
 }
 
 /// <summary>
@@ -295,7 +318,7 @@ internal sealed unsafe class RelationFieldObject : DaoObject
         owner.AddRef();
     }
 
-    public override bool Invalid => _owner.Database.Closed;
+    public override bool Invalid => _owner.Invalid;
 
     protected override OperationTable Table => Operations;
 
