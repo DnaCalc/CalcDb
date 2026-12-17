@@ -233,36 +233,52 @@ public static class NativeImageInspector
 
         bool authenticatedProtection = false;
         bool isAccdbAgileEncrypted = false;
-        if (opts.Passwords is { Count: > 0 } candidatePasswords
-            && DatabaseProtection.Inspect(page0, d) is { } protInfo
-            && (protInfo.RequiresPassword || protInfo.Kind == DatabaseProtectionKind.Jet4Encrypted)
+        if (DatabaseProtection.Inspect(page0, d) is { } protInfo
             && protInfo.Kind is DatabaseProtectionKind.Jet4PasswordOnly or DatabaseProtectionKind.Jet4Encrypted or DatabaseProtectionKind.AccdbAgileEncrypted)
         {
-            foreach (string pwd in candidatePasswords)
+            IFormatPageCipher? authenticatedCipher = null;
+            // BUG-CRB-022: passwordless Jet 4 dbEncrypt (Option=66) has Jet4Encrypted with RequiresPassword == false;
+            // authenticate with suppliedPassword: null even when opts.Passwords is null/empty or [""].
+            if (protInfo.Kind == DatabaseProtectionKind.Jet4Encrypted && !protInfo.RequiresPassword)
             {
-                if (string.IsNullOrEmpty(pwd))
+                if (DatabaseProtection.TryAuthenticate(page0, suppliedPassword: null, out _, out IFormatPageCipher cipher, out _, d))
                 {
-                    continue;
+                    authenticatedCipher = cipher;
                 }
-                if (DatabaseProtection.TryAuthenticate(page0, pwd, out _, out IFormatPageCipher cipher, out _, d))
+            }
+            else if (protInfo.RequiresPassword && opts.Passwords is { Count: > 0 } candidatePasswords)
+            {
+                foreach (string pwd in candidatePasswords)
                 {
-                    authenticatedProtection = true;
-                    isAccdbAgileEncrypted = protInfo.Kind == DatabaseProtectionKind.AccdbAgileEncrypted;
-                    if (cipher.Transforms(1))
+                    if (string.IsNullOrEmpty(pwd))
                     {
-                        byte[] decrypted = imageBytes.ToArray();
-                        for (int p = 1; p < pageCount; p++)
-                        {
-                            int off = p * d.PageSize;
-                            cipher.Decode((uint)p, bytes.Slice(off, d.PageSize), decrypted.AsSpan(off, d.PageSize));
-                        }
-                        imageBytes = decrypted;
-                        bytes = decrypted;
-                        page0 = bytes[..d.PageSize];
+                        continue;
                     }
-                    notes.Add($"decrypted-image ({protInfo.Kind})");
-                    break;
+                    if (DatabaseProtection.TryAuthenticate(page0, pwd, out _, out IFormatPageCipher cipher, out _, d))
+                    {
+                        authenticatedCipher = cipher;
+                        break;
+                    }
                 }
+            }
+
+            if (authenticatedCipher is not null)
+            {
+                authenticatedProtection = true;
+                isAccdbAgileEncrypted = protInfo.Kind == DatabaseProtectionKind.AccdbAgileEncrypted;
+                if (authenticatedCipher.Transforms(1))
+                {
+                    byte[] decrypted = imageBytes.ToArray();
+                    for (int p = 1; p < pageCount; p++)
+                    {
+                        int off = p * d.PageSize;
+                        authenticatedCipher.Decode((uint)p, bytes.Slice(off, d.PageSize), decrypted.AsSpan(off, d.PageSize));
+                    }
+                    imageBytes = decrypted;
+                    bytes = decrypted;
+                    page0 = bytes[..d.PageSize];
+                }
+                notes.Add($"decrypted-image ({protInfo.Kind})");
             }
         }
 

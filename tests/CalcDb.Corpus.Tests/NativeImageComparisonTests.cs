@@ -588,22 +588,26 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         NativeImageReport plain = NativeImageInspector.VerifyStandalone(Bytes("54628728f059907da98964f71aea686192e5959cf03db9807be92d465725c500"));
         Assert.True(plain.IsValid);
 
-        // RC4/CryptoAPI encrypted MDB must emit NotModelled.Encryption (Unresolved) and zero Faults (no AllocationGlobalMapInvalidPage).
+        // Passwordless Jet 4 dbEncrypt (Option=66, r-enc-link/create-enc-mdb-enc) authenticates with null password
+        // and passes all 4 structural views without requiring opts.Passwords (BUG-CRB-022).
         byte[] encMdb = Bytes("20f88681b4ca4259276d3c1ca6dfece582a0ec48b44f81b5fff3bb98b2c293cf");
         NativeImageReport encReport = NativeImageInspector.VerifyStandalone(encMdb);
-        Assert.False(encReport.IsValid);
-        Assert.DoesNotContain(encReport.Findings, f => f.Severity == StructuralSeverity.Fault);
-        Assert.Contains(encReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+        Assert.True(encReport.IsValid, string.Join("; ", encReport.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        Assert.Contains("decrypted-image (Jet4Encrypted)", encReport.Notes);
 
         NativeImageVerdict encVerdict = NativeImageComparison.Compare(encMdb, encMdb);
-        Assert.Equal(ComparisonStatus.Unresolved, encVerdict.Status);
+        Assert.Equal(ComparisonStatus.Matched, encVerdict.Status);
 
-        // Password-protected encrypted MDB similarly resolves as Unresolved without false Faults.
+        // Password-protected encrypted MDB (r-enc-link/create-enc-mdb-pwd) resolves as Unresolved without false Faults
+        // when no matching password is supplied.
         byte[] pwdMdb = Bytes("c396c631ea52e500d8de33bb4281f463f89886571eb084ff1510bca217174908");
         NativeImageReport pwdReport = NativeImageInspector.VerifyStandalone(pwdMdb);
         Assert.False(pwdReport.IsValid);
         Assert.DoesNotContain(pwdReport.Findings, f => f.Severity == StructuralSeverity.Fault);
         Assert.Contains(pwdReport.Findings, f => f.Severity == StructuralSeverity.Unresolved && f.Code == "NotModelled.Encryption");
+
+        NativeImageVerdict pwdVerdict = NativeImageComparison.Compare(pwdMdb, pwdMdb);
+        Assert.Equal(ComparisonStatus.Unresolved, pwdVerdict.Status);
 
         // CFBF-wrapped encrypted ACCDB magic D0 CF 11 E0 A1 B1 1A E1 emits NotModelled.Encryption (Unresolved).
         byte[] cfbf = new byte[FormatDescriptor.Jet4Family.PageSize * 2];

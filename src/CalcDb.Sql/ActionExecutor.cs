@@ -373,6 +373,13 @@ public static unsafe class ActionExecutor
 
         if (plan.HasDuplicateMakeTableField)
         {
+            if (route == SchemaRoute.Ado)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(
+                    SqlPhase.Execute,
+                    "NotModelled.MakeTableAdoDuplicateField",
+                    $"SELECT ... INTO duplicate output column on ADO route for '{plan.TargetName}' is not recorded (r-q52-ddl-make-domain/maketable-ado-*)"));
+            }
             // r-q52-ddl-make-domain/maketable-errors-dao-accdb, maketable-errors-dao-mdb call 22: SELECT ID, Qty AS ID INTO MT_DupCol
             // fails 3191 after SchemaWriter's 2-commit UniqueEntryCount rollback.
             SqlFailure dupFail = SqlFailure.Ace(SqlPhase.Execute, 3191, SqlMessages.CannotDefineFieldMoreThanOnce);
@@ -400,6 +407,7 @@ public static unsafe class ActionExecutor
 
         var sourceRows = new List<NativeVariant[]>();
         var sourceIsGuid = new List<bool[]>();
+        var convertedRows = new List<NativeVariant[]>();
         try
         {
             using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect!, database, ResultKind.Snapshot, nullableParams, observableColumns: null, out SqlFailure? selectFail, queryTextRoundTrip: false))
@@ -447,9 +455,47 @@ public static unsafe class ActionExecutor
                 }
             }
 
+            // Pre-convert all materialized rows against the planned target schema before publishing
+            // writer.CreateTable so ConvertForColumn failures and NotModelled refusals never leave an
+            // empty orphan table permanently committed on disk (BUG-CRB-009, r-q52-ddl-make-domain/maketable-*).
+            if (sourceRows.Count > 0)
+            {
+                ColumnDescriptor[] plannedColumns = BuildPlannedMakeTableColumns(plan.MakeTableFields, route);
+                for (int r = 0; r < sourceRows.Count; r++)
+                {
+                    NativeVariant[] rawRow = sourceRows[r];
+                    var convertedRow = new NativeVariant[rawRow.Length];
+                    for (int c = 0; c < rawRow.Length; c++)
+                    {
+                        if (!ConvertForColumn(
+                            rawRow[c],
+                            plannedColumns[c],
+                            plan.Context,
+                            errorSource,
+                            out convertedRow[c],
+                            out SqlFailure? convFail,
+                            allowExtendedDateTimeBytes: true,
+                            allowGuidLiteralText: sourceIsGuid[r][c]))
+                        {
+                            ClearAll(convertedRow);
+                            if (!convFail!.IsNotModelled && !failOnError)
+                            {
+                                return ActionOutcome.Fail(SqlFailure.Open(
+                                    SqlPhase.Execute,
+                                    "NotModelled.MakeTableExpressionErrorWithoutFailOnError",
+                                    $"SELECT ... INTO conversion error without dbFailOnError: {convFail}"));
+                            }
+                            return ActionOutcome.Fail(convFail);
+                        }
+                    }
+                    convertedRows.Add(convertedRow);
+                }
+            }
+
+            TextSortOrder? sortOrder = DdlBinder.ResolveDdlSortOrder(database);
             Func<int, bool>? acceptsSchemaError = acceptsFailure is null
                 ? null
-                : errNum => acceptsFailure(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatMakeTableSchemaError(errNum, plan.TargetName)));
+                : errNum => acceptsFailure(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatMakeTableSchemaError(errNum, plan.TargetName, plan.MakeTableFields, sortOrder)));
             ulong nowBits = schemaDb.NowDateBits();
             SchemaOutcome createOutcome = writer.CreateTable(database.Workspace, createRequest, nowBits, nowBits, acceptsSchemaError);
             if (createOutcome.PublishedAny)
@@ -462,7 +508,7 @@ public static unsafe class ActionExecutor
                 {
                     if (refused.Error is int errNum)
                     {
-                        return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatMakeTableSchemaError(errNum, plan.TargetName)));
+                        return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatMakeTableSchemaError(errNum, plan.TargetName, plan.MakeTableFields, sortOrder)));
                     }
                     return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", refused.NotWritten ?? "SchemaWriter refused SELECT ... INTO"));
                 }
@@ -476,7 +522,7 @@ public static unsafe class ActionExecutor
                     createOutcome.Accepted.Detail ?? createOutcome.Accepted.Open.ToString()));
             }
 
-            if (sourceRows.Count == 0)
+            if (convertedRows.Count == 0)
             {
                 return ActionOutcome.Ok(0);
             }
@@ -502,38 +548,18 @@ public static unsafe class ActionExecutor
             using (var frame = new EditFrame(editContext, cursor, database.Workspace) { ConflictSource = MutationErrorSource.Database })
             {
                 int affected = 0;
-                var converted = new NativeVariant[createdTable.Columns.Count];
-                try
+                for (int r = 0; r < convertedRows.Count; r++)
                 {
-                    for (int r = 0; r < sourceRows.Count; r++)
+                    SqlFailure? rowFail = InsertOneRow(frame, createdTable.Columns, convertedRows[r], failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
+                    if (rowFail is not null)
                     {
-                        NativeVariant[] rawRow = sourceRows[r];
-                        for (int c = 0; c < rawRow.Length; c++)
-                        {
-                            if (!ConvertForColumn(rawRow[c], createdTable.Columns[c], plan.Context, errorSource, out converted[c], out SqlFailure? convFail, allowExtendedDateTimeBytes: true, allowGuidLiteralText: sourceIsGuid[r][c]))
-                            {
-                                ClearAll(converted);
-                                statement.Abort();
-                                return ActionOutcome.Fail(convFail!);
-                            }
-                        }
-
-                        SqlFailure? rowFail = InsertOneRow(frame, createdTable.Columns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
-                        ClearAll(converted);
-                        if (rowFail is not null)
-                        {
-                            statement.Abort();
-                            return ActionOutcome.Fail(rowFail);
-                        }
-                        if (inserted)
-                        {
-                            affected++;
-                        }
+                        statement.Abort();
+                        return ActionOutcome.Fail(rowFail);
                     }
-                }
-                finally
-                {
-                    ClearAll(converted);
+                    if (inserted)
+                    {
+                        affected++;
+                    }
                 }
 
                 ResolutionOutcome published = statement.Complete();
@@ -544,6 +570,10 @@ public static unsafe class ActionExecutor
         }
         finally
         {
+            foreach (NativeVariant[] row in convertedRows)
+            {
+                ClearAll(row);
+            }
             foreach (NativeVariant[] row in sourceRows)
             {
                 ClearAll(row);
@@ -551,14 +581,89 @@ public static unsafe class ActionExecutor
         }
     }
 
-    private static string FormatMakeTableSchemaError(int errNum, string tableName) => errNum switch
+    private static ColumnDescriptor[] BuildPlannedMakeTableColumns(IReadOnlyList<NewField> fields, SchemaRoute route)
+    {
+        var planned = new ColumnDescriptor[fields.Count];
+        for (int i = 0; i < fields.Count; i++)
+        {
+            NewField f = fields[i];
+            (byte typeCode, int length, bool isFixed) = f.Type switch
+            {
+                NewFieldType.YesNo => (NativeTypes.Boolean, 1, true),
+                NewFieldType.Byte => (NativeTypes.Byte, 1, true),
+                NewFieldType.Short => (NativeTypes.Integer, 2, true),
+                NewFieldType.Long => (NativeTypes.Long, 4, !f.VariableLayout),
+                NewFieldType.Counter => (NativeTypes.Long, 4, true),
+                NewFieldType.Currency => (NativeTypes.Currency, 8, !f.VariableLayout),
+                NewFieldType.Single => (NativeTypes.Single, 4, !f.VariableLayout),
+                NewFieldType.Double => (NativeTypes.Double, 8, !f.VariableLayout),
+                NewFieldType.DateTime => (NativeTypes.DateTime, 8, !f.VariableLayout),
+                NewFieldType.Binary => (NativeTypes.Binary, f.Size, true),
+                NewFieldType.VarBinary => (NativeTypes.Binary, f.Size, false),
+                NewFieldType.Text => (NativeTypes.Text, f.Size * 2, f.FixedLayout),
+                NewFieldType.Ole => (NativeTypes.Ole, 0, false),
+                NewFieldType.Memo => (NativeTypes.Memo, 0, false),
+                NewFieldType.Guid => (NativeTypes.Guid, 16, route == SchemaRoute.Dao),
+                NewFieldType.Decimal => (NativeTypes.Numeric, f.VariableLayout ? 13 : 17, !f.VariableLayout),
+                NewFieldType.BigInt => (NativeTypes.BigInt, 8, route == SchemaRoute.Dao),
+                NewFieldType.DateTime2 => (NativeTypes.ExtendedDateTime, 42, true),
+                _ => ((byte)0, 0, false),
+            };
+            planned[i] = new ColumnDescriptor
+            {
+                Name = f.Name,
+                TypeCode = typeCode,
+                PhysicalNumber = i,
+                VariableIndex = 0,
+                ColumnId = i,
+                TypeInfo = 0,
+                Flags = isFixed ? (byte)0x01 : (byte)0x02,
+                ExtendedFlags = 0,
+                FixedOffset = 0,
+                Length = length,
+                IsFixed = isFixed,
+                NumericPrecision = f.Type == NewFieldType.Decimal ? f.Precision : (byte)0,
+                NumericScale = f.Type == NewFieldType.Decimal ? f.Scale : (byte)0,
+                Ordinal = i,
+                IsAutoNumber = f.Type == NewFieldType.Counter,
+            };
+        }
+        return planned;
+    }
+
+    internal static string FormatMakeTableSchemaError(
+        int errNum,
+        string tableName,
+        IReadOnlyList<NewField>? fields = null,
+        TextSortOrder? sortOrder = null) => errNum switch
     {
         3001 => SqlMessages.InvalidArgument,
         3010 => SqlMessages.TableAlreadyExists(tableName),
         3125 => SqlMessages.InvalidObjectName(tableName),
         3191 => SqlMessages.CannotDefineFieldMoreThanOnce,
+        3380 => FormatMakeTableDuplicateFieldError(tableName, fields, sortOrder),
         _ => $"ACE schema error {errNum}",
     };
+
+    private static string FormatMakeTableDuplicateFieldError(
+        string tableName,
+        IReadOnlyList<NewField>? fields,
+        TextSortOrder? sortOrder)
+    {
+        if (fields is not null)
+        {
+            var seen = new List<string>(fields.Count);
+            foreach (NewField f in fields)
+            {
+                if (FieldNameComparison.FieldNameClashOf(seen, f.Name, sortOrder, out _) == FieldNameClash.Duplicate)
+                {
+                    return SqlMessages.FieldAlreadyExists(f.Name, tableName);
+                }
+                seen.Add(f.Name);
+            }
+        }
+        return $"Field already exists in table '{tableName}'.";
+    }
 
     // ---- INSERT INTO ... VALUES (...) ----------------------------------------------------------------------------------
 
