@@ -68,6 +68,10 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
         ApplyEdits(overlay, edits);
         edits.Clear();
 
+        // 1b. CanFree validates allocated interior page 12 without mutating _pendingPage1.
+        Assert.True(allocator.CanFree(overlay, 12, out string? canFreeErr), canFreeErr);
+        Assert.True(allocator.CanFree(overlay, 12, out _)); // still allocated in _pendingPage1!
+
         // 2. Free interior page 10 while _pendingPage1 is non-null: must set bit 10 in _pendingPage1!
         PageEdit? free10 = allocator.Free(overlay, 10, out string? freeErr);
         Assert.Null(freeErr);
@@ -159,6 +163,36 @@ public sealed unsafe class Wave123IsamAllocatorBTreeCursorTests
             Assert.Contains("NotModelled.GlobalMap.MultiBlockInlinePromotion", err, StringComparison.Ordinal);
             Assert.Empty(edits);
             Assert.False(allocator.PromotedOrExtendedGlobalMap);
+        }
+
+        // Case C: TryAllocateNewBitmapBlock also preserves _reservedBlockPages (skipFreePages) in newly allocated block 1.
+        {
+            MapRules m = D.Map;
+            uint perBitmap = (uint)((PageSize - m.BitmapPageBodyOffset) * 8); // 32736
+            byte[] image = BuildBaseDatabaseImage(pageCount: 4);
+            image[2 * PageSize] = 0x05;
+            image[(2 * PageSize) + 1] = 0x01; // block 0 bitmap full (all 0)
+            byte[] refDecl = new byte[m.ReferencePointersOffset + (17 * m.ReferencePointerBytes)];
+            m.Type.Write(refDecl, 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(m.ReferencePointersOffset, 4), 2u);
+            WriteMinimalDataPage(image.AsSpan(1 * PageSize, PageSize), owner: 0, refDecl);
+
+            using var file = new MemoryDatabaseFile(image, PageSize);
+            var cache = new PageCache(new FilePageSource(file, PageSize, 4, (ulong)image.Length), file.Incarnation, PageSize, 16);
+            using PrivateOverlay overlay = cache.CreateOverlay(LockerA);
+
+            uint reservedInBlock1 = perBitmap + 5;
+            var allocator = new PageAllocator(cache, D, extentPages: perBitmap, sessionReservedPages: null, skipFreePages: [reservedInBlock1]);
+            var edits = new List<PageEdit>();
+            Assert.True(allocator.TryAllocate(overlay, edits, out uint allocPage, out string? err), err);
+            Assert.Equal(perBitmap, allocPage);
+            PageEdit bmpEdit = Assert.Single(edits, e => e.Page == perBitmap + 1);
+            byte[] bmpBytes = new byte[PageSize];
+            bmpEdit.Delta.Apply(bmpBytes);
+            Assert.False(IsBitmapBitSet(bmpBytes, 0));
+            Assert.False(IsBitmapBitSet(bmpBytes, 1));
+            Assert.True(IsBitmapBitSet(bmpBytes, 2));
+            Assert.False(IsBitmapBitSet(bmpBytes, 5), "Reserved skipFreePages page in block 1 must stay cleared in new 0x05 bitmap.");
         }
     }
 

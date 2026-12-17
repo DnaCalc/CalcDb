@@ -11,7 +11,7 @@ namespace CalcDb.Format.Tests;
 /// <item><see cref="MapDeclaration.ReferenceLocation"/> returning <see langword="null"/> for sparse 0-pointer blocks.</item>
 /// <item><see cref="ExtendedDateTimeCodec.TryDecode"/> rejecting <c>24:00:00</c> for days below <see cref="ExtendedDateTimeValue.MaxDays"/>
 /// while admitting <c>9999-12-31 24:00:00.0000000</c> (<c>evidence/r-q-fmt-sort/dt2-ticks-accdb</c>).</item>
-/// <item><see cref="TableDefinition.FindColumn"/> exact-first, ASCII case-insensitive lookup.</item>
+/// <item><see cref="TableDefinition.FindColumn"/> exact-first, ordinal case-insensitive lookup.</item>
 /// </list>
 /// </summary>
 public sealed class Wave123FormatTableDefMapDt2Tests

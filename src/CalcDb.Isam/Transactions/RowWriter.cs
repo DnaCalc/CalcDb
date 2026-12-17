@@ -3356,7 +3356,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"removing single-row LVAL slot {loc.Row} empties LVAL page {loc.Page}: retiring an emptied LVAL page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                     return false;
                 }
-                if (allocator.Free(seen, loc.Page, out failure) is null)
+                if (!allocator.CanFree(seen, loc.Page, out failure))
                 {
                     return false;
                 }
@@ -3447,17 +3447,22 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"the long-value owned map: {failure}";
                     return false;
                 }
-                if (allocator.Free(seen, chainPage, out failure) is not { } freeGlobal)
-                {
-                    failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
-                    return false;
-                }
                 if (isRecordedCatalogOleChainRelease)
                 {
+                    if (!allocator.CanFree(seen, chainPage, out failure))
+                    {
+                        failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
+                        return false;
+                    }
                     releasedAtClose!.Add(chainPage);
                 }
                 else
                 {
+                    if (allocator.Free(seen, chainPage, out failure) is not { } freeGlobal)
+                    {
+                        failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
+                        return false;
+                    }
                     edits.Add(freeGlobal);
                 }
             }

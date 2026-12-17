@@ -286,7 +286,7 @@ public sealed record TableDefinition
     /// <summary>The logical index of this name (case-insensitive, as DAO's Index property finds it), or null.</summary>
     public LogicalIndex? FindIndex(string name) => LogicalIndexes.FirstOrDefault(i => string.Equals(i.Name, name, StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>Find a column by name using exact match first and ASCII case-insensitive fallback (BUG-CRB-089).</summary>
+    /// <summary>Find a column by name using exact match first and ordinal case-insensitive fallback (BUG-CRB-089).</summary>
     public ColumnDescriptor? FindColumn(string name) =>
         Columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.Ordinal))
         ?? Columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));

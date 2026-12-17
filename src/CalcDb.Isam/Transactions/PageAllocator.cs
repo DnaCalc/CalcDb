@@ -823,11 +823,22 @@ public sealed class PageAllocator
     }
 
     /// <summary>
+    /// Validate that <paramref name="page"/> can be freed in the global map (its bit is locatable and currently allocated)
+    /// without mutating <see cref="_pendingPage1"/> or <see cref="_pendingBitmaps"/> (for <c>ReleasedAtClose</c> callers
+    /// that defer the page-1 free edit until Close).
+    /// </summary>
+    public bool CanFree(PrivateOverlay? seen, uint page, out string? failure) =>
+        FreeCore(seen, page, mutatePending: false, out failure) is not null;
+
+    /// <summary>
     /// Free <paramref name="page"/> in the global map (set its bit, evidence/r-q11-ddl-closure/create-then-drop); null with
     /// the reason when the bit cannot be located. The page's bytes and the file's extent are not changed. Without
     /// <paramref name="seen"/> the committed global map is read (a session's closing commit).
     /// </summary>
-    public PageEdit? Free(PrivateOverlay? seen, uint page, out string? failure)
+    public PageEdit? Free(PrivateOverlay? seen, uint page, out string? failure) =>
+        FreeCore(seen, page, mutatePending: true, out failure);
+
+    private PageEdit? FreeCore(PrivateOverlay? seen, uint page, bool mutatePending, out string? failure)
     {
         if (!_allowPendingRollbackExtent && _cache.HasPendingRollbackExtent)
         {
@@ -852,7 +863,7 @@ public sealed class PageAllocator
                 failure = $"page {page} is already free in the global map";
                 return null;
             }
-            if (_pendingPage1 is not null)
+            if (mutatePending && _pendingPage1 is not null)
             {
                 _pendingPage1[offset] |= mask;
             }
@@ -873,7 +884,7 @@ public sealed class PageAllocator
             failure = $"page {page} is already free in the global map";
             return null;
         }
-        if (_pendingBitmaps.TryGetValue(loc.BitmapPage, out byte[]? pendingBmp))
+        if (mutatePending && _pendingBitmaps.TryGetValue(loc.BitmapPage, out byte[]? pendingBmp))
         {
             pendingBmp[bmpOffset] |= loc.Bit;
         }

@@ -811,9 +811,10 @@ public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<Ro
 
     private RowId? Finish(IndexPosition? position)
     {
-        LastFailure = navigator.LastFailure;
+        TraversalFailure? stepFailure = navigator.LastFailure;
         _last = position;
         _hasLastKey = position is { } p && navigator.TryCopyKeyBytes(p, ref _lastKey, out _lastKeyLen);
+        LastFailure = stepFailure ?? navigator.LastFailure;
         return position?.Row;
     }
 
@@ -827,11 +828,20 @@ public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<Ro
         else if (_last is { } kept && kept.Row == row)
         {
             IndexPosition? current = navigator.Revalidate(kept);
-            next = current is { } at
-                ? navigator.Next(at)
-                : navigator.LastFailure is null
-                    ? (_hasLastKey ? navigator.NextAfterMovedOrDeleted(kept, _lastKey.AsSpan(0, _lastKeyLen)) : navigator.AtOrAfter(kept))
-                    : null;
+            if (current is { } at && (!_hasLastKey || navigator.KeyEquals(at, _lastKey.AsSpan(0, _lastKeyLen))))
+            {
+                next = navigator.Next(at);
+            }
+            else if (navigator.LastFailure is null)
+            {
+                next = _hasLastKey
+                    ? navigator.NextAfterMovedOrDeleted(kept, _lastKey.AsSpan(0, _lastKeyLen))
+                    : navigator.AtOrAfter(kept);
+            }
+            else
+            {
+                next = null;
+            }
         }
         else
         {
@@ -851,11 +861,20 @@ public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<Ro
         else if (_last is { } kept && kept.Row == row)
         {
             IndexPosition? current = navigator.Revalidate(kept);
-            prev = current is { } at
-                ? navigator.Previous(at)
-                : navigator.LastFailure is null
-                    ? (_hasLastKey ? navigator.PreviousBeforeMovedOrDeleted(kept, _lastKey.AsSpan(0, _lastKeyLen)) : navigator.BeforeDeleted(kept))
-                    : null;
+            if (current is { } at && (!_hasLastKey || navigator.KeyEquals(at, _lastKey.AsSpan(0, _lastKeyLen))))
+            {
+                prev = navigator.Previous(at);
+            }
+            else if (navigator.LastFailure is null)
+            {
+                prev = _hasLastKey
+                    ? navigator.PreviousBeforeMovedOrDeleted(kept, _lastKey.AsSpan(0, _lastKeyLen))
+                    : navigator.BeforeDeleted(kept);
+            }
+            else
+            {
+                prev = null;
+            }
         }
         else
         {
