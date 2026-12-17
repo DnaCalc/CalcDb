@@ -649,7 +649,7 @@ public static unsafe class ActionExecutor
                             ? ActionOutcome.Fail(ef)
                             : ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertExpressionErrorWithoutFailOnError", $"INSERT expression error without dbFailOnError: {ef}"));
                     }
-                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: expr.ValueIsGuid))
+                    if (!ConvertForColumn(expr.Value, plan.InsertColumns[i], plan.Context, errorSource, out converted[i], out SqlFailure? convFail, allowGuidLiteralText: expr.ValueIsGuid, valueIsExtendedDateTime: expr.ValueIsExtendedDateTime))
                     {
                         // r-dec-read/{accdb,mdb}-sql-literal (1cb8bad712.a1 call 20): DECIMAL precision overflow (3761)
                         // fails Database.Execute INSERT VALUES even without dbFailOnError, leaving no row inserted.
@@ -1539,7 +1539,7 @@ public static unsafe class ActionExecutor
             }
 
             bool bigintExpr = assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.BigInt);
-            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: assign.Value.ValueIsGuid))
+            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: assign.Value.ValueIsGuid, valueIsExtendedDateTime: assign.Value.ValueIsExtendedDateTime))
             {
                 if (convFail!.IsNotModelled || failOnError)
                 {
@@ -2221,7 +2221,8 @@ public static unsafe class ActionExecutor
         out SqlFailure? failure,
         bool r8OverflowAs6 = false,
         bool allowExtendedDateTimeBytes = false,
-        bool allowGuidLiteralText = false)
+        bool allowGuidLiteralText = false,
+        bool valueIsExtendedDateTime = false)
     {
         converted = default;
         failure = null;
@@ -2234,6 +2235,14 @@ public static unsafe class ActionExecutor
                 ? new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0 }
                 : new NativeVariant { Vt = (ushort)VarType.Null };
             return true;
+        }
+        if (valueIsExtendedDateTime && column.TypeCode != NativeTypes.ExtendedDateTime && vt == (VarType.Array | VarType.UI1))
+        {
+            failure = SqlFailure.Open(
+                SqlPhase.Execute,
+                "NotModelled.ExtendedDateTimeConversion",
+                $"converting a DATETIME2 expression value into column '{column.Name}' (type {column.TypeCode}) is not recorded");
+            return false;
         }
         if (allowExtendedDateTimeBytes && column.TypeCode == NativeTypes.ExtendedDateTime && vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0)
         {

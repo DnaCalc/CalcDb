@@ -352,8 +352,9 @@ internal static unsafe class DomainEvaluator
         bool bestIsDt2 = false;
         bool exprIsBareGuid = plan.ExprProgram?.BareField is { Column: { } guidCol }
             && BoundSelect.EffectiveType(guidCol) == NativeTypes.Guid;
-        bool exprIsBareDt2 = plan.ExprProgram?.BareField is { Column: { } dt2Col }
-            && BoundSelect.EffectiveType(dt2Col) == NativeTypes.ExtendedDateTime;
+        bool exprIsDt2 = (plan.ExprProgram?.BareField is { Column: { } dt2Col }
+            && BoundSelect.EffectiveType(dt2Col) == NativeTypes.ExtendedDateTime)
+            || plan.ExprFieldType == 26;
         NativeVariant best = default;
         TextCollation? collation = database.Context.DatabaseOrder;
 
@@ -405,7 +406,7 @@ internal static unsafe class DomainEvaluator
                 }
                 NativeVariant val = expr.Value;
                 bool isNull = val.Vt == (ushort)VarType.Null;
-                bool valIsDt2 = expr.ValueIsExtendedDateTime || exprIsBareDt2;
+                bool valIsDt2 = expr.ValueIsExtendedDateTime || exprIsDt2;
 
                 switch (function)
                 {
@@ -585,7 +586,7 @@ internal static unsafe class DomainEvaluator
                 case DomainFunction.DLookup:
                 case DomainFunction.DFirst:
                     result = ScalarLiterals.Null;
-                    isExtendedDateTime = exprIsBareDt2;
+                    isExtendedDateTime = exprIsDt2;
                     return true;
                 case DomainFunction.DLast:
                 case DomainFunction.DMin:
@@ -599,7 +600,7 @@ internal static unsafe class DomainEvaluator
                         return false;
                     }
                     result = seen ? best : ScalarLiterals.Null;
-                    isExtendedDateTime = function == DomainFunction.DLast && (seen ? bestIsDt2 : exprIsBareDt2);
+                    isExtendedDateTime = function == DomainFunction.DLast && (seen ? bestIsDt2 : exprIsDt2);
                     best = default;
                     return true;
                 default:

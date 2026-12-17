@@ -138,6 +138,10 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
 
     [Theory]
     [InlineData("SELECT DLookup('D', 'T', 'ID = 3') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = 5') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = 999') AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One ORDER BY 1", "NotModelled.ExtendedDateTimeProjection")]
+    [InlineData("SELECT DISTINCT DLookup('D', 'T', 'ID = ' & One.ID) AS v FROM One", "NotModelled.ExtendedDateTimeProjection")]
     [InlineData("SELECT DSum('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DAvg('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
     [InlineData("SELECT DMin('D', 'T') AS v FROM One", "NotModelled.DomainExtendedDateTimeAggregate")]
@@ -175,5 +179,17 @@ public sealed unsafe class Wave125SqlDomainDt2Tests
         Assert.NotNull(fail);
         Assert.False(fail!.IsNotModelled);
         Assert.Equal(AceError.TypeMismatch, fail.Number);
+    }
+
+    [Fact]
+    public void ActionExecutor_refuses_writing_DateTime2_domain_expression_into_Binary_column()
+    {
+        using WritableSqlFixture db = CreateDt2Fixture();
+        Assert.True(ActionExecutor.Execute("CREATE TABLE BinT (ID LONG CONSTRAINT PK_BinT PRIMARY KEY, B VARBINARY(50))", db, options: 128).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO BinT (ID) VALUES (1)", db, options: 128).Succeeded);
+
+        ActionOutcome upd = ActionExecutor.Execute("UPDATE BinT SET B = DLookup('D', 'T', 'ID = 3') WHERE ID = 1", db, options: 128);
+        Assert.False(upd.Succeeded);
+        Assert.Equal("NotModelled.ExtendedDateTimeConversion", upd.Failure?.NotModelled);
     }
 }

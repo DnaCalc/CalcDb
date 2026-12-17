@@ -122,6 +122,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         {
             return null;
         }
+        (string Name, bool Parenless)? best = null;
         if ((node.Kind == SyntaxKind.Call || node.Kind == SyntaxKind.Name)
             && !node.Bracketed
             && node.Text is { } name
@@ -129,24 +130,40 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 || string.Equals(name, "Now", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(name, "Time", StringComparison.OrdinalIgnoreCase)))
         {
-            return (name, node.Kind == SyntaxKind.Name);
+            best = (name, node.Kind == SyntaxKind.Name);
+            if (best.Value.Parenless)
+            {
+                return best;
+            }
         }
         if (FindHostClockFunction(node.Left) is { } left)
         {
-            return left;
+            if (left.Parenless)
+            {
+                return left;
+            }
+            best ??= left;
         }
         if (FindHostClockFunction(node.Right) is { } right)
         {
-            return right;
+            if (right.Parenless)
+            {
+                return right;
+            }
+            best ??= right;
         }
         foreach (SyntaxNode item in node.Items)
         {
             if (FindHostClockFunction(item) is { } found)
             {
-                return found;
+                if (found.Parenless)
+                {
+                    return found;
+                }
+                best ??= found;
             }
         }
-        return null;
+        return best;
     }
 
     public IMutationRule? BindFieldRule(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)

@@ -362,6 +362,7 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
     [InlineData("Time")]
     [InlineData("Date + 1")]
     [InlineData("Now + 0.5")]
+    [InlineData("Date() + Date")]
     public void ExpressionRuleBinder_BindDefault_refuses_parenless_clock_defaults_honestly(string defaultExpr)
     {
         var binder = new ExpressionRuleBinder(QueryContext());

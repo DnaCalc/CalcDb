@@ -984,7 +984,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     {
         converted = default;
         failure = null;
-        if (fieldType is not int ft || source.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
+        if (fieldType is not int ft)
         {
             return false;
         }
@@ -994,6 +994,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 phase,
                 "NotModelled.ExtendedDateTimeProjection",
                 $"projecting a DATETIME2 expression result as DAO Field.Type {ft} is not recorded");
+            return false;
+        }
+        if (source.Vt is (ushort)VarType.Null or (ushort)VarType.Empty)
+        {
             return false;
         }
         if (ft == 10 && source.Vt == (ushort)VarType.Bstr)
@@ -2108,7 +2112,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, out NativeVariant owned)
+        private bool TryProjectSortedColumnValue(ResultColumn col, int column, in NativeVariant raw, bool valueIsExtendedDateTime, out NativeVariant owned)
         {
             owned = default;
             if (IsBarePrecision38DecimalRead(col, raw))
@@ -2117,7 +2121,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (col.Origin == ColumnOrigin.Expression)
             {
-                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure))
+                if (TryProjectValue(raw, _types[column], plan.Context, SqlPhase.Read, out NativeVariant projected, out SqlFailure? projFailure, valueIsExtendedDateTime))
                 {
                     owned = projected;
                     return true;
@@ -2234,7 +2238,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (col.Origin == ColumnOrigin.Expression)
             {
-                if (TryProjectValue(col.Program.Value, _types[column], plan.Context, phase, out NativeVariant projected, out failure))
+                if (TryProjectValue(col.Program.Value, _types[column], plan.Context, phase, out NativeVariant projected, out failure, col.Program.ValueIsExtendedDateTime))
                 {
                     owned = projected;
                     return true;
@@ -5945,6 +5949,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int k = plan.Order.Count;
             ClearSlots(_keys);
             Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
+            Dictionary<int, bool[]>? sortRawKeyIsDt2 = null;
             Dictionary<int, bool[]>? sortRowPopulated = null;
             Dictionary<int, NativeVariant[]>? sortProjectedCache = null;
             Dictionary<int, bool[]>? sortProjectedValid = null;
@@ -5958,12 +5963,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && IsVolatileOrExternalColumn(plan.ColumnList[oc]))
                 {
                     sortRawKeyCache ??= [];
+                    sortRawKeyIsDt2 ??= [];
                     sortRowPopulated ??= [];
                     sortProjectedCache ??= [];
                     sortProjectedValid ??= [];
                     if (!sortRawKeyCache.ContainsKey(oc))
                     {
                         sortRawKeyCache[oc] = new NativeVariant[rows.Count];
+                        sortRawKeyIsDt2[oc] = new bool[rows.Count];
                         sortRowPopulated[oc] = new bool[rows.Count];
                         sortProjectedCache[oc] = new NativeVariant[rows.Count];
                         sortProjectedValid[oc] = new bool[rows.Count];
@@ -5979,6 +5986,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     OrderKey key = plan.Order[j];
                     int oc = key.OutputColumnIndex;
                     NativeVariant kv;
+                    bool kvIsDt2 = false;
                     if (oc >= 0 && oc < _constants.Length && _constants[oc].Vt != (ushort)VarType.Empty)
                     {
                         kv = _constants[oc];
@@ -5986,6 +5994,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     else if (oc >= 0 && sortRawKeyCache is not null && sortRawKeyCache.TryGetValue(oc, out NativeVariant[]? rawArr))
                     {
                         bool[] popArr = sortRowPopulated![oc];
+                        bool[] dt2Arr = sortRawKeyIsDt2![oc];
                         if (!popArr[r])
                         {
                             ResultColumn col = plan.ColumnList[oc];
@@ -5996,14 +6005,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return null;
                             }
                             rawArr[r] = Copy(col.Program.Value);
+                            dt2Arr[r] = col.Program.ValueIsExtendedDateTime;
                             popArr[r] = true;
-                            if (TryProjectSortedColumnValue(col, oc, col.Program.Value, out NativeVariant projected))
+                            if (TryProjectSortedColumnValue(col, oc, col.Program.Value, col.Program.ValueIsExtendedDateTime, out NativeVariant projected))
                             {
                                 sortProjectedCache![oc][r] = projected;
                                 sortProjectedValid![oc][r] = true;
                             }
                         }
                         kv = rawArr[r];
+                        kvIsDt2 = dt2Arr[r];
                     }
                     else
                     {
@@ -6014,10 +6025,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             return null;
                         }
                         kv = key.Program.Value;
+                        kvIsDt2 = key.Program.ValueIsExtendedDateTime;
                     }
-                    if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr)
+                    if (key.CoerceToText && (kvIsDt2 || kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
                     {
-                        if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure))
+                        if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2))
                         {
                             ClearSortCaches(sortRawKeyCache, sortProjectedCache);
                             failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
@@ -6135,6 +6147,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             int preFallbackSpilledRuns = 0;
             int preFallbackMergePasses = 0;
             Dictionary<int, NativeVariant[]>? sortRawKeyCache = null;
+            Dictionary<int, bool[]>? sortRawKeyIsDt2 = null;
             Dictionary<int, bool[]>? sortRowPopulated = null;
             Dictionary<int, NativeVariant[]>? sortProjectedCache = null;
             Dictionary<int, bool[]>? sortProjectedValid = null;
@@ -6148,12 +6161,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && IsVolatileOrExternalColumn(plan.ColumnList[oc]))
                 {
                     sortRawKeyCache ??= [];
+                    sortRawKeyIsDt2 ??= [];
                     sortRowPopulated ??= [];
                     sortProjectedCache ??= [];
                     sortProjectedValid ??= [];
                     if (!sortRawKeyCache.ContainsKey(oc))
                     {
                         sortRawKeyCache[oc] = new NativeVariant[rows.Count];
+                        sortRawKeyIsDt2[oc] = new bool[rows.Count];
                         sortRowPopulated[oc] = new bool[rows.Count];
                         sortProjectedCache[oc] = new NativeVariant[rows.Count];
                         sortProjectedValid[oc] = new bool[rows.Count];
@@ -6189,6 +6204,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             continue;
                         }
                         NativeVariant kv;
+                        bool kvIsDt2 = false;
                         if (oc >= 0 && oc < _constants.Length && _constants[oc].Vt != (ushort)VarType.Empty)
                         {
                             kv = _constants[oc];
@@ -6196,6 +6212,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         else if (oc >= 0 && sortRawKeyCache is not null && sortRawKeyCache.TryGetValue(oc, out NativeVariant[]? rawArr))
                         {
                             bool[] popArr = sortRowPopulated![oc];
+                            bool[] dt2Arr = sortRawKeyIsDt2![oc];
                             if (!popArr[i])
                             {
                                 ResultColumn col = plan.ColumnList[oc];
@@ -6206,14 +6223,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     return null;
                                 }
                                 rawArr[i] = Copy(col.Program.Value);
+                                dt2Arr[i] = col.Program.ValueIsExtendedDateTime;
                                 popArr[i] = true;
-                                if (TryProjectSortedColumnValue(col, oc, col.Program.Value, out NativeVariant projected))
+                                if (TryProjectSortedColumnValue(col, oc, col.Program.Value, col.Program.ValueIsExtendedDateTime, out NativeVariant projected))
                                 {
                                     sortProjectedCache![oc][i] = projected;
                                     sortProjectedValid![oc][i] = true;
                                 }
                             }
                             kv = rawArr[i];
+                            kvIsDt2 = dt2Arr[i];
                         }
                         else
                         {
@@ -6224,10 +6243,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return null;
                             }
                             kv = key.Program.Value;
+                            kvIsDt2 = key.Program.ValueIsExtendedDateTime;
                         }
-                        if (key.CoerceToText && kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr)
+                        if (key.CoerceToText && (kvIsDt2 || kv.Vt is not (ushort)VarType.Null and not (ushort)VarType.Bstr))
                         {
-                            if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure))
+                            if (!TryProjectValue(kv, 10, plan.Context, SqlPhase.Open, out NativeVariant asText, out failure, kvIsDt2))
                             {
                                 ClearProbe(keyRow, j);
                                 failure ??= SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY text coercion failed");
@@ -9021,7 +9041,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         NativeVariant cellVal;
                         SqlFailure? projFailure = null;
                         if (xtab.TransformTemplate.Origin == ColumnOrigin.Expression
-                            && TryProjectValue(xtab.Transform.Value, xtab.TransformTemplate.FieldType, plan.Context, SqlPhase.Open, out NativeVariant projected, out projFailure))
+                            && TryProjectValue(xtab.Transform.Value, xtab.TransformTemplate.FieldType, plan.Context, SqlPhase.Open, out NativeVariant projected, out projFailure, xtab.Transform.ValueIsExtendedDateTime))
                         {
                             cellVal = projected;
                         }
