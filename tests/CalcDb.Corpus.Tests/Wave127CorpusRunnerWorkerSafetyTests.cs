@@ -412,6 +412,28 @@ public sealed class Wave127CorpusRunnerWorkerSafetyTests : IDisposable
             Call("row", "Count"));
         var p4 = new ReductionProgram(conditionalRebind, anchor: 4);
         Assert.Equal([0, 1, 2, 3, 4], p4.Closure([]));
+
+        // (5) Consecutive duplicate Release("x") with no intervening binder must stay in Closure(Units)
+        //     so baseline reduction never drops an operation before running a trial.
+        Question doubleRelease = MakeQuestion(
+            new CreateObject("DAO.DBEngine.120", "eng"),
+            Call("eng", "Open", "x"),
+            new Release("x"),
+            new Release("x"),
+            Call("eng", "Anchor"));
+        var p5 = new ReductionProgram(doubleRelease, anchor: 4);
+        Assert.Equal([0, 1, 2, 3, 4], p5.Closure(p5.Units));
+        Assert.Equal([0, 1, 2, 3, 4], p5.Closure([]));
+
+        // (6) Release as the anchor stays kept along with its reaching binder.
+        Question releaseAnchor = MakeQuestion(
+            new CreateObject("DAO.DBEngine.120", "eng"),
+            Call("eng", "Noise"),
+            Call("eng", "Open", "x"),
+            new Release("x"));
+        var p6 = new ReductionProgram(releaseAnchor, anchor: 3);
+        Assert.Equal([0, 2, 3], p6.Closure([]));
+        Assert.Equal([0, 1, 2, 3], p6.Closure(p6.Units));
     }
 
     // -------------------------------------------------------------------------
@@ -721,6 +743,10 @@ public sealed class Wave127CorpusRunnerWorkerSafetyTests : IDisposable
         // Valid default core trace run passes guard.
         Program.ValidateRecordBaseline(Options.Parse(["--record"]), repo, defaultSet, CallTraceComparison.Rule);
 
+        // --diff with --record is refused.
+        Assert.Throws<ArgumentException>(() =>
+            Program.ValidateRecordBaseline(Options.Parse(["--record", "--diff", "prev-run"]), repo, defaultSet, CallTraceComparison.Rule));
+
         // Partial --dirs run is refused.
         Assert.Throws<ArgumentException>(() =>
             Program.ValidateRecordBaseline(Options.Parse(["--record", "--dirs", "r-fmt-1"]), repo, defaultSet, CallTraceComparison.Rule));
@@ -858,6 +884,18 @@ public sealed class Wave127CorpusRunnerWorkerSafetyTests : IDisposable
         Assert.Contains("cached-from-run-1", warmRun.Verdict.Notes);
         Assert.NotNull(warmRun.Oracle);
 
+        // LoadRecordedVerdicts ignores malformed tail lines and evicts older Matched entries superseded by EvidenceIncomplete.
+        string resilientStoreRoot = Path.Combine(_root, "resilient-ledger");
+        Directory.CreateDirectory(resilientStoreRoot);
+        string resilientLedger = Path.Combine(resilientStoreRoot, "comparisons.jsonl");
+        EvidenceJson.AppendLine(resilientLedger, recordedVerdict);
+        EvidenceJson.AppendLine(resilientLedger, recordedVerdict with { CandidateCapture = "other.a1", Status = ComparisonStatus.Matched });
+        EvidenceJson.AppendLine(resilientLedger, recordedVerdict with { Status = ComparisonStatus.EvidenceIncomplete });
+        File.AppendAllText(resilientLedger, "{\"caseId\":\"truncated-tail\"");
+        Dictionary<(string CandidateCapture, string OracleCapture, string Rule), ComparisonRecord> loadedVerdicts = Program.LoadRecordedVerdicts(resilientStoreRoot);
+        Assert.False(loadedVerdicts.ContainsKey((sealedManifest.AttemptId, oracleAttemptId, CallTraceComparison.Rule.Key)));
+        Assert.True(loadedVerdicts.ContainsKey(("other.a1", oracleAttemptId, CallTraceComparison.Rule.Key)));
+
         // --rerun, --keep-candidate-files, or --rule calls.structural must NOT reuse the pruned attempt:
         // each prepares a fresh attempt (which seals NotStarted against the bogus worker path).
         foreach ((string label, string[] cliArgs, ComparisonRule rule) in new (string, string[], ComparisonRule)[]
@@ -957,12 +995,18 @@ public sealed class Wave127CorpusRunnerWorkerSafetyTests : IDisposable
         Assert.Equal("foo.accdb", Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("observed:3:work:mid:foo.accdb", "observed-db-snapshot", "artifacts/x", 1, snapSha)));
         Assert.Equal("r-cat-1-accdb-empty.accdb", Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("changed-input:main", "changed-input", "artifacts/x", 1, snapSha)));
         Assert.Equal("r-cat-1-accdb-empty.accdb", Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("b:changed-input:main", "changed-input", "artifacts/x", 1, snapSha)));
+        Assert.Equal("r-cat-1-accdb-empty.accdb", Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("b-changed-input:main", "changed-input", "artifacts/x", 1, snapSha)));
 
         Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:", "output-file", "artifacts/x", 1, snapSha)));
         Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:..", "output-file", "artifacts/x", 1, snapSha)));
         Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:dir/foo.accdb", "output-file", "artifacts/x", 1, snapSha)));
         Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:dir\\foo.accdb", "output-file", "artifacts/x", 1, snapSha)));
         Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("changed-input:bad:role", "changed-input", "artifacts/x", 1, snapSha)));
+        Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:CON", "output-file", "artifacts/x", 1, snapSha)));
+        Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:NUL.accdb", "output-file", "artifacts/x", 1, snapSha)));
+        Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:COM1.mdb", "output-file", "artifacts/x", 1, snapSha)));
+        Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:foo.", "output-file", "artifacts/x", 1, snapSha)));
+        Assert.Throws<ArgumentException>(() => Program.ExtractFreezeFileName(store, manifest, new ArtifactRef("output:foo ", "output-file", "artifacts/x", 1, snapSha)));
 
         // End-to-end FreezeNamed on a multi-colon snapshot role writes clean FileName and fixture key.
         Program.FreezeNamed(store, fakeRepo, manifest, manifest.Artifacts[0]);

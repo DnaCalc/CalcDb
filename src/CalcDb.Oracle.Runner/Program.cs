@@ -189,7 +189,7 @@ internal static partial class Program
             "main" => true,
             string other => throw new ArgumentException($"--desktop {other}: use private or main."),
         };
-        IReadOnlyDictionary<string, string?>? workerEnvironment = attempt.Implementation is not null && keepObservedDbFiles
+        IReadOnlyDictionary<string, string?>? workerEnvironment = keepObservedDbFiles
             ? KeepObservedDbEnv
             : Environment.GetEnvironmentVariable("CALCDB_ORACLE_KEEP_OBSERVED_DB_FILES") is not null
                 ? StripObservedDbEnv
@@ -561,6 +561,7 @@ internal static partial class Program
         // If an earlier candidate run already pruned its working files (w-store-prune), or lacks mid-session
         // observed-db-snapshot artifacts needed by calls.structural@2, re-run so bytes are captured cleanly —
         // unless files are not required on disk and an identical (attempt, oracle, rule) comparison is already recorded.
+        bool retrying = unreadable && (options.Has("retry-unreadable") || options.Has("retry-when"));
         Corpus.ComparisonRecord? cachedVerdict = null;
         Capture? cachedOracle = null;
         IReadOnlyDictionary<string, Capture>? cachedOracleParticipants = null;
@@ -584,7 +585,7 @@ internal static partial class Program
                 }
                 else if (pruned)
                 {
-                    if (!keepFiles && existing.IsComplete && OracleRecord(evidenceDir, question) is { } oracleRecord
+                    if (!keepFiles && !retrying && existing.IsComplete && OracleRecord(evidenceDir, question) is { } oracleRecord
                         && TryGetReusableRecordedVerdict(store.Root, recordedVerdicts, existing.AttemptId, oracleRecord.Manifest.AttemptId, rule.Key) is { } recorded)
                     {
                         cachedVerdict = recorded;
@@ -599,7 +600,7 @@ internal static partial class Program
             }
         }
         bool keepObservedDbFiles = setup.Implementation is not null && ShouldKeepCandidateFiles(options, rule);
-        bool reused = existing is not null && !(unreadable && (options.Has("retry-unreadable") || options.Has("retry-when")));
+        bool reused = existing is not null && !retrying;
         CaptureManifest manifest = reused
             ? existing!
             : RunAttempt(store, token, options, repo, setup, keepObservedDbFiles);
@@ -625,7 +626,7 @@ internal static partial class Program
             }
             return new BatchRun(question, manifest, string.Join(" ", failures), null, null);
         }
-        if (cachedVerdict is not null)
+        if (reused && cachedVerdict is not null)
         {
             return new BatchRun(question, manifest, string.Join(" ", failures), cachedVerdict, cachedOracle, cachedOracleParticipants);
         }
@@ -645,18 +646,26 @@ internal static partial class Program
         {
             return map;
         }
-        using var stream = new FileStream(ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var reader = new StreamReader(stream);
-        while (reader.ReadLine() is { } line)
+        foreach (string line in EvidenceJson.ReadLines(ledger))
         {
-            if (string.IsNullOrWhiteSpace(line))
+            Corpus.ComparisonRecord record;
+            try
             {
+                record = EvidenceJson.Deserialize<Corpus.ComparisonRecord>(line);
+            }
+            catch (Exception ex) when (ex is EvidenceFormatException or System.Text.Json.JsonException)
+            {
+                // Ignore a truncated or malformed line from an interrupted prior batch so compare-set stays resilient.
                 continue;
             }
-            Corpus.ComparisonRecord record = EvidenceJson.Deserialize<Corpus.ComparisonRecord>(line);
+            var key = (record.CandidateCapture, record.OracleCapture, record.Rule);
             if (IsReusableRecordedStatus(record.Status))
             {
-                map[(record.CandidateCapture, record.OracleCapture, record.Rule)] = record;
+                map[key] = record;
+            }
+            else
+            {
+                map.Remove(key);
             }
         }
         return map;
@@ -715,11 +724,18 @@ internal static partial class Program
             inputRole = role[prefix.Length..];
             return true;
         }
-        const string peerMarker = ":changed-input:";
-        int idx = role.IndexOf(peerMarker, StringComparison.Ordinal);
-        if (idx > 0)
+        const string colonPeerMarker = ":changed-input:";
+        int colonIdx = role.IndexOf(colonPeerMarker, StringComparison.Ordinal);
+        if (colonIdx > 0)
         {
-            inputRole = role[(idx + peerMarker.Length)..];
+            inputRole = role[(colonIdx + colonPeerMarker.Length)..];
+            return true;
+        }
+        const string hyphenPeerMarker = "-changed-input:";
+        int hyphenIdx = role.IndexOf(hyphenPeerMarker, StringComparison.Ordinal);
+        if (hyphenIdx > 0)
+        {
+            inputRole = role[(hyphenIdx + hyphenPeerMarker.Length)..];
             return true;
         }
         inputRole = "";
@@ -743,16 +759,31 @@ internal static partial class Program
         }
     }
 
+    private static readonly HashSet<string> WindowsReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
     private static void ValidateFreezeFileName(string fileName, string role)
     {
         if (string.IsNullOrWhiteSpace(fileName)
             || fileName is "." or ".."
+            || fileName.EndsWith('.')
+            || fileName.EndsWith(' ')
             || fileName.Contains(':')
             || fileName.Contains('/')
             || fileName.Contains('\\')
             || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
         {
             throw new ArgumentException($"Artifact role '{role}' does not yield a valid fixture file name ('{fileName}').", nameof(role));
+        }
+        int dot = fileName.IndexOf('.');
+        string deviceStem = dot >= 0 ? fileName[..dot] : fileName;
+        if (WindowsReservedDeviceNames.Contains(deviceStem))
+        {
+            throw new ArgumentException($"Artifact role '{role}' yields reserved Windows device name '{fileName}'.", nameof(role));
         }
     }
 

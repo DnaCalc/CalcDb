@@ -168,6 +168,8 @@ internal static partial class OwnedWorker
             var attributedPids = started.Where(s => s.Process is not null).Select(s => s.Process!.ProcessId)
                 .Concat(claimed.Keys)
                 .ToHashSet();
+            string? unattributedOwner = started.FirstOrDefault(s => s.Participant == "a" && s.Process is not null)?.Participant
+                ?? started.FirstOrDefault(s => s.Process is not null)?.Participant;
             var reports = new List<OwnerReport>();
             foreach (Started s in started)
             {
@@ -180,8 +182,8 @@ internal static partial class OwnedWorker
                 bool exited = !timedOut.Contains(s.Participant);
                 List<Claimed> mine = [.. claimed.Values.Where(c => c.Child.Participant == s.Participant)];
                 // A claimed server's windows are reported with the participant that claimed it;
-                // windows/dialogs of any unclaimed child processes inside the job are attributed to participant "a".
-                bool includeUnattributed = s.Participant == "a";
+                // windows/dialogs of any unclaimed child processes inside the job go to participant "a" (or the first launched peer if "a" failed to launch).
+                bool includeUnattributed = s.Participant == unattributedOwner;
                 string[] Windows(Dictionary<int, SortedSet<string>> seen)
                 {
                     IEnumerable<int> ownerPids = new[] { process.ProcessId }.Concat(mine.Select(c => c.Child.ProcessId));

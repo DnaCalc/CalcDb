@@ -211,6 +211,10 @@ internal static partial class Program
     /// </summary>
     internal static void ValidateRecordBaseline(Options options, string repo, string setPath, Corpus.ComparisonRule rule)
     {
+        if (options.Has("diff"))
+        {
+            throw new ArgumentException($"--record cannot be used with --diff: diff-only invocations do not produce a run to record to {CompareBaseline}.");
+        }
         if (options.Has("dirs"))
         {
             throw new ArgumentException($"--record cannot be used with --dirs: partial runs must not overwrite {CompareBaseline}.");

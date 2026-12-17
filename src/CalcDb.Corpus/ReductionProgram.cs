@@ -44,7 +44,7 @@ public sealed class ReductionProgram
         _releaseTarget = new string?[_ops.Length];
         _alwaysKept = new bool[_ops.Length];
         var reachingDefs = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        var allBinders = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        var hasBinderSinceRelease = new HashSet<string>(StringComparer.Ordinal);
         var units = new List<int>();
         for (int i = 0; i < _ops.Length; i++)
         {
@@ -63,8 +63,9 @@ public sealed class ReductionProgram
             _needs[i] = [.. needs];
             if (op is Release release)
             {
-                // Follows any prior candidate binder of release.Target; an unbound target has no prior binder and stays.
-                if (allBinders.TryGetValue(release.Target, out List<int>? priorBinders) && priorBinders.Count > 0)
+                // Follows any prior candidate binder of release.Target since the previous Release(target).
+                // An anchor Release, an unbound Release, or a consecutive duplicate Release with no intervening binder stays.
+                if (i != anchor && hasBinderSinceRelease.Remove(release.Target))
                 {
                     _releaseTarget[i] = release.Target;
                     _needs[i] = [];
@@ -94,11 +95,7 @@ public sealed class ReductionProgram
             {
                 boundHere.Add(name);
                 reachingDefs[name] = [i];
-                if (!allBinders.TryGetValue(name, out List<int>? list))
-                {
-                    allBinders[name] = list = [];
-                }
-                list.Add(i);
+                hasBinderSinceRelease.Add(name);
             }
             foreach (string name in ConditionalBodyBinds(op))
             {
@@ -111,14 +108,7 @@ public sealed class ReductionProgram
                 {
                     defs.Add(i);
                 }
-                if (!allBinders.TryGetValue(name, out List<int>? list))
-                {
-                    allBinders[name] = list = [];
-                }
-                if (!list.Contains(i))
-                {
-                    list.Add(i);
-                }
+                hasBinderSinceRelease.Add(name);
             }
             _binds[i] = [.. boundHere];
         }
