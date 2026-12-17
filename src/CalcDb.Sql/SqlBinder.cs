@@ -46,16 +46,17 @@ public interface ISqlDatabase
 
     /// <summary>
     /// Whether the local table <paramref name="name"/> is a system table whose rows SQL <c>SELECT</c> cannot read
-    /// under default Admin (ACE 3112; <c>r-cat-1/catalog-accdb</c>, <c>r-cat-1/catalog-mdb</c>,
-    /// <c>r-cat-1b/rel-msys-rows</c>). Defaults to checking <see cref="TableDefinition.TableType"/> == <c>0x53</c>
-    /// (<c>MSysObjects</c>, <c>MSysACEs</c>, <c>MSysQueries</c>, <c>MSysRelationships</c>) plus the ACCDB complex
-    /// system tables (<c>MSysComplexColumns</c>, <c>MSysComplexType_*</c>), which carry <c>TableType == 0x4E</c> with
+    /// under default Admin (ACE 3112; <c>evidence/r-cat-1/catalog-accdb</c>, <c>evidence/r-cat-1/catalog-mdb</c>,
+    /// <c>evidence/r-cat-1b/rel-msys-rows</c>,
+    /// <c>evidence/r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb</c>). Defaults to checking
+    /// <see cref="TableDefinition.TableType"/> == <c>0x53</c> (<c>MSysObjects</c>, <c>MSysACEs</c>, <c>MSysQueries</c>,
+    /// <c>MSysRelationships</c>) plus the ACCDB complex system tables (<c>MSysComplexColumns</c>,
+    /// <c>MSysComplexType_*</c>, <c>MSysComplexTypeVH_*</c>), which carry <c>TableType == 0x4E</c> with
     /// <c>MSysObjects.Flags &amp; 0x80000000</c>. Catalog-backed implementations may override from <c>CatalogEntry.Flags</c>.
     /// </summary>
     bool IsSystemTable(string name, TableDefinition table) =>
         table.TableType == 0x53
-        || string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
-        || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase);
+        || CatalogObjectClassifier.IsRestrictedComplexSystemTableName(name);
 
     /// <summary>Complex column metadata (MSysComplexColumns) for <paramref name="table"/>, or empty when none/unsupported.</summary>
     IReadOnlyList<ComplexColumnInfo>? ComplexColumns(string tableName, TableDefinition table, out string? failure)
@@ -537,8 +538,13 @@ internal sealed class AggregateSpec(AggregateKind kind, SyntaxNode node, BoundEx
     public ColumnDescriptor? SourceColumn { get; } = sourceColumn;
 }
 
-/// <summary>An ORDER BY key, bound over the input row or, in a grouped SELECT, over the group's slots.</summary>
-internal sealed record OrderKey(BoundExpression Program, bool Descending, bool MemoPrefix = false, bool CoerceToText = false, bool IsGuid = false);
+/// <summary>
+/// An ORDER BY key, bound over the input row or, in a grouped SELECT, over the group's slots.
+/// When <paramref name="OutputColumnIndex"/> &gt;= 0, <paramref name="Program"/> is borrowed from
+/// <see cref="BoundSelect.ColumnList"/>[<paramref name="OutputColumnIndex"/>] so positional <c>ORDER BY</c>
+/// does not duplicate embedded subqueries or double-dispose the program.
+/// </summary>
+internal sealed record OrderKey(BoundExpression Program, bool Descending, bool MemoPrefix = false, bool CoerceToText = false, bool IsGuid = false, int OutputColumnIndex = -1);
 
 /// <summary>The role of an embedded SQL subquery inside an expression (R-SQL-1 SQL-SUB-03/04).</summary>
 internal enum SubqueryKind : byte
@@ -1783,7 +1789,10 @@ public sealed class BoundSelect : IDisposable
         }
         foreach (OrderKey o in Order)
         {
-            o.Program.Dispose();
+            if (o.OutputColumnIndex < 0)
+            {
+                o.Program.Dispose();
+            }
         }
         Crosstab?.Dispose();
         Crosstab = null;
@@ -4406,6 +4415,7 @@ public sealed class BoundSelect : IDisposable
             {
                 BoundExpression? key;
                 SyntaxNode keyRoot;
+                int outputColumnIndex = -1;
                 if (TryOrderPosition(o, out int pos, out SqlFailure? pf))
                 {
                     if (pf is not null)
@@ -4417,6 +4427,7 @@ public sealed class BoundSelect : IDisposable
                     {
                         return posBindFail;
                     }
+                    outputColumnIndex = pos - 1;
                 }
                 else
                 {
@@ -4446,7 +4457,21 @@ public sealed class BoundSelect : IDisposable
                     && bound.SourceList[ordSrc].Subquery is { } sub
                     ? sub.Columns[ordCol].FieldType
                     : null;
-                bool memoPrefix = derivedFieldType == 12;
+                int? complexFieldType = key.BareSlot is int cs
+                    && cs >= ComplexSlot0
+                    && cs < ParameterSlot0
+                    && cs - ComplexSlot0 < bound.ComplexExpansionList.Count
+                    ? ColumnFacts.DaoType(bound.ComplexExpansionList[cs - ComplexSlot0].ValueColumn)
+                    : null;
+                if (derivedFieldType == 11 || complexFieldType == 11)
+                {
+                    if (outputColumnIndex < 0)
+                    {
+                        key.Dispose();
+                    }
+                    return Open("NotModelled.LongValueOrder", "ORDER BY over a derived or complex OLE / LongBinary column (r-sql-13b/memo-order-scope; R-SORT-3 Length510)");
+                }
+                bool memoPrefix = derivedFieldType == 12 || complexFieldType == 12;
                 if (key!.Fields.Any(b => EffectiveType(b.Column) is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary))
                 {
                     if (key.BareField is { Column: { } bfMemo } && EffectiveType(bfMemo) == NativeTypes.Memo)
@@ -4474,13 +4499,16 @@ public sealed class BoundSelect : IDisposable
                     }
                     else
                     {
-                        key.Dispose();
+                        if (outputColumnIndex < 0)
+                        {
+                            key.Dispose();
+                        }
                         return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression, OLE or Binary expression (r-sql-13b/memo-order-scope; R-SORT-3 Length510)");
                     }
                 }
                 bool coerceToText = IsMixedTextIIf(keyRoot);
-                bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid || derivedFieldType == 15;
-                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid));
+                bool isGuid = key.BareField?.Column.TypeCode == NativeTypes.Guid || derivedFieldType == 15 || complexFieldType == 15;
+                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, coerceToText, isGuid, outputColumnIndex));
             }
             return null;
         }
@@ -4603,45 +4631,43 @@ public sealed class BoundSelect : IDisposable
                 AllowBareGuid: isGuid);
         }
 
+        /// <summary>
+        /// Reuses the already-bound output column program for positional <c>ORDER BY &lt;pos&gt;</c>
+        /// (<c>evidence/r-sql-13b/order-position-forms</c> #5..#155) so explicit <c>SelectItem</c>s do not recompile
+        /// embedded subqueries, break derived/complex Binary/GUID slots, or double-evaluate volatile expressions.
+        /// Bare complex columns (<c>NativeTypes.Complex</c>) remain refused for <c>ORDER BY</c>.
+        /// </summary>
         private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out BoundExpression? key, out SyntaxNode keyRoot)
         {
             key = null;
-            if (target.Root is not null)
-            {
-                SelectItem? item = syntax.Items.FirstOrDefault(i => i.Expression is not null && ReferenceEquals(i.Expression.Syntax.Root, target.Root));
-                Fragment fragment = item?.Expression ?? o.Expression;
-                keyRoot = target.Root;
-                bool allowBareBinary = Field(keyRoot) is { TypeCode: NativeTypes.Binary };
-                bool allowBareGuid = Field(keyRoot) is { TypeCode: NativeTypes.Guid };
-                return Program(keyRoot, fragment, _scope, out key, allowBareBinary, allowBareGuid);
-            }
             if (target.Program.BareField is { } bf)
             {
-                keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = bf.Column.Name };
-                var schema = new FixedField(bf);
-                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: bf.Column.TypeCode == NativeTypes.Binary, allowBareGuid: true);
-                return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
+                if (bf.Column.TypeCode == NativeTypes.Complex)
+                {
+                    keyRoot = target.Root ?? new SyntaxNode { Kind = SyntaxKind.Name, Text = bf.Column.Name };
+                    return Open("NotModelled.FieldType", $"field {bf.Column.Name} of native type {bf.Column.TypeCode} in an expression (W-04/private-codecs)");
+                }
+                key = target.Program;
+                keyRoot = target.Root ?? new SyntaxNode { Kind = SyntaxKind.Name, Text = bf.Column.Name };
+                return null;
             }
             if (target.Program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {
-                (int posSrc, int posCol) = DecodeDerivedSlot(derivedSlot);
-                ResultColumn innerCol = bound.SourceList[posSrc].Subquery!.Columns[posCol];
-                keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
-                bool isBool = innerCol.FieldType == 1;
-                var schema = new FixedDerivedSlot(new SlotBinding(derivedSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15, AllowBareBinary: innerCol.FieldType is 9 or 11));
-                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: innerCol.FieldType == 9, allowBareGuid: true);
-                return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
+                key = target.Program;
+                keyRoot = target.Root ?? new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
+                return null;
             }
             if (target.Program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
             {
-                ComplexValueExpansion exp = bound.ComplexExpansionList[complexSlot - ComplexSlot0];
-                int? ft = ColumnFacts.DaoType(exp.ValueColumn);
-                keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
-                bool isBool = ft == 1;
-                bool isGuid = ft == 15;
-                var schema = new FixedDerivedSlot(new SlotBinding(complexSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, ft == 26, IsGuid: isGuid, AllowBareBinary: ft is 9 or 11, AllowBareGuid: isGuid));
-                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: ft == 9, allowBareGuid: true);
-                return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
+                key = target.Program;
+                keyRoot = target.Root ?? new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
+                return null;
+            }
+            if (target.Root is not null)
+            {
+                key = target.Program;
+                keyRoot = target.Root;
+                return null;
             }
             keyRoot = o.Expression.Syntax.Root!;
             return Open("NotModelled.OrderByNumber", "ORDER BY position referencing an unbindable output column");

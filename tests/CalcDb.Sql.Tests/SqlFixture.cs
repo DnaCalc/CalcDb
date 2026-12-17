@@ -72,6 +72,7 @@ internal sealed class SqlFixture : ISqlDatabase
 
     public bool IsSystemTable(string name, TableDefinition table) =>
         table.TableType == 0x53
+        || CatalogObjectClassifier.IsRestrictedComplexSystemTableName(name)
         || (_catalog.LocalTables(D).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)) is { } entry
             && (entry.Flags & unchecked((int)0x80000000)) != 0);
 
@@ -107,8 +108,9 @@ internal sealed class SqlFixture : ISqlDatabase
         VarType.R4 => CapturedValue.FromSingle(BitConverter.Int32BitsToSingle((int)v.Int64)),
         VarType.R8 or VarType.Date => CapturedValue.FromDouble(v.Vt, v.Double),
         VarType.Currency => CapturedValue.FromCurrency(v.Int64),
-        VarType.Bstr => CapturedValue.FromBstrBytes(MemoryMarshal.AsBytes(Bstrs.Chars(v.Pointer))),
+        VarType.Bstr => CapturedValue.FromBstrBytes(Bstrs.Bytes(v.Pointer)),
         VarType.Decimal => Decimal(v),
+        VarType.Array | VarType.UI1 => ByteArray(v),
         _ => CapturedValue.Refused(v.Vt, "not a SQL result type"),
     };
 
@@ -191,6 +193,29 @@ internal sealed class SqlFixture : ISqlDatabase
         CapturedValue captured = Capture(r.Value);
         r.Clear();
         return captured;
+    }
+
+    private static unsafe CapturedValue ByteArray(NativeVariant v)
+    {
+        if (v.Pointer == 0)
+        {
+            return CapturedValue.Refused(v.Vt, "null byte SAFEARRAY");
+        }
+        (int Lower, int Count)[] shape = SafeArrays.Shape(v.Pointer);
+        if (shape.Length != 1 || shape[0].Count < 0)
+        {
+            return CapturedValue.Refused(v.Vt, "not a 1-D byte SAFEARRAY");
+        }
+        int count = shape[0].Count;
+        string hex = count == 0
+            ? ""
+            : System.Convert.ToHexStringLower(new ReadOnlySpan<byte>((byte*)SafeArrays.ElementPointer(v.Pointer, shape[0].Lower), count));
+        return new CapturedValue
+        {
+            Vt = v.Vt,
+            VtName = CapturedValue.NameOf(v.Vt),
+            Array = new ArrayValue((int)VarType.UI1, [new ArrayBound(shape[0].Lower, count)]) { Bytes = hex },
+        };
     }
 
     private static unsafe CapturedValue Decimal(NativeVariant v)

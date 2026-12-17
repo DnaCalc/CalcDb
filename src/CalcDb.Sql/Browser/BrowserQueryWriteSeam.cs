@@ -909,6 +909,7 @@ internal sealed class BrowserSqlDatabaseSession : ISqlSchemaDatabase, IBrowserDa
 
     public bool IsSystemTable(string name, TableDefinition table) =>
         table.TableType == 0x53
+        || CatalogObjectClassifier.IsRestrictedComplexSystemTableName(name)
         || (_catalog.LocalTables(_d).FirstOrDefault(e => NamesEqual(e.Name, name)) is { } entry
             && (entry.Flags & unchecked((int)0x80000000)) != 0);
 
@@ -1587,72 +1588,72 @@ internal sealed class BrowserSqlDatabaseSession : ISqlSchemaDatabase, IBrowserDa
             switch (recordsetType)
             {
                 case PortableDaoTypeCatalog.DbOpenTable:
-                {
-                    TableCursor? inner = TableCursor.Open(dynamicSource, _d, table, extent, table.FirstPage, out TraversalFailure? fail);
-                    if (inner is null)
                     {
-                        cursorReservation?.Dispose();
-                        return PortableServiceResult.Fail<IBrowserQueryWriteCursor>(
-                            new PortableServiceFailure(PortableHResults.E_FAIL, "BrowserTable.CursorOpenFailed", fail?.Predicate ?? $"Failed to open TableCursor on '{entry.Name}'.", Source: DatabaseErrorSource));
+                        TableCursor? inner = TableCursor.Open(dynamicSource, _d, table, extent, table.FirstPage, out TraversalFailure? fail);
+                        if (inner is null)
+                        {
+                            cursorReservation?.Dispose();
+                            return PortableServiceResult.Fail<IBrowserQueryWriteCursor>(
+                                new PortableServiceFailure(PortableHResults.E_FAIL, "BrowserTable.CursorOpenFailed", fail?.Predicate ?? $"Failed to open TableCursor on '{entry.Name}'.", Source: DatabaseErrorSource));
+                        }
+                        TrackTableCursorOpen(entry.Name);
+                        BrowserWritableTableCursor wrapped = new(
+                            entry.Name,
+                            recordsetType,
+                            table,
+                            propBlob,
+                            editCtx,
+                            Workspace,
+                            inner,
+                            populationCursor: null,
+                            updatable,
+                            _reader.Profile.IsAce,
+                            cursorReservation,
+                            _routeLease.LifecycleSupervisor,
+                            CloneWritableCursor,
+                            ReopenTableCursor,
+                            () => TrackTableCursorClosed(entry.Name));
+                        return PortableServiceResult.Ok<IBrowserQueryWriteCursor>(wrapped);
                     }
-                    TrackTableCursorOpen(entry.Name);
-                    BrowserWritableTableCursor wrapped = new(
-                        entry.Name,
-                        recordsetType,
-                        table,
-                        propBlob,
-                        editCtx,
-                        Workspace,
-                        inner,
-                        populationCursor: null,
-                        updatable,
-                        _reader.Profile.IsAce,
-                        cursorReservation,
-                        _routeLease.LifecycleSupervisor,
-                        CloneWritableCursor,
-                        ReopenTableCursor,
-                        () => TrackTableCursorClosed(entry.Name));
-                    return PortableServiceResult.Ok<IBrowserQueryWriteCursor>(wrapped);
-                }
 
                 case PortableDaoTypeCatalog.DbOpenDynaset:
                 case PortableDaoTypeCatalog.DbOpenSnapshot:
                 case PortableDaoTypeCatalog.DbOpenForwardOnly:
-                {
-                    bool forwardOnly = recordsetType == PortableDaoTypeCatalog.DbOpenForwardOnly;
-                    bool snapshot = recordsetType == PortableDaoTypeCatalog.DbOpenSnapshot;
-                    PopulationCursor? inner = PopulationCursor.Open(
-                        dynamicSource,
-                        _d,
-                        table,
-                        extent,
-                        forwardOnly,
-                        out TraversalFailure? fail,
-                        snapshot: snapshot);
-                    if (inner is null)
                     {
-                        cursorReservation?.Dispose();
-                        return PortableServiceResult.Fail<IBrowserQueryWriteCursor>(
-                            new PortableServiceFailure(PortableHResults.E_FAIL, "BrowserTable.PopulationCursorOpenFailed", fail?.Predicate ?? $"Failed to open PopulationCursor on '{entry.Name}'.", Source: DatabaseErrorSource));
+                        bool forwardOnly = recordsetType == PortableDaoTypeCatalog.DbOpenForwardOnly;
+                        bool snapshot = recordsetType == PortableDaoTypeCatalog.DbOpenSnapshot;
+                        PopulationCursor? inner = PopulationCursor.Open(
+                            dynamicSource,
+                            _d,
+                            table,
+                            extent,
+                            forwardOnly,
+                            out TraversalFailure? fail,
+                            snapshot: snapshot);
+                        if (inner is null)
+                        {
+                            cursorReservation?.Dispose();
+                            return PortableServiceResult.Fail<IBrowserQueryWriteCursor>(
+                                new PortableServiceFailure(PortableHResults.E_FAIL, "BrowserTable.PopulationCursorOpenFailed", fail?.Predicate ?? $"Failed to open PopulationCursor on '{entry.Name}'.", Source: DatabaseErrorSource));
+                        }
+                        TrackTableCursorOpen(entry.Name);
+                        BrowserWritableTableCursor wrapped = new(
+                            entry.Name,
+                            recordsetType,
+                            table,
+                            propBlob,
+                            editCtx,
+                            Workspace,
+                            tableCursor: null,
+                            inner,
+                            updatable,
+                            _reader.Profile.IsAce,
+                            cursorReservation,
+                            _routeLease.LifecycleSupervisor,
+                            CloneWritableCursor,
+                            onClosed: () => TrackTableCursorClosed(entry.Name));
+                        return PortableServiceResult.Ok<IBrowserQueryWriteCursor>(wrapped);
                     }
-                    TrackTableCursorOpen(entry.Name);
-                    BrowserWritableTableCursor wrapped = new(
-                        entry.Name,
-                        recordsetType,
-                        table,
-                        propBlob,
-                        editCtx,
-                        Workspace,
-                        tableCursor: null,
-                        inner,
-                        updatable,
-                        _reader.Profile.IsAce,
-                        cursorReservation,
-                        _routeLease.LifecycleSupervisor,
-                        CloneWritableCursor,
-                        onClosed: () => TrackTableCursorClosed(entry.Name));
-                    return PortableServiceResult.Ok<IBrowserQueryWriteCursor>(wrapped);
-                }
 
                 default:
                     cursorReservation?.Dispose();
