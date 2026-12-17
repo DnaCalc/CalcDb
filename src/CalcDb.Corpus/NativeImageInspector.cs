@@ -1163,7 +1163,6 @@ public static class NativeImageInspector
             byte kind = page[d.DataPage.Kind.Offset];
             if (kind != 0x01 || DataPages.IsLvalPage(page, d))
             {
-                // Note: RowResolver.Scan notes an OwnedMap can hold other pages of the same table; verify owner if data page.
                 if (kind == d.DataPage.ReleasedDataKind)
                 {
                     findings.Add(new StructuralFinding(
@@ -1171,6 +1170,14 @@ public static class NativeImageInspector
                         "AllocationReleasedPageStillOwned",
                         $"table[{tableName}].page[{pageNum}]",
                         $"Page {pageNum} is marked released (0x{kind:X2}) while still listed in '{tableName}' OwnedMap."));
+                }
+                else
+                {
+                    findings.Add(new StructuralFinding(
+                        StructuralView.AllocationAndOpaque,
+                        "AllocationInvalidDataPage",
+                        $"table[{tableName}].page[{pageNum}]",
+                        $"Page {pageNum} in '{tableName}' OwnedMap has kind 0x{kind:X2}{(DataPages.IsLvalPage(page, d) ? " (LVAL)" : "")}, expected an ordinary data page (0x01)."));
                 }
                 continue;
             }

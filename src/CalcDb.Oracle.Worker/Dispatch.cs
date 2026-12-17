@@ -499,14 +499,15 @@ internal sealed unsafe class Dispatch
     }
 
     /// <summary>
-    /// Element-wise capture of a SAFEARRAY of VARIANT, BSTR or a scalar type, in any number of dimensions, the
-    /// first dimension varying fastest. SafeArrayGetElement returns a copy, which is captured and then freed.
-    /// At most 20,000 elements; invalid bounds or a larger array is a named refusal that keeps its bounds.
+    /// Element-wise capture of a SAFEARRAY of VARIANT, BSTR, DECIMAL, COM interface (IDispatch/IUnknown), or a scalar
+    /// type, in any number of dimensions, the first dimension varying fastest. SafeArrayGetElement returns a copy, which
+    /// is captured and then freed. At most 20,000 elements; invalid bounds or a larger array is a named refusal that
+    /// keeps its bounds.
     /// </summary>
     internal CapturedValue CaptureElements(int vt, nint psa, ushort elementVt, List<ArrayBound> bounds)
     {
         if (!TryComputeElementCount(bounds, MaxCapturedArrayElements, out long total, out string? boundError)
-            || !(elementVt == 12 || elementVt == 8 || ScalarElementTypes.Contains(elementVt)))
+            || !(elementVt is 12 or 8 or 14 or 9 or 13 || ScalarElementTypes.Contains(elementVt)))
         {
             string reason = boundError is not null
                 ? $"SAFEARRAY of VARTYPE {elementVt} with {bounds.Count} dimension(s) is not captured element-wise: {boundError}"
@@ -531,10 +532,20 @@ internal sealed unsafe class Dispatch
                 if (elementVt == 12)
                 {
                     hr = Native.SafeArrayGetElement(psa, rg, &element);
-                    elements.Add(hr < 0 ? CapturedValue.Refused(0, "SafeArrayGetElement " + Native.Hr(hr)) : CaptureValue(&element));
-                    if (hr >= 0)
+                    if (hr < 0)
                     {
-                        _ = Native.VariantClear(&element);
+                        elements.Add(CapturedValue.Refused(0, "SafeArrayGetElement " + Native.Hr(hr)));
+                    }
+                    else
+                    {
+                        try
+                        {
+                            elements.Add(CaptureValue(&element));
+                        }
+                        finally
+                        {
+                            _ = Native.VariantClear(&element);
+                        }
                     }
                 }
                 else
@@ -545,15 +556,49 @@ internal sealed unsafe class Dispatch
                     {
                         elements.Add(CapturedValue.Refused(elementVt, "SafeArrayGetElement " + Native.Hr(hr)));
                     }
+                    else if (elementVt == 14)
+                    {
+                        Buffer.MemoryCopy(buffer, &element, sizeof(Variant), 16);
+                        element.Vt = 14;
+                        elements.Add(CaptureValue(&element));
+                    }
+                    else if (elementVt is 9 or 13)
+                    {
+                        element.Vt = elementVt;
+                        element.Ptr = *(nint*)buffer;
+                        try
+                        {
+                            elements.Add(CaptureValue(&element));
+                        }
+                        finally
+                        {
+                            if (element.Ptr != 0)
+                            {
+                                _ = ReleaseOwned(element.Ptr);
+                            }
+                        }
+                    }
+                    else if (elementVt == 8)
+                    {
+                        element.Vt = 8;
+                        element.Ptr = *(nint*)buffer;
+                        try
+                        {
+                            elements.Add(CaptureValue(&element));
+                        }
+                        finally
+                        {
+                            if (element.Ptr != 0)
+                            {
+                                Native.SysFreeString(element.Ptr);
+                            }
+                        }
+                    }
                     else
                     {
                         element.Vt = elementVt;
                         element.I8 = *(long*)buffer;
                         elements.Add(CaptureValue(&element));
-                        if (elementVt == 8)
-                        {
-                            Native.SysFreeString(element.Ptr);
-                        }
                     }
                 }
                 for (int d = 0; d < dims; d++)

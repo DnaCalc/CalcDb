@@ -307,6 +307,9 @@ public sealed class Reducer
     /// <summary>Called with each trial as it completes, the baseline included.</summary>
     public Action<ReductionTrial>? TrialCompleted { get; init; }
 
+    /// <summary>The comparison rule key stamped into <see cref="ReductionRecord.Rule"/> (defaults to <see cref="CallTraceComparison.Rule"/>).</summary>
+    public string Rule { get; init; } = CallTraceComparison.Rule.Key;
+
     public string? OriginalOracleAttempt { get; init; }
 
     public string? OriginalCandidateAttempt { get; init; }
@@ -515,7 +518,7 @@ public sealed class Reducer
         }
         return new ReductionRecord
         {
-            Rule = CallTraceComparison.Rule.Key,
+            Rule = Rule,
             Probe = _program.Original.Probe,
             OriginalQuestionKey = _program.Original.Key(),
             OriginalOperations = _program.Original.Program.Count,

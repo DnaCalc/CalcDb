@@ -6,9 +6,9 @@ namespace CalcDb.Corpus.Tests;
 public sealed class HeldIdentityTests
 {
     private static JsonNode Invoke(string target, string identity, string? bind) =>
-        JsonNode.Parse($$"""{"target":"{{target}}","member":"Fields","result":{"vt":9,"identity":"{{identity}}"}{{(bind is null ? "" : $",\"bind\":\"{bind}\"")}}}""")!;
+        JsonNode.Parse($$"""{"event":"invoke","target":"{{target}}","member":"Fields","result":{"vt":9,"identity":"{{identity}}"}{{(bind is null ? "" : $",\"bind\":\"{bind}\"")}}}""")!;
 
-    private static JsonNode Release(string target) => JsonNode.Parse($$"""{"target":"{{target}}"}""")!;
+    private static JsonNode Release(string target) => JsonNode.Parse($$"""{"event":"release","target":"{{target}}"}""")!;
 
     private static string[] Labels(JsonNode[] events) =>
         [.. events.Select(e => e["result"]?["identity"]?.GetValue<string>()).Where(s => s is not null).Select(s => s!)];

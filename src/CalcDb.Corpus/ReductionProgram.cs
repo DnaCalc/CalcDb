@@ -22,7 +22,8 @@ public sealed class ReductionProgram
 {
     private readonly Operation[] _ops;
     private readonly int[][] _needs;
-    private readonly int[] _releaseOwner;
+    private readonly string[][] _binds;
+    private readonly string?[] _releaseTarget;
     private readonly bool[] _alwaysKept;
 
     /// <summary>The removable units, as original operation indices in program order.</summary>
@@ -39,29 +40,34 @@ public sealed class ReductionProgram
         Original = original;
         _ops = [.. original.Program];
         _needs = new int[_ops.Length][];
-        _releaseOwner = new int[_ops.Length];
+        _binds = new string[_ops.Length][];
+        _releaseTarget = new string?[_ops.Length];
         _alwaysKept = new bool[_ops.Length];
-        var definition = new Dictionary<string, int>(StringComparer.Ordinal);
+        var reachingDefs = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        var hasBinderSinceRelease = new HashSet<string>(StringComparer.Ordinal);
         var units = new List<int>();
         for (int i = 0; i < _ops.Length; i++)
         {
-            _releaseOwner[i] = -1;
             Operation op = _ops[i];
             var needs = new SortedSet<int>();
             foreach (string name in Uses(op))
             {
-                if (definition.TryGetValue(name, out int def))
+                if (reachingDefs.TryGetValue(name, out List<int>? defs))
                 {
-                    needs.Add(def);
+                    foreach (int def in defs)
+                    {
+                        needs.Add(def);
+                    }
                 }
             }
             _needs[i] = [.. needs];
             if (op is Release release)
             {
-                // Follows its object; an unbound target has no owner and stays.
-                if (definition.TryGetValue(release.Target, out int owner))
+                // Follows any prior candidate binder of release.Target since the previous Release(target).
+                // An anchor Release, an unbound Release, or a consecutive duplicate Release with no intervening binder stays.
+                if (i != anchor && hasBinderSinceRelease.Remove(release.Target))
                 {
-                    _releaseOwner[i] = owner;
+                    _releaseTarget[i] = release.Target;
                     _needs[i] = [];
                 }
                 else
@@ -84,10 +90,27 @@ public sealed class ReductionProgram
             {
                 _alwaysKept[i] = true;
             }
-            foreach (string name in Binds(op))
+            var boundHere = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string name in UnconditionalBinds(op))
             {
-                definition[name] = i;
+                boundHere.Add(name);
+                reachingDefs[name] = [i];
+                hasBinderSinceRelease.Add(name);
             }
+            foreach (string name in ConditionalBodyBinds(op))
+            {
+                boundHere.Add(name);
+                if (!reachingDefs.TryGetValue(name, out List<int>? defs))
+                {
+                    reachingDefs[name] = defs = [];
+                }
+                if (!defs.Contains(i))
+                {
+                    defs.Add(i);
+                }
+                hasBinderSinceRelease.Add(name);
+            }
+            _binds[i] = [.. boundHere];
         }
         Units = units;
     }
@@ -126,12 +149,26 @@ public sealed class ReductionProgram
                 Keep(need);
             }
         }
-        // A release is kept exactly when its object's binder is: a kept binder drags its releases in (they bind nothing).
+        // Keep Release(target) at i whenever any prior kept binder of target before i has not already been released
+        // by an earlier kept Release(target) between that binder and i.
+        var liveBindings = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < _ops.Length; i++)
         {
-            if (_releaseOwner[i] >= 0 && kept[_releaseOwner[i]])
+            if (kept[i])
+            {
+                foreach (string name in _binds[i])
+                {
+                    liveBindings.Add(name);
+                }
+                if (_ops[i] is Release keptRelease)
+                {
+                    liveBindings.Remove(keptRelease.Target);
+                }
+            }
+            else if (_releaseTarget[i] is { } target && liveBindings.Contains(target))
             {
                 kept[i] = true;
+                liveBindings.Remove(target);
             }
         }
         return [.. Enumerable.Range(0, _ops.Length).Where(i => kept[i])];
@@ -156,16 +193,29 @@ public sealed class ReductionProgram
     /// <summary>The question with only these operations (original indices). Labels stay; the key changes with the program.</summary>
     public Question Build(IReadOnlyList<int> operations) => Original with { Program = [.. operations.Select(i => _ops[i])] };
 
-    private static IEnumerable<string> Binds(Operation op) => op switch
+    private static IEnumerable<string> UnconditionalBinds(Operation op) => op switch
     {
         CreateObject c => [c.Bind],
         Invoke { Bind: { } b } => [b],
         Activate a => [a.Bind],
         TypeCreate t => [t.Bind],
         NativeOpen n => [n.Bind],
-        // Names bound inside compound operations are scoped to them; the compound operation is always kept.
         _ => [],
     };
+
+    private static IEnumerable<string> ConditionalBodyBinds(Operation op) => op switch
+    {
+        // Worker/Program.cs executes LoopUntil.Body directly against the apartment's bound map without lexical scoping;
+        // ForEachItem.Body and Enumerate.Body likewise execute in the outer scope while implicitly releasing only their loop variable.
+        LoopUntil loop => BodyBinds(loop.Body),
+        ForEachItem each => BodyBinds(each.Body).Where(n => n != each.Bind),
+        Enumerate en => BodyBinds(en.Body).Where(n => n != en.Bind),
+        // OnThread creates its own ApartmentScope and releases it on exit.
+        _ => [],
+    };
+
+    private static IEnumerable<string> BodyBinds(IReadOnlyList<Operation> body) =>
+        body.SelectMany(op => UnconditionalBinds(op).Concat(ConditionalBodyBinds(op)));
 
     private static IEnumerable<string> Uses(Operation op)
     {
