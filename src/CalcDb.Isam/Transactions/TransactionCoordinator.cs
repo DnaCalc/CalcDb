@@ -7588,7 +7588,6 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return (MutationOpen.Publication, "this Workspace's accepted changes of the file are not published: a closing commit would publish beside them");
         }
-        bool ownedRollbackExtent = _rollbackExtentPending.Contains(cache);
         if (_deferredCatalogCommit.ContainsKey(cache))
         {
             (MutationOpen defOpen, string? defDetail) = FlushDeferredCatalogCommit(cache);
@@ -7596,19 +7595,13 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 return (defOpen, defDetail);
             }
-            ownedRollbackExtent = _rollbackExtentPending.Contains(cache);
-            if (!_allocatedGlobalMap.Contains(cache)
-                && !_reservedExtent.Contains(cache)
-                && !_rollbackExtentPending.Contains(cache)
-                && !_releaseAtClose.ContainsKey(cache)
-                && (!_pendingRolledBackPages.TryGetValue(cache, out List<uint>? pendingRb) || pendingRb.Count == 0)
-                && !_closeCommitRequired.Contains(cache)
-                && !_deferredCloseEdits.ContainsKey(cache))
+            if (!NeedsCloseCommit(cache))
             {
-                ClearCloseState(cache, ownedRollbackExtent);
+                ClearCloseState(cache, ownedRollbackExtent: false);
                 return (MutationOpen.None, null);
             }
         }
+        bool ownedRollbackExtent = _rollbackExtentPending.Contains(cache);
         List<PageEdit> frees = [];
         List<LockResource> footprint = [];
         List<uint> releasedPages = [];

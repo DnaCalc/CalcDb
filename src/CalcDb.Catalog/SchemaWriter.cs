@@ -17325,10 +17325,15 @@ public sealed partial class SchemaWriter
             }
             bool isParentRelIndex = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.Name.StartsWith(".r", StringComparison.Ordinal);
             bool isSeparatedDaoFk = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && IsSeparatedBeforeHyphen(li.Name, newIndex.Name) && CanEncodeForLogicalIndexSort(li.Name);
+            bool prevIsParentRel = i > 0
+                && isDao
+                && table.LogicalIndexes[i - 1].IndexType == _d.IndexDescriptor.ForeignKeyType
+                && table.LogicalIndexes[i - 1].Name.StartsWith(".r", StringComparison.Ordinal);
             bool isSeparatedVersionHistory = li.IndexType == 0
                 && li.Name.StartsWith("VersionHistory_", StringComparison.Ordinal)
                 && IsSeparatedBeforeHyphen(li.Name, newIndex.Name)
-                && (i == 0 || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
+                && (i == 0 || prevIsParentRel || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
+                && (i + 1 == count || IsSeparatedBeforeHyphen(li.Name, table.LogicalIndexes[i + 1].Name))
                 && CanEncodeForLogicalIndexSort(li.Name);
             if (!isParentRelIndex && !isSeparatedDaoFk && !isSeparatedVersionHistory && !CanCompareLogicalIndexName(li.Name))
             {
@@ -17418,18 +17423,27 @@ public sealed partial class SchemaWriter
         }
         bool newAsciiComparable = CanCompareLogicalIndexName(newIndexName);
         bool newEncodable = newAsciiComparable || CanEncodeForLogicalIndexSort(newIndexName);
-        for (int i = 0; i < table.LogicalIndexes.Count; i++)
+        bool newStartsAscii = newIndexName.Length > 0 && IsAsciiIndexSortChar(newIndexName[0]);
+        int count = table.LogicalIndexes.Count;
+        for (int i = 0; i < count; i++)
         {
             LogicalIndex li = table.LogicalIndexes[i];
-            bool liComparable = CanCompareLogicalIndexName(li.Name)
-                || (li.Name.StartsWith(".r", StringComparison.Ordinal) && CanEncodeForLogicalIndexSort(li.Name))
-                || (IsSeparatedBeforeHyphen(li.Name, newIndexName) && CanEncodeForLogicalIndexSort(li.Name));
+            bool liIsAscii = CanCompareLogicalIndexName(li.Name);
+            bool liIsParentRel = li.Name.StartsWith(".r", StringComparison.Ordinal) && CanEncodeForLogicalIndexSort(li.Name);
+            bool prevIsParentRel = i > 0 && table.LogicalIndexes[i - 1].Name.StartsWith(".r", StringComparison.Ordinal);
+            bool nextIsParentRel = i + 1 < count && table.LogicalIndexes[i + 1].Name.StartsWith(".r", StringComparison.Ordinal);
+            bool liSeparatedFromNeighbors =
+                (i == 0 || prevIsParentRel || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
+                && (i + 1 == count || nextIsParentRel || IsSeparatedBeforeHyphen(li.Name, table.LogicalIndexes[i + 1].Name));
+            bool liComparable = liIsAscii
+                || liIsParentRel
+                || (IsSeparatedBeforeHyphen(li.Name, newIndexName) && liSeparatedFromNeighbors && CanEncodeForLogicalIndexSort(li.Name));
             if (!liComparable)
             {
                 return new SchemaRefusal(null, $"logical index name '{li.Name}' on '{tableName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
             bool pairComparable = newAsciiComparable
-                || (newEncodable && IsSeparatedBeforeHyphen(newIndexName, li.Name));
+                || (newEncodable && (IsSeparatedBeforeHyphen(newIndexName, li.Name) || (liIsParentRel && newStartsAscii)));
             if (!pairComparable)
             {
                 return new SchemaRefusal(null, $"logical index name '{newIndexName}' on '{tableName}': logical index name sort order against '{li.Name}' is recorded only for ASCII [A-Za-z0-9_] names or names separated before any punctuation under supported sort orders (FMT1-INDEX-ENUM Open)");
@@ -18011,6 +18025,8 @@ public sealed partial class SchemaWriter
         private readonly List<PageEdit> _edits = [];
         private readonly List<LockResource> _footprint = [];
         private string? _failure;
+
+        public PrivateOverlay Overlay => participant.Overlay;
 
         public void Fail(string failure) => _failure = failure;
 

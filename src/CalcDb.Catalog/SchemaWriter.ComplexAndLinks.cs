@@ -1639,10 +1639,12 @@ public sealed partial class SchemaWriter
             {
                 return NotWritten($"{entry.Name}'s TableDef needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
             }
-            byte[]? priorTdefPage = PinCopy(table.FirstPage);
-            byte[] tdefBytes = priorTdefPage is not null
-                ? EncodeTableDefPreservingTail(currentSpec, priorTdefPage)
-                : EncodeTableDefPreservingTail(currentSpec, ReadOnlySpan<byte>.Empty);
+            byte[]? priorTdefPage = PinCopy(new PageSource(_cache, p.Overlay), table.FirstPage);
+            if (priorTdefPage is null)
+            {
+                return NotWritten($"{entry.Name}'s TableDef page {table.FirstPage} could not be read");
+            }
+            byte[] tdefBytes = EncodeTableDefPreservingTail(currentSpec, priorTdefPage);
             if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(tdefBytes), PageRole.Catalog)))
             {
                 return work.NotWritten();
@@ -2141,10 +2143,13 @@ public sealed partial class SchemaWriter
             work.Fail($"{entry.Name}'s TableDef needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
             return false;
         }
-        byte[]? priorPage = PinCopy(tdefPage);
-        byte[] newTdefBytes = priorPage is not null
-            ? EncodeTableDefPreservingTail(updatedSpec, priorPage)
-            : EncodeTableDefPreservingTail(updatedSpec, ReadOnlySpan<byte>.Empty);
+        byte[]? priorPage = PinCopy(new PageSource(_cache, work.Overlay), tdefPage);
+        if (priorPage is null)
+        {
+            work.Fail($"{entry.Name}'s TableDef page {tdefPage} could not be read");
+            return false;
+        }
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(updatedSpec, priorPage);
         return work.Apply(new PageEdit(tdefPage, new WholePage(newTdefBytes), PageRole.Catalog))
             && work.SetDateUpdate(this, entry, dateUpdateBits, allocator.ExtentPages, updatedFlags);
     }

@@ -328,6 +328,60 @@ public sealed class Wave128CatalogIsamSafetyTests
         Assert.StartsWith("VersionHistory_", finalH2.LogicalIndexes[1].Name, StringComparison.Ordinal);
         Assert.Equal("Z_Idx", finalH2.LogicalIndexes[2].Name);
         Assert.Equal([0, 1, 2], finalH2.LogicalIndexes.Select(li => li.Number).Order().ToArray());
+
+        // W128-F1 regression: parent table with a DAO .r* relationship logical index must admit SetFieldAppendOnly(true)
+        // AND subsequent DAO CreateIndex without false hyphen-separation refusal against ".r*".
+        using var sRel = new TestSession(FreshAccdb());
+        Assert.True(sRel.OpenWriter().CreateTable(
+            sRel.Workspace,
+            new CreateTableRequest(
+                "Parent",
+                [new NewField("Id", NewFieldType.Long), new NewField("Code", NewFieldType.Long), new NewField("Notes", NewFieldType.Memo)],
+                SchemaRoute.Sql,
+                Indexes: [new NewIndex("PK_Parent", ["Id"], PrimaryKey: true)]),
+            FixedDateBits,
+            FixedDateBits).Succeeded);
+        sRel.SyncPages();
+        Assert.True(sRel.OpenWriter().CreateTable(
+            sRel.Workspace,
+            new CreateTableRequest("Child", [new NewField("Id", NewFieldType.Long), new NewField("ParentId", NewFieldType.Long)], SchemaRoute.Sql),
+            FixedDateBits,
+            FixedDateBits).Succeeded);
+        sRel.SyncPages();
+        SchemaOutcome relAdded = sRel.OpenWriter().AddForeignKey(
+            sRel.Workspace,
+            new AddForeignKeyRequest("Child", new NewForeignKey("Rel_P_C", ["ParentId"], "Parent", ["Id"]), SchemaRoute.Dao),
+            FixedDateBits,
+            FixedDateBits);
+        Assert.True(relAdded.Succeeded, Describe(relAdded));
+        sRel.SyncPages();
+        Assert.Contains(sRel.DecodeTable("Parent").LogicalIndexes, li => li.Name.StartsWith(".r", StringComparison.Ordinal));
+
+        SchemaOutcome parentAo = sRel.OpenWriter().SetFieldAppendOnly(
+            sRel.Workspace,
+            "Parent",
+            "Notes",
+            appendOnly: true,
+            FixedDateBits,
+            vhGuidOverride: vhGuid,
+            vhTypeGuidOverride: vhTypeGuid,
+            vhModifiedGuidOverride: vhModGuid,
+            flatGuidOverride: flatGuid);
+        Assert.True(parentAo.Succeeded, Describe(parentAo));
+        sRel.SyncPages();
+
+        SchemaOutcome parentDaoIdx = sRel.OpenWriter().CreateIndex(
+            sRel.Workspace,
+            new CreateIndexRequest("Parent", new NewIndex("IX_Code", ["Code"], PrimaryKey: false), SchemaRoute.Dao),
+            FixedDateBits);
+        Assert.True(parentDaoIdx.Succeeded, Describe(parentDaoIdx));
+        sRel.SyncPages();
+        TableDefinition finalParent = sRel.DecodeTable("Parent");
+        Assert.Equal(4, finalParent.LogicalIndexes.Count);
+        Assert.StartsWith(".r", finalParent.LogicalIndexes[0].Name, StringComparison.Ordinal);
+        Assert.Equal("IX_Code", finalParent.LogicalIndexes[1].Name);
+        Assert.Equal("PK_Parent", finalParent.LogicalIndexes[2].Name);
+        Assert.StartsWith("VersionHistory_", finalParent.LogicalIndexes[3].Name, StringComparison.Ordinal);
     }
 
     [Fact]
