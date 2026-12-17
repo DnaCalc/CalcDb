@@ -181,7 +181,7 @@ public static class ScalarCodecs
         {
             Columns = [.. table.Columns.Select(c =>
             {
-                if (!IsCalculated(c, p) || blob.Map(PropertySectionKind.ColumnValues, c.Name)?.Properties.FirstOrDefault(s => s.Name == "ResultType") is not { } stored)
+                if (!IsCalculated(c, p) || blob.Map(PropertySectionKind.ColumnValues, c.Name)?.Properties.FirstOrDefault(s => string.Equals(s.Name, "ResultType", StringComparison.OrdinalIgnoreCase)) is not { } stored)
                 {
                     return c;
                 }

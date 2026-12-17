@@ -176,18 +176,37 @@ public static class DatabaseHeaderEncoder
     /// <c>MSysACEs.SID</c>, as observed in the four retained empty ACCDB fixtures ACE created on different dates
     /// (NewDatabaseSynthesizerTests).
     /// </summary>
-    public static void DeriveSidKeystream(ReadOnlySpan<byte> decodedHeaderPage, Span<byte> output)
+    public static void DeriveSidKeystream(ReadOnlySpan<byte> decodedHeaderPage, Span<byte> output) =>
+        DeriveSidKeystream(decodedHeaderPage, output, accdbAgileEncrypted: false);
+
+    /// <summary>
+    /// Derive the 2-byte RC4 SID keystream from a decoded header page, optionally restoring the empty-password
+    /// creation-day mask when <paramref name="accdbAgileEncrypted"/> is true: ACE Agile encryption fills
+    /// <c>decoded[0x42..0x6A)</c> with <c>EncodingKey[0] ^ dayMask</c> without re-masking <c>MSysObjects.Owner</c>
+    /// or <c>MSysACEs.SID</c> (<c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>,
+    /// <c>a68320f3ea.a1</c>: <c>after-accdb-newpwd-close</c>).
+    /// </summary>
+    public static void DeriveSidKeystream(ReadOnlySpan<byte> decodedHeaderPage, Span<byte> output, bool accdbAgileEncrypted)
     {
         Span<byte> region = stackalloc byte[SidKeyRegionBytes];
         decodedHeaderPage.Slice(SidKeyRegionOffset, SidKeyRegionBytes).CopyTo(region);
 
         ulong dateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedHeaderPage[CreationDateOffset..]);
-        uint creationDay = unchecked((uint)(int)BitConverter.UInt64BitsToDouble(dateBits));
-        Span<byte> dayMask = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
-        for (int i = 0; i < PasswordBytes; i++)
+        double creationDate = BitConverter.UInt64BitsToDouble(dateBits);
+        if (accdbAgileEncrypted && double.IsFinite(creationDate) && creationDate >= int.MinValue && creationDate <= int.MaxValue)
         {
-            region[i] ^= dayMask[i & 3];
+            // Restoring the empty-password dayMask in decoded[0x42..0x6A) makes region[0..PasswordBytes) zero after XOR.
+            region[..PasswordBytes].Clear();
+        }
+        else
+        {
+            uint creationDay = unchecked((uint)(int)creationDate);
+            Span<byte> dayMask = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
+            for (int i = 0; i < PasswordBytes; i++)
+            {
+                region[i] ^= dayMask[i & 3];
+            }
         }
 
         uint keyWord = BinaryPrimitives.ReadUInt32LittleEndian(decodedHeaderPage[CreationDateOffset..]);
@@ -199,5 +218,18 @@ public static class DatabaseHeaderEncoder
         Span<byte> keyBytes = stackalloc byte[4];
         BinaryPrimitives.WriteUInt32LittleEndian(keyBytes, keyWord);
         HeaderMask.Rc4(keyBytes, output);
+    }
+
+    /// <summary>
+    /// Derive the 2-byte RC4 SID keystream from a stored (header-masked) page 0, restoring the empty-password
+    /// creation-day mask automatically when <paramref name="storedPage0"/> carries ACCDB Agile encryption
+    /// (<see cref="DatabaseProtectionKind.AccdbAgileEncrypted"/>;
+    /// <c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>, <c>a68320f3ea.a1</c>).
+    /// </summary>
+    public static void DeriveSidKeystreamFromStoredPage0(ReadOnlySpan<byte> storedPage0, FormatDescriptor d, Span<byte> output)
+    {
+        DatabaseProtectionInfo? protection = DatabaseProtection.Inspect(storedPage0, d);
+        byte[] decoded = HeaderMask.Decode(storedPage0, d);
+        DeriveSidKeystream(decoded, output, accdbAgileEncrypted: protection?.Kind == DatabaseProtectionKind.AccdbAgileEncrypted);
     }
 }

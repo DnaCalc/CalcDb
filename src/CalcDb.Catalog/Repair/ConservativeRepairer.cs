@@ -334,7 +334,7 @@ public static class ConservativeRepairer
             audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, sourceTableNames, d, entries, ref suppressedCount);
 
         List<DatabaseCompactor.SourceRawRow> retainedComplexCols = FilterComplexColumns(
-            audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds);
+            audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds, suppressedIds);
 
         ushort requestedCp = audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage;
         if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(audit.SortOrder, requestedCp, out ushort targetCp))
@@ -735,8 +735,9 @@ public static class ConservativeRepairer
 
         bool IsRetainedComplexType(int typeId) =>
             typeId == 0
-            || DatabaseCompactor.AccdbComplexSystemTableIds.Contains(typeId)
-            || IsRetainedTable(typeId);
+            || (!suppressedIds.Contains(typeId)
+                && (DatabaseCompactor.AccdbComplexSystemTableIds.Contains(typeId)
+                    || IsRetainedTable(typeId)));
 
         bool IsDynamicComplexTypeTable(int tableId) =>
             tableId > 0 && !DatabaseCompactor.AccdbComplexSystemTableIds.Contains(tableId);
@@ -991,7 +992,8 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterComplexColumns(
         TableDefinition? ccDef,
         List<DatabaseCompactor.SourceRawRow> ccRows,
-        HashSet<int> retainedLocalTableIds)
+        HashSet<int> retainedLocalTableIds,
+        HashSet<int> suppressedIds)
     {
         if (ccDef is null || ccRows.Count == 0) return [];
         ColumnDescriptor? colConc = ccDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
@@ -1005,9 +1007,14 @@ public static class ConservativeRepairer
             int fId = DatabaseCompactor.ReadInt32(r, colFlat);
             int tId = colType is not null ? DatabaseCompactor.ReadInt32(r, colType) : 0;
             bool typeRetained = colType is null
-                || DatabaseCompactor.AccdbComplexSystemTableIds.Contains(tId)
-                || retainedLocalTableIds.Contains(tId);
-            if (!retainedLocalTableIds.Contains(cId) || !retainedLocalTableIds.Contains(fId) || !typeRetained) continue;
+                || (!suppressedIds.Contains(tId)
+                    && (DatabaseCompactor.AccdbComplexSystemTableIds.Contains(tId)
+                        || retainedLocalTableIds.Contains(tId)));
+            if (suppressedIds.Contains(cId) || suppressedIds.Contains(fId)
+                || !retainedLocalTableIds.Contains(cId) || !retainedLocalTableIds.Contains(fId) || !typeRetained)
+            {
+                continue;
+            }
             filtered.Add(r);
         }
         return filtered;

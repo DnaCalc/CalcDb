@@ -480,9 +480,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"AppendOnly on {f.Type} field '{f.Name}' is not recorded (only Memo supports AppendOnly)"), default, _pageCount);
         }
-        if (!TryValidateAppendSchemaState(entry, table, out TableDefSpec? baseSpec) || baseSpec is null)
+        if (!TryValidateAppendSchemaState(entry, table, requireRoomForColumn: true, out TableDefSpec? baseSpec, out string? appendStateFail) || baseSpec is null)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' TableDef cannot be updated cleanly for complex/AppendOnly append"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, appendStateFail ?? $"table '{entry.Name}' TableDef cannot be updated cleanly for complex/AppendOnly append"), default, _pageCount);
         }
         if (SystemTable("MSysComplexColumns", out string? complexColsFail) is not { } complexColsTable)
         {
@@ -598,9 +598,9 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting Field.AppendOnly on non-Memo column '{entry.Name}.{col.Name}' (0x{col.TypeCode:X2}) is not recorded"), default, _pageCount);
         }
-        if (!TryValidateAppendSchemaState(entry, table, out TableDefSpec? baseSpec) || baseSpec is null)
+        if (!TryValidateAppendSchemaState(entry, table, requireRoomForColumn: appendOnly, out TableDefSpec? baseSpec, out string? aoStateFail) || baseSpec is null)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' TableDef cannot be updated cleanly for AppendOnly"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, aoStateFail ?? $"table '{entry.Name}' TableDef cannot be updated cleanly for AppendOnly"), default, _pageCount);
         }
         if (SystemTable("MSysComplexColumns", out string? complexColsFail) is not { } complexColsTable)
         {
@@ -652,19 +652,28 @@ public sealed partial class SchemaWriter
         return aoOutcome with { PublishedAny = aoOutcome.PublishedAny || flushedAoDaoDrop };
     }
 
-    private bool TryValidateAppendSchemaState(CatalogEntry entry, TableDefinition table, out TableDefSpec? spec)
+    private bool TryValidateAppendSchemaState(CatalogEntry entry, TableDefinition table, bool requireRoomForColumn, out TableDefSpec? spec, out string? failure)
     {
         spec = null;
-        if (TableDefEncoder.SpecOf(table, out _) is not { } s)
+        failure = null;
+        if (TableDefEncoder.SpecOf(table, out string? specFail) is not { } s)
         {
+            failure = $"{entry.Name}'s TableDef: {specFail}";
             return false;
         }
         if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, s))
         {
+            failure = $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)";
+            return false;
+        }
+        if (requireRoomForColumn && table.MaxColumns >= 255)
+        {
+            failure = $"NotModelled.MaxColumnsLimit: table '{entry.Name}' has MaxColumns={table.MaxColumns} (>= 255)";
             return false;
         }
         if (table.MaxColumns != table.Columns.Count)
         {
+            failure = $"NotModelled.ComplexAppendAfterDropColumn: table '{entry.Name}' has MaxColumns ({table.MaxColumns}) != Columns.Count ({table.Columns.Count}); complex/AppendOnly update after DROP COLUMN is not recorded";
             return false;
         }
         spec = s;
@@ -989,6 +998,10 @@ public sealed partial class SchemaWriter
             failure = $"{entry.Name} OwnedMap: {dataFail}";
             return false;
         }
+        if (!TryValidateInlineFreeMapForDrop(table.FreeMap, $"{entry.Name} FreeMap", out failure))
+        {
+            return false;
+        }
         AddRange(dataPages);
 
         List<byte> secOwned = [];
@@ -1018,6 +1031,10 @@ public sealed partial class SchemaWriter
             if (ReadMapPagesForDrop(lv.OwnedMap, out string? lvFail) is not { } lvPages)
             {
                 failure = $"{entry.Name} LVAL column {lv.PhysicalNumber} OwnedMap: {lvFail}";
+                return false;
+            }
+            if (!TryValidateInlineFreeMapForDrop(lv.FreeMap, $"{entry.Name} LVAL column {lv.PhysicalNumber} FreeMap", out failure))
+            {
                 return false;
             }
             AddRange(lvPages);
@@ -1323,7 +1340,11 @@ public sealed partial class SchemaWriter
             return work.NotWritten();
         }
 
-        ushort nextColNum = (ushort)table.Columns.Count;
+        if (baseSpec.MaxColumns >= 255 || baseSpec.MaxColumns < baseSpec.Columns.Count)
+        {
+            return NotWritten($"NotModelled.MaxColumnsLimit: table '{entry.Name}' MaxColumns={baseSpec.MaxColumns} (Columns={baseSpec.Columns.Count}) cannot accept another complex column");
+        }
+        ushort nextColNum = baseSpec.MaxColumns;
         ushort nextColId = NextUserColumnId(table);
         ushort fixedEnd = FixedEndOf(table);
         var newCol = new ColumnSpec(f.Name, NativeTypes.Complex, nextColNum, baseSpec.VariableColumns, nextColId, (uint)complexId, ComplexColumnFlags, 0x00, fixedEnd, 4);
@@ -1336,7 +1357,7 @@ public sealed partial class SchemaWriter
 
         TableDefSpec updatedSpec = baseSpec with
         {
-            MaxColumns = (ushort)(baseSpec.Columns.Count + 1),
+            MaxColumns = checked((ushort)(baseSpec.MaxColumns + 1)),
             Columns = SortColumnsForTableDef([.. baseSpec.Columns, newCol]),
             PhysicalIndexes = [.. baseSpec.PhysicalIndexes, newPhys],
             LogicalIndexes = [.. baseSpec.LogicalIndexes, newLog],
@@ -1433,7 +1454,11 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
 
-            ushort vhColNum = (ushort)currentSpec.Columns.Count;
+            if (currentSpec.MaxColumns >= 255 || currentSpec.MaxColumns < currentSpec.Columns.Count)
+            {
+                return NotWritten($"NotModelled.MaxColumnsLimit: table '{entry.Name}' MaxColumns={currentSpec.MaxColumns} (Columns={currentSpec.Columns.Count}) cannot accept hidden VersionHistory column");
+            }
+            ushort vhColNum = currentSpec.MaxColumns;
             ushort vhFixedEnd = FixedEndOf(currentSpec);
             var vhCol = new ColumnSpec(vhColBase, NativeTypes.Complex, vhColNum, currentSpec.VariableColumns, 0, (uint)complexId, ComplexColumnFlags, ComplexHiddenExtendedFlags, vhFixedEnd, 4);
             string vhIdxName = $"VersionHistory_{vhGuid36[..Math.Min(16, vhGuid36.Length)]}_{flatGuid32}";
@@ -1445,7 +1470,7 @@ public sealed partial class SchemaWriter
             List<(uint Page, byte Slot, byte[] Body)> rowRewrites = [];
             TableDefSpec provisionalSpec = currentSpec with
             {
-                MaxColumns = (ushort)(currentSpec.Columns.Count + 1),
+                MaxColumns = checked((ushort)(currentSpec.MaxColumns + 1)),
                 Columns = SortColumnsForTableDef([.. currentSpec.Columns, vhCol]),
                 PhysicalIndexes = [.. currentSpec.PhysicalIndexes, vhPhys],
                 LogicalIndexes = [.. currentSpec.LogicalIndexes, vhLog],
@@ -1786,7 +1811,7 @@ public sealed partial class SchemaWriter
             return false;
         }
 
-        if (!InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, flatTableName, HiddenComplexTableFlags, dateUpdateBits, out RowId objRow))
+        if (!InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, flatTableName, HiddenComplexTableFlags, dateUpdateBits, inheritableAces: true, out RowId objRow))
         {
             return false;
         }
@@ -1850,7 +1875,7 @@ public sealed partial class SchemaWriter
         {
             return false;
         }
-        return InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, vhTypeName, VersionHistoryComplexTypeFlags, dateUpdateBits, out _);
+        return InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, vhTypeName, VersionHistoryComplexTypeFlags, dateUpdateBits, inheritableAces: false, out _);
     }
 
     private bool CreateVersionHistoryFlatTable(
@@ -1917,7 +1942,7 @@ public sealed partial class SchemaWriter
         {
             return false;
         }
-        return InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, vhFlatName, HiddenComplexTableFlags, dateUpdateBits, out _);
+        return InsertHiddenTableCatalogRows(work, allocator, acesTable, keystream, tdefPage, vhFlatName, HiddenComplexTableFlags, dateUpdateBits, inheritableAces: true, out _);
     }
 
     private bool AppendMemoToExistingVersionHistoryTable(
@@ -1963,6 +1988,11 @@ public sealed partial class SchemaWriter
     {
         updatedSpec = spec;
         failure = null;
+        if (spec.MaxColumns >= 255 || spec.MaxColumns < spec.Columns.Count)
+        {
+            failure = $"NotModelled.MaxColumnsLimit: MaxColumns={spec.MaxColumns} (Columns={spec.Columns.Count}) cannot accept another LVAL column";
+            return false;
+        }
         byte[] emptyInlineMap = MapDeclaration.EncodeInline(0, [], _d);
         if (!DataPages.TryAppendRow(mapDry, emptyInlineMap, _d, out byte ownedSlot, out failure)
             || !DataPages.TryAppendRow(mapDry, emptyInlineMap, _d, out byte freeSlot, out failure))
@@ -1988,6 +2018,19 @@ public sealed partial class SchemaWriter
         return true;
     }
 
+    /// <summary>
+    /// Insert the <c>MSysObjects</c> and <c>MSysACEs</c> rows for a hidden complex flat table (<c>f_*</c>, flags
+    /// <c>0x800A0000</c>) or VersionHistory type table (<c>MSysComplexTypeVH_*</c>, flags <c>0x80030000</c>).
+    /// ACE 16 writes <c>FInheritable = true</c> on <c>f_*</c> complex/VersionHistory flat tables and
+    /// <c>FInheritable = false</c> on <c>MSysComplexTypeVH_*</c> type tables across all retained records
+    /// (<c>evidence/r-cplx-rebuild/create-cx-types</c>, <c>evidence/r-cplx-rebuild/create-cx-attach</c>,
+    /// <c>evidence/r-cplx-rebuild/create-cx-mv-text</c>, <c>evidence/r-q2-ado-misc/create-cx</c>,
+    /// <c>evidence/r-fix-cat-txn/create-cx-history-accdb</c>,
+    /// <c>evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb</c>,
+    /// <c>evidence/r-q65-ready-gate/complex-fields-bookmark-and-appendonly-edges-accdb</c>,
+    /// <c>evidence/r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb</c>, and
+    /// <c>evidence/r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb</c>, page 41).
+    /// </summary>
     private bool InsertHiddenTableCatalogRows(
         Work work,
         PageAllocator allocator,
@@ -1997,6 +2040,7 @@ public sealed partial class SchemaWriter
         string tableName,
         int flags,
         ulong dateUpdateBits,
+        bool inheritableAces,
         out RowId objectRow)
     {
         TableDefinition objects = _catalog.ObjectTable;
@@ -2021,7 +2065,7 @@ public sealed partial class SchemaWriter
             Set(acesTable, ace, "ObjectId", Long((int)tdefPage));
             Set(acesTable, ace, "SID", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(sid, keystream) });
             Set(acesTable, ace, "ACM", Long(acm));
-            Set(acesTable, ace, "FInheritable", new NativeValue(NativeKind.Boolean) { Boolean = false });
+            Set(acesTable, ace, "FInheritable", new NativeValue(NativeKind.Boolean) { Boolean = inheritableAces });
             if (!work.Insert(this, acesTable, ace, out _, extent: allocator.ExtentPages, externalAllocator: allocator))
             {
                 return false;

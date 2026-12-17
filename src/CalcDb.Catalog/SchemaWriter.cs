@@ -9208,6 +9208,24 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP TABLE of '{entry.Name}' with external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections (e.g. CheckConstraints) is not recorded"), default, _pageCount);
         }
+        foreach ((CatalogEntry flatEntry, _) in complexBackingTables)
+        {
+            if (!TryReadTableLvProp(flatEntry, out LongValuePlan? flatLvPlan, out _, out List<PropertyMap> flatLvMaps, out SchemaRefusal? flatLvRefusal, dropOverlay))
+            {
+                return new SchemaOutcome(flatLvRefusal, default, _pageCount);
+            }
+            bool flatExternalLvalBlocked = flatLvPlan switch
+            {
+                { Form: LongValueForm.Inline } or null => false,
+                { Form: LongValueForm.SingleRow } => workspace.Depth > 0,
+                _ => true,
+            };
+            bool flatUnrecordedLvSection = flatLvMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues);
+            if (flatExternalLvalBlocked || flatUnrecordedLvSection)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DropComplexBackingLvProp: DROP TABLE of '{entry.Name}': backing table '{flatEntry.Name}' has external MSysObjects.LvProp LVAL pages or non-ColumnValues LvProp sections"), default, _pageCount);
+            }
+        }
         if (CheckConstraintCatalog.Read(_cache, _d, _catalog, dropExtent, out string? checkReadFail, dropOverlay) is not { } checkEntries)
         {
             return new SchemaOutcome(new SchemaRefusal(null, checkReadFail ?? "MSysObjects CHECK constraint catalog could not be read"), default, _pageCount);
@@ -16290,6 +16308,35 @@ public sealed partial class SchemaWriter
         return pages;
     }
 
+    private bool TryValidateInlineFreeMapForDrop(RowLocator freeMap, string label, out string? failure)
+    {
+        var source = new PageSource(_cache, _overlay);
+        using PagePin? pin = source.Pin(freeMap.Page).Pin;
+        if (pin is null)
+        {
+            failure = $"{label}: map page {freeMap.Page} could not be pinned";
+            return false;
+        }
+        if (DataPages.CheckedSlot(pin.Bytes, freeMap.Row, _d, out string? slotFail) is not { Deleted: false } slotView)
+        {
+            failure = $"{label}: {slotFail ?? $"FreeMap slot {freeMap.Row} is deleted or unreadable"}";
+            return false;
+        }
+        if (MapDeclaration.Decode(pin.Bytes.Slice(slotView.Start, slotView.Length), _d, out string? declFail) is not { } decl)
+        {
+            failure = $"{label}: {declFail ?? "FreeMap could not be decoded"}";
+            return false;
+        }
+        if (!decl.IsInline)
+        {
+            int bmpCount = decl.BitmapPages.Count(static p => p != 0);
+            failure = $"NotModelled.DropType1FreeMap: {label} uses a type-1 reference usage map ({bmpCount} bitmap page(s)), which is not recorded for DROP TABLE";
+            return false;
+        }
+        failure = null;
+        return true;
+    }
+
     private bool TryValidateSinglePageTableMaps(
         CatalogEntry entry,
         TableDefinition table,
@@ -16364,6 +16411,11 @@ public sealed partial class SchemaWriter
         out string? failure)
     {
         plan = null;
+        if (table.Segments.Count != 1)
+        {
+            failure = $"NotModelled.DropMultiSegmentTableDef: DROP TABLE of '{entry.Name}' spanning {table.Segments.Count} TableDef pages is not recorded";
+            return false;
+        }
         uint mapPageNumber = table.OwnedMap.Page;
         if (table.FreeMap.Page != mapPageNumber || PinCopy(mapPageNumber) is not { } mapPage)
         {
@@ -16371,6 +16423,10 @@ public sealed partial class SchemaWriter
             return false;
         }
         if (!TryValidateSinglePageTableMaps(entry, table, mapPage, enforceMapRowLimit: false, out failure))
+        {
+            return false;
+        }
+        if (!TryValidateInlineFreeMapForDrop(table.FreeMap, $"{entry.Name}'s FreeMap", out failure))
         {
             return false;
         }
@@ -16423,6 +16479,10 @@ public sealed partial class SchemaWriter
             if (ReadMapPagesForDrop(lv.OwnedMap, out string? lvMapFail) is not { } lvPages)
             {
                 failure = $"{entry.Name}'s LVAL column {lv.PhysicalNumber} OwnedMap: {lvMapFail}";
+                return false;
+            }
+            if (!TryValidateInlineFreeMapForDrop(lv.FreeMap, $"{entry.Name}'s LVAL column {lv.PhysicalNumber} FreeMap", out failure))
+            {
                 return false;
             }
             AddOwned(lvPages);

@@ -38,11 +38,14 @@ public static class DefaultAdminSecurity
     public static byte[] Mask(ReadOnlySpan<byte> plaintextSid, ReadOnlySpan<byte> keystream) =>
         [(byte)(plaintextSid[0] ^ keystream[0]), (byte)(plaintextSid[1] ^ keystream[1])];
 
-    /// <summary>The file's SID keystream from its stored page 0.</summary>
+    /// <summary>
+    /// The file's SID keystream from its stored page 0 (restoring the empty-password creation-day mask on
+    /// ACCDB Agile-encrypted files; <c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>).
+    /// </summary>
     public static byte[] Keystream(ReadOnlySpan<byte> storedPage0, FormatDescriptor d)
     {
         byte[] keystream = new byte[2];
-        DatabaseHeaderEncoder.DeriveSidKeystream(HeaderMask.Decode(storedPage0, d), keystream);
+        DatabaseHeaderEncoder.DeriveSidKeystreamFromStoredPage0(storedPage0, d, keystream);
         return keystream;
     }
 }

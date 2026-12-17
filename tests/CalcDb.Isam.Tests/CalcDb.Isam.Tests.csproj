@@ -17,6 +17,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\CalcDb.Catalog\CalcDb.Catalog.csproj" />
+    <ProjectReference Include="..\..\src\CalcDb.Corpus\CalcDb.Corpus.csproj" />
     <ProjectReference Include="..\..\src\CalcDb.Evidence\CalcDb.Evidence.csproj" />
     <ProjectReference Include="..\..\src\CalcDb.Expressions\CalcDb.Expressions.csproj" />
   </ItemGroup>

@@ -59,8 +59,8 @@ public sealed class PropertyBlob
     /// <summary>The object's own map (kind 0000, empty map name), or null when the blob has none.</summary>
     public PropertyMap? ObjectMap => Maps.FirstOrDefault(m => m.Kind == PropertySectionKind.ObjectValues);
 
-    /// <summary>The map of a column or an index by its exact stored name.</summary>
-    public PropertyMap? Map(PropertySectionKind kind, string name) => Maps.FirstOrDefault(m => m.Kind == kind && m.MapName == name);
+    /// <summary>The map of a column or an index by its name (case-insensitive, matching Access/ACE field and index names).</summary>
+    public PropertyMap? Map(PropertySectionKind kind, string name) => Maps.FirstOrDefault(m => m.Kind == kind && string.Equals(m.MapName, name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Encode a blob in the grammar <see cref="Read"/> reads (F-40): the signature, one names section (0x80) holding
