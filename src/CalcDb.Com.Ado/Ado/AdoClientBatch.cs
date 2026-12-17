@@ -941,6 +941,10 @@ internal sealed unsafe class ClientRowBuffer
     /// <summary>Stage a local <c>Delete</c> on <paramref name="row"/> (0 B disk write on <c>(3,3,4)</c>).</summary>
     public void StageDelete(ClientRow row)
     {
+        if (row.State == ClientRowState.Purged)
+        {
+            return;
+        }
         row.HasUnpostedPut = false;
         row.ImmediateOk = false;
         if (row.State == ClientRowState.New)
@@ -1276,9 +1280,17 @@ internal sealed unsafe class ClientRowBuffer
                 }
                 continue;
             }
+            ColumnSemantics colSem = editContext.Semantics.Columns[col.Ordinal];
+            // Interim BUG-CRB-091 policy pending an ACE/MSPersist DefaultValue discriminator probe:
+            // assign persisted Null explicitly onto nullable non-AutoNumber/non-Boolean/non-calculated/non-complex
+            // columns so table DefaultValues do not overwrite persisted Null, while preserving AutoNumber generation,
+            // Required+DefaultValue columns, and non-nullable YesNo DefaultValues.
             bool assignPersistedNull = row.IsPersistedNew
                 && !col.IsAutoNumber
+                && !colSem.Required
+                && col.TypeCode != NativeTypes.Boolean
                 && col.CalculatedResultType is null
+                && colSem.CalculatedStatus == CalculatedBindStatus.None
                 && (col.ExtendedFlags & 0xC0) == 0
                 && col.TypeCode != NativeTypes.Complex;
             if (!row.ModifiedColumns[i] && !assignPersistedNull && row.Current[i].Type == VarType.Null)

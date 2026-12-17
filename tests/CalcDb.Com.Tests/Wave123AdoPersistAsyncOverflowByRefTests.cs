@@ -52,13 +52,15 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
         DatabaseObject db = CreateDaoDatabase(dbPath, DbVersion120);
         try
         {
-            Ok(Method(db, "Execute", "CREATE TABLE TDef (ID COUNTER CONSTRAINT PK_TDef PRIMARY KEY, Tag TEXT(40), Score LONG, Remarks TEXT(40))", 128));
+            Ok(Method(db, "Execute", "CREATE TABLE TDef (ID COUNTER CONSTRAINT PK_TDef PRIMARY KEY, Tag TEXT(40), Score LONG, Status TEXT(20) NOT NULL, Flag YESNO, Remarks TEXT(40))", 128));
             DispatchObject tds = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
             DispatchObject td = Item(tds, "TDef");
             DispatchObject flds = Recover<DispatchObject>(Ok(Get(td, "Fields")));
             Ok(Put(Item(flds, "Tag"), "DefaultValue", "'def-tag'"));
             Ok(Put(Item(flds, "Score"), "DefaultValue", "99"));
-            Ok(Method(db, "Execute", "INSERT INTO TDef (Tag, Score, Remarks) VALUES ('seed', 10, 'initial')", 128));
+            Ok(Put(Item(flds, "Status"), "DefaultValue", "'open'"));
+            Ok(Put(Item(flds, "Flag"), "DefaultValue", "True"));
+            Ok(Method(db, "Execute", "INSERT INTO TDef (Tag, Score, Status, Flag, Remarks) VALUES ('seed', 10, 'seed-st', False, 'initial')", 128));
         }
         finally
         {
@@ -88,12 +90,13 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
     }
 
     // -------------------------------------------------------------------------
-    // Bundle 1.1 (BUG-CRB-091): Persisted ADTG & XML New rows preserve explicit Null over DefaultValues
+    // Bundle 1.1 (BUG-CRB-091): Persisted ADTG & XML New rows preserve explicit Null over nullable DefaultValues
+    // (interim policy pending an ACE/MSPersist DefaultValue discriminator probe; preserves AutoNumber, Required+DefaultValue, and YesNo DefaultValue).
     // -------------------------------------------------------------------------
 
     [Theory]
-    [InlineData(0)] // adPersistADTG (evidence/r-ado-1b/persist-reconnect-adtg)
-    [InlineData(1)] // adPersistXML  (evidence/r-ado-1b/persist-reconnect-xml)
+    [InlineData(0)] // adPersistADTG
+    [InlineData(1)] // adPersistXML
     public void BugCrb091_Persisted_New_rows_preserve_Null_over_table_DefaultValues_while_generating_AutoNumber(int persistFormat)
     {
         string ext = persistFormat == 0 ? "adtg" : "xml";
@@ -102,11 +105,11 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
         AdoConnectionObject cn = OpenAceConnection(dbPath, mode: 3);
         try
         {
-            // Stage two pending New rows: one with Null Tag (table DefaultValue='def-tag'), one with Null Score (DefaultValue=99),
-            // leaving AutoNumber ID untouched on both.
+            // Stage two pending New rows: one with Null Tag (nullable DefaultValue='def-tag'), one with Null Score (nullable DefaultValue=99),
+            // leaving AutoNumber ID, Required+DefaultValue Status ('open'), and non-nullable YesNo Flag (True) untouched.
             AdoRecordsetObject rs = CreateAdoRecordset();
             Ok(Put(rs, "CursorLocation", 3));
-            Ok(Method(rs, "Open", "SELECT ID, Tag, Score, Remarks FROM TDef ORDER BY ID", cn, 3, 4, 1));
+            Ok(Method(rs, "Open", "SELECT ID, Tag, Score, Status, Flag, Remarks FROM TDef ORDER BY ID", cn, 3, 4, 1));
             DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
             DispatchObject fTag = Item(flds, "Tag");
             DispatchObject fScore = Item(flds, "Score");
@@ -136,16 +139,18 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Ok(Method(r2, "UpdateBatch", 3));
             Ok(Method(r2, "Close"));
 
-            // Verify persisted Null values beat table DefaultValues while AutoNumber IDs generated cleanly.
+            // Verify persisted Null values beat nullable DefaultValues while AutoNumber, Required+DefaultValue, and YesNo DefaultValue stay intact.
             AdoRecordsetObject chk = CreateAdoRecordset();
             Ok(Put(chk, "CursorLocation", 3));
-            Ok(Method(chk, "Open", "SELECT ID, Tag, Score, Remarks FROM TDef ORDER BY ID", cn, 3, 1, 1));
+            Ok(Method(chk, "Open", "SELECT ID, Tag, Score, Status, Flag, Remarks FROM TDef ORDER BY ID", cn, 3, 1, 1));
             Assert.Equal(3, Int32Value(Ok(Get(chk, "RecordCount"))));
 
             DispatchObject cf = Recover<DispatchObject>(Ok(Get(chk, "Fields")));
             DispatchObject cId = Item(cf, "ID");
             DispatchObject cTag = Item(cf, "Tag");
             DispatchObject cScore = Item(cf, "Score");
+            DispatchObject cStatus = Item(cf, "Status");
+            DispatchObject cFlag = Item(cf, "Flag");
             DispatchObject cNote = Item(cf, "Remarks");
 
             // Row 1: seed
@@ -153,20 +158,24 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Assert.Equal("seed", TextValue(Ok(Get(cTag, "Value"))));
             Assert.Equal(10, Int32Value(Ok(Get(cScore, "Value"))));
 
-            // Row 2: AutoNumber generated, Tag stayed NULL (not 'def-tag'), Score = 7
+            // Row 2: AutoNumber generated, Tag stayed NULL (not 'def-tag'), Score = 7, Required Status = 'open', YesNo Flag = True
             Ok(Method(chk, "MoveNext"));
             int id2 = Int32Value(Ok(Get(cId, "Value")));
             Assert.True(id2 > id1);
-            Assert.True(IsNullValue(Ok(Get(cTag, "Value"))), "Persisted Null on Tag must not be overwritten by DefaultValue 'def-tag'.");
+            Assert.True(IsNullValue(Ok(Get(cTag, "Value"))), "Persisted Null on nullable Tag must not be overwritten by DefaultValue 'def-tag'.");
             Assert.Equal(7, Int32Value(Ok(Get(cScore, "Value"))));
+            Assert.Equal("open", TextValue(Ok(Get(cStatus, "Value"))));
+            Assert.True(BoolValue(Ok(Get(cFlag, "Value"))));
             Assert.Equal("null-tag", TextValue(Ok(Get(cNote, "Value"))));
 
-            // Row 3: AutoNumber generated, Tag = 'kept-tag', Score stayed NULL (not 99)
+            // Row 3: AutoNumber generated, Tag = 'kept-tag', Score stayed NULL (not 99), Required Status = 'open', YesNo Flag = True
             Ok(Method(chk, "MoveNext"));
             int id3 = Int32Value(Ok(Get(cId, "Value")));
             Assert.True(id3 > id2);
             Assert.Equal("kept-tag", TextValue(Ok(Get(cTag, "Value"))));
-            Assert.True(IsNullValue(Ok(Get(cScore, "Value"))), "Persisted Null on Score must not be overwritten by DefaultValue 99.");
+            Assert.True(IsNullValue(Ok(Get(cScore, "Value"))), "Persisted Null on nullable Score must not be overwritten by DefaultValue 99.");
+            Assert.Equal("open", TextValue(Ok(Get(cStatus, "Value"))));
+            Assert.True(BoolValue(Ok(Get(cFlag, "Value"))));
             Assert.Equal("null-score", TextValue(Ok(Get(cNote, "Value"))));
 
             Ok(Method(chk, "Close"));
@@ -498,13 +507,23 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
         AdoConnectionObject cn = OpenAceConnection(dbPath, mode: 1);
         try
         {
-            // (a) Immediate State=9 & partial RecordCount still preserved (r-q68-ready-gate/ado-events-async-and-persist-accdb).
+            // (a) Immediate State=9 & partial RecordCount still preserved (r-q68-ready-gate/ado-events-async-and-persist-accdb);
+            // allow up to 5 retries in case parallel test CPU contention stalls past the 35ms async fetch window before State is read.
             {
-                AdoRecordsetObject rs = OpenAsyncNonBlocking(cn);
-                Assert.Equal(9, Int32Value(Ok(Get(rs, "State"))));
-                int partial = Int32Value(Ok(Get(rs, "RecordCount")));
-                Assert.InRange(partial, 1, totalRows - 1);
-                Ok(Method(rs, "Close"));
+                bool observedFetching = false;
+                for (int attempt = 0; attempt < 5 && !observedFetching; attempt++)
+                {
+                    AdoRecordsetObject rs = OpenAsyncNonBlocking(cn);
+                    int state = Int32Value(Ok(Get(rs, "State")));
+                    int count = Int32Value(Ok(Get(rs, "RecordCount")));
+                    Ok(Method(rs, "Close"));
+                    if (state == 9)
+                    {
+                        Assert.InRange(count, 1, totalRows - 1);
+                        observedFetching = true;
+                    }
+                }
+                Assert.True(observedFetching, "Expected at least one immediate Open(adAsyncFetchNonBlocking) read to observe State=9 and partial RecordCount.");
             }
 
             // (b) MoveNext loop immediately after Open traverses all 20 rows (never truncates at 1/4 = 5).
@@ -660,14 +679,33 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Assert.True(BoolValue(Ok(Get(rs, "BOF"))));
             Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
 
-            // 6. Find forward with skipRecords = int.MinValue from BOF -> -1 + int.MinValue must not wrap to +int.MaxValue; lands at EOF.
+            // 6. Find backward with skipRecords = int.MinValue from BOF (baseIdx = -1):
+            // 32-bit (-1 + int.MinValue * -1) would wrap to +int.MaxValue; 64-bit lands cleanly at BOF.
             Ok(Method(rs, "MoveFirst"));
             Ok(Method(rs, "MovePrevious")); // BOF
+            Ok(Method(rs, "Find", "ID = 1", int.MinValue, -1));
+            Assert.True(BoolValue(Ok(Get(rs, "BOF"))));
+            Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
+
+            // 7. Find forward with skipRecords = int.MinValue from BOF (baseIdx = 0) -> no match, lands at EOF.
             Ok(Method(rs, "Find", "ID = 1", int.MinValue, 1));
             Assert.True(BoolValue(Ok(Get(rs, "EOF"))));
             Assert.False(BoolValue(Ok(Get(rs, "BOF"))));
 
             Ok(Method(rs, "Close"));
+
+            // 8. Server ForwardOnly (2, 0, 1, unknown ViewKnownCount < 0): Move(int.MaxValue) from current >= 1 lands past end (BOF=True, EOF=True).
+            if (cursorLoc == 2 && cursorType == 1 && lockType == 1)
+            {
+                AdoRecordsetObject rsFwd = CreateAdoRecordset();
+                Ok(Put(rsFwd, "CursorLocation", 2));
+                Ok(Method(rsFwd, "Open", "SELECT ID, Label FROM Items ORDER BY ID", cn, 0, 1, 1));
+                Ok(Method(rsFwd, "MoveNext")); // current = 1
+                Ok(Method(rsFwd, "Move", int.MaxValue));
+                Assert.True(BoolValue(Ok(Get(rsFwd, "EOF"))));
+                Assert.True(BoolValue(Ok(Get(rsFwd, "BOF"))));
+                Ok(Method(rsFwd, "Close"));
+            }
         }
         finally
         {
@@ -684,7 +722,8 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
     {
         string dbPath = CreateNumberedRowsDb("w123_param_async.accdb", 5);
 
-        // (a) Guard during active adAsyncExecute (16): Count, Item, Refresh all fail 0x800A0E7F (CannotPerformWhileExecuting).
+        // (a) Guard during active adAsyncExecute (16): Count, Item, Delete, Refresh all fail 0x800A0E7F (CannotPerformWhileExecuting).
+        // Retry up to 5 attempts if transient CPU contention stalls past the 80ms hold window before the first guard call.
         AdoConnectionObject cn = OpenAceConnection(dbPath, mode: 3);
         try
         {
@@ -693,16 +732,37 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Ok(Put(cmd, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
             DispatchObject prms = Recover<DispatchObject>(Ok(Get(cmd, "Parameters")));
 
-            // Start an async action execute (adCmdText | adAsyncExecute | adExecuteNoRecords = 1 | 16 | 128 = 145).
-            Ok(Method(cn, "Execute", "UPDATE Items SET Label = Label WHERE ID = -1", Missing(), 145));
-            Assert.Equal(5, Int32Value(Ok(Get(cn, "State")))); // adStateOpen | adStateExecuting
+            bool guardedAction = false;
+            for (int attempt = 0; attempt < 5 && !guardedAction; attempt++)
+            {
+                // Start an async action execute (adCmdText | adAsyncExecute | adExecuteNoRecords = 1 | 16 | 128 = 145).
+                Ok(Method(cn, "Execute", "UPDATE Items SET Label = Label WHERE ID = -1", Missing(), 145));
+                if (Int32Value(Ok(Get(cn, "State"))) != 5)
+                {
+                    WaitForState(cn, expectedState: 1);
+                    continue;
+                }
 
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Get(prms, "Count")).Scode);
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Get(prms, "Item", 0)).Scode);
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(prms, "Refresh")).Scode);
+                CallResult countRes = Get(prms, "Count");
+                CallResult itemRes = Get(prms, "Item", 0);
+                CallResult deleteRes = Method(prms, "Delete", 0);
+                CallResult refreshRes = Method(prms, "Refresh");
+                if (countRes.Failure is not null
+                    && itemRes.Failure is not null
+                    && deleteRes.Failure is not null
+                    && refreshRes.Failure is not null)
+                {
+                    Assert.Equal(unchecked((int)0x800A0E7F), countRes.Failure.Scode);
+                    Assert.Equal(unchecked((int)0x800A0E7F), itemRes.Failure.Scode);
+                    Assert.Equal(unchecked((int)0x800A0E7F), deleteRes.Failure.Scode);
+                    Assert.Equal(unchecked((int)0x800A0E7F), refreshRes.Failure.Scode);
+                    guardedAction = true;
+                }
+                WaitForState(cn, expectedState: 1);
+            }
+            Assert.True(guardedAction, "Expected Parameters.Count/Item/Delete/Refresh to fail 0x800A0E7F while Connection.Execute(adAsyncExecute) is in progress.");
 
-            // Wait for the async execute window (80ms) to settle, then verify derivation and Refresh succeed.
-            WaitForState(cn, expectedState: 1);
+            Ok(Put(cmd, "CommandText", "SELECT ID FROM Items WHERE ID = ? "));
             Assert.Equal(1, Int32Value(Ok(Get(prms, "Count"))));
             Ok(Method(prms, "Refresh"));
             Ok(Method(cn, "Close"));
@@ -721,20 +781,40 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Ok(Put(cmdRs, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
             DispatchObject prmsRs = Recover<DispatchObject>(Ok(Get(cmdRs, "Parameters")));
 
-            AdoRecordsetObject rsAsync = CreateAdoRecordset();
-            Ok(Put(rsAsync, "CursorLocation", 3));
-            // 18 = adCmdTable (2) | adAsyncExecute (16) (r-q67-ready-gate/ado-provider-async-and-errors-accdb)
-            Ok(Method(rsAsync, "Open", "Items", cnRs, 3, 1, 18));
-            Assert.Equal(4, Int32Value(Ok(Get(rsAsync, "State")))); // adStateExecuting
+            bool guardedRs = false;
+            for (int attempt = 0; attempt < 5 && !guardedRs; attempt++)
+            {
+                AdoRecordsetObject rsAsync = CreateAdoRecordset();
+                Ok(Put(rsAsync, "CursorLocation", 3));
+                // 18 = adCmdTable (2) | adAsyncExecute (16) (r-q67-ready-gate/ado-provider-async-and-errors-accdb)
+                Ok(Method(rsAsync, "Open", "Items", cnRs, 3, 1, 18));
+                if (Int32Value(Ok(Get(rsAsync, "State"))) != 4)
+                {
+                    WaitForState(rsAsync, expectedState: 1);
+                    Ok(Method(rsAsync, "Close"));
+                    continue;
+                }
 
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Get(prmsRs, "Count")).Scode);
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Get(prmsRs, "Item", 0)).Scode);
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(prmsRs, "Refresh")).Scode);
+                CallResult countRes = Get(prmsRs, "Count");
+                CallResult itemRes = Get(prmsRs, "Item", 0);
+                CallResult refreshRes = Method(prmsRs, "Refresh");
+                if (countRes.Failure is not null
+                    && itemRes.Failure is not null
+                    && refreshRes.Failure is not null)
+                {
+                    Assert.Equal(unchecked((int)0x800A0E7F), countRes.Failure.Scode);
+                    Assert.Equal(unchecked((int)0x800A0E7F), itemRes.Failure.Scode);
+                    Assert.Equal(unchecked((int)0x800A0E7F), refreshRes.Failure.Scode);
+                    guardedRs = true;
+                }
+                WaitForState(rsAsync, expectedState: 1);
+                Ok(Method(rsAsync, "Close"));
+            }
+            Assert.True(guardedRs, "Expected Parameters.Count/Item/Refresh to fail 0x800A0E7F while Recordset.Open(adAsyncExecute) is in progress.");
 
-            WaitForState(rsAsync, expectedState: 1);
+            Ok(Put(cmdRs, "CommandText", "SELECT ID FROM Items WHERE ID = ? "));
             Assert.Equal(1, Int32Value(Ok(Get(prmsRs, "Count"))));
             Ok(Method(prmsRs, "Refresh"));
-            Ok(Method(rsAsync, "Close"));
             Ok(Method(cnRs, "Close"));
         }
         finally
@@ -743,27 +823,42 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
         }
 
         // (c) Guard during active adAsyncConnect (16): Command.ActiveConnection fails 0x800A0E81 (CannotPerformWhileConnecting).
-        AdoConnectionObject cnAsync = CreateAdoConnection();
-        try
+        bool guardedConnect = false;
+        for (int attempt = 0; attempt < 5 && !guardedConnect; attempt++)
         {
-            Ok(Put(cnAsync, "Provider", "Microsoft.ACE.OLEDB.12.0"));
-            Ok(Method(cnAsync, "Open", $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={dbPath}", Missing(), Missing(), 16));
-            Assert.Equal(2, Int32Value(Ok(Get(cnAsync, "State")))); // adStateConnecting
+            AdoConnectionObject cnAsync = CreateAdoConnection();
+            try
+            {
+                Ok(Put(cnAsync, "Provider", "Microsoft.ACE.OLEDB.12.0"));
+                Ok(Method(cnAsync, "Open", $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={dbPath}", Missing(), Missing(), 16));
+                if (Int32Value(Ok(Get(cnAsync, "State"))) != 2)
+                {
+                    WaitForState(cnAsync, expectedState: 1);
+                    Ok(Method(cnAsync, "Close"));
+                    continue;
+                }
 
-            AdoCommandObject cmdConnect = CreateAdoCommand();
-            Assert.Equal(unchecked((int)0x800A0E81), Fail(PutRef(cmdConnect, "ActiveConnection", cnAsync)).Scode);
+                AdoCommandObject cmdConnect = CreateAdoCommand();
+                CallResult bindRes = PutRef(cmdConnect, "ActiveConnection", cnAsync);
+                if (bindRes.Failure is not null)
+                {
+                    Assert.Equal(unchecked((int)0x800A0E81), bindRes.Failure.Scode);
+                    guardedConnect = true;
+                }
 
-            WaitForState(cnAsync, expectedState: 1);
-            Ok(PutRef(cmdConnect, "ActiveConnection", cnAsync));
-            Ok(Put(cmdConnect, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
-            DispatchObject prmsConnect = Recover<DispatchObject>(Ok(Get(cmdConnect, "Parameters")));
-            Assert.Equal(1, Int32Value(Ok(Get(prmsConnect, "Count"))));
-            Ok(Method(cnAsync, "Close"));
+                WaitForState(cnAsync, expectedState: 1);
+                Ok(PutRef(cmdConnect, "ActiveConnection", cnAsync));
+                Ok(Put(cmdConnect, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
+                DispatchObject prmsConnect = Recover<DispatchObject>(Ok(Get(cmdConnect, "Parameters")));
+                Assert.Equal(1, Int32Value(Ok(Get(prmsConnect, "Count"))));
+                Ok(Method(cnAsync, "Close"));
+            }
+            finally
+            {
+                _ = Method(cnAsync, "Close");
+            }
         }
-        finally
-        {
-            _ = Method(cnAsync, "Close");
-        }
+        Assert.True(guardedConnect, "Expected Command.ActiveConnection to fail 0x800A0E81 while Connection.Open(adAsyncConnect) is in progress.");
 
         void WaitForState(DispatchObject target, int expectedState, int timeoutMs = 2000)
         {

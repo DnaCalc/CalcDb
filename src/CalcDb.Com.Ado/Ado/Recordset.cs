@@ -3062,19 +3062,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return false;
     }
 
-    internal int GetViewRowCount()
-    {
-        if (_viewMap is not null)
-        {
-            return _viewMap.Length;
-        }
-        if (_rows!.KnownCount >= 0)
-        {
-            return _rows.KnownCount;
-        }
-        return _rows.IsEmpty ? 0 : ScanToLast(out _) + 1;
-    }
-
     internal bool TrySeekView(int viewIndex, out Failure? failure) =>
         TrySeekView(viewIndex, out _, out failure);
 
@@ -9024,7 +9011,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             if (ViewKnownCount < 0)
             {
-                _ = ScanToLast(out fail);
+                _ = TrySeekView(int.MaxValue, out fail);
             }
             sought = false;
         }
