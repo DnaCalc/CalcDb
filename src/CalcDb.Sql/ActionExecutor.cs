@@ -118,6 +118,9 @@ public static unsafe class ActionExecutor
     private const int DbFailOnError = 128;
     private const int AdmittedOptionsMask = DbInconsistent | DbConsistent | DbFailOnError;
 
+    /// <summary>Whether <paramref name="source"/> is an ADO route (<c>Connection.Execute</c> or <c>Command.Execute</c>).</summary>
+    internal static bool IsAdo(ActionErrorSource source) => source is ActionErrorSource.Ado or ActionErrorSource.AdoCommand;
+
     /// <summary>Parse, bind and execute a SQL action or DDL statement.</summary>
     public static ActionOutcome Execute(
         string sql,
@@ -207,7 +210,7 @@ public static unsafe class ActionExecutor
             // and ro-ins-plain (INSERT ... VALUES -> 3073) and r-q43-schema-lval-index/ro-ddl-disc-accdb (UPDATE -> 3073
             // call 15, DELETE -> 3086 call 16). INSERT ... SELECT and ADO Mode=Read DML have no retained read-only record
             // and keep ReadOnlyInfo null.
-            ReadOnlyActionInfo? readOnlyInfo = source == ActionErrorSource.Ado
+            ReadOnlyActionInfo? readOnlyInfo = IsAdo(source)
                 ? null
                 : plan.Kind switch
                 {

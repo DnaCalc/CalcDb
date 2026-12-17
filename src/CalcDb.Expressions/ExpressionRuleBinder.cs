@@ -265,7 +265,7 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
             return null;
         }
         var schema = new CalculatedColumnSchema(table, column, admissionOnly: false);
-        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule, out _);
+        BoundExpression? bound = BoundExpression.CompileCalculated(source, schema, _rule.Folding, out _);
         bound?.Dispose();
         return schema.FirstMissingField;
     }
