@@ -9212,14 +9212,10 @@ public sealed partial class SchemaWriter
         {
             if (!TryReadTableLvProp(flatEntry, out LongValuePlan? flatLvPlan, out _, out List<PropertyMap> flatLvMaps, out SchemaRefusal? flatLvRefusal, dropOverlay))
             {
-                return new SchemaOutcome(flatLvRefusal, default, _pageCount);
+                string detail = flatLvRefusal?.NotWritten ?? $"backing table '{flatEntry.Name}' MSysObjects.LvProp could not be read";
+                return new SchemaOutcome(new SchemaRefusal(flatLvRefusal?.Error, $"NotModelled.DropComplexBackingLvProp: DROP TABLE of '{entry.Name}': {detail}"), default, _pageCount);
             }
-            bool flatExternalLvalBlocked = flatLvPlan switch
-            {
-                { Form: LongValueForm.Inline } or null => false,
-                { Form: LongValueForm.SingleRow } => workspace.Depth > 0,
-                _ => true,
-            };
+            bool flatExternalLvalBlocked = flatLvPlan is not (null or { Form: LongValueForm.Inline or LongValueForm.SingleRow });
             bool flatUnrecordedLvSection = flatLvMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues);
             if (flatExternalLvalBlocked || flatUnrecordedLvSection)
             {

@@ -159,6 +159,7 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
         byte[] candidateBytes = s.Snapshot();
 
         NativeImageVerdict verdict = NativeImageComparison.Compare(oracleBytes, candidateBytes, D, maxFindings: 128);
+        Assert.False(verdict.FindingsTruncated);
         List<StructuralFinding> aceFindings = [.. verdict.Findings.Where(f =>
             f.Path.Contains("MSysACEs", StringComparison.OrdinalIgnoreCase)
             || f.Code.Contains("Ace", StringComparison.OrdinalIgnoreCase))];
@@ -176,6 +177,7 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
         byte[] candidateBytes = s.Snapshot();
 
         NativeImageVerdict verdict = NativeImageComparison.Compare(oracleBytes, candidateBytes, D, maxFindings: 128);
+        Assert.False(verdict.FindingsTruncated);
         List<StructuralFinding> aceFindings = [.. verdict.Findings.Where(f =>
             f.Path.Contains("MSysACEs", StringComparison.OrdinalIgnoreCase)
             || f.Code.Contains("Ace", StringComparison.OrdinalIgnoreCase))];
@@ -215,6 +217,7 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
 
         byte[] candidateBytes = s.Snapshot();
         NativeImageVerdict verdict = NativeImageComparison.Compare(oracleBytes, candidateBytes, D, maxFindings: 128);
+        Assert.False(verdict.FindingsTruncated);
         List<StructuralFinding> aceFindings = [.. verdict.Findings.Where(f =>
             f.Path.Contains("MSysACEs", StringComparison.OrdinalIgnoreCase)
             || f.Code.Contains("Ace", StringComparison.OrdinalIgnoreCase))];
@@ -259,7 +262,7 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
             s.Workspace,
             new CreateTableRequest(
                 "T",
-                [new NewField("ID", NewFieldType.Long), new NewField("A", NewFieldType.Long), new NewField("B", NewFieldType.Long)],
+                [new NewField("ID", NewFieldType.Long), new NewField("A", NewFieldType.Long), new NewField("B", NewFieldType.Memo)],
                 SchemaRoute.Sql,
                 [new NewIndex("PK_T", ["ID"], PrimaryKey: true)]),
             FixedTsBits,
@@ -271,13 +274,17 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
         Assert.True(dropped.Succeeded, FailureText(dropped));
         s.Close();
 
-        // MaxColumns is now 3 while Columns.Count is 2: appending a complex field must refuse explicitly.
+        // MaxColumns is now 3 while Columns.Count is 2: both complex append and AppendOnly toggle must refuse explicitly.
         SchemaOutcome complexAfterDrop = s.Writer().AddField(
             s.Workspace,
             new AddFieldRequest("T", new NewField("Tags", NewFieldType.ComplexText), SchemaRoute.Dao),
             FixedTsBits);
         Assert.False(complexAfterDrop.Succeeded);
         Assert.Contains("NotModelled.ComplexAppendAfterDropColumn", FailureText(complexAfterDrop), StringComparison.Ordinal);
+
+        SchemaOutcome aoAfterDrop = s.Writer().SetFieldAppendOnly(s.Workspace, "T", "B", appendOnly: true, FixedTsBits);
+        Assert.False(aoAfterDrop.Succeeded);
+        Assert.Contains("NotModelled.ComplexAppendAfterDropColumn", FailureText(aoAfterDrop), StringComparison.Ordinal);
 
         // Table definition must remain completely intact (MaxColumns=3, columns ID@0 and B@2).
         CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
@@ -286,6 +293,39 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
         TableDefinition def = TableDefDecoder.Decode(view, (uint)entry.Id, D, out _)!;
         Assert.Equal(3, def.MaxColumns);
         Assert.Equal([0, 2], def.Columns.Select(c => c.PhysicalNumber));
+    }
+
+    [Fact]
+    public void AppendComplexField_refuses_when_MaxColumns_reaches_255_limit()
+    {
+        byte[] image;
+        uint tdefPage;
+        using (var s = new MemorySession(CreateEmptyAccdb()))
+        {
+            SchemaOutcome created = s.Writer().CreateTable(
+                s.Workspace,
+                new CreateTableRequest("TMax", [new NewField("ID", NewFieldType.Long)], SchemaRoute.Sql),
+                FixedTsBits,
+                FixedTsBits);
+            Assert.True(created.Succeeded, FailureText(created));
+            s.Close();
+            CatalogSnapshot cat = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+            tdefPage = (uint)cat.Entries.Single(e => e.Name == "TMax").Id;
+            image = s.Snapshot();
+        }
+
+        // Bump TableDef.MaxColumns (offset 41 in ACCDB TDEF) to 255 to exercise the >= 255 limit guard.
+        int tdefOff = (int)tdefPage * D.PageSize;
+        BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(tdefOff + 41, 2), 255);
+
+        using var m = new MemorySession(image);
+        SchemaOutcome res = m.Writer().AddField(
+            m.Workspace,
+            new AddFieldRequest("TMax", new NewField("Tags", NewFieldType.ComplexText), SchemaRoute.Dao),
+            FixedTsBits);
+        Assert.False(res.Succeeded);
+        Assert.Contains("NotModelled.MaxColumnsLimit", FailureText(res), StringComparison.Ordinal);
+        Assert.Equal(image, m.Snapshot());
     }
 
     [Fact]
@@ -434,10 +474,20 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
             image = bad.Snapshot();
         }
 
-        // Rewrite f_*_Tags's inline LvProp in MSysObjects page 17 to carry an ObjectValues section (same length).
+        // Locate f_*_Tags's exact MSysObjects row slot via CatalogEntry.Root and rewrite its inline LvProp
+        // section kind from ColumnValues (0x0001) to ObjectValues (0x0000).
+        RowId flatRoot;
+        using (var probeFile = new MemoryDatabaseFile(image, D.PageSize))
+        {
+            var probeCache = new PageCache(probeFile, 1, D.PageSize, 64);
+            CatalogSnapshot cat = CatalogBootstrap.Open(probeCache, D, (ulong)(image.Length / D.PageSize), out _)!;
+            flatRoot = cat.Entries.Single(e => CatalogObjectClassifier.IsHiddenComplexFlatTableName(e.Name)).Root;
+        }
+        int rowPageOff = (int)flatRoot.Page * D.PageSize;
+        SlotView flatSlot = DataPages.CheckedSlot(image.AsSpan(rowPageOff, D.PageSize), flatRoot.Row, D, out string? slotFail)!.Value;
+        Assert.Null(slotFail);
         int mr2Idx = -1;
-        int p17Off = 17 * D.PageSize;
-        for (int i = p17Off; i < p17Off + D.PageSize - 4; i++)
+        for (int i = rowPageOff + flatSlot.Start; i <= rowPageOff + flatSlot.End - 4; i++)
         {
             if (image[i] == (byte)'M' && image[i + 1] == (byte)'R' && image[i + 2] == (byte)'2' && image[i + 3] == 0)
             {
@@ -562,6 +612,8 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
         Assert.False(CatalogObjectClassifier.IsRestrictedComplexSystemTableName(""));
         Assert.False(CatalogObjectClassifier.IsRestrictedComplexSystemTableName("MSysObjects"));
         Assert.False(CatalogObjectClassifier.IsRestrictedComplexSystemTableName("Orders"));
+        Assert.False(CatalogObjectClassifier.IsRestrictedComplexSystemTableName("MSysComplexType"));
+        Assert.False(CatalogObjectClassifier.IsRestrictedComplexSystemTableName("MSysComplexTypeUser"));
         Assert.False(CatalogObjectClassifier.IsRestrictedComplexSystemTableName("f_0123456789ABCDEF0123456789ABCDEF_V"));
     }
 }

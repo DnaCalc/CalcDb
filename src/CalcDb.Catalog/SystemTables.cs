@@ -56,12 +56,14 @@ public static class CatalogObjectClassifier
     /// Whether <paramref name="name"/> is a restricted ACCDB complex system table (<c>MSysComplexColumns</c>,
     /// <c>MSysComplexType_*</c>, or <c>MSysComplexTypeVH_*</c>) whose <c>TableType</c> is <c>0x4E</c> rather than
     /// <c>0x53</c> but which carries system flags (<c>0x80000000</c>) and refuses default-Admin SQL reads with 3112
-    /// (<c>evidence/r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb</c>).
+    /// (<c>evidence/r-cat-1/catalog-accdb</c>,
+    /// <c>evidence/r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb</c>).
     /// </summary>
     public static bool IsRestrictedComplexSystemTableName(string name) =>
         !string.IsNullOrEmpty(name)
         && (string.Equals(name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("MSysComplexType", StringComparison.OrdinalIgnoreCase));
+            || name.StartsWith("MSysComplexType_", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("MSysComplexTypeVH_", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsHiddenComplexTableEntry(CatalogEntry entry) =>
         entry.Flags is HiddenComplexTableFlags or VersionHistoryComplexTypeFlags
