@@ -132,6 +132,11 @@ public sealed class BoundAction : IDisposable
                 string name = syntax.TargetName;
                 ActionKind kind = syntax.Kind;
                 syntax.Dispose();
+                if (database.TryResolveLinkedTableFailure(name) is { } linkedFailure)
+                {
+                    failure = linkedFailure;
+                    return null;
+                }
                 // r-def-expr-sql/sql-insert-values-forms: missing INSERT target -> 3192.
                 // r-sql-2-3/act-records-affected, r-def-expr-sql/sql-delete-forms: missing UPDATE/DELETE target -> 3078.
                 failure = kind is ActionKind.InsertValues or ActionKind.InsertSelect

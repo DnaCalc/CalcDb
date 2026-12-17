@@ -2514,6 +2514,37 @@ speedup (`C:\Work\RoslynSkills`, Claude Sonnet).
     4. **`roslyn_edit_transaction` first (`-18%` turns):** Writers using `roslyn_edit_transaction` (`W105-T1`, `W107-T2`) took **`82` turns** (`2–4` diag calls) vs **`97–100` turns** (`9–12` diag calls) with `edit_file` (`W105-T2`, `W106-T1`); codified in §4.1 alongside the `-Tests Com` guard for `TransactionCoordinator`/`EditFrame` reserved-page edits.
 - **Next:** Run **NativeAOT Checkpoint #29** (`w107-checkpoint-29`, full unfiltered `10/10` suites + live targeted ACE 16 compare verifying `r-sql-13b` `56/56 = 100%`, `r-cplx-rebuild`, `r-fix-expr-sql`, `r-par-1`, `r-q-cat-txn-lock`, `r-q78`), prune `w101-checkpoint-27`, and launch **Wave 108** (`BUG-CRB-017/030/048` on Track 1, `BUG-CRB-045/046` on Track 2). Next 3-wave optimization review right after **Wave 110**.
 
+## 2026-12-17 (Entry 92 — NativeAOT Checkpoint #29, Waves 108–110 Phase 1 Drain & Third After-Every-Third-Wave Optimization Review)
+
+- **NativeAOT Checkpoint #29 (`w107-checkpoint-29`, `1f18f01f`, `444 s` first-run green) + Live 8-Folder ACE 16 Compare (`w107-checkpoint-29-targeted`):**
+  - `10/10` unfiltered suites **`6,822 / 6,822`** (`+44` over CP28, `Com 1,092` incl. all `49` `NativeAot`; 10-project test phase `234 s`).
+  - Live `calls.structural@2` compare (`367` q in `355 s`, `0` Lost): `r-fix-expr-sql/eq-decimal-bigint-groups` **`Mismatched -> Matched`** (`r-fix-expr-sql` `51/54 = 94.4%` call-clean), `r-q78-dao-inproc-ready-gate` **`4/6` Matched** (`link-clear-savepwd-pages` byte-exact!), `r-ado-1b` `57/62` (`91.9%`). Pruned `w101-checkpoint-27` and purged disposable `compare-store` caches.
+- **Waves 108–110 Landed (`6` Neon High Deep-Lane tracks draining ALL remaining Phase 1 High `BUG-CRB-*` bundles + 3 parity closers; `5 / 6` first-run green, plus 1 pre-existing `Wave46R64` test bug caught & fixed):**
+  - **Wave 108 Track 1 (`eed9defc`, `220 s` across 4 suites `3,639/3,639`):** `BUG-CRB-017`, `BUG-CRB-030`, `BUG-CRB-048` (`9` files `+2,785/-647`, Gate 4 `6/8` applied).
+  - **Wave 108 Track 2 (`af1f39c1`, `152 s`, `Com 1,052/1,052`):** `BUG-CRB-045`, `BUG-CRB-046`, `AdoFields.cs` 1-D rank guard (`18` files `1,599` LOC, Gate 4 `5/6` applied).
+  - **Wave 109 Track 1 (`c0277620`, `227 s` across 4 suites `4,853/4,853`):** `BUG-CRB-021`, `BUG-CRB-044`, `BUG-CRB-050` item 3 (`7` files `3,071` LOC, Gate 4 `5/5` applied).
+  - **Wave 109 Track 2 (`df5ae6bd`, `189 s` active across 5 suites `3,012/3,012`):** `BUG-CRB-049`, `BUG-CRB-025` item 4, `BUG-CRB-029`, `Bstrs.FromBytes` (`16` files `1,427` LOC, Gate 4 `0/0/3` all applied; first `-Land` caught a real pre-existing bug in `SchemaWriterTests.Wave46R64.cs:396,407` reading raw RC4-masked `0x0072` without `HeaderMask.Decode`).
+  - **Wave 110 Track 1 (`d17891f4`, `271 s` across `Isam 1,482`, `Sql 2,254`, `Com 1,064`):** `BUG-CRB-035` items 1–3, `BUG-CRB-042` SQL/DDL/linked/ledger items, `BUG-CRB-050` items 1/2/4 (`12` files `2,076` LOC, Gate 4 `4/5` applied; pinpointed `QueryDefs.cs:890` blocking `r-sql-13b/params-positions` `#282`).
+  - **Wave 110 Track 2 (`85395314`, `244 s`, `Com 1,064/1,064`):** `BUG-CRB-035` item 4 (`AdoFieldValues` 0-byte `VT_UI1`), `BUG-CRB-042` COM linked errors, `OleDbCommand` backtick `?`, `ComplexChildRecordset` `AbsolutePosition`/`PercentPosition`/`GetChunk` (`10` files `1,170` LOC, Gate 4 applied).
+  - **Cross-track wiring polish (same commit as Entry 92):** admitted unsaved `QueryFamily.Union` (`type == 4, options == 0`) at `QueryDefs.cs:890` (`r-sql-13b/params-positions` `#269..#292` -> `56/56`) and consulted `ISqlDatabase.TryResolveLinkedTableFailure` in `ActionBinder.cs:130-141`.
+- **Third After-Every-Third-Wave Optimization Review (Waves 108–110 size-normalized telemetry):**
+  - **Exact size-normalized comparison (all 6 tracks used `roslyn_edit_transaction` `tx=22..56, ef=0` and single-build cadence `lc=0`, `100%` v0.8 adoption!):**
+    - `W108-T1` (`3` cohesive bundles): `3,432` LOC (`1,961` prod), `41.5m` (`8.0m` G4), `100` turns -> **`12.1 m/kLOC`** (`21.2 m/kProd`).
+    - `W108-T2` (`2` cohesive bundles): `1,599` LOC (`910` prod), `33.7m` (`6.1m` G4), `71` turns -> **`21.1 m/kLOC`** (`37.1 m/kProd`).
+    - `W109-T1` (`2.5` cohesive bundles): `3,071` LOC (`1,583` prod), `40.0m` (`8.8m` G4), `84` turns -> **`13.0 m/kLOC`** (`25.3 m/kProd`).
+    - `W109-T2` (`2.5` cohesive bundles): `1,427` LOC (`649` prod), `33.6m` (`6.2m` G4), `82` turns -> **`23.6 m/kLOC`** (`51.8 m/kProd`).
+    - `W110-T2` (`4` unrelated bundles): `1,170` LOC (`512` prod), `49.0m` (`11.8m` G4), `97` turns -> **`41.8 m/kLOC`** (`95.6 m/kProd`, `3` Blocking + `4` Major G4).
+    - `W110-T1` (`4` unrelated bundles + misrouted COM `#282`): `2,076` LOC (`936` prod), **`76.5m`**, **`183` turns** -> **`36.8 m/kLOC`** (`81.7 m/kProd`).
+  - **v0.8 validation & critical honesty check:**
+    - On apples-to-apples job sizes (`W108–W109` vs `W102–W107` Deep-Lane), v0.8 (`tx`-only + `lc=0`) cut median `min/kLOC` from **`25.8 -> 17.1`** and `min/kProd` from **`56.6 -> 31.2`** (`-45%`!).
+    - Scoped `-Fast` + content-hashed `--no-restore` stamps in `tools/landing-check.ps1` cut `-Fast` build times from **`136–146 s` down to `58–122 s`** (and 4–5 suite landings to `189–227 s` vs `643 s` in W104).
+    - Critical size-normalized audit (triggered by owner review) proved prior `flash` micro-slices (`17.8–29.8m`, `387–403` LOC -> `59.5 m/kLOC`) were faster only because they were `4–5×` smaller jobs; `flash` is a **Neon High quota-preservation lane** (`~70–80%` fewer Neon High tokens), not higher LOC/min throughput.
+  - **Process indicators (`tools/process-indicators.ps1`, 78 commits):** Engine share **`99%` (`42,939 / 43,295` lines in 24h)**, first-run pass rate **`91%` (`31 / 34`)**, `0` leftover exports, `2` snapshots.
+  - **Two concrete refinements applied immediately (`The Plan v0.9 §4.1`):**
+    1. **Hard cap Deep-Lane briefs at `2–3` cohesive bundles (`<= 6–8` items):** Waves 108–109 hit `33.6–41.5m` (`12.1–23.6 m/kLOC`), whereas Wave 110's two 4-bundle tracks spiked to `49.0–76.5m` (`36.8–41.8 m/kLOC`).
+    2. **1-hop refusal-site verification before routing parity closers:** Trace the failing call site 1 hop with `roslyn_search` before assigning SQL vs COM ownership (preventing Wave 110 Track 1 investigating `r-sql-13b #282` in `CalcDb.Sql` when the refusal sat at `QueryDefs.cs:890`).
+- **Next:** Run **NativeAOT Checkpoint #30** (`w110-checkpoint-30`, verifying all `10/10` unfiltered suites + live targeted ACE 16 compare expecting **`r-sql-13b 56/56 = 100%`** + `read-cx-mv-text` + `read-cx-attach`), prune `w104-checkpoint-28`, and launch **Wave 111** (Phase 3 allocating hot-paths: `perf-pagepin-struct` + `perf-sort-descriptor-compact` on Track 1, `perf-text-borrowed-consumers` + `tgpb` on Track 2). Next 3-wave optimization review right after **Wave 113**.
+
 
 
 

@@ -887,7 +887,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
         CallResult result;
         if (_mode != QueryDefMode.Saved)
         {
-            if (EffectiveFamily is not (QueryFamily.Select or QueryFamily.Crosstab))
+            // r-sql-13b/params-positions calls 269..292 (ps11): temporary parameterized UNION QueryDef opens snapshot (type 4, options 0).
+            if (EffectiveFamily is not (QueryFamily.Select or QueryFamily.Crosstab)
+                && !(EffectiveFamily == QueryFamily.Union && type == 4 && options.Value == 0))
             {
                 return CallResult.Fail(Failure.NotImplemented($"QueryDef.OpenRecordset of an unsaved {EffectiveFamily?.ToString() ?? "unclassified"} query"));
             }
