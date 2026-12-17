@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO.Compression;
+using System.Text.RegularExpressions;
 
 namespace CalcDb.Evidence;
 
@@ -10,7 +11,7 @@ namespace CalcDb.Evidence;
 /// its raw bytes and verified on every read. Readers that need a file get a raw copy in the cache directory (the
 /// runner store's CAS, which uses the same names).
 /// </summary>
-public sealed class ArtifactStore
+public sealed partial class ArtifactStore
 {
     private static readonly Lock[] PathLocks = [.. Enumerable.Range(0, 64).Select(_ => new Lock())];
     private static readonly ConcurrentDictionary<string, byte> Published = new(StringComparer.OrdinalIgnoreCase);
@@ -50,7 +51,25 @@ public sealed class ArtifactStore
     /// </summary>
     public static bool RetainsKind(string kind) => kind is "etw-file-io" or "lifecycle-trace" or "lock-file";
 
-    public string StoredPath(string sha256) => Path.Combine(Directory, sha256 + ".gz");
+    [GeneratedRegex(@"\A[0-9a-f]{64}\z")]
+    private static partial Regex Sha256Pattern();
+
+    internal static bool IsValidSha256(string? sha256) =>
+        sha256 is { Length: 64 } && Sha256Pattern().IsMatch(sha256);
+
+    internal static void RequireSha256(string sha256, string paramName)
+    {
+        if (!IsValidSha256(sha256))
+        {
+            throw new ArgumentException($"SHA-256 digest '{sha256}' must match [0-9a-f]{{64}}.", paramName);
+        }
+    }
+
+    public string StoredPath(string sha256)
+    {
+        RequireSha256(sha256, nameof(sha256));
+        return Path.Combine(Directory, sha256 + ".gz");
+    }
 
     /// <summary>The repository-relative path a record names for a stored artifact.</summary>
     public static string RecordPath(string sha256) => "evidence/artifacts/" + sha256 + ".gz";
@@ -103,11 +122,14 @@ public sealed class ArtifactStore
     /// <remarks>
     /// First-use decompression and atomic publish (<see cref="JobStore.MoveUnlessPresent"/>) are serialized per cached
     /// path in-process so no thread observes the renamed target before Windows closes the rename's <c>DELETE</c> handle
-    /// (task 6dqh). Readers that open with <see cref="OpenRead"/> or <see cref="ReadAll"/> also allow delete sharing
+    /// (task 6dqh). Pre-existing cache files not yet verified in this process are hashed before publication, and
+    /// corrupt or truncated cache files are replaced from the verified <c>.gz</c> source (II-15 §10, T-EVID-03).
+    /// Readers that open with <see cref="OpenRead"/> or <see cref="ReadAll"/> also allow delete sharing
     /// for cross-process publishes.
     /// </remarks>
     public string? Locate(string sha256)
     {
+        RequireSha256(sha256, nameof(sha256));
         string cached = Path.Combine(CacheDirectory, sha256);
         if (Published.ContainsKey(cached) && File.Exists(cached))
         {
@@ -120,23 +142,77 @@ public sealed class ArtifactStore
         }
         lock (LockFor(cached))
         {
-            if (!File.Exists(cached))
+            if (Published.ContainsKey(cached) && File.Exists(cached))
+            {
+                return cached;
+            }
+            bool existed = File.Exists(cached);
+            bool needsDecompress = !existed;
+            bool replaceCorrupt = false;
+            if (existed)
+            {
+                try
+                {
+                    if (!string.Equals(Hashing.Sha256File(cached), sha256, StringComparison.Ordinal))
+                    {
+                        needsDecompress = true;
+                        replaceCorrupt = true;
+                    }
+                }
+                catch (FileNotFoundException)
+                {
+                    needsDecompress = true;
+                }
+            }
+            if (needsDecompress)
             {
                 System.IO.Directory.CreateDirectory(CacheDirectory);
                 string temp = cached + ".tmp-" + Guid.NewGuid().ToString("N");
-                using (FileStream input = OpenReadShared(stored))
-                using (var gzip = new GZipStream(input, CompressionMode.Decompress))
-                using (FileStream output = File.Create(temp))
+                try
                 {
-                    gzip.CopyTo(output);
+                    using (FileStream input = OpenReadShared(stored))
+                    using (var gzip = new GZipStream(input, CompressionMode.Decompress))
+                    using (FileStream output = File.Create(temp))
+                    {
+                        gzip.CopyTo(output);
+                    }
+                    if (!string.Equals(Hashing.Sha256File(temp), sha256, StringComparison.Ordinal))
+                    {
+                        throw new InvalidDataException($"Stored artifact {sha256} does not decompress to its digest.");
+                    }
+                    if (replaceCorrupt)
+                    {
+                        try
+                        {
+                            File.Move(temp, cached, overwrite: true);
+                        }
+                        catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException)
+                            && File.Exists(cached)
+                            && string.Equals(Hashing.Sha256File(cached), sha256, StringComparison.Ordinal))
+                        {
+                            File.Delete(temp);
+                        }
+                    }
+                    else
+                    {
+                        // Never replace a valid cached copy: a reader (a parallel test run or thread) may have it open.
+                        JobStore.MoveUnlessPresent(temp, cached);
+                    }
                 }
-                if (Hashing.Sha256File(temp) != sha256)
+                catch
                 {
-                    File.Delete(temp);
-                    throw new InvalidDataException($"Stored artifact {sha256} does not decompress to its digest.");
+                    if (File.Exists(temp))
+                    {
+                        try
+                        {
+                            File.Delete(temp);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    throw;
                 }
-                // Never replace a cached copy: a reader (a parallel test run or thread) may have it open.
-                JobStore.MoveUnlessPresent(temp, cached);
             }
             Published.TryAdd(cached, 0);
         }

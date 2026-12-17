@@ -346,7 +346,15 @@ public static class EffectTraceCodec
             ulong causalEventId = BinaryPrimitives.ReadUInt64LittleEndian(remaining[0x38..0x40]);
             ulong virtualTick = BinaryPrimitives.ReadUInt64LittleEndian(remaining[0x40..0x48]);
             uint payloadBytes = BinaryPrimitives.ReadUInt32LittleEndian(remaining[0x48..0x4C]);
-            var payloadKind = (EffectPayloadKind)BinaryPrimitives.ReadUInt32LittleEndian(remaining[0x4C..0x50]);
+            uint rawPayloadKind = BinaryPrimitives.ReadUInt32LittleEndian(remaining[0x4C..0x50]);
+            if (!Enum.IsDefined(typeof(EffectPayloadKind), rawPayloadKind))
+            {
+                return new EffectTraceDecodeResult(
+                    records,
+                    new TraceDecodeError(recordIndex, offset, TraceDecodeStatus.InvalidPayloadFormat, $"Unknown CDT1 payload kind {rawPayloadKind} at offset 0x{offset:X}."),
+                    terminal);
+            }
+            var payloadKind = (EffectPayloadKind)rawPayloadKind;
 
             if (payloadBytes > (uint)maxPayloadBytes)
             {
@@ -460,11 +468,14 @@ public static class EffectTraceCodec
 
     private static bool ValidateStructuredPayload(EffectPayloadKind payloadKind, ReadOnlySpan<byte> payload) => payloadKind switch
     {
+        EffectPayloadKind.Empty => payload.IsEmpty,
         EffectPayloadKind.WriteSubmission => TryDecodeWriteSubmissionPayload(payload, out _),
         EffectPayloadKind.CompletionReceipt => TryDecodeCompletionReceiptPayload(payload, out _),
         EffectPayloadKind.ModelPersistence => TryDecodeModelPersistencePayload(payload, out _),
+        EffectPayloadKind.LockTransition => true,
+        EffectPayloadKind.TerminalSummary => false,
         EffectPayloadKind.DecisionWitness => TryDecodeDecisionWitnessPayload(payload, out _),
-        _ => true,
+        _ => false,
     };
 
     public static bool TryDecodeWriteSubmissionPayload(ReadOnlySpan<byte> payload, out WriteSubmissionPayload? result)
@@ -494,6 +505,10 @@ public static class EffectTraceCodec
     public static byte[] EncodeCompletionReceiptPayload(CompletionReceiptPayload p)
     {
         ArgumentNullException.ThrowIfNull(p);
+        if (p.PossibleEffectStart.HasValue != p.PossibleEffectEnd.HasValue)
+        {
+            throw new ArgumentException("PossibleEffectStart and PossibleEffectEnd must either both be specified or both be null.", nameof(p));
+        }
         byte[] resBytes = Encoding.UTF8.GetBytes(p.ResolutionStatus);
         byte[] digestBytes = Encoding.UTF8.GetBytes(p.ArgumentDigest);
         byte[] buffer = new byte[49 + resBytes.Length + 4 + digestBytes.Length];
@@ -531,6 +546,10 @@ public static class EffectTraceCodec
             return false;
         }
         byte flags = payload[12];
+        if ((flags & ~0x03) != 0)
+        {
+            return false;
+        }
         int resLen = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(45, 4));
         if (resLen < 0 || (long)payload.Length < 49L + resLen + 4L)
         {
@@ -764,7 +783,7 @@ public sealed class EffectTraceBuffer
         }
 
         int aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-        if (_written + aligned > _ordinaryLimit)
+        if (aligned > _ordinaryLimit - _written)
         {
             Overflow = true;
             DroppedEvents++;
@@ -797,7 +816,7 @@ public sealed class EffectTraceBuffer
     public bool TryReserveDiagnosticBytes(int byteCount, out string? evidenceFailure)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(byteCount);
-        if (_diagnosticBytesUsed + byteCount > _diagnosticBudgetBytes)
+        if (byteCount > _diagnosticBudgetBytes - _diagnosticBytesUsed)
         {
             DiagnosticBudgetExhausted = true;
             DiagnosticFailureReason = $"Diagnostic capture budget exhausted ({_diagnosticBytesUsed} + {byteCount} > {_diagnosticBudgetBytes}).";
@@ -826,18 +845,18 @@ public sealed class EffectTraceBuffer
         var summary = new TerminalTraceSummary(EmittedEvents, DroppedEvents, Overflow, unresolvedOwnerIds, statusNote);
         byte[] payload = EffectTraceCodec.EncodeTerminalPayload(summary);
         int aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-        if (_written + aligned > _buffer.Length)
+        if (aligned > _buffer.Length - _written)
         {
             // Fall back to compact status note so reserved terminal space is guaranteed to record Overflow/Dropped counts.
             summary = new TerminalTraceSummary(EmittedEvents, DroppedEvents, Overflow, unresolvedOwnerIds, "overflow-terminal");
             payload = EffectTraceCodec.EncodeTerminalPayload(summary);
             aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-            if (_written + aligned > _buffer.Length)
+            if (aligned > _buffer.Length - _written)
             {
                 summary = new TerminalTraceSummary(EmittedEvents, DroppedEvents, Overflow, [], "truncated-terminal");
                 payload = EffectTraceCodec.EncodeTerminalPayload(summary);
                 aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-                if (_written + aligned > _buffer.Length)
+                if (aligned > _buffer.Length - _written)
                 {
                     return false;
                 }
@@ -1003,7 +1022,7 @@ public static class EffectTraceReplayer
             if (rec.Prefix.EventKind == EffectTraceEventKind.Complete)
             {
                 var key = (rec.Prefix.ResourceId, rec.Prefix.Generation, rec.Prefix.OperationId);
-                if (!activeSubmitted.Remove(key))
+                if (!activeSubmitted.Contains(key))
                 {
                     IReadOnlyList<ReadyDecision> readyAtFail = enumerateReady(world);
                     return new ReplayOutcome(
@@ -1044,7 +1063,19 @@ public static class EffectTraceReplayer
 
             if (rec.Prefix.EventKind == EffectTraceEventKind.Submit)
             {
-                activeSubmitted.Add((rec.Prefix.ResourceId, rec.Prefix.Generation, rec.Prefix.OperationId));
+                var submitKey = (rec.Prefix.ResourceId, rec.Prefix.Generation, rec.Prefix.OperationId);
+                if (!activeSubmitted.Add(submitKey))
+                {
+                    return new ReplayOutcome(
+                        false,
+                        new ReplayDiverged(i, rec, ready, retainedPrefix, $"Duplicate active submission for effect op={rec.Prefix.OperationId}, resource={rec.Prefix.ResourceId}, gen={rec.Prefix.Generation}."),
+                        decoded,
+                        "Duplicate active submission.");
+                }
+            }
+            else if (rec.Prefix.EventKind == EffectTraceEventKind.Complete)
+            {
+                activeSubmitted.Remove((rec.Prefix.ResourceId, rec.Prefix.Generation, rec.Prefix.OperationId));
             }
 
             if (!applyDecision(world, rec, matches[0]))

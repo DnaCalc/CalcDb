@@ -47,6 +47,13 @@ public sealed partial class JobStore
     {
         RequireToken(token);
         question.Validate();
+        foreach (FixtureInput input in question.Inputs)
+        {
+            if (!ArtifactStore.IsValidSha256(input.Sha256))
+            {
+                throw new EvidenceFormatException($"Input '{input.Role}' sha256 '{input.Sha256}' must match [0-9a-f]{{64}}.");
+            }
+        }
         string key = question.Key();
         string questionPath = Path.Combine(QuestionsDir, key + ".json");
         if (!File.Exists(questionPath))
@@ -87,7 +94,11 @@ public sealed partial class JobStore
         return File.Exists(path) ? EvidenceJson.Read<JobRecord>(path) : throw new FileNotFoundException($"No job with token '{token}'.");
     }
 
-    public Question GetQuestion(string key) => EvidenceJson.Read<Question>(Path.Combine(QuestionsDir, key + ".json"));
+    public Question GetQuestion(string key)
+    {
+        RequireQuestionKey(key);
+        return EvidenceJson.Read<Question>(Path.Combine(QuestionsDir, key + ".json"));
+    }
 
     /// <summary>Copy a file into the store's content-addressed area and describe it as a fixture input.</summary>
     public FixtureInput ImportContent(string sourcePath, string role, string fileName, string? provenance)
@@ -131,6 +142,7 @@ public sealed partial class JobStore
     /// <summary>Find content by hash in the store CAS or a content source.</summary>
     public string? FindContent(string sha256)
     {
+        ArtifactStore.RequireSha256(sha256, nameof(sha256));
         string own = Path.Combine(CasDir, sha256);
         if (File.Exists(own))
         {
@@ -245,6 +257,20 @@ public sealed partial class JobStore
         }
     }
 
+    internal static bool IsValidQuestionKey(string? key) =>
+        key is { Length: 68 } && QuestionKeyPattern().IsMatch(key);
+
+    private static void RequireQuestionKey(string key)
+    {
+        if (!IsValidQuestionKey(key))
+        {
+            throw new ArgumentException($"Question key '{key}' must match qk1-[0-9a-f]{{64}}.", nameof(key));
+        }
+    }
+
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")]
     private static partial Regex TokenPattern();
+
+    [GeneratedRegex(@"\Aqk1-[0-9a-f]{64}\z")]
+    private static partial Regex QuestionKeyPattern();
 }

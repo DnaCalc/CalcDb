@@ -128,7 +128,7 @@ public static class NativeImageComparison
 
         notes.Insert(0, string.Create(
             CultureInfo.InvariantCulture,
-            $"tables={oracle.UserTables.Count}/{candidate.UserTables.Count}, queries={oracle.Queries.Count}/{candidate.Queries.Count}, relations={oracle.Relationships.Count}/{candidate.Relationships.Count}"));
+            $"tables={oracle.UserTables.Count}/{candidate.UserTables.Count}, linked={oracle.LinkedTables.Count}/{candidate.LinkedTables.Count}, queries={oracle.Queries.Count}/{candidate.Queries.Count}, relations={oracle.Relationships.Count}/{candidate.Relationships.Count}, checks={oracle.CheckConstraints.Count}/{candidate.CheckConstraints.Count}"));
 
         return new NativeImageVerdict(status, oracle, candidate, findings, truncated, notes);
     }
@@ -229,8 +229,10 @@ public static class NativeImageComparison
 
         CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
 
+        CompareLinkedTables(oracle.LinkedTables, candidate.LinkedTables, addFinding);
         CompareQueries(oracle.Queries, candidate.Queries, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, addFinding);
+        CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
     }
 
     private static void CompareTableSchema(
@@ -244,6 +246,17 @@ public static class NativeImageComparison
         string tablePath = $"table[{ot.Entry.Name}]";
         TableDefinition od = ot.Definition;
         TableDefinition cd = ct.Definition;
+
+        if (ot.Entry.Flags != ct.Entry.Flags)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaTableFlagsMismatch",
+                $"{tablePath}.Flags",
+                $"MSysObjects.Flags differs on '{ot.Entry.Name}'.",
+                Expected: $"0x{unchecked((uint)ot.Entry.Flags):X8}",
+                Actual: $"0x{unchecked((uint)ct.Entry.Flags):X8}"));
+        }
 
         if (od.TableType != cd.TableType)
         {
@@ -746,6 +759,17 @@ public static class NativeImageComparison
                     Actual: $"0x{cq.FlagClass:X2}"));
             }
 
+            if (oq.Entry.Flags != cq.Entry.Flags)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaQueryFlagsMismatch",
+                    $"{qPath}.Flags",
+                    $"QueryDef '{oq.Name}' MSysObjects.Flags differs.",
+                    Expected: $"0x{unchecked((uint)oq.Entry.Flags):X8}",
+                    Actual: $"0x{unchecked((uint)cq.Entry.Flags):X8}"));
+            }
+
             string expRows = QueryRowsSignature(oq.Rows);
             string actRows = QueryRowsSignature(cq.Rows);
             if (expRows != actRows)
@@ -835,6 +859,150 @@ public static class NativeImageComparison
                     Actual: actSig));
             }
         }
+    }
+
+    private static void CompareLinkedTables(
+        IReadOnlyList<InspectedLinkedTable> oracle,
+        IReadOnlyList<InspectedLinkedTable> candidate,
+        Action<StructuralFinding> addFinding)
+    {
+        var oByName = ToSafeLookup(oracle, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateLinkedTable", $"oracle.linkedTable[{dup.Entry.Name}]", $"Oracle catalog contains duplicate linked table '{dup.Entry.Name}'.")));
+        var cByName = ToSafeLookup(candidate, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateLinkedTable", $"linkedTable[{dup.Entry.Name}]", $"Candidate catalog contains duplicate linked table '{dup.Entry.Name}'.")));
+
+        foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oByName.TryGetValue(name, out InspectedLinkedTable? ol);
+            bool hasC = cByName.TryGetValue(name, out InspectedLinkedTable? cl);
+            if (!hasO)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraLinkedTable",
+                    $"linkedTable[{cl!.Entry.Name}]",
+                    $"Candidate contains extra linked table '{cl.Entry.Name}'.",
+                    Expected: "(absent)",
+                    Actual: LinkedTableSignature(cl)));
+                continue;
+            }
+            if (!hasC)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingLinkedTable",
+                    $"linkedTable[{ol!.Entry.Name}]",
+                    $"Candidate is missing linked table '{ol.Entry.Name}'.",
+                    Expected: LinkedTableSignature(ol),
+                    Actual: "(absent)"));
+                continue;
+            }
+
+            string linkPath = $"linkedTable[{ol!.Entry.Name}]";
+            if (!string.Equals(ol.Entry.Name, cl!.Entry.Name, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaLinkedTableNameMismatch",
+                    linkPath,
+                    $"Linked table name casing differs: expected '{ol.Entry.Name}', actual '{cl.Entry.Name}'.",
+                    Expected: ol.Entry.Name,
+                    Actual: cl.Entry.Name));
+            }
+
+            string expSig = LinkedTableSignature(ol);
+            string actSig = LinkedTableSignature(cl);
+            if (!string.Equals(expSig, actSig, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaLinkedTableMismatch",
+                    linkPath,
+                    $"Linked table '{ol.Entry.Name}' metadata differs.",
+                    Expected: expSig,
+                    Actual: actSig));
+            }
+
+            ComparePropertyBlobs($"{linkPath}.Properties", ol.Properties, cl.Properties, addFinding);
+        }
+    }
+
+    private static string LinkedTableSignature(InspectedLinkedTable t) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"type={t.Entry.Type};flags=0x{unchecked((uint)t.Entry.Flags):X8};connect={t.Connect ?? "-"};database={t.Database ?? "-"};foreignName={t.ForeignName ?? "-"}");
+
+    private static void CompareCheckConstraints(
+        IReadOnlyList<CheckConstraintCatalogEntry> oracle,
+        IReadOnlyList<CheckConstraintCatalogEntry> candidate,
+        Action<StructuralFinding> addFinding)
+    {
+        var oByName = ToSafeLookup(oracle, c => c.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateCheckConstraint", $"oracle.check[{dup.Name}]", $"Oracle catalog contains duplicate CHECK constraint '{dup.Name}'.")));
+        var cByName = ToSafeLookup(candidate, c => c.Name, StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateCheckConstraint", $"check[{dup.Name}]", $"Candidate catalog contains duplicate CHECK constraint '{dup.Name}'.")));
+
+        foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            bool hasO = oByName.TryGetValue(name, out CheckConstraintCatalogEntry? oc);
+            bool hasC = cByName.TryGetValue(name, out CheckConstraintCatalogEntry? cc);
+            if (!hasO)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaExtraCheckConstraint",
+                    $"check[{cc!.Name}]",
+                    $"Candidate contains extra CHECK constraint '{cc.Name}'.",
+                    Expected: "(absent)",
+                    Actual: CheckConstraintSignature(cc)));
+                continue;
+            }
+            if (!hasC)
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaMissingCheckConstraint",
+                    $"check[{oc!.Name}]",
+                    $"Candidate is missing CHECK constraint '{oc.Name}'.",
+                    Expected: CheckConstraintSignature(oc),
+                    Actual: "(absent)"));
+                continue;
+            }
+
+            string expSig = CheckConstraintSignature(oc!);
+            string actSig = CheckConstraintSignature(cc!);
+            if (!string.Equals(expSig, actSig, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaCheckConstraintMismatch",
+                    $"check[{oc!.Name}]",
+                    $"CHECK constraint '{oc.Name}' differs.",
+                    Expected: expSig,
+                    Actual: actSig));
+            }
+        }
+    }
+
+    private static string CheckConstraintSignature(CheckConstraintCatalogEntry c) =>
+        string.Create(
+            CultureInfo.InvariantCulture,
+            $"name={c.Name};table={c.TableName};expr={c.Expression};flags=0x{unchecked((uint)c.Flags):X8};parent=0x{unchecked((uint)c.ParentId):X8};notAdmitted={NormalizeCheckNotAdmitted(c.NotAdmitted)}");
+
+    private static string NormalizeCheckNotAdmitted(string? notAdmitted)
+    {
+        if (notAdmitted is null)
+        {
+            return "-";
+        }
+        // CheckConstraintCatalog.Read prefixes NotAdmitted with "MSysObjects Type 9 row <page>:<slot>...: <reasons>";
+        // strip the physical RowId prefix so structural comparison stays invariant to physical row placement (II-15 §14).
+        if (notAdmitted.StartsWith("MSysObjects Type 9 row ", StringComparison.Ordinal)
+            && notAdmitted.IndexOf(": ", StringComparison.Ordinal) is int colon and >= 0)
+        {
+            return notAdmitted[(colon + 2)..];
+        }
+        return notAdmitted;
     }
 
     private static string RelationSignature(Relationship r) =>
