@@ -3063,19 +3063,20 @@ public sealed class BoundSelect : IDisposable
                         return Open("NotModelled.DistinctGuid", "DISTINCT over a grouped GUID column");
                     }
                 }
-                else if (c.Program.BareSlot is int ds && ds >= DerivedSlot0 && ds < ComplexSlot0)
+                else
                 {
-                    if (c.FieldType == 12)
+                    if (c.Program.BareField is null
+                        && (c.FieldType == 12 || (c.SourceColumn?.Column is { } memoCol && EffectiveType(memoCol) == NativeTypes.Memo)))
                     {
-                        return Open("NotModelled.DistinctMemo", "SELECT DISTINCT over a Memo column in a derived table");
+                        return Open("NotModelled.DistinctMemo", "SELECT DISTINCT over a Memo column or expression from a derived table, view, or subquery");
                     }
-                    if (c.FieldType is 9 or 11)
+                    if (c.FieldType is 9 or 11 || c.SourceColumn?.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
                     {
-                        return Open("NotModelled.DistinctLongBinary", "DISTINCT over an OLE or Binary field in a derived table");
+                        return Open("NotModelled.DistinctLongBinary", "DISTINCT over an OLE or Binary column or expression");
                     }
-                    if (c.FieldType == 15)
+                    if (c.FieldType == 15 || c.SourceColumn?.Column.TypeCode == NativeTypes.Guid)
                     {
-                        return Open("NotModelled.DistinctGuid", "DISTINCT over a GUID field in a derived table");
+                        return Open("NotModelled.DistinctGuid", "DISTINCT over a GUID column or expression");
                     }
                 }
             }
@@ -6588,6 +6589,19 @@ public sealed class BoundSelect : IDisposable
 
         private SqlFailure? BindCrosstab()
         {
+            if (syntax.Top is not null)
+            {
+                // evidence/r-def-expr-sql/crosstab-syntax-errors (d13571b02d.a1 calls 126, 138):
+                // TOP inside TRANSFORM fails ACE 3318; parser rejects it and BindCrosstab guards direct AST binding too.
+                return SqlFailure.Ace(SqlPhase.Bind, 3318, SqlParser.TopNotAllowedInTransform);
+            }
+            if (syntax.Having is not null)
+            {
+                // evidence/r-def-expr-sql/crosstab-syntax-errors (d13571b02d.a1 call 140) and
+                // evidence/r-sql-13b/pivot-clause-forms (2c2071ebfb.a1 call 105):
+                // HAVING inside TRANSFORM fails ACE 3143; parser rejects it and BindCrosstab guards direct AST binding too.
+                return SqlFailure.Ace(SqlPhase.Bind, 3143, SqlParser.TransformSyntaxError);
+            }
             CrosstabClause xtab = syntax.Crosstab!;
             bound.SetGrouped();
             if (syntax.Items.Any(i => i.Star))
@@ -6684,7 +6698,15 @@ public sealed class BoundSelect : IDisposable
             }
             int? pivotDaoType = pivotProgram.BareField is { } pField
                 ? ColumnFacts.DaoType(pField.Column)
-                : StaticTypeOf(xtab.Pivot.Syntax.Root!, null).FieldType;
+                : pivotProgram.BareSlot is int pds && pds >= DerivedSlot0 && pds < ComplexSlot0
+                    && DecodeDerivedSlot(pds) is (int pSrc, int pCol)
+                    && pSrc < bound.SourceList.Count
+                    && bound.SourceList[pSrc].Subquery is { } pSub
+                    && pCol < pSub.Columns.Count
+                    ? (pSub.Columns[pCol].FieldType
+                        ?? (pSub.Columns[pCol].Union.DaoType > 0 ? (int?)pSub.Columns[pCol].Union.DaoType : null)
+                        ?? (pSub.Columns[pCol].SourceColumn?.Column is { } pSrcCol ? ColumnFacts.DaoType(pSrcCol) : null))
+                    : StaticTypeOf(xtab.Pivot.Syntax.Root!, null).FieldType;
 
             // r-sql-13b/pivot-parameter-positions #142/#144/#155: crosstab queries do not infer undeclared parameters;
             // unresolved names fail 3070 ("does not recognize '<name>' as a valid field name or expression.").

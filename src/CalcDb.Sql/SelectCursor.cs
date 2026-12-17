@@ -5464,7 +5464,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<int> SpilledUnionDistinct(List<int> rows, int width, out SqlFailure? failure)
         {
             failure = null;
-            var comparer = new SqlKeyComparer(Collation);
+            var comparer = new SqlKeyComparer(Collation, BuildResultColumnKeySpecs(width));
             using var distinct = new SpillableHashDistinct(
                 comparer,
                 keyCount: width,
@@ -5756,15 +5756,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             for (int j = 0; j < k; j++)
             {
                 OrderKey ord = plan.Order[j];
-                bool isGuid = ord.IsGuid || ord.Program.BareField?.Column.TypeCode == NativeTypes.Guid;
-                keySpecs[j] = new SqlKeyColumnSpec(ord.Descending, ord.MemoPrefix, isGuid);
+                byte? bareType = ord.Program.BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
+                bool isGuid = ord.IsGuid || bareType == NativeTypes.Guid;
+                bool useIndexedPrefix = ord.MemoPrefix || bareType is NativeTypes.Text or NativeTypes.Memo;
+                keySpecs[j] = new SqlKeyColumnSpec(ord.Descending, ord.MemoPrefix, isGuid, bareType, useIndexedPrefix);
             }
 
-            var comparer = new SqlKeyComparer(Collation, keySpecs);
+            var comparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: Collation is DatabaseCollation);
+            bool compositeActive = comparer.UseCompositeIndexKeys;
+            VarType[] seenTypes = new VarType[k];
             (int ties, TieDisposition disposition, string? tieOpen) = TieRule(rows.Count);
             int sortTieSign = disposition == TieDisposition.StorageOrder ? ties : 1;
 
-            using var sorter = new ExternalMergeSort(
+            ExternalMergeSort sorter = new(
                 comparer,
                 keyCount: k,
                 payloadCount: 4,
@@ -5778,6 +5782,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var payloadRow = new NativeVariant[4];
             NativeVariant[]? firstKeyRow = null;
             bool allEqualToFirst = true;
+            int preFallbackSpilledRuns = 0;
+            int preFallbackMergePasses = 0;
 
             try
             {
@@ -5808,6 +5814,94 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         else
                         {
                             keyRow[j] = Copy(kv);
+                        }
+                    }
+
+                    if (compositeActive && !CompositeSqlKeys.TryCheckUniformRowCompatibility(keyRow, keySpecs, Collation as DatabaseCollation, seenTypes))
+                    {
+                        compositeActive = false;
+                        if (sorter.SpilledRunCount > 0)
+                        {
+                            preFallbackSpilledRuns += sorter.SpilledRunCount;
+                            preFallbackMergePasses += sorter.MergePassCount;
+                            long oldFrameHeadroom = sorter.MaxObservedFrameBytes;
+                            SqlExecutionBudget spillBudget = GetSpillBudget();
+                            var relationalComparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: false);
+                            ExternalMergeSort relationalSorter = new(
+                                relationalComparer,
+                                keyCount: k,
+                                payloadCount: 4,
+                                spillBudget,
+                                executionOptions!.TempStore,
+                                executionOptions,
+                                tieSign: sortTieSign,
+                                cancellation: cancellationToken);
+                            if (!sorter.TryFinish(out SortMergeCursor? oldCursor, out failure))
+                            {
+                                relationalSorter.Dispose();
+                                ClearProbe(keyRow, k);
+                                return null;
+                            }
+                            using (SortMergeCursor oldActive = oldCursor!)
+                            {
+                                while (oldActive.TryNext(out SortSpillRecord rec, out failure))
+                                {
+                                    using (rec)
+                                    {
+                                        if (disposition != TieDisposition.StorageOrder && allEqualToFirst && firstKeyRow is not null)
+                                        {
+                                            if (!relationalComparer.TryAreSqlKeysEqual(firstKeyRow, rec.KeyCells, out bool eqOld, out failure))
+                                            {
+                                                relationalSorter.Dispose();
+                                                ClearProbe(keyRow, k);
+                                                return null;
+                                            }
+                                            if (!eqOld)
+                                            {
+                                                allEqualToFirst = false;
+                                            }
+                                        }
+                                        if (!relationalSorter.TryAdd(rec.KeyCells, rec.PayloadCells, rec.OrderToken, rec.ProvenanceHandle, out failure))
+                                        {
+                                            relationalSorter.Dispose();
+                                            ClearProbe(keyRow, k);
+                                            return null;
+                                        }
+                                        // Release resident buffer back to shared budget if needed so oldActive.TryNext
+                                        // retains headroom to resize its RunCursor frame buffer (Gate 4 M-2).
+                                        if (relationalSorter.ResidentCount > 0 && spillBudget.OrdinaryRemainingBytes < oldFrameHeadroom)
+                                        {
+                                            if (!relationalSorter.TryFlushResidentRun(out failure))
+                                            {
+                                                relationalSorter.Dispose();
+                                                ClearProbe(keyRow, k);
+                                                return null;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (failure is not null)
+                                {
+                                    relationalSorter.Dispose();
+                                    ClearProbe(keyRow, k);
+                                    return null;
+                                }
+                            }
+                            sorter.Dispose();
+                            sorter = relationalSorter;
+                            comparer = relationalComparer;
+                        }
+                        else
+                        {
+                            comparer.UseCompositeIndexKeys = false;
+                            if (disposition != TieDisposition.StorageOrder && allEqualToFirst && firstKeyRow is not null && comparer.SawCompositeOverflow)
+                            {
+                                if (!sorter.TryAreAllResidentKeysEqual(firstKeyRow, out allEqualToFirst, out failure))
+                                {
+                                    ClearProbe(keyRow, k);
+                                    return null;
+                                }
+                            }
                         }
                     }
 
@@ -5877,8 +5971,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     int sortOp = executionOptions.SortOperatorId;
                     sortTracker.MarkOperatorExecuted(sortOp);
                     sortTracker.CountersFor(sortOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
-                    int observedRuns = Math.Max(spilledRunsBeforeFinish, sorter.SpilledRunCount);
-                    if (observedRuns > 0 || sorter.MergePassCount > 0)
+                    int observedRuns = preFallbackSpilledRuns + Math.Max(spilledRunsBeforeFinish, sorter.SpilledRunCount);
+                    int observedMergePasses = preFallbackMergePasses + sorter.MergePassCount;
+                    if (observedRuns > 0 || observedMergePasses > 0)
                     {
                         sortTracker.RecordContinuation(
                             CalcDb.Sql.Specialization.PlanContinuationEventKind.RunSpilled,
@@ -5889,16 +5984,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             acceptedSemanticFrontier: rows.Count,
                             retainedInputReceipt: $"runs={Math.Max(observedRuns, 1)},rows={rows.Count}");
                     }
-                    if (sorter.MergePassCount > 0)
+                    if (observedMergePasses > 0)
                     {
                         sortTracker.RecordContinuation(
                             CalcDb.Sql.Specialization.PlanContinuationEventKind.MergeFanInSelected,
                             sortOp,
                             oldSegmentId: $"sort-spilled-runs:{Math.Max(observedRuns, 1)}",
                             newSegmentId: $"sort-merge-fanin:{executionOptions.MaxMergeFanIn}",
-                            cause: $"selected bounded merge fan-in across {sorter.MergePassCount} pass(es)",
+                            cause: $"selected bounded merge fan-in across {observedMergePasses} pass(es)",
                             acceptedSemanticFrontier: rows.Count,
-                            retainedInputReceipt: $"passes={sorter.MergePassCount},maxFanIn={executionOptions.MaxMergeFanIn}");
+                            retainedInputReceipt: $"passes={observedMergePasses},maxFanIn={executionOptions.MaxMergeFanIn}");
                     }
                 }
 
@@ -6004,6 +6099,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
+                sorter.Dispose();
                 if (firstKeyRow is not null)
                 {
                     ClearProbe(firstKeyRow, k);
@@ -6355,74 +6451,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             DatabaseCollation? collation,
             int maxUnits,
             out byte nativeType,
-            out int maxFieldBytes)
-        {
-            nativeType = 0;
-            maxFieldBytes = 0;
-            switch (common)
-            {
-                case VarType.Empty:
-                    nativeType = NativeTypes.Byte;
-                    maxFieldBytes = 1;
-                    return true;
-                case VarType.Bstr when isGuidCol:
-                    nativeType = NativeTypes.Guid;
-                    maxFieldBytes = IndexKeys.ChunkedFieldBytes(16);
-                    return true;
-                case VarType.Bstr:
-                    if (collation is null)
-                    {
-                        return false;
-                    }
-                    nativeType = NativeTypes.Text;
-                    maxFieldBytes = collation.Sort is { } sortDescriptor
-                        ? new FieldKeyCodec(NativeTypes.Text, sortDescriptor).MaxFieldBytesFor(maxUnits)
-                        : LocaleTextKeys.MaxFieldBytesFor(maxUnits);
-                    return true;
-                case VarType.Bool:
-                    nativeType = NativeTypes.Boolean;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.UI1:
-                    nativeType = NativeTypes.Byte;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.I2:
-                    nativeType = NativeTypes.Integer;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.I4:
-                    nativeType = NativeTypes.Long;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.I8:
-                    nativeType = NativeTypes.BigInt;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.Currency:
-                    nativeType = NativeTypes.Currency;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.R4:
-                    nativeType = NativeTypes.Single;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.R8:
-                    nativeType = NativeTypes.Double;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.Date:
-                    nativeType = NativeTypes.DateTime;
-                    maxFieldBytes = IndexKeys.MaxFieldBytes;
-                    return true;
-                case VarType.Array | VarType.UI1 when bareType is NativeTypes.Binary or NativeTypes.ExtendedDateTime:
-                    nativeType = bareType.Value;
-                    maxFieldBytes = IndexKeys.ChunkedFieldBytes(Math.Max(maxUnits, 1));
-                    return true;
-                default:
-                    return false;
-            }
-        }
+            out int maxFieldBytes) =>
+            CompositeSqlKeys.TryResolveFieldCodec(common, isGuidCol, bareType, collation, maxUnits, out nativeType, out maxFieldBytes);
 
         private static unsafe bool TryWriteCompositeKeyField(
             Span<byte> dest,
@@ -6434,78 +6464,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool ascending,
             ref byte[]? guidBuf,
             ref char[]? textScratch,
-            out int written)
-        {
-            written = 0;
-            SortDescriptor? sortDescriptor = collation?.Sort;
-            FieldKeyCodec codec = nt == NativeTypes.Text
-                ? new FieldKeyCodec(nt, sortDescriptor)
-                : new FieldKeyCodec(nt, null, maxBytes);
-            if (kv.Vt == (ushort)VarType.Null)
-            {
-                if (nt == NativeTypes.Text && sortDescriptor is null)
-                {
-                    return collation is not null
-                        && LocaleTextKeys.TryEncodeField(collation.Order, KeyValue.Null, ascending, dest, out written, ext);
-                }
-                return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.Null, out written, ext);
-            }
-            if (nt == NativeTypes.Text)
-            {
-                // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): avoid Bstrs.Chars(...).ToString() per row.
-                ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
-                if (sortDescriptor is null)
-                {
-                    return collation is not null
-                        && LocaleTextKeys.TryEncode(collation.Order, chars, ascending, dest, out written, ext);
-                }
-                if (textScratch is null || textScratch.Length < chars.Length)
-                {
-                    if (textScratch is not null)
-                    {
-                        ArrayPool<char>.Shared.Return(textScratch);
-                        textScratch = null;
-                    }
-                    textScratch = ArrayPool<char>.Shared.Rent(Math.Max(256, chars.Length));
-                }
-                chars.CopyTo(textScratch);
-                return IndexKeys.TryWriteField(dest, codec, ascending, KeyValue.OfText(textScratch.AsMemory(0, chars.Length)), out written, ext);
-            }
-            KeyValue val;
-            if (nt == NativeTypes.Guid)
-            {
-                ReadOnlySpan<char> chars = Bstrs.Chars(kv.Pointer);
-                if (!Guid.TryParse(chars[6..^1], out Guid g))
-                {
-                    return false;
-                }
-                guidBuf ??= new byte[16];
-                _ = g.TryWriteBytes(guidBuf);
-                val = KeyValue.OfBytes(guidBuf.AsMemory(0, 16));
-            }
-            else if (nt is NativeTypes.Binary or NativeTypes.ExtendedDateTime)
-            {
-                (int lower, int count) = SafeArrays.Shape(kv.Pointer)[0];
-                byte[] bytes = count == 0 ? [] : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(kv.Pointer, lower), count).ToArray();
-                val = KeyValue.OfBytes(bytes);
-            }
-            else
-            {
-                val = nt switch
-                {
-                    NativeTypes.Boolean => new KeyValue(KeyValueKind.Boolean, Boolean: (short)kv.Int64 != 0),
-                    NativeTypes.Byte => new KeyValue(KeyValueKind.Integer, Integer: (byte)kv.Int64),
-                    NativeTypes.Integer => new KeyValue(KeyValueKind.Integer, Integer: (short)kv.Int64),
-                    NativeTypes.Long => new KeyValue(KeyValueKind.Integer, Integer: (int)kv.Int64),
-                    NativeTypes.BigInt => new KeyValue(KeyValueKind.Integer, Integer: kv.Int64),
-                    NativeTypes.Currency => new KeyValue(KeyValueKind.ScaledCurrency, Integer: kv.Int64),
-                    NativeTypes.Single => new KeyValue(KeyValueKind.FloatBits, Bits: (uint)kv.Int64),
-                    NativeTypes.Double or NativeTypes.DateTime => new KeyValue(KeyValueKind.FloatBits, Bits: (ulong)kv.Int64),
-                    _ => KeyValue.Null,
-                };
-            }
-            return IndexKeys.TryWriteField(dest, codec, ascending, val, out written, ext);
-        }
+            out int written) =>
+            CompositeSqlKeys.TryWriteField(dest, kv, nt, ext, maxBytes, collation, ascending, ref guidBuf, ref textScratch, out written);
 
         /// <summary>Record each run of two or more rows with equal ORDER BY keys as a run whose order is not identified.</summary>
         private void Runs(int[] order, int k, string reason)
@@ -6948,13 +6908,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 _runs.RemoveAll(r => r.Start >= rows.Count);
                 return rows;
             }
+            if (count <= 0)
+            {
+                _runs.Clear();
+                return [];
+            }
             if (_spilledAllOrderKeysEqual)
             {
-                if (count <= 0)
-                {
-                    _runs.Clear();
-                    return [];
-                }
                 return rows;
             }
             int k = plan.Order.Count;
@@ -7197,7 +7157,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             failure = null;
             int n = plan.ColumnList.Count;
-            var comparer = new SqlKeyComparer(Collation);
+            var comparer = new SqlKeyComparer(Collation, BuildResultColumnKeySpecs(n));
             using var distinct = new SpillableHashDistinct(
                 comparer,
                 keyCount: n,
@@ -7483,12 +7443,64 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
+        private bool IsGuidResultColumn(int columnIndex)
+        {
+            ResultColumn col = plan.ColumnList[columnIndex];
+            return col.FieldType == 15
+                || col.Union.DaoType == 15
+                || col.SourceColumn?.Column.TypeCode == NativeTypes.Guid
+                || col.Program.BareField?.Column.TypeCode == NativeTypes.Guid;
+        }
+
+        private bool IsGuidGroupKey(int keyIndex)
+        {
+            BoundExpression key = plan.Keys[keyIndex];
+            if (key.BareField?.Column.TypeCode == NativeTypes.Guid)
+            {
+                return true;
+            }
+            if (key.BareSlot is int ds
+                && ds >= BoundSelect.DerivedSlot0
+                && ds < BoundSelect.ComplexSlot0
+                && BoundSelect.DecodeDerivedSlot(ds) is (int src, int col)
+                && src < plan.Sources.Count
+                && plan.Sources[src].Subquery is { } sub
+                && col < sub.Columns.Count)
+            {
+                ResultColumn inner = sub.Columns[col];
+                return inner.FieldType == 15
+                    || inner.Union.DaoType == 15
+                    || inner.SourceColumn?.Column.TypeCode == NativeTypes.Guid
+                    || inner.Program.BareField?.Column.TypeCode == NativeTypes.Guid;
+            }
+            return false;
+        }
+
+        private SqlKeyColumnSpec[] BuildResultColumnKeySpecs(int width)
+        {
+            var specs = new SqlKeyColumnSpec[width];
+            for (int c = 0; c < width; c++)
+            {
+                ResultColumn col = plan.ColumnList[c];
+                byte? bareType = col.Program.BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
+                bool isGuid = IsGuidResultColumn(c);
+                // Resident CompareTuple applies full RelationalOrder.TryCompare (and TryCompareGuid for GUID columns);
+                // UNION Memo columns are already pre-truncated to 255 units by TruncateUnionMemoColumn before Distinct,
+                // and SELECT DISTINCT Memo > 255 already fails ACE 3163 before insertion (Gate 4 m-1).
+                specs[c] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: isGuid, BareNativeType: bareType, UseIndexedPrefix: false);
+            }
+            return specs;
+        }
+
         private int CompareTuple(List<NativeVariant> values, int a, int b, int n, out bool refused)
         {
             refused = false;
             for (int j = 0; j < n; j++)
             {
-                if (!RelationalOrder.TryCompare(values[a + j], values[b + j], Collation, out int c))
+                bool ok = IsGuidResultColumn(j)
+                    ? RelationalOrder.TryCompareGuid(values[a + j], values[b + j], out int c)
+                    : RelationalOrder.TryCompare(values[a + j], values[b + j], Collation, out c);
+                if (!ok)
                 {
                     refused = true;
                     return 0;
@@ -7506,7 +7518,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             refused = false;
             for (int j = 0; j < n; j++)
             {
-                if (!RelationalOrder.TryCompare(a[j], values[b + j], Collation, out int c))
+                bool ok = IsGuidResultColumn(j)
+                    ? RelationalOrder.TryCompareGuid(a[j], values[b + j], out int c)
+                    : RelationalOrder.TryCompare(a[j], values[b + j], Collation, out c);
+                if (!ok)
                 {
                     refused = true;
                     return 0;
@@ -7572,7 +7587,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             for (int k = 0; k < keys; k++)
             {
                 byte? bareType = plan.Keys[k].BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
-                groupGuid[k] = bareType == NativeTypes.Guid;
+                groupGuid[k] = IsGuidGroupKey(k);
                 groupBareType[k] = bareType;
                 groupExtent[k] = (plan.KeyMemoPrefix[k] || bareType is NativeTypes.Text or NativeTypes.Memo)
                     ? TextKeyExtent.IndexedPrefix
@@ -7637,9 +7652,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             {
                                 for (int k = 0; k < keys && cmp == 0; k++)
                                 {
-                                    bool ok = plan.KeyMemoPrefix[k]
-                                        ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, 255, out cmp)
-                                        : RelationalOrder.TryCompare(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, out cmp);
+                                    bool ok = groupGuid[k]
+                                        ? RelationalOrder.TryCompareGuid(probe[k], _slots[(sorted[mid] * _slotWidth) + k], out cmp)
+                                        : plan.KeyMemoPrefix[k]
+                                            ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, 255, out cmp)
+                                            : RelationalOrder.TryCompare(probe[k], _slots[(sorted[mid] * _slotWidth) + k], Collation, out cmp);
                                     if (!ok)
                                     {
                                         ClearProbe(probe, keys);
@@ -7770,13 +7787,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             for (int k = 0; k < keys; k++)
             {
                 byte? bareType = plan.Keys[k].BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
-                bool isGuid = bareType == NativeTypes.Guid;
+                bool isGuid = IsGuidGroupKey(k);
                 bool memoPrefix = plan.KeyMemoPrefix[k];
-                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: memoPrefix, IsGuid: isGuid);
+                bool useIndexedPrefix = memoPrefix || bareType is NativeTypes.Text or NativeTypes.Memo;
+                keySpecs[k] = new SqlKeyColumnSpec(Descending: false, MemoPrefix: memoPrefix, IsGuid: isGuid, BareNativeType: bareType, UseIndexedPrefix: useIndexedPrefix);
             }
 
-            var comparer = new SqlKeyComparer(Collation, keySpecs);
-            using var store = new SpillableAggregateStore(
+            var comparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: Collation is DatabaseCollation);
+            bool compositeActive = comparer.UseCompositeIndexKeys;
+            VarType[] seenTypes = new VarType[keys];
+            SpillableAggregateStore store = new(
                 comparer,
                 keys,
                 aggregates.Count,
@@ -7789,133 +7809,206 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             NativeVariant[] probe = new NativeVariant[keys];
             SqlFailure? unprobedMixedBigInt = null;
+            int preFallbackSpilledRuns = 0;
+            int preFallbackEvictions = 0;
+            int preFallbackReloads = 0;
 
-            foreach (ResultRow root in roots)
+            try
             {
-                Stand(root);
-                for (int k = 0; k < keys; k++)
+                foreach (ResultRow root in roots)
                 {
-                    BoundExpression key = plan.Keys[k];
-                    if (!key.Evaluate(this))
-                    {
-                        ClearProbe(probe, k);
-                        failure = At(key.LastFailure!);
-                        return null;
-                    }
-                    if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
-                    {
-                        ClearProbe(probe, k);
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
-                        return null;
-                    }
-                    probe[k] = Copy(key.Value);
-                }
-
-                if (!store.TryGetOrCreateGroup(probe, out AggregateGroupState? group, out _, out failure))
-                {
-                    ClearProbe(probe, keys);
-                    return null;
-                }
-
-                for (int k = 0; k < keys; k++)
-                {
-                    bool isMemo = plan.KeyMemoPrefix[k]
-                        || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                    if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo, allowAeLigature: IsGeneralCollation()))
-                    {
-                        ClearProbe(probe, keys);
-                        failure = Spelling();
-                        return null;
-                    }
-                }
-                ClearProbe(probe, keys);
-
-                for (int a = 0; a < aggregates.Count; a++)
-                {
-                    AggregateState st = ToAggregateState(group!.Accumulators[a]);
-                    // Transfer ownership of retained Value into local st for Step, then commit back without double-freeing.
-                    group.Accumulators[a].Value = default;
-                    if (!Step(aggregates[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure))
-                    {
-                        SelectValues.Clear(ref st.Value);
-                        return null;
-                    }
-                    if (!store.TryCommitCellStep(group, a, ToAccumulator(st), out failure))
-                    {
-                        SelectValues.Clear(ref st.Value);
-                        return null;
-                    }
-                }
-            }
-
-            if (unprobedMixedBigInt is not null)
-            {
-                failure = unprobedMixedBigInt;
-                return null;
-            }
-
-            var rows = new List<ResultRow>();
-            if (!store.TryDrainInKeyOrder(
-                group =>
-                {
-                    int g = _slots.Count / Math.Max(1, _slotWidth);
-                    for (int i = 0; i < _slotWidth; i++)
-                    {
-                        _slots.Add(default);
-                    }
+                    Stand(root);
                     for (int k = 0; k < keys; k++)
                     {
-                        _slots[(g * _slotWidth) + k] = Copy(group.Keys[k]);
-                    }
-                    for (int a = 0; a < aggregates.Count; a++)
-                    {
-                        AggregateState st = ToAggregateState(group.Accumulators[a]);
-                        group.Accumulators[a].Value = default;
-                        _slots[(g * _slotWidth) + keys + a] = Finish(aggregates[a], ref st, out SqlFailure? finFail);
-                        if (finFail is not null)
+                        BoundExpression key = plan.Keys[k];
+                        if (!key.Evaluate(this))
                         {
-                            SelectValues.Clear(ref st.Value);
-                            return finFail;
+                            ClearProbe(probe, k);
+                            failure = At(key.LastFailure!);
+                            return null;
+                        }
+                        if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                        {
+                            ClearProbe(probe, k);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
+                            return null;
+                        }
+                        probe[k] = Copy(key.Value);
+                    }
+
+                    if (compositeActive && !CompositeSqlKeys.TryCheckUniformRowCompatibility(probe, keySpecs, Collation as DatabaseCollation, seenTypes))
+                    {
+                        compositeActive = false;
+                        if (store.SpilledRunCount == 0)
+                        {
+                            comparer.UseCompositeIndexKeys = false;
+                            if (!store.TryResortResidentAfterComparerFallback(out failure))
+                            {
+                                ClearProbe(probe, keys);
+                                return null;
+                            }
+                        }
+                        else
+                        {
+                            preFallbackSpilledRuns += store.SpilledRunCount;
+                            preFallbackEvictions += store.EvictionCount;
+                            preFallbackReloads += store.ReloadCount;
+                            long oldFrameHeadroom = store.MaxObservedFrameBytes;
+                            SqlExecutionBudget spillBudget = GetSpillBudget();
+                            var relationalComparer = new SqlKeyComparer(Collation, keySpecs, useCompositeIndexKeys: false);
+                            SpillableAggregateStore relationalStore = new(
+                                relationalComparer,
+                                keys,
+                                aggregates.Count,
+                                spillBudget,
+                                executionOptions!.TempStore,
+                                executionOptions,
+                                descriptorVersion: 1,
+                                keyDescriptorId: 1,
+                                cancellation: cancellationToken);
+                            if (!store.TryDrainInKeyOrder(
+                                    g =>
+                                    {
+                                        if (!relationalStore.TryImportGroupState(g, out SqlFailure? impFail))
+                                        {
+                                            return impFail;
+                                        }
+                                        // Evict resident state if needed so StateRunReader.TryAdvance retains headroom
+                                        // on the shared budget during the transfer loop (Gate 4 M-2).
+                                        if (relationalStore.ResidentGroupCount > 0 && spillBudget.OrdinaryRemainingBytes < oldFrameHeadroom)
+                                        {
+                                            if (!relationalStore.EvictAllResident(out SqlFailure? evFail))
+                                            {
+                                                return evFail;
+                                            }
+                                        }
+                                        return null;
+                                    },
+                                    out failure))
+                            {
+                                relationalStore.Dispose();
+                                ClearProbe(probe, keys);
+                                return null;
+                            }
+                            store.Dispose();
+                            store = relationalStore;
+                            comparer = relationalComparer;
                         }
                     }
-                    if (plan.Having is { } having)
+
+                    if (!store.TryGetOrCreateGroup(probe, out AggregateGroupState? group, out _, out failure))
                     {
-                        _group = g;
-                        RowTest t = having.Test(this);
-                        if (t == RowTest.Failed)
+                        ClearProbe(probe, keys);
+                        return null;
+                    }
+
+                    for (int k = 0; k < keys; k++)
+                    {
+                        bool isMemo = plan.KeyMemoPrefix[k]
+                            || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
+                        if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo, allowAeLigature: IsGeneralCollation()))
                         {
-                            return At(having.LastFailure!);
-                        }
-                        if (t == RowTest.NoMatch)
-                        {
+                            ClearProbe(probe, keys);
+                            failure = Spelling();
                             return null;
                         }
                     }
-                    rows.Add(new ResultRow(default, g, rows.Count));
-                    return null;
-                },
-                out failure))
-            {
-                return null;
-            }
-            if (executionOptions?.PlanTracker is { } aggTracker)
-            {
-                int aggOp = executionOptions.HashOperatorId;
-                aggTracker.MarkOperatorExecuted(aggOp);
-                aggTracker.CountersFor(aggOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
-                if (store.SpilledRunCount > 0 || store.EvictionCount > 0)
-                {
-                    aggTracker.RecordContinuation(
-                        CalcDb.Sql.Specialization.PlanContinuationEventKind.RunSpilled,
-                        aggOp,
-                        oldSegmentId: "aggregate-resident",
-                        newSegmentId: $"aggregate-spilled-runs:{store.SpilledRunCount}",
-                        cause: $"aggregate store evicted {store.EvictionCount} batch(es) to temporary runs",
-                        acceptedSemanticFrontier: roots.Count,
-                        retainedInputReceipt: $"runs={store.SpilledRunCount},evictions={store.EvictionCount},reloads={store.ReloadCount}");
+                    ClearProbe(probe, keys);
+
+                    for (int a = 0; a < aggregates.Count; a++)
+                    {
+                        AggregateState st = ToAggregateState(group!.Accumulators[a]);
+                        // Transfer ownership of retained Value into local st for Step, then commit back without double-freeing.
+                        group.Accumulators[a].Value = default;
+                        if (!Step(aggregates[a], ref st, mixedBigIntSumColumns, ref unprobedMixedBigInt, out failure))
+                        {
+                            SelectValues.Clear(ref st.Value);
+                            return null;
+                        }
+                        if (!store.TryCommitCellStep(group, a, ToAccumulator(st), out failure))
+                        {
+                            SelectValues.Clear(ref st.Value);
+                            return null;
+                        }
+                    }
                 }
+
+                if (unprobedMixedBigInt is not null)
+                {
+                    failure = unprobedMixedBigInt;
+                    return null;
+                }
+
+                var rows = new List<ResultRow>();
+                if (!store.TryDrainInKeyOrder(
+                    group =>
+                    {
+                        int g = _slots.Count / Math.Max(1, _slotWidth);
+                        for (int i = 0; i < _slotWidth; i++)
+                        {
+                            _slots.Add(default);
+                        }
+                        for (int k = 0; k < keys; k++)
+                        {
+                            _slots[(g * _slotWidth) + k] = Copy(group.Keys[k]);
+                        }
+                        for (int a = 0; a < aggregates.Count; a++)
+                        {
+                            AggregateState st = ToAggregateState(group.Accumulators[a]);
+                            group.Accumulators[a].Value = default;
+                            _slots[(g * _slotWidth) + keys + a] = Finish(aggregates[a], ref st, out SqlFailure? finFail);
+                            if (finFail is not null)
+                            {
+                                SelectValues.Clear(ref st.Value);
+                                return finFail;
+                            }
+                        }
+                        if (plan.Having is { } having)
+                        {
+                            _group = g;
+                            RowTest t = having.Test(this);
+                            if (t == RowTest.Failed)
+                            {
+                                return At(having.LastFailure!);
+                            }
+                            if (t == RowTest.NoMatch)
+                            {
+                                return null;
+                            }
+                        }
+                        rows.Add(new ResultRow(default, g, rows.Count));
+                        return null;
+                    },
+                    out failure))
+                {
+                    return null;
+                }
+                if (executionOptions?.PlanTracker is { } aggTracker)
+                {
+                    int aggOp = executionOptions.HashOperatorId;
+                    aggTracker.MarkOperatorExecuted(aggOp);
+                    aggTracker.CountersFor(aggOp).RecordPeakOwnerBytes(GetSpillBudget().PeakOrdinaryUsedBytes);
+                    int totalRuns = preFallbackSpilledRuns + store.SpilledRunCount;
+                    int totalEvictions = preFallbackEvictions + store.EvictionCount;
+                    int totalReloads = preFallbackReloads + store.ReloadCount;
+                    if (totalRuns > 0 || totalEvictions > 0)
+                    {
+                        aggTracker.RecordContinuation(
+                            CalcDb.Sql.Specialization.PlanContinuationEventKind.RunSpilled,
+                            aggOp,
+                            oldSegmentId: "aggregate-resident",
+                            newSegmentId: $"aggregate-spilled-runs:{totalRuns}",
+                            cause: $"aggregate store evicted {totalEvictions} batch(es) to temporary runs",
+                            acceptedSemanticFrontier: roots.Count,
+                            retainedInputReceipt: $"runs={totalRuns},evictions={totalEvictions},reloads={totalReloads}");
+                    }
+                }
+                return rows;
             }
-            return rows;
+            finally
+            {
+                store.Dispose();
+            }
         }
 
         private static AggregateState ToAggregateState(in SqlAggregateAccumulator acc) => new()
@@ -8139,7 +8232,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             for (int k = 0; k < keys; k++)
             {
                 byte? bareType = plan.Keys[k].BareField?.Column is { } bc ? BoundSelect.EffectiveType(bc) : null;
-                groupGuid[k] = bareType == NativeTypes.Guid;
+                groupGuid[k] = IsGuidGroupKey(k);
                 groupBareType[k] = bareType;
                 groupExtent[k] = (plan.KeyMemoPrefix[k] || bareType is NativeTypes.Text or NativeTypes.Memo)
                     ? TextKeyExtent.IndexedPrefix
@@ -8218,9 +8311,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             for (int k = 0; k < keys && cmp == 0; k++)
                             {
-                                bool ok = plan.KeyMemoPrefix[k]
-                                    ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], Collation, 255, out cmp)
-                                    : RelationalOrder.TryCompare(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], Collation, out cmp);
+                                bool ok = groupGuid[k]
+                                    ? RelationalOrder.TryCompareGuid(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], out cmp)
+                                    : plan.KeyMemoPrefix[k]
+                                        ? RelationalOrder.TryComparePrefix(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], Collation, 255, out cmp)
+                                        : RelationalOrder.TryCompare(probe[k], _slots[(sortedGroups[mid] * _slotWidth) + k], Collation, out cmp);
                                 if (!ok)
                                 {
                                     ClearProbe(probe, keys);
@@ -8295,7 +8390,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                     else
                     {
-                        if (!FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, ref dynHeadingTextMode, out bucketIndex, out failure))
+                        bool isGuidPivot = xtab.PivotDaoType == 15 || xtab.Pivot.BareField?.Column.TypeCode == NativeTypes.Guid;
+                        if (!FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, ref dynHeadingTextMode, isGuidPivot, out bucketIndex, out failure))
                         {
                             return null;
                         }
@@ -8557,6 +8653,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             in NativeVariant pivotVal,
             List<(NativeVariant Key, string Heading, int BucketIndex)> dynBuckets,
             ref bool headingTextMode,
+            bool isGuidPivot,
             out int bucketIndex,
             out SqlFailure? failure)
         {
@@ -8582,11 +8679,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 while (lo < hi)
                 {
                     int mid = (lo + hi) / 2;
-                    if (!RelationalOrder.TryCompare(probe, dynBuckets[mid].Key, Collation, out int cmp))
+                    bool compared = isGuidPivot
+                        ? RelationalOrder.TryCompareGuid(probe, dynBuckets[mid].Key, out int cmp)
+                        : RelationalOrder.TryCompare(probe, dynBuckets[mid].Key, Collation, out cmp);
+                    if (!compared)
                     {
                         // r-fix-expr-sql/pivot-headings-clean call 61: PIVOT IIf(ID Mod 2 = 0, PN, CStr(PN)) mixes Long (VT_I4)
                         // and BSTR values; promote dynamic pivot keys to heading text and merge/order by heading text.
-                        bool mixedLongAndText = !headingTextMode
+                        bool mixedLongAndText = !isGuidPivot
+                            && !headingTextMode
                             && ((pivotVal.Vt == (ushort)VarType.Bstr && IsDynamicPivotNumericMixVarType(dynBuckets[mid].Key.Vt))
                                 || (dynBuckets[mid].Key.Vt == (ushort)VarType.Bstr && IsDynamicPivotNumericMixVarType(pivotVal.Vt)))
                             && dynBuckets.All(static b => b.Key.Vt is (ushort)VarType.Null or (ushort)VarType.Empty or (ushort)VarType.Bstr || IsDynamicPivotNumericMixVarType(b.Key.Vt));
@@ -8604,7 +8705,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 }
                             }
                             dynBuckets.Sort((a, b) => RelationalOrder.TryCompare(a.Key, b.Key, Collation, out int c) ? c : 0);
-                            return FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, ref headingTextMode, out bucketIndex, out failure);
+                            return FindOrInsertDynamicPivotBucket(pivotVal, dynBuckets, ref headingTextMode, isGuidPivot, out bucketIndex, out failure);
                         }
                         bucketIndex = -1;
                         failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "PIVOT over values the relational order does not rank");
@@ -8884,9 +8985,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     int cmp = 0;
                     for (int k = 0; k < keys && cmp == 0; k++)
                     {
-                        bool ok = plan.KeyMemoPrefix[k]
-                            ? RelationalOrder.TryComparePrefix(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], Collation, 255, out cmp)
-                            : RelationalOrder.TryCompare(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], Collation, out cmp);
+                        bool ok = IsGuidGroupKey(k)
+                            ? RelationalOrder.TryCompareGuid(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], out cmp)
+                            : plan.KeyMemoPrefix[k]
+                                ? RelationalOrder.TryComparePrefix(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], Collation, 255, out cmp)
+                                : RelationalOrder.TryCompare(_slots[(g * _slotWidth) + k], _slots[(sorted[j] * _slotWidth) + k], Collation, out cmp);
                         if (!ok)
                         {
                             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "GROUP BY over values the relational order does not rank");
@@ -9300,7 +9403,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         s.Seen = true;
                         break;
                     }
-                    bool compared = a.FieldType == 15
+                    bool compared = (a.FieldType == 15 || a.SourceColumn?.TypeCode == NativeTypes.Guid)
                         ? RelationalOrder.TryCompareGuid(v, s.Value, out int c)
                         : RelationalOrder.TryCompare(v, s.Value, Collation, out c);
                     if (!compared)

@@ -424,6 +424,8 @@ public sealed class SpillableAggregateStore : IDisposable
 
     public int CompactionCount { get; private set; }
 
+    internal long MaxObservedFrameBytes => _maxObservedFrameBytes;
+
     /// <summary>
     /// Locate or initialize the group for <paramref name="groupKeys"/> in the resident dirty map, reloading from
     /// immutable state runs (selecting greatest accepted <see cref="AggregateGroupState.StateVersion"/>) if evicted.
@@ -654,6 +656,129 @@ public sealed class SpillableAggregateStore : IDisposable
 
     /// <summary>Evict resident dirty groups to an immutable sorted state run without replaying contributions (T-SQL-59).</summary>
     public bool EvictAllResident(out SqlFailure? failure) => EvictResidentBatch(out failure);
+
+    /// <summary>
+    /// Re-sort resident groups in place after a runtime fallback from composite <see cref="IndexKeys"/> comparison to
+    /// per-column <see cref="RelationalOrder"/> comparison (matching resident <c>TryResortGroupsRelational</c>).
+    /// </summary>
+    internal bool TryResortResidentAfterComparerFallback(out SqlFailure? failure)
+    {
+        failure = null;
+        for (int i = 1; i < _residentSorted.Count; i++)
+        {
+            ResidentEntry cur = _residentSorted[i];
+            int j = i - 1;
+            while (j >= 0)
+            {
+                if (!_comparer.TryCompare(cur.State.Keys, _residentSorted[j].State.Keys, out int cmp, out failure))
+                {
+                    _residentSorted[j + 1] = cur;
+                    return false;
+                }
+                if (cmp >= 0)
+                {
+                    break;
+                }
+                _residentSorted[j + 1] = _residentSorted[j];
+                j--;
+            }
+            _residentSorted[j + 1] = cur;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Import an already-accumulated group state into this store without replaying aggregate <c>Step</c> calls
+    /// (used when transitioning from composite to relational ordering after runs have already spilled).
+    /// </summary>
+    internal bool TryImportGroupState(AggregateGroupState sourceGroup, out SqlFailure? failure)
+    {
+        failure = null;
+        if (_disposed)
+        {
+            failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.AggregateStoreDisposed", "aggregate store has been disposed");
+            return false;
+        }
+        if (TryFindResidentIndex(sourceGroup.Keys, out _, out int insertPos, out failure))
+        {
+            failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.DuplicateImportGroup", "duplicate group key during aggregate store fallback transfer");
+            return false;
+        }
+        if (failure is not null)
+        {
+            return false;
+        }
+
+        var clonedKeys = new NativeVariant[_keyCount];
+        for (int k = 0; k < _keyCount; k++)
+        {
+            clonedKeys[k] = SelectValues.Copy(sourceGroup.Keys[k]);
+        }
+        var clonedAccs = new SqlAggregateAccumulator[_aggCount];
+        for (int a = 0; a < _aggCount; a++)
+        {
+            clonedAccs[a] = sourceGroup.Accumulators[a].Clone();
+        }
+        var imported = new AggregateGroupState(
+            clonedKeys,
+            clonedAccs,
+            sourceGroup.StateVersion,
+            sourceGroup.DescriptorVersion,
+            sourceGroup.CompletedCellCount,
+            sourceGroup.OrderToken);
+        if (imported.StateVersion >= _nextStateVersion)
+        {
+            _nextStateVersion = imported.StateVersion + 1;
+        }
+        if (imported.OrderToken >= _nextGroupOrdinal)
+        {
+            _nextGroupOrdinal = imported.OrderToken + 1;
+        }
+
+        long needBytes = EstimateGroupBytes(imported);
+        long requiredHeadroom = checked(needBytes + (2 * RunDirectoryEntryBytes));
+        bool needEvict = _residentSorted.Count > 0 && _budget.OrdinaryRemainingBytes < requiredHeadroom;
+        BudgetLease lease = default;
+        if (needEvict || !_budget.TryReserve(BudgetAccount.OperatorState, needBytes, out lease))
+        {
+            if (_residentSorted.Count > 0)
+            {
+                if (!EvictResidentBatch(out failure))
+                {
+                    imported.Dispose();
+                    return false;
+                }
+                if (!_budget.TryReserve(BudgetAccount.OperatorState, needBytes, out lease))
+                {
+                    imported.Dispose();
+                    failure = SqlFailure.ResourceExceeded(
+                        SqlPhase.Open,
+                        "Resource.AggregateBudgetExceeded",
+                        $"aggregate group state ({needBytes} bytes) exceeds ordinary execution budget");
+                    return false;
+                }
+                _ = TryFindResidentIndex(imported.Keys, out _, out insertPos, out failure);
+                if (failure is not null)
+                {
+                    _budget.Release(ref lease);
+                    imported.Dispose();
+                    return false;
+                }
+            }
+            else
+            {
+                imported.Dispose();
+                failure = SqlFailure.ResourceExceeded(
+                    SqlPhase.Open,
+                    "Resource.AggregateBudgetExceeded",
+                    $"aggregate group state ({needBytes} bytes) exceeds ordinary execution budget");
+                return false;
+            }
+        }
+
+        _residentSorted.Insert(insertPos, new ResidentEntry { State = imported, Lease = lease });
+        return true;
+    }
 
     private bool EvictResidentBatch(out SqlFailure? failure, AggregateGroupState? pinnedGroup = null)
     {
