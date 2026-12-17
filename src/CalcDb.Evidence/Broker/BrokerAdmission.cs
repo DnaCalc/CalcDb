@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace CalcDb.Evidence;
@@ -106,12 +107,17 @@ public static partial class BrokerAdmission
     /// <summary>The first denied function a text argument of the program calls, or null.</summary>
     public static string? DeniedFunction(Question question)
     {
-        foreach (string text in Texts(question.Program))
+        IEnumerable<string> allTexts = Texts(question.Program);
+        if (question.Participants is { Count: > 0 } participants)
+        {
+            allTexts = allTexts.Concat(participants.SelectMany(p => Texts(p.Program)));
+        }
+        foreach (string text in allTexts)
         {
             Match m = DeniedCall().Match(text);
             if (m.Success)
             {
-                return DeniedFunctions.First(f => string.Equals(f, m.Groups[1].Value, StringComparison.OrdinalIgnoreCase));
+                return DeniedFunctions.First(f => string.Equals(f, m.Groups["fn"].Value, StringComparison.OrdinalIgnoreCase));
             }
         }
         return null;
@@ -140,10 +146,31 @@ public static partial class BrokerAdmission
     private static IEnumerable<string> Texts(Arg arg) => arg switch
     {
         BstrArg bstr => [bstr.Text],
+        BstrBytesArg bstrBytes => DecodeBstrBytes(bstrBytes.Hex),
         ByRefArg byRef => Texts(byRef.Inner),
         _ => [],
     };
 
-    [GeneratedRegex(@"\b(Shell|CreateObject|GetObject|SendKeys|SaveSetting|DeleteSetting|Kill|FileCopy|MkDir|RmDir|ChDir|ChDrive|DDEInitiate|DDEExecute|DDEPoke|DDESend|DDERequest|DDE)\s*\(", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static IEnumerable<string> DecodeBstrBytes(string hex)
+    {
+        if (hex.Length < 2 || (hex.Length & 1) != 0)
+        {
+            return [];
+        }
+        try
+        {
+            byte[] bytes = Convert.FromHexString(hex);
+            // BSTR payloads are UTF-16LE code units; ignore any odd trailing byte.
+            return [Encoding.Unicode.GetString(bytes, 0, bytes.Length & ~1)];
+        }
+        catch (FormatException)
+        {
+            return [];
+        }
+    }
+
+    [GeneratedRegex(
+        @"(?:\[\s*(?<fn>Shell|CreateObject|GetObject|SendKeys|SaveSetting|DeleteSetting|Kill|FileCopy|MkDir|RmDir|ChDir|ChDrive|DDEInitiate|DDEExecute|DDEPoke|DDESend|DDERequest|DDE)\$?\s*\]|`\s*(?<fn>Shell|CreateObject|GetObject|SendKeys|SaveSetting|DeleteSetting|Kill|FileCopy|MkDir|RmDir|ChDir|ChDrive|DDEInitiate|DDEExecute|DDEPoke|DDESend|DDERequest|DDE)\$?\s*`|\b(?<fn>Shell|CreateObject|GetObject|SendKeys|SaveSetting|DeleteSetting|Kill|FileCopy|MkDir|RmDir|ChDir|ChDrive|DDEInitiate|DDEExecute|DDEPoke|DDESend|DDERequest|DDE)\$?)\s*(?:\$\s*)?\(",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DeniedCall();
 }

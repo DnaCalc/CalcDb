@@ -488,18 +488,27 @@ public sealed class StorageEffectModel
         bool fail = FailNextFlush;
         FailNextFlush = false;
 
+        EmitOperationSubmissionTrace(requestId, resourceId: 0, "ModelFlush", $"extent:{Extent}");
+
         if (fail)
         {
             _submitted.Add(new SubmittedStorageRequest(requestId, 1, StorageRequestKind.Flush, 0, 0, null, null, null, 0, null, FlushFailureError));
+            EmitCompletionTrace(requestId, offset: 0, completedCleanly: false, reportedCount: null, provenPrefix: 0, possibleEffect: null, "ModelFlushFailed", $"err:{FlushFailureError}");
             return new ModelOperationResult(false, FlushFailureError, "ModelFlush");
         }
 
         List<ModelByteRange> flushedRanges = [];
         foreach (PendingCachedEffect effect in _pendingCached)
         {
-            EnsureStableLength(effect.Offset + effect.Length);
-            effect.Bytes.CopyTo(_stableBytes.AsSpan(checked((int)effect.Offset), effect.Bytes.Length));
-            flushedRanges.Add(new ModelByteRange(effect.Offset, effect.Offset + effect.Length));
+            if (effect.Offset >= Extent || effect.Length == 0)
+            {
+                continue;
+            }
+            ulong clampedLen = Math.Min(effect.Length, Extent - effect.Offset);
+            int copyLen = checked((int)clampedLen);
+            EnsureStableLength(effect.Offset + clampedLen);
+            effect.Bytes.AsSpan(0, copyLen).CopyTo(_stableBytes.AsSpan(checked((int)effect.Offset), copyLen));
+            flushedRanges.Add(new ModelByteRange(effect.Offset, effect.Offset + clampedLen));
         }
         _pendingCached.Clear();
         EnsureStableLength(Extent);
@@ -511,23 +520,62 @@ public sealed class StorageEffectModel
 
         RecordModelPersistence("ModelFlushToStable", flushedRanges);
         _submitted.Add(new SubmittedStorageRequest(requestId, 1, StorageRequestKind.Flush, 0, 0, null, null, null, 0, null, null));
+        EmitCompletionTrace(requestId, offset: 0, completedCleanly: true, reportedCount: null, provenPrefix: Extent, possibleEffect: null, "ModelFlush", $"extent:{Extent}");
         return new ModelOperationResult(true, null, "ModelFlush");
     }
 
     public ModelOperationResult SetExtent(ulong newExtent)
     {
         ulong requestId = _nextRequestId++;
+        ulong oldExtent = Extent;
         bool fail = FailNextExtent;
         FailNextExtent = false;
 
+        EmitOperationSubmissionTrace(requestId, resourceId: newExtent, "ModelSetExtent", $"from:{oldExtent}->to:{newExtent}");
+
         if (fail)
         {
-            ulong minExt = Math.Min(Extent, newExtent);
-            ulong maxExt = Math.Max(Extent, newExtent);
+            ulong minExt = Math.Min(oldExtent, newExtent);
+            ulong maxExt = Math.Max(oldExtent, newExtent);
             var range = new ModelByteRange(minExt, maxExt);
             _uncertainRanges.Add(range);
             _submitted.Add(new SubmittedStorageRequest(requestId, 1, StorageRequestKind.SetExtent, minExt, maxExt - minExt, null, null, null, 0, range, ExtentFailureError));
+            EmitCompletionTrace(requestId, offset: newExtent, completedCleanly: false, reportedCount: null, provenPrefix: 0, possibleEffect: range, "ModelSetExtentFailed", $"err:{ExtentFailureError}");
             return new ModelOperationResult(false, ExtentFailureError, "ModelSetExtent");
+        }
+
+        if (newExtent < oldExtent)
+        {
+            // Drop or clamp buffered writes past the new extent so a later extend + Flush or SimulatePowerLoss
+            // can never resurrect truncated bytes and flushedRanges never claims bytes beyond Extent.
+            for (int i = _pendingCached.Count - 1; i >= 0; i--)
+            {
+                PendingCachedEffect effect = _pendingCached[i];
+                if (effect.Offset >= newExtent)
+                {
+                    _pendingCached.RemoveAt(i);
+                }
+                else if (effect.Offset + effect.Length > newExtent)
+                {
+                    ulong clampedLen = newExtent - effect.Offset;
+                    _pendingCached[i] = new PendingCachedEffect(
+                        effect.RequestId,
+                        effect.Offset,
+                        clampedLen,
+                        effect.Bytes[..checked((int)clampedLen)]);
+                }
+            }
+        }
+        else if (newExtent > oldExtent && oldExtent < (ulong)_stableBytes.Length)
+        {
+            // Extending after an unflushed shrink zero-fills [oldExtent, overlapEnd) in volatile cache;
+            // stage the zero-fill so a subsequent Flush overwrites any stale bytes in _stableBytes.
+            ulong overlapEnd = Math.Min(newExtent, (ulong)_stableBytes.Length);
+            ulong zeroLen = overlapEnd - oldExtent;
+            if (zeroLen > 0)
+            {
+                _pendingCached.Add(new PendingCachedEffect(requestId, oldExtent, zeroLen, new byte[checked((int)zeroLen)]));
+            }
         }
 
         Extent = newExtent;
@@ -536,6 +584,7 @@ public sealed class StorageEffectModel
             Array.Resize(ref _visibleBytes, checked((int)newExtent));
         }
         _submitted.Add(new SubmittedStorageRequest(requestId, 1, StorageRequestKind.SetExtent, 0, newExtent, null, null, null, 0, null, null));
+        EmitCompletionTrace(requestId, offset: newExtent, completedCleanly: true, reportedCount: newExtent, provenPrefix: newExtent, possibleEffect: null, "ModelSetExtent", $"from:{oldExtent}->to:{newExtent}");
         return new ModelOperationResult(true, null, "ModelSetExtent");
     }
 
@@ -662,5 +711,25 @@ public sealed class StorageEffectModel
         {
             Array.Resize(ref _stableBytes, checked((int)length));
         }
+    }
+
+    private void EmitOperationSubmissionTrace(ulong requestId, ulong resourceId, string kindLabel, string argumentDigest)
+    {
+        if (TraceBuffer is null)
+        {
+            return;
+        }
+        byte[] payload = EffectTraceCodec.EncodeDecisionWitnessPayload(new DecisionWitnessPayload(kindLabel, argumentDigest));
+        TraceBuffer.TryWrite(
+            EffectTraceEventKind.Submit,
+            EffectTraceOptions.None,
+            requestId,
+            1,
+            resourceId,
+            1,
+            0,
+            ++_virtualTick,
+            EffectPayloadKind.DecisionWitness,
+            payload);
     }
 }

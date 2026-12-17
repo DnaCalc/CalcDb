@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 
@@ -134,7 +135,7 @@ public sealed partial class OracleBroker : IDisposable
     private readonly Dictionary<(string Key, string BaseEnv), string> _cache = [];
     private readonly Dictionary<string, CurrentEnvironment> _currentEnv = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _captures = new(StringComparer.Ordinal);
-    private readonly Lock _uploads = new();
+    private readonly ConcurrentDictionary<string, Lock> _uploadLocks = new(StringComparer.Ordinal);
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
     private bool _stopping;
     private bool _stopped;
@@ -281,15 +282,33 @@ public sealed partial class OracleBroker : IDisposable
                 {
                     return Error("conflict", conflict, body);
                 }
-                Resume(record, questions, sink, deliver);
+                try
+                {
+                    Resume(record, questions, sink, deliver);
+                }
+                catch (JobConflictException ex)
+                {
+                    return Error("conflict", ex.Message, body);
+                }
             }
             else
             {
-                if (LastSeq(dir) is { } last && body.Seq > last)
+                if (LastSeq(dir) is { } last)
                 {
                     return Error("refused", $"request {body.Id} was closed by seq {last} (last)", body);
                 }
-                Admit(body, questions, keys, sink, recordPath, deliver);
+                if (body.Last && HighestAdmittedSeq(dir) is { } highest && body.Seq < highest)
+                {
+                    return Error("refused", $"request {body.Id} cannot close at seq {body.Seq} because seq {highest} was already admitted", body);
+                }
+                try
+                {
+                    Admit(body, questions, keys, sink, recordPath, deliver);
+                }
+                catch (JobConflictException ex)
+                {
+                    return Error("conflict", ex.Message, body);
+                }
             }
             Monitor.PulseAll(_gate);
         }
@@ -309,30 +328,63 @@ public sealed partial class OracleBroker : IDisposable
         return null;
     }
 
-    private int? LastSeq(string dir)
+    private static int? LastSeq(string dir)
     {
         string marker = Path.Combine(dir, "last");
-        return File.Exists(marker) ? int.Parse(File.ReadAllText(marker).Trim(), System.Globalization.CultureInfo.InvariantCulture) : null;
+        if (File.Exists(marker))
+        {
+            string raw = File.ReadAllText(marker).Trim();
+            if (int.TryParse(raw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed) && parsed >= 1)
+            {
+                return parsed;
+            }
+            return ScanLastFromRecords(dir);
+        }
+        return null;
     }
 
-    /// <summary>A new request: route and cache-check every question, persist the record, then queue what must run.</summary>
+    /// <summary>A new request: route and cache-check every question, validate/admit jobs, persist the record atomically, then queue what must run.</summary>
     private void Admit(ClientSubmitBody body, List<(Question Question, string Environment)> questions, string[] keys, IAnswerSink sink, string recordPath, List<Action> deliver)
     {
-        var items = new List<BrokerRequestItem>();
-        var admissions = new List<Admission>();
+        var items = new List<BrokerRequestItem>(questions.Count);
+        var admissions = new List<Admission>(questions.Count);
+        var cachedAnswers = new (BrokerAnswer Answer, EnvironmentEntry? Env)?[questions.Count];
         for (int i = 0; i < questions.Count; i++)
         {
             (Question q, string environment) = questions[i];
             Admission admission = BrokerAdmission.Admit(q, environment, body.Purpose, _options.QualifiedCards);
             admissions.Add(admission);
             string? cached = null;
+            CaptureManifest? cachedManifest = null;
             if (!body.NoCache && admission.Route != BrokerRoute.Refused && _currentEnv.TryGetValue(Kind(admission.Route), out CurrentEnvironment? env)
-                && _cache.TryGetValue((keys[i], env.BaseId), out string? attempt) && _store.GetManifest(attempt) is { IsComplete: true }
+                && _cache.TryGetValue((keys[i], env.BaseId), out string? attempt) && _store.GetManifest(attempt) is { IsComplete: true } manifest
                 && ReadCapture(attempt) is { } cachedCapture && env.Admits(EnvironmentEntry.Of(cachedCapture)))
             {
                 cached = attempt;
+                cachedManifest = manifest;
             }
-            items.Add(new BrokerRequestItem(i, keys[i], q.Probe, environment, $"{body.Id}.s{body.Seq}.q{i}", admission.RouteName, admission.Reason, admission.Experiment) { CachedAttempt = cached });
+            var item = new BrokerRequestItem(i, keys[i], q.Probe, environment, $"{body.Id}.s{body.Seq}.q{i}", admission.RouteName, admission.Reason, admission.Experiment) { CachedAttempt = cached };
+            items.Add(item);
+            if (cachedManifest is not null)
+            {
+                (BrokerAnswer answer, EnvironmentEntry? envEntry, _) = Settled(item, cachedManifest, batch: null, ms: null, fromCache: true);
+                cachedAnswers[i] = (answer, envEntry);
+            }
+        }
+        // Pre-validate every non-cached, non-refused token before creating any job files, request records, or in-memory state.
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i].CachedAttempt is null && admissions[i].Route != BrokerRoute.Refused)
+            {
+                _store.CheckConflict(items[i].Token, keys[i], items[i].Environment);
+            }
+        }
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (items[i].CachedAttempt is null && admissions[i].Route != BrokerRoute.Refused)
+            {
+                _store.SubmitOrQuery(items[i].Token, questions[i].Question, items[i].Environment);
+            }
         }
         var record = new BrokerRequestRecord
         {
@@ -346,25 +398,38 @@ public sealed partial class OracleBroker : IDisposable
             AcceptedUtc = DateTimeOffset.UtcNow,
             Items = items,
         };
-        Directory.CreateDirectory(Path.GetDirectoryName(recordPath)!);
+        string dir = Path.GetDirectoryName(recordPath)!;
+        Directory.CreateDirectory(dir);
         if (!EvidenceJson.TryCreateNew(recordPath, record))
         {
             throw new IOException($"request record {recordPath} appeared while it was admitted");
         }
         if (body.Last)
         {
-            File.WriteAllText(Path.Combine(Path.GetDirectoryName(recordPath)!, "last"), body.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            try
+            {
+                EvidenceJson.WriteAtomicText(Path.Combine(dir, "last"), body.Seq.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            catch
+            {
+                try
+                {
+                    File.Delete(recordPath);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+                throw;
+            }
         }
         var state = new RequestState(record, sink);
         _requests[$"{body.Id}/{body.Seq}"] = state;
         for (int i = 0; i < items.Count; i++)
         {
             BrokerRequestItem item = items[i];
-            if (item.CachedAttempt is { } attempt)
+            if (cachedAnswers[i] is { } settled)
             {
-                CaptureManifest m = _store.GetManifest(attempt)!;
-                (BrokerAnswer answer, EnvironmentEntry? env, _) = Settled(item, m, batch: null, ms: null, fromCache: true);
-                deliver.Add(() => Produce(state, item.Index, answer, env));
+                deliver.Add(() => Produce(state, item.Index, settled.Answer, settled.Env));
                 continue;
             }
             if (admissions[i].Route == BrokerRoute.Refused)
@@ -374,7 +439,6 @@ public sealed partial class OracleBroker : IDisposable
                 deliver.Add(() => Produce(state, item.Index, refused, null));
                 continue;
             }
-            _store.SubmitOrQuery(item.Token, questions[i].Question, item.Environment);
             Enqueue(state, item, questions[i].Question);
         }
     }
@@ -391,26 +455,32 @@ public sealed partial class OracleBroker : IDisposable
                 EnvironmentEntry? env = a.AttemptId is { } id && ReadCapture(id) is { } c ? EnvironmentEntry.Of(c) : null;
                 BrokerAnswer again = a with { FromCache = true };
                 deliver.Add(() => sink.Answer(again, env));
-                _answered++;
-                _fromCache++;
             }
             deliver.Add(() => sink.Done(new DoneBody(record.Id, record.Seq, answers.Count)));
             return;
         }
-        var state = new RequestState(record, sink);
-        _requests[$"{record.Id}/{record.Seq}"] = state;
+        // Pre-validate every non-cached, non-refused token before mutating JobStore or registering RequestState.
+        foreach (BrokerRequestItem item in record.Items)
+        {
+            if ((item.CachedAttempt is { } cached && _store.GetManifest(cached) is not null) || item.Route == "refused")
+            {
+                continue;
+            }
+            _store.CheckConflict(item.Token, item.QuestionKey, item.Environment);
+        }
+        var plan = new List<(BrokerRequestItem Item, BrokerAnswer? ImmediateAnswer, EnvironmentEntry? ImmediateEnv, Question? ToEnqueue)>(record.Items.Count);
         foreach (BrokerRequestItem item in record.Items)
         {
             if (item.CachedAttempt is { } cached && _store.GetManifest(cached) is { } cm)
             {
                 (BrokerAnswer a, EnvironmentEntry? env, _) = Settled(item, cm, null, null, fromCache: true);
-                deliver.Add(() => Produce(state, item.Index, a, env));
+                plan.Add((item, a, env, null));
                 continue;
             }
             if (item.Route == "refused")
             {
                 BrokerAnswer refused = Unsettled(item, "refused", item.RouteReason);
-                deliver.Add(() => Produce(state, item.Index, refused, null));
+                plan.Add((item, refused, null, null));
                 continue;
             }
             (JobRecord job, _) = _store.SubmitOrQuery(item.Token, questions[item.Index].Question, item.Environment);
@@ -418,18 +488,31 @@ public sealed partial class OracleBroker : IDisposable
             if (sealedManifest is not null)
             {
                 (BrokerAnswer a, EnvironmentEntry? env, _) = Settled(item, sealedManifest, null, null, fromCache: true);
-                deliver.Add(() => Produce(state, item.Index, a, env));
+                plan.Add((item, a, env, null));
             }
             else if (job.Attempts.Count > 0)
             {
                 // Prepared or running under an earlier broker that is gone: it may have run. Never replayed (OR-JOB).
                 BrokerAnswer uncertain = Unsettled(item, "uncertain", $"attempt {job.Attempts[^1]} was left {job.State} by an earlier broker; seal it with calcdb-oracle seal --token {item.Token}; it is never run again");
-                deliver.Add(() => Produce(state, item.Index, uncertain, null));
+                plan.Add((item, uncertain, null, null));
             }
             else
             {
                 // Admitted, never prepared: nothing ran, so it runs now.
-                Enqueue(state, item, questions[item.Index].Question);
+                plan.Add((item, null, null, questions[item.Index].Question));
+            }
+        }
+        var state = new RequestState(record, sink);
+        _requests[$"{record.Id}/{record.Seq}"] = state;
+        foreach ((BrokerRequestItem item, BrokerAnswer? immediateAnswer, EnvironmentEntry? immediateEnv, Question? toEnqueue) in plan)
+        {
+            if (immediateAnswer is not null)
+            {
+                deliver.Add(() => Produce(state, item.Index, immediateAnswer, immediateEnv));
+            }
+            else
+            {
+                Enqueue(state, item, toEnqueue!);
             }
         }
     }
@@ -710,7 +793,9 @@ public sealed partial class OracleBroker : IDisposable
         {
             throw new OracleProtocolException("put needs a lower-case SHA-256 and non-negative offset and total");
         }
-        lock (_uploads)
+        byte[] data = Convert.FromBase64String(put.Data);
+        Lock uploadLock = _uploadLocks.GetOrAdd(put.Sha256, static _ => new Lock());
+        lock (uploadLock)
         {
             if (_store.FindContent(put.Sha256) is not null)
             {
@@ -718,12 +803,23 @@ public sealed partial class OracleBroker : IDisposable
             }
             string part = Path.Combine(_uploadsDir, put.Sha256 + ".part");
             long have = File.Exists(part) ? new FileInfo(part).Length : 0;
+            if (put.Offset == 0 && have > 0)
+            {
+                // A fresh upload starting at offset 0 resets a stale/corrupt .part (oversized/full or prefix-mismatched),
+                // while still allowing legitimate chunked resume when the existing prefix matches and is strictly shorter than Total.
+                bool stalePart = have >= put.Total
+                    || (data.Length > 0 && !PartPrefixMatches(part, data, (int)Math.Min(have, data.Length)));
+                if (stalePart)
+                {
+                    File.Delete(part);
+                    have = 0;
+                }
+            }
             if (put.Offset != have)
             {
                 // Resume from what is held; nothing is written out of order.
                 return new PutAck(put.Sha256, have, Complete: false);
             }
-            byte[] data = Convert.FromBase64String(put.Data);
             if (have + data.Length > put.Total)
             {
                 File.Delete(part);
@@ -851,91 +947,122 @@ public sealed partial class OracleBroker : IDisposable
 
     private void SlotLoop(Slot slot)
     {
-        while (true)
+        bool faulted = false;
+        try
         {
-            List<WorkItem>? batch = null;
-            bool start = false, ping = false;
-            lock (_gate)
+            while (true)
             {
-                if (_stopping)
-                {
-                    break;
-                }
-                DateTime now = DateTime.UtcNow;
-                if (!slot.Up)
-                {
-                    if (slot.RetryAt is { } at && now < at)
-                    {
-                        slot.State = "cooling";
-                        Monitor.Wait(_gate, at - now);
-                        continue;
-                    }
-                    while (slot.Starts.Count > 0 && now - slot.Starts.Peek() > _options.RestartWindow)
-                    {
-                        slot.Starts.Dequeue();
-                    }
-                    bool counted = slot.Run.WorkersStarted > 0;
-                    bool otherUp = _slots.Any(o => o != slot && o.Up);
-                    if (counted && slot.Starts.Count >= _options.RestartCap && otherUp)
-                    {
-                        if (slot.State != "capped")
-                        {
-                            slot.Reason = $"{slot.Starts.Count} restarts in {_options.RestartWindow.TotalMinutes:F0} min; {slot.Reason}";
-                        }
-                        slot.State = "capped";
-                        TimeSpan free = slot.Starts.Peek() + _options.RestartWindow - now;
-                        Monitor.Wait(_gate, free < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : free);
-                        continue;
-                    }
-                    slot.State = "starting";
-                    if (counted)
-                    {
-                        slot.Starts.Enqueue(now);
-                    }
-                    start = true;
-                }
-                else if ((batch = _pooled.Take(Share())) is not null)
-                {
-                    slot.State = "busy";
-                }
-                else if (now - slot.LastHealth >= _options.HealthInterval)
-                {
-                    ping = true;
-                }
-                else
-                {
-                    slot.State = "idle";
-                    Monitor.Wait(_gate, _options.HealthInterval - (now - slot.LastHealth));
-                    continue;
-                }
-            }
-            if (start)
-            {
-                StartWorker(slot);
-            }
-            else if (ping)
-            {
-                bool alive = slot.Run.Ping(TimeSpan.FromSeconds(10));
+                List<WorkItem>? batch = null;
+                bool start = false, ping = false;
                 lock (_gate)
                 {
-                    slot.LastHealth = DateTime.UtcNow;
-                    if (!alive)
+                    if (_stopping)
                     {
-                        MarkDown(slot, "health check: the idle worker did not answer ping");
+                        break;
+                    }
+                    DateTime now = DateTime.UtcNow;
+                    if (!slot.Up)
+                    {
+                        if (slot.RetryAt is { } at && now < at)
+                        {
+                            slot.State = "cooling";
+                            Monitor.Wait(_gate, at - now);
+                            continue;
+                        }
+                        while (slot.Starts.Count > 0 && now - slot.Starts.Peek() > _options.RestartWindow)
+                        {
+                            slot.Starts.Dequeue();
+                        }
+                        bool counted = slot.Run.WorkersStarted > 0;
+                        bool otherUp = _slots.Any(o => o != slot && o.Up);
+                        if (counted && slot.Starts.Count >= _options.RestartCap && otherUp)
+                        {
+                            if (slot.State != "capped")
+                            {
+                                slot.Reason = $"{slot.Starts.Count} restarts in {_options.RestartWindow.TotalMinutes:F0} min; {slot.Reason}";
+                            }
+                            slot.State = "capped";
+                            TimeSpan free = slot.Starts.Peek() + _options.RestartWindow - now;
+                            Monitor.Wait(_gate, free < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : free);
+                            continue;
+                        }
+                        slot.State = "starting";
+                        if (counted)
+                        {
+                            slot.Starts.Enqueue(now);
+                        }
+                        start = true;
+                    }
+                    else if ((batch = _pooled.Take(Share())) is not null)
+                    {
+                        slot.State = "busy";
+                    }
+                    else if (now - slot.LastHealth >= _options.HealthInterval)
+                    {
+                        ping = true;
+                    }
+                    else
+                    {
+                        slot.State = "idle";
+                        Monitor.Wait(_gate, _options.HealthInterval - (now - slot.LastHealth));
+                        continue;
                     }
                 }
-            }
-            else if (batch is not null)
-            {
-                RunBatch(slot, batch);
+                if (start)
+                {
+                    StartWorker(slot);
+                }
+                else if (ping)
+                {
+                    bool alive = slot.Run.Ping(TimeSpan.FromSeconds(10));
+                    lock (_gate)
+                    {
+                        slot.LastHealth = DateTime.UtcNow;
+                        if (!alive)
+                        {
+                            MarkDown(slot, "health check: the idle worker did not answer ping");
+                        }
+                    }
+                }
+                else if (batch is not null)
+                {
+                    RunBatch(slot, batch);
+                }
             }
         }
-        slot.Run.Retire();
-        lock (_gate)
+        catch (Exception ex)
         {
-            slot.Up = false;
-            slot.State = "stopped";
-            slot.ProcessId = null;
+            faulted = true;
+            string reason = "worker thread faulted: " + ex.Message;
+            lock (_gate)
+            {
+                slot.Up = false;
+                slot.State = "faulted";
+                slot.Reason = reason.Length > 300 ? reason[..300] + "…" : reason;
+                slot.ProcessId = null;
+                Monitor.PulseAll(_gate);
+            }
+            _options.Log?.Invoke($"{slot.Name} faulted: {ex.Message}");
+        }
+        finally
+        {
+            try
+            {
+                slot.Run.Retire();
+            }
+            catch (Exception)
+            {
+            }
+            lock (_gate)
+            {
+                slot.Up = false;
+                if (!faulted)
+                {
+                    slot.State = "stopped";
+                }
+                slot.ProcessId = null;
+                Monitor.PulseAll(_gate);
+            }
         }
     }
 
@@ -988,7 +1115,7 @@ public sealed partial class OracleBroker : IDisposable
             {
                 result = slot.Run.AskOne(work.Item.Token);
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or EvidenceFormatException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Fail(work, "not-run", "the question could not be prepared: " + ex.Message, Millis(began));
             }
@@ -1018,7 +1145,17 @@ public sealed partial class OracleBroker : IDisposable
             {
                 if (result.Manifest is { } manifest)
                 {
-                    Finish(work, manifest, batchId, Millis(began));
+                    try
+                    {
+                        Finish(work, manifest, batchId, Millis(began));
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        if (!IsAnswered(work))
+                        {
+                            Fail(work, "not-run", "the answer could not be finalized: " + ex.Message, Millis(began));
+                        }
+                    }
                 }
                 else
                 {
@@ -1105,9 +1242,12 @@ public sealed partial class OracleBroker : IDisposable
                     Finish(work, _host.RunOwned(work.Item.Token), null, Millis(began));
                 }
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or EvidenceFormatException or UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                Fail(work, "tier2-failed", ex.Message, Millis(began));
+                if (!IsAnswered(work))
+                {
+                    Fail(work, "tier2-failed", ex.Message, Millis(began));
+                }
             }
         }
     }
@@ -1263,5 +1403,80 @@ public sealed partial class OracleBroker : IDisposable
 
         /// <summary>Counted starts (every start after the first) within the restart window.</summary>
         public Queue<DateTime> Starts { get; } = new();
+    }
+
+    private static int? ScanLastFromRecords(string dir)
+    {
+        if (!Directory.Exists(dir))
+        {
+            return null;
+        }
+        int? last = null;
+        foreach (string file in Directory.EnumerateFiles(dir, "s*.json"))
+        {
+            if (!TryParseSeqRecordFileName(Path.GetFileName(file), out int seq))
+            {
+                continue;
+            }
+            try
+            {
+                BrokerRequestRecord record = EvidenceJson.Read<BrokerRequestRecord>(file);
+                if (record.Last && (last is null || seq > last.Value))
+                {
+                    last = seq;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException)
+            {
+            }
+        }
+        return last;
+    }
+
+    private static int? HighestAdmittedSeq(string dir)
+    {
+        if (!Directory.Exists(dir))
+        {
+            return null;
+        }
+        int? highest = null;
+        foreach (string file in Directory.EnumerateFiles(dir, "s*.json"))
+        {
+            if (TryParseSeqRecordFileName(Path.GetFileName(file), out int seq) && (highest is null || seq > highest.Value))
+            {
+                highest = seq;
+            }
+        }
+        return highest;
+    }
+
+    private static bool TryParseSeqRecordFileName(string fileName, out int seq)
+    {
+        // Strictly match s<digits>.json (excluding s<digits>.answers.json and temp files).
+        ReadOnlySpan<char> span = fileName.AsSpan();
+        if (span.Length > 6 && span[0] == 's' && span.EndsWith(".json", StringComparison.Ordinal)
+            && int.TryParse(span[1..^5], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out seq)
+            && seq >= 1)
+        {
+            return true;
+        }
+        seq = 0;
+        return false;
+    }
+
+    private static bool PartPrefixMatches(string partPath, byte[] data, int count)
+    {
+        byte[] prefix = new byte[count];
+        using var stream = new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        stream.ReadExactly(prefix);
+        return prefix.AsSpan().SequenceEqual(data.AsSpan(0, count));
+    }
+
+    private bool IsAnswered(WorkItem work)
+    {
+        lock (_gate)
+        {
+            return work.Request.Answers[work.Item.Index].Answer is not null;
+        }
     }
 }

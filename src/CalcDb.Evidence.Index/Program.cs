@@ -175,7 +175,7 @@ internal static class Program
             ["RecordId"], []);
         var errors = new Table("ErrorChannels",
             [new("RecordId", "LONGTEXT"), new("Seq", "LONG"), new("Channel", "TEXT(40)"), new("Code", "TEXT(16)"),
-             new("Source", "LONGTEXT"), new("Description", "LONGTEXT"), new("HelpContext", "LONG"), new("Participant", "TEXT(40)")],
+             new("Source", "LONGTEXT"), new("Description", "LONGTEXT"), new("HelpContext", "DOUBLE"), new("Participant", "TEXT(40)")],
             ["RecordId", "Participant", "Seq", "Channel"], []);
         // A module observation names its module set; each distinct set is stored once (most records load the same set).
         var observations = new Table("ModuleObservations",
@@ -243,7 +243,12 @@ internal static class Program
                 }
             }
         }
-        return [records, errors, observations, moduleSets, artifacts];
+        Table[] tables = [records, errors, observations, moduleSets, artifacts];
+        foreach (Table t in tables)
+        {
+            ValidateKeys(t);
+        }
+        return tables;
     }
 
     private static void IndexCaptureEvents(
@@ -262,11 +267,11 @@ internal static class Program
                 case "invoke":
                     if (e.ExcepInfo is { } x)
                     {
-                        errors.Rows.Add([recordId, e.Seq, "excepinfo", x.Scode, x.Source?.Text, x.Description?.Text, x.HelpContext is { } xhc ? unchecked((int)xhc) : null, participant]);
+                        errors.Rows.Add([recordId, e.Seq, "excepinfo", x.Scode, x.Source?.Text, x.Description?.Text, x.HelpContext is { } xhc ? (double)xhc : null, participant]);
                     }
                     if (e.ErrorInfo is { Present: true } ei)
                     {
-                        errors.Rows.Add([recordId, e.Seq, "errorInfo", ei.GetErrorInfoHresult, ei.Source?.Text, ei.Description?.Text, ei.HelpContext is { } hc ? unchecked((int)hc) : null, participant]);
+                        errors.Rows.Add([recordId, e.Seq, "errorInfo", ei.GetErrorInfoHresult, ei.Source?.Text, ei.Description?.Text, ei.HelpContext is { } hc ? (double)hc : null, participant]);
                     }
                     break;
                 case "modules" when !e.Deliberate:
@@ -296,116 +301,136 @@ internal static class Program
         }
     }
 
-    private static void Build(string path, IReadOnlyList<Table> tables)
+    internal static void Build(string path, IReadOnlyList<Table> tables)
     {
-        path = Path.GetFullPath(path);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        if (File.Exists(path))
+        foreach (Table t in tables)
         {
-            File.Delete(path);
+            ValidateKeys(t);
         }
-        var engine = new DBEngine();
-        Workspace? ws = null;
-        Database? db = null;
+
+        path = Path.GetFullPath(path);
+        string dir = Path.GetDirectoryName(path)!;
+        Directory.CreateDirectory(dir);
+        string stem = Path.GetFileNameWithoutExtension(path);
+        string ext = Path.GetExtension(path);
+        if (string.IsNullOrEmpty(ext))
+        {
+            ext = ".accdb";
+        }
+        string tempPath = Path.Combine(dir, $"{stem}.tmp.{Environment.ProcessId}.{Guid.NewGuid():N}{ext}");
+
         try
         {
-            // One transaction per table instead of an implicit one per Update; the lock limit must admit a whole table.
-            engine.SetOption((int)SetOptionEnum.dbMaxLocksPerFile, 2_000_000_000);
-            ws = engine.Workspaces[0];
-            db = engine.CreateDatabase(path, LangGeneral, DatabaseTypeEnum.dbVersion120);
-            foreach (Table t in tables)
+            var engine = new DBEngine();
+            Workspace? ws = null;
+            Database? db = null;
+            try
             {
-                var clock = System.Diagnostics.Stopwatch.StartNew();
-                db.Execute($"CREATE TABLE [{t.Name}] ({string.Join(", ", t.Columns.Select(c => $"[{c.Name}] {c.Ddl}"))})");
-                bool inTrans = false;
-                Recordset? rs = null;
-                Field[]? fields = null;
-                try
+                // One transaction per table instead of an implicit one per Update; the lock limit must admit a whole table.
+                engine.SetOption((int)SetOptionEnum.dbMaxLocksPerFile, 2_000_000_000);
+                ws = engine.Workspaces[0];
+                db = engine.CreateDatabase(tempPath, LangGeneral, DatabaseTypeEnum.dbVersion120);
+                foreach (Table t in tables)
                 {
-                    ws.BeginTrans();
-                    inTrans = true;
-                    rs = db.OpenRecordset(t.Name, RecordsetTypeEnum.dbOpenTable, RecordsetOptionEnum.dbAppendOnly);
-                    // Field objects are fetched once; each row is then AddNew, one Value put per column, Update.
-                    fields = [.. t.Columns.Select(c => rs.Fields[c.Name])];
-                    foreach (object?[] row in t.Rows)
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    db.Execute(BuildCreateTableDdl(t));
+                    bool inTrans = false;
+                    Recordset? rs = null;
+                    Field[]? fields = null;
+                    try
                     {
-                        rs.AddNew();
-                        for (int i = 0; i < fields.Length; i++)
+                        ws.BeginTrans();
+                        inTrans = true;
+                        rs = db.OpenRecordset(t.Name, RecordsetTypeEnum.dbOpenTable, RecordsetOptionEnum.dbAppendOnly);
+                        // Field objects are fetched once; each row is then AddNew, one Value put per column, Update.
+                        fields = [.. t.Columns.Select(c => rs.Fields[c.Name])];
+                        foreach (object?[] row in t.Rows)
                         {
-                            fields[i].Value = row[i] ?? DBNull.Value;
+                            rs.AddNew();
+                            for (int i = 0; i < fields.Length; i++)
+                            {
+                                fields[i].Value = row[i] ?? DBNull.Value;
+                            }
+                            rs.Update();
                         }
-                        rs.Update();
-                    }
-                    foreach (Field field in fields)
-                    {
-                        ReleaseCom(field);
-                    }
-                    fields = null;
-                    rs.Close();
-                    ReleaseCom(rs);
-                    rs = null;
-                    ws.CommitTrans();
-                    inTrans = false;
-                }
-                finally
-                {
-                    if (fields is not null)
-                    {
                         foreach (Field field in fields)
                         {
                             ReleaseCom(field);
                         }
-                    }
-                    if (rs is not null)
-                    {
-                        try
-                        {
-                            rs.Close();
-                        }
-                        catch (COMException)
-                        {
-                        }
+                        fields = null;
+                        rs.Close();
                         ReleaseCom(rs);
+                        rs = null;
+                        ws.CommitTrans();
+                        inTrans = false;
                     }
-                    if (inTrans)
+                    finally
                     {
-                        try
+                        if (fields is not null)
                         {
-                            ws.Rollback();
+                            foreach (Field field in fields)
+                            {
+                                ReleaseCom(field);
+                            }
                         }
-                        catch (COMException)
+                        if (rs is not null)
                         {
+                            try
+                            {
+                                rs.Close();
+                            }
+                            catch (COMException)
+                            {
+                            }
+                            ReleaseCom(rs);
+                        }
+                        if (inTrans)
+                        {
+                            try
+                            {
+                                ws.Rollback();
+                            }
+                            catch (COMException)
+                            {
+                            }
                         }
                     }
+                    Console.WriteLine($"{t.Name}: {t.Rows.Count} rows ({clock.Elapsed.TotalSeconds:F1} s)");
                 }
-                Console.WriteLine($"{t.Name}: {t.Rows.Count} rows ({clock.Elapsed.TotalSeconds:F1} s)");
             }
+            finally
+            {
+                if (db is not null)
+                {
+                    try
+                    {
+                        db.Close();
+                    }
+                    catch (COMException)
+                    {
+                    }
+                    ReleaseCom(db);
+                }
+                if (ws is not null)
+                {
+                    try
+                    {
+                        ws.Close();
+                    }
+                    catch (COMException)
+                    {
+                    }
+                    ReleaseCom(ws);
+                }
+                ReleaseCom(engine);
+            }
+
+            MoveFileWithRetry(tempPath, path);
         }
-        finally
+        catch
         {
-            if (db is not null)
-            {
-                try
-                {
-                    db.Close();
-                }
-                catch (COMException)
-                {
-                }
-                ReleaseCom(db);
-            }
-            if (ws is not null)
-            {
-                try
-                {
-                    ws.Close();
-                }
-                catch (COMException)
-                {
-                }
-                ReleaseCom(ws);
-            }
-            ReleaseCom(engine);
+            CleanupTempDatabase(tempPath);
+            throw;
         }
         Console.WriteLine(path);
     }
@@ -594,5 +619,111 @@ internal static class Program
             }
         }
         throw new InvalidOperationException("Run calcdb-evidence-index inside the CalcDb repository.");
+    }
+
+    /// <summary>
+    /// Validate every table's declared <see cref="Table.Key"/> in memory: every key column must exist,
+    /// carry no null values, and be unique across all rows.
+    /// </summary>
+    internal static void ValidateKeys(Table table)
+    {
+        if (table.Key.Count == 0)
+        {
+            return;
+        }
+        var colIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < table.Columns.Count; i++)
+        {
+            colIndex[table.Columns[i].Name] = i;
+        }
+        int[] keyIndices = new int[table.Key.Count];
+        for (int k = 0; k < table.Key.Count; k++)
+        {
+            if (!colIndex.TryGetValue(table.Key[k], out int idx))
+            {
+                throw new InvalidOperationException($"Table '{table.Name}' declares unknown key column '{table.Key[k]}'.");
+            }
+            keyIndices[k] = idx;
+        }
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var keyRow = new object?[keyIndices.Length];
+        for (int r = 0; r < table.Rows.Count; r++)
+        {
+            object?[] row = table.Rows[r];
+            for (int k = 0; k < keyIndices.Length; k++)
+            {
+                object? val = row[keyIndices[k]];
+                if (val is null)
+                {
+                    throw new InvalidOperationException($"Table '{table.Name}' row {r} has null value for primary key column '{table.Key[k]}'.");
+                }
+                keyRow[k] = val;
+            }
+            string canonicalKey = Canonical(keyRow);
+            if (!seen.Add(canonicalKey))
+            {
+                string display = string.Join(", ", table.Key.Select((name, k) => $"{name}={keyRow[k]}"));
+                throw new InvalidOperationException($"Duplicate primary key in table '{table.Name}' ({display}).");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Build the ACE <c>CREATE TABLE</c> statement, emitting a native <c>PRIMARY KEY</c> constraint when every
+    /// declared key column is ACE-indexable (ACE forbids <c>LONGTEXT</c>/<c>MEMO</c>/<c>LONGBINARY</c> in indexes;
+    /// uniqueness for all tables is always enforced in memory by <see cref="ValidateKeys"/>).
+    /// </summary>
+    internal static string BuildCreateTableDdl(Table table)
+    {
+        var colByName = table.Columns.ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
+        var parts = new List<string>(table.Columns.Count + 1);
+        foreach (Column c in table.Columns)
+        {
+            parts.Add($"[{c.Name}] {c.Ddl}");
+        }
+        if (table.Key.Count > 0 && table.Key.All(k => colByName.TryGetValue(k, out Column? col) && IsAceIndexable(col.Ddl)))
+        {
+            parts.Add($"PRIMARY KEY ({string.Join(", ", table.Key.Select(k => $"[{k}]"))})");
+        }
+        return $"CREATE TABLE [{table.Name}] ({string.Join(", ", parts)})";
+    }
+
+    private static bool IsAceIndexable(string ddl) =>
+        !ddl.Equals("LONGTEXT", StringComparison.OrdinalIgnoreCase)
+        && !ddl.Equals("MEMO", StringComparison.OrdinalIgnoreCase)
+        && !ddl.Equals("LONGBINARY", StringComparison.OrdinalIgnoreCase)
+        && !ddl.Equals("OLEOBJECT", StringComparison.OrdinalIgnoreCase);
+
+    private static void CleanupTempDatabase(string tempPath)
+    {
+        foreach (string candidate in (string[])[tempPath, Path.ChangeExtension(tempPath, ".laccdb")])
+        {
+            try
+            {
+                if (File.Exists(candidate))
+                {
+                    File.Delete(candidate);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    private static void MoveFileWithRetry(string sourcePath, string destPath)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destPath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 20)
+            {
+                Thread.Sleep(100);
+            }
+        }
     }
 }

@@ -70,6 +70,29 @@ $failed = 0
 $phaseBuildSec = 0; $phasePublishSec = 0; $phaseTestsSec = 0; $phaseQuestionsSec = 0; $phaseCompareSec = 0
 $failureReasons = [System.Collections.Generic.List[string]]::new()
 function Add-PhaseFailure([string] $tag) { if (-not $failureReasons.Contains($tag)) { $failureReasons.Add($tag) } }
+function Write-LandingRunLedger([string] $CandidateId, [int] $FailCount, [string[]] $TestList, [string] $LedgerPath = "") {
+    $ledger = if ($LedgerPath) { $LedgerPath } else { Join-Path $env:LOCALAPPDATA "CalcDb\landing-runs.tsv" }
+    if (-not (Test-Path $ledger)) {
+        New-Item -ItemType Directory -Force (Split-Path $ledger) | Out-Null
+        "utc`tname`tmode`tcandidate`tfailed`tseconds`tfiltered`ttests" | Set-Content $ledger
+    }
+    $runMode = if ($Branch) { 'branch' } elseif ($Files.Count) { 'files' } else { 'inplace' }
+    "$([DateTime]::UtcNow.ToString('s'))`t$Name`t$runMode`t$CandidateId`t$FailCount`t$(Get-ActiveSeconds)`t$([bool] $Filter)`t$($TestList -join ',')" | Add-Content $ledger
+}
+function Get-PostPublishStepPlan([bool] $PublishFailed, [string[]] $Tests, [string[]] $Questions, [bool] $Snapshot) {
+    if ($PublishFailed) {
+        return [pscustomobject]@{
+            RunTests     = $false
+            RunQuestions = $false
+            RunSnapshot  = $false
+        }
+    }
+    [pscustomobject]@{
+        RunTests     = ($Tests.Count -gt 0)
+        RunQuestions = ($Questions.Count -gt 0)
+        RunSnapshot  = $Snapshot
+    }
+}
 function Write-PhaseTelemetry([string] $CandidateId, [int] $FailCount, [string[]] $TestList) {
     $ledger = Join-Path $env:LOCALAPPDATA "CalcDb\landing-phases.tsv"
     if (-not (Test-Path $ledger)) {
@@ -457,6 +480,7 @@ try {
             $conflicts | ForEach-Object { "  $_" }
             if ($Finish) { Step "finish skipped: merge conflict in check worktree; baseline and worktree left to the organizer" }
             Add-PhaseFailure "merge-conflict"
+            Write-LandingRunLedger "$Branch+conflict" 1 @()
             Write-PhaseTelemetry "$Branch+conflict" 1 @()
             exit 1
         }
@@ -724,6 +748,7 @@ try {
                 $failed++; Add-PhaseFailure "build"
                 $build | Select-String ' error ' | Select-Object -First 30 | ForEach-Object { "  $_" }; Step "BUILD FAILED"
                 if ($Finish) { Step "finish skipped: build failed; baseline and worktree left to the organizer" }
+                Write-LandingRunLedger $candidate $failed $Tests
                 Write-PhaseTelemetry $candidate $failed $Tests
                 exit $failed
             }
@@ -736,6 +761,7 @@ try {
             Step "built $buildLabel$(if ($canSkipRestore) { ' (no-restore)' } else { '' })"
 
             # NativeAOT publish is opt-in (-PublishNative, -Snapshot, or -Questions) and takes ~30-60 s when CalcDb.Com inputs changed.
+            $publishFailed = $false
             $needNativePublish = ($PublishNative -or $Snapshot -or ($Questions.Count -gt 0)) -and (-not $SkipNativePublish)
             $comFilterHasNativeAot = [bool]($Filter -and $Filter -match 'NativeAot')
             if (($Tests -contains 'Com') -and -not $needNativePublish -and -not $comFilterHasNativeAot) {
@@ -757,7 +783,7 @@ try {
                 if ($nativeOutputsPresent -and (Test-Path $stamp) -and (Get-Content $stamp -Raw).Trim() -eq $hash) { Step "native deployment current (CalcDb.Com closure unchanged)" }
                 else {
                     $pub = dotnet publish src/CalcDb.Com -r win-x64 -c Release -o artifacts/native @msbuildArgs -v q 2>&1
-                    if ($LASTEXITCODE) { $failed++; Add-PhaseFailure "publish"; $pub | Select-String ' error ' | Select-Object -First 20 | ForEach-Object { "  $_" }; Step "PUBLISH FAILED" }
+                    if ($LASTEXITCODE) { $failed++; $publishFailed = $true; Add-PhaseFailure "publish"; $pub | Select-String ' error ' | Select-Object -First 20 | ForEach-Object { "  $_" }; Step "PUBLISH FAILED" }
                     else { Set-Content $stamp $hash -NoNewline; Step "published CalcDb.Com" }
                 }
                 $phasePublishSec = [int] [Math]::Round($pubSw.Elapsed.TotalSeconds)
@@ -771,8 +797,12 @@ try {
         if (Test-Path $out) { Remove-Item $out -Recurse -Force }
         New-Item -ItemType Directory -Force $out | Out-Null
         $env:COLUMNS = "4000"
+        $postPublish = Get-PostPublishStepPlan -PublishFailed $publishFailed -Tests $Tests -Questions $Questions -Snapshot ([bool] $Snapshot)
+        if ($publishFailed) {
+            Step "skipping tests, -Questions, and -Snapshot because NativeAOT publish failed"
+        }
         $testsSw = [Diagnostics.Stopwatch]::StartNew()
-        if ($Tests.Count -gt 0) {
+        if ($postPublish.RunTests) {
             # Run selected test projects concurrently, bounded ($MaxParallelTests, default 3), longest first (c68k).
             # Shared-path audit across all ten test projects: none write .oracle-runs or artifacts/native, all temp
             # files use per-test GUIDs or ProcessId, and only Com touches HKCU registration.
@@ -921,10 +951,10 @@ try {
                 }
             }
         }
-        $phaseTestsSec = if ($Tests.Count -gt 0) { [int] [Math]::Round($testsSw.Elapsed.TotalSeconds) } else { 0 }
+        $phaseTestsSec = if ($postPublish.RunTests) { [int] [Math]::Round($testsSw.Elapsed.TotalSeconds) } else { 0 }
         $runner = Join-Path $work "src\CalcDb.Oracle.Runner\bin\Debug\net11.0\calcdb-oracle.exe"
         $worker = Join-Path $work "src\CalcDb.Oracle.Worker\bin\Debug\net11.0-windows\win-x64\CalcDb.Oracle.Worker.exe"
-        if ($Questions.Count -gt 0) {
+        if ($postPublish.RunQuestions) {
             $qSw = [Diagnostics.Stopwatch]::StartNew()
             foreach ($q in $Questions) {
                 # From this worktree: its evidence holds the change's records, its .oracle-runs is the store.
@@ -936,7 +966,7 @@ try {
             }
             $phaseQuestionsSec = [int] [Math]::Round($qSw.Elapsed.TotalSeconds)
         }
-        if ($Snapshot) {
+        if ($postPublish.RunSnapshot) {
             $bins = Join-Path $env:LOCALAPPDATA "CalcDb\compare-bin"
             $snap = Join-Path $bins $Name
             if (Test-Path $snap) { Remove-Item $snap -Recurse -Force }
@@ -957,13 +987,13 @@ try {
     # Keep the logs of the 40 newest runs.
     Get-ChildItem (Split-Path $out) -Directory | Sort-Object LastWriteTime -Descending | Select-Object -Skip 40 | Remove-Item -Recurse -Force
     Step "logs $out"
-    # One line per run, read by tools/process-indicators.ps1 (first-pass rate, check duration).
-    $ledger = Join-Path $env:LOCALAPPDATA "CalcDb\landing-runs.tsv"
-    if (-not (Test-Path $ledger)) { New-Item -ItemType Directory -Force (Split-Path $ledger) | Out-Null; "utc`tname`tmode`tcandidate`tfailed`tseconds`tfiltered`ttests" | Set-Content $ledger }
-    $mode = if ($Branch) { 'branch' } elseif ($Files.Count) { 'files' } else { 'inplace' }
-    "$([DateTime]::UtcNow.ToString('s'))`t$Name`t$mode`t$candidate`t$failed`t$(Get-ActiveSeconds)`t$([bool] $Filter)`t$($Tests -join ',')" | Add-Content $ledger
 
-    if ($Filter) { Step "done, $failed failed steps (FILTERED tests '$Filter': not a landing run)"; Write-PhaseTelemetry $candidate $failed $Tests; exit $failed }
+    if ($Filter) {
+        Write-LandingRunLedger $candidate $failed $Tests
+        Step "done, $failed failed steps (FILTERED tests '$Filter': not a landing run)"
+        Write-PhaseTelemetry $candidate $failed $Tests
+        exit $failed
+    }
     Step "done, $failed failed steps"
     $landed = $candidate
     if ($failed -eq 0 -and $Branch) {
@@ -994,6 +1024,8 @@ try {
     } elseif ($failed -eq 0 -and $Files.Count) {
         "  land:    commit exactly the listed files in the integration checkout, then push"
     }
+    # Record landing-runs.tsv AFTER -Land updates $failed and $landed so land failures are counted honestly.
+    Write-LandingRunLedger $landed $failed $Tests
     if (-not ($Compare -and $failed -eq 0)) {
         if ($Finish) { Step "finish skipped: landing did not complete ($failed failed step(s)); baseline and worktree left to the organizer" }
         Write-PhaseTelemetry $landed $failed $Tests
