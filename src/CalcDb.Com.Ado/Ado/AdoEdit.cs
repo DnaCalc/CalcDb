@@ -1254,16 +1254,28 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 _deletedTombstones.RemoveAt(i);
                 int insertAt = Math.Clamp(t.Index, 0, _rowIds.Count);
                 _rowIds.Insert(insertAt, t.RowId);
-                _rowDepths.Insert(insertAt, t.InsertDepth);
                 if (t.InsertDepth <= newDepth)
                 {
+                    _rowDepths.Insert(insertAt, t.InsertDepth);
                     shapeChanged = true;
+                }
+                else
+                {
+                    // Alignment placeholder for a row both inserted and deleted in the rolled-back scope;
+                    // removed below without falsely flagging shapeChanged.
+                    _rowDepths.Insert(insertAt, -1);
                 }
             }
         }
         for (int i = _rowIds.Count - 1; i >= 0; i--)
         {
-            if (_rowDepths[i] > newDepth)
+            int depth = _rowDepths[i];
+            if (depth < 0)
+            {
+                _rowIds.RemoveAt(i);
+                _rowDepths.RemoveAt(i);
+            }
+            else if (depth > newDepth)
             {
                 _rowIds.RemoveAt(i);
                 _rowDepths.RemoveAt(i);

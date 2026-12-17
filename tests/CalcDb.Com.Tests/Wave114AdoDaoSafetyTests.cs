@@ -16,7 +16,7 @@ namespace CalcDb.Com.Tests;
 
 /// <summary>
 /// Wave 114 Track 2 safety regressions for BUG-CRB-055 (ADO keyset rollback tombstones, per-column DATETIME2 guard,
-/// TrySeek snapshot cleanup, Filter non-finite/Single overflow and doubled double-quotes, XML OADate and empty/unknown
+/// TrySeek snapshot cleanup, Filter non-finite/Single overflow and doubled double-quote refusal, XML OADate and empty/unknown
 /// insert/delete validation, Stream UTF-16LE lone-surrogate preservation and write overflow guard) and BUG-CRB-056
 /// (DAO ComplexChildRecordset ByRef bookmarks, negative bounds, file I/O errors, draft Relation/Index/Field 3420 and
 /// collection dispatch, and TableDef.Attach column ordinal).
@@ -135,6 +135,20 @@ public sealed unsafe class Wave114AdoDaoSafetyTests : ComManagedTestBase
         Assert.Equal(3, Int32Value(Ok(Get(rs, "RecordCount"))));
         Assert.Equal([1, 2, 3], ReadAllIds(rs));
 
+        // 2b. Insert and delete the same row within a rolled-back scope leaves net keyset unchanged.
+        Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
+        Ok(Method(rs, "AddNew"));
+        Ok(Put(FieldObj(rs, "ID"), "Value", 99));
+        Ok(Put(FieldObj(rs, "S"), "Value", "ephemeral"));
+        Ok(Method(rs, "Update"));
+        Ok(Method(rs, "Delete"));
+        Ok(Method(rs, "MoveFirst")); // consumes deleted row 99
+        Assert.Equal([1, 2, 3], ReadAllIds(rs));
+        Ok(Method(rs, "MoveFirst"));
+        Ok(Method(cn, "RollbackTrans"));
+        Assert.Equal(3, Int32Value(Ok(Get(rs, "RecordCount"))));
+        Assert.Equal([1, 2, 3], ReadAllIds(rs));
+
         // 3. Outermost CommitTrans finalizes deletion tombstones so a later unrelated rollback cannot resurrect them.
         Assert.Equal(1, Int32Value(Ok(Method(cn, "BeginTrans"))));
         Ok(Method(rs, "MoveFirst")); // ID=1
@@ -228,11 +242,11 @@ public sealed unsafe class Wave114AdoDaoSafetyTests : ComManagedTestBase
 
     // -------------------------------------------------------------------------
     // BUG-CRB-055 #2: AdoFilterExpression non-finite Double / Single range and
-    // doubled "" inside double-quoted literals (W-09, R-ADO-1 ADO-VIEW)
+    // doubled "" inside double-quoted literals refusal (W-09, R-ADO-1 ADO-VIEW)
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void BugCrb055_AdoFilter_rejects_nonfinite_and_single_overflow_and_decodes_doubled_double_quotes()
+    public void BugCrb055_AdoFilter_rejects_nonfinite_and_single_overflow_and_refuses_doubled_double_quotes()
     {
         string path = TempPath(".accdb");
         DatabaseObject db = CreateDaoDatabase(path);
@@ -266,10 +280,10 @@ public sealed unsafe class Wave114AdoDaoSafetyTests : ComManagedTestBase
         Ok(Put(rs, "Filter", "S = \"alpha\""));
         Assert.Equal(0, Int32Value(Ok(Get(rs, "RecordCount"))));
 
-        // Doubled "" inside double-quoted literal decodes to a single " while preserving outer quotes -> matches '"a"b"'.
-        Ok(Put(rs, "Filter", "S = \"a\"\"b\""));
-        Assert.Equal(1, Int32Value(Ok(Get(rs, "RecordCount"))));
-        Assert.Equal(2, Int32Value(Ok(Get(FieldObj(rs, "ID"), "Value"))));
+        // Doubled "" inside a double-quoted literal has no retained ACE record -> refused honestly by name.
+        Failure doubledQuote = Fail(Put(rs, "Filter", "S = \"a\"\"b\""));
+        Assert.Equal(FailureKind.NotModelled, doubledQuote.Kind);
+        Assert.Contains("NotModelled.AdoFilterDoubleQuotedEscape", doubledQuote.Description);
 
         Ok(Method(rs, "Close"));
     }

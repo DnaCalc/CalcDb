@@ -713,45 +713,31 @@ internal sealed unsafe class AdoFilterExpression
 
             if (c == '"')
             {
-                // evidence/r-ado-1b/view-filter-literals #155: S = "alpha" succeeds and returns 0 rows (outer quotes kept
-                // as literal text); decode doubled "" escapes inside double-quoted literals matching single-quoted ''.
+                // evidence/r-ado-1b/view-filter-literals #155: S = "alpha" succeeds and returns 0 rows (quotes kept as literal text).
                 if (isLike)
                 {
                     refusal = Failure.NotImplemented("Recordset.Filter/Find LIKE with double-quoted pattern (not recorded)");
                     return false;
                 }
+                int start = _pos;
                 _pos++;
-                var chars = new System.Text.StringBuilder();
-                chars.Append('"');
-                bool closed = false;
-                while (_pos < _src.Length)
-                {
-                    char ch = _src[_pos++];
-                    if (ch == '"')
-                    {
-                        if (_pos < _src.Length && _src[_pos] == '"')
-                        {
-                            chars.Append('"');
-                            _pos++;
-                        }
-                        else
-                        {
-                            chars.Append('"');
-                            closed = true;
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        chars.Append(ch);
-                    }
-                }
-                if (!closed)
+                int close = _src.IndexOf('"', _pos);
+                if (close < 0)
                 {
                     adoError = AdoErrors.ArgumentsWrongType;
                     return false;
                 }
-                literal = new AdoFilterLiteral(AdoFilterLiteralKind.DoubleQuotedText, chars.ToString(), 0);
+                if (close + 1 < _src.Length && _src[close + 1] == '"')
+                {
+                    // No retained ACE record decides doubled "" inside double-quoted Filter literals (only S = "alpha"
+                    // is recorded in evidence/r-ado-1b/view-filter-literals #155); refuse honestly by name.
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoFilterDoubleQuotedEscape",
+                        "Recordset.Filter/Find doubled \"\" inside a double-quoted literal is not recorded");
+                    return false;
+                }
+                _pos = close + 1;
+                literal = new AdoFilterLiteral(AdoFilterLiteralKind.DoubleQuotedText, _src[start.._pos], 0);
                 return true;
             }
 
