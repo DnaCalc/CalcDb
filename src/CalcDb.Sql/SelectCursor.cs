@@ -7433,9 +7433,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool IsDistinctRowSupported(out int singleSource)
         {
             singleSource = -1;
-            if (plan.Grouped || plan.Sources.Count == 0)
+            if (plan.Sources.Count == 0)
             {
                 return false;
+            }
+            if (plan.Grouped)
+            {
+                // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 25, 29):
+                // grouped DISTINCTROW over a single derived table or saved query does not deduplicate across
+                // the subquery boundary; grouped DISTINCTROW over base tables or joins stays NotModelled.DistinctRow.
+                return plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
             }
             if (plan.Sources.Count == 1)
             {

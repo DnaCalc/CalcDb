@@ -380,6 +380,17 @@ public static class DatabaseCompactor
         List<SourceUserTable> userTables,
         bool resolveRelativeLinks = true)
     {
+        if (isMdbToAccdb && srcObjects.Any(static o => o.ParentId == TablesContainerId && o.Name.Equals("MSysCompactError", StringComparison.OrdinalIgnoreCase)))
+        {
+            // BUG-REV-021: MDB -> ACCDB synthesizes MSysCompactError into MSysObjects under TablesContainerId.
+            // If the source MDB already has an MSysCompactError table, refuse cleanly rather than emitting
+            // duplicate (ParentId, Name) entries in MSysObjects.ParentIdName.
+            return CompactResult.Fail(
+                CompactFailureKind.NotModelled,
+                "CompactDatabase from Jet 4 MDB to ACCDB when the source database already contains MSysCompactError is not recorded",
+                "NotModelled.CompactExistingMSysCompactError");
+        }
+
         uint sortTypeInfo = NewDatabaseSynthesizer.PackSortOrder(targetSort);
 
         int basePageCount = dstIsAccdb ? 41 : 18;
@@ -525,7 +536,12 @@ public static class DatabaseCompactor
         uint? compactErrorTdefPage = null;
         if (isMdbToAccdb)
         {
-            compactErrorTdefPage = WriteMSysCompactErrorTable(pages, sortTypeInfo, d);
+            CompactResult? errTableFail = WriteMSysCompactErrorTable(pages, sortTypeInfo, d, out uint errTdefPage);
+            if (errTableFail is not null)
+            {
+                return errTableFail;
+            }
+            compactErrorTdefPage = errTdefPage;
         }
 
         // 12. Build target MSysObjects rows and MSysACEs rows.
@@ -691,14 +707,21 @@ public static class DatabaseCompactor
             return false;
         }
 
-        ColumnDescriptor? FindCol(string name) => table.Columns.SingleOrDefault(c => c.Name == name);
-        ColumnDescriptor colId = FindCol("Id")!;
-        ColumnDescriptor colParent = FindCol("ParentId")!;
-        ColumnDescriptor colName = FindCol("Name")!;
-        ColumnDescriptor colType = FindCol("Type")!;
+        if (!TryBuildSourceColumnNameMap(table, "MSysObjects", out Dictionary<string, ColumnDescriptor> cols, out failure))
+        {
+            return false;
+        }
+        if (!TryGetRequiredColumn(cols, "MSysObjects", "Id", out ColumnDescriptor colId, out failure)
+            || !TryGetRequiredColumn(cols, "MSysObjects", "ParentId", out ColumnDescriptor colParent, out failure)
+            || !TryGetRequiredColumn(cols, "MSysObjects", "Name", out ColumnDescriptor colName, out failure)
+            || !TryGetRequiredColumn(cols, "MSysObjects", "Type", out ColumnDescriptor colType, out failure)
+            || !TryGetRequiredColumn(cols, "MSysObjects", "Flags", out ColumnDescriptor colFlags, out failure))
+        {
+            return false;
+        }
+        ColumnDescriptor? FindCol(string name) => cols.GetValueOrDefault(name);
         ColumnDescriptor? colDateCreate = FindCol("DateCreate");
         ColumnDescriptor? colDateUpdate = FindCol("DateUpdate");
-        ColumnDescriptor colFlags = FindCol("Flags")!;
         ColumnDescriptor? colOwner = FindCol("Owner");
         ColumnDescriptor? colConnect = FindCol("Connect");
         ColumnDescriptor? colDatabase = FindCol("Database");
@@ -769,10 +792,14 @@ public static class DatabaseCompactor
         {
             return false;
         }
-        ColumnDescriptor colObj = table.Columns.Single(c => c.Name == "ObjectId");
-        ColumnDescriptor colAcm = table.Columns.Single(c => c.Name == "ACM");
-        ColumnDescriptor colInh = table.Columns.Single(c => c.Name == "FInheritable");
-        ColumnDescriptor colSid = table.Columns.Single(c => c.Name == "SID");
+        if (!TryBuildSourceColumnNameMap(table, "MSysACEs", out Dictionary<string, ColumnDescriptor> cols, out failure)
+            || !TryGetRequiredColumn(cols, "MSysACEs", "ObjectId", out ColumnDescriptor colObj, out failure)
+            || !TryGetRequiredColumn(cols, "MSysACEs", "ACM", out ColumnDescriptor colAcm, out failure)
+            || !TryGetRequiredColumn(cols, "MSysACEs", "FInheritable", out ColumnDescriptor colInh, out failure)
+            || !TryGetRequiredColumn(cols, "MSysACEs", "SID", out ColumnDescriptor colSid, out failure))
+        {
+            return false;
+        }
 
         rows = new List<SourceAceRow>(rawRows!.Count);
         foreach (SourceRawRow r in rawRows)
@@ -1142,6 +1169,33 @@ public static class DatabaseCompactor
             ? (hasAutoValue ? unchecked((uint)maxAuto) : 0u)
             : 0u;
 
+        // Compute ComplexAutoNumber header value (TDEF+28):
+        // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator (c152f0be3f.a1):
+        // T0 (empty, src=0) -> 0; populated complex tables (T1 1->2, T2 2->3, TGap 3->4, TTailDel 3->4, TMulti 2->3)
+        // advance to src_ComplexAutoNumber + 1 even when the highest row was deleted.
+        uint newComplexAutoNumber;
+        if (srcDef.ComplexAutoNumber == 0)
+        {
+            newComplexAutoNumber = 0u;
+        }
+        else if (source.Rows.Count == 0)
+        {
+            return CompactResult.Fail(
+                CompactFailureKind.NotModelled,
+                $"table '{source.Object.Name}' has ComplexAutoNumber={srcDef.ComplexAutoNumber} with 0 live rows (empty used complex counter reset is not recorded)",
+                "NotModelled.CompactEmptyUsedComplexAutoNumber");
+        }
+        else if (srcDef.ComplexAutoNumber == uint.MaxValue)
+        {
+            return CompactResult.Fail(
+                CompactFailureKind.Malformed,
+                $"table '{source.Object.Name}' ComplexAutoNumber overflows UInt32");
+        }
+        else
+        {
+            newComplexAutoNumber = srcDef.ComplexAutoNumber + 1u;
+        }
+
         // Build each physical index in order and collect its owned pages + (EntryCount, UniqueEntryCount).
         var finalPhys = new PhysicalIndexSpec[orderedPhysical.Count];
         var indexOwnedPages = new List<uint[]>(orderedPhysical.Count);
@@ -1183,11 +1237,12 @@ public static class DatabaseCompactor
             return CompactResult.Fail(CompactFailureKind.NotModelled, mapFail!, "NotModelled.CompactUsageMap");
         }
 
-        // Finalize TableDef page with final RowCount, AutoNumber, and index roots/counts.
+        // Finalize TableDef page with final RowCount, AutoNumber, ComplexAutoNumber, and index roots/counts.
         TableDefSpec finalSpec = provisionalSpec with
         {
             RowCount = (uint)source.Rows.Count,
             AutoNumber = newAutoNumber,
+            ComplexAutoNumber = newComplexAutoNumber,
             PhysicalIndexes = finalPhys,
         };
         TableDefEncoder.Encode(pages[(int)tdefPage], finalSpec, d);
@@ -1951,9 +2006,12 @@ public static class DatabaseCompactor
         }
 
         TableDefinition dstDef = NewDatabaseSynthesizer.DecodeSinglePageTableDef(pages[4], 4, d);
-        ColumnDescriptor srcObjCol = srcDef.Columns.Single(c => c.Name == "ObjectId");
-        ColumnDescriptor srcAttrCol = srcDef.Columns.Single(c => c.Name == "Attribute");
-        var srcColByName = srcDef.Columns.ToDictionary(c => c.Name);
+        if (!TryBuildSourceColumnNameMap(srcDef, "MSysQueries", out Dictionary<string, ColumnDescriptor> srcColByName, out string? colFail)
+            || !TryGetRequiredColumn(srcColByName, "MSysQueries", "ObjectId", out ColumnDescriptor srcObjCol, out colFail)
+            || !TryGetRequiredColumn(srcColByName, "MSysQueries", "Attribute", out ColumnDescriptor srcAttrCol, out colFail))
+        {
+            return CompactResult.Fail(CompactFailureKind.Malformed, colFail!);
+        }
 
         int RemappedObjectId(SourceRawRow r)
         {
@@ -2088,7 +2146,10 @@ public static class DatabaseCompactor
         }
 
         TableDefinition dstDef = NewDatabaseSynthesizer.DecodeSinglePageTableDef(pages[5], 5, d);
-        var srcColByName = srcDef.Columns.ToDictionary(c => c.Name);
+        if (!TryBuildSourceColumnNameMap(srcDef, "MSysRelationships", out Dictionary<string, ColumnDescriptor> srcColByName, out string? relColFail))
+        {
+            return CompactResult.Fail(CompactFailureKind.Malformed, relColFail!);
+        }
         var noLvals = new Dictionary<int, LvalColumnWriter>();
         var dataPages = new List<uint>();
         var placed = new List<(SourceRawRow Row, RowId Id)>(srcRows.Count);
@@ -2173,7 +2234,10 @@ public static class DatabaseCompactor
         TableDefSpec baseSpec = NewDatabaseSynthesizer.MSysComplexColumnsSpec(sortTypeInfo);
         TableDefEncoder.Encode(pages[18], baseSpec, d);
         TableDefinition dstDef = NewDatabaseSynthesizer.DecodeSinglePageTableDef(pages[18], 18, d);
-        var srcColByName = srcDef.Columns.ToDictionary(c => c.Name);
+        if (!TryBuildSourceColumnNameMap(srcDef, "MSysComplexColumns", out Dictionary<string, ColumnDescriptor> srcColByName, out string? ccColFail))
+        {
+            return CompactResult.Fail(CompactFailureKind.Malformed, ccColFail!);
+        }
         var noLvals = new Dictionary<int, LvalColumnWriter>();
         var dataPages = new List<uint>();
         var placed = new List<(SourceRawRow Row, RowId Id)>(srcRows.Count);
@@ -2296,11 +2360,11 @@ public static class DatabaseCompactor
         return distinct;
     }
 
-    private static uint WriteMSysCompactErrorTable(List<byte[]> pages, uint sortTypeInfo, FormatDescriptor d)
+    private static CompactResult? WriteMSysCompactErrorTable(List<byte[]> pages, uint sortTypeInfo, FormatDescriptor d, out uint tdefPage)
     {
         // Exact 4-page layout observed on evidence/r-q51-codecs-props-compact/compact-mdb-to-accdb pages 52..55:
         //   tdefPage (52), mapPage (53), lvalPage (54), dataPage (55).
-        uint tdefPage = AllocatePage(pages, d);
+        tdefPage = AllocatePage(pages, d);
         uint mapPage = AllocatePage(pages, d);
         uint lvalPage = AllocatePage(pages, d);
         uint dataPage = AllocatePage(pages, d);
@@ -2334,7 +2398,7 @@ public static class DatabaseCompactor
         byte[] descBytes = Encoding.Unicode.GetBytes(MdbToAccdbSecurityErrorDescription);
         if (!DataPages.TryAppendRow(pages[(int)lvalPage], descBytes, d, out byte lvalSlot, out string? lvalFail, lval: true))
         {
-            throw new InvalidOperationException($"MSysCompactError LVAL write failed: {lvalFail}");
+            return CompactResult.Fail(CompactFailureKind.Malformed, $"MSysCompactError LVAL write failed: {lvalFail}");
         }
 
         // Data page: 1 row (-3831, LVAL ref, Null, "MSysACEs").
@@ -2350,12 +2414,52 @@ public static class DatabaseCompactor
         if (!RowEncoder.TryEncode(errDef, rowFields, d, out byte[]? rowBytes, out string? rowFail)
             || !DataPages.TryAppendRow(pages[(int)dataPage], rowBytes!, d, out _, out rowFail))
         {
-            throw new InvalidOperationException($"MSysCompactError data row write failed: {rowFail}");
+            return CompactResult.Fail(CompactFailureKind.Malformed, $"MSysCompactError data row write failed: {rowFail}");
         }
 
         // UsageMap page: slot 0 dataOwned, slot 1 dataFree, slot 2 lvalOwned, slot 3 lvalFree.
-        TryWriteFlexibleUsageMapPage(pages[(int)mapPage], [[dataPage], [dataPage], [lvalPage], [lvalPage]], pages, d, out _);
-        return tdefPage;
+        if (!TryWriteFlexibleUsageMapPage(pages[(int)mapPage], [[dataPage], [dataPage], [lvalPage], [lvalPage]], pages, d, out string? mapFail))
+        {
+            return CompactResult.Fail(CompactFailureKind.NotModelled, mapFail!, "NotModelled.CompactUsageMap");
+        }
+        return null;
+    }
+
+    private static bool TryBuildSourceColumnNameMap(
+        TableDefinition table,
+        string tableName,
+        out Dictionary<string, ColumnDescriptor> columns,
+        out string? failure)
+    {
+        columns = new Dictionary<string, ColumnDescriptor>(table.Columns.Count, StringComparer.Ordinal);
+        foreach (ColumnDescriptor col in table.Columns)
+        {
+            if (!columns.TryAdd(col.Name, col))
+            {
+                failure = $"{tableName} has duplicate column '{col.Name}'";
+                return false;
+            }
+        }
+        failure = null;
+        return true;
+    }
+
+    private static bool TryGetRequiredColumn(
+        Dictionary<string, ColumnDescriptor> columns,
+        string tableName,
+        string columnName,
+        out ColumnDescriptor column,
+        out string? failure)
+    {
+        if (columns.TryGetValue(columnName, out ColumnDescriptor? found))
+        {
+            column = found;
+            failure = null;
+            return true;
+        }
+        column = null!;
+        failure = $"{tableName} is missing required column '{columnName}'";
+        return false;
     }
 
     // -------------------------------------------------------------------------

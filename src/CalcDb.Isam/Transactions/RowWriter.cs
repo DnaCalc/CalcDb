@@ -940,7 +940,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
         }
         List<int> changedPhysical = [];
-        List<int> incrementUnique = [];
         foreach (IGrouping<int, IndexCheck> tree in semantics.Indexes.GroupBy(x => x.Physical.Number))
         {
             IndexCheck index = tree.First();
@@ -960,20 +959,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (oldAllNull)
                 {
-                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, CreateAllocator, edits, footprint, out bool keyExisted, out string? insFailure))
+                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, CreateAllocator, edits, footprint, out string? insFailure))
                     {
                         return NotWritten(insFailure!);
                     }
-                    // Inserting into an IgnoreNulls index (Null -> non-Null) removes no entry, so bulk-built word0
-                    // must not be decremented (qualified.md R-FMT-2 II-05: each removal lowers word0 by one; an insert
-                    // never raises it; r-q10-statistics-words/insert-new, r-q51-codecs-props-compact/dec-desc-keys-accdb,
-                    // r-q51-codecs-props-compact/dec-desc-keys-mdb). Incrementing UniqueEntryCount (word1) when the new
-                    // key was not already present follows those INSERT records (inferred for IgnoreNulls UPDATE
-                    // Null -> non-Null pending a dedicated ACE discriminator probe).
-                    if (!keyExisted)
-                    {
-                        incrementUnique.Add(physical.Number);
-                    }
+                    // evidence/r-q79-ready-gate/ignorenulls-update-null-to-nonnull-word1 (ae1379f896.a1):
+                    // UPDATE Null -> non-Null on an IgnoreNulls index (both new key 20 and dup key 10, on both
+                    // empty-built TEmpty and bulk-built TBulk) inserts the index entry while leaving BOTH TableDef
+                    // index statistics words (word0 EntryCount and word1 UniqueEntryCount) completely unchanged.
                     continue;
                 }
                 if (newAllNull)
@@ -1020,7 +1013,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             changedPhysical.Add(physical.Number);
         }
-        if (changedPhysical.Count > 0 || incrementUnique.Count > 0 || complexAutoNumberFloor is not null)
+        if (changedPhysical.Count > 0 || complexAutoNumberFloor is not null)
         {
             using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
             if (tdefPin is null)
@@ -1036,14 +1029,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
             }
             uint? effectiveComplexFloor = complexAutoNumberFloor is uint cf && cf > (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) ? cf : null;
-            if (decrementBulk.Count > 0 || incrementUnique.Count > 0 || effectiveComplexFloor is not null)
+            if (decrementBulk.Count > 0 || effectiveComplexFloor is not null)
             {
                 byte[] tdefCopy = tdefPin.Bytes.ToArray();
-                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, incrementUnique, decrementBulk, _d, out string? tdefFailure, effectiveComplexFloor))
+                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, [], decrementBulk, _d, out string? tdefFailure, effectiveComplexFloor))
                 {
                     return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
                 }
-                edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, null, [.. incrementUnique], [.. decrementBulk], _d, complexAutoNumberFloor: effectiveComplexFloor), PageRole.Catalog));
+                edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, null, [], [.. decrementBulk], _d, complexAutoNumberFloor: effectiveComplexFloor), PageRole.Catalog));
                 AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
             }
         }
@@ -2174,28 +2167,13 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         Func<PageAllocator> createAllocator,
         List<PageEdit> edits,
         List<LockResource> footprint,
-        out bool keyExisted,
         out string? failure)
     {
-        keyExisted = false;
         PhysicalIndex physical = index.Physical;
         byte[]? newKey = Key(index, values, out string? keyFailure);
         if (newKey is null)
         {
             failure = $"{index.Logical.Name}: {keyFailure}";
-            return false;
-        }
-        var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
-        IndexPosition? lb = navigator.LowerBound(KeyBound.Low(newKey));
-        if (navigator.LastFailure is { } navFailure)
-        {
-            failure = $"{index.Logical.Name}: {navFailure.Predicate}";
-            return false;
-        }
-        keyExisted = lb is { } hit && navigator.KeyEquals(hit, newKey);
-        if (navigator.LastFailure is { } eqFailure)
-        {
-            failure = $"{index.Logical.Name}: {eqFailure.Predicate}";
             return false;
         }
         byte[] newEntry = EncodeEntry(newKey, root);

@@ -7179,13 +7179,26 @@ public sealed class BoundSelect : IDisposable
                     // r-par-1/err-aggregate-and-groups, r-fix-expr-sql/fold-double-routes-materialized call 331 (QFoDesc):
                     // Sum and Avg over a Double derived-table column return Double (Type 7, Size 8).
                     (AggregateKind.Sum or AggregateKind.Avg, 7) => (VarType.R8, 7, true, false),
-                    // r-sql-13b/pivot-clause-forms call 155: TRANSFORM Sum(amt) over a Long base column from a derived subquery returns Double (Type 7, Size 8).
-                    (AggregateKind.Sum, 4) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
+                    // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17, 25, 29):
+                    // Sum, Avg, Min, Max over a Currency base column from a derived subquery or saved query return Currency (Type 5, Size 8).
+                    (AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Min or AggregateKind.Max, 5) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Currency, 5, false, false),
+                    // r-sql-13b/pivot-clause-forms call 155; evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
+                    // Sum over Long/Short/Byte and Avg over Long base columns from a derived subquery or saved query return Double (Type 7, Size 8).
+                    (AggregateKind.Sum, 2 or 3 or 4) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
+                    (AggregateKind.Avg, 4) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
+                    // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
+                    // Sum over a Single base column from a derived subquery or saved query returns Double (Type 7, Size 8, floating input).
+                    (AggregateKind.Sum, 6) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true, false),
                     // r-par-1/fold-double-large-var, fold-double-routes-var-minmax: Var/VarP/StDev/StDevP over a Double derived column
                     // (floatingInput: true so FeedOrderOpen refuses derived ORDER BY whose ACE feed order is unrecorded).
                     (AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP, 7) => (VarType.R8, 7, true, false),
-                    // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]: Min/Max over a Long GroupKey column from a derived subquery returns Long (Type 4).
+                    // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]; evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
+                    // Min/Max over a Long base, aggregate, or GroupKey column from a derived subquery returns Long (Type 4, Size 4).
                     (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false, false),
+                    // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
+                    // Min/Max over DateTime (Type 8, Size 8) and Text (Type 10, Size 0) base columns from a derived subquery or saved query.
+                    (AggregateKind.Min or AggregateKind.Max, 8) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Date, 8, false, false),
+                    (AggregateKind.Min or AggregateKind.Max, 10) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Bstr, 10, false, false),
                     // r-sql-1/agg-first-last call 26: First/Last over a Double base column from a derived subquery returns Double (Type 7, Size 8;
                     // floatingInput: true so FeedOrderOpen refuses non-elided derived ORDER BY shapes).
                     (AggregateKind.First or AggregateKind.Last, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, true, false),
