@@ -474,9 +474,10 @@ public sealed unsafe class Wave54AdoComplexTests : IDisposable
             {
                 Ok(Method(rsAttName, "Close"));
             }
-            // ORDER BY Att.FileData (named or ordinal position) refuses cleanly rather than sorting binary payloads.
+            // ORDER BY Att.FileData (named or ordinal position) refuses cleanly rather than sorting binary payloads
+            // (Wave 122 Track 1 34e2ba0e: BindPlainPositionKey reuses the complex child output slot and refuses OLE order as NotModelled.LongValueOrder).
             AssertNotModelled(Method(cnAtt, "Execute", "SELECT Name, Att.FileData FROM T ORDER BY Att.FileData", Missing, -1), "NotModelled.FieldType");
-            AssertNotModelled(Method(cnAtt, "Execute", "SELECT Name, Att.FileData FROM T ORDER BY 2", Missing, -1), "NotModelled.FieldType");
+            AssertNotModelled(Method(cnAtt, "Execute", "SELECT Name, Att.FileData FROM T ORDER BY 2", Missing, -1), "NotModelled.LongValueOrder");
         }
         finally
         {

@@ -1546,9 +1546,22 @@ internal sealed class MemoryRowSource : IAdoRowSource
     {
         LastSeekProviderError = null;
         failure = null;
+        if (index < 0)
+        {
+            return false;
+        }
+        bool needsWait;
         lock (_fetchGate)
         {
-            if (index < 0 || index >= _rows.Count)
+            needsWait = !_fetchComplete && index >= _rows.Count;
+        }
+        if (needsWait)
+        {
+            EnsureFetchComplete();
+        }
+        lock (_fetchGate)
+        {
+            if (index >= _rows.Count)
             {
                 return false;
             }
@@ -3035,6 +3048,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     internal bool TryGetKnownViewCount(out int count)
     {
+        if (_rows is MemoryRowSource { IsFetching: true } mem)
+        {
+            mem.EnsureFetchComplete();
+        }
         int known = ViewKnownCount;
         if (known >= 0)
         {
@@ -3043,19 +3060,6 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         count = 0;
         return false;
-    }
-
-    internal int GetViewRowCount()
-    {
-        if (_viewMap is not null)
-        {
-            return _viewMap.Length;
-        }
-        if (_rows!.KnownCount >= 0)
-        {
-            return _rows.KnownCount;
-        }
-        return _rows.IsEmpty ? 0 : ScanToLast(out _) + 1;
     }
 
     internal bool TrySeekView(int viewIndex, out Failure? failure) =>
@@ -5479,6 +5483,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
         }
 
+        if (_rows is MemoryRowSource { IsFetching: true } memFetch)
+        {
+            memFetch.EnsureFetchComplete();
+        }
+
         int count = ViewKnownCount;
         int baseIdx;
         VarType startVt = startArg == 0 ? VarType.Empty : Args.TypeOf(startArg);
@@ -5532,7 +5541,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return NotImplemented("Recordset.Find with a non-enum Start bookmark");
         }
 
-        int idx = baseIdx + skipRecords * dir;
+        long idx = (long)baseIdx + (long)skipRecords * dir;
         if (_rows is ClientBatchRowSource cbRows)
         {
             if (cbRows.Buffer.IsLiveBinaryGuard && expr.ReferencesBinaryColumn(cbRows.Columns, out string? binCol))
@@ -5544,7 +5553,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             IReadOnlyList<ClientRow> view = cbRows.View;
             while (idx >= 0 && idx < count)
             {
-                bool matched = expr.MatchesClientRow(view[idx], out Failure? evalFail);
+                int pos = (int)idx;
+                bool matched = expr.MatchesClientRow(view[pos], out Failure? evalFail);
                 if (evalFail is not null)
                 {
                     return CallResult.Fail(evalFail);
@@ -5556,8 +5566,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     _eof = false;
                     _bothBofEofAfterForwardMove = false;
                     _suspendedAfterForwardMoveLast = false;
-                    _position = idx;
-                    cbRows.TrySeek(idx, out _);
+                    _position = pos;
+                    cbRows.TrySeek(pos, out _);
                     return CallResult.Nothing;
                 }
                 idx += dir;
@@ -5567,7 +5577,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             while (idx >= 0 && idx < count)
             {
-                int baseRow = _viewMap is not null ? _viewMap[idx] : idx;
+                int pos = (int)idx;
+                int baseRow = _viewMap is not null ? _viewMap[pos] : pos;
                 bool matched = expr.MatchesSnapshotRow(this, mem, baseRow, out Failure? evalFail);
                 if (evalFail is not null)
                 {
@@ -5580,7 +5591,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     _eof = false;
                     _bothBofEofAfterForwardMove = false;
                     _suspendedAfterForwardMoveLast = false;
-                    _position = idx;
+                    _position = pos;
                     _rows.TrySeek(baseRow, out _);
                     return CallResult.Nothing;
                 }
@@ -5591,9 +5602,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 169-180:
             // non-ForwardOnly server cursor Find (with or without Filter) scans rows via TrySeekView + MatchesRowSource.
-            while (idx >= 0)
+            while (idx >= 0 && idx <= int.MaxValue)
             {
-                if (!TrySeekView(idx, out MappedProviderError? seekProvErr, out Failure? seekFail))
+                int pos = (int)idx;
+                if (!TrySeekView(pos, out MappedProviderError? seekProvErr, out Failure? seekFail))
                 {
                     if (seekFail is not null)
                     {
@@ -5618,7 +5630,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     _eof = false;
                     _bothBofEofAfterForwardMove = false;
                     _suspendedAfterForwardMoveLast = false;
-                    _position = idx;
+                    _position = pos;
                     return CallResult.Nothing;
                 }
                 idx += dir;
@@ -6975,7 +6987,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return false;
         }
-        if (_rows is MemoryRowSource)
+        if (_rows is MemoryRowSource mem)
         {
             if (IsServerStaticBookmarkMode)
             {
@@ -6987,7 +6999,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 }
                 return TryBaseIndexToViewIndex(serverBase, out viewIndex);
             }
-            if (bookmarkValue < 1 || bookmarkValue > _rows.KnownCount)
+            if (bookmarkValue < 1)
+            {
+                return false;
+            }
+            if (bookmarkValue > _rows.KnownCount && mem.IsFetching)
+            {
+                mem.EnsureFetchComplete();
+            }
+            if (bookmarkValue > _rows.KnownCount)
             {
                 return false;
             }
@@ -8964,7 +8984,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             current = _position;
         }
-        int target = removedCurrent && delta > 0 ? current + delta - 1 : current + delta;
+        long target = removedCurrent && delta > 0 ? (long)current + delta - 1 : (long)current + delta;
         if (target < 0)
         {
             _bof = true;
@@ -8976,7 +8996,26 @@ internal sealed unsafe class RecordsetObject : AdoObject
             AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
             return CallResult.Nothing;
         }
-        if (!TrySeekView(target, out Failure? fail))
+        Failure? fail;
+        bool sought;
+        if (target <= int.MaxValue)
+        {
+            sought = TrySeekView((int)target, out fail);
+        }
+        else
+        {
+            fail = null;
+            if (_rows is MemoryRowSource { IsFetching: true } memMove)
+            {
+                memMove.EnsureFetchComplete();
+            }
+            if (ViewKnownCount < 0)
+            {
+                _ = TrySeekView(int.MaxValue, out fail);
+            }
+            sought = false;
+        }
+        if (!sought)
         {
             if (fail is not null)
             {
@@ -8997,7 +9036,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             _suspendedAfterForwardMoveLast = false;
             int afterKnown = ViewKnownCount;
-            _position = afterKnown >= 0 ? afterKnown : target;
+            _position = afterKnown >= 0 ? afterKnown : (int)Math.Min(target, int.MaxValue);
             ResetServerValueReadState();
             // r-q2-ado-misc/ado-events-recordset-moves #34-36: Move past end fires EndOfRecordset before MoveComplete.
             AdoEvents.EndOfRecordset(_events, this);
@@ -9009,7 +9048,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bothBofEofAfterForwardMove = false;
         _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
-        _position = target;
+        _position = (int)target;
         ResetServerValueReadState();
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
         return CallResult.Nothing;
@@ -9018,6 +9057,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private bool TryEnsureViewKnownCount(out int count, out Failure? failure)
     {
         failure = null;
+        if (_rows is MemoryRowSource { IsFetching: true } mem)
+        {
+            mem.EnsureFetchComplete();
+        }
         count = ViewKnownCount;
         if (count >= 0 || !_hasBookmarks)
         {

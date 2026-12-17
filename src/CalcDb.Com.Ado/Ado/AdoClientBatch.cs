@@ -47,7 +47,8 @@ internal sealed class ClientRow : IDisposable
         OwnedVariant[] original,
         OwnedVariant[] underlying,
         ClientRowState state,
-        long stagingOrder)
+        long stagingOrder,
+        bool isPersistedNew = false)
     {
         BookmarkId = bookmarkId;
         StoredRowId = storedRowId;
@@ -57,21 +58,25 @@ internal sealed class ClientRow : IDisposable
         ModifiedColumns = new bool[current.Length];
         State = state;
         StagingOrder = stagingOrder;
+        IsPersistedNew = isPersistedNew;
     }
 
     public long BookmarkId { get; }
 
     public RowId? StoredRowId { get; set; }
 
-    public OwnedVariant[] Current { get; }
+    public OwnedVariant[] Current { get; private set; }
 
-    public OwnedVariant[] Original { get; }
+    public OwnedVariant[] Original { get; private set; }
 
-    public OwnedVariant[] Underlying { get; }
+    public OwnedVariant[] Underlying { get; private set; }
 
     public bool[] ModifiedColumns { get; }
 
     public ClientRowState State { get; set; }
+
+    /// <summary>True when this <c>New</c> row was loaded from ADTG/XML persistence so non-AutoNumber <c>Null</c> cells override table <c>DefaultValue</c>s on reconnected <c>UpdateBatch</c> (BUG-CRB-091).</summary>
+    public bool IsPersistedNew { get; set; }
 
     /// <summary>True when the last <c>UpdateBatch</c> failed with <c>0x80040E38</c> on this row (<c>adRecConcurrencyViolation = 2048</c>).</summary>
     public bool ConcurrencyConflict { get; set; }
@@ -144,6 +149,7 @@ internal sealed class ClientRow : IDisposable
         InAffectedGroup = false;
         HasUnpostedPut = false;
         ImmediateOk = false;
+        IsPersistedNew = false;
         StagingOrder = 0;
     }
 
@@ -161,18 +167,53 @@ internal sealed class ClientRow : IDisposable
         InAffectedGroup = false;
         HasUnpostedPut = false;
         ImmediateOk = immediateOk;
+        IsPersistedNew = false;
         StagingOrder = 0;
     }
 
-    public void Dispose()
+    /// <summary>
+    /// Transition this row to <see cref="ClientRowState.Purged"/> in O(1), immediately disposing all native
+    /// <see cref="OwnedVariant"/> BSTR/SAFEARRAY payloads and clearing cached row addresses while keeping
+    /// <see cref="StatusValue"/> (<c>262144</c> / <c>adRecDBDeleted</c>) intact for held cursor/clone references (BUG-CRB-091).
+    /// </summary>
+    public void Purge()
+    {
+        if (State == ClientRowState.Purged)
+        {
+            return;
+        }
+        DisposeVariants();
+        State = ClientRowState.Purged;
+        StoredRowId = null;
+        ConcurrencyConflict = false;
+        InConflictingGroup = false;
+        InAffectedGroup = false;
+        HasUnpostedPut = false;
+        ImmediateOk = false;
+        IsPersistedNew = false;
+        StagingOrder = 0;
+    }
+
+    private void DisposeVariants()
     {
         for (int i = 0; i < Current.Length; i++)
         {
             Current[i].Dispose();
+        }
+        for (int i = 0; i < Original.Length; i++)
+        {
             Original[i].Dispose();
+        }
+        for (int i = 0; i < Underlying.Length; i++)
+        {
             Underlying[i].Dispose();
         }
+        Current = [];
+        Original = [];
+        Underlying = [];
     }
+
+    public void Dispose() => DisposeVariants();
 }
 
 /// <summary>Outcome of one row attempted during <c>UpdateBatch</c> or immediate <c>(3,3,3)</c> flush.</summary>
@@ -205,7 +246,6 @@ internal sealed unsafe class ClientRowBuffer
     private readonly bool _liveBinaryGuard;
     private readonly bool _isFabricated;
     private readonly List<ClientRow> _rows;
-    private readonly List<ClientRow> _purgedRows = [];
     private long _nextBookmarkId;
     private long _nextStagingOrder;
     private long _version;
@@ -285,11 +325,6 @@ internal sealed unsafe class ClientRowBuffer
             row.Dispose();
         }
         _rows.Clear();
-        foreach (ClientRow row in _purgedRows)
-        {
-            row.Dispose();
-        }
-        _purgedRows.Clear();
     }
 
     public static ClientRowBuffer? TryOpenTable(
@@ -581,7 +616,7 @@ internal sealed unsafe class ClientRowBuffer
                 maxStaging = staging;
             }
 
-            var row = new ClientRow(++bookmarkId, storedRowId: null, cur, orig, under, pr.State, staging);
+            var row = new ClientRow(++bookmarkId, storedRowId: null, cur, orig, under, pr.State, staging, isPersistedNew: pr.State == ClientRowState.New);
             for (int c = 0; c < colCount; c++)
             {
                 if (c < pr.ModifiedColumns.Length && pr.ModifiedColumns[c])
@@ -659,10 +694,6 @@ internal sealed unsafe class ClientRowBuffer
         for (int i = 0; i < _rows.Count; i++)
         {
             _rows[i].StoredRowId = null;
-        }
-        for (int i = 0; i < _purgedRows.Count; i++)
-        {
-            _purgedRows[i].StoredRowId = null;
         }
     }
 
@@ -910,6 +941,10 @@ internal sealed unsafe class ClientRowBuffer
     /// <summary>Stage a local <c>Delete</c> on <paramref name="row"/> (0 B disk write on <c>(3,3,4)</c>).</summary>
     public void StageDelete(ClientRow row)
     {
+        if (row.State == ClientRowState.Purged)
+        {
+            return;
+        }
         row.HasUnpostedPut = false;
         row.ImmediateOk = false;
         if (row.State == ClientRowState.New)
@@ -962,10 +997,6 @@ internal sealed unsafe class ClientRowBuffer
         {
             row.InAffectedGroup = false;
         }
-        foreach (ClientRow row in _purgedRows)
-        {
-            row.InAffectedGroup = false;
-        }
     }
 
     public ClientRow? FindByBookmark(long bookmarkId)
@@ -988,14 +1019,6 @@ internal sealed unsafe class ClientRowBuffer
     {
         _session?.Core.RefreshTableBeforeWrite(_tableName);
         BatchRowOutcome outcome = ApplySingleRow(row, updateCriteria, updateResync, isImmediate: true);
-        if (outcome.Succeeded && row.State == ClientRowState.Purged)
-        {
-            _rows.Remove(row);
-            if (!_purgedRows.Contains(row))
-            {
-                _purgedRows.Add(row);
-            }
-        }
         _version++;
         return outcome;
     }
@@ -1045,17 +1068,9 @@ internal sealed unsafe class ClientRowBuffer
         foreach (ClientRow row in pending)
         {
             BatchRowOutcome outcome = ApplySingleRow(row, updateCriteria, updateResync, isImmediate: false);
-            if (outcome.Succeeded)
+            if (outcome.Succeeded && row.State != ClientRowState.Purged)
             {
                 row.InAffectedGroup = true;
-                if (row.State == ClientRowState.Purged)
-                {
-                    _rows.Remove(row);
-                    if (!_purgedRows.Contains(row))
-                    {
-                        _purgedRows.Add(row);
-                    }
-                }
             }
             outcomes.Add(outcome);
         }
@@ -1199,16 +1214,12 @@ internal sealed unsafe class ClientRowBuffer
 
     private void PurgeRow(ClientRow row)
     {
-        row.State = ClientRowState.Purged;
-        row.ConcurrencyConflict = false;
-        row.InConflictingGroup = false;
-        row.HasUnpostedPut = false;
-        row.ImmediateOk = false;
-        _rows.Remove(row);
-        if (!_purgedRows.Contains(row))
+        if (row.State == ClientRowState.Purged)
         {
-            _purgedRows.Add(row);
+            return;
         }
+        row.Purge();
+        _rows.Remove(row);
         _version++;
     }
 
@@ -1269,7 +1280,20 @@ internal sealed unsafe class ClientRowBuffer
                 }
                 continue;
             }
-            if (!row.ModifiedColumns[i] && row.Current[i].Type == VarType.Null)
+            ColumnSemantics colSem = editContext.Semantics.Columns[col.Ordinal];
+            // Interim BUG-CRB-091 policy pending an ACE/MSPersist DefaultValue discriminator probe:
+            // assign persisted Null explicitly onto nullable non-AutoNumber/non-Boolean/non-calculated/non-complex
+            // columns so table DefaultValues do not overwrite persisted Null, while preserving AutoNumber generation,
+            // Required+DefaultValue columns, and non-nullable YesNo DefaultValues.
+            bool assignPersistedNull = row.IsPersistedNew
+                && !col.IsAutoNumber
+                && !colSem.Required
+                && col.TypeCode != NativeTypes.Boolean
+                && col.CalculatedResultType is null
+                && colSem.CalculatedStatus == CalculatedBindStatus.None
+                && (col.ExtendedFlags & 0xC0) == 0
+                && col.TypeCode != NativeTypes.Complex;
+            if (!row.ModifiedColumns[i] && !assignPersistedNull && row.Current[i].Type == VarType.Null)
             {
                 continue;
             }
@@ -1475,10 +1499,7 @@ internal sealed unsafe class ClientRowBuffer
             return MapFrameFailure(row, delRes.Error, delRes.Open, delRes.Detail);
         }
 
-        row.State = ClientRowState.Purged;
-        row.ConcurrencyConflict = false;
-        row.InConflictingGroup = false;
-        row.HasUnpostedPut = false;
+        PurgeRow(row);
         return new BatchRowOutcome(row, Succeeded: true, null, null);
     }
 

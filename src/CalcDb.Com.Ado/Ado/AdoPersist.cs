@@ -451,8 +451,14 @@ internal static unsafe class AdoAdtgCodec
                     {
                         goto Invalid;
                     }
-                    if (!TryParseColumnDescriptor(bytes.Slice(pos, len), out PersistedColumn? col))
+                    if (!TryParseColumnDescriptor(bytes.Slice(pos, len), out PersistedColumn? col, out Failure? colRefusal))
                     {
+                        if (colRefusal is not null)
+                        {
+                            DisposeRows(rows);
+                            error = colRefusal;
+                            return false;
+                        }
                         goto Invalid;
                     }
                     columns.Add(col!);
@@ -594,9 +600,10 @@ internal static unsafe class AdoAdtgCodec
         return ms.ToArray();
     }
 
-    private static bool TryParseColumnDescriptor(ReadOnlySpan<byte> body, out PersistedColumn? column)
+    private static bool TryParseColumnDescriptor(ReadOnlySpan<byte> body, out PersistedColumn? column, out Failure? refusal)
     {
         column = null;
+        refusal = null;
         if (body.Length < 29)
         {
             return false;
@@ -644,10 +651,18 @@ internal static unsafe class AdoAdtgCodec
             pos += propLen;
             if (propId == ColPropBaseTable)
             {
+                if ((propLen & 1) != 0)
+                {
+                    return false;
+                }
                 baseTable = Encoding.Unicode.GetString(propBytes);
             }
             else if (propId == ColPropBaseColumn)
             {
+                if ((propLen & 1) != 0)
+                {
+                    return false;
+                }
                 baseColumn = Encoding.Unicode.GetString(propBytes);
             }
             else if (propId == ColPropIsKeyColumn && propLen >= 1)
@@ -656,6 +671,11 @@ internal static unsafe class AdoAdtgCodec
             }
         }
 
+        if (dbType == 0x0014) // DBTYPE_I8 (adBigInt = 20): no retained ACE/MSPersist ADTG record
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoPersistAdtgType", $"ADTG persistence for ADO field type 20 ('{name}') is not recorded");
+            return false;
+        }
         if (!TryMapDbTypeToAdoType(dbType, attributes, out int adoType))
         {
             return false;
@@ -1409,9 +1429,9 @@ internal static unsafe class AdoXmlPersistCodec
                 error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidXmlMessage);
                 return false;
             }
-            if (!TryParseXmlColumn(attrEl, dtEl, colName, dtNs, rsNs, out PersistedColumn? col))
+            if (!TryParseXmlColumn(attrEl, dtEl, colName, dtNs, rsNs, out PersistedColumn? col, out Failure? colRefusal))
             {
-                error = AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidXmlMessage);
+                error = colRefusal ?? AdoObject.PersistenceFailure(AdoObject.HResultFail, AdoPersistence.InvalidXmlMessage);
                 return false;
             }
             columns.Add(col!);
@@ -1708,9 +1728,11 @@ internal static unsafe class AdoXmlPersistCodec
         string name,
         XNamespace dtNs,
         XNamespace rsNs,
-        out PersistedColumn? col)
+        out PersistedColumn? col,
+        out Failure? refusal)
     {
         col = null;
+        refusal = null;
         string? dtType = (string?)dtEl.Attribute(dtNs + "type");
         string? dbType = (string?)dtEl.Attribute(rsNs + "dbtype");
         bool isLong = string.Equals((string?)dtEl.Attribute(rsNs + "long"), "true", StringComparison.OrdinalIgnoreCase);
@@ -1731,6 +1753,9 @@ internal static unsafe class AdoXmlPersistCodec
                 adoType = 3; definedSize = 4; break;
             case "i2":
                 adoType = 2; definedSize = 2; break;
+            case "i8":
+                refusal = Failure.NotModelled("NotModelled.AdoPersistXmlType", $"XML persistence for ADO field type 20 ('{name}') is not recorded");
+                return false;
             case "ui1":
                 adoType = 17; definedSize = 1; break;
             case "r4":
