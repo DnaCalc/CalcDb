@@ -43,11 +43,10 @@ internal static partial class Program
             Launch = sessionId => new OwnedWorker.PooledConnection(worker, poolDir, sessionId, dialogs),
             Prepare = token => store.PrepareAttempt(token, tooling, book),
             RunOwned = token => RunAttempt(store, token, options, repo),
-            // A capture with a prehistory is kept apart from the cards' folders, as reuse keeps it (OR-REUSE).
+            // A capture with a prehistory is kept apart from the cards' folders, as reuse keeps it (OR-REUSE);
+            // tier-2 captures (Session is null) and fresh-worker captures (Position == 0, Prehistory empty) retain into the card's folder.
             Retain = attemptId => RetainAttempt(store, attemptId, "broker capture: record", evidenceDir, artifactsDir,
-                EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(attemptId), "capture.json")).Session is null
-                    ? null
-                    : Path.Combine(evidenceDir, "r-oracle-1", "or-reuse", attemptId + ".json")),
+                BrokerRetentionPath(evidenceDir, attemptId, EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(attemptId), "capture.json")))),
         };
         using var broker = new OracleBroker(store, brokerOptions, host);
         using var endpoint = new BrokerEndpoint(broker, pipe);
@@ -65,6 +64,17 @@ internal static partial class Program
         Console.WriteLine(broker.Status().Line());
         return 0;
     }
+
+    /// <summary>
+    /// Retention target for a broker capture (BUG-CRB-127): only captures that ran with a non-empty prehistory
+    /// (<c>Position &gt; 0</c> or <c>Prehistory.Count &gt; 0</c>) are routed into <c>evidence/r-oracle-1/or-reuse/</c>;
+    /// tier-2 owned captures (<c>Session is null</c>) and zero-prehistory <c>--isolation fresh-worker</c> captures
+    /// return null so <see cref="RetainAttempt"/> retains them into the card's own folder.
+    /// </summary>
+    internal static string? BrokerRetentionPath(string evidenceDir, string attemptId, Capture capture) =>
+        capture.Session is { } s && (s.Position > 0 || s.Prehistory.Count > 0)
+            ? Path.Combine(evidenceDir, "r-oracle-1", "or-reuse", attemptId + ".json")
+            : null;
 
     /// <summary>Ask the broker to shut down and wait until its pipe is gone (its workers retired).</summary>
     private static int StopBroker(string pipe)
@@ -241,7 +251,7 @@ internal static partial class Program
         var retained = new ArtifactStore(artifactsDir, Path.Combine(store.Root, "cas"));
         var fresh = Directory.EnumerateFiles(dir, "*.json", SearchOption.AllDirectories)
             .Select(EvidenceJson.Read<EvidenceRecord>)
-            .Where(r => r.Manifest.IsComplete && r.Capture is { } c && (c.Session is null || c.Session.Position == 0))
+            .Where(r => r.Manifest.IsComplete && r.Capture is { } c && (c.Session is null || (c.Session.Position == 0 && c.Session.Prehistory.Count == 0)))
             .GroupBy(r => r.QuestionKey)
             .ToDictionary(g => g.Key, g => g.OrderBy(r => r.Manifest.SealedUtc).Last(), StringComparer.Ordinal);
         var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);

@@ -219,16 +219,21 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// The retained oracle record of the same question key (the latest complete one), or null. Only one-attempt captures
-    /// qualify: an answer from a long-lived worker carries a prehistory (OR-REUSE) and is never the oracle of a comparison.
+    /// The retained oracle record of the same question key (the latest complete one), or null. Only zero-prehistory
+    /// captures qualify (one-attempt tier-2 captures where <see cref="Capture.Session"/> is null, or <c>fresh-worker</c>
+    /// captures at position 0 with empty prehistory; BUG-CRB-127): an answer from a reused long-lived worker carries a
+    /// prehistory (OR-REUSE) and is never the oracle of a comparison.
     /// </summary>
-    private static EvidenceRecord? OracleRecord(string evidenceDir, Question question)
+    internal static EvidenceRecord? OracleRecord(string evidenceDir, Question question)
     {
         string probeDir = Path.Combine(evidenceDir, question.Probe.Replace('/', Path.DirectorySeparatorChar));
         string key = question.Key();
         return !Directory.Exists(probeDir) ? null : Directory.EnumerateFiles(probeDir, "*.json")
             .Select(EvidenceJson.Read<EvidenceRecord>)
-            .Where(r => r.Manifest.QuestionKey == key && r.Manifest.IsComplete && r.Capture is { Session: null })
+            .Where(r => r.Manifest.QuestionKey == key
+                && r.Manifest.IsComplete
+                && r.Capture is { } c
+                && (c.Session is null || (c.Session.Position == 0 && c.Session.Prehistory.Count == 0)))
             .OrderBy(r => r.Manifest.SealedUtc)
             .LastOrDefault();
     }
@@ -246,10 +251,11 @@ internal static partial class Program
             string other => throw new ArgumentException($"Unknown --rule '{other}'; expected calls.trace or calls.structural."),
         };
 
-    /// <summary>The verdict of a candidate attempt against the retained oracle answer, with the oracle capture it used (if any).</summary>
-    private static (Corpus.ComparisonRecord Verdict, Capture? Oracle) CompareWithOracle(JobStore store, CaptureManifest manifest, Question question, string evidenceDir, Corpus.ComparisonRule rule)
+    /// <summary>The verdict of a candidate attempt against the retained oracle answer (including all peer participant captures; BUG-CRB-127), with the oracle capture and peer captures it used (if any).</summary>
+    internal static (Corpus.ComparisonRecord Verdict, Capture? Oracle, IReadOnlyDictionary<string, Capture>? OracleParticipants) CompareWithOracle(JobStore store, CaptureManifest manifest, Question question, string evidenceDir, Corpus.ComparisonRule rule)
     {
-        string capturePath = Path.Combine(store.AttemptDirectory(manifest.AttemptId), "capture.json");
+        string attemptDir = store.AttemptDirectory(manifest.AttemptId);
+        string capturePath = Path.Combine(attemptDir, "capture.json");
         EvidenceRecord? oracle = OracleRecord(evidenceDir, question);
         if (oracle is null || !File.Exists(capturePath))
         {
@@ -260,23 +266,139 @@ internal static partial class Program
                 CandidateCapture = manifest.AttemptId,
                 Rule = rule.Key,
                 Status = Corpus.ComparisonStatus.Missing,
-            }, null);
+            }, null, null);
         }
         // Files compare by their bytes outside ACE's clock fields where both files' bytes can be found (revision 8),
         // or structurally across II-15 §14's 4 views under calls.structural@2. ACE's side comes only from retained
         // artifacts: a verdict rests on retained observations (The Plan §2.4), never on an oracle attempt that happens to
         // remain in a local store.
         var retained = new ArtifactStore(Path.Combine(evidenceDir, "artifacts"), Path.Combine(store.Root, "cas"));
-        return (Corpus.CallTraceComparison.Compare(question.Probe, oracle.Manifest.AttemptId, oracle.Capture!, manifest.AttemptId, EvidenceJson.Read<Capture>(capturePath), "CalcDb.dll", rule,
-            oracleFiles: sha => retained.Locate(sha) is { } kept ? File.ReadAllBytes(kept) : null,
-            candidateFiles: AttemptFiles(store, retained, manifest.AttemptId, manifest.Artifacts)), oracle.Capture);
+        Func<string, byte[]?> oracleFiles = sha => retained.Locate(sha) is { } kept ? File.ReadAllBytes(kept) : null;
+        Func<string, byte[]?> candidateFiles = AttemptFiles(store, retained, manifest.AttemptId, manifest.Artifacts);
+        Corpus.ComparisonRecord primary = Corpus.CallTraceComparison.Compare(
+            question.Probe,
+            oracle.Manifest.AttemptId,
+            oracle.Capture!,
+            manifest.AttemptId,
+            EvidenceJson.Read<Capture>(capturePath),
+            "CalcDb.dll",
+            rule,
+            oracleFiles: oracleFiles,
+            candidateFiles: candidateFiles);
+
+        var candidatePeerFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string peerPath in Directory.EnumerateFiles(attemptDir, "capture.*.json"))
+        {
+            string fileName = Path.GetFileNameWithoutExtension(peerPath);
+            if (fileName.Length > "capture.".Length)
+            {
+                candidatePeerFiles[fileName["capture.".Length..]] = peerPath;
+            }
+        }
+        IReadOnlyDictionary<string, Capture>? oraclePeers = oracle.ParticipantCaptures;
+        if ((oraclePeers is null || oraclePeers.Count == 0) && candidatePeerFiles.Count == 0)
+        {
+            return (primary, oracle.Capture, null);
+        }
+
+        const int maxMergedDifferences = 16;
+        Corpus.ComparisonStatus status = primary.Status;
+        var differences = new List<Corpus.Difference>(primary.Differences);
+        var notes = new List<string>(primary.Notes);
+        bool truncated = primary.DifferencesTruncated;
+
+        static Corpus.ComparisonStatus CombineStatus(Corpus.ComparisonStatus current, Corpus.ComparisonStatus next)
+        {
+            static int Rank(Corpus.ComparisonStatus s) => s switch
+            {
+                Corpus.ComparisonStatus.Matched => 0,
+                Corpus.ComparisonStatus.AcceptedDifference => 1,
+                Corpus.ComparisonStatus.Unresolved => 2,
+                Corpus.ComparisonStatus.Mismatched => 3,
+                Corpus.ComparisonStatus.EvidenceIncomplete => 4,
+                Corpus.ComparisonStatus.Missing => 5,
+                _ => 3,
+            };
+            return Rank(next) > Rank(current) ? next : current;
+        }
+
+        void AddDifference(Corpus.Difference diff)
+        {
+            if (differences.Count < maxMergedDifferences)
+            {
+                differences.Add(diff);
+            }
+            else
+            {
+                truncated = true;
+            }
+        }
+
+        IEnumerable<string> peerNames = (oraclePeers?.Keys ?? Enumerable.Empty<string>())
+            .Union(candidatePeerFiles.Keys, StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal);
+        foreach (string peerName in peerNames)
+        {
+            Capture? oraclePeer = null;
+            bool hasOraclePeer = oraclePeers is not null && oraclePeers.TryGetValue(peerName, out oraclePeer);
+            bool hasCandidatePeer = candidatePeerFiles.TryGetValue(peerName, out string? candPeerPath);
+            if (!hasOraclePeer)
+            {
+                status = CombineStatus(status, Corpus.ComparisonStatus.Mismatched);
+                AddDifference(new Corpus.Difference($"{peerName}:capture", "(absent)", $"capture.{peerName}.json", "participant"));
+                continue;
+            }
+            if (!hasCandidatePeer)
+            {
+                status = CombineStatus(status, Corpus.ComparisonStatus.Mismatched);
+                AddDifference(new Corpus.Difference($"{peerName}:capture", $"capture.{peerName}.json", "(missing)", "participant"));
+                continue;
+            }
+            Corpus.ComparisonRecord peerVerdict = Corpus.CallTraceComparison.Compare(
+                question.Probe,
+                oracle.Manifest.AttemptId,
+                oraclePeer!,
+                manifest.AttemptId,
+                EvidenceJson.Read<Capture>(candPeerPath!),
+                "CalcDb.dll",
+                rule,
+                oracleFiles: oracleFiles,
+                candidateFiles: candidateFiles);
+            status = CombineStatus(status, peerVerdict.Status);
+            if (peerVerdict.DifferencesTruncated)
+            {
+                truncated = true;
+            }
+            foreach (Corpus.Difference d in peerVerdict.Differences)
+            {
+                AddDifference(d with { Path = $"{peerName}:{d.Path}" });
+            }
+            foreach (string note in peerVerdict.Notes)
+            {
+                notes.Add($"{peerName}: {note}");
+            }
+        }
+
+        var merged = new Corpus.ComparisonRecord
+        {
+            CaseId = primary.CaseId,
+            OracleCapture = primary.OracleCapture,
+            CandidateCapture = primary.CandidateCapture,
+            Rule = primary.Rule,
+            Status = status,
+            FirstDifference = differences.FirstOrDefault(),
+            Differences = differences,
+            DifferencesTruncated = truncated,
+            Notes = notes,
+        };
+        return (merged, oracle.Capture, oraclePeers);
     }
 
     /// <summary>One question of a batch: its attempt and, when compared, the verdict and the oracle capture it used.</summary>
-    internal sealed record BatchOutcome(Question Question, CaptureManifest Manifest, Corpus.ComparisonRecord? Verdict, Capture? Oracle);
+    internal sealed record BatchOutcome(Question Question, CaptureManifest Manifest, Corpus.ComparisonRecord? Verdict, Capture? Oracle, IReadOnlyDictionary<string, Capture>? OracleParticipants = null);
 
     /// <summary>What one question of a batch produced before anything about it is printed, appended or retained.</summary>
-    internal sealed record BatchRun(Question Question, CaptureManifest Manifest, string Failed, Corpus.ComparisonRecord? Verdict, Capture? Oracle);
+    internal sealed record BatchRun(Question Question, CaptureManifest Manifest, string Failed, Corpus.ComparisonRecord? Verdict, Capture? Oracle, IReadOnlyDictionary<string, Capture>? OracleParticipants = null);
 
     private static int Batch(JobStore store, Options options, string repo, string evidenceDir, string artifactsDir, Action<BatchOutcome>? observe = null)
     {
@@ -313,7 +435,7 @@ internal static partial class Program
                 q => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, q, compare, rule));
         foreach (BatchRun run in runs)
         {
-            (Question question, CaptureManifest manifest, string failed, _, _) = run;
+            (Question question, CaptureManifest manifest, string failed, _, _, _) = run;
             Console.WriteLine($"{(manifest.IsComplete ? "OK  " : "INC ")} {question.Probe,-58} {manifest.Execution,-15} {failed}");
             if (!manifest.IsComplete)
             {
@@ -328,7 +450,7 @@ internal static partial class Program
             complete++;
             if (run.Verdict is { } verdict)
             {
-                observe?.Invoke(new BatchOutcome(question, manifest, verdict, run.Oracle));
+                observe?.Invoke(new BatchOutcome(question, manifest, verdict, run.Oracle, run.OracleParticipants));
                 ledger.Append(verdict);
                 EvidenceJson.AppendLine(Path.Combine(store.Root, "comparisons.jsonl"), verdict);
                 Console.WriteLine($"       {verdict.Status} against {verdict.OracleCapture}{(verdict.DifferencesTruncated ? " (differences truncated)" : "")}");
@@ -433,12 +555,12 @@ internal static partial class Program
             }
             return new BatchRun(question, manifest, string.Join(" ", failures), null, null);
         }
-        (Corpus.ComparisonRecord verdict, Capture? oracle) = CompareWithOracle(store, manifest, question, evidenceDir, rule);
+        (Corpus.ComparisonRecord verdict, Capture? oracle, IReadOnlyDictionary<string, Capture>? oracleParticipants) = CompareWithOracle(store, manifest, question, evidenceDir, rule);
         if (pruneCandidate)
         {
             PruneCandidateWorkingFiles(store, manifest.AttemptId, preserveArtifacts);
         }
-        return new BatchRun(question, manifest, string.Join(" ", failures), verdict, oracle);
+        return new BatchRun(question, manifest, string.Join(" ", failures), verdict, oracle, oracleParticipants);
     }
 
     /// <summary>

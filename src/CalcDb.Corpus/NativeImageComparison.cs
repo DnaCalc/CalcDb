@@ -237,7 +237,7 @@ public static partial class NativeImageComparison
 
         CompareLinkedTables(oracle.LinkedTables, candidate.LinkedTables, oracleAttemptDirectory, candidateAttemptDirectory, addFinding);
         CompareQueries(oracle.Queries, candidate.Queries, addFinding);
-        CompareRelationships(oracle.Relationships, candidate.Relationships, addFinding);
+        CompareRelationships(oracle.Relationships, candidate.Relationships, oracleComplex, candidateComplex, addFinding);
         CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
         CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, addFinding);
     }
@@ -505,16 +505,100 @@ public static partial class NativeImageComparison
         string CanonicalFlatName,
         string Signature);
 
+    private sealed record ComplexTableBinding(
+        InspectedTable ParentTable,
+        string ColumnName,
+        int ParentColumnIndex,
+        InspectedTable FlatTable,
+        int FlatIdColIndex,
+        int FlatFkColIndex,
+        int[] FlatPayloadColIndices);
+
     private sealed class ComplexCatalogMap
     {
         public Dictionary<int, string> CanonicalFlatNamesById { get; } = [];
+        public Dictionary<string, string> CanonicalFlatNamesByRawName { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, ComplexColumnEntry> EntriesByKey { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<int, List<ComplexTableBinding>> BindingsByParentId { get; } = [];
+        public Dictionary<int, ComplexTableBinding> BindingsByFlatId { get; } = [];
         public List<(string ErrorCode, string Path, string Message)> MalformedEntries { get; } = [];
 
         public string CanonicalTableName(InspectedTable table) =>
             CanonicalFlatNamesById.TryGetValue(table.Entry.Id, out string? canonical) ? canonical : table.Entry.Name;
 
         public bool IsCanonicalFlatTable(int tableId) => CanonicalFlatNamesById.ContainsKey(tableId);
+
+        public string CanonicalizeFlatName(string tableName) =>
+            CanonicalFlatNamesByRawName.TryGetValue(tableName, out string? canonical) ? canonical : tableName;
+
+        public string CanonicalizeFlatNameInText(string text)
+        {
+            if (string.IsNullOrEmpty(text) || CanonicalFlatNamesByRawName.Count == 0)
+            {
+                return text;
+            }
+            if (CanonicalFlatNamesByRawName.TryGetValue(text, out string? exact))
+            {
+                return exact;
+            }
+            string result = text;
+            foreach (KeyValuePair<string, string> kv in CanonicalFlatNamesByRawName.OrderByDescending(p => p.Key.Length))
+            {
+                if (result.Contains(kv.Key, StringComparison.OrdinalIgnoreCase))
+                {
+                    result = result.Replace(kv.Key, kv.Value, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            return result;
+        }
+    }
+
+    private static bool TryFindFlatKeyColumns(
+        TableDefinition flatDef,
+        out int idColIndex,
+        out int fkColIndex,
+        out int[] payloadColIndices)
+    {
+        idColIndex = -1;
+        fkColIndex = -1;
+        int idCount = 0;
+        int fkCount = 0;
+        for (int i = 0; i < flatDef.Columns.Count; i++)
+        {
+            ColumnDescriptor col = flatDef.Columns[i];
+            if (col.TypeCode == NativeTypes.Long)
+            {
+                bool isId = (col.ExtendedFlags & 0x08) != 0 && (col.ExtendedFlags & 0x04) == 0;
+                bool isFk = (col.ExtendedFlags & 0x04) != 0 && (col.ExtendedFlags & 0x08) == 0;
+                if (isId)
+                {
+                    idColIndex = i;
+                    idCount++;
+                }
+                else if (isFk)
+                {
+                    fkColIndex = i;
+                    fkCount++;
+                }
+            }
+        }
+        if (idCount != 1 || fkCount != 1)
+        {
+            idColIndex = -1;
+            fkColIndex = -1;
+            payloadColIndices = [];
+            return false;
+        }
+        var payload = new List<int>(flatDef.Columns.Count - 2);
+        for (int i = 0; i < flatDef.Columns.Count; i++)
+        {
+            if (i != idColIndex && i != fkColIndex)
+            {
+                payload.Add(i);
+            }
+        }
+        payloadColIndices = [.. payload];
+        return payloadColIndices.Length > 0;
     }
 
     private static ComplexCatalogMap ExtractComplexCatalogMap(NativeImageReport report)
@@ -582,11 +666,14 @@ public static partial class NativeImageComparison
             }
 
             ColumnDescriptor? complexCol = null;
-            foreach (ColumnDescriptor cd in parentTable.Definition.Columns)
+            int complexColIndex = -1;
+            for (int cIdx = 0; cIdx < parentTable.Definition.Columns.Count; cIdx++)
             {
+                ColumnDescriptor cd = parentTable.Definition.Columns[cIdx];
                 if (string.Equals(cd.Name, colName, StringComparison.OrdinalIgnoreCase) && cd.TypeCode == NativeTypes.Complex)
                 {
                     complexCol = cd;
+                    complexColIndex = cIdx;
                     break;
                 }
             }
@@ -625,9 +712,21 @@ public static partial class NativeImageComparison
                 map.MalformedEntries.Add(("SchemaComplexColumnsDuplicate", $"MSysComplexColumns[{key}]", $"Duplicate MSysComplexColumns flat table id {flatId}."));
                 continue;
             }
+            map.CanonicalFlatNamesByRawName.TryAdd(flatTable.Entry.Name, canonicalFlat);
             if (!map.EntriesByKey.TryAdd(key, new ComplexColumnEntry(key, canonicalFlat, sig)))
             {
                 map.MalformedEntries.Add(("SchemaComplexColumnsDuplicate", $"MSysComplexColumns[{key}]", $"Duplicate MSysComplexColumns entry '{key}'."));
+                continue;
+            }
+            if (TryFindFlatKeyColumns(flatTable.Definition, out int flatIdCol, out int flatFkCol, out int[] flatPayloadCols))
+            {
+                var binding = new ComplexTableBinding(parentTable, colName, complexColIndex, flatTable, flatIdCol, flatFkCol, flatPayloadCols);
+                map.BindingsByFlatId[flatId] = binding;
+                if (!map.BindingsByParentId.TryGetValue(conceptualId, out List<ComplexTableBinding>? parentList))
+                {
+                    map.BindingsByParentId[conceptualId] = parentList = [];
+                }
+                parentList.Add(binding);
             }
         }
         return map;
@@ -755,7 +854,17 @@ public static partial class NativeImageComparison
             }
 
             string qPath = $"query[{oq!.Name}]";
-            if (oq.FlagClass != cq!.FlagClass)
+            if (!string.Equals(oq.Name, cq!.Name, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaQueryNameMismatch",
+                    qPath,
+                    $"QueryDef name casing differs: expected '{oq.Name}', actual '{cq.Name}'.",
+                    Expected: oq.Name,
+                    Actual: cq.Name));
+            }
+            if (oq.FlagClass != cq.FlagClass)
             {
                 addFinding(new StructuralFinding(
                     StructuralView.CatalogAndSchema,
@@ -819,11 +928,13 @@ public static partial class NativeImageComparison
     private static void CompareRelationships(
         IReadOnlyList<Relationship> oracle,
         IReadOnlyList<Relationship> candidate,
+        ComplexCatalogMap oracleComplex,
+        ComplexCatalogMap candidateComplex,
         Action<StructuralFinding> addFinding)
     {
-        var oByName = ToSafeLookup(oracle, r => r.Name, StringComparer.OrdinalIgnoreCase,
+        var oByName = ToSafeLookup(oracle, r => oracleComplex.CanonicalizeFlatNameInText(r.Name), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateRelation", $"oracle.relation[{dup.Name}]", $"Oracle contains duplicate relationship '{dup.Name}'.")));
-        var cByName = ToSafeLookup(candidate, r => r.Name, StringComparer.OrdinalIgnoreCase,
+        var cByName = ToSafeLookup(candidate, r => candidateComplex.CanonicalizeFlatNameInText(r.Name), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateRelation", $"relation[{dup.Name}]", $"Candidate contains duplicate relationship '{dup.Name}'.")));
 
         foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
@@ -853,8 +964,8 @@ public static partial class NativeImageComparison
                 continue;
             }
 
-            string expSig = RelationSignature(orRel!);
-            string actSig = RelationSignature(crRel!);
+            string expSig = RelationSignature(orRel!, oracleComplex);
+            string actSig = RelationSignature(crRel!, candidateComplex);
             if (expSig != actSig)
             {
                 addFinding(new StructuralFinding(
@@ -1269,10 +1380,10 @@ public static partial class NativeImageComparison
         return notAdmitted;
     }
 
-    private static string RelationSignature(Relationship r) =>
+    private static string RelationSignature(Relationship r, ComplexCatalogMap complex) =>
         string.Create(
             CultureInfo.InvariantCulture,
-            $"name={r.Name};table={r.Table};foreign={r.ForeignTable};attrs=0x{r.Attributes:X8};cols=[{string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"))}]");
+            $"name={complex.CanonicalizeFlatNameInText(r.Name)};table={complex.CanonicalizeFlatName(r.Table)};foreign={complex.CanonicalizeFlatName(r.ForeignTable)};attrs=0x{r.Attributes:X8};cols=[{string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"))}]");
 
     private static void ComparePropertyBlobs(
         string path,
@@ -1388,8 +1499,31 @@ public static partial class NativeImageComparison
                 continue;
             }
 
-            List<(ulong Digest, byte[] Bytes, InspectedRow Row)> left = BuildSortedRowKeys(ot.Rows, digest);
-            List<(ulong Digest, byte[] Bytes, InspectedRow Row)> right = BuildSortedRowKeys(ct.Rows, digest);
+            List<(ulong Digest, byte[] Bytes, InspectedRow Row)> left;
+            List<(ulong Digest, byte[] Bytes, InspectedRow Row)> right;
+            if (oracleComplex.BindingsByFlatId.TryGetValue(ot.Entry.Id, out ComplexTableBinding? oFlat)
+                && candidateComplex.BindingsByFlatId.TryGetValue(ct.Entry.Id, out ComplexTableBinding? cFlat)
+                && oFlat.FlatPayloadColIndices.SequenceEqual(cFlat.FlatPayloadColIndices))
+            {
+                // Verify referential integrity / orphan-free flat rows on both sides, then compare payload columns only
+                // so internal ComplexID and flat-table surrogate PK numbering differences never cause false mismatches.
+                CheckComplexFlatOrphans(oFlat, isOracle: true, addFinding);
+                CheckComplexFlatOrphans(cFlat, isOracle: false, addFinding);
+                left = BuildSortedFlatPayloadRowKeys(ot.Rows, oFlat.FlatPayloadColIndices, digest);
+                right = BuildSortedFlatPayloadRowKeys(ct.Rows, cFlat.FlatPayloadColIndices, digest);
+            }
+            else if (oracleComplex.BindingsByParentId.TryGetValue(ot.Entry.Id, out List<ComplexTableBinding>? oParentBindings)
+                && candidateComplex.BindingsByParentId.TryGetValue(ct.Entry.Id, out List<ComplexTableBinding>? cParentBindings)
+                && oParentBindings.Count == cParentBindings.Count)
+            {
+                left = BuildSortedComplexParentRowKeys(ot.Rows, oParentBindings, digest);
+                right = BuildSortedComplexParentRowKeys(ct.Rows, cParentBindings, digest);
+            }
+            else
+            {
+                left = BuildSortedRowKeys(ot.Rows, digest);
+                right = BuildSortedRowKeys(ct.Rows, digest);
+            }
 
             int i = 0, j = 0;
             while (i < left.Count || j < right.Count)
@@ -1443,6 +1577,141 @@ public static partial class NativeImageComparison
         }
         list.Sort(static (x, y) => CompareKeys(x, y));
         return list;
+    }
+
+    private static void CheckComplexFlatOrphans(ComplexTableBinding binding, bool isOracle, Action<StructuralFinding> addFinding)
+    {
+        var referencedIds = new HashSet<long>();
+        foreach (InspectedRow parentRow in binding.ParentTable.Rows)
+        {
+            NativeValue v = parentRow.Values[binding.ParentColumnIndex];
+            if (v.Kind == NativeKind.Long)
+            {
+                referencedIds.Add(v.Integer);
+            }
+        }
+        string prefix = isOracle ? "oracle." : "";
+        foreach (InspectedRow flatRow in binding.FlatTable.Rows)
+        {
+            NativeValue idVal = flatRow.Values[binding.FlatIdColIndex];
+            if (idVal.Kind != NativeKind.Long || !referencedIds.Contains(idVal.Integer))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.LogicalRows,
+                    "ComplexOrphanFlatRow",
+                    $"{prefix}table[{binding.FlatTable.Entry.Name}].rows",
+                    $"Complex flat table '{binding.FlatTable.Entry.Name}' has orphan row at {flatRow.Root} with ComplexID={idVal} not referenced by '{binding.ParentTable.Entry.Name}.{binding.ColumnName}'.",
+                    Expected: isOracle ? "(orphan in oracle)" : "referenced ComplexID",
+                    Actual: isOracle ? $"ComplexID={idVal}" : $"orphan ComplexID={idVal} at {flatRow.Root}"));
+            }
+        }
+    }
+
+    private static byte[] EncodeProjectedRow(NativeValue[] values, int[] indices)
+    {
+        NativeValue[] projected = new NativeValue[indices.Length];
+        for (int i = 0; i < indices.Length; i++)
+        {
+            projected[i] = values[indices[i]];
+        }
+        return EncodeCanonicalRow(projected);
+    }
+
+    private static List<(ulong Digest, byte[] Bytes, InspectedRow Row)> BuildSortedFlatPayloadRowKeys(
+        IReadOnlyList<InspectedRow> rows,
+        int[] payloadIndices,
+        RowDigest digest)
+    {
+        var list = new List<(ulong, byte[], InspectedRow)>(rows.Count);
+        foreach (InspectedRow r in rows)
+        {
+            byte[] encoded = EncodeProjectedRow(r.Values, payloadIndices);
+            list.Add((digest(encoded), encoded, r));
+        }
+        list.Sort(static (x, y) => CompareKeys(x, y));
+        return list;
+    }
+
+    private static List<(ulong Digest, byte[] Bytes, InspectedRow Row)> BuildSortedComplexParentRowKeys(
+        IReadOnlyList<InspectedRow> parentRows,
+        List<ComplexTableBinding> bindings,
+        RowDigest digest)
+    {
+        var flatGroupsByCol = new Dictionary<int, Dictionary<long, List<byte[]>>>(bindings.Count);
+        foreach (ComplexTableBinding b in bindings)
+        {
+            var byId = new Dictionary<long, List<byte[]>>();
+            foreach (InspectedRow flatRow in b.FlatTable.Rows)
+            {
+                NativeValue idVal = flatRow.Values[b.FlatIdColIndex];
+                if (idVal.Kind != NativeKind.Long)
+                {
+                    continue;
+                }
+                if (!byId.TryGetValue(idVal.Integer, out List<byte[]>? payloads))
+                {
+                    byId[idVal.Integer] = payloads = [];
+                }
+                payloads.Add(EncodeProjectedRow(flatRow.Values, b.FlatPayloadColIndices));
+            }
+            foreach (List<byte[]> payloads in byId.Values)
+            {
+                payloads.Sort(static (a, c) => a.AsSpan().SequenceCompareTo(c));
+            }
+            flatGroupsByCol[b.ParentColumnIndex] = byId;
+        }
+
+        var list = new List<(ulong, byte[], InspectedRow)>(parentRows.Count);
+        foreach (InspectedRow r in parentRows)
+        {
+            byte[] encoded = EncodeComplexParentRow(r.Values, flatGroupsByCol);
+            list.Add((digest(encoded), encoded, r));
+        }
+        list.Sort(static (x, y) => CompareKeys(x, y));
+        return list;
+    }
+
+    private static byte[] EncodeComplexParentRow(
+        NativeValue[] values,
+        Dictionary<int, Dictionary<long, List<byte[]>>> flatGroupsByCol)
+    {
+        using var stream = new MemoryStream();
+        Span<byte> buf = stackalloc byte[8];
+        BinaryPrimitives.WriteInt32BigEndian(buf, values.Length);
+        stream.Write(buf[..4]);
+
+        for (int i = 0; i < values.Length; i++)
+        {
+            if (flatGroupsByCol.TryGetValue(i, out Dictionary<long, List<byte[]>>? byId))
+            {
+                // Canonical tag 0xFE for resolved complex multi-value multiset (independent of raw ComplexID numbering).
+                stream.WriteByte(0xFE);
+                List<byte[]>? items = values[i].Kind == NativeKind.Long && byId.TryGetValue(values[i].Integer, out List<byte[]>? found)
+                    ? found
+                    : null;
+                int count = items?.Count ?? 0;
+                BinaryPrimitives.WriteInt32BigEndian(buf, count);
+                stream.Write(buf[..4]);
+                if (items is not null)
+                {
+                    foreach (byte[] payload in items)
+                    {
+                        BinaryPrimitives.WriteInt32BigEndian(buf, payload.Length);
+                        stream.Write(buf[..4]);
+                        stream.Write(payload);
+                    }
+                }
+            }
+            else
+            {
+                stream.WriteByte(0xFD);
+                byte[] single = EncodeCanonicalRow([values[i]]);
+                BinaryPrimitives.WriteInt32BigEndian(buf, single.Length);
+                stream.Write(buf[..4]);
+                stream.Write(single);
+            }
+        }
+        return stream.ToArray();
     }
 
     private static int CompareKeys((ulong Digest, byte[] Bytes, InspectedRow Row) x, (ulong Digest, byte[] Bytes, InspectedRow Row) y)

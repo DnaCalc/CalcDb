@@ -91,6 +91,7 @@ internal static class Program
         public IndexedManifest Manifest { get; set; } = new();
         public IndexedQuestion Question { get; set; } = new();
         public IndexedCapture? Capture { get; set; }
+        public Dictionary<string, IndexedCapture>? ParticipantCaptures { get; set; }
         public List<IndexedArtifact> Artifacts { get; set; } = [];
     }
 
@@ -108,6 +109,7 @@ internal static class Program
 
     private sealed class IndexedCapture
     {
+        public string? Participant { get; set; }
         public IndexedEnvironment Environment { get; set; } = new();
         public List<IndexedEvent> Events { get; set; } = [];
     }
@@ -173,12 +175,12 @@ internal static class Program
             ["RecordId"], []);
         var errors = new Table("ErrorChannels",
             [new("RecordId", "LONGTEXT"), new("Seq", "LONG"), new("Channel", "TEXT(40)"), new("Code", "TEXT(16)"),
-             new("Source", "LONGTEXT"), new("Description", "LONGTEXT"), new("HelpContext", "LONG")],
-            ["RecordId", "Seq", "Channel"], []);
+             new("Source", "LONGTEXT"), new("Description", "LONGTEXT"), new("HelpContext", "LONG"), new("Participant", "TEXT(40)")],
+            ["RecordId", "Participant", "Seq", "Channel"], []);
         // A module observation names its module set; each distinct set is stored once (most records load the same set).
         var observations = new Table("ModuleObservations",
-            [new("RecordId", "LONGTEXT"), new("Seq", "LONG"), new("Label", "LONGTEXT"), new("ObservationComplete", "YESNO"), new("ModuleSet", "TEXT(32)")],
-            ["RecordId", "Seq"], []);
+            [new("RecordId", "LONGTEXT"), new("Seq", "LONG"), new("Label", "LONGTEXT"), new("ObservationComplete", "YESNO"), new("ModuleSet", "TEXT(32)"), new("Participant", "TEXT(40)")],
+            ["RecordId", "Participant", "Seq"], []);
         var moduleSets = new Table("ModuleSets",
             [new("ModuleSet", "TEXT(32)"), new("Path", "LONGTEXT"), new("FileVersion", "LONGTEXT"), new("Sha256", "TEXT(64)")],
             ["ModuleSet", "Path"], []);
@@ -215,39 +217,70 @@ internal static class Program
             {
                 artifacts.Rows.Add([id, a.Role ?? "", a.Kind ?? "", a.Sha256 ?? "", (double)a.Length]);
             }
-            foreach (IndexedEvent e in record.Capture?.Events ?? [])
+            string? primaryParticipant = null;
+            if (record.Capture is { } primary)
             {
-                switch (e.Event)
+                primaryParticipant = string.IsNullOrEmpty(primary.Participant) ? "a" : primary.Participant;
+                IndexCaptureEvents(id, primaryParticipant, primary, errors, observations, moduleSets, knownSets);
+            }
+            if (record.ParticipantCaptures is { Count: > 0 } peers)
+            {
+                foreach ((string peerName, IndexedCapture? peerCapture) in peers.OrderBy(kv => kv.Key, StringComparer.Ordinal))
                 {
-                    case "invoke":
-                        if (e.ExcepInfo is { } x)
-                        {
-                            errors.Rows.Add([id, e.Seq, "excepinfo", x.Scode, x.Source?.Text, x.Description?.Text, x.HelpContext is { } xhc ? unchecked((int)xhc) : null]);
-                        }
-                        if (e.ErrorInfo is { Present: true } ei)
-                        {
-                            errors.Rows.Add([id, e.Seq, "errorInfo", ei.GetErrorInfoHresult, ei.Source?.Text, ei.Description?.Text, ei.HelpContext is { } hc ? unchecked((int)hc) : null]);
-                        }
-                        break;
-                    case "modules" when !e.Deliberate:
-                        {
-                            IndexedEvent m = e;
-                            IReadOnlyList<IndexedModule> identities = m.Identities ?? [];
-                            string set = Hashing.Sha256Hex(Encoding.UTF8.GetBytes(string.Join("\n", identities.Select(mi => $"{mi.Path}|{mi.FileVersionNumber}|{mi.Sha256}"))))[..32];
-                            observations.Rows.Add([id, e.Seq, m.Label, m.Complete, set]);
-                            if (knownSets.Add(set))
-                            {
-                                foreach (IndexedModule mi in identities)
-                                {
-                                    moduleSets.Rows.Add([set, mi.Path, mi.FileVersionNumber, mi.Sha256]);
-                                }
-                            }
-                            break;
-                        }
+                    if (peerCapture is null || string.Equals(peerName, primaryParticipant, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+                    string participant = string.IsNullOrEmpty(peerName)
+                        ? (string.IsNullOrEmpty(peerCapture.Participant) ? "peer" : peerCapture.Participant)
+                        : peerName;
+                    IndexCaptureEvents(id, participant, peerCapture, errors, observations, moduleSets, knownSets);
                 }
             }
         }
         return [records, errors, observations, moduleSets, artifacts];
+    }
+
+    private static void IndexCaptureEvents(
+        string recordId,
+        string participant,
+        IndexedCapture capture,
+        Table errors,
+        Table observations,
+        Table moduleSets,
+        HashSet<string> knownSets)
+    {
+        foreach (IndexedEvent e in capture.Events ?? [])
+        {
+            switch (e.Event)
+            {
+                case "invoke":
+                    if (e.ExcepInfo is { } x)
+                    {
+                        errors.Rows.Add([recordId, e.Seq, "excepinfo", x.Scode, x.Source?.Text, x.Description?.Text, x.HelpContext is { } xhc ? unchecked((int)xhc) : null, participant]);
+                    }
+                    if (e.ErrorInfo is { Present: true } ei)
+                    {
+                        errors.Rows.Add([recordId, e.Seq, "errorInfo", ei.GetErrorInfoHresult, ei.Source?.Text, ei.Description?.Text, ei.HelpContext is { } hc ? unchecked((int)hc) : null, participant]);
+                    }
+                    break;
+                case "modules" when !e.Deliberate:
+                    {
+                        IndexedEvent m = e;
+                        IReadOnlyList<IndexedModule> identities = m.Identities ?? [];
+                        string set = Hashing.Sha256Hex(Encoding.UTF8.GetBytes(string.Join("\n", identities.Select(mi => $"{mi.Path}|{mi.FileVersionNumber}|{mi.Sha256}"))))[..32];
+                        observations.Rows.Add([recordId, e.Seq, m.Label, m.Complete, set, participant]);
+                        if (knownSets.Add(set))
+                        {
+                            foreach (IndexedModule mi in identities)
+                            {
+                                moduleSets.Rows.Add([set, mi.Path, mi.FileVersionNumber, mi.Sha256]);
+                            }
+                        }
+                        break;
+                    }
+            }
+        }
     }
 
     private static void ReleaseCom(object? com)
