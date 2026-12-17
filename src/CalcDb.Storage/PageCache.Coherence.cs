@@ -1704,6 +1704,30 @@ public sealed partial class PageCache
         HashSet<ulong> appendedPages = [];
         bool needsTruncate = false;
 
+        void AddFileRangeIntersection(ulong page, ulong rangeStart, ulong rangeEnd)
+        {
+            if (rangeEnd <= rangeStart)
+            {
+                return;
+            }
+            ulong pBase = checked(page * (ulong)PageSize);
+            ulong pEnd = checked(pBase + (ulong)PageSize);
+            if (rangeStart >= pEnd || rangeEnd <= pBase)
+            {
+                return;
+            }
+            int uStart = (int)(Math.Max(rangeStart, pBase) - pBase);
+            int uEnd = (int)(Math.Min(rangeEnd, pEnd) - pBase);
+            if (uEnd > uStart)
+            {
+                if (!pendingSpans.TryGetValue(page, out List<PageSpan>? list))
+                {
+                    pendingSpans[page] = list = [];
+                }
+                list.Add(new PageSpan(uStart, uEnd));
+            }
+        }
+
         for (int i = 0; i < originalProgram.Effects.Count; i++)
         {
             NativeEffect effect = originalProgram.Effects[i];
@@ -1730,29 +1754,26 @@ public sealed partial class PageCache
                 needsTruncate = true;
                 continue;
             }
-            int spanStart = effect.ImageOffset;
-            ulong pageBase = pageNumber * (ulong)PageSize;
-            int spanEnd;
+            ulong pageBase = checked(pageNumber * (ulong)PageSize);
+            ulong pageEnd = checked(pageBase + (ulong)PageSize);
+            ulong effectStart = pageBase + (ulong)Math.Clamp(effect.ImageOffset, 0, PageSize);
             if (receipt.State == EffectState.Completed)
             {
-                spanEnd = spanStart + (int)effect.FileRange.Length;
+                ulong len = effect.FileRange.End > effect.FileRange.Start ? effect.FileRange.Length : 0UL;
+                ulong effectEnd = len >= pageEnd - effectStart ? pageEnd : effectStart + len;
+                AddFileRangeIntersection(pageNumber, effectStart, effectEnd);
             }
             else
             {
-                int provenEnd = spanStart + (int)receipt.ProvenBytes;
-                int possibleEnd = receipt.PossibleEffect is { } poss
-                    ? (int)(Math.Min(poss.End, pageBase + (ulong)PageSize) - pageBase)
-                    : provenEnd;
-                spanEnd = Math.Max(provenEnd, possibleEnd);
-            }
-            spanEnd = Math.Clamp(spanEnd, 0, PageSize);
-            if (spanEnd > spanStart)
-            {
-                if (!pendingSpans.TryGetValue(pageNumber, out List<PageSpan>? list))
+                if (receipt.ProvenBytes > 0)
                 {
-                    pendingSpans[pageNumber] = list = [];
+                    ulong provenEnd = receipt.ProvenBytes >= pageEnd - effectStart ? pageEnd : effectStart + receipt.ProvenBytes;
+                    AddFileRangeIntersection(pageNumber, effectStart, provenEnd);
                 }
-                list.Add(new PageSpan(spanStart, spanEnd));
+                if (receipt.PossibleEffect is { } poss)
+                {
+                    AddFileRangeIntersection(pageNumber, poss.Start, poss.End);
+                }
             }
         }
 

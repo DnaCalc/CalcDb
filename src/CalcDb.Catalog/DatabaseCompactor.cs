@@ -22,7 +22,8 @@ public sealed record CompactRequest(
     bool EncryptJet4 = false,
     bool DecryptJet4 = false,
     byte[]? Jet4EncodingKey = null,
-    AgileEncryptionMaterial? AccdbEncryptionMaterial = null);
+    AgileEncryptionMaterial? AccdbEncryptionMaterial = null,
+    bool ResolveRelativeLinks = true);
 
 /// <summary>Typed failure reason from <see cref="DatabaseCompactor.Compact"/>.</summary>
 public enum CompactFailureKind
@@ -353,7 +354,8 @@ public static class DatabaseCompactor
             srcRels!,
             srcComplexColsDef,
             srcComplexCols,
-            userTables);
+            userTables,
+            request.ResolveRelativeLinks);
     }
 
     internal static CompactResult BuildImageFromModel(
@@ -378,7 +380,8 @@ public static class DatabaseCompactor
         List<SourceRawRow> srcRels,
         TableDefinition? srcComplexColsDef,
         List<SourceRawRow> srcComplexCols,
-        List<SourceUserTable> userTables)
+        List<SourceUserTable> userTables,
+        bool resolveRelativeLinks = true)
     {
         uint sortTypeInfo = NewDatabaseSynthesizer.PackSortOrder(targetSort);
 
@@ -516,11 +519,15 @@ public static class DatabaseCompactor
         }
 
         // 12. Build target MSysObjects rows and MSysACEs rows.
-        List<TargetObjectRow> dstObjects = BuildTargetObjects(
-            srcObjects, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage, creationDateBits, workingDirectory);
+        if (!TryBuildTargetObjects(
+            srcObjects, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage, creationDateBits, workingDirectory, resolveRelativeLinks,
+            out List<TargetObjectRow>? dstObjects, out string? targetObjFail))
+        {
+            return CompactResult.Fail(CompactFailureKind.Malformed, targetObjFail ?? "malformed MSysObjects linked-table payload");
+        }
 
         List<TargetAceRow> dstAces = BuildTargetAces(
-            srcAces!, dstObjects, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage);
+            srcAces!, dstObjects!, idMap, srcIsAccdb, dstIsAccdb, isMdbToAccdb, compactErrorTdefPage);
 
         // 13. Write MSysACEs (page 3, map 9, index 10, data page at reserved page 41 for MDB->ACCDB or at end otherwise).
         CompactResult? acesBuildFail = WriteMSysAces(dstAces, reservedAcesDataPage, pages, sortTypeInfo, dstSidKeystream, d);
@@ -530,7 +537,7 @@ public static class DatabaseCompactor
         }
 
         // 14. Write MSysObjects (page 2, map 6, indexes 7 & 8, data page 17 + overflow data/LVAL pages if needed).
-        CompactResult? objectsBuildFail = WriteMSysObjects(dstObjects, pages, targetSort, sortTypeInfo, dstSidKeystream, d);
+        CompactResult? objectsBuildFail = WriteMSysObjects(dstObjects!, pages, targetSort, sortTypeInfo, dstSidKeystream, d);
         if (objectsBuildFail is not null)
         {
             return objectsBuildFail;
@@ -2376,7 +2383,7 @@ public static class DatabaseCompactor
 
     private sealed record TargetAceRow(int ObjectId, int Acm, bool Inheritable, byte[] SidUnmasked);
 
-    private static List<TargetObjectRow> BuildTargetObjects(
+    private static bool TryBuildTargetObjects(
         List<SourceObjectRow> srcObjects,
         Dictionary<int, int> idMap,
         bool srcIsAccdb,
@@ -2384,8 +2391,13 @@ public static class DatabaseCompactor
         bool isMdbToAccdb,
         uint? compactErrorTdefPage,
         ulong creationDateBits,
-        string? workingDirectory)
+        string? workingDirectory,
+        bool resolveRelativeLinks,
+        out List<TargetObjectRow>? dstObjects,
+        out string? failure)
     {
+        dstObjects = null;
+        failure = null;
         var result = new List<TargetObjectRow>(srcObjects.Count + 12);
         var insertedComplex = false;
 
@@ -2400,14 +2412,23 @@ public static class DatabaseCompactor
             int newId = idMap.TryGetValue(src.Id, out int mappedId) ? mappedId : src.Id;
             int newParent = idMap.TryGetValue(src.ParentId, out int mappedParent) ? mappedParent : src.ParentId;
 
-            // Resolve relative linked-table Database / Connect paths to full paths
-            // (evidence/r-def-cat-txn/rb-compact-linked-database).
+            // Resolve relative linked-table Database / Connect paths to full paths during CompactDatabase
+            // (evidence/r-def-cat-txn/rb-compact-linked-database), while preserving raw bytes hermetically when
+            // resolveRelativeLinks is false (ConservativeRepairer.Salvage, T-PLAT-49).
             byte[]? dbPayload = src.DatabasePayload;
             byte[]? connectPayload = src.ConnectPayload;
-            if (src.Type == LinkedAccessTableType)
+            if (resolveRelativeLinks && src.Type == LinkedAccessTableType)
             {
-                dbPayload = NormalizeLinkedDatabasePayload(dbPayload, workingDirectory, src.DatabaseLvalForm);
-                connectPayload = NormalizeLinkedConnectPayload(connectPayload, workingDirectory, src.ConnectLvalForm);
+                if (!TryNormalizeLinkedDatabasePayload(dbPayload, workingDirectory, src.DatabaseLvalForm, out dbPayload, out string? dbFail))
+                {
+                    failure = $"linked table '{src.Name}' Database payload: {dbFail}";
+                    return false;
+                }
+                if (!TryNormalizeLinkedConnectPayload(connectPayload, workingDirectory, src.ConnectLvalForm, out connectPayload, out string? connFail))
+                {
+                    failure = $"linked table '{src.Name}' Connect payload: {connFail}";
+                    return false;
+                }
             }
 
             result.Add(new TargetObjectRow(
@@ -2465,7 +2486,8 @@ public static class DatabaseCompactor
                 RmtInfoShortBytes: null));
         }
 
-        return result;
+        dstObjects = result;
+        return true;
     }
 
     private static void AppendAccdbComplexObjectRows(List<TargetObjectRow> dst, ulong creationDateBits)
@@ -2497,11 +2519,18 @@ public static class DatabaseCompactor
         }
     }
 
-    private static byte[]? NormalizeLinkedDatabasePayload(byte[]? payload, string? workingDirectory, LongValueForm? lvalForm = null)
+    internal static bool TryNormalizeLinkedDatabasePayload(
+        byte[]? payload,
+        string? workingDirectory,
+        LongValueForm? lvalForm,
+        out byte[]? normalized,
+        out string? failure)
     {
+        normalized = payload;
+        failure = null;
         if (payload is null || payload.Length == 0)
         {
-            return payload;
+            return true;
         }
         // MSysObjects.Database is an uncompressed Memo (ExtendedFlags=0x00): Inline allows compressed FF FE; SingleRow/Chain decode verbatim UTF-16LE (R-FMT-2 feff-*).
         bool allowCompressed = lvalForm is null or LongValueForm.Inline;
@@ -2509,7 +2538,7 @@ public static class DatabaseCompactor
         TextDecode decoded = TextCodec.Decode(payload, allowCompressed: allowCompressed);
         if (!decoded.Succeeded || decoded.Text is not { } path)
         {
-            return payload;
+            return true;
         }
         int trimmedEnd = path.Length;
         while (trimmedEnd > 0 && path[trimmedEnd - 1] == '\0')
@@ -2517,20 +2546,31 @@ public static class DatabaseCompactor
             trimmedEnd--;
         }
         string cleanPath = path[..trimmedEnd];
-        if (string.IsNullOrWhiteSpace(cleanPath) || Path.IsPathRooted(cleanPath))
+        if (!TryResolveLinkedPath(cleanPath, workingDirectory, out string? resolvedPath, out failure))
         {
-            return payload;
+            return false;
         }
-        string baseDir = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory;
-        string full = Path.GetFullPath(Path.Combine(baseDir, cleanPath)) + path[trimmedEnd..];
-        return EncodeNormalizedLinkedPayload(full, wasCompressed);
+        if (resolvedPath is null)
+        {
+            return true;
+        }
+        string full = resolvedPath + path[trimmedEnd..];
+        normalized = EncodeNormalizedLinkedPayload(full, wasCompressed);
+        return true;
     }
 
-    internal static byte[]? NormalizeLinkedConnectPayload(byte[]? payload, string? workingDirectory, LongValueForm? lvalForm = null)
+    internal static bool TryNormalizeLinkedConnectPayload(
+        byte[]? payload,
+        string? workingDirectory,
+        LongValueForm? lvalForm,
+        out byte[]? normalized,
+        out string? failure)
     {
+        normalized = payload;
+        failure = null;
         if (payload is null || payload.Length == 0)
         {
-            return payload;
+            return true;
         }
         // MSysObjects.Connect is an uncompressed Memo (ExtendedFlags=0x00): Inline allows compressed FF FE; SingleRow/Chain decode verbatim UTF-16LE (R-FMT-2 feff-*).
         bool allowCompressed = lvalForm is null or LongValueForm.Inline;
@@ -2538,39 +2578,217 @@ public static class DatabaseCompactor
         TextDecode decoded = TextCodec.Decode(payload, allowCompressed: allowCompressed);
         if (!decoded.Succeeded || decoded.Text is not { } connect)
         {
-            return payload;
+            return true;
         }
-        const string leadingPrefix = "DATABASE=";
-        const string infixPrefix = ";DATABASE=";
-        int valStart;
-        if (connect.StartsWith(leadingPrefix, StringComparison.OrdinalIgnoreCase))
+
+        // Brace-aware scan of ';' parameters (matching ODBC/DAO '{...}' with '}}' escape rules in ConnectStringParser)
+        // so ';DATABASE=' inside a braced value like 'PWD={a;DATABASE=rel}' is never matched and braced paths like
+        // ';DATABASE={dir;sub\db.accdb}' are not truncated at the inner ';'.
+        int pos = 0;
+        while (pos < connect.Length)
         {
-            valStart = leadingPrefix.Length;
-        }
-        else
-        {
-            int idx = connect.IndexOf(infixPrefix, StringComparison.OrdinalIgnoreCase);
-            if (idx < 0)
+            if (connect[pos] == ';')
             {
-                return payload;
+                pos++;
+                continue;
             }
-            valStart = idx + infixPrefix.Length;
+            int end = FindConnectSegmentEnd(connect, pos, out int eqOffset, out bool unterminatedBrace);
+            if (unterminatedBrace)
+            {
+                failure = "unterminated braced value in connect string";
+                return false;
+            }
+            if (eqOffset >= 0)
+            {
+                ReadOnlySpan<char> key = connect.AsSpan(pos, eqOffset - pos).Trim();
+                if (key.Equals("DATABASE", StringComparison.OrdinalIgnoreCase))
+                {
+                    int valStart = eqOffset + 1;
+                    int valEnd = end;
+                    int pathEnd = valEnd;
+                    // Only strip trailing Memo NUL-padding when DATABASE= is the final segment; any '\0' before ';'
+                    // is an embedded NUL inside the connect string and must fail Malformed.
+                    if (valEnd == connect.Length)
+                    {
+                        while (pathEnd > valStart && connect[pathEnd - 1] == '\0')
+                        {
+                            pathEnd--;
+                        }
+                    }
+                    int wsStart = valStart;
+                    while (wsStart < pathEnd && connect[wsStart] is ' ' or '\t')
+                    {
+                        wsStart++;
+                    }
+                    if (wsStart < pathEnd && connect[wsStart] == '{')
+                    {
+                        int closeBrace = FindClosingBrace(connect, wsStart, pathEnd);
+                        if (closeBrace < 0)
+                        {
+                            failure = "unterminated braced DATABASE value in connect string";
+                            return false;
+                        }
+                        for (int k = closeBrace + 1; k < pathEnd; k++)
+                        {
+                            if (connect[k] is not (' ' or '\t'))
+                            {
+                                failure = $"unexpected character '{connect[k]}' after braced DATABASE value in connect string";
+                                return false;
+                            }
+                        }
+                        string unescaped = connect.Substring(wsStart + 1, closeBrace - wsStart - 1).Replace("}}", "}", StringComparison.Ordinal);
+                        if (!TryResolveLinkedPath(unescaped, workingDirectory, out string? resolvedBraced, out failure))
+                        {
+                            return false;
+                        }
+                        if (resolvedBraced is null)
+                        {
+                            return true;
+                        }
+                        string rebraced = "{" + resolvedBraced.Replace("}", "}}", StringComparison.Ordinal) + "}";
+                        string updatedBraced = connect[..wsStart] + rebraced + connect[(closeBrace + 1)..];
+                        normalized = EncodeNormalizedLinkedPayload(updatedBraced, wasCompressed);
+                        return true;
+                    }
+
+                    string path = connect[wsStart..pathEnd];
+                    if (!TryResolveLinkedPath(path, workingDirectory, out string? resolved, out failure))
+                    {
+                        return false;
+                    }
+                    if (resolved is null)
+                    {
+                        return true;
+                    }
+                    string formatted = resolved.Contains(';') || resolved.StartsWith('{')
+                        ? "{" + resolved.Replace("}", "}}", StringComparison.Ordinal) + "}"
+                        : resolved;
+                    string updated = connect[..wsStart] + formatted + connect[pathEnd..];
+                    normalized = EncodeNormalizedLinkedPayload(updated, wasCompressed);
+                    return true;
+                }
+            }
+            pos = end;
         }
-        int valEnd = connect.IndexOf(';', valStart);
-        int pathEnd = valEnd < 0 ? connect.Length : valEnd;
-        while (pathEnd > valStart && connect[pathEnd - 1] == '\0')
+        return true;
+    }
+
+    private static bool TryResolveLinkedPath(string cleanPath, string? workingDirectory, out string? resolvedPath, out string? failure)
+    {
+        resolvedPath = null;
+        failure = null;
+        if (cleanPath.Contains('\0'))
         {
-            pathEnd--;
+            failure = "linked table path contains an embedded NUL character";
+            return false;
         }
-        string path = connect[valStart..pathEnd];
-        if (string.IsNullOrWhiteSpace(path) || Path.IsPathRooted(path))
+        if (string.IsNullOrWhiteSpace(cleanPath))
         {
-            return payload;
+            return true;
         }
-        string baseDir = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory;
-        string full = Path.GetFullPath(Path.Combine(baseDir, path));
-        string updated = connect[..valStart] + full + connect[pathEnd..];
-        return EncodeNormalizedLinkedPayload(updated, wasCompressed);
+        try
+        {
+            if (Path.IsPathRooted(cleanPath))
+            {
+                return true;
+            }
+            string baseDir = string.IsNullOrEmpty(workingDirectory) ? Environment.CurrentDirectory : workingDirectory;
+            if (baseDir.Contains('\0'))
+            {
+                failure = "working directory contains an embedded NUL character";
+                return false;
+            }
+            resolvedPath = Path.GetFullPath(Path.Combine(baseDir, cleanPath));
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            failure = $"invalid linked table path: {ex.Message}";
+            return false;
+        }
+    }
+
+    private static int FindConnectSegmentEnd(string text, int start, out int equalsOffset, out bool unterminatedBrace)
+    {
+        equalsOffset = -1;
+        unterminatedBrace = false;
+        int i = start;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (c == ';')
+            {
+                return i;
+            }
+            if (c == '=')
+            {
+                equalsOffset = i;
+                i++;
+                break;
+            }
+            i++;
+        }
+        if (equalsOffset < 0)
+        {
+            return text.Length;
+        }
+
+        int valueStart = i;
+        while (valueStart < text.Length && text[valueStart] is ' ' or '\t')
+        {
+            valueStart++;
+        }
+        if (valueStart < text.Length && text[valueStart] == '{')
+        {
+            int j = valueStart + 1;
+            bool inBraces = true;
+            while (j < text.Length)
+            {
+                if (inBraces)
+                {
+                    if (text[j] == '}')
+                    {
+                        if (j + 1 < text.Length && text[j + 1] == '}')
+                        {
+                            j += 2;
+                            continue;
+                        }
+                        inBraces = false;
+                    }
+                    j++;
+                    continue;
+                }
+                if (text[j] == ';')
+                {
+                    return j;
+                }
+                j++;
+            }
+            unterminatedBrace = inBraces;
+            return text.Length;
+        }
+
+        int nextSemi = text.IndexOf(';', i);
+        return nextSemi < 0 ? text.Length : nextSemi;
+    }
+
+    private static int FindClosingBrace(string text, int openBraceIndex, int endExclusive)
+    {
+        int j = openBraceIndex + 1;
+        while (j < endExclusive)
+        {
+            if (text[j] == '}')
+            {
+                if (j + 1 < endExclusive && text[j + 1] == '}')
+                {
+                    j += 2;
+                    continue;
+                }
+                return j;
+            }
+            j++;
+        }
+        return -1;
     }
 
     private static byte[] EncodeNormalizedLinkedPayload(string text, bool wasCompressed)

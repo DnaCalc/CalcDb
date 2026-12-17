@@ -910,12 +910,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         List<uint>? releasedAtClose = null;
         bool hasReservedExtent = false;
+        ChainExtentReserveCapture? chainExtentCapture = null;
         PageAllocator? allocator = null;
         if (rewrite)
         {
             allocator = CreateAllocator();
-            releasedAtClose = [];
-            if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, releasedAtClose, out hasReservedExtent, out string? rewriteFailure) is not { } rewritten)
+            if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, out chainExtentCapture, out string? rewriteFailure) is not { } rewritten)
             {
                 return NotWritten(rewriteFailure!);
             }
@@ -932,6 +932,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
         }
         List<int> changedPhysical = [];
+        List<int> incrementUnique = [];
         foreach (IGrouping<int, IndexCheck> tree in semantics.Indexes.GroupBy(x => x.Physical.Number))
         {
             IndexCheck index = tree.First();
@@ -951,11 +952,20 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (oldAllNull)
                 {
-                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, CreateAllocator, edits, footprint, out string? insFailure))
+                    if (!InsertIndexEntryForUpdate(index, root, values, seen, ref allocator, CreateAllocator, edits, footprint, out bool keyExisted, out string? insFailure))
                     {
                         return NotWritten(insFailure!);
                     }
-                    changedPhysical.Add(physical.Number);
+                    // Inserting into an IgnoreNulls index (Null -> non-Null) removes no entry, so bulk-built word0
+                    // must not be decremented (qualified.md R-FMT-2 II-05: each removal lowers word0 by one; an insert
+                    // never raises it; r-q10-statistics-words/insert-new, r-q51-codecs-props-compact/dec-desc-keys-accdb,
+                    // r-q51-codecs-props-compact/dec-desc-keys-mdb). Incrementing UniqueEntryCount (word1) when the new
+                    // key was not already present follows those INSERT records (inferred for IgnoreNulls UPDATE
+                    // Null -> non-Null pending a dedicated ACE discriminator probe).
+                    if (!keyExisted)
+                    {
+                        incrementUnique.Add(physical.Number);
+                    }
                     continue;
                 }
                 if (newAllNull)
@@ -1002,7 +1012,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             changedPhysical.Add(physical.Number);
         }
-        if (changedPhysical.Count > 0)
+        if (changedPhysical.Count > 0 || incrementUnique.Count > 0)
         {
             using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
             if (tdefPin is null)
@@ -1017,15 +1027,37 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     decrementBulk.Add(physNum);
                 }
             }
-            if (decrementBulk.Count > 0)
+            if (decrementBulk.Count > 0 || incrementUnique.Count > 0)
             {
                 byte[] tdefCopy = tdefPin.Bytes.ToArray();
-                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, [], decrementBulk, _d, out string? tdefFailure))
+                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, incrementUnique, decrementBulk, _d, out string? tdefFailure))
                 {
                     return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
                 }
-                edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, null, [], [.. decrementBulk], _d), PageRole.Catalog));
+                edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, null, [.. incrementUnique], [.. decrementBulk], _d), PageRole.Catalog));
                 AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
+            }
+        }
+        // Reserve the 32-page page-1 extent for chain-freeing SQL UPDATE AFTER all allocations (LVALs, row overflow,
+        // and index splits) have completed so live allocated pages are excluded from the reserved block and never enter
+        // ReleasedAtClose (BUG-CRB-108).
+        if (chainExtentCapture is { } cap)
+        {
+            List<uint> chainReserved = [];
+            int beforeReserveEdits = edits.Count;
+            if (!allocator!.TryReserveExtent(cap.FirstFreeBefore, cap.GlobalMapBefore, edits, chainReserved, out string? reserveFailure))
+            {
+                return NotWritten($"row {root}: {reserveFailure}");
+            }
+            for (int ei = beforeReserveEdits; ei < edits.Count; ei++)
+            {
+                AddUnique(footprint, new LockResource(edits[ei].Page, LockPurpose.Map));
+            }
+            hasReservedExtent = true;
+            if (chainReserved.Count > 0)
+            {
+                releasedAtClose ??= [];
+                releasedAtClose.AddRange(chainReserved);
             }
         }
         if (allocator is { ZeroGapPages.Count: > 0 })
@@ -1037,17 +1069,31 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
         }
         IReadOnlyList<uint> newlyReserved = allocator is { NewlyReservedExtentPages.Count: > 0 } ? [.. allocator.NewlyReservedExtentPages] : [];
-        if (newlyReserved.Count > 0)
+        List<uint> finalReleasedAtClose = [];
+        HashSet<uint> allocatedPages = allocator is { AllocatedCount: > 0 } ? [.. allocator.AllocatedPages] : [];
+        if (releasedAtClose is not null)
         {
-            releasedAtClose ??= [];
-            releasedAtClose.AddRange(newlyReserved);
+            foreach (uint page in releasedAtClose)
+            {
+                if (!allocatedPages.Contains(page) && !finalReleasedAtClose.Contains(page))
+                {
+                    finalReleasedAtClose.Add(page);
+                }
+            }
+        }
+        foreach (uint page in newlyReserved)
+        {
+            if (!allocatedPages.Contains(page) && !finalReleasedAtClose.Contains(page))
+            {
+                finalReleasedAtClose.Add(page);
+            }
         }
         return new CompiledChange(new PhysicalChange(_cache, edits, footprint)
         {
             AllocatedGlobalMapPages = allocator is { AllocatedCount: > 0 } ? [.. allocator.AllocatedPages] : [],
             BaseExtentPages = allocator is { AllocatedCount: > 0 } ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0,
             ConsumedReservedPages = allocator is { ConsumedReservedPages.Count: > 0 } ? [.. allocator.ConsumedReservedPages] : [],
-            ReleasedAtClose = releasedAtClose ?? (IReadOnlyList<uint>)[],
+            ReleasedAtClose = finalReleasedAtClose,
             HasReservedExtent = hasReservedExtent || newlyReserved.Count > 0,
             ReservedExtentPages = newlyReserved,
         }, null);
@@ -2092,6 +2138,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
     }
 
+    private readonly record struct ChainExtentReserveCapture(uint FirstFreeBefore, byte[] GlobalMapBefore);
+
     private bool InsertIndexEntryForUpdate(
         IndexCheck index,
         RowId root,
@@ -2101,13 +2149,28 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         Func<PageAllocator> createAllocator,
         List<PageEdit> edits,
         List<LockResource> footprint,
+        out bool keyExisted,
         out string? failure)
     {
+        keyExisted = false;
         PhysicalIndex physical = index.Physical;
         byte[]? newKey = Key(index, values, out string? keyFailure);
         if (newKey is null)
         {
             failure = $"{index.Logical.Name}: {keyFailure}";
+            return false;
+        }
+        var navigator = new IndexNavigator(Seen(seen), _d, physical, _table.FirstPage);
+        IndexPosition? lb = navigator.LowerBound(KeyBound.Low(newKey));
+        if (navigator.LastFailure is { } navFailure)
+        {
+            failure = $"{index.Logical.Name}: {navFailure.Predicate}";
+            return false;
+        }
+        keyExisted = lb is { } hit && navigator.KeyEquals(hit, newKey);
+        if (navigator.LastFailure is { } eqFailure)
+        {
+            failure = $"{index.Logical.Name}: {eqFailure.Predicate}";
             return false;
         }
         byte[] newEntry = EncodeEntry(newKey, root);
@@ -2332,10 +2395,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// unchanged inline long value or choosing spill order across two or more &lt;= 64-byte long-value columns, and
     /// replacing a stored long value when the rewritten row overflows its data page.
     /// </summary>
-    private List<PageEdit>? RewrittenRow(RowView row, RowEnvelope envelope, IReadOnlyList<NativeValue> values, NativeValue[] stored, PageAllocator allocator, PrivateOverlay? seen, bool inStatement, bool inExplicitTransaction, bool hasPriorGlobalMapActivity, List<uint> releasedAtClose, out bool hasReservedExtent, out string? failure)
+    private List<PageEdit>? RewrittenRow(RowView row, RowEnvelope envelope, IReadOnlyList<NativeValue> values, NativeValue[] stored, PageAllocator allocator, PrivateOverlay? seen, bool inStatement, bool inExplicitTransaction, bool hasPriorGlobalMapActivity, out ChainExtentReserveCapture? chainExtentCapture, out string? failure)
     {
         failure = null;
-        hasReservedExtent = false;
+        chainExtentCapture = null;
         List<PageEdit> longValueEdits = [];
         List<(ColumnDescriptor Column, byte[] StoredField)> oldLongValues = [];
         List<(int ColumnIndex, ColumnDescriptor Column, PreparedLongValue LongValue)> newLongValues = [];
@@ -2621,12 +2684,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (oldChainCount > 0 && inStatement)
         {
-            if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore!, longValueEdits, releasedAtClose, out failure))
-            {
-                failure = $"row {row.Root}: {failure}";
-                return null;
-            }
-            hasReservedExtent = true;
+            chainExtentCapture = new ChainExtentReserveCapture(firstFreeBefore, globalMapBefore!);
         }
         if (overflows)
         {

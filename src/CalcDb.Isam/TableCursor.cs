@@ -1013,6 +1013,11 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         {
             return CursorFailure.OutOfRange;
         }
+        long recordCount = RecordCount;
+        if (recordCount <= 0)
+        {
+            return CursorFailure.OutOfRange;
+        }
         TableOccurrence? landing;
         if (_index is { } index)
         {
@@ -1028,11 +1033,15 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                     return CursorFailure.OutOfRange;
                 }
                 IndexPosition? leafHit = percent >= 100f ? index.Last() : index.AtLeafFraction(t);
+                if (leafHit is null && index.LastFailure is null)
+                {
+                    return CursorFailure.OutOfRange;
+                }
                 landing = leafHit is { } lh ? CaptureOccurrence(lh) : null;
             }
             else
             {
-                long count = RecordCount;
+                long count = recordCount;
                 double target = Math.Truncate(percent * (double)count / 100.0);
                 if (target < 0 || target > count)
                 {
@@ -1040,9 +1049,17 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
                 }
                 long steps = Math.Min((long)target, count - 1);
                 IndexPosition? p = index.First();
+                if (p is null && index.LastFailure is null)
+                {
+                    return CursorFailure.OutOfRange;
+                }
                 for (long i = 0; i < steps && p is { } at; i++)
                 {
                     p = index.Next(at);
+                }
+                if (p is null && index.LastFailure is null)
+                {
+                    return CursorFailure.OutOfRange;
                 }
                 landing = p is { } hit ? CaptureOccurrence(hit) : null;
             }
@@ -1289,6 +1306,11 @@ internal static class StoragePercentLanding
                 firstNonEmptyLive ??= count.Value;
                 minNonEmptyLive = minNonEmptyLive is int min ? Math.Min(min, count.Value) : count.Value;
             }
+        }
+        if (firstNonEmptyLive is null)
+        {
+            refusal = CursorFailure.OutOfRange;
+            return null;
         }
         // r-q72-q3 (Big 114p, M 28p) and r-cursor-1b/percent-table-pages: out-of-range bounds anchor on the
         // first non-empty page (M page 0 is empty, page 1 live=8, M -1% -> 3001) and the tightest/last
@@ -1746,7 +1768,7 @@ internal sealed class PopulationFamily : IDisposable
             return false;
         }
         PageSource pages = newSource ?? _pages;
-        ulong extent = Math.Max(pageCount ?? _pageCount, pages.Cache.KnownExtentPages);
+        ulong extent = PageAllocator.ExtentOf(pages.Cache, Math.Max(pageCount ?? _pageCount, pages.Cache.KnownExtentPages), pages.Overlay);
         IOrderedSource<RowId>? newScanSource = OpenSource(pages, _d, _table, extent, _forwardOnly, _isSnapshot, _appendOnly, _databaseOrder, out failure);
         if (newScanSource is null)
         {

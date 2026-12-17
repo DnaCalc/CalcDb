@@ -810,6 +810,16 @@ public enum ExternalReferenceKind : byte
     LongValueContinuation,
 }
 
+/// <summary>
+/// Per-target long-value expectation metadata carried on <see cref="ExternalResourceTarget"/> so coherent
+/// capture validates chained continuations, stamps, and single-row lengths independently per column/target
+/// without relying on validator-wide state (II-09 §21, T-LOCK-35, T-LOCK-36).
+/// </summary>
+public readonly record struct ExternalLongValueExpectation(
+    bool IsChain,
+    uint ExpectedLength,
+    uint ExpectedStamp = 0);
+
 /// <summary>One pending target to validate and capture under a <see cref="NativeSharingProfile"/>.</summary>
 public readonly record struct ExternalResourceTarget(
     ExternalReferenceKind Kind,
@@ -820,7 +830,8 @@ public readonly record struct ExternalResourceTarget(
     string? LogicalAlias = null,
     ulong SourcePage = 0,
     byte? SourceSlot = null,
-    ExternalAddressEncoding? LinkEncoding = null);
+    ExternalAddressEncoding? LinkEncoding = null,
+    ExternalLongValueExpectation? LongValueExpectation = null);
 
 /// <summary>Context passed to a format-layer <see cref="IExternalReferenceValidator"/> during capture.</summary>
 public readonly record struct ExternalCaptureContext(
@@ -1143,7 +1154,7 @@ public static class ExternalInputCapture
         var ownedPages = new Dictionary<ulong, ReadOnlyMemory<byte>>();
         var capturedImageIds = new Dictionary<ulong, ImageId>();
         var validatedLinks = new List<ExternalReferenceLink>();
-        var visitedTargets = new HashSet<(ExternalReferenceKind Kind, ulong Page, byte? Slot)>();
+        var visitedTargets = new HashSet<(ExternalReferenceKind Kind, ulong Page, byte? Slot, ExternalLongValueExpectation? LongValue)>();
         var lvalChainNodes = new HashSet<(ulong Page, byte? Slot)>();
         var tableDefChainPages = new HashSet<ulong>();
         var indexTreePages = new HashSet<ulong>();
@@ -1215,7 +1226,7 @@ public static class ExternalInputCapture
                 }
 
                 ExternalResourceTarget target = pending.Dequeue();
-                if (!visitedTargets.Add((target.Kind, target.PageNumber, target.Slot)))
+                if (!visitedTargets.Add((target.Kind, target.PageNumber, target.Slot, target.LongValueExpectation)))
                 {
                     continue;
                 }
