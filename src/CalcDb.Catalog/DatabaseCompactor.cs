@@ -629,13 +629,21 @@ public static class DatabaseCompactor
         byte[]? LvModulePayload,
         byte[]? LvPropPayload,
         byte[]? RmtInfoLongPayload,
-        byte[]? RmtInfoShortBytes);
+        byte[]? RmtInfoShortBytes,
+        LongValueForm? ConnectLvalForm = null,
+        LongValueForm? DatabaseLvalForm = null,
+        bool ForeignNameAllowCompressed = false);
 
     internal sealed record SourceAceRow(int ObjectId, int Acm, bool Inheritable, byte[] SidUnmasked);
 
     internal sealed record SourceRawRow(Dictionary<int, SourceFieldData> FieldsByPhysicalNumber);
 
-    internal readonly record struct SourceFieldData(bool IsNull, bool Boolean, byte[]? RawBytes, bool IsLvalPayload);
+    internal readonly record struct SourceFieldData(
+        bool IsNull,
+        bool Boolean,
+        byte[]? RawBytes,
+        bool IsLvalPayload,
+        LongValueForm? LvalForm = null);
 
     internal sealed record SourceUserTable(SourceObjectRow Object, TableDefinition Definition, List<SourceRawRow> Rows);
 
@@ -680,12 +688,18 @@ public static class DatabaseCompactor
         ColumnDescriptor? colRmtLong = FindCol("RmtInfoLong");
         ColumnDescriptor? colRmtShort = FindCol("RmtInfoShort");
 
+        bool foreignNameAllowCompressed = colForeignName is not null && (colForeignName.ExtendedFlags & 0x01) != 0;
         rows = new List<SourceObjectRow>(rawRows!.Count);
         foreach (SourceRawRow r in rawRows)
         {
             int id = ReadInt32(r, colId);
             int parentId = ReadInt32(r, colParent);
-            string name = ReadText(r, colName) ?? "";
+            if (!TryReadText(r, colName, out string? decodedName, out string? nameFail))
+            {
+                failure = $"MSysObjects row Id={id} Name: {nameFail}";
+                return false;
+            }
+            string name = decodedName ?? "";
             short type = ReadInt16(r, colType);
             ulong dateCreate = colDateCreate is not null ? ReadUInt64(r, colDateCreate) : 0;
             ulong dateUpdate = colDateUpdate is not null ? ReadUInt64(r, colDateUpdate) : 0;
@@ -710,7 +724,10 @@ public static class DatabaseCompactor
                 LvModulePayload: colLvModule is not null ? ReadBytes(r, colLvModule) : null,
                 LvPropPayload: colLvProp is not null ? ReadBytes(r, colLvProp) : null,
                 RmtInfoLongPayload: colRmtLong is not null ? ReadBytes(r, colRmtLong) : null,
-                RmtInfoShortBytes: colRmtShort is not null ? ReadBytes(r, colRmtShort) : null));
+                RmtInfoShortBytes: colRmtShort is not null ? ReadBytes(r, colRmtShort) : null,
+                ConnectLvalForm: colConnect is not null ? ReadLvalForm(r, colConnect) : null,
+                DatabaseLvalForm: colDatabase is not null ? ReadLvalForm(r, colDatabase) : null,
+                ForeignNameAllowCompressed: foreignNameAllowCompressed));
         }
         return true;
     }
@@ -797,7 +814,7 @@ public static class DatabaseCompactor
                                         failure = $"row {rowView.Root} col '{col.Name}': {lvalFail}";
                                         return false;
                                     }
-                                    fields[col.PhysicalNumber] = new SourceFieldData(false, false, payload, IsLvalPayload: true);
+                                    fields[col.PhysicalNumber] = new SourceFieldData(false, false, payload, IsLvalPayload: true, LvalForm: plan.Form);
                                 }
                                 else
                                 {
@@ -839,50 +856,31 @@ public static class DatabaseCompactor
     internal static byte[]? ReadBytes(SourceRawRow row, ColumnDescriptor col) =>
         row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) && !f.IsNull ? f.RawBytes : null;
 
-    internal static string? ReadText(SourceRawRow row, ColumnDescriptor col)
+    internal static LongValueForm? ReadLvalForm(SourceRawRow row, ColumnDescriptor col) =>
+        row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) && !f.IsNull ? f.LvalForm : null;
+
+    internal static bool TryReadText(SourceRawRow row, ColumnDescriptor col, out string? text, out string? failure)
     {
-        byte[]? raw = ReadBytes(row, col);
-        if (raw is null)
+        text = null;
+        failure = null;
+        if (!row.FieldsByPhysicalNumber.TryGetValue(col.PhysicalNumber, out SourceFieldData f) || f.IsNull)
         {
-            return null;
+            return true;
         }
-        return DecodeJetText(raw);
+        ReadOnlySpan<byte> raw = f.RawBytes ?? [];
+        bool allowCompressed = FieldDecoder.AllowCompressedText(col, raw, f.LvalForm);
+        TextDecode decoded = TextCodec.Decode(raw, allowCompressed: allowCompressed);
+        if (!decoded.Succeeded)
+        {
+            failure = decoded.Failure;
+            return false;
+        }
+        text = decoded.Text;
+        return true;
     }
 
-    internal static string DecodeJetText(ReadOnlySpan<byte> raw)
-    {
-        if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
-        {
-            // Compressed UTF-16LE (II-04 §3.4)
-            var chars = new List<char>(raw.Length);
-            bool compressed = true;
-            int i = 2;
-            while (i < raw.Length)
-            {
-                if (raw[i] == 0x00)
-                {
-                    compressed = !compressed;
-                    i++;
-                    continue;
-                }
-                if (compressed)
-                {
-                    chars.Add((char)raw[i++]);
-                }
-                else
-                {
-                    if (i + 1 >= raw.Length)
-                    {
-                        break;
-                    }
-                    chars.Add((char)(raw[i] | (raw[i + 1] << 8)));
-                    i += 2;
-                }
-            }
-            return new string([.. chars]);
-        }
-        return Encoding.Unicode.GetString(raw);
-    }
+    internal static string? ReadText(SourceRawRow row, ColumnDescriptor col) =>
+        TryReadText(row, col, out string? text, out _) ? text : null;
 
     internal static byte[] XorSid(ReadOnlySpan<byte> sid, ReadOnlySpan<byte> keystream)
     {
@@ -1576,7 +1574,15 @@ public static class DatabaseCompactor
 
         if (IndexKeys.IsText(col.TypeCode))
         {
-            string text = DecodeJetText(field.RawBytes ?? []);
+            ReadOnlySpan<byte> raw = field.RawBytes ?? [];
+            bool allowCompressed = FieldDecoder.AllowCompressedText(col, raw, field.LvalForm);
+            TextDecode decoded = TextCodec.Decode(raw, allowCompressed: allowCompressed);
+            if (!decoded.Succeeded)
+            {
+                failure = CompactResult.Fail(CompactFailureKind.Malformed, $"corrupt or truncated text value in column '{col.Name}': {decoded.Failure}");
+                return false;
+            }
+            string text = decoded.Text!;
             if (SortDescriptors.For(targetSort, out _) is { } generalSort)
             {
                 var codec = new FieldKeyCodec(col.TypeCode, generalSort);
@@ -2385,8 +2391,8 @@ public static class DatabaseCompactor
             byte[]? connectPayload = src.ConnectPayload;
             if (src.Type == LinkedAccessTableType)
             {
-                dbPayload = NormalizeLinkedDatabasePayload(dbPayload, workingDirectory);
-                connectPayload = NormalizeLinkedConnectPayload(connectPayload, workingDirectory);
+                dbPayload = NormalizeLinkedDatabasePayload(dbPayload, workingDirectory, src.DatabaseLvalForm);
+                connectPayload = NormalizeLinkedConnectPayload(connectPayload, workingDirectory, src.ConnectLvalForm);
             }
 
             result.Add(new TargetObjectRow(
@@ -2476,14 +2482,20 @@ public static class DatabaseCompactor
         }
     }
 
-    private static byte[]? NormalizeLinkedDatabasePayload(byte[]? payload, string? workingDirectory)
+    private static byte[]? NormalizeLinkedDatabasePayload(byte[]? payload, string? workingDirectory, LongValueForm? lvalForm = null)
     {
         if (payload is null || payload.Length == 0)
         {
             return payload;
         }
-        bool wasCompressed = payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xFE;
-        string path = DecodeJetText(payload);
+        // MSysObjects.Database is an uncompressed Memo (ExtendedFlags=0x00): Inline allows compressed FF FE; SingleRow/Chain decode verbatim UTF-16LE (R-FMT-2 feff-*).
+        bool allowCompressed = lvalForm is null or LongValueForm.Inline;
+        bool wasCompressed = allowCompressed && payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xFE;
+        TextDecode decoded = TextCodec.Decode(payload, allowCompressed: allowCompressed);
+        if (!decoded.Succeeded || decoded.Text is not { } path)
+        {
+            return payload;
+        }
         int trimmedEnd = path.Length;
         while (trimmedEnd > 0 && path[trimmedEnd - 1] == '\0')
         {
@@ -2499,14 +2511,20 @@ public static class DatabaseCompactor
         return EncodeNormalizedLinkedPayload(full, wasCompressed);
     }
 
-    internal static byte[]? NormalizeLinkedConnectPayload(byte[]? payload, string? workingDirectory)
+    internal static byte[]? NormalizeLinkedConnectPayload(byte[]? payload, string? workingDirectory, LongValueForm? lvalForm = null)
     {
         if (payload is null || payload.Length == 0)
         {
             return payload;
         }
-        bool wasCompressed = payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xFE;
-        string connect = DecodeJetText(payload);
+        // MSysObjects.Connect is an uncompressed Memo (ExtendedFlags=0x00): Inline allows compressed FF FE; SingleRow/Chain decode verbatim UTF-16LE (R-FMT-2 feff-*).
+        bool allowCompressed = lvalForm is null or LongValueForm.Inline;
+        bool wasCompressed = allowCompressed && payload.Length >= 2 && payload[0] == 0xFF && payload[1] == 0xFE;
+        TextDecode decoded = TextCodec.Decode(payload, allowCompressed: allowCompressed);
+        if (!decoded.Succeeded || decoded.Text is not { } connect)
+        {
+            return payload;
+        }
         const string leadingPrefix = "DATABASE=";
         const string infixPrefix = ";DATABASE=";
         int valStart;
@@ -2805,23 +2823,35 @@ public static class DatabaseCompactor
 
         // Index 0 (ParentIdName) rooted at page 7.
         var parentNameEntries = new List<byte[]>(placed.Count);
-        byte[] keyBuf = new byte[4096];
+        int maxNameKeyBytes = 1 + Math.Max(
+            Math.Max(SortDescriptors.GeneralLegacy.MaxPayloadBytes, SortDescriptors.General.MaxPayloadBytes),
+            LocaleTextKeys.MaxPayloadBytes());
+        if (SortDescriptors.For(targetSort, out _) is { } targetSortDesc)
+        {
+            maxNameKeyBytes = Math.Max(maxNameKeyBytes, 1 + targetSortDesc.MaxPayloadBytes);
+        }
+        byte[] nameKeyScratch = new byte[Math.Max(4096, maxNameKeyBytes)];
+        Span<byte> scalarKeyBuf = stackalloc byte[IndexKeys.MaxFieldBytes];
+        Span<byte> finalParentNameBuf = stackalloc byte[IndexKeys.MaxUnshortenedKey];
         foreach ((TargetObjectRow obj, RowId rid) in placed)
         {
-            if (!IndexKeys.TryWriteField(keyBuf, NativeTypes.Long, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: obj.ParentId), out int pLen))
+            if (!IndexKeys.TryWriteField(scalarKeyBuf, NativeTypes.Long, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: obj.ParentId), out int pLen))
             {
                 return CompactResult.Fail(CompactFailureKind.Malformed, "MSysObjects ParentId key encode failed");
             }
-            if (!NewDatabaseSynthesizer.TryEncodeLocaleTextKey(targetSort, obj.Name, ascending: true, keyBuf.AsSpan(pLen), out int nLen))
+            if (!NewDatabaseSynthesizer.TryEncodeLocaleTextKey(targetSort, obj.Name, ascending: true, nameKeyScratch, out int nLen))
             {
                 return CompactResult.Fail(
                     CompactFailureKind.SortOrderNotModelled,
                     $"MSysObjects.Name '{obj.Name}' text key in sort order {targetSort} is not recorded",
                     "NotModelled.SortOrder");
             }
-            int keyLen = IndexKeys.FinishComposite(keyBuf, pLen + nLen);
+            var acc = new CompositeKeyAccumulator();
+            acc.Append(finalParentNameBuf, scalarKeyBuf[..pLen]);
+            acc.Append(finalParentNameBuf, nameKeyScratch.AsSpan(0, nLen));
+            int keyLen = acc.Finish(finalParentNameBuf);
             byte[] full = new byte[keyLen + 4];
-            keyBuf.AsSpan(0, keyLen).CopyTo(full);
+            finalParentNameBuf[..keyLen].CopyTo(full);
             NewDatabaseSynthesizer.WriteLeafTrailer(full.AsSpan(keyLen), rid.Page, rid.Row);
             parentNameEntries.Add(full);
         }
@@ -2832,12 +2862,12 @@ public static class DatabaseCompactor
         var idEntries = new List<byte[]>(placed.Count);
         foreach ((TargetObjectRow obj, RowId rid) in placed)
         {
-            if (!IndexKeys.TryWriteField(keyBuf, NativeTypes.Long, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: obj.Id), out int idLen))
+            if (!IndexKeys.TryWriteField(scalarKeyBuf, NativeTypes.Long, ascending: true, new KeyValue(KeyValueKind.Integer, Integer: obj.Id), out int idLen))
             {
                 return CompactResult.Fail(CompactFailureKind.Malformed, "MSysObjects Id key encode failed");
             }
             byte[] full = new byte[idLen + 4];
-            keyBuf.AsSpan(0, idLen).CopyTo(full);
+            scalarKeyBuf[..idLen].CopyTo(full);
             NewDatabaseSynthesizer.WriteLeafTrailer(full.AsSpan(idLen), rid.Page, rid.Row);
             idEntries.Add(full);
         }

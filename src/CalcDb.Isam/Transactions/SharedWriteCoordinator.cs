@@ -414,6 +414,7 @@ public static class SharedWriteCoordinator
         // Step 1: Preflight local claims & lock budget (never silently committing or dropping grants on 3035).
         IReadOnlyCollection<LockResource> heldTxLocks = request.ExistingHeldTransactionLocks ?? [];
         List<LockResource> missingLocalClaims = ComputeMissingLocalClaims(request.LocalLocks, request.LockerId, request.PreflightLocalClaims);
+        LockResource[]? newlyAcquiredLocalClaims = null;
 
         if (missingLocalClaims.Count > 0)
         {
@@ -440,9 +441,10 @@ public static class SharedWriteCoordinator
             }
 
             request.MeasurementTracker?.RecordLocalOwnerLookup(missingLocalClaims.Count);
+            LockResource[] toAcquire = [.. missingLocalClaims];
             LockAcquisition localAcq = request.LocalLocks.Acquire(
                 request.LockerId,
-                [.. missingLocalClaims],
+                toAcquire,
                 LockLifetime.Transaction,
                 request.WaitPolicy,
                 scheduler);
@@ -468,467 +470,483 @@ public static class SharedWriteCoordinator
                     TransactionGrantsRetained: true,
                     SemanticReceiptsPreserved: true);
             }
+
+            newlyAcquiredLocalClaims = heldTxLocks.Count == 0
+                ? toAcquire
+                : [.. toAcquire.Where(r => !heldTxLocks.Contains(r))];
         }
 
-        // Step 2: Acquire missing native roles in External mode outside local latches.
-        HeldGrantSet? nativeGrants = null;
-        if (request.Mode == SharedWriteMode.External && request.PreflightNativeTargets.Count > 0)
-        {
-            if (request.ExistingPrivateGate is { IsReleased: false } existingGate)
-            {
-                existingGate.ReleaseForReplan();
-                return new PrepareProgramResult(
-                    PrepareProgramStatus.ReplanPhysicalPreparation,
-                    FailureDetail: "Preflight external native roles missing while holding a private gate; released gate for replanning.",
-                    GateReleasedForReplan: true,
-                    TransactionGrantsRetained: true,
-                    SemanticReceiptsPreserved: true);
-            }
-
-            (bool rolesOk, HeldGrantSet? acquiredSet, PrepareProgramStatus roleFailStatus, int? roleError, string? roleDetail) =
-                AcquireExternalRoles(request, scheduler);
-            if (!rolesOk)
-            {
-                return new PrepareProgramResult(
-                    roleFailStatus,
-                    Error: roleError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
-                    FailureDetail: roleDetail,
-                    TransactionGrantsRetained: true,
-                    SemanticReceiptsPreserved: true,
-                    RetainedReleaseObligations: acquiredSet?.RemainingReleaseObligations);
-            }
-            nativeGrants = acquiredSet;
-        }
-
-        // Step 3: Enter per-file publication gate for this ResolutionAttempt (never across another locker's transaction).
-        if (!request.PublicationGate.TryEnterBounded(
-                request.AttemptSerial,
-                request.LockerId,
-                request.WaitPolicy,
-                scheduler,
-                new LockResource(0, LockPurpose.TableDef),
-                out ExternalPublicationGateLease? gateLease,
-                out string? gateFailure)
-            || gateLease is null)
-        {
-            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-            return new PrepareProgramResult(
-                PrepareProgramStatus.Failure,
-                OpenReason: MutationOpen.Publication,
-                FailureDetail: gateFailure,
-                TransactionGrantsRetained: true,
-                SemanticReceiptsPreserved: true,
-                RetainedReleaseObligations: retained);
-        }
-
+        bool preparedSucceeded = false;
         try
         {
-            // Step 4: Refresh latest committed closure; verify external certificate freshness if supplied.
-            if (request.Mode == SharedWriteMode.External && request.ExternalReadCertificate is { IsLive: false } staleCert)
+            // Step 2: Acquire missing native roles in External mode outside local latches.
+            HeldGrantSet? nativeGrants = null;
+            if (request.Mode == SharedWriteMode.External && request.PreflightNativeTargets.Count > 0)
             {
-                request.PublicationGate.Release(gateLease);
-                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                return new PrepareProgramResult(
-                    PrepareProgramStatus.Failure,
-                    OpenReason: MutationOpen.Publication,
-                    FailureDetail: $"External NativeReadCertificate is no longer live: {staleCert.RevocationReason}",
-                    TransactionGrantsRetained: true,
-                    SemanticReceiptsPreserved: true,
-                    RetainedReleaseObligations: retained);
-            }
-
-            var newOverlayPages = new HashSet<ulong>();
-            if (!TryLoadFreshCommittedPages(request, newOverlayPages, out Dictionary<ulong, byte[]> workingPages, out string? loadFailure))
-            {
-                request.PublicationGate.Release(gateLease);
-                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                return new PrepareProgramResult(
-                    PrepareProgramStatus.Failure,
-                    OpenReason: MutationOpen.Publication,
-                    FailureDetail: loadFailure,
-                    TransactionGrantsRetained: true,
-                    SemanticReceiptsPreserved: true,
-                    RetainedReleaseObligations: retained);
-            }
-
-            // Step 5: Compare optimistic originals (R-LOCK-4 WRITE-ORIGINAL).
-            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
-            {
-                if (delta.OptimisticOriginal is { IsOptimistic: true } orig)
+                if (request.ExistingPrivateGate is { IsReleased: false } existingGate)
                 {
-                    if (!workingPages.TryGetValue(delta.DataPage, out byte[]? pageBytes))
-                    {
-                        request.PublicationGate.Release(gateLease);
-                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                        return new PrepareProgramResult(
-                            PrepareProgramStatus.Failure,
-                            OpenReason: MutationOpen.Publication,
-                            FailureDetail: $"Fresh data page {delta.DataPage} is missing during original comparison.",
-                            RetainedReleaseObligations: retained);
-                    }
-
-                    ReadOnlySpan<byte> storedSlice = pageBytes.AsSpan(orig.RowOffset, orig.OriginalRowBytes.Length);
-                    if (!storedSlice.SequenceEqual(orig.OriginalRowBytes) && !orig.ConflictAlreadyReported)
-                    {
-                        orig.ConflictAlreadyReported = true;
-                        orig.EditMode = 1; // R-LOCK-4 WRITE-ORIGINAL: first Update fails 3197 keeping EditMode=1
-                        request.PublicationGate.Release(gateLease);
-                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                        return new PrepareProgramResult(
-                            PrepareProgramStatus.Failure,
-                            Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Recordset),
-                            FailureDetail: $"Optimistic original-row mismatch on row ({delta.RowRoot.Page},{delta.RowRoot.Row}); first Update fails 3197 keeping EditMode=1.",
-                            TransactionGrantsRetained: true,
-                            SemanticReceiptsPreserved: true,
-                            RetainedReleaseObligations: retained);
-                    }
-                    // Either equal (including changed-then-restored) or second explicit Update after 3197: proceed.
-                }
-            }
-
-            // Step 6a: Replay overlay deltas for newly allocated overlay pages and existing overlay pages without a
-            // duplicate AcceptedMutationDelta onto their fresh committed bases (BUG-CRB-018, II-09 §§23-24).
-            if (!TryApplyOverlayPagesOntoFresh(request, newOverlayPages, workingPages, out RebaseConflict? overlayConflict, out string? overlayFailure))
-            {
-                request.PublicationGate.Release(gateLease);
-                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                return new PrepareProgramResult(
-                    PrepareProgramStatus.Failure,
-                    Error: overlayConflict is not null ? new MutationError(MutationError.WriteConflict, MutationErrorSource.Database) : null,
-                    OpenReason: overlayConflict is null ? MutationOpen.Publication : MutationOpen.None,
-                    FailureDetail: overlayFailure,
-                    TransactionGrantsRetained: true,
-                    SemanticReceiptsPreserved: true,
-                    RetainedReleaseObligations: retained);
-            }
-
-            // Step 6b: Rebase accepted effect-free page deltas & allocator bitmaps onto fresh committed images (T-LOCK-42/43).
-            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
-            {
-                if (!ApplyPageDeltasOntoFresh(request, delta, workingPages, out string? rebaseFailure))
-                {
-                    request.PublicationGate.Release(gateLease);
-                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                    existingGate.ReleaseForReplan();
                     return new PrepareProgramResult(
-                        PrepareProgramStatus.Failure,
-                        Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Database),
-                        FailureDetail: rebaseFailure,
+                        PrepareProgramStatus.ReplanPhysicalPreparation,
+                        FailureDetail: "Preflight external native roles missing while holding a private gate; released gate for replanning.",
+                        GateReleasedForReplan: true,
+                        TransactionGrantsRetained: true,
+                        SemanticReceiptsPreserved: true);
+                }
+
+                (bool rolesOk, HeldGrantSet? acquiredSet, PrepareProgramStatus roleFailStatus, int? roleError, string? roleDetail) =
+                    AcquireExternalRoles(request, scheduler);
+                if (!rolesOk)
+                {
+                    return new PrepareProgramResult(
+                        roleFailStatus,
+                        Error: roleError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
+                        FailureDetail: roleDetail,
                         TransactionGrantsRetained: true,
                         SemanticReceiptsPreserved: true,
-                        RetainedReleaseObligations: retained);
+                        RetainedReleaseObligations: acquiredSet?.RemainingReleaseObligations);
                 }
-
-                if (delta.AllocationReservations.Count > 0)
-                {
-                    byte[] freshGlobal = workingPages[delta.GlobalMapPage];
-                    byte[] freshOwner = workingPages[delta.OwnerMapPage];
-                    AllocatorRebaseResult allocRebase = SharedAllocatorRebase.RebaseAllocations(freshGlobal, freshOwner, delta.AllocationReservations);
-                    if (!allocRebase.Succeeded)
-                    {
-                        request.PublicationGate.Release(gateLease);
-                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                        return new PrepareProgramResult(
-                            PrepareProgramStatus.Failure,
-                            Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Database),
-                            FailureDetail: allocRebase.Conflict?.Detail ?? "Allocation rebase conflict.",
-                            TransactionGrantsRetained: true,
-                            SemanticReceiptsPreserved: true,
-                            RetainedReleaseObligations: retained);
-                    }
-                    workingPages[delta.GlobalMapPage] = allocRebase.RebasedGlobalPage!;
-                    workingPages[delta.OwnerMapPage] = allocRebase.RebasedOwnerPage!;
-                }
+                nativeGrants = acquiredSet;
             }
 
-            // Step 7: Late structural/resource discovery check before effects (T-LOCK-45).
-            if (request.LateClosureDiscovery is { } discover)
-            {
-                IReadOnlyList<LateDiscoveredResource> discovered = discover(workingPages);
-                if (discovered.Count > 0)
-                {
-                    // Check whether any discovered resource lacks a local claim or conflicts with retained lock order.
-                    bool needsReplan = false;
-                    string? replanReason = null;
-                    int highestPreflightRank = HighestProfileRank(request.Profile, request.PreflightNativeTargets);
-                    foreach (LateDiscoveredResource item in discovered)
-                    {
-                        if (!HasLocalClaim(request.LocalLocks, request.LockerId, item.LocalResource))
-                        {
-                            needsReplan = true;
-                            replanReason = item.Reason;
-                            break;
-                        }
-                        if (item.NativeTarget is { } nt
-                            && request.Profile is { } profile
-                            && profile.TryResolveRecipe(nt.RequiredRole, out NativeResourceRecipe? recipe)
-                            && recipe is not null
-                            && recipe.OrderRank < highestPreflightRank)
-                        {
-                            needsReplan = true;
-                            replanReason = $"Late native role {nt.RequiredRole} (rank {recipe.OrderRank}) precedes retained lock order rank {highestPreflightRank}: {item.Reason}";
-                            break;
-                        }
-                    }
-
-                    if (needsReplan)
-                    {
-                        // Zero native effects submitted: release all still-private gates, retain transaction grants & receipts!
-                        request.ExistingPrivateGate?.ReleaseForReplan();
-                        request.PublicationGate.ReleaseForReplan(gateLease);
-                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                        return new PrepareProgramResult(
-                            PrepareProgramStatus.ReplanPhysicalPreparation,
-                            FailureDetail: replanReason,
-                            GateReleasedForReplan: true,
-                            TransactionGrantsRetained: true,
-                            SemanticReceiptsPreserved: true,
-                            RetainedReleaseObligations: retained);
-                    }
-                }
-            }
-
-            // Step 8: Expand structural index closure onto fresh committed leaves and revalidate uniqueness (T-LOCK-44).
-            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
-            {
-                foreach (IndexClosureDelta idxDelta in delta.IndexDeltas)
-                {
-                    uint resolvedLeafPage = idxDelta.TargetLeafPage;
-                    if (idxDelta.TraverseFromRoot || resolvedLeafPage == 0)
-                    {
-                        IReadOnlyDictionary<ulong, byte[]> navPages = request.PageCodec is { } navCodec
-                            ? new DecodingWorkingPagesView(request.Cache, workingPages, navCodec, request.MeasurementTracker)
-                            : workingPages;
-                        var workingSource = new PageSource(request.Cache, navPages);
-                        var nav = new IndexNavigator(workingSource, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
-                        IndexPosition? found = nav.LowerBound(KeyBound.Low(idxDelta.NewKeyBytes));
-                        if (nav.LastFailure is { } navFail)
-                        {
-                            request.PublicationGate.Release(gateLease);
-                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                            return new PrepareProgramResult(
-                                PrepareProgramStatus.Failure,
-                                OpenReason: MutationOpen.Conflict,
-                                FailureDetail: $"Index tree traversal failed on physical index {idxDelta.PhysicalIndex.Number}: {navFail.Predicate}",
-                                RetainedReleaseObligations: retained);
-                        }
-                        if (found is not { } pos)
-                        {
-                            IndexPosition? last = nav.Last();
-                            if (last is null)
-                            {
-                                request.PublicationGate.Release(gateLease);
-                                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                                return new PrepareProgramResult(
-                                    PrepareProgramStatus.Failure,
-                                    OpenReason: MutationOpen.Conflict,
-                                    FailureDetail: $"Fresh leaf page could not be resolved for physical index {idxDelta.PhysicalIndex.Number}.",
-                                    RetainedReleaseObligations: retained);
-                            }
-                            resolvedLeafPage = last.Value.Leaf;
-                        }
-                        else
-                        {
-                            resolvedLeafPage = pos.Leaf;
-                        }
-                    }
-
-                    if (!workingPages.TryGetValue(resolvedLeafPage, out byte[]? leafBytes))
-                    {
-                        PinResult leafPin = request.Cache.Pin(resolvedLeafPage);
-                        if (!leafPin.Succeeded || leafPin.Pin is null)
-                        {
-                            request.PublicationGate.Release(gateLease);
-                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                            return new PrepareProgramResult(
-                                PrepareProgramStatus.Failure,
-                                OpenReason: MutationOpen.Conflict,
-                                FailureDetail: $"Fresh index leaf page {resolvedLeafPage} is not available.",
-                                RetainedReleaseObligations: retained);
-                        }
-                        using (leafPin.Pin)
-                        {
-                            request.MeasurementTracker?.RecordImagePin();
-                            if (request.PageCodec is { } leafCodec && leafCodec.Transforms(resolvedLeafPage))
-                            {
-                                leafBytes = new byte[leafPin.Pin.Bytes.Length];
-                                leafCodec.Decode(resolvedLeafPage, leafPin.Pin.Bytes, leafBytes);
-                                if (leafCodec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } leafAdapter
-                                    || !ReferenceEquals(leafAdapter.Tracker, request.MeasurementTracker))
-                                {
-                                    request.MeasurementTracker?.RecordCodecBytes(leafBytes.Length);
-                                }
-                            }
-                            else
-                            {
-                                leafBytes = leafPin.Pin.Bytes.ToArray();
-                            }
-                            workingPages[resolvedLeafPage] = leafBytes;
-                        }
-                    }
-
-                    if (idxDelta.IsUnique)
-                    {
-                        LockConflict? leafConflict = request.LocalLocks.Probe(
-                            request.LockerId,
-                            [new LockResource(resolvedLeafPage, LockPurpose.IndexLeaf)]);
-                        if (leafConflict is not null)
-                        {
-                            request.MeasurementTracker?.RecordContendedPage(resolvedLeafPage);
-                            int lockErr = request.Mode == SharedWriteMode.External ? 3260 : MutationError.LockedBySession;
-                            request.PublicationGate.Release(gateLease);
-                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                            return new PrepareProgramResult(
-                                PrepareProgramStatus.Failure,
-                                Error: new MutationError(lockErr, MutationErrorSource.Database),
-                                FailureDetail: $"Index leaf {resolvedLeafPage} is locked by locker {leafConflict.Value.Holder.Value} during uniqueness revalidation.",
-                                TransactionGrantsRetained: true,
-                                SemanticReceiptsPreserved: true,
-                                RetainedReleaseObligations: retained);
-                        }
-                    }
-
-                    if (!ApplyIndexDeltaOntoFreshLeaf(leafBytes, resolvedLeafPage, idxDelta, request.Format, out int? idxError, out string? idxFailure))
-                    {
-                        request.PublicationGate.Release(gateLease);
-                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                        return new PrepareProgramResult(
-                            PrepareProgramStatus.Failure,
-                            Error: idxError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
-                            OpenReason: idxError is null ? MutationOpen.Conflict : MutationOpen.None,
-                            FailureDetail: idxFailure,
-                            TransactionGrantsRetained: true,
-                            SemanticReceiptsPreserved: true,
-                            RetainedReleaseObligations: retained);
-                    }
-                }
-            }
-
-            // Step 9: Check optional network publication boundary, re-encode transformed pages (W-L1 ENC), and seal
-            // PreparedUnit + NativeProgram before clearing EditMode on admitted optimistic writes.
-            if (request.NetworkSupervisor is { } pubNetSupervisor)
-            {
-                NetworkFaultInjectionDecision pubFault = pubNetSupervisor.CheckFaultBoundary(
-                    NetworkFaultBoundary.Publication,
-                    request.AttemptSerial,
+            // Step 3: Enter per-file publication gate for this ResolutionAttempt (never across another locker's transaction).
+            if (!request.PublicationGate.TryEnterBounded(
                     request.AttemptSerial,
                     request.LockerId,
-                    lastSubmittedEffectIndex: 0,
-                    targetDetail: $"attempt={request.AttemptSerial};pages={workingPages.Count}");
-                if (pubFault.InjectFault)
+                    request.WaitPolicy,
+                    scheduler,
+                    new LockResource(0, LockPurpose.TableDef),
+                    out ExternalPublicationGateLease? gateLease,
+                    out string? gateFailure)
+                || gateLease is null)
+            {
+                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                return new PrepareProgramResult(
+                    PrepareProgramStatus.Failure,
+                    OpenReason: MutationOpen.Publication,
+                    FailureDetail: gateFailure,
+                    TransactionGrantsRetained: true,
+                    SemanticReceiptsPreserved: true,
+                    RetainedReleaseObligations: retained);
+            }
+
+            try
+            {
+                // Step 4: Refresh latest committed closure; verify external certificate freshness if supplied.
+                if (request.Mode == SharedWriteMode.External && request.ExternalReadCertificate is { IsLive: false } staleCert)
                 {
                     request.PublicationGate.Release(gateLease);
                     IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
                     return new PrepareProgramResult(
                         PrepareProgramStatus.Failure,
                         OpenReason: MutationOpen.Publication,
-                        FailureDetail: pubFault.Detail ?? $"Network fault at Publication boundary ({pubFault.Disposition}).",
+                        FailureDetail: $"External NativeReadCertificate is no longer live: {staleCert.RevocationReason}",
                         TransactionGrantsRetained: true,
                         SemanticReceiptsPreserved: true,
                         RetainedReleaseObligations: retained);
                 }
-            }
 
-            List<PreparedRevision> revisions = [];
-            int revId = 0;
-            ulong maxPagePlusOne = request.Cache.KnownExtentPages;
-            IPageCodec? codec = request.PageCodec;
-            foreach (KeyValuePair<ulong, byte[]> kvp in workingPages.OrderBy(k => k.Key))
-            {
-                PageRole role = request.PageRoles is not null && request.PageRoles.TryGetValue(kvp.Key, out PageRole r)
-                    ? r
-                    : PageRole.Unclassified;
-                byte[] storedBytes;
-                if (codec is not null && codec.Transforms(kvp.Key))
+                var newOverlayPages = new HashSet<ulong>();
+                if (!TryLoadFreshCommittedPages(request, newOverlayPages, out Dictionary<ulong, byte[]> workingPages, out string? loadFailure))
                 {
-                    storedBytes = new byte[kvp.Value.Length];
-                    codec.Encode(kvp.Key, kvp.Value, storedBytes);
-                    if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } encAdapter
-                        || !ReferenceEquals(encAdapter.Tracker, request.MeasurementTracker))
-                    {
-                        request.MeasurementTracker?.RecordCodecBytes(storedBytes.Length);
-                    }
+                    request.PublicationGate.Release(gateLease);
+                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                    return new PrepareProgramResult(
+                        PrepareProgramStatus.Failure,
+                        OpenReason: MutationOpen.Publication,
+                        FailureDetail: loadFailure,
+                        TransactionGrantsRetained: true,
+                        SemanticReceiptsPreserved: true,
+                        RetainedReleaseObligations: retained);
                 }
-                else
-                {
-                    storedBytes = kvp.Value;
-                }
-                revisions.Add(new PreparedRevision(revId++, kvp.Key, storedBytes) { Role = role });
-                if (kvp.Key + 1UL > maxPagePlusOne)
-                {
-                    maxPagePlusOne = kvp.Key + 1UL;
-                }
-            }
 
-            if (request.MeasurementTracker is { } tracker)
-            {
-                long intermediateRevisions = 0;
+                // Step 5: Compare optimistic originals (R-LOCK-4 WRITE-ORIGINAL).
                 foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
                 {
-                    intermediateRevisions += delta.PageDeltas.Count + delta.IndexDeltas.Count + delta.AllocationReservations.Count;
-                    tracker.RecordSharedPageTouch(delta.DataPage);
+                    if (delta.OptimisticOriginal is { IsOptimistic: true } orig)
+                    {
+                        if (!workingPages.TryGetValue(delta.DataPage, out byte[]? pageBytes))
+                        {
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                OpenReason: MutationOpen.Publication,
+                                FailureDetail: $"Fresh data page {delta.DataPage} is missing during original comparison.",
+                                RetainedReleaseObligations: retained);
+                        }
+
+                        ReadOnlySpan<byte> storedSlice = pageBytes.AsSpan(orig.RowOffset, orig.OriginalRowBytes.Length);
+                        if (!storedSlice.SequenceEqual(orig.OriginalRowBytes) && !orig.ConflictAlreadyReported)
+                        {
+                            orig.ConflictAlreadyReported = true;
+                            orig.EditMode = 1; // R-LOCK-4 WRITE-ORIGINAL: first Update fails 3197 keeping EditMode=1
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Recordset),
+                                FailureDetail: $"Optimistic original-row mismatch on row ({delta.RowRoot.Page},{delta.RowRoot.Row}); first Update fails 3197 keeping EditMode=1.",
+                                TransactionGrantsRetained: true,
+                                SemanticReceiptsPreserved: true,
+                                RetainedReleaseObligations: retained);
+                        }
+                        // Either equal (including changed-then-restored) or second explicit Update after 3197: proceed.
+                    }
+                }
+
+                // Step 6a: Replay overlay deltas for newly allocated overlay pages and existing overlay pages without a
+                // duplicate AcceptedMutationDelta onto their fresh committed bases (BUG-CRB-018, II-09 §§23-24).
+                if (!TryApplyOverlayPagesOntoFresh(request, newOverlayPages, workingPages, out RebaseConflict? overlayConflict, out string? overlayFailure))
+                {
+                    request.PublicationGate.Release(gateLease);
+                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                    return new PrepareProgramResult(
+                        PrepareProgramStatus.Failure,
+                        Error: overlayConflict is not null ? new MutationError(MutationError.WriteConflict, MutationErrorSource.Database) : null,
+                        OpenReason: overlayConflict is null ? MutationOpen.Publication : MutationOpen.None,
+                        FailureDetail: overlayFailure,
+                        TransactionGrantsRetained: true,
+                        SemanticReceiptsPreserved: true,
+                        RetainedReleaseObligations: retained);
+                }
+
+                // Step 6b: Rebase accepted effect-free page deltas & allocator bitmaps onto fresh committed images (T-LOCK-42/43).
+                foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+                {
+                    if (!ApplyPageDeltasOntoFresh(request, delta, workingPages, out string? rebaseFailure))
+                    {
+                        request.PublicationGate.Release(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.Failure,
+                            Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Database),
+                            FailureDetail: rebaseFailure,
+                            TransactionGrantsRetained: true,
+                            SemanticReceiptsPreserved: true,
+                            RetainedReleaseObligations: retained);
+                    }
+
                     if (delta.AllocationReservations.Count > 0)
                     {
-                        tracker.RecordSharedPageTouch(delta.GlobalMapPage);
-                        tracker.RecordSharedPageTouch(delta.OwnerMapPage);
-                    }
-                    foreach (IndexClosureDelta idx in delta.IndexDeltas)
-                    {
-                        if (idx.TargetLeafPage != 0)
+                        byte[] freshGlobal = workingPages[delta.GlobalMapPage];
+                        byte[] freshOwner = workingPages[delta.OwnerMapPage];
+                        AllocatorRebaseResult allocRebase = SharedAllocatorRebase.RebaseAllocations(freshGlobal, freshOwner, delta.AllocationReservations);
+                        if (!allocRebase.Succeeded)
                         {
-                            tracker.RecordSharedPageTouch(idx.TargetLeafPage);
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                Error: new MutationError(MutationError.WriteConflict, MutationErrorSource.Database),
+                                FailureDetail: allocRebase.Conflict?.Detail ?? "Allocation rebase conflict.",
+                                TransactionGrantsRetained: true,
+                                SemanticReceiptsPreserved: true,
+                                RetainedReleaseObligations: retained);
+                        }
+                        workingPages[delta.GlobalMapPage] = allocRebase.RebasedGlobalPage!;
+                        workingPages[delta.OwnerMapPage] = allocRebase.RebasedOwnerPage!;
+                    }
+                }
+
+                // Step 7: Late structural/resource discovery check before effects (T-LOCK-45).
+                if (request.LateClosureDiscovery is { } discover)
+                {
+                    IReadOnlyList<LateDiscoveredResource> discovered = discover(workingPages);
+                    if (discovered.Count > 0)
+                    {
+                        // Check whether any discovered resource lacks a local claim or conflicts with retained lock order.
+                        bool needsReplan = false;
+                        string? replanReason = null;
+                        int highestPreflightRank = HighestProfileRank(request.Profile, request.PreflightNativeTargets);
+                        foreach (LateDiscoveredResource item in discovered)
+                        {
+                            if (!HasLocalClaim(request.LocalLocks, request.LockerId, item.LocalResource))
+                            {
+                                needsReplan = true;
+                                replanReason = item.Reason;
+                                break;
+                            }
+                            if (item.NativeTarget is { } nt
+                                && request.Profile is { } profile
+                                && profile.TryResolveRecipe(nt.RequiredRole, out NativeResourceRecipe? recipe)
+                                && recipe is not null
+                                && recipe.OrderRank < highestPreflightRank)
+                            {
+                                needsReplan = true;
+                                replanReason = $"Late native role {nt.RequiredRole} (rank {recipe.OrderRank}) precedes retained lock order rank {highestPreflightRank}: {item.Reason}";
+                                break;
+                            }
+                        }
+
+                        if (needsReplan)
+                        {
+                            // Zero native effects submitted: release all still-private gates, retain transaction grants & receipts!
+                            request.ExistingPrivateGate?.ReleaseForReplan();
+                            request.PublicationGate.ReleaseForReplan(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.ReplanPhysicalPreparation,
+                                FailureDetail: replanReason,
+                                GateReleasedForReplan: true,
+                                TransactionGrantsRetained: true,
+                                SemanticReceiptsPreserved: true,
+                                RetainedReleaseObligations: retained);
                         }
                     }
                 }
-                tracker.RecordMutationMetrics(
-                    distinctChangedPages: revisions.Count,
-                    intermediateRevisions: intermediateRevisions,
-                    protectedReadRebaseBytes: checked((long)revisions.Count * request.Format.PageSize));
-                tracker.RecordSynchronizationCrossing();
-            }
 
-            ulong fileExtentBytes = checked(maxPagePlusOne * (ulong)request.Format.PageSize);
-            var unit = new PreparedUnit(request.Format.PageSize, revisions);
-            ProgramPolicy policy = request.ProgramPolicy ?? PublicationPolicy.Ordinary;
-            ProgramCompilation compilation = NativeProgram.Compile(unit, policy, request.Cache.FileIncarnation, fileExtentBytes);
-            if (!compilation.Succeeded || compilation.Program is null)
+                // Step 8: Expand structural index closure onto fresh committed leaves and revalidate uniqueness (T-LOCK-44).
+                foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+                {
+                    foreach (IndexClosureDelta idxDelta in delta.IndexDeltas)
+                    {
+                        uint resolvedLeafPage = idxDelta.TargetLeafPage;
+                        if (idxDelta.TraverseFromRoot || resolvedLeafPage == 0)
+                        {
+                            IReadOnlyDictionary<ulong, byte[]> navPages = request.PageCodec is { } navCodec
+                                ? new DecodingWorkingPagesView(request.Cache, workingPages, navCodec, request.MeasurementTracker)
+                                : workingPages;
+                            var workingSource = new PageSource(request.Cache, navPages);
+                            var nav = new IndexNavigator(workingSource, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
+                            IndexPosition? found = nav.LowerBound(KeyBound.Low(idxDelta.NewKeyBytes));
+                            if (nav.LastFailure is { } navFail)
+                            {
+                                request.PublicationGate.Release(gateLease);
+                                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                return new PrepareProgramResult(
+                                    PrepareProgramStatus.Failure,
+                                    OpenReason: MutationOpen.Conflict,
+                                    FailureDetail: $"Index tree traversal failed on physical index {idxDelta.PhysicalIndex.Number}: {navFail.Predicate}",
+                                    RetainedReleaseObligations: retained);
+                            }
+                            if (found is not { } pos)
+                            {
+                                IndexPosition? last = nav.Last();
+                                if (last is null)
+                                {
+                                    request.PublicationGate.Release(gateLease);
+                                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                    return new PrepareProgramResult(
+                                        PrepareProgramStatus.Failure,
+                                        OpenReason: MutationOpen.Conflict,
+                                        FailureDetail: $"Fresh leaf page could not be resolved for physical index {idxDelta.PhysicalIndex.Number}.",
+                                        RetainedReleaseObligations: retained);
+                                }
+                                resolvedLeafPage = last.Value.Leaf;
+                            }
+                            else
+                            {
+                                resolvedLeafPage = pos.Leaf;
+                            }
+                        }
+
+                        if (!workingPages.TryGetValue(resolvedLeafPage, out byte[]? leafBytes))
+                        {
+                            PinResult leafPin = request.Cache.Pin(resolvedLeafPage);
+                            if (!leafPin.Succeeded || leafPin.Pin is null)
+                            {
+                                request.PublicationGate.Release(gateLease);
+                                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                return new PrepareProgramResult(
+                                    PrepareProgramStatus.Failure,
+                                    OpenReason: MutationOpen.Conflict,
+                                    FailureDetail: $"Fresh index leaf page {resolvedLeafPage} is not available.",
+                                    RetainedReleaseObligations: retained);
+                            }
+                            using (leafPin.Pin)
+                            {
+                                request.MeasurementTracker?.RecordImagePin();
+                                if (request.PageCodec is { } leafCodec && leafCodec.Transforms(resolvedLeafPage))
+                                {
+                                    leafBytes = new byte[leafPin.Pin.Bytes.Length];
+                                    leafCodec.Decode(resolvedLeafPage, leafPin.Pin.Bytes, leafBytes);
+                                    if (leafCodec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } leafAdapter
+                                        || !ReferenceEquals(leafAdapter.Tracker, request.MeasurementTracker))
+                                    {
+                                        request.MeasurementTracker?.RecordCodecBytes(leafBytes.Length);
+                                    }
+                                }
+                                else
+                                {
+                                    leafBytes = leafPin.Pin.Bytes.ToArray();
+                                }
+                                workingPages[resolvedLeafPage] = leafBytes;
+                            }
+                        }
+
+                        if (idxDelta.IsUnique)
+                        {
+                            LockConflict? leafConflict = request.LocalLocks.Probe(
+                                request.LockerId,
+                                [new LockResource(resolvedLeafPage, LockPurpose.IndexLeaf)]);
+                            if (leafConflict is not null)
+                            {
+                                request.MeasurementTracker?.RecordContendedPage(resolvedLeafPage);
+                                int lockErr = request.Mode == SharedWriteMode.External ? 3260 : MutationError.LockedBySession;
+                                request.PublicationGate.Release(gateLease);
+                                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                return new PrepareProgramResult(
+                                    PrepareProgramStatus.Failure,
+                                    Error: new MutationError(lockErr, MutationErrorSource.Database),
+                                    FailureDetail: $"Index leaf {resolvedLeafPage} is locked by locker {leafConflict.Value.Holder.Value} during uniqueness revalidation.",
+                                    TransactionGrantsRetained: true,
+                                    SemanticReceiptsPreserved: true,
+                                    RetainedReleaseObligations: retained);
+                            }
+                        }
+
+                        if (!ApplyIndexDeltaOntoFreshLeaf(leafBytes, resolvedLeafPage, idxDelta, request.Format, out int? idxError, out string? idxFailure))
+                        {
+                            request.PublicationGate.Release(gateLease);
+                            IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                            return new PrepareProgramResult(
+                                PrepareProgramStatus.Failure,
+                                Error: idxError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
+                                OpenReason: idxError is null ? MutationOpen.Conflict : MutationOpen.None,
+                                FailureDetail: idxFailure,
+                                TransactionGrantsRetained: true,
+                                SemanticReceiptsPreserved: true,
+                                RetainedReleaseObligations: retained);
+                        }
+                    }
+                }
+
+                // Step 9: Check optional network publication boundary, re-encode transformed pages (W-L1 ENC), and seal
+                // PreparedUnit + NativeProgram before clearing EditMode on admitted optimistic writes.
+                if (request.NetworkSupervisor is { } pubNetSupervisor)
+                {
+                    NetworkFaultInjectionDecision pubFault = pubNetSupervisor.CheckFaultBoundary(
+                        NetworkFaultBoundary.Publication,
+                        request.AttemptSerial,
+                        request.AttemptSerial,
+                        request.LockerId,
+                        lastSubmittedEffectIndex: 0,
+                        targetDetail: $"attempt={request.AttemptSerial};pages={workingPages.Count}");
+                    if (pubFault.InjectFault)
+                    {
+                        request.PublicationGate.Release(gateLease);
+                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                        return new PrepareProgramResult(
+                            PrepareProgramStatus.Failure,
+                            OpenReason: MutationOpen.Publication,
+                            FailureDetail: pubFault.Detail ?? $"Network fault at Publication boundary ({pubFault.Disposition}).",
+                            TransactionGrantsRetained: true,
+                            SemanticReceiptsPreserved: true,
+                            RetainedReleaseObligations: retained);
+                    }
+                }
+
+                List<PreparedRevision> revisions = [];
+                int revId = 0;
+                ulong maxPagePlusOne = request.Cache.KnownExtentPages;
+                IPageCodec? codec = request.PageCodec;
+                foreach (KeyValuePair<ulong, byte[]> kvp in workingPages.OrderBy(k => k.Key))
+                {
+                    PageRole role = request.PageRoles is not null && request.PageRoles.TryGetValue(kvp.Key, out PageRole r)
+                        ? r
+                        : PageRole.Unclassified;
+                    byte[] storedBytes;
+                    if (codec is not null && codec.Transforms(kvp.Key))
+                    {
+                        storedBytes = new byte[kvp.Value.Length];
+                        codec.Encode(kvp.Key, kvp.Value, storedBytes);
+                        if (codec is not FormatCipherPageCodecAdapter { ReportsToTracker: true } encAdapter
+                            || !ReferenceEquals(encAdapter.Tracker, request.MeasurementTracker))
+                        {
+                            request.MeasurementTracker?.RecordCodecBytes(storedBytes.Length);
+                        }
+                    }
+                    else
+                    {
+                        storedBytes = kvp.Value;
+                    }
+                    revisions.Add(new PreparedRevision(revId++, kvp.Key, storedBytes) { Role = role });
+                    if (kvp.Key + 1UL > maxPagePlusOne)
+                    {
+                        maxPagePlusOne = kvp.Key + 1UL;
+                    }
+                }
+
+                if (request.MeasurementTracker is { } tracker)
+                {
+                    long intermediateRevisions = 0;
+                    foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+                    {
+                        intermediateRevisions += delta.PageDeltas.Count + delta.IndexDeltas.Count + delta.AllocationReservations.Count;
+                        tracker.RecordSharedPageTouch(delta.DataPage);
+                        if (delta.AllocationReservations.Count > 0)
+                        {
+                            tracker.RecordSharedPageTouch(delta.GlobalMapPage);
+                            tracker.RecordSharedPageTouch(delta.OwnerMapPage);
+                        }
+                        foreach (IndexClosureDelta idx in delta.IndexDeltas)
+                        {
+                            if (idx.TargetLeafPage != 0)
+                            {
+                                tracker.RecordSharedPageTouch(idx.TargetLeafPage);
+                            }
+                        }
+                    }
+                    tracker.RecordMutationMetrics(
+                        distinctChangedPages: revisions.Count,
+                        intermediateRevisions: intermediateRevisions,
+                        protectedReadRebaseBytes: checked((long)revisions.Count * request.Format.PageSize));
+                    tracker.RecordSynchronizationCrossing();
+                }
+
+                ulong fileExtentBytes = checked(maxPagePlusOne * (ulong)request.Format.PageSize);
+                var unit = new PreparedUnit(request.Format.PageSize, revisions);
+                ProgramPolicy policy = request.ProgramPolicy ?? PublicationPolicy.Ordinary;
+                ProgramCompilation compilation = NativeProgram.Compile(unit, policy, request.Cache.FileIncarnation, fileExtentBytes);
+                if (!compilation.Succeeded || compilation.Program is null)
+                {
+                    request.PublicationGate.Release(gateLease);
+                    IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                    return new PrepareProgramResult(
+                        PrepareProgramStatus.Failure,
+                        OpenReason: MutationOpen.Publication,
+                        FailureDetail: compilation.Failure ?? "NativeProgram compilation failed.",
+                        RetainedReleaseObligations: retained);
+                }
+
+                foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
+                {
+                    if (delta.OptimisticOriginal is { } orig)
+                    {
+                        orig.EditMode = 0;
+                    }
+                }
+
+                var prepared = new PreparedParticipantProgram
+                {
+                    Unit = unit,
+                    Program = compilation.Program,
+                    GateLease = gateLease,
+                    NativeGrants = nativeGrants,
+                    NativeAdapter = request.NativeAdapter,
+                    LockerId = request.LockerId,
+                    BaseCertificate = request.ExternalReadCertificate,
+                    RebasedPageImages = workingPages,
+                    Receipts = request.Receipts,
+                    FileExtent = fileExtentBytes,
+                };
+                preparedSucceeded = true;
+                return new PrepareProgramResult(PrepareProgramStatus.Prepared, prepared);
+            }
+            catch
             {
                 request.PublicationGate.Release(gateLease);
-                IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-                return new PrepareProgramResult(
-                    PrepareProgramStatus.Failure,
-                    OpenReason: MutationOpen.Publication,
-                    FailureDetail: compilation.Failure ?? "NativeProgram compilation failed.",
-                    RetainedReleaseObligations: retained);
+                ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                throw;
             }
-
-            foreach (AcceptedMutationDelta delta in request.AcceptedDeltas)
-            {
-                if (delta.OptimisticOriginal is { } orig)
-                {
-                    orig.EditMode = 0;
-                }
-            }
-
-            var prepared = new PreparedParticipantProgram
-            {
-                Unit = unit,
-                Program = compilation.Program,
-                GateLease = gateLease,
-                NativeGrants = nativeGrants,
-                NativeAdapter = request.NativeAdapter,
-                LockerId = request.LockerId,
-                BaseCertificate = request.ExternalReadCertificate,
-                RebasedPageImages = workingPages,
-                Receipts = request.Receipts,
-                FileExtent = fileExtentBytes,
-            };
-            return new PrepareProgramResult(PrepareProgramStatus.Prepared, prepared);
         }
-        catch
+        finally
         {
-            request.PublicationGate.Release(gateLease);
-            ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
-            throw;
+            if (!preparedSucceeded && newlyAcquiredLocalClaims is { Length: > 0 })
+            {
+                request.LocalLocks.Release(request.LockerId, newlyAcquiredLocalClaims, LockLifetime.Transaction);
+            }
         }
     }
 
@@ -1025,9 +1043,10 @@ public static class SharedWriteCoordinator
         IReadOnlyList<LockResource> required)
     {
         var missing = new List<LockResource>();
+        var seenPages = new HashSet<ulong>();
         foreach (LockResource res in required)
         {
-            if (!HasLocalClaim(locks, locker, res))
+            if (!HasLocalClaim(locks, locker, res) && seenPages.Add(res.Page))
             {
                 missing.Add(res);
             }

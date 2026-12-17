@@ -620,6 +620,21 @@ public static class DamageClassifier
             }
         }
 
+        // 7b. Audit cross-table catalog references against srcObjects (MSysQueries, MSysRelationships, MSysACEs, MSysComplexColumns, SQL CHECK).
+        AuditCrossTableCatalogLinks(
+            srcObjects,
+            srcAces,
+            queriesDef,
+            srcQueries,
+            relsDef,
+            srcRels,
+            complexColsDef,
+            srcComplexCols,
+            suppressedObjectIds,
+            suppressedQueryIds,
+            d,
+            entries);
+
         // 8. Check Global Free Map discrepancies against claimed pages & unvisited allocated pages / orphan catalog links.
         if (globalMapValid)
         {
@@ -1130,7 +1145,7 @@ public static class DamageClassifier
                                 if (col.UsesLongValueStorage)
                                 {
                                     if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
-                                            out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
+                                            out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle, out LongValueForm? lvalForm))
                                     {
                                         foreach (uint lvp in lvPages)
                                         {
@@ -1150,7 +1165,7 @@ public static class DamageClassifier
                                                     DefectEvidence: $"MSysObjects row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
                                             }
                                         }
-                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
+                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true, lvalForm);
                                     }
                                     else
                                     {
@@ -1192,7 +1207,25 @@ public static class DamageClassifier
                 var rawRow = new DatabaseCompactor.SourceRawRow(fields);
                 int id = DatabaseCompactor.ReadInt32(rawRow, colId);
                 int parentId = DatabaseCompactor.ReadInt32(rawRow, colParent);
-                string name = DatabaseCompactor.ReadText(rawRow, colName) ?? "";
+                if (!DatabaseCompactor.TryReadText(rawRow, colName, out string? decodedName, out string? nameFail))
+                {
+                    allRowsVerified = false;
+                    entries.Add(new SalvageEntry(
+                        StartOffset: (long)dp * d.PageSize,
+                        Length: d.PageSize,
+                        PageNumbers: [dp],
+                        NativeObjectId: id,
+                        ObjectName: "MSysObjects",
+                        DamageClass: DamageClass.CorruptHeaderOrPageBounds,
+                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                        RecoveryAction: "SuppressCorruptCatalogRow",
+                        DestinationAssociation: null,
+                        DefectEvidence: $"MSysObjects row {root} (id={id}) Name decode failed: {nameFail}."));
+                    suppressedObjectIds.Add(id);
+                    suppressedObjectCount++;
+                    continue;
+                }
+                string name = decodedName ?? "";
                 short type = DatabaseCompactor.ReadInt16(rawRow, colType);
                 int flags = DatabaseCompactor.ReadInt32(rawRow, colFlags);
                 ulong dateCreate = colDateCreate is not null ? DatabaseCompactor.ReadUInt64(rawRow, colDateCreate) : 0;
@@ -1310,7 +1343,10 @@ public static class DamageClassifier
                     LvModulePayload: colLvModule is not null ? DatabaseCompactor.ReadBytes(rawRow, colLvModule) : null,
                     LvPropPayload: lvPropPayload,
                     RmtInfoLongPayload: colRmtLong is not null ? DatabaseCompactor.ReadBytes(rawRow, colRmtLong) : null,
-                    RmtInfoShortBytes: colRmtShort is not null ? DatabaseCompactor.ReadBytes(rawRow, colRmtShort) : null));
+                    RmtInfoShortBytes: colRmtShort is not null ? DatabaseCompactor.ReadBytes(rawRow, colRmtShort) : null,
+                    ConnectLvalForm: colConnect is not null ? DatabaseCompactor.ReadLvalForm(rawRow, colConnect) : null,
+                    DatabaseLvalForm: colDatabase is not null ? DatabaseCompactor.ReadLvalForm(rawRow, colDatabase) : null,
+                    ForeignNameAllowCompressed: colForeignName is not null && (colForeignName.ExtendedFlags & 0x01) != 0));
             }
         }
 
@@ -2135,7 +2171,7 @@ public static class DamageClassifier
                                 if (col.UsesLongValueStorage || lvalPhysCols.Contains(col.PhysicalNumber))
                                 {
                                     if (AuditLongValue(image, pageCount, slice, policy, d, ref totalSalvageBudget,
-                                            out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle))
+                                            out byte[]? payload, out byte[]? frag, out List<uint> lvPages, out string? lvFail, out bool isCycle, out LongValueForm? lvalForm))
                                     {
                                         foreach (uint lvp in lvPages)
                                         {
@@ -2155,7 +2191,7 @@ public static class DamageClassifier
                                                     DefectEvidence: $"Table '{tableName}' row {root} col '{col.Name}' LVAL page {lvp} is not listed in LVAL OwnedMap."));
                                             }
                                         }
-                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true);
+                                        fields[col.PhysicalNumber] = new DatabaseCompactor.SourceFieldData(false, false, payload, true, lvalForm);
                                     }
                                     else
                                     {
@@ -2309,13 +2345,15 @@ public static class DamageClassifier
         out byte[]? fragmentBytes,
         out List<uint> visitedPages,
         out string? failure,
-        out bool isCycle)
+        out bool isCycle,
+        out LongValueForm? lvalForm)
     {
         fullPayload = null;
         fragmentBytes = null;
         visitedPages = [];
         failure = null;
         isCycle = false;
+        lvalForm = null;
 
         LongValuePlan? plan = LongValuePlan.Inspect(fieldSlice, out string? planFail);
         if (plan is null)
@@ -2324,6 +2362,7 @@ public static class DamageClassifier
             fragmentBytes = CaptureCappedFragment(fieldSlice, ref totalSalvageBudget);
             return false;
         }
+        lvalForm = plan.Form;
 
         if (plan.Length > policy.MaxTotalSalvageBytes)
         {
@@ -2829,6 +2868,190 @@ public static class DamageClassifier
         return true;
     }
 
+    private static void AuditCrossTableCatalogLinks(
+        List<DatabaseCompactor.SourceObjectRow> srcObjects,
+        List<DatabaseCompactor.SourceAceRow> srcAces,
+        TableDefinition? queriesDef,
+        List<DatabaseCompactor.SourceRawRow> srcQueries,
+        TableDefinition? relsDef,
+        List<DatabaseCompactor.SourceRawRow> srcRels,
+        TableDefinition? complexColsDef,
+        List<DatabaseCompactor.SourceRawRow> srcComplexCols,
+        HashSet<int> suppressedObjectIds,
+        HashSet<int> suppressedQueryIds,
+        FormatDescriptor d,
+        List<SalvageEntry> entries)
+    {
+        var allSourceObjectIds = new HashSet<int>(srcObjects.Count);
+        var allSourceQueryIds = new HashSet<int>();
+        var allSourceTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allSourceLocalTableIds = new HashSet<int>();
+        foreach (DatabaseCompactor.SourceObjectRow o in srcObjects)
+        {
+            allSourceObjectIds.Add(o.Id);
+            if (o.Type == d.Catalog.QueryObjectType)
+            {
+                allSourceQueryIds.Add(o.Id);
+            }
+            if (o.Type == d.Catalog.LocalTableType)
+            {
+                allSourceLocalTableIds.Add(o.Id);
+                allSourceTableNames.Add(o.Name);
+            }
+            else if (o.Type is 4 or 6)
+            {
+                allSourceTableNames.Add(o.Name);
+            }
+        }
+
+        // 1. MSysACEs.ObjectId must reference an object present in MSysObjects.
+        var reportedOrphanAceIds = new HashSet<int>();
+        foreach (DatabaseCompactor.SourceAceRow ace in srcAces)
+        {
+            if (!allSourceObjectIds.Contains(ace.ObjectId)
+                && !suppressedObjectIds.Contains(ace.ObjectId)
+                && reportedOrphanAceIds.Add(ace.ObjectId))
+            {
+                entries.Add(new SalvageEntry(
+                    StartOffset: 3L * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [3u],
+                    NativeObjectId: ace.ObjectId,
+                    ObjectName: "MSysACEs",
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "ReportOrphanedAceCatalogLink",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"MSysACEs references ObjectId={ace.ObjectId} which is absent from MSysObjects."));
+            }
+        }
+
+        // 2. MSysQueries.ObjectId must reference a Query object present in MSysObjects.
+        if (queriesDef is not null && srcQueries.Count > 0)
+        {
+            ColumnDescriptor? colObj = queriesDef.Columns.SingleOrDefault(c => c.Name == "ObjectId");
+            if (colObj is not null)
+            {
+                var reportedOrphanQueryIds = new HashSet<int>();
+                foreach (DatabaseCompactor.SourceRawRow q in srcQueries)
+                {
+                    int objId = DatabaseCompactor.ReadInt32(q, colObj);
+                    if (!allSourceQueryIds.Contains(objId)
+                        && !suppressedObjectIds.Contains(objId)
+                        && !suppressedQueryIds.Contains(objId)
+                        && reportedOrphanQueryIds.Add(objId))
+                    {
+                        entries.Add(new SalvageEntry(
+                            StartOffset: 4L * d.PageSize,
+                            Length: d.PageSize,
+                            PageNumbers: [4u],
+                            NativeObjectId: objId,
+                            ObjectName: "MSysQueries",
+                            DamageClass: DamageClass.BrokenCatalogLink,
+                            OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                            RecoveryAction: "ReportOrphanedQueryCatalogLink",
+                            DestinationAssociation: null,
+                            DefectEvidence: $"MSysQueries references ObjectId={objId} which does not match any Query object in MSysObjects."));
+                    }
+                }
+            }
+        }
+
+        // 3. MSysRelationships.(szObject, szReferencedObject) must reference tables present in MSysObjects.
+        if (relsDef is not null && srcRels.Count > 0)
+        {
+            ColumnDescriptor? colObj = relsDef.Columns.SingleOrDefault(c => c.Name == "szObject");
+            ColumnDescriptor? colRef = relsDef.Columns.SingleOrDefault(c => c.Name == "szReferencedObject");
+            ColumnDescriptor? colName = relsDef.Columns.SingleOrDefault(c => c.Name == "szRelationship");
+            if (colObj is not null && colRef is not null)
+            {
+                foreach (DatabaseCompactor.SourceRawRow rel in srcRels)
+                {
+                    bool objOk = DatabaseCompactor.TryReadText(rel, colObj, out string? obj, out _);
+                    bool refOk = DatabaseCompactor.TryReadText(rel, colRef, out string? refObj, out _);
+                    if (!objOk || !refOk
+                        || string.IsNullOrEmpty(obj) || !allSourceTableNames.Contains(obj)
+                        || string.IsNullOrEmpty(refObj) || !allSourceTableNames.Contains(refObj))
+                    {
+                        string relName = colName is not null ? (DatabaseCompactor.ReadText(rel, colName) ?? "<unnamed>") : "<unnamed>";
+                        entries.Add(new SalvageEntry(
+                            StartOffset: 5L * d.PageSize,
+                            Length: d.PageSize,
+                            PageNumbers: [5u],
+                            NativeObjectId: 5,
+                            ObjectName: relName,
+                            DamageClass: DamageClass.BrokenCatalogLink,
+                            OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                            RecoveryAction: "ReportOrphanedRelationshipCatalogLink",
+                            DestinationAssociation: null,
+                            DefectEvidence: $"MSysRelationships '{relName}' references missing table(s) ({obj ?? "<invalid>"} -> {refObj ?? "<invalid>"}) absent from MSysObjects."));
+                    }
+                }
+            }
+        }
+
+        // 4. MSysComplexColumns.(ConceptualTableID, FlatTableID) must reference local tables present in MSysObjects.
+        if (complexColsDef is not null && srcComplexCols.Count > 0)
+        {
+            ColumnDescriptor? colConc = complexColsDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
+            ColumnDescriptor? colFlat = complexColsDef.Columns.SingleOrDefault(c => c.Name == "FlatTableID");
+            if (colConc is not null && colFlat is not null)
+            {
+                foreach (DatabaseCompactor.SourceRawRow cc in srcComplexCols)
+                {
+                    int cId = DatabaseCompactor.ReadInt32(cc, colConc);
+                    int fId = DatabaseCompactor.ReadInt32(cc, colFlat);
+                    if (!allSourceLocalTableIds.Contains(cId) || !allSourceLocalTableIds.Contains(fId))
+                    {
+                        entries.Add(new SalvageEntry(
+                            StartOffset: 18L * d.PageSize,
+                            Length: d.PageSize,
+                            PageNumbers: [18u],
+                            NativeObjectId: 18,
+                            ObjectName: "MSysComplexColumns",
+                            DamageClass: DamageClass.BrokenCatalogLink,
+                            OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                            RecoveryAction: "ReportOrphanedComplexColumnCatalogLink",
+                            DestinationAssociation: null,
+                            DefectEvidence: $"MSysComplexColumns references ConceptualTableID={cId} / FlatTableID={fId} not present as local tables in MSysObjects."));
+                    }
+                }
+            }
+        }
+
+        // 5. Type = 9 SQL CHECK constraints must reference a table present in MSysObjects.
+        foreach (DatabaseCompactor.SourceObjectRow o in srcObjects)
+        {
+            if (o.Type != CheckConstraintCatalog.ObjectType || suppressedObjectIds.Contains(o.Id))
+            {
+                continue;
+            }
+            string? targetTable = null;
+            if (o.ForeignNameBytes is { Length: > 0 })
+            {
+                TextDecode dec = TextCodec.Decode(o.ForeignNameBytes, allowCompressed: o.ForeignNameAllowCompressed);
+                if (dec.Succeeded && dec.Text is not null)
+                {
+                    targetTable = dec.Text.TrimEnd('\0');
+                }
+            }
+            if (string.IsNullOrEmpty(targetTable) || !allSourceTableNames.Contains(targetTable))
+            {
+                entries.Add(new SalvageEntry(
+                    StartOffset: 2L * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [2u],
+                    NativeObjectId: o.Id,
+                    ObjectName: o.Name,
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "ReportOrphanedCheckConstraintCatalogLink",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"SQL CHECK constraint '{o.Name}' (id={o.Id}) references missing table '{targetTable ?? "<invalid>"}' absent from MSysObjects."));
+            }
+        }
+    }
+
     private static void AuditOrphanPages(
         ReadOnlyMemory<byte> image,
         uint pageCount,
@@ -2841,6 +3064,56 @@ public static class DamageClassifier
         ReadOnlySpan<byte> bytes = image.Span;
         var orphanTdefPages = new List<uint>();
         var orphanClaimedSubPages = new HashSet<uint>();
+
+        bool CanClaimUnclaimed(uint sub) =>
+            sub > 0 && sub < pageCount && !claimedPages.Contains(sub) && !globalFreePages.Contains(sub);
+
+        bool IsOrphanOwnedDataOrIndexPage(uint sub, uint ownerTdef)
+        {
+            if (!CanClaimUnclaimed(sub)) return false;
+            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            byte subKind = subPage[d.DataPage.Kind.Offset];
+            if (subKind == 0x01 && !DataPages.IsLvalPage(subPage, d))
+            {
+                return (uint)d.DataPage.Owner.Read(subPage) == ownerTdef;
+            }
+            if (subKind is 0x03 or 0x04)
+            {
+                return (uint)d.IndexPage.Owner.Read(subPage) == ownerTdef;
+            }
+            return false;
+        }
+
+        bool IsOrphanOwnedIndexPage(uint sub, uint ownerTdef)
+        {
+            if (!CanClaimUnclaimed(sub)) return false;
+            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            byte subKind = subPage[d.DataPage.Kind.Offset];
+            return subKind is 0x03 or 0x04 && (uint)d.IndexPage.Owner.Read(subPage) == ownerTdef;
+        }
+
+        bool IsOrphanMapContainerPage(uint sub)
+        {
+            if (!CanClaimUnclaimed(sub)) return false;
+            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            return subPage[d.DataPage.Kind.Offset] == 0x01
+                && !DataPages.IsLvalPage(subPage, d)
+                && (uint)d.DataPage.Owner.Read(subPage) == 0;
+        }
+
+        bool IsOrphanLvalPage(uint sub)
+        {
+            if (!CanClaimUnclaimed(sub)) return false;
+            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            return subPage[d.DataPage.Kind.Offset] == 0x01 && DataPages.IsLvalPage(subPage, d);
+        }
+
+        bool IsOrphanBitmapPage(uint sub)
+        {
+            if (!CanClaimUnclaimed(sub)) return false;
+            ReadOnlySpan<byte> subPage = PageSpan(image.Span, sub, d);
+            return subPage.Length >= d.Map.BitmapPageBodyOffset && subPage[0] == 0x05 && subPage[1] == 0x01;
+        }
 
         // 1. Discover recognizable orphan TableDef pages (kind 0x02) not referenced by MSysObjects.
         for (uint p = 2; p < pageCount; p++)
@@ -2857,10 +3130,14 @@ public static class DamageClassifier
                 var orphanMapBitmaps = new HashSet<uint>();
                 foreach (StreamSegment seg in orphanDef.Segments)
                 {
-                    pagesForOrphan.Add(seg.Page);
-                    orphanClaimedSubPages.Add(seg.Page);
+                    if (seg.Page == p
+                        || (CanClaimUnclaimed(seg.Page) && PageSpan(bytes, seg.Page, d)[d.DataPage.Kind.Offset] == 0x02))
+                    {
+                        pagesForOrphan.Add(seg.Page);
+                        orphanClaimedSubPages.Add(seg.Page);
+                    }
                 }
-                if (orphanDef.OwnedMap.Page > 0 && orphanDef.OwnedMap.Page < pageCount)
+                if (IsOrphanMapContainerPage(orphanDef.OwnedMap.Page))
                 {
                     pagesForOrphan.Add(orphanDef.OwnedMap.Page);
                     orphanClaimedSubPages.Add(orphanDef.OwnedMap.Page);
@@ -2868,31 +3145,37 @@ public static class DamageClassifier
                     {
                         foreach (uint dp in dataPages)
                         {
-                            pagesForOrphan.Add(dp);
-                            orphanClaimedSubPages.Add(dp);
+                            if (IsOrphanOwnedDataOrIndexPage(dp, p))
+                            {
+                                pagesForOrphan.Add(dp);
+                                orphanClaimedSubPages.Add(dp);
+                            }
                         }
                     }
                 }
-                if (orphanDef.FreeMap.Page > 0 && orphanDef.FreeMap.Page < pageCount)
+                if (IsOrphanMapContainerPage(orphanDef.FreeMap.Page))
                 {
                     orphanClaimedSubPages.Add(orphanDef.FreeMap.Page);
                     ResolveUsageMap(image, orphanDef.FreeMap, pageCount, d, orphanMapBitmaps, out _, out _, out _);
                 }
                 foreach (LvalColumnMapSpec lm in orphanDef.LongValueMaps)
                 {
-                    if (lm.OwnedMap.Page > 0 && lm.OwnedMap.Page < pageCount)
+                    if (IsOrphanMapContainerPage(lm.OwnedMap.Page))
                     {
                         orphanClaimedSubPages.Add(lm.OwnedMap.Page);
                         if (ResolveUsageMap(image, lm.OwnedMap, pageCount, d, orphanMapBitmaps, out List<uint> lvPages, out _, out _))
                         {
                             foreach (uint lp in lvPages)
                             {
-                                pagesForOrphan.Add(lp);
-                                orphanClaimedSubPages.Add(lp);
+                                if (IsOrphanLvalPage(lp))
+                                {
+                                    pagesForOrphan.Add(lp);
+                                    orphanClaimedSubPages.Add(lp);
+                                }
                             }
                         }
                     }
-                    if (lm.FreeMap.Page > 0 && lm.FreeMap.Page < pageCount)
+                    if (IsOrphanMapContainerPage(lm.FreeMap.Page))
                     {
                         orphanClaimedSubPages.Add(lm.FreeMap.Page);
                         ResolveUsageMap(image, lm.FreeMap, pageCount, d, orphanMapBitmaps, out _, out _, out _);
@@ -2900,19 +3183,22 @@ public static class DamageClassifier
                 }
                 foreach (PhysicalIndex pix in orphanDef.PhysicalIndexes)
                 {
-                    if (pix.OwnedMap.Page > 0 && pix.OwnedMap.Page < pageCount)
+                    if (IsOrphanMapContainerPage(pix.OwnedMap.Page))
                     {
                         orphanClaimedSubPages.Add(pix.OwnedMap.Page);
                         if (ResolveUsageMap(image, pix.OwnedMap, pageCount, d, orphanMapBitmaps, out List<uint> ixPages, out _, out _))
                         {
                             foreach (uint ip in ixPages)
                             {
-                                pagesForOrphan.Add(ip);
-                                orphanClaimedSubPages.Add(ip);
+                                if (IsOrphanOwnedIndexPage(ip, p))
+                                {
+                                    pagesForOrphan.Add(ip);
+                                    orphanClaimedSubPages.Add(ip);
+                                }
                             }
                         }
                     }
-                    if (pix.RootPage > 0 && pix.RootPage < pageCount)
+                    if (IsOrphanOwnedIndexPage(pix.RootPage, p))
                     {
                         pagesForOrphan.Add(pix.RootPage);
                         orphanClaimedSubPages.Add(pix.RootPage);
@@ -2920,7 +3206,10 @@ public static class DamageClassifier
                 }
                 foreach (uint bmp in orphanMapBitmaps)
                 {
-                    orphanClaimedSubPages.Add(bmp);
+                    if (IsOrphanBitmapPage(bmp))
+                    {
+                        orphanClaimedSubPages.Add(bmp);
+                    }
                 }
 
                 suppressedObjectCount++;

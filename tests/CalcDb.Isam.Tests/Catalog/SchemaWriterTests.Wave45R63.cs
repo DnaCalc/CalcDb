@@ -232,6 +232,11 @@ public sealed partial class SchemaWriterTests
             Assert.Contains(oracleT.Columns, c => c.Name == "Att" && c.TypeCode == NativeTypes.Complex && !c.IsAutoNumber && c.FixedOffset == 8 && c.Length == 4);
             Assert.Contains(oracleT.Columns, c => c.Name.StartsWith("VersionHistory_", StringComparison.Ordinal) && c.TypeCode == NativeTypes.Complex && (c.ExtendedFlags & 0x20) != 0 && !c.IsAutoNumber);
 
+            // ACE 16 pg4 (r-q63-ready-gate/complex-fields-and-column-history-accdb page 17 rows 19..22):
+            // f_* flat tables carry 0x800A0000; MSysComplexTypeVH_* carries 0x80030000.
+            Assert.All(cat4.Entries.Where(e => CatalogObjectClassifier.IsHiddenComplexFlatTableName(e.Name)), e => Assert.Equal(unchecked((int)0x800A0000), e.Flags));
+            Assert.Equal(unchecked((int)0x80030000), cat4.Entries.Single(e => e.Name.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal)).Flags);
+
             PropertyBlob tBlob = PropertyBlob.Read(oracleTEntry.Properties!, out string? blobFail)!;
             Assert.Null(blobFail);
             StoredProperty notesAppendOnly = tBlob.Map(PropertySectionKind.ColumnValues, "Notes")!.Properties.Single(p => p.Name == "AppendOnly");
@@ -270,10 +275,10 @@ public sealed partial class SchemaWriterTests
         s.SyncExtent();
         Assert.Equal(52UL, s.Pages);
 
-        // Verify Tags flat table + T column + MSysComplexColumns row.
+        // Verify Tags flat table + T column + MSysComplexColumns row (ACE 16 flags 0x800A0000: r-cplx-rebuild/create-cx-types, r-q2-ado-misc/create-cx, r-q63-ready-gate pg4).
         CatalogSnapshot catTags = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
         CatalogEntry fTagsEntry = catTags.Entries.Single(e => e.Name == $"f_{tagsGuid.ToString("N").ToUpperInvariant()}_Tags");
-        Assert.Equal(unchecked((int)0x8000000A), fTagsEntry.Flags);
+        Assert.Equal(unchecked((int)0x800A0000), fTagsEntry.Flags);
         PropertyBlob fTagsBlob = PropertyBlob.Read(fTagsEntry.Properties!, out _)!;
         Assert.False(PropertyBlob.Decode(fTagsBlob.Map(PropertySectionKind.ColumnValues, "Value")!.Properties.Single(p => p.Name == "Required")).Boolean);
 
@@ -288,7 +293,7 @@ public sealed partial class SchemaWriterTests
 
         CatalogSnapshot catAtt = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
         CatalogEntry fAttEntry = catAtt.Entries.Single(e => e.Name == $"f_{attGuid.ToString("N").ToUpperInvariant()}_Att");
-        Assert.Equal(unchecked((int)0x8000000A), fAttEntry.Flags);
+        Assert.Equal(unchecked((int)0x800A0000), fAttEntry.Flags);
         TableDefinition fAttDef = OpenTableDef(s, fAttEntry.Name);
         Assert.Equal(8, fAttDef.Columns.Count);
         Assert.Equal(2, fAttDef.LongValueMaps.Count);
@@ -336,13 +341,13 @@ public sealed partial class SchemaWriterTests
         Assert.False(vhCol.IsAutoNumber);
 
         CatalogEntry vhTypeEntry = finalCat.Entries.Single(e => e.Name == $"MSysComplexTypeVH_{vhTypeGuid.ToString("N").ToUpperInvariant()}");
-        Assert.Equal(unchecked((int)0x80000003), vhTypeEntry.Flags);
+        Assert.Equal(unchecked((int)0x80030000), vhTypeEntry.Flags);
         TableDefinition vhTypeDef = OpenTableDef(s, vhTypeEntry.Name);
         Assert.Equal(["Modified_" + vhModGuid.ToString("D").ToUpperInvariant(), "Notes", "NotesPre"], [.. vhTypeDef.Columns.Select(c => c.Name)]);
 
         string expectedVhFlatName = $"f_{vhFlatGuid.ToString("N").ToUpperInvariant()}_VersionHistory_{vhGuid.ToString("D").ToUpperInvariant()}"[..64];
         CatalogEntry vhFlatEntry = finalCat.Entries.Single(e => e.Name == expectedVhFlatName);
-        Assert.Equal(unchecked((int)0x8000000A), vhFlatEntry.Flags);
+        Assert.Equal(unchecked((int)0x800A0000), vhFlatEntry.Flags);
         TableDefinition vhFlatDef = OpenTableDef(s, vhFlatEntry.Name);
         Assert.Equal(5, vhFlatDef.Columns.Count);
         Assert.Contains(vhFlatDef.Columns, c => c.Name == "Notes" && c.ColumnId == 1);

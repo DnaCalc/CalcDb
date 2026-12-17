@@ -182,7 +182,7 @@ public sealed class ExternalCoherentReadTests
                 validator,
                 new ExternalCaptureBudget(256, 256L * D.PageSize, 2048));
 
-                Assert.Equal(ExternalCaptureOutcomeKind.Captured, captured.Kind);
+            Assert.Equal(ExternalCaptureOutcomeKind.Captured, captured.Kind);
             cursor.Close();
             Assert.NotNull(captured.OwnedInput);
             Assert.True(captured.OwnedInput!.OwnedPages.ContainsKey(table.FirstPage));
@@ -680,6 +680,7 @@ public sealed class ExternalCoherentReadTests
             _ => db.AdvanceSchemaGeneration());
         Assert.Equal(ExternalContinuationStatus.InterruptedBySchemaChange, schemaStop);
 
+        clone1.NotifyRequery();
         ExternalContinuationStatus dbCloseStop = clone1.InvokeWithRevalidation(
             [1, 2],
             _ => db.CloseDatabase());

@@ -290,12 +290,23 @@ public static class UsageMaps
             return pages;
         }
         long perBitmap = (long)(d.PageSize - d.Map.BitmapPageBodyOffset) * 8;
+        var seenBitmaps = new HashSet<uint>();
         for (int block = 0; block < decl.BitmapPages.Count; block++)
         {
             uint bitmapPage = decl.BitmapPages[block];
             if (bitmapPage == 0)
             {
                 continue; // a missing block: no pages in this group
+            }
+            if (bitmapPage == map.Page)
+            {
+                failure = new TraversalFailure($"usage map references its own map page {bitmapPage} as a bitmap page", at);
+                return null;
+            }
+            if (!seenBitmaps.Add(bitmapPage))
+            {
+                failure = new TraversalFailure($"usage map references duplicate bitmap page {bitmapPage}", at);
+                return null;
             }
             if (bitmapPage >= pageCount)
             {
@@ -306,6 +317,11 @@ public static class UsageMaps
             if (pin is null)
             {
                 failure = new TraversalFailure($"bitmap page {bitmapPage} could not be pinned", at);
+                return null;
+            }
+            if (!HasValidBitmapHeader(pin.Bytes, d))
+            {
+                failure = new TraversalFailure($"bitmap page {bitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", at);
                 return null;
             }
             ReadOnlySpan<byte> body = pin.Bytes[d.Map.BitmapPageBodyOffset..];
@@ -400,6 +416,25 @@ public static class UsageMaps
                 return false;
             }
             long perBitmap = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
+            var seenBitmaps = new VisitedSet<uint>(stackalloc uint[16]);
+            for (int off = m.ReferencePointersOffset; off + m.ReferencePointerBytes <= declaration.Length; off += m.ReferencePointerBytes)
+            {
+                uint ptr = (uint)(declaration[off] | (declaration[off + 1] << 8) | (declaration[off + 2] << 16) | (declaration[off + 3] << 24));
+                if (ptr == 0)
+                {
+                    continue;
+                }
+                if (ptr == map.Page)
+                {
+                    failure = new TraversalFailure($"usage map references its own map page {ptr} as a bitmap page", at);
+                    return false;
+                }
+                if (!seenBitmaps.Add(ptr))
+                {
+                    failure = new TraversalFailure($"usage map references duplicate bitmap page {ptr}", at);
+                    return false;
+                }
+            }
             long block = page / perBitmap;
             long ptrOffset = m.ReferencePointersOffset + block * m.ReferencePointerBytes;
             if (ptrOffset < m.ReferencePointersOffset || ptrOffset + m.ReferencePointerBytes > declaration.Length)
@@ -433,10 +468,18 @@ public static class UsageMaps
             }
             bmpMem = bmpLease.Memory;
         }
+        if (!HasValidBitmapHeader(bmpMem.Span, d))
+        {
+            failure = new TraversalFailure($"bitmap page {refBitmapPage} does not carry a valid 0x05/0x01 usage-map bitmap header", at);
+            return false;
+        }
         ReadOnlySpan<byte> body = bmpMem.Span[m.BitmapPageBodyOffset..];
         long perPageBits = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
         long refBit = page % perPageBits;
         int byteOffset = (int)(refBit / 8);
         return byteOffset < body.Length && (body[byteOffset] & (1 << (int)(refBit % 8))) != 0;
     }
+
+    private static bool HasValidBitmapHeader(ReadOnlySpan<byte> page, FormatDescriptor d) =>
+        page.Length >= d.Map.BitmapPageBodyOffset && page[0] == 0x05 && page[1] == 0x01;
 }

@@ -167,29 +167,29 @@ public sealed class IndexNavigator
     public IndexPosition? Next(IndexPosition at)
     {
         LastFailure = null;
-        if (Page(at.Leaf) is not { } p)
+        if (Leaf(at.Leaf) is not { } p)
         {
             return null;
         }
-        return at.Ordinal + 1 < p.Count ? At(at.Leaf, at.Ordinal + 1, p) : NextFrom(at.Leaf, p);
+        return at.Ordinal >= -1 && at.Ordinal + 1 < p.Count ? At(at.Leaf, at.Ordinal + 1, p) : NextFrom(at.Leaf, p);
     }
 
     /// <summary>The entry that now sits at <paramref name="deleted"/>'s ordinal (or on the next leaf) after that entry was removed.</summary>
     public IndexPosition? AtOrAfter(IndexPosition deleted)
     {
         LastFailure = null;
-        if (Page(deleted.Leaf) is not { } p)
+        if (Leaf(deleted.Leaf) is not { } p)
         {
             return null;
         }
-        return deleted.Ordinal < p.Count ? At(deleted.Leaf, deleted.Ordinal, p) : NextFrom(deleted.Leaf, p);
+        return deleted.Ordinal >= 0 && deleted.Ordinal < p.Count ? At(deleted.Leaf, deleted.Ordinal, p) : NextFrom(deleted.Leaf, p);
     }
 
     /// <summary>The entry before <paramref name="deleted"/>'s ordinal (clamped to the leaf's current count) after that entry was removed.</summary>
     public IndexPosition? BeforeDeleted(IndexPosition deleted)
     {
         LastFailure = null;
-        if (Page(deleted.Leaf) is not { } p)
+        if (Leaf(deleted.Leaf) is not { } p)
         {
             return null;
         }
@@ -200,23 +200,29 @@ public sealed class IndexNavigator
     public IndexPosition? Previous(IndexPosition at)
     {
         LastFailure = null;
-        if (Page(at.Leaf) is not { } p)
+        if (Leaf(at.Leaf) is not { } p)
         {
             return null;
         }
-        return at.Ordinal > 0 ? At(at.Leaf, at.Ordinal - 1, p) : PreviousFrom(at.Leaf, p);
+        int prev = Math.Min(at.Ordinal, p.Count) - 1;
+        return prev >= 0 ? At(at.Leaf, prev, p) : PreviousFrom(at.Leaf, p);
     }
 
     /// <summary>The entry before a lower-bound result (the last entry when the bound is past the end), or null.</summary>
     public IndexPosition? Before(IndexPosition? lowerBound) => lowerBound is { } p ? Previous(p) : Last();
 
     /// <summary>Whether the key of the entry at a position starts with the bound's key (an equal group), without copying it.</summary>
-    public bool KeyMatches(IndexPosition at, KeyBound bound) => Page(at.Leaf) is { } p && bound.Matches(p.Entry(at.Ordinal).Key);
+    public bool KeyMatches(IndexPosition at, KeyBound bound)
+    {
+        LastFailure = null;
+        return Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count && bound.Matches(p.Entry(at.Ordinal).Key);
+    }
 
     /// <summary>Compare the full user-key bytes at <paramref name="at"/> against <paramref name="key"/>, or null if invalid.</summary>
     public int? CompareKey(IndexPosition at, ReadOnlySpan<byte> key)
     {
-        if (Page(at.Leaf) is not { } p)
+        LastFailure = null;
+        if (Leaf(at.Leaf) is not { } p || at.Ordinal < 0 || at.Ordinal >= p.Count)
         {
             return null;
         }
@@ -227,12 +233,19 @@ public sealed class IndexNavigator
     }
 
     /// <summary>The stored user-key bytes of the entry at a position, copied (for checks against the encoder: R-SORT-3), or null.</summary>
-    public byte[]? KeyBytes(IndexPosition at) => Page(at.Leaf) is { } p ? p.Entry(at.Ordinal).Key.ToArray() : null;
+    public byte[]? KeyBytes(IndexPosition at)
+    {
+        LastFailure = null;
+        return Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count
+            ? p.Entry(at.Ordinal).Key.ToArray()
+            : null;
+    }
 
     /// <summary>Copy the stored user-key bytes at <paramref name="at"/> into a reusable buffer without steady-state allocation.</summary>
     public bool TryCopyKeyBytes(IndexPosition at, ref byte[] buffer, out int length)
     {
-        if (Page(at.Leaf) is not { } p || at.Ordinal < 0 || at.Ordinal >= p.Count)
+        LastFailure = null;
+        if (Leaf(at.Leaf) is not { } p || at.Ordinal < 0 || at.Ordinal >= p.Count)
         {
             length = 0;
             return false;
@@ -248,8 +261,11 @@ public sealed class IndexNavigator
     }
 
     /// <summary>Whether the entry at <paramref name="at"/> still carries exact key bytes <paramref name="key"/>.</summary>
-    public bool KeyEquals(IndexPosition at, ReadOnlySpan<byte> key) =>
-        Page(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count && p.Entry(at.Ordinal).Key.SequenceEqual(key);
+    public bool KeyEquals(IndexPosition at, ReadOnlySpan<byte> key)
+    {
+        LastFailure = null;
+        return Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count && p.Entry(at.Ordinal).Key.SequenceEqual(key);
+    }
 
     /// <summary>
     /// First entry after a position whose row was deleted or whose key changed (r-def-cursor-dao/delete-by-other-cursor-current-row,
@@ -376,8 +392,21 @@ public sealed class IndexNavigator
     public IndexPosition? AtLeafFraction(double leafPosition)
     {
         LastFailure = null;
-        int k = Math.Max(0, (int)Math.Floor(leafPosition));
-        double frac = Math.Clamp(leafPosition - k, 0.0, 1.0);
+        if (!double.IsFinite(leafPosition))
+        {
+            return null;
+        }
+        double floor = Math.Floor(leafPosition);
+        int k = floor <= 0.0
+            ? 0
+            : floor >= int.MaxValue
+                ? int.MaxValue
+                : (int)floor;
+        double frac = floor < 0.0
+            ? 0.0
+            : floor >= int.MaxValue
+                ? 1.0
+                : Math.Clamp(leafPosition - floor, 0.0, 1.0);
         uint? first = LeftmostLeaf();
         if (first is not uint leaf)
         {
@@ -507,7 +536,7 @@ public sealed class IndexNavigator
     /// </summary>
     public IndexPosition? Revalidate(IndexPosition at)
     {
-        if (Page(at.Leaf) is { } p && at.Ordinal < p.Count)
+        if (Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count)
         {
             IndexEntryView e = p.Entry(at.Ordinal);
             if (e.DataPage == at.Row.Page && e.RowSlot == at.Row.Row)
@@ -516,6 +545,20 @@ public sealed class IndexNavigator
             }
         }
         return Find(at.Row);
+    }
+
+    private IndexPage? Leaf(uint page)
+    {
+        if (Page(page) is not { } p)
+        {
+            return null;
+        }
+        if (!p.IsLeaf)
+        {
+            Fail($"index {Index.Number}: page {page} is an interior page, expected leaf", page);
+            return null;
+        }
+        return p;
     }
 
     private IndexPage? Page(uint page)

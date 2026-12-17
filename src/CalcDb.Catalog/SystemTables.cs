@@ -11,13 +11,33 @@ using CalcDb.Storage;
 namespace CalcDb.Catalog;
 
 /// <summary>
-/// Shared catalog/schema object classifiers for complex backing tables (<c>f_&lt;guid&gt;_*</c>,
-/// <c>MSysComplexType*</c>, flags <c>0x8000000A</c>/<c>0x80000003</c>) and internal complex (<c>0x12</c>) indexes (BUG-CRB-061).
+/// Shared catalog/schema object classifiers for complex backing tables (<c>f_&lt;guid&gt;_*</c>, flags <c>0x800A0000</c>;
+/// <c>MSysComplexType*</c> / <c>MSysComplexTypeVH_*</c>, flags <c>0x80030000</c>; verified on ACE 16 sealed records
+/// <c>r-cplx-rebuild/create-cx-types</c>, <c>r-q2-ado-misc/create-cx</c>,
+/// <c>r-q63-ready-gate/complex-fields-and-column-history-accdb</c>, and
+/// <c>r-q68-ready-gate/edit-pub-and-cx-history-persist-accdb</c>) and internal complex (<c>0x12</c>) indexes (BUG-CRB-061).
 /// </summary>
 public static class CatalogObjectClassifier
 {
-    public const int HiddenComplexTableFlags = unchecked((int)0x8000000A);
-    public const int VersionHistoryComplexTypeFlags = unchecked((int)0x80000003);
+    public const int HiddenComplexTableFlags = unchecked((int)0x800A0000);
+    public const int VersionHistoryComplexTypeFlags = unchecked((int)0x80030000);
+
+    public static bool IsHiddenComplexFlatTableName(string name)
+    {
+        // Complex / VersionHistory flat backing tables: f_<32-hex-chars>_<col>
+        if (string.IsNullOrEmpty(name) || name.Length <= 35 || (name[0] != 'f' && name[0] != 'F') || name[1] != '_' || name[34] != '_')
+        {
+            return false;
+        }
+        for (int i = 2; i < 34; i++)
+        {
+            if (!Uri.IsHexDigit(name[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     public static bool IsComplexBackingTableName(string name)
     {
@@ -29,19 +49,7 @@ public static class CatalogObjectClassifier
         {
             return true;
         }
-        // Complex / VersionHistory flat backing tables: f_<32-hex-chars>_<col>
-        if (name.Length > 35 && (name[0] == 'f' || name[0] == 'F') && name[1] == '_' && name[34] == '_')
-        {
-            for (int i = 2; i < 34; i++)
-            {
-                if (!Uri.IsHexDigit(name[i]))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return false;
+        return IsHiddenComplexFlatTableName(name);
     }
 
     public static bool IsHiddenComplexTableEntry(CatalogEntry entry) =>

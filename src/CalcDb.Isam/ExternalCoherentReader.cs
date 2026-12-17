@@ -1377,7 +1377,11 @@ public sealed class ExternalCursorLifetime
                 return ExternalContinuationStatus.Invalidated3420;
             }
             expectedRequery = _requeryGeneration;
-            expectedSchema = _database.SchemaGeneration;
+            expectedSchema = BoundSchemaGeneration;
+            if (_database.SchemaGeneration != expectedSchema)
+            {
+                return ExternalContinuationStatus.InterruptedBySchemaChange;
+            }
         }
 
         foreach (T item in ownedItems)

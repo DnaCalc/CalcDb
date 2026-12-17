@@ -240,60 +240,90 @@ public static class ConservativeRepairer
             retainedTables.Add(new DatabaseCompactor.SourceUserTable(at.ObjectRow, finalDef, rows));
         }
 
-        // Filter orphaned Type = 9 SQL CHECK constraints referencing suppressed tables (before building retainedObjects/retainedAces).
-        if (suppressedNames.Count > 0)
+        // Build positive allowlist of retained table names (retained user tables + retained linked tables + retained system tables).
+        var retainedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (DatabaseCompactor.SourceUserTable t in retainedTables)
         {
-            foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+            retainedTableNames.Add(t.Object.Name);
+        }
+        foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+        {
+            if (suppressedIds.Contains(o.Id))
             {
-                if (suppressedIds.Contains(o.Id) || o.Type != CheckConstraintCatalog.ObjectType)
-                {
-                    continue;
-                }
-                string? targetTable = o.ForeignNameBytes is { Length: > 0 }
-                    ? DatabaseCompactor.DecodeJetText(o.ForeignNameBytes).TrimEnd('\0')
-                    : null;
-                if (!string.IsNullOrEmpty(targetTable) && suppressedNames.Contains(targetTable))
-                {
-                    suppressedIds.Add(o.Id);
-                    suppressedCount++;
-                    entries.Add(new SalvageEntry(
-                        StartOffset: 2L * d.PageSize,
-                        Length: d.PageSize,
-                        PageNumbers: [2u],
-                        NativeObjectId: o.Id,
-                        ObjectName: o.Name,
-                        DamageClass: DamageClass.BrokenCatalogLink,
-                        OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
-                        RecoveryAction: "SuppressOrphanedCheckConstraint",
-                        DestinationAssociation: null,
-                        DefectEvidence: $"SQL CHECK constraint '{o.Name}' (id={o.Id}) references suppressed table '{targetTable}'; constraint suppressed."));
-                }
+                continue;
+            }
+            if (o.Type is 4 or 6)
+            {
+                retainedTableNames.Add(o.Name);
+            }
+            else if (o.Type == d.Catalog.LocalTableType
+                && (DatabaseCompactor.CoreSystemTableIds.Contains(o.Id)
+                    || (audit.Format == FileFormat.Ace2007
+                        && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(o.Id)
+                        && o.Name.StartsWith("MSysComplex", StringComparison.Ordinal))))
+            {
+                retainedTableNames.Add(o.Name);
             }
         }
 
-        // Filter MSysObjects, MSysACEs, MSysQueries, MSysRelationships, and MSysComplexColumns consistently.
+        // Filter orphaned Type = 9 SQL CHECK constraints against positive retainedTableNames allowlist (never relying on suppressedNames).
+        foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+        {
+            if (suppressedIds.Contains(o.Id) || o.Type != CheckConstraintCatalog.ObjectType)
+            {
+                continue;
+            }
+            string? targetTable = null;
+            if (o.ForeignNameBytes is { Length: > 0 })
+            {
+                TextDecode dec = TextCodec.Decode(o.ForeignNameBytes, allowCompressed: o.ForeignNameAllowCompressed);
+                if (dec.Succeeded && dec.Text is not null)
+                {
+                    targetTable = dec.Text.TrimEnd('\0');
+                }
+            }
+            if (string.IsNullOrEmpty(targetTable) || !retainedTableNames.Contains(targetTable))
+            {
+                suppressedIds.Add(o.Id);
+                suppressedCount++;
+                entries.Add(new SalvageEntry(
+                    StartOffset: 2L * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [2u],
+                    NativeObjectId: o.Id,
+                    ObjectName: o.Name,
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "SuppressOrphanedCheckConstraint",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"SQL CHECK constraint '{o.Name}' (id={o.Id}) references table '{targetTable ?? "<invalid>"}' which is not retained; constraint suppressed."));
+            }
+        }
+
+        // Filter MSysObjects, then build positive allowlists for MSysACEs, MSysQueries, MSysRelationships, and MSysComplexColumns.
         List<DatabaseCompactor.SourceObjectRow> retainedObjects =
         [
             .. audit.SourceObjects.Where(o =>
                 !suppressedIds.Contains(o.Id)
                 && !(o.Type == d.Catalog.QueryObjectType && audit.SuppressedQueryIds.Contains(o.Id))),
         ];
+        var retainedObjectIds = new HashSet<int>(retainedObjects.Select(static o => o.Id));
+        var retainedQueryIds = new HashSet<int>(retainedObjects.Where(o => o.Type == d.Catalog.QueryObjectType).Select(static o => o.Id));
+        var retainedLocalTableIds = new HashSet<int>(retainedTables.Select(static t => t.Object.Id));
 
         List<DatabaseCompactor.SourceAceRow> retainedAces =
         [
-            .. audit.SourceAces.Where(a =>
-                !suppressedIds.Contains(a.ObjectId)
-                && !audit.SuppressedQueryIds.Contains(a.ObjectId)),
+            .. audit.SourceAces.Where(a => retainedObjectIds.Contains(a.ObjectId)),
         ];
 
         List<DatabaseCompactor.SourceRawRow> retainedQueries = FilterQueries(
-            audit.QueriesDef!, audit.QueriesRows, suppressedIds, audit.SuppressedQueryIds);
+            audit.QueriesDef!, audit.QueriesRows, retainedQueryIds);
 
         List<DatabaseCompactor.SourceRawRow> retainedRels = FilterRelationships(
-            audit.RelationshipsDef!, audit.RelationshipsRows, suppressedNames, d, entries, ref suppressedCount);
+            audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, d, entries, ref suppressedCount);
 
         List<DatabaseCompactor.SourceRawRow> retainedComplexCols = FilterComplexColumns(
-            audit.ComplexColsDef, audit.ComplexColsRows, suppressedIds);
+            audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds);
 
         ushort requestedCp = audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage;
         if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(audit.SortOrder, requestedCp, out ushort targetCp))
@@ -772,21 +802,57 @@ public static class ConservativeRepairer
                     {
                         continue;
                     }
-                    bool hasRetainedBacking = complexPairs.Any(p =>
-                        p.ConceptualId == at.ObjectRow.Id
-                        && IsRetainedTable(p.FlatId)
-                        && (string.IsNullOrEmpty(p.ColumnName) || string.Equals(p.ColumnName, col.Name, StringComparison.OrdinalIgnoreCase)));
+                    bool hasRetainedBacking = audit.ComplexColsDef is not null
+                        && complexPairs.Any(p =>
+                            p.ConceptualId == at.ObjectRow.Id
+                            && IsRetainedTable(p.FlatId)
+                            && (string.IsNullOrEmpty(p.ColumnName) || string.Equals(p.ColumnName, col.Name, StringComparison.OrdinalIgnoreCase)));
                     if (!hasRetainedBacking)
                     {
                         if (SuppressTableById(
                             at.ObjectRow.Id,
                             "SuppressComplexConceptualTableWithMissingBacking",
-                            $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) lacks a retained backing flat table in MSysComplexColumns; table suppressed atomically.",
+                            audit.ComplexColsDef is null
+                                ? $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) suppressed because MSysComplexColumns (page 18) could not be recovered."
+                                : $"Table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) column '{col.Name}' (NativeTypes.Complex) lacks a retained backing flat table in MSysComplexColumns; table suppressed atomically.",
                             ref suppressedCount))
                         {
                             changed = true;
                         }
                         break;
+                    }
+                }
+            }
+
+            // 3. Any hidden f_<32hex>_* complex flat backing table requires a recovered MSysComplexColumns and a retained conceptual table.
+            if (audit.Format == FileFormat.Ace2007)
+            {
+                foreach (AuditedTable at in audit.AuditedTables)
+                {
+                    if (!IsRetainedTable(at.ObjectRow.Id))
+                    {
+                        continue;
+                    }
+                    if (!CatalogObjectClassifier.IsHiddenComplexFlatTableName(at.ObjectRow.Name))
+                    {
+                        continue;
+                    }
+                    bool hasRetainedConceptual = audit.ComplexColsDef is not null
+                        && complexPairs.Any(p => p.FlatId == at.ObjectRow.Id && IsRetainedTable(p.ConceptualId));
+                    if (!hasRetainedConceptual)
+                    {
+                        if (SuppressTableById(
+                            at.ObjectRow.Id,
+                            audit.ComplexColsDef is null
+                                ? "SuppressOrphanedComplexFlatTableWithoutComplexCatalog"
+                                : "SuppressOrphanedComplexFlatTable",
+                            audit.ComplexColsDef is null
+                                ? $"Hidden complex flat table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) suppressed because MSysComplexColumns (page 18) could not be recovered."
+                                : $"Hidden complex flat table '{at.ObjectRow.Name}' (id={at.ObjectRow.Id}) lacks a retained conceptual table in MSysComplexColumns; suppressed atomically.",
+                            ref suppressedCount))
+                        {
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -796,16 +862,15 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterQueries(
         TableDefinition queriesDef,
         List<DatabaseCompactor.SourceRawRow> queriesRows,
-        HashSet<int> suppressedIds,
-        HashSet<int> suppressedQueryIds)
+        HashSet<int> retainedQueryIds)
     {
         ColumnDescriptor? colObj = queriesDef.Columns.SingleOrDefault(c => c.Name == "ObjectId");
-        if (colObj is null) return queriesRows;
+        if (colObj is null) return [];
         var filtered = new List<DatabaseCompactor.SourceRawRow>(queriesRows.Count);
         foreach (DatabaseCompactor.SourceRawRow r in queriesRows)
         {
             int objId = DatabaseCompactor.ReadInt32(r, colObj);
-            if (suppressedIds.Contains(objId) || suppressedQueryIds.Contains(objId)) continue;
+            if (!retainedQueryIds.Contains(objId)) continue;
             filtered.Add(r);
         }
         return filtered;
@@ -814,23 +879,25 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterRelationships(
         TableDefinition relsDef,
         List<DatabaseCompactor.SourceRawRow> relsRows,
-        HashSet<string> suppressedNames,
+        HashSet<string> retainedTableNames,
         FormatDescriptor d,
         List<SalvageEntry> entries,
         ref int suppressedCount)
     {
-        if (suppressedNames.Count == 0) return relsRows;
+        if (relsRows.Count == 0) return relsRows;
         ColumnDescriptor? colObj = relsDef.Columns.SingleOrDefault(c => c.Name == "szObject");
         ColumnDescriptor? colRef = relsDef.Columns.SingleOrDefault(c => c.Name == "szReferencedObject");
         ColumnDescriptor? colName = relsDef.Columns.SingleOrDefault(c => c.Name == "szRelationship");
-        if (colObj is null || colRef is null) return relsRows;
+        if (colObj is null || colRef is null) return [];
 
         var filtered = new List<DatabaseCompactor.SourceRawRow>(relsRows.Count);
         foreach (DatabaseCompactor.SourceRawRow r in relsRows)
         {
-            string obj = DatabaseCompactor.ReadText(r, colObj) ?? "";
-            string refObj = DatabaseCompactor.ReadText(r, colRef) ?? "";
-            if (suppressedNames.Contains(obj) || suppressedNames.Contains(refObj))
+            bool objOk = DatabaseCompactor.TryReadText(r, colObj, out string? obj, out _);
+            bool refOk = DatabaseCompactor.TryReadText(r, colRef, out string? refObj, out _);
+            if (!objOk || !refOk
+                || string.IsNullOrEmpty(obj) || !retainedTableNames.Contains(obj)
+                || string.IsNullOrEmpty(refObj) || !retainedTableNames.Contains(refObj))
             {
                 string relName = colName is not null ? (DatabaseCompactor.ReadText(r, colName) ?? "<unnamed>") : "<unnamed>";
                 suppressedCount++;
@@ -844,7 +911,7 @@ public static class ConservativeRepairer
                     OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                     RecoveryAction: "SuppressBrokenRelationship",
                     DestinationAssociation: null,
-                    DefectEvidence: $"Relationship '{relName}' ({obj} -> {refObj}) references a suppressed table; relationship suppressed."));
+                    DefectEvidence: $"Relationship '{relName}' ({obj ?? "<invalid>"} -> {refObj ?? "<invalid>"}) references a table that is not retained; relationship suppressed."));
                 continue;
             }
             filtered.Add(r);
@@ -855,17 +922,18 @@ public static class ConservativeRepairer
     private static List<DatabaseCompactor.SourceRawRow> FilterComplexColumns(
         TableDefinition? ccDef,
         List<DatabaseCompactor.SourceRawRow> ccRows,
-        HashSet<int> suppressedIds)
+        HashSet<int> retainedLocalTableIds)
     {
-        if (ccDef is null || ccRows.Count == 0 || suppressedIds.Count == 0) return ccRows;
+        if (ccDef is null || ccRows.Count == 0) return [];
         ColumnDescriptor? colConc = ccDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
         ColumnDescriptor? colFlat = ccDef.Columns.SingleOrDefault(c => c.Name == "FlatTableID");
+        if (colConc is null || colFlat is null) return [];
         var filtered = new List<DatabaseCompactor.SourceRawRow>(ccRows.Count);
         foreach (DatabaseCompactor.SourceRawRow r in ccRows)
         {
-            int cId = colConc is not null ? DatabaseCompactor.ReadInt32(r, colConc) : 0;
-            int fId = colFlat is not null ? DatabaseCompactor.ReadInt32(r, colFlat) : 0;
-            if (suppressedIds.Contains(cId) || suppressedIds.Contains(fId)) continue;
+            int cId = DatabaseCompactor.ReadInt32(r, colConc);
+            int fId = DatabaseCompactor.ReadInt32(r, colFlat);
+            if (!retainedLocalTableIds.Contains(cId) || !retainedLocalTableIds.Contains(fId)) continue;
             filtered.Add(r);
         }
         return filtered;
