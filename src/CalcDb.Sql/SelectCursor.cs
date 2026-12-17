@@ -25,44 +25,76 @@ internal static unsafe class SelectValues
     {
         if (v.Vt == (ushort)VarType.Bstr)
         {
-            ReadOnlySpan<char> units = Bstrs.Chars(v.Pointer);
-            nint copy = Bstrs.FromUnits(units.Length, v.Pointer, static (dest, source) => Bstrs.Chars(source).CopyTo(dest));
+            // II-02 §3 (T-INT-35/36): preserve null BSTR pointer (0 != allocated "") and odd-byte BSTR payloads.
+            if (v.Pointer == 0)
+            {
+                return v;
+            }
+            nint copy = Bstrs.FromBytes(Bstrs.Bytes(v.Pointer));
             return new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy };
         }
-        if (v.Vt == (ushort)(VarType.Array | VarType.UI1) && v.Pointer != 0)
+        if ((v.Vt & (ushort)VarType.ByRef) != 0)
         {
-            (int lower, int count) = SafeArrays.Shape(v.Pointer)[0];
-            nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
-            if (count > 0)
+            return CopyViaOleAut(v);
+        }
+        if ((v.Vt & (ushort)VarType.Array) != 0)
+        {
+            if (v.Pointer == 0)
             {
-                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(v.Pointer, lower), count)
-                    .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
+                return v;
             }
-            return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+            if (v.Vt == (ushort)(VarType.Array | VarType.UI1) && SafeArrays.Dimensions(v.Pointer) == 1)
+            {
+                (int lower, int count) = SafeArrays.Shape(v.Pointer)[0];
+                nint copy = SafeArrays.Create(VarType.UI1, (lower, count));
+                if (count > 0)
+                {
+                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(v.Pointer, lower), count)
+                        .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, lower), count));
+                }
+                return new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+            }
+            // II-02 §§3-4: multi-dimensional or non-UI1 SAFEARRAYs delegate to Automation VariantCopy so
+            // nested BSTRs, VARIANTs, and COM interface elements are deep-copied / AddRef'd safely.
+            return CopyViaOleAut(v);
         }
         if ((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
         {
-            _ = AddRefUnknown(v.Pointer);
-            return v;
+            return CopyViaOleAut(v);
         }
         return v;
     }
 
     public static void Clear(ref NativeVariant v)
     {
+        if ((v.Vt & (ushort)VarType.ByRef) != 0)
+        {
+            // Borrowed VT_BYREF cells never own the referent payload.
+            v = default;
+            return;
+        }
         if (v.Vt == (ushort)VarType.Bstr)
         {
             Bstrs.Free(v.Pointer);
         }
-        else if (v.Vt == (ushort)(VarType.Array | VarType.UI1) && v.Pointer != 0)
+        else if ((v.Vt & (ushort)VarType.Array) != 0 && v.Pointer != 0)
         {
-            using OwnedVariant owned = OwnedVariant.TakeArray(v.Pointer, VarType.UI1);
+            using OwnedVariant owned = OwnedVariant.TakeArray(v.Pointer, VarTypes.Base((VarType)v.Vt));
         }
         else if ((v.Vt == (ushort)VarType.Unknown || v.Vt == (ushort)VarType.Dispatch) && v.Pointer != 0)
         {
-            _ = ReleaseUnknown(v.Pointer);
+            using OwnedVariant owned = OwnedVariant.TakeObject(v.Pointer, (VarType)v.Vt);
         }
         v = default;
+    }
+
+    private static NativeVariant CopyViaOleAut(in NativeVariant v)
+    {
+        NativeVariant src = v;
+        using OwnedVariant owned = ByRefVariants.CopyIndirect(&src);
+        NativeVariant copy = default;
+        owned.TransferTo(&copy);
+        return copy;
     }
 
     /// <summary>IUnknown::AddRef through the COM interface's own vtable (I-02 / D-VALUE-1 / K-VALUE, BUG-CRB-015).</summary>
@@ -1593,12 +1625,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool TryTakeFailureForAny(out SqlFailure? failure);
     }
 
-    private static RowTest TestWhereRaw(RowReader reader, BoundExpression where, SelectCursor owner)
+    private static RowTest TestWhereRaw(RowReader reader, BoundExpression where, SelectCursor owner, out ExpressionFailure? failure)
     {
         reader.QueryTextRoundTrip = false;
         try
         {
-            return where.Test(owner);
+            if (owner._plan.IsDomainAggregate)
+            {
+                if (!where.Evaluate(owner))
+                {
+                    failure = where.LastFailure;
+                    return RowTest.Failed;
+                }
+                if (!DomainEvaluator.TryIsTruthy(where.Value, owner._plan.Context, site: 0, out bool match, out failure))
+                {
+                    return RowTest.Failed;
+                }
+                return match ? RowTest.Match : RowTest.NoMatch;
+            }
+            RowTest verdict = where.Test(owner);
+            failure = verdict == RowTest.Failed ? where.LastFailure : null;
+            return verdict;
         }
         finally
         {
@@ -1662,15 +1709,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         _emittedCount++;
                         return new ResultRow(r, -1, -1);
                     }
-                    switch (TestWhereRaw(reader, where, owner))
+                    switch (TestWhereRaw(reader, where, owner, out ExpressionFailure? candFail))
                     {
                         case RowTest.Match:
                             _emittedCount++;
                             return new ResultRow(r, -1, -1);
                         case RowTest.Failed:
-                            SqlFailure fail = owner._isSubquery || where.LastFailureWasSubqueryOrDomain
-                                ? SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
-                                : SqlFailure.Of(where.LastFailure!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
+                            SqlFailure fail = owner._isSubquery || owner._plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain
+                                ? SqlFailure.Of(candFail!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
+                                : SqlFailure.Of(candFail!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
                             _pendingFailure = fail;
                             _pendingIndex = _emittedCount;
                             return null;
@@ -1688,15 +1735,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     _emittedCount++;
                     return new ResultRow(r, -1, -1);
                 }
-                switch (TestWhereRaw(reader, where, owner))
+                switch (TestWhereRaw(reader, where, owner, out ExpressionFailure? scanFail))
                 {
                     case RowTest.Match:
                         _emittedCount++;
                         return new ResultRow(r, -1, -1);
                     case RowTest.Failed:
-                        SqlFailure fail = owner._isSubquery || where.LastFailureWasSubqueryOrDomain
-                            ? SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
-                            : SqlFailure.Of(where.LastFailure!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
+                        SqlFailure fail = owner._isSubquery || owner._plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain
+                            ? SqlFailure.Of(scanFail!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
+                            : SqlFailure.Of(scanFail!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
                         _pendingFailure = fail;
                         _pendingIndex = _emittedCount;
                         return null;
@@ -1766,15 +1813,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     _emittedCount++;
                     return new ResultRow(p.Row, -1, -1);
                 }
-                switch (TestWhereRaw(reader, where, owner))
+                switch (TestWhereRaw(reader, where, owner, out ExpressionFailure? ixFail))
                 {
                     case RowTest.Match:
                         _emittedCount++;
                         return new ResultRow(p.Row, -1, -1);
                     case RowTest.Failed:
-                        SqlFailure fail = owner._isSubquery || where.LastFailureWasSubqueryOrDomain
-                            ? SqlFailure.Of(where.LastFailure!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
-                            : SqlFailure.Of(where.LastFailure!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
+                        SqlFailure fail = owner._isSubquery || owner._plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain
+                            ? SqlFailure.Of(ixFail!, SqlPhase.Open, owner._plan.Source, 0, owner._plan.Source.Length)
+                            : SqlFailure.Of(ixFail!, SqlPhase.Fetch, owner._plan.Source, 0, owner._plan.Source.Length);
                         _pendingFailure = fail;
                         _pendingIndex = _emittedCount;
                         return null;
@@ -3854,9 +3901,29 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             RowTest t;
+            ExpressionFailure? domainWhereFailure = null;
             try
             {
-                t = where.Test(this);
+                if (plan.IsDomainAggregate)
+                {
+                    if (!where.Evaluate(this))
+                    {
+                        domainWhereFailure = where.LastFailure;
+                        t = RowTest.Failed;
+                    }
+                    else if (!DomainEvaluator.TryIsTruthy(where.Value, plan.Context, site: 0, out bool match, out domainWhereFailure))
+                    {
+                        t = RowTest.Failed;
+                    }
+                    else
+                    {
+                        t = match ? RowTest.Match : RowTest.NoMatch;
+                    }
+                }
+                else
+                {
+                    t = where.Test(this);
+                }
             }
             finally
             {
@@ -3870,8 +3937,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (t == RowTest.Failed)
             {
-                ExpressionFailure wf = where.LastFailure!;
-                if (wf.IsNotModelled || isSubquery || where.LastFailureWasSubqueryOrDomain)
+                ExpressionFailure wf = domainWhereFailure ?? where.LastFailure!;
+                if (wf.IsNotModelled || isSubquery || plan.IsDomainAggregate || where.LastFailureWasSubqueryOrDomain)
                 {
                     failure = At(wf);
                     return null;

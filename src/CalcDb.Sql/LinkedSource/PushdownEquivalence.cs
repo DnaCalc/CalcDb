@@ -142,7 +142,105 @@ public sealed record DemandDescriptor(
     bool HasHaving = false,
     int SourceCount = 1,
     bool IsUnionOrCrosstab = false,
-    bool HasComplexExpansions = false);
+    bool HasComplexExpansions = false,
+    IReadOnlyList<SyntaxNode>? GroupBySyntaxes = null,
+    IReadOnlyList<BoundExpression>? GroupByBounds = null,
+    SyntaxNode? HavingSyntax = null,
+    BoundExpression? HavingBound = null)
+{
+    /// <summary>
+    /// Build a <see cref="DemandDescriptor"/> from a bound <see cref="BoundSelect"/>, capturing
+    /// WHERE, SELECT projections, GROUP BY, HAVING, aggregates, and ORDER BY clauses (II-14 §17, F-170).
+    /// </summary>
+    public static DemandDescriptor FromSelect(BoundSelect select, LinkedUpdateMap? updateMap = null)
+    {
+        ArgumentNullException.ThrowIfNull(select);
+
+        var portabilityItems = new List<PortabilityRequirements?> { select.Portability };
+        if (select.Where is not null)
+        {
+            portabilityItems.Add(select.Where.Portability);
+        }
+
+        var projectedSyntaxes = new List<SyntaxNode>(select.Columns.Count);
+        var projectedBounds = new List<BoundExpression>(select.Columns.Count);
+        foreach (ResultColumn col in select.Columns)
+        {
+            portabilityItems.Add(col.Program.Portability);
+            projectedBounds.Add(col.Program);
+            if (col.Root is not null)
+            {
+                projectedSyntaxes.Add(col.Root);
+            }
+        }
+
+        var groupBySyntaxes = new List<SyntaxNode>(select.Syntax.GroupBy.Count);
+        foreach (Fragment groupFrag in select.Syntax.GroupBy)
+        {
+            if (groupFrag.Syntax.Root is { } groupRoot)
+            {
+                groupBySyntaxes.Add(groupRoot);
+            }
+        }
+
+        var groupByBounds = new List<BoundExpression>(select.Keys.Count);
+        foreach (BoundExpression keyExpr in select.Keys)
+        {
+            portabilityItems.Add(keyExpr.Portability);
+            groupByBounds.Add(keyExpr);
+        }
+
+        foreach (AggregateSpec agg in select.Aggregates)
+        {
+            if (agg.Argument is not null)
+            {
+                portabilityItems.Add(agg.Argument.Portability);
+            }
+        }
+
+        if (select.Having is not null)
+        {
+            portabilityItems.Add(select.Having.Portability);
+        }
+
+        var orderDemands = new List<OrderKeyDemand>(select.Order.Count);
+        for (int i = 0; i < select.Order.Count; i++)
+        {
+            OrderKey ok = select.Order[i];
+            SyntaxNode? orderSyntax = i < select.Syntax.OrderBy.Count
+                ? select.Syntax.OrderBy[i].Expression.Syntax.Root
+                : null;
+            portabilityItems.Add(ok.Program.Portability);
+            orderDemands.Add(new OrderKeyDemand(orderSyntax, ok.Program, ok.Descending, ok.Program.BareField?.Column.Name ?? "expr"));
+        }
+
+        SyntaxNode? havingSyntax = select.Syntax.Having?.Syntax.Root;
+        PortabilityRequirements combinedPortability = PortabilityRequirements.UnionAll(portabilityItems);
+        return new DemandDescriptor(
+            OperationName: "SELECT",
+            SqlContext: select.Context,
+            Portability: combinedPortability,
+            FilterSyntax: select.Syntax.Where?.Syntax.Root,
+            FilterBound: select.Where,
+            ProjectedSyntaxes: projectedSyntaxes,
+            ProjectedBounds: projectedBounds,
+            Top: select.Top,
+            OrderBy: orderDemands,
+            Predicate: select.Predicate,
+            IsWriteAction: false,
+            UpdateMap: updateMap,
+            CandidateTextForDiagnostics: select.Source,
+            IsGrouped: select.Grouped || select.Aggregates.Count > 0 || select.Keys.Count > 0 || groupBySyntaxes.Count > 0,
+            HasHaving: select.Having is not null || havingSyntax is not null,
+            SourceCount: select.Sources.Count,
+            IsUnionOrCrosstab: select.IsUnion || select.IsCrosstab,
+            HasComplexExpansions: select.ComplexExpansions.Count > 0,
+            GroupBySyntaxes: groupBySyntaxes.Count > 0 ? groupBySyntaxes : null,
+            GroupByBounds: groupByBounds.Count > 0 ? groupByBounds : null,
+            HavingSyntax: havingSyntax,
+            HavingBound: select.Having);
+    }
+}
 
 /// <summary>
 /// Equivalence proof extended with source capability, schema, and link-definition generations
@@ -360,9 +458,12 @@ public static class PushdownEquivalenceChecker
 
         // 3b. DISTINCT / DISTINCTROW / GROUP BY / HAVING require exact collation, Null three-valued logic,
         // and empty-vs-Null distinction (II-14 §17, r-enc-link/pushdown-link-vs-local q6_LK/q7_LK).
+        bool hasGroupBySyntax = demand.GroupBySyntaxes is { Count: > 0 };
+        bool hasHavingClause = demand.HasHaving || demand.HavingSyntax is not null || demand.HavingBound is not null;
+        bool isGroupedDemand = demand.IsGrouped || hasGroupBySyntax || (demand.GroupByBounds is { Count: > 0 });
         bool isDistinctOrGrouped = demand.Predicate is SelectPredicate.Distinct or SelectPredicate.DistinctRow
-            || demand.IsGrouped
-            || demand.HasHaving;
+            || isGroupedDemand
+            || hasHavingClause;
         if (isDistinctOrGrouped)
         {
             if (!caps.Filter.NullPropagationMatchesThreeValuedLogic || !caps.Scan.DistinguishesEmptyTextFromNull)
@@ -371,7 +472,7 @@ public static class PushdownEquivalenceChecker
                 reasons.Add("DISTINCT or grouped aggregation cannot be delegated without proven Null and empty-text semantics (II-14 §17).");
                 localResiduals.Add("LocalDistinctOrGroup");
             }
-            if ((demand.IsGrouped || demand.HasHaving)
+            if ((isGroupedDemand || hasHavingClause)
                 && (binding.AdapterFamily != SourceAdapterFamily.NativeAccess || !caps.Projection.SupportsExpressionProjection))
             {
                 AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
@@ -379,14 +480,100 @@ public static class PushdownEquivalenceChecker
                 localResiduals.Add("LocalGroupedAggregation");
             }
 
-            bool hasTextColumn = demand.ProjectedSyntaxes is null
-                || demand.ProjectedSyntaxes.Count == 0
-                || demand.ProjectedSyntaxes.Any(p => p.Kind == SyntaxKind.Star || InvolvesTextOperand(p, binding.Schema));
+            bool hasNoClauseSyntax = (demand.ProjectedSyntaxes is null || demand.ProjectedSyntaxes.Count == 0)
+                && !hasGroupBySyntax
+                && demand.HavingSyntax is null;
+            bool hasTextColumn = hasNoClauseSyntax
+                || (demand.ProjectedSyntaxes?.Any(p => p.Kind == SyntaxKind.Star || InvolvesTextOperand(p, binding.Schema)) ?? false)
+                || (demand.GroupBySyntaxes?.Any(g => InvolvesTextOperand(g, binding.Schema)) ?? false)
+                || (demand.HavingSyntax is not null && InvolvesTextOperand(demand.HavingSyntax, binding.Schema));
             if (hasTextColumn && !IsTextCollationCompatible(demand.SqlContext, caps.Filter))
             {
                 AddUnique(discriminators, PushdownDiscriminator.CollationMismatch);
-                reasons.Add("DISTINCT / GROUP BY text equivalence cannot be delegated under incompatible remote collation (II-14 §17, r-enc-link/pushdown-link-vs-local q6_LK/q7_LK).");
+                reasons.Add("DISTINCT / GROUP BY / HAVING text equivalence cannot be delegated under incompatible remote collation (II-14 §17, r-enc-link/pushdown-link-vs-local q6_LK/q7_LK).");
                 localResiduals.Add("LocalDistinctOrGroupCollation");
+            }
+
+            if (demand.GroupBySyntaxes is not null)
+            {
+                foreach (SyntaxNode groupSyntax in demand.GroupBySyntaxes)
+                {
+                    if (ContainsTextOrTypeConversion(groupSyntax, out string convName)
+                        && (!caps.Projection.PreservesConversionPrecision
+                            || !caps.Projection.QualifiedConversionLcids.Contains(demand.SqlContext.Lcid)))
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.TextConversionLocaleOrPrecision);
+                        reasons.Add($"GROUP BY conversion '{convName}' cannot be delegated: source locale/precision for LCID {demand.SqlContext.Lcid} is not qualified (F-170(d)).");
+                        localResiduals.Add($"LocalGroupByConversion:{convName}");
+                    }
+                    if (ContainsPotentiallyErroringEvaluation(groupSyntax) && !caps.Filter.PreservesShortCircuitAndErrorOrder)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.ExpressionDemandAndErrorOrder);
+                        reasons.Add("GROUP BY contains potentially-erroring expression and source does not guarantee Access error demand order (F-170(b)).");
+                        localResiduals.Add("LocalGroupByErrorOrder");
+                    }
+                    InspectExpressionSyntaxForEquivalence(groupSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals);
+                }
+            }
+
+            if (demand.GroupByBounds is not null)
+            {
+                foreach (BoundExpression groupBound in demand.GroupByBounds)
+                {
+                    if (groupBound.Portability.IsNonPortable || groupBound.BoundHostFunctions.Count > 0 || groupBound.UsesDomainFunctions)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.HostFunctionNonDelegable);
+                        reasons.Add("GROUP BY expression invokes a host or domain function and must remain local (F-170(e)).");
+                        localResiduals.Add("LocalGroupByHost");
+                    }
+                    foreach (ColumnBinding cb in groupBound.Fields)
+                    {
+                        if (!caps.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
+                        {
+                            AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                            reasons.Add($"GROUP BY field '{cb.Column.Name}' (native type {cb.Column.TypeCode}) is outside source supported types.");
+                            localResiduals.Add($"LocalGroupByField:{cb.Column.Name}");
+                        }
+                    }
+                }
+            }
+
+            if (demand.HavingBound is { } havingBound)
+            {
+                if (havingBound.Portability.IsNonPortable || havingBound.BoundHostFunctions.Count > 0 || havingBound.UsesDomainFunctions)
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.HostFunctionNonDelegable);
+                    reasons.Add("HAVING expression invokes a host or domain function and must remain local (F-170(e)).");
+                    localResiduals.Add("LocalHavingHost");
+                }
+                foreach (ColumnBinding cb in havingBound.Fields)
+                {
+                    if (!caps.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                        reasons.Add($"HAVING field '{cb.Column.Name}' (native type {cb.Column.TypeCode}) is outside source supported types.");
+                        localResiduals.Add($"LocalHavingField:{cb.Column.Name}");
+                    }
+                }
+            }
+
+            if (demand.HavingSyntax is { } havingSyntax)
+            {
+                if (ContainsTextOrTypeConversion(havingSyntax, out string convName)
+                    && (!caps.Projection.PreservesConversionPrecision
+                        || !caps.Projection.QualifiedConversionLcids.Contains(demand.SqlContext.Lcid)))
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.TextConversionLocaleOrPrecision);
+                    reasons.Add($"HAVING conversion '{convName}' cannot be delegated: source locale/precision for LCID {demand.SqlContext.Lcid} is not qualified (F-170(d)).");
+                    localResiduals.Add($"LocalHavingConversion:{convName}");
+                }
+                if (ContainsPotentiallyErroringEvaluation(havingSyntax) && !caps.Filter.PreservesShortCircuitAndErrorOrder)
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.ExpressionDemandAndErrorOrder);
+                    reasons.Add("HAVING contains potentially-erroring expression and source does not guarantee Access short-circuit/error demand order (F-170(b)).");
+                    localResiduals.Add("LocalHavingErrorOrder");
+                }
+                InspectExpressionSyntaxForEquivalence(havingSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals);
             }
         }
 
@@ -499,57 +686,7 @@ public static class PushdownEquivalenceChecker
     {
         ArgumentNullException.ThrowIfNull(select);
         ArgumentNullException.ThrowIfNull(binding);
-
-        var portabilityItems = new List<PortabilityRequirements?>();
-        if (select.Where is not null)
-        {
-            portabilityItems.Add(select.Where.Portability);
-        }
-        var projectedSyntaxes = new List<SyntaxNode>(select.Columns.Count);
-        var projectedBounds = new List<BoundExpression>(select.Columns.Count);
-        foreach (ResultColumn col in select.Columns)
-        {
-            portabilityItems.Add(col.Program.Portability);
-            projectedBounds.Add(col.Program);
-            if (col.Root is not null)
-            {
-                projectedSyntaxes.Add(col.Root);
-            }
-        }
-
-        var orderDemands = new List<OrderKeyDemand>(select.Order.Count);
-        for (int i = 0; i < select.Order.Count; i++)
-        {
-            OrderKey ok = select.Order[i];
-            SyntaxNode? orderSyntax = i < select.Syntax.OrderBy.Count
-                ? select.Syntax.OrderBy[i].Expression.Syntax.Root
-                : null;
-            portabilityItems.Add(ok.Program.Portability);
-            orderDemands.Add(new OrderKeyDemand(orderSyntax, ok.Program, ok.Descending, ok.Program.BareField?.Column.Name ?? "expr"));
-        }
-
-        PortabilityRequirements combinedPortability = PortabilityRequirements.UnionAll(portabilityItems);
-        var demand = new DemandDescriptor(
-            OperationName: "SELECT",
-            SqlContext: select.Context,
-            Portability: combinedPortability,
-            FilterSyntax: select.Syntax.Where?.Syntax.Root,
-            FilterBound: select.Where,
-            ProjectedSyntaxes: projectedSyntaxes,
-            ProjectedBounds: projectedBounds,
-            Top: select.Top,
-            OrderBy: orderDemands,
-            Predicate: select.Predicate,
-            IsWriteAction: false,
-            UpdateMap: updateMap,
-            CandidateTextForDiagnostics: select.Source,
-            IsGrouped: select.Grouped || select.Aggregates.Count > 0 || select.Keys.Count > 0,
-            HasHaving: select.Having is not null,
-            SourceCount: select.Sources.Count,
-            IsUnionOrCrosstab: select.IsUnion || select.IsCrosstab,
-            HasComplexExpansions: select.ComplexExpansions.Count > 0);
-
-        return Evaluate(demand, binding);
+        return Evaluate(DemandDescriptor.FromSelect(select, updateMap), binding);
     }
 
     private static bool HasHostOrDomainDependency(DemandDescriptor demand, out string reason)
@@ -572,6 +709,17 @@ public static class PushdownEquivalenceChecker
             reason = $"Filter expression calls '{callName}', which requires local host/domain admission (F-170(e)).";
             return true;
         }
+        if (demand.ProjectedBounds is not null)
+        {
+            foreach (BoundExpression projBound in demand.ProjectedBounds)
+            {
+                if (projBound.Portability.IsNonPortable || projBound.BoundHostFunctions.Count > 0 || projBound.UsesDomainFunctions)
+                {
+                    reason = "Projected expression invokes a host or domain function and must stay on the local admitted caller (F-170(e)).";
+                    return true;
+                }
+            }
+        }
         if (demand.ProjectedSyntaxes is not null)
         {
             foreach (SyntaxNode proj in demand.ProjectedSyntaxes)
@@ -582,6 +730,38 @@ public static class PushdownEquivalenceChecker
                     return true;
                 }
             }
+        }
+        if (demand.GroupByBounds is not null)
+        {
+            foreach (BoundExpression groupBound in demand.GroupByBounds)
+            {
+                if (groupBound.Portability.IsNonPortable || groupBound.BoundHostFunctions.Count > 0 || groupBound.UsesDomainFunctions)
+                {
+                    reason = "GROUP BY expression invokes a host or domain function and must stay on the local admitted caller (F-170(e)).";
+                    return true;
+                }
+            }
+        }
+        if (demand.GroupBySyntaxes is not null)
+        {
+            foreach (SyntaxNode groupSyntax in demand.GroupBySyntaxes)
+            {
+                if (ContainsHostOrUnknownCall(groupSyntax, out string groupCall))
+                {
+                    reason = $"GROUP BY expression calls '{groupCall}', which requires local host/domain admission (F-170(e)).";
+                    return true;
+                }
+            }
+        }
+        if (demand.HavingBound is { } hb && (hb.Portability.IsNonPortable || hb.BoundHostFunctions.Count > 0 || hb.UsesDomainFunctions))
+        {
+            reason = "HAVING expression invokes a host or domain function and must stay on the local admitted caller (F-170(e)).";
+            return true;
+        }
+        if (demand.HavingSyntax is not null && ContainsHostOrUnknownCall(demand.HavingSyntax, out string havingCall))
+        {
+            reason = $"HAVING expression calls '{havingCall}', which requires local host/domain admission (F-170(e)).";
+            return true;
         }
         if (demand.OrderBy is not null)
         {
@@ -841,7 +1021,16 @@ public static class PushdownEquivalenceChecker
             case SyntaxKind.Call:
                 if (node.Text is { } fn)
                 {
-                    if (ConversionFunctionNames.Contains(fn))
+                    if (BoundSelect.AggregateOf(node) is not null)
+                    {
+                        if (binding.AdapterFamily != SourceAdapterFamily.NativeAccess || !binding.Capabilities.Projection.SupportsExpressionProjection)
+                        {
+                            AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                            reasons.Add($"SQL aggregate '{fn}' is not proven equivalent outside qualified native source capability (II-14 §17).");
+                            localResiduals.Add($"LocalAggregate:{fn}");
+                        }
+                    }
+                    else if (ConversionFunctionNames.Contains(fn))
                     {
                         if (!binding.Capabilities.Projection.PreservesConversionPrecision
                             || !binding.Capabilities.Projection.QualifiedConversionLcids.Contains(context.Lcid))
@@ -1060,8 +1249,9 @@ public static class PushdownEquivalenceChecker
     {
         if (node.Kind == SyntaxKind.Call && node.Text is { } fn)
         {
-            if (HostOrDomainFunctionNames.Contains(fn)
-                || (!ConversionFunctionNames.Contains(fn) && !BuiltinSafeScalarFunctions.Contains(fn)))
+            if (BoundSelect.AggregateOf(node) is null
+                && (HostOrDomainFunctionNames.Contains(fn)
+                    || (!ConversionFunctionNames.Contains(fn) && !BuiltinSafeScalarFunctions.Contains(fn))))
             {
                 callName = fn;
                 return true;
@@ -1133,7 +1323,8 @@ public sealed record BoundSourceParameter(
     double DoubleBits,
     string? TextValue,
     bool FormattedAsLocaleString = false,
-    ReadOnlyMemory<byte> BinaryBytes = default);
+    ReadOnlyMemory<byte> BinaryBytes = default,
+    DecimalValue? DecimalValue = null);
 
 /// <summary>
 /// Typed parameter binding conversion plan (II-14 §17): keeps source-declared SQL type, local expression type,
@@ -1300,7 +1491,8 @@ public sealed record SourceParameterBinding(
         if (baseVt == VarType.Decimal)
         {
             DecimalValue dv = OwnedVariant.ReadDecimal(localValue);
-            if ((Precision is int decPrec && decPrec > 0 && ExceedsDecimalPrecision(dv, decPrec))
+            if (dv.Scale > TargetDeclarations.WindowsX64.Decimal.MaxScale
+                || (Precision is int decPrec && decPrec > 0 && ExceedsDecimalPrecision(dv, decPrec))
                 || (Scale is int decScale && decScale >= 0 && dv.Scale > decScale))
             {
                 bound = null;
@@ -1309,17 +1501,136 @@ public sealed record SourceParameterBinding(
             }
             if (targetVt == VarType.Decimal || targetVt == VarType.Variant)
             {
-                bound = new BoundSourceParameter(Index, Name, SourceSqlType, baseVt, false, 0, (double)dv.ToDecimal(), null);
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, VarType.Decimal, false, 0, 0, null, DecimalValue: dv);
+                failure = null;
+                return true;
+            }
+            if (targetVt == VarType.R8)
+            {
+                double d = (double)dv.ToDecimal();
+                if (!double.IsFinite(d))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, VarType.R8, false, 0, d, null);
+                failure = null;
+                return true;
+            }
+            if (targetVt == VarType.R4)
+            {
+                float f = (float)dv.ToDecimal();
+                if (!float.IsFinite(f))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, VarType.R4, false, 0, f, null);
                 failure = null;
                 return true;
             }
         }
 
-        if (targetVt == VarType.I4)
+        if (baseVt == VarType.Currency)
+        {
+            // II-02 / II-14 §17: VT_CY stores amount * 10,000 in Int64; unscale before converting to floating or
+            // integer targets and reject fractional cents on integer targets rather than passing scaled 10,000x bits.
+            long rawCy = localValue.Int64;
+            if (targetVt == VarType.Currency || targetVt == VarType.Variant)
+            {
+                DecimalValue cyDv = NormalizedCurrencyDecimal(rawCy);
+                if ((Precision is int cyPrec && cyPrec > 0 && ExceedsDecimalPrecision(cyDv, cyPrec))
+                    || (Scale is int cyScale && cyScale >= 0 && cyDv.Scale > cyScale))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, VarType.Currency, false, rawCy, 0, null);
+                failure = null;
+                return true;
+            }
+            if (targetVt == VarType.Decimal)
+            {
+                DecimalValue cyDv = NormalizedCurrencyDecimal(rawCy);
+                if ((Precision is int cyPrec && cyPrec > 0 && ExceedsDecimalPrecision(cyDv, cyPrec))
+                    || (Scale is int cyScale && cyScale >= 0 && cyDv.Scale > cyScale))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, VarType.Decimal, false, 0, 0, null, DecimalValue: cyDv);
+                failure = null;
+                return true;
+            }
+            if (targetVt is VarType.I2 or VarType.I4 or VarType.I8)
+            {
+                if (rawCy % 10_000L != 0)
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                long whole = rawCy / 10_000L;
+                bool outOfRange = targetVt switch
+                {
+                    VarType.I2 => whole < short.MinValue || whole > short.MaxValue,
+                    VarType.I4 => whole < int.MinValue || whole > int.MaxValue,
+                    _ => false,
+                };
+                if (outOfRange || ExceedsIntegerPrecision(whole, Precision))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, whole, 0, null);
+                failure = null;
+                return true;
+            }
+            if (targetVt is VarType.R8 or VarType.R4)
+            {
+                decimal unscaled = decimal.FromOACurrency(rawCy);
+                double d = targetVt == VarType.R4 ? (double)(float)unscaled : (double)unscaled;
+                if (!double.IsFinite(d))
+                {
+                    bound = null;
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    return false;
+                }
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, 0, d, null);
+                failure = null;
+                return true;
+            }
+
+            static DecimalValue NormalizedCurrencyDecimal(long cy)
+            {
+                bool negative = cy < 0;
+                ulong mag = negative ? unchecked((ulong)(-cy)) : (ulong)cy;
+                byte scale = 4;
+                while (scale > 0 && mag % 10UL == 0UL)
+                {
+                    mag /= 10UL;
+                    scale--;
+                }
+                return new DecimalValue(scale, negative && mag != 0UL, High32: 0, Low64: mag);
+            }
+        }
+
+        if (targetVt is VarType.I2 or VarType.I4 or VarType.I8)
         {
             if (TryReadSignedScalarInt64(localValue, baseVt, out long scalarInt))
             {
-                if (scalarInt < int.MinValue || scalarInt > int.MaxValue || ExceedsIntegerPrecision(scalarInt, Precision))
+                bool outOfRange = targetVt switch
+                {
+                    VarType.I2 => scalarInt < short.MinValue || scalarInt > short.MaxValue,
+                    VarType.I4 => scalarInt < int.MinValue || scalarInt > int.MaxValue,
+                    _ => false,
+                };
+                if (outOfRange || ExceedsIntegerPrecision(scalarInt, Precision))
                 {
                     bound = null;
                     failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
@@ -1334,8 +1645,8 @@ public sealed record SourceParameterBinding(
                 // Never blindly pass locale-formatted text to the remote source; convert locally or reject (3464).
                 string text = Bstrs.Chars(localValue.Pointer).ToString();
                 if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed)
-                    || parsed < int.MinValue
-                    || parsed > int.MaxValue
+                    || (targetVt == VarType.I2 && (parsed < short.MinValue || parsed > short.MaxValue))
+                    || (targetVt == VarType.I4 && (parsed < int.MinValue || parsed > int.MaxValue))
                     || ExceedsIntegerPrecision(parsed, Precision))
                 {
                     bound = null;
@@ -1348,20 +1659,32 @@ public sealed record SourceParameterBinding(
             }
         }
 
-        if (targetVt == VarType.R8)
+        if (targetVt is VarType.R8 or VarType.R4)
         {
             if (baseVt is VarType.R4 or VarType.R8)
             {
                 double d = baseVt == VarType.R4
                     ? BitConverter.Int32BitsToSingle(unchecked((int)localValue.Int64))
                     : localValue.Double;
+                if (targetVt == VarType.R4)
+                {
+                    float f = (float)d;
+                    if (!float.IsFinite(f))
+                    {
+                        bound = null;
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
+                    d = f;
+                }
                 bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, 0, d, null);
                 failure = null;
                 return true;
             }
-            if (TryReadSignedScalarInt64(localValue, baseVt, out long intForDouble))
+            if (TryReadSignedScalarInt64(localValue, baseVt, out long intForFloat))
             {
-                bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, 0, intForDouble, null);
+                double d = targetVt == VarType.R4 ? (double)(float)intForFloat : intForFloat;
+                bound = new BoundSourceParameter(Index, Name, SourceSqlType, targetVt, false, 0, d, null);
                 failure = null;
                 return true;
             }
@@ -1463,7 +1786,6 @@ public sealed record SourceParameterBinding(
                 value = unchecked((short)localValue.Int64) == 0 ? 0L : -1L;
                 return true;
             case VarType.I8:
-            case VarType.Currency:
                 value = localValue.Int64;
                 return true;
             default:

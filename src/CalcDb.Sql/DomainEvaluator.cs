@@ -173,7 +173,7 @@ internal static unsafe class DomainEvaluator
             // r-def-expr-sql/expr-domain-criteria-and-failures #98: DLookup('Count(*)', 'Dm') evaluates the SQL aggregate.
             if (!isCountStar && exprSyntax!.Root is { } er && HasSqlAggregate(er))
             {
-                return EvaluateAggregateExpr(database, function, exprText, domainName, criteriaText, site, out result, out failure, effectiveHostContext);
+                return EvaluateAggregateExpr(database, function, exprText, exprSyntax, domainName, criteriaText, criteriaSyntax, site, out result, out failure, effectiveHostContext);
             }
 
             if (!BoundSelect.BindDomainExpressions(
@@ -196,7 +196,8 @@ internal static unsafe class DomainEvaluator
             using (plan)
             {
                 // r-q52-ddl-make-domain/domain-null-empty-errors-dao-*, r-def-expr-sql/expr-domain-aggregate-values:
-                // DSum/DAvg/DStDev/DStDevP/DVar/DVarP on a Text column fails 3464 regardless of row count.
+                // DSum/DAvg/DStDev/DStDevP/DVar/DVarP on a Text column or static Text expression fails 3464 regardless
+                // of row count; Memo/OLE and Currency/Decimal stat expressions refuse consistently even on 0 matching rows.
                 if (plan!.ExprProgram?.BareField is { Column: { } bareCol })
                 {
                     if (function is DomainFunction.DSum or DomainFunction.DAvg
@@ -226,6 +227,35 @@ internal static unsafe class DomainEvaluator
                             ExpressionPhase.Evaluate,
                             "NotModelled.DomainMemoAggregate",
                             $"{function} over Memo/OLE column '{bareCol.Name}' (ACE's domain-function error is not recorded)");
+                        return false;
+                    }
+                }
+                else if (plan.ExprFieldType is int staticType)
+                {
+                    if (function is DomainFunction.DSum or DomainFunction.DAvg
+                        or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP
+                        && staticType == 10)
+                    {
+                        failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
+                        return false;
+                    }
+                    if (staticType is 5 or 20
+                        && function is DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                    {
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainStatCurrencyDecimal",
+                            $"{function} over Currency/Decimal expression '{exprText}' is not recorded");
+                        return false;
+                    }
+                    if (staticType is 12 or 11
+                        && function is DomainFunction.DSum or DomainFunction.DAvg or DomainFunction.DMin or DomainFunction.DMax
+                            or DomainFunction.DStDev or DomainFunction.DStDevP or DomainFunction.DVar or DomainFunction.DVarP)
+                    {
+                        failure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.DomainMemoAggregate",
+                            $"{function} over Memo/OLE expression '{exprText}' (ACE's domain-function error is not recorded)");
                         return false;
                     }
                 }
@@ -269,6 +299,8 @@ internal static unsafe class DomainEvaluator
         double sumSq = 0;
         bool seen = false;
         bool seenEmptyText = false;
+        bool bestIsGuid = false;
+        bool exprIsBareGuid = plan.ExprProgram?.BareField?.Column.TypeCode == NativeTypes.Guid;
         NativeVariant best = default;
         TextCollation? collation = database.Context.DatabaseOrder;
 
@@ -279,7 +311,19 @@ internal static unsafe class DomainEvaluator
                 reader.Position(r);
                 if (plan.CriteriaProgram is { } crit)
                 {
-                    if (!crit.Evaluate(row))
+                    // r-q2-wire/feff-compare-copy #22: criteria reads raw stored Text without QueryTextRoundTrip,
+                    // matching SelectCursor.TestWhereRaw so leading U+FEFF is not stripped during matching.
+                    reader.QueryTextRoundTrip = false;
+                    bool critOk;
+                    try
+                    {
+                        critOk = crit.Evaluate(row);
+                    }
+                    finally
+                    {
+                        reader.QueryTextRoundTrip = true;
+                    }
+                    if (!critOk)
                     {
                         failure = crit.LastFailure! with { FromDomainFunction = true };
                         return false;
@@ -377,7 +421,8 @@ internal static unsafe class DomainEvaluator
                         {
                             break;
                         }
-                        if (function == DomainFunction.DMin && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
+                        bool valIsGuid = expr.ValueIsGuid || exprIsBareGuid;
+                        if (function == DomainFunction.DMin && !valIsGuid && val.Vt == (ushort)VarType.Bstr && Bstrs.Chars(val.Pointer).IsEmpty)
                         {
                             // r-def-expr-sql/expr-domain-aggregate-values call 162: DMin('S', 'Dm') skips empty string "" and returns " pad ".
                             seenEmptyText = true;
@@ -386,10 +431,15 @@ internal static unsafe class DomainEvaluator
                         if (!seen)
                         {
                             best = SelectValues.Copy(val);
+                            bestIsGuid = valIsGuid;
                             seen = true;
                             break;
                         }
-                        if (!RelationalOrder.TryCompare(val, best, collation, out int cmp))
+                        int cmp = 0;
+                        bool compared = valIsGuid && bestIsGuid
+                            ? RelationalOrder.TryCompareGuid(val, best, out cmp)
+                            : !valIsGuid && !bestIsGuid && RelationalOrder.TryCompare(val, best, collation, out cmp);
+                        if (!compared)
                         {
                             failure = ExpressionFailure.Open(
                                 ExpressionPhase.Evaluate,
@@ -401,6 +451,7 @@ internal static unsafe class DomainEvaluator
                         {
                             SelectValues.Clear(ref best);
                             best = SelectValues.Copy(val);
+                            bestIsGuid = valIsGuid;
                         }
                         break;
                 }
@@ -415,8 +466,7 @@ internal static unsafe class DomainEvaluator
             switch (function)
             {
                 case DomainFunction.DCount:
-                    result = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)count };
-                    return true;
+                    return TryMakeDCountResult(count, site, out result, out failure);
                 case DomainFunction.DSum:
                     result = count == 0 ? ScalarLiterals.Null : new NativeVariant { Vt = (ushort)VarType.R8, Double = sum };
                     return true;
@@ -427,39 +477,39 @@ internal static unsafe class DomainEvaluator
                 case DomainFunction.DStDevP:
                 case DomainFunction.DVar:
                 case DomainFunction.DVarP:
-                {
-                    // r-def-expr-sql/expr-domain-aggregate-values calls 231..301:
-                    // n == 0 -> Null; n == 1 -> Null for sample (DStDev/DVar), 0.0 for population (DStDevP/DVarP);
-                    // single-pass Double recurrence matching SQL Var/VarP/StDev/StDevP.
-                    if (count == 0)
                     {
-                        result = ScalarLiterals.Null;
+                        // r-def-expr-sql/expr-domain-aggregate-values calls 231..301:
+                        // n == 0 -> Null; n == 1 -> Null for sample (DStDev/DVar), 0.0 for population (DStDevP/DVarP);
+                        // single-pass Double recurrence matching SQL Var/VarP/StDev/StDevP.
+                        if (count == 0)
+                        {
+                            result = ScalarLiterals.Null;
+                            return true;
+                        }
+                        bool sample = function is DomainFunction.DStDev or DomainFunction.DVar;
+                        if (count == 1)
+                        {
+                            result = sample ? ScalarLiterals.Null : new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 };
+                            return true;
+                        }
+                        double n = count;
+                        double raw = (n * sumSq) - (sum * sum);
+                        if (double.IsInfinity(raw) || double.IsNaN(raw))
+                        {
+                            failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
+                            return false;
+                        }
+                        double num = Math.Abs(raw);
+                        double variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
+                        if (double.IsInfinity(variance) || double.IsNaN(variance))
+                        {
+                            failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
+                            return false;
+                        }
+                        double valOut = function is DomainFunction.DStDev or DomainFunction.DStDevP ? Math.Sqrt(variance) : variance;
+                        result = new NativeVariant { Vt = (ushort)VarType.R8, Double = valOut };
                         return true;
                     }
-                    bool sample = function is DomainFunction.DStDev or DomainFunction.DVar;
-                    if (count == 1)
-                    {
-                        result = sample ? ScalarLiterals.Null : new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 };
-                        return true;
-                    }
-                    double n = count;
-                    double raw = (n * sumSq) - (sum * sum);
-                    if (double.IsInfinity(raw) || double.IsNaN(raw))
-                    {
-                        failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
-                        return false;
-                    }
-                    double num = Math.Abs(raw);
-                    double variance = sample ? num / (n * (n - 1.0)) : num / (n * n);
-                    if (double.IsInfinity(variance) || double.IsNaN(variance))
-                    {
-                        failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
-                        return false;
-                    }
-                    double valOut = function is DomainFunction.DStDev or DomainFunction.DStDevP ? Math.Sqrt(variance) : variance;
-                    result = new NativeVariant { Vt = (ushort)VarType.R8, Double = valOut };
-                    return true;
-                }
                 case DomainFunction.DLookup:
                 case DomainFunction.DFirst:
                     result = ScalarLiterals.Null;
@@ -493,8 +543,10 @@ internal static unsafe class DomainEvaluator
         ISqlDatabase database,
         DomainFunction function,
         string exprText,
+        ExpressionSyntax exprSyntax,
         string domainName,
         string criteriaText,
+        ExpressionSyntax? criteriaSyntax,
         int site,
         out NativeVariant result,
         out ExpressionFailure? failure,
@@ -510,14 +562,14 @@ internal static unsafe class DomainEvaluator
                 $"{function} with an aggregate expression '{exprText}' is not recorded");
             return false;
         }
-        string sql = criteriaText.Length > 0
-            ? $"SELECT {exprText} FROM [{domainName}] WHERE {criteriaText}"
-            : $"SELECT {exprText} FROM [{domainName}]";
-        using BoundSelect? plan = BoundSelect.Prepare(
-            sql,
+        using BoundSelect? plan = BoundSelect.BindDomainAggregate(
+            domainName,
+            exprText,
+            exprSyntax,
+            criteriaText,
+            criteriaSyntax,
             database,
             out SqlFailure? prepFail,
-            ansi92Like: database.Context.Ansi92Like,
             hostContext: hostContext,
             bindContext: new BoundSelect.SqlBindContext(recursionDepth: t_domainDepth));
         if (plan is null)
@@ -618,7 +670,20 @@ internal static unsafe class DomainEvaluator
     /// Criteria truthiness inside a domain function (r-def-expr-sql/expr-domain-criteria-and-failures #147, #154):
     /// Null is false, any non-zero numeric value (e.g. <c>4</c> or <c>True</c>) is true, and text coerces via <c>CBool</c>.
     /// </summary>
-    private static bool TryIsTruthy(in NativeVariant value, ExpressionContext context, int site, out bool match, out ExpressionFailure? failure)
+    internal static bool TryMakeDCountResult(long count, int site, out NativeVariant result, out ExpressionFailure? failure)
+    {
+        if ((ulong)count > int.MaxValue)
+        {
+            result = default;
+            failure = Ace(AceError.Overflow, SqlMessages.Overflow, site);
+            return false;
+        }
+        result = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)(int)count };
+        failure = null;
+        return true;
+    }
+
+    internal static bool TryIsTruthy(in NativeVariant value, ExpressionContext context, int site, out bool match, out ExpressionFailure? failure)
     {
         match = false;
         failure = null;
@@ -648,15 +713,15 @@ internal static unsafe class DomainEvaluator
                 match = OwnedVariant.ReadDecimal(value).ToDecimal() != 0m;
                 return true;
             case VarType.Bstr:
-            {
-                ScalarOutcome cb = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CBool, site, OperandContract.Expression), value, context);
-                if (!cb.Succeeded)
                 {
-                    failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
-                    return false;
-                }
-                match = (short)cb.Value.Int64 != 0;
-                return true;
+                    ScalarOutcome cb = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CBool, site, OperandContract.Expression), value, context);
+                    if (!cb.Succeeded)
+                    {
+                        failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);
+                        return false;
+                    }
+                    match = (short)cb.Value.Int64 != 0;
+                    return true;
             }
             default:
                 failure = Ace(AceError.TypeMismatch, SqlMessages.DataTypeMismatch, site);

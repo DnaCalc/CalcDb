@@ -279,14 +279,15 @@ public static class ConnectStringParser
                 }
             }
 
-            int nextSemi = text.IndexOf(';', pos);
-            int end = nextSemi < 0 ? text.Length : nextSemi;
+            // II-14 §16 / §18 (T-PLAT-30, T-PLAT-35): respect ODBC braced values (with doubled closing braces)
+            // before splitting on ';' so braced secrets containing ';' or '=' stay intact and redact completely.
+            int end = FindSegmentEnd(text, pos, out int eqOffset);
             int len = end - pos;
             string segment = text.Substring(pos, len);
 
-            int eq = segment.IndexOf('=');
-            if (eq >= 0)
+            if (eqOffset >= 0)
             {
+                int eq = eqOffset - pos;
                 string key = segment.Substring(0, eq).Trim();
                 string val = segment.Substring(eq + 1);
                 bool isSecret = SecretKeys.Contains(key);
@@ -324,6 +325,70 @@ public static class ConnectStringParser
         }
 
         return new ParsedConnectString(text, dbPrefix, hasLeadingSemicolon, new ReadOnlyCollection<ConnectStringToken>(tokens));
+
+        static int FindSegmentEnd(string text, int start, out int equalsOffset)
+        {
+            equalsOffset = -1;
+            int i = start;
+            while (i < text.Length)
+            {
+                char c = text[i];
+                if (c == ';')
+                {
+                    return i;
+                }
+                if (c == '=')
+                {
+                    equalsOffset = i;
+                    i++;
+                    break;
+                }
+                i++;
+            }
+
+            if (equalsOffset < 0)
+            {
+                return text.Length;
+            }
+
+            int valueStart = i;
+            while (valueStart < text.Length && text[valueStart] is ' ' or '\t')
+            {
+                valueStart++;
+            }
+
+            if (valueStart < text.Length && text[valueStart] == '{')
+            {
+                int j = valueStart + 1;
+                bool inBraces = true;
+                while (j < text.Length)
+                {
+                    if (inBraces)
+                    {
+                        if (text[j] == '}')
+                        {
+                            if (j + 1 < text.Length && text[j + 1] == '}')
+                            {
+                                j += 2;
+                                continue;
+                            }
+                            inBraces = false;
+                        }
+                        j++;
+                        continue;
+                    }
+                    if (text[j] == ';')
+                    {
+                        return j;
+                    }
+                    j++;
+                }
+                return text.Length;
+            }
+
+            int nextSemi = text.IndexOf(';', i);
+            return nextSemi < 0 ? text.Length : nextSemi;
+        }
     }
 }
 

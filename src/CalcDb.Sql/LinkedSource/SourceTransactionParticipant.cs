@@ -182,6 +182,8 @@ public sealed class MultiParticipantOutcomeLedger
         public bool IsDisconnected { get; set; }
         public bool ReplyLostAfterAccept { get; set; }
         public bool RolledBackConfirmed { get; set; }
+        public int EnlistedDepth { get; init; }
+        public int? SubmittedDepth { get; set; }
     }
 
     private readonly Dictionary<string, ParticipantEntry> _participants = new(StringComparer.OrdinalIgnoreCase);
@@ -215,6 +217,7 @@ public sealed class MultiParticipantOutcomeLedger
             SourceIdentity = binding.ResolvedSourceIdentity,
             SessionKey = sessionKey,
             Capabilities = binding.Capabilities.Transaction,
+            EnlistedDepth = _nestingDepth,
         };
         _order.Add(participantId);
     }
@@ -272,6 +275,7 @@ public sealed class MultiParticipantOutcomeLedger
         entry.ObservedRowsAffected = provisionalRowsAffected;
         entry.Outcome = SourceParticipantOutcome.SubmittedWithAcceptedIdentity;
         entry.RolledBackConfirmed = false;
+        entry.SubmittedDepth = _nestingDepth;
     }
 
     public void RecordCommitSuccess(string participantId, long rowsAffected = 0, string? note = null)
@@ -424,6 +428,7 @@ public sealed class MultiParticipantOutcomeLedger
             localDisp = simulatedLocalDisposition ?? LocalParticipantDisposition.RolledBack;
         }
 
+        int rollingBackDepth = _nestingDepth;
         if (_nestingDepth > 0)
         {
             _nestingDepth--;
@@ -435,6 +440,14 @@ public sealed class MultiParticipantOutcomeLedger
         foreach (string id in _order)
         {
             ParticipantEntry entry = _participants[id];
+            // II-14 §18 (T-PLAT-34): when rolling back a nested transaction level (> 1), scope rollback strictly
+            // to participants enlisted or submitted at the rolled-back level so outer-level participants stay active.
+            if (rollingBackDepth > 1
+                && entry.EnlistedDepth < rollingBackDepth
+                && (entry.SubmittedDepth is null || entry.SubmittedDepth.Value < rollingBackDepth))
+            {
+                continue;
+            }
             if (entry.IsDisconnected || entry.Outcome == SourceParticipantOutcome.Unresolved)
             {
                 anyUnresolved = true;
