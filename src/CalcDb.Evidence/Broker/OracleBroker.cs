@@ -203,10 +203,31 @@ public sealed partial class OracleBroker : IDisposable
         {
             foreach (SubmitItem item in body.Questions)
             {
-                Question q = item.Question
-                    ?? (item.QuestionSha256 is { } sha ? EvidenceJson.Read<Question>(_store.FindContent(sha) ?? throw new FileNotFoundException($"no content {sha}; put it first"))
-                    : item.QuestionKey is { } key ? _store.GetQuestion(key)
-                    : throw new EvidenceFormatException("a submit item names no question"));
+                Question q;
+                if (item.Question is not null)
+                {
+                    q = item.Question;
+                }
+                else if (item.QuestionSha256 is { } sha)
+                {
+                    if (!Sha256Text().IsMatch(sha))
+                    {
+                        throw new EvidenceFormatException($"questionSha256 '{sha}' must be a lower-case SHA-256");
+                    }
+                    q = EvidenceJson.Read<Question>(_store.FindContent(sha) ?? throw new FileNotFoundException($"no content {sha}; put it first"));
+                }
+                else if (item.QuestionKey is { } key)
+                {
+                    if (!JobStore.IsValidQuestionKey(key))
+                    {
+                        throw new EvidenceFormatException($"questionKey '{key}' must match qk1-[0-9a-f]{{64}}");
+                    }
+                    q = _store.GetQuestion(key);
+                }
+                else
+                {
+                    throw new EvidenceFormatException("a submit item names no question");
+                }
                 q.Validate();
                 questions.Add((q, item.Environment));
             }
@@ -233,12 +254,18 @@ public sealed partial class OracleBroker : IDisposable
                 {
                     return Error("conflict", conflict, body);
                 }
-                // A resend while the first runs joins it: what was already answered goes now, the rest as it settles.
-                running.Sinks.Add(sink);
+                // A resend while the first runs joins it: enqueue already-settled answers into its per-sink channel
+                // under _gate before attaching to running.Sinks so any concurrent Produce delivers later answers and
+                // Done strictly after every prior answer (T-EVID-02).
+                var channel = new SinkChannel(sink);
                 foreach ((BrokerAnswer answer, EnvironmentEntry? env) in running.Answers.Where(a => a.Answer is not null).Select(a => (a.Answer! with { FromCache = true }, a.Env)))
                 {
-                    deliver.Add(() => sink.Answer(answer, env));
+                    BrokerAnswer priorAnswer = answer;
+                    EnvironmentEntry? priorEnv = env;
+                    channel.Enqueue(s => s.Answer(priorAnswer, priorEnv));
                 }
+                running.Sinks.Add(channel);
+                deliver.Add(channel.Drain);
             }
             else if (File.Exists(recordPath))
             {
@@ -560,17 +587,25 @@ public sealed partial class OracleBroker : IDisposable
     private void Produce(RequestState state, int index, BrokerAnswer answer, EnvironmentEntry? env)
     {
         answer = answer with { Id = state.Record.Id, Seq = state.Record.Seq };
-        List<IAnswerSink> sinks;
-        bool done;
+        List<SinkChannel> sinks;
         lock (_gate)
         {
             state.Answers[index] = (answer, env);
             sinks = [.. state.Sinks];
-            done = state.Answers.All(a => a.Answer is not null);
+            bool done = state.Answers.All(a => a.Answer is not null);
             _answered++;
             if (answer.FromCache)
             {
                 _fromCache++;
+            }
+            DoneBody? doneBody = done ? new DoneBody(state.Record.Id, state.Record.Seq, state.Answers.Length) : null;
+            foreach (SinkChannel sink in sinks)
+            {
+                sink.Enqueue(s => s.Answer(answer, env));
+                if (doneBody is not null)
+                {
+                    sink.Enqueue(s => s.Done(doneBody));
+                }
             }
             if (done)
             {
@@ -578,13 +613,9 @@ public sealed partial class OracleBroker : IDisposable
                 _requests.Remove($"{state.Record.Id}/{state.Record.Seq}");
             }
         }
-        foreach (IAnswerSink sink in sinks)
+        foreach (SinkChannel sink in sinks)
         {
-            sink.Answer(answer, env);
-            if (done)
-            {
-                sink.Done(new DoneBody(state.Record.Id, state.Record.Seq, state.Answers.Length));
-            }
+            sink.Drain();
         }
     }
 
@@ -710,6 +741,10 @@ public sealed partial class OracleBroker : IDisposable
     /// <summary>A chunk of content the store holds or a capture an answer named; null when the broker has no such content.</summary>
     public GetChunk? Get(GetBody get)
     {
+        if (get.Sha256 is null || !Sha256Text().IsMatch(get.Sha256))
+        {
+            throw new OracleProtocolException("get needs a lower-case SHA-256");
+        }
         string? path = _store.FindContent(get.Sha256);
         if (path is null)
         {
@@ -722,7 +757,7 @@ public sealed partial class OracleBroker : IDisposable
         {
             return null;
         }
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using FileStream stream = ArtifactStore.OpenReadShared(path);
         long total = stream.Length;
         if (get.Offset < 0 || get.Offset > total)
         {
@@ -1049,14 +1084,19 @@ public sealed partial class OracleBroker : IDisposable
             return;
         }
         _log.Wait(new WaitLine(DateTimeOffset.UtcNow, "queue", seconds) { Token = work.Item.Token, Worker = worker, Detail = work.Item.Route });
-        List<IAnswerSink> sinks;
+        var wait = new WaitBody("queue", seconds, work.Item.Token) { Id = work.Request.Record.Id, Seq = work.Request.Record.Seq };
+        List<SinkChannel> sinks;
         lock (_gate)
         {
             sinks = [.. work.Request.Sinks];
+            foreach (SinkChannel sink in sinks)
+            {
+                sink.Enqueue(s => s.Wait(wait));
+            }
         }
-        foreach (IAnswerSink sink in sinks)
+        foreach (SinkChannel sink in sinks)
         {
-            sink.Wait(new WaitBody("queue", seconds, work.Item.Token) { Id = work.Request.Record.Id, Seq = work.Request.Record.Seq });
+            sink.Drain();
         }
     }
 
@@ -1070,13 +1110,67 @@ public sealed partial class OracleBroker : IDisposable
     [GeneratedRegex("^[0-9a-f]{64}$")]
     private static partial Regex Sha256Text();
 
+    private sealed class SinkChannel(IAnswerSink sink)
+    {
+        private readonly Lock _lock = new();
+        private readonly Queue<Action<IAnswerSink>> _queue = new();
+        private bool _draining;
+
+        public void Enqueue(Action<IAnswerSink> action)
+        {
+            lock (_lock)
+            {
+                _queue.Enqueue(action);
+            }
+        }
+
+        public void Drain()
+        {
+            while (true)
+            {
+                Action<IAnswerSink> next;
+                lock (_lock)
+                {
+                    if (_draining || !_queue.TryDequeue(out next!))
+                    {
+                        return;
+                    }
+                    _draining = true;
+                }
+                try
+                {
+                    while (true)
+                    {
+                        next(sink);
+                        lock (_lock)
+                        {
+                            if (!_queue.TryDequeue(out next!))
+                            {
+                                _draining = false;
+                                return;
+                            }
+                        }
+                    }
+                }
+                catch
+                {
+                    lock (_lock)
+                    {
+                        _draining = false;
+                    }
+                    throw;
+                }
+            }
+        }
+    }
+
     private sealed class RequestState(BrokerRequestRecord record, IAnswerSink sink)
     {
         public BrokerRequestRecord Record { get; } = record;
 
         public (BrokerAnswer? Answer, EnvironmentEntry? Env)[] Answers { get; } = new (BrokerAnswer?, EnvironmentEntry?)[record.Items.Count];
 
-        public List<IAnswerSink> Sinks { get; } = [sink];
+        public List<SinkChannel> Sinks { get; } = [new SinkChannel(sink)];
     }
 
     private sealed record WorkItem(RequestState Request, BrokerRequestItem Item, Question Question, bool Interactive, long Queued);

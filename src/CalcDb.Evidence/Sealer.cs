@@ -252,10 +252,19 @@ public static class Sealer
         problems.AddRange(capture.CaptureErrors.Select(e => "Worker capture error: " + e));
         CheckSession(attemptDir, capture, problems);
 
+        string trimmedAttemptDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(attemptDir));
+        string attemptRoot = Path.EndsInDirectorySeparator(trimmedAttemptDir)
+            ? trimmedAttemptDir
+            : trimmedAttemptDir + Path.DirectorySeparatorChar;
         foreach (ArtifactRef artifact in capture.Artifacts)
         {
+            if (string.IsNullOrWhiteSpace(artifact.RelativePath))
+            {
+                problems.Add($"Artifact '{artifact.Role}' is missing at {artifact.RelativePath}.");
+                continue;
+            }
             string full = Path.GetFullPath(Path.Combine(attemptDir, artifact.RelativePath));
-            if (!full.StartsWith(Path.GetFullPath(attemptDir), StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+            if (!full.StartsWith(attemptRoot, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
             {
                 problems.Add($"Artifact '{artifact.Role}' is missing at {artifact.RelativePath}.");
                 continue;

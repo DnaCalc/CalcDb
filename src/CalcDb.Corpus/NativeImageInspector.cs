@@ -46,6 +46,17 @@ public sealed record InspectedTable(
     IReadOnlyList<InspectedRow> Rows,
     bool IsSystemTable);
 
+/// <summary>
+/// One inspected linked table (<c>MSysObjects.Type == 4</c> ODBC or <c>Type == 6</c> Access/ISAM) in the Tables
+/// container (II-15 §14, F-193).
+/// </summary>
+public sealed record InspectedLinkedTable(
+    CatalogEntry Entry,
+    string? Connect,
+    string? Database,
+    string? ForeignName,
+    PropertyBlob? Properties);
+
 /// <summary>Options controlling standalone 4-view verification (<see cref="NativeImageInspector.VerifyStandalone"/>).</summary>
 public sealed record NativeImageInspectionOptions(
     bool RequireExactTableDefRowCount = false,
@@ -69,8 +80,10 @@ public sealed record NativeImageReport
     public PropertyBlob? DatabaseProperties { get; init; }
     public IReadOnlyList<InspectedTable> SystemTables { get; init; } = [];
     public IReadOnlyList<InspectedTable> UserTables { get; init; } = [];
+    public IReadOnlyList<InspectedLinkedTable> LinkedTables { get; init; } = [];
     public IReadOnlyList<SavedQuery> Queries { get; init; } = [];
     public IReadOnlyList<Relationship> Relationships { get; init; } = [];
+    public IReadOnlyList<CheckConstraintCatalogEntry> CheckConstraints { get; init; } = [];
     public IReadOnlyList<StructuralFinding> Findings { get; init; } = [];
     public IReadOnlyList<string> Notes { get; init; } = [];
 
@@ -372,6 +385,23 @@ public static class NativeImageInspector
             relationships = rels;
         }
 
+        IReadOnlyList<CheckConstraintCatalogEntry> checkConstraints = [];
+        IReadOnlyList<CheckConstraintCatalogEntry>? checks = CheckConstraintCatalog.Read(cache, d, catalog, (ulong)pageCount, out string? checkFail);
+        if (checks is null)
+        {
+            findings.Add(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "CatalogCheckConstraintMalformed",
+                "MSysObjects.CheckConstraints",
+                checkFail ?? "Failed to read SQL CHECK constraints."));
+        }
+        else
+        {
+            checkConstraints = checks;
+        }
+
+        List<InspectedLinkedTable> linkedTables = ReadLinkedTables(source, d, catalog, findings);
+
         // Decode every local table (system and user) and run Views 1, 2, 3, and 4 on each.
         var systemTables = new List<InspectedTable>();
         var userTables = new List<InspectedTable>();
@@ -468,11 +498,100 @@ public static class NativeImageInspector
             DatabaseProperties = dbProperties,
             SystemTables = systemTables,
             UserTables = userTables,
+            LinkedTables = linkedTables,
             Queries = queries,
             Relationships = relationships,
+            CheckConstraints = checkConstraints,
             Findings = findings,
             Notes = notes,
         };
+    }
+
+    private static List<InspectedLinkedTable> ReadLinkedTables(
+        PageSource source,
+        FormatDescriptor d,
+        CatalogSnapshot catalog,
+        List<StructuralFinding> findings)
+    {
+        var linked = new List<InspectedLinkedTable>();
+        if (catalog.TablesContainer is not int tablesContainer)
+        {
+            return linked;
+        }
+
+        TableDefinition objectTable = catalog.ObjectTable;
+        ColumnDescriptor? connectCol = objectTable.Columns.SingleOrDefault(c => c.Name == "Connect" && c.TypeCode == NativeTypes.Memo);
+        ColumnDescriptor? databaseCol = objectTable.Columns.SingleOrDefault(c => c.Name == "Database" && c.TypeCode == NativeTypes.Memo);
+        ColumnDescriptor? foreignNameCol = objectTable.Columns.SingleOrDefault(c => c.Name == "ForeignName" && c.TypeCode == NativeTypes.Text);
+
+        foreach (CatalogEntry entry in catalog.Entries)
+        {
+            if (entry.ParentId != tablesContainer || entry.Type is not (4 or 6))
+            {
+                continue;
+            }
+
+            string? connect = entry.Connect;
+            string? database = entry.Database;
+            string? foreignName = entry.ForeignName;
+
+            // CatalogBootstrap.Open currently populates Connect, Database, and ForeignName only for Type == 6;
+            // decode them directly from MSysObjects for Type == 4 (ODBC linked tables) as well.
+            if (entry.Type == 4)
+            {
+                using RowView? row = RowResolver.Resolve(source, d, entry.Root, out TraversalFailure? rowFail);
+                if (row is not { } resolvedRow || rowFail is not null)
+                {
+                    findings.Add(new StructuralFinding(
+                        StructuralView.CatalogAndSchema,
+                        "CatalogLinkedTableMalformed",
+                        $"linkedTable[{entry.Name}]",
+                        $"Failed to resolve MSysObjects row {entry.Root} for ODBC linked table '{entry.Name}': {rowFail?.Predicate ?? "row deleted or missing"}."));
+                    continue;
+                }
+                if (!TryReadLinkedField(resolvedRow, objectTable, connectCol, source, d, entry.Name, "Connect", findings, out connect)
+                    || !TryReadLinkedField(resolvedRow, objectTable, databaseCol, source, d, entry.Name, "Database", findings, out database)
+                    || !TryReadLinkedField(resolvedRow, objectTable, foreignNameCol, source, d, entry.Name, "ForeignName", findings, out foreignName))
+                {
+                    continue;
+                }
+            }
+
+            PropertyBlob? props = entry.Properties is { Length: > 0 } rawProp ? PropertyBlob.Read(rawProp, out _) : null;
+            linked.Add(new InspectedLinkedTable(entry, connect, database, foreignName, props));
+        }
+
+        return linked;
+    }
+
+    private static bool TryReadLinkedField(
+        RowView row,
+        TableDefinition objectTable,
+        ColumnDescriptor? column,
+        PageSource source,
+        FormatDescriptor d,
+        string tableName,
+        string columnName,
+        List<StructuralFinding> findings,
+        out string? value)
+    {
+        value = null;
+        if (column is null)
+        {
+            return true;
+        }
+        NativeValue decoded = FieldDecoder.Read(row, objectTable, column, source, d);
+        if (decoded.Kind == NativeKind.Failed)
+        {
+            findings.Add(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "CatalogLinkedTableMalformed",
+                $"linkedTable[{tableName}].{columnName}",
+                $"Failed to read MSysObjects.{columnName} for linked table '{tableName}': {decoded.Failure}"));
+            return false;
+        }
+        value = decoded.Kind == NativeKind.Text ? decoded.Text : null;
+        return true;
     }
 
     private static void VerifyPage0HeaderMeta(

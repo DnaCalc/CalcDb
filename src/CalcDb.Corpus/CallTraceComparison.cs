@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using CalcDb.Evidence;
+using System.Buffers.Binary;
 
 namespace CalcDb.Corpus;
 
@@ -2136,15 +2137,28 @@ public static class CallTraceComparison
                         o.Remove(name);
                     }
                 }
-                if (o["text"] is JsonValue tv && tv.TryGetValue(out string? text) && ContainsDirectory(text, backslash, forward))
+                bool isBstrObject = o.ContainsKey("byteLength")
+                    || (o["vt"] is JsonValue vtVal && vtVal.TryGetValue(out int vt) && (vt & 0x0FFF) == 8);
+                if (isBstrObject && o["bytes"] is JsonValue bv && bv.TryGetValue(out string? rawHex)
+                    && TrySpliceAttemptBytes(rawHex, backslash, forward, out byte[] splicedBytes))
                 {
-                    // A BSTR naming an attempt path: text, exact bytes and byte length change together.
+                    // A BSTR naming an attempt path: splice UTF-16LE <attempt> bytes directly into raw bytes so
+                    // unpaired UTF-16 surrogates (0xD800..0xDFFF) and any trailing odd byte survive intact (II-15 §5).
+                    o["bytes"] = Convert.ToHexStringLower(splicedBytes);
+                    if (o.ContainsKey("byteLength"))
+                    {
+                        o["byteLength"] = splicedBytes.Length;
+                    }
+                    if (o["text"] is JsonValue tv && tv.TryGetValue(out string? text) && ContainsDirectory(text, backslash, forward))
+                    {
+                        o["text"] = Replace(text, backslash, forward);
+                    }
+                }
+                else if (o["text"] is JsonValue tv && tv.TryGetValue(out string? text) && ContainsDirectory(text, backslash, forward))
+                {
+                    // Fallback when a BSTR node carries text without raw hex bytes.
                     string replaced = Replace(text, backslash, forward);
                     o["text"] = replaced;
-                    if (o.ContainsKey("bytes"))
-                    {
-                        o["bytes"] = Convert.ToHexString(Encoding.Unicode.GetBytes(replaced));
-                    }
                     if (o.ContainsKey("byteLength"))
                     {
                         o["byteLength"] = replaced.Length * 2;
@@ -2152,6 +2166,10 @@ public static class CallTraceComparison
                 }
                 foreach (KeyValuePair<string, JsonNode?> p in o.ToArray())
                 {
+                    if (isBstrObject && p.Key == "bytes")
+                    {
+                        continue;
+                    }
                     if (p.Value is JsonValue v && v.TryGetValue(out string? s) && ContainsDirectory(s, backslash, forward))
                     {
                         o[p.Key] = Replace(s, backslash, forward);
@@ -2181,7 +2199,8 @@ public static class CallTraceComparison
     /// <summary>
     /// The held-identity normalization: renumber identity labels per lifetime. The program holds a label from an event
     /// that binds an object result until the release of that binding (or a rebinding of the name); a label met while not
-    /// held, after it was seen before, starts a new lifetime.
+    /// held starts a new lifetime across events, while multiple appearances of the same unheld label within a single
+    /// event keep the same lifetime label so intra-event COM identity aliasing is preserved (II-15 §12).
     /// </summary>
     public static JsonNode[] HeldIdentities(JsonNode[] events)
     {
@@ -2195,6 +2214,7 @@ public static class CallTraceComparison
             {
                 continue;
             }
+            var withinEvent = new Dictionary<string, string>(StringComparer.Ordinal);
             string? boundLabel = null;
             void Relabel(JsonNode? n)
             {
@@ -2205,8 +2225,12 @@ public static class CallTraceComparison
                         {
                             if (!current.TryGetValue(raw, out string? life) || held.GetValueOrDefault(raw) == 0)
                             {
-                                life = "o" + (++lifetimes).ToString(System.Globalization.CultureInfo.InvariantCulture);
-                                current[raw] = life;
+                                if (!withinEvent.TryGetValue(raw, out life))
+                                {
+                                    life = "o" + (++lifetimes).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                                    withinEvent[raw] = life;
+                                    current[raw] = life;
+                                }
                             }
                             obj["identity"] = life;
                             boundLabel ??= raw;
@@ -2299,5 +2323,53 @@ public static class CallTraceComparison
                 string y = actual?.ToJsonString() ?? "(absent)";
                 return x == y ? null : new PathDifference(path, Clip(x), Clip(y));
         }
+    }
+
+    private static bool TrySpliceAttemptBytes(string rawHex, string backslash, string forward, out byte[] spliced)
+    {
+        spliced = [];
+        if (backslash.Length == 0 || rawHex.Length < 2 || (rawHex.Length & 1) != 0)
+        {
+            return false;
+        }
+        byte[] raw;
+        try
+        {
+            raw = Convert.FromHexString(rawHex);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        int charCount = raw.Length / 2;
+        if (charCount == 0)
+        {
+            return false;
+        }
+        char[] units = new char[charCount];
+        for (int i = 0; i < charCount; i++)
+        {
+            units[i] = (char)BinaryPrimitives.ReadUInt16LittleEndian(raw.AsSpan(i * 2, 2));
+        }
+        string rawText = new(units);
+        if (!ContainsDirectory(rawText, backslash, forward))
+        {
+            return false;
+        }
+
+        string replaced = Replace(rawText, backslash, forward);
+        bool hasOddByte = (raw.Length & 1) != 0;
+        byte[] result = new byte[(replaced.Length * 2) + (hasOddByte ? 1 : 0)];
+        for (int i = 0; i < replaced.Length; i++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(result.AsSpan(i * 2, 2), replaced[i]);
+        }
+        if (hasOddByte)
+        {
+            result[^1] = raw[^1];
+        }
+        spliced = result;
+        return true;
     }
 }
