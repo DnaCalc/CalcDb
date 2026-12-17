@@ -314,7 +314,7 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
             // r-dao-1b/coll-item-query-family #51, #53, #59: out-of-range integer ordinal on Properties returns 3265
             // ("Item not found in this collection."), missing BSTR name returns 3270 ("Property not found.");
             // other variant types on miss are unrecorded.
-            VarType indexVt = index == 0 ? VarType.Empty : (VarType)Args.Cell(index)->Vt & ~VarType.ByRef;
+            VarType indexVt = index == 0 ? VarType.Empty : ByRefValues.Dereference(Args.Cell(index)).Type;
             return indexVt switch
             {
                 VarType.I2 or VarType.I4 => Fail(3265, DaoErrors.ItemNotFound),
@@ -572,17 +572,25 @@ internal sealed unsafe class PropertyObject : DaoObject
     internal StoredProperty ToStoredProperty() =>
         new(_draftName, Flags: 0x00, NativeType: (byte)_draftType, Payload: _draftPayload ?? []);
 
-    private static bool IsArgMissing(nint arg) =>
-        arg == 0
-        || (Args.TypeOf(arg) == VarType.Error && (int)Args.Cell(arg)->Int64 == unchecked((int)0x80020004));
+    private static bool IsArgMissing(nint arg)
+    {
+        if (arg == 0)
+        {
+            return true;
+        }
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        return TypedCall.IsMissing(&deref);
+    }
 
     private static bool IsArgOmitted(nint arg) =>
         IsArgMissing(arg)
-        || Args.TypeOf(arg) == VarType.Empty;
+        || IsArgEmpty(arg);
 
-    private static bool IsArgNull(nint arg) => arg != 0 && Args.TypeOf(arg) == VarType.Null;
+    private static bool IsArgNull(nint arg) =>
+        arg != 0 && ByRefValues.Dereference(Args.Cell(arg)).Type == VarType.Null;
 
-    private static bool IsArgEmpty(nint arg) => arg == 0 || Args.TypeOf(arg) == VarType.Empty;
+    private static bool IsArgEmpty(nint arg) =>
+        arg == 0 || ByRefValues.Dereference(Args.Cell(arg)).Type == VarType.Empty;
 
     private static CallResult BigIntNotSupportedFailure() =>
         // evidence/r-dao-1b/property-append-all-types call 148: dbBigInt (16) fails 3035 from DAO.Property with no helpFile and helpContext 0xFFFFFFFF (-1).
@@ -717,6 +725,12 @@ internal sealed unsafe class PropertyObject : DaoObject
         if (!IsSupportedUserPropertyType(rawType))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CreatePropertyType", $"Property.Type put = {rawType} is not recorded (evidence/r-dao-1b/property-append-all-types)"));
+        }
+        if (_draftPayload is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.DraftPropertyTypeChangeAfterValue",
+                $"Property.Type put = {rawType} (current {_draftType}) on a draft Property with a stored Value is not recorded (evidence/r-dao-1-err-1/prop-user-lifecycle only mutates Type before Value is set)"));
         }
         _draftType = (short)rawType;
         return CallResult.Nothing;

@@ -3256,35 +3256,43 @@ internal sealed unsafe class ConnectionObject : AdoObject
             return Fail(AdoErrors.ArgumentsWrongType);
         }
 
-        if (args.Length > 1 && args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1])))
+        if (args.Length > 1 && args[1] != 0)
         {
-            VarType rVt = (VarType)Args.Cell(args[1])->Vt & ~VarType.ByRef;
-            if (rVt == (VarType.Array | VarType.Variant))
+            NativeVariant rDeref = ByRefValues.Dereference(Args.Cell(args[1]));
+            if (!TypedCall.IsMissing(&rDeref))
             {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.AdoOpenSchemaRestrictions",
-                    "Connection.OpenSchema with a VT_ARRAY|VT_VARIANT Restrictions argument is not recorded"));
-            }
-            if (rVt is not (VarType.Empty or VarType.Null))
-            {
-                // r-q54-excl-ddl-ix-cmd/ado-openschema-accdb #112, #120, #128; r-q54-excl-ddl-ix-cmd/ado-openschema-mdb #112, #120, #128;
-                // r-oledb-odbc/schema-others #251, #258, #265: scalar (BSTR/I4) or byte-array Restrictions fail 0x800A0CB3.
-                return Fail(AdoErrors.OperationNotSupported);
+                VarType rVt = rDeref.Type;
+                if (rVt == (VarType.Array | VarType.Variant))
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoOpenSchemaRestrictions",
+                        "Connection.OpenSchema with a VT_ARRAY|VT_VARIANT Restrictions argument is not recorded"));
+                }
+                if (rVt is not (VarType.Empty or VarType.Null))
+                {
+                    // r-q54-excl-ddl-ix-cmd/ado-openschema-accdb #112, #120, #128; r-q54-excl-ddl-ix-cmd/ado-openschema-mdb #112, #120, #128;
+                    // r-oledb-odbc/schema-others #251, #258, #265: scalar (BSTR/I4) or byte-array Restrictions fail 0x800A0CB3.
+                    return Fail(AdoErrors.OperationNotSupported);
+                }
             }
         }
 
-        if (args.Length > 2 && args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2])) && Args.TypeOf(args[2]) != VarType.Empty)
+        if (args.Length > 2 && args[2] != 0)
         {
-            // evidence/r-oledb-odbc/schema-others (#220): adSchemaProviderSpecific (-1) with zero-GUID SchemaID fails 0x800A0CB3.
-            if (schemaId.Value == -1
-                && Args.TypeOf(args[2]) == VarType.Bstr
-                && string.Equals(Args.Text(args[2]), "{00000000-0000-0000-0000-000000000000}", StringComparison.OrdinalIgnoreCase))
+            NativeVariant sDeref = ByRefValues.Dereference(Args.Cell(args[2]));
+            if (!TypedCall.IsMissing(&sDeref) && sDeref.Type != VarType.Empty)
             {
-                return Fail(AdoErrors.OperationNotSupported);
+                // evidence/r-oledb-odbc/schema-others (#220): adSchemaProviderSpecific (-1) with zero-GUID SchemaID fails 0x800A0CB3.
+                if (schemaId.Value == -1
+                    && sDeref.Type == VarType.Bstr
+                    && Bstrs.Chars(sDeref.Pointer).Equals("{00000000-0000-0000-0000-000000000000}".AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return Fail(AdoErrors.OperationNotSupported);
+                }
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoOpenSchemaId",
+                    "Connection.OpenSchema with a SchemaID argument is not recorded"));
             }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoOpenSchemaId",
-                "Connection.OpenSchema with a SchemaID argument is not recorded"));
         }
 
         if (schemaId.Value == -1)

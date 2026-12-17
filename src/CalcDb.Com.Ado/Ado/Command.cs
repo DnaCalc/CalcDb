@@ -1216,11 +1216,15 @@ internal sealed unsafe class ParameterObject : AdoObject
     /// </summary>
     public CallResult SetValue(nint arg, AdoObject source)
     {
-        NativeVariant* cell = Args.Cell(arg);
-        VarType given = (VarType)cell->Vt & ~VarType.ByRef;
+        if (arg == 0)
+        {
+            return NotImplemented("Parameter.Value with null argument pointer");
+        }
+        NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+        VarType given = deref.Type;
         if (Type == 0)
         {
-            OwnedVariant? copy = OwnedVariant.ChangeType(cell, given, SessionLocale.Lcid, out _);
+            OwnedVariant? copy = OwnedVariant.ChangeType(&deref, given, SessionLocale.Lcid, out _);
             if (copy is null)
             {
                 return NotImplemented("Parameter.Value of an untyped parameter with this value (not asked)");
@@ -1237,7 +1241,6 @@ internal sealed unsafe class ParameterObject : AdoObject
         }
         if (Type is 204 or 205)
         {
-            NativeVariant deref = ByRefValues.Dereference(cell);
             // r-oledb-odbc/param-types-insert #31-#33, r-wire/ado-command-parameters #424-#476:
             // adVarBinary (204) / adLongVarBinary (205) accept VT_ARRAY|VT_UI1 and VT_BSTR (raw UTF-16LE bytes, even-truncated).
             if (given == (VarType.Array | VarType.UI1))
@@ -1254,7 +1257,7 @@ internal sealed unsafe class ParameterObject : AdoObject
                         return source.Fail(AdoErrors.WrongValueType); // r-wire/ado-command-parameters #436: 256 bytes into adVarBinary(255)
                     }
                 }
-                OwnedVariant? copy = OwnedVariant.ChangeType(cell, given, SessionLocale.Lcid, out _);
+                OwnedVariant? copy = OwnedVariant.ChangeType(&deref, given, SessionLocale.Lcid, out _);
                 if (copy is null)
                 {
                     return source.Fail(AdoErrors.WrongValueType);
@@ -1294,7 +1297,7 @@ internal sealed unsafe class ParameterObject : AdoObject
             Replace(OwnedVariant.Empty());
             return CallResult.Nothing;
         }
-        OwnedVariant? converted = OwnedVariant.ChangeType(cell, target, SessionLocale.Lcid, out int hr);
+        OwnedVariant? converted = OwnedVariant.ChangeType(&deref, target, SessionLocale.Lcid, out int hr);
         if (converted is null)
         {
             if (hr == HResults.DISP_E_OVERFLOW)
@@ -1329,7 +1332,7 @@ internal sealed unsafe class ParameterObject : AdoObject
                 converted = evenBstr;
             }
         }
-        if (target == VarType.Bstr && Type != 72 && Size > 0 && OleAut.SysStringLen(converted.Pointer->Pointer) > (uint)Size)
+        if (target == VarType.Bstr && Type != 72 && Size > 0 && Bstrs.Chars(converted.Pointer->Pointer).Length > Size)
         {
             if (ReferenceEquals(source, this) && Type == 202)
             {
@@ -1508,8 +1511,8 @@ internal static unsafe class AdoCommandParameters
         }
         // Restrict to integer strings (r-ado-1b/cmd-execute-args #26, param-mutate-after-append #45 test "20");
         // do not silently banker-round fractional/boolean/currency strings via VariantChangeTypeEx.
-        string? rawText = incoming.Pointer != 0 ? System.Runtime.InteropServices.Marshal.PtrToStringBSTR(incoming.Pointer) : null;
-        if (rawText is null || !int.TryParse(rawText, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedInt))
+        ReadOnlySpan<char> rawChars = Bstrs.Chars(incoming.Pointer);
+        if (rawChars.IsEmpty || !int.TryParse(rawChars, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedInt))
         {
             return false;
         }
