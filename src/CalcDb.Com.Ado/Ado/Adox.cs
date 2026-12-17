@@ -1238,7 +1238,7 @@ internal sealed unsafe class AdoxColumnsObject : AdoObject
     }
 }
 
-/// <summary>ADOX.Column with ACE's 15-entry Property inventory (683bf498b2.a1, 4081d67d77.a1).</summary>
+/// <summary>ADOX.Column (coclass CLSID {0000061B-0000-0010-8000-00AA006D2EA4}, default interface _Column) with ACE's 15-entry Property inventory (683bf498b2.a1, 4081d67d77.a1).</summary>
 internal sealed unsafe class AdoxColumnObject : AdoObject
 {
     private const int ReadWriteAttr = 1537;
@@ -1292,10 +1292,10 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
     private Failure? _typeRefusal;
 
     public AdoxColumnObject(
-        string name,
-        int dataType,
-        int definedSize,
-        AdoxCatalogObject? parentCatalog,
+        string name = "",
+        int dataType = 202,
+        int definedSize = 0,
+        AdoxCatalogObject? parentCatalog = null,
         byte precision = 0,
         byte numericScale = 0,
         Failure? typeRefusal = null) : base(Decl, Vtable, "ADOX.Column")
@@ -1308,6 +1308,9 @@ internal sealed unsafe class AdoxColumnObject : AdoObject
         _typeRefusal = typeRefusal;
         _parentCatalog = parentCatalog is { IsReleased: false } ? new WeakReference<AdoxCatalogObject>(parentCatalog) : null;
     }
+
+    public static int Create(HostBinding binding, nint outer, in Guid iid, nint* result) =>
+        Publish(new AdoxColumnObject(), outer, iid, result);
 
     private CallResult GetDataType() =>
         _typeRefusal is { } r ? CallResult.Fail(r) : Int32(_dataType);

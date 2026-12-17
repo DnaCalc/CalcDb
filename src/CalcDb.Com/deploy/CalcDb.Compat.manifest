@@ -13,6 +13,7 @@
     <comClass clsid="{00000560-0000-0010-8000-00AA006D2EA4}" progid="ADODB.Record" threadingModel="Apartment" description="CalcDb Record (ADO compatibility)" />
     <comClass clsid="{00000602-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Catalog" threadingModel="Apartment" description="CalcDb Catalog (ADOX compatibility)" />
     <comClass clsid="{00000609-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Table" threadingModel="Apartment" description="CalcDb Table (ADOX compatibility)" />
+    <comClass clsid="{0000061B-0000-0010-8000-00AA006D2EA4}" progid="ADOX.Column" threadingModel="Apartment" description="CalcDb Column (ADOX compatibility)" />
     <comClass clsid="{3BE786A0-0366-4F5C-9434-25CF162E475E}" progid="Microsoft.ACE.OLEDB.12.0" threadingModel="Apartment" description="CalcDb OLE DB Provider (ACE compatibility)" />
   </file>
 </assembly>

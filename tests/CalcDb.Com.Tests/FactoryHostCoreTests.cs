@@ -210,7 +210,10 @@ public sealed unsafe class FactoryHostCoreTests
         Assert.Equal(Path.GetFullPath(PublishedModule), ModuleOf(Vtable(adoxCatalog)[6]), ignoreCase: true);
         Assert.Equal(0, Create(new Guid("00000609-0000-0010-8000-00AA006D2EA4"), 0, ClsctxInprocServer, IidIDispatch, out nint adoxTable));
         Assert.Equal(Path.GetFullPath(PublishedModule), ModuleOf(Vtable(adoxTable)[6]), ignoreCase: true);
+        Assert.Equal(0, Create(new Guid("0000061B-0000-0010-8000-00AA006D2EA4"), 0, ClsctxInprocServer, IidIDispatch, out nint adoxColumn));
+        Assert.Equal(Path.GetFullPath(PublishedModule), ModuleOf(Vtable(adoxColumn)[6]), ignoreCase: true);
         Assert.False(IsLoaded("msadox.dll"));
+        Release(adoxColumn);
         Release(adoxTable);
         Release(adoxCatalog);
         HostRegistration(engine, ref scope);

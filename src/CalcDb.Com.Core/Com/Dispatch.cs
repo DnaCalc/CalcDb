@@ -42,9 +42,10 @@ public readonly record struct CallResult(OwnedVariant? Value, Failure? Failure)
         return new CallResult(null, null) { Scalar = v, HasScalar = true, OwnsScalar = true };
     }
 
-    /// <summary>Frees an owned inline result that was not moved to a caller.</summary>
+    /// <summary>Frees an owned inline result or <see cref="OwnedVariant"/> that was not moved to a caller.</summary>
     public unsafe void ReleaseUntaken()
     {
+        Value?.Dispose();
         if (!OwnsScalar)
         {
             return;

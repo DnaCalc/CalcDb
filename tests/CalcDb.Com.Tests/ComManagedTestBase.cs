@@ -55,9 +55,10 @@ public abstract unsafe class ComManagedTestBase : IDisposable
         {
             if (!_databases[i].Closed)
             {
-                _ = Method(_databases[i], "Close");
+                Method(_databases[i], "Close").ReleaseUntaken();
             }
         }
+        _databases.Clear();
         for (int i = _connections.Count - 1; i >= 0; i--)
         {
             CallResult stateRes = Get(_connections[i], "State");
@@ -66,16 +67,14 @@ public abstract unsafe class ComManagedTestBase : IDisposable
                 int state = Int32Value(stateRes);
                 if (state != 0)
                 {
-                    _ = Method(_connections[i], "Close");
+                    Method(_connections[i], "Close").ReleaseUntaken();
                 }
             }
         }
-        for (int i = _held.Count - 1; i >= 0; i--)
+        _connections.Clear();
+        for (int i = _cells.Count - 1; i >= 0; i--)
         {
-            Marshal.Release(_held[i]);
-        }
-        foreach (nint cell in _cells)
-        {
+            nint cell = _cells[i];
             var v = (NativeVariant*)cell;
             if ((VarType)v->Vt == VarType.Bstr && v->Pointer != 0)
             {
@@ -84,6 +83,10 @@ public abstract unsafe class ComManagedTestBase : IDisposable
             else if (v->Vt == (ushort)(VarType.Array | VarType.UI1) && v->Pointer != 0)
             {
                 _ = SafeArrayDestroy(v->Pointer);
+            }
+            else if ((VarType)v->Vt is VarType.Dispatch or VarType.Unknown && v->Pointer != 0)
+            {
+                Marshal.Release(v->Pointer);
             }
             else if ((v->Vt & (ushort)VarType.ByRef) != 0 && v->Pointer != 0)
             {
@@ -99,10 +102,18 @@ public abstract unsafe class ComManagedTestBase : IDisposable
             }
             NativeMemory.Free((void*)cell);
         }
+        _cells.Clear();
+        for (int i = _held.Count - 1; i >= 0; i--)
+        {
+            Marshal.Release(_held[i]);
+        }
+        _held.Clear();
+        _engine = null;
         foreach (string file in _tempFiles)
         {
             try { File.Delete(file); } catch { }
         }
+        _tempFiles.Clear();
         foreach (string dir in _tempDirs)
         {
             try
@@ -114,6 +125,7 @@ public abstract unsafe class ComManagedTestBase : IDisposable
             }
             catch { }
         }
+        _tempDirs.Clear();
         GC.SuppressFinalize(this);
     }
 
@@ -305,10 +317,38 @@ public abstract unsafe class ComManagedTestBase : IDisposable
 
     protected T Recover<T>(CallResult result) where T : ComObject
     {
-        Assert.True(result.HasScalar && (VarType)result.Scalar.Vt == VarType.Dispatch, result.Failure?.Description);
-        T obj = ComObject.Recover<T>(result.Scalar.Pointer);
-        _held.Add(result.Scalar.Pointer);
-        return obj;
+        if (result.HasScalar)
+        {
+            try
+            {
+                Assert.True((VarType)result.Scalar.Vt == VarType.Dispatch && result.Scalar.Pointer != 0, result.Failure?.Description);
+                nint ptr = result.Scalar.Pointer;
+                T obj = ComObject.Recover<T>(ptr);
+                _held.Add(ptr);
+                return obj;
+            }
+            catch
+            {
+                result.ReleaseUntaken();
+                throw;
+            }
+        }
+        Assert.True(result.Value is not null, result.Failure?.Description ?? "Expected VT_DISPATCH result.");
+        using OwnedVariant owned = result.Value!;
+        Assert.True(owned.Type == VarType.Dispatch && owned.Pointer->Pointer != 0, result.Failure?.Description);
+        NativeVariant transferred = default;
+        owned.TransferTo(&transferred);
+        try
+        {
+            T obj = ComObject.Recover<T>(transferred.Pointer);
+            _held.Add(transferred.Pointer);
+            return obj;
+        }
+        catch
+        {
+            Marshal.Release(transferred.Pointer);
+            throw;
+        }
     }
 
     protected static CallResult Ok(CallResult result)
@@ -325,78 +365,129 @@ public abstract unsafe class ComManagedTestBase : IDisposable
 
     protected static string TextValue(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        Assert.Equal(VarType.Bstr, (VarType)v.Vt);
-        string text = v.Pointer == 0 ? "" : Marshal.PtrToStringBSTR(v.Pointer);
-        result.ReleaseUntaken();
-        return text;
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            Assert.Equal(VarType.Bstr, (VarType)v.Vt);
+            return v.Pointer == 0 ? "" : Marshal.PtrToStringBSTR(v.Pointer);
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
     }
 
     protected static int Int32Value(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        Assert.Equal(VarType.I4, (VarType)v.Vt);
-        int val = unchecked((int)v.Int64);
-        result.ReleaseUntaken();
-        return val;
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            Assert.Equal(VarType.I4, (VarType)v.Vt);
+            return unchecked((int)v.Int64);
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
     }
 
     protected static short Int16Value(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        Assert.Equal(VarType.I2, (VarType)v.Vt);
-        short val = unchecked((short)v.Int64);
-        result.ReleaseUntaken();
-        return val;
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            Assert.Equal(VarType.I2, (VarType)v.Vt);
+            return unchecked((short)v.Int64);
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
     }
 
     protected static double DoubleValue(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        Assert.Equal(VarType.R8, (VarType)v.Vt);
-        double val = v.Double;
-        result.ReleaseUntaken();
-        return val;
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            Assert.Equal(VarType.R8, (VarType)v.Vt);
+            return v.Double;
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
     }
 
     protected static bool BoolValue(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        Assert.Equal(VarType.Bool, (VarType)v.Vt);
-        bool val = unchecked((short)v.Int64) != 0;
-        result.ReleaseUntaken();
-        return val;
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            Assert.Equal(VarType.Bool, (VarType)v.Vt);
+            return unchecked((short)v.Int64) != 0;
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
     }
 
     protected static bool IsNullValue(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        bool isNull = (VarType)v.Vt == VarType.Null;
-        result.ReleaseUntaken();
-        return isNull;
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            return (VarType)v.Vt == VarType.Null;
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
     }
 
     protected static object? VariantScalar(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        object? value = (VarType)v.Vt switch
+        try
         {
-            VarType.Empty => null,
-            VarType.Null => DBNull.Value,
-            VarType.I2 => unchecked((short)v.Int64),
-            VarType.I4 => unchecked((int)v.Int64),
-            VarType.UI4 => unchecked((uint)v.Int64),
-            VarType.I8 => v.Int64,
-            VarType.R8 => v.Double,
-            VarType.Date => DateTime.FromOADate(v.Double),
-            VarType.Decimal => OwnedVariant.ReadDecimal(v),
-            VarType.Bool => unchecked((short)v.Int64) != 0,
-            VarType.Bstr => v.Pointer == 0 ? "" : Marshal.PtrToStringBSTR(v.Pointer),
-            VarType.Array | VarType.UI1 => v.Pointer,
-            _ => throw new NotSupportedException($"Variant Vt={v.Vt}"),
-        };
-        result.ReleaseUntaken();
-        return value;
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            return (VarType)v.Vt switch
+            {
+                VarType.Empty => null,
+                VarType.Null => DBNull.Value,
+                VarType.I2 => unchecked((short)v.Int64),
+                VarType.I4 => unchecked((int)v.Int64),
+                VarType.UI4 => unchecked((uint)v.Int64),
+                VarType.I8 => v.Int64,
+                VarType.R8 => v.Double,
+                VarType.Date => DateTime.FromOADate(v.Double),
+                VarType.Decimal => OwnedVariant.ReadDecimal(v),
+                VarType.Bool => unchecked((short)v.Int64) != 0,
+                VarType.Bstr => v.Pointer == 0 ? "" : Marshal.PtrToStringBSTR(v.Pointer),
+                VarType.Array | VarType.UI1 => CopyByteArray(v.Pointer),
+                _ => throw new NotSupportedException($"Variant Vt={v.Vt}"),
+            };
+        }
+        finally
+        {
+            result.ReleaseUntaken();
+        }
+    }
+
+    private static byte[] CopyByteArray(nint psa)
+    {
+        if (psa == 0)
+        {
+            return [];
+        }
+        (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+        if (shape.Length != 1)
+        {
+            throw new NotSupportedException($"Expected 1D VT_ARRAY|VT_UI1, got {shape.Length}D.");
+        }
+        return shape[0].Count == 0
+            ? []
+            : new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, shape[0].Lower), shape[0].Count).ToArray();
     }
 
     protected List<string> EnumerateNames(DispatchObject collection)
@@ -413,12 +504,19 @@ public abstract unsafe class ComManagedTestBase : IDisposable
     {
         MemberDecl decl = collection.Declaration.Member("_NewEnum", InvokeKind.Method);
         CallResult res = Ok(collection.Run(decl, []));
-        NativeVariant v = res.HasScalar ? res.Scalar : *res.Value!.Pointer;
-        Assert.True((VarType)v.Vt is VarType.Dispatch or VarType.Unknown);
-        Guid iidEnum = new("00020404-0000-0000-C000-000000000046");
         nint enumPtr = 0;
-        int hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)v.Pointer)[0])(v.Pointer, &iidEnum, &enumPtr);
-        res.ReleaseUntaken();
+        int hr;
+        try
+        {
+            NativeVariant v = res.HasScalar ? res.Scalar : *res.Value!.Pointer;
+            Assert.True((VarType)v.Vt is VarType.Dispatch or VarType.Unknown);
+            Guid iidEnum = new("00020404-0000-0000-C000-000000000046");
+            hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)v.Pointer)[0])(v.Pointer, &iidEnum, &enumPtr);
+        }
+        finally
+        {
+            res.ReleaseUntaken();
+        }
         Assert.Equal(HResults.S_OK, hr);
         Assert.NotEqual((nint)0, enumPtr);
         try

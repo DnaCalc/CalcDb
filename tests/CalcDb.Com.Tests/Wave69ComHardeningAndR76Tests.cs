@@ -55,7 +55,7 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
     {
         nint trackedPtr;
         Assert.Equal(HResults.S_OK, AdoStreamObject.Create(AdoBinding, 0, NativeRoute.IidIDispatch, &trackedPtr));
-        return Recover<AdoStreamObject>(CallResult.OfScalar(VarType.Dispatch, trackedPtr));
+        return Recover<AdoStreamObject>(CallResult.OfOwnedObject(trackedPtr));
     }
 
     private nint AllocNullBstrCell()
@@ -144,6 +144,7 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         MemberDecl itemDecl = cnProps.Declaration.Member("Item", InvokeKind.PropertyGet);
         Failure nullLookup = Fail(cnProps.Run(itemDecl, [AllocNullBstrCell()]));
         Assert.Equal(unchecked((int)0x800A0CC1), nullLookup.Scode);
+        Ok(Method(cn, "Close"));
 
         // BUG-REV-071 #2 & BUG-REV-072 #1: adAsyncConnect (Options=16) guards properties with 0x800A0E81 while connecting,
         // and Connection.Cancel() cancels the async connect cleanly instead of failing 0x800A0E81.
@@ -208,7 +209,7 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         Ok(Put(rsTable, "PercentPosition", 0.0));
         Assert.True(rsTable.ChildRowToken > tok2);
         int tok3 = rsTable.ChildRowToken;
-        Ok(Method(rsTable, "GetRows", 1));
+        Ok(Method(rsTable, "GetRows", 1)).ReleaseUntaken();
         Assert.True(rsTable.ChildRowToken > tok3);
         Ok(Method(rsTable, "Close"));
 
@@ -220,12 +221,12 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
 
         // BUG-REV-068 #2: SelectRecordset.GetRows advances row token, family population, and EOF consistently.
         SelectRecordsetObject rsDyn = Recover<SelectRecordsetObject>(Ok(Method(db1, "OpenRecordset", "SELECT ID, Code, Val FROM Items ORDER BY ID", DbOpenDynaset, 512)));
-        Ok(Method(rsDyn, "GetRows", 1)); // reads row 1 and stops on row 2
+        Ok(Method(rsDyn, "GetRows", 1)).ReleaseUntaken(); // reads row 1 and stops on row 2
         Ok(Method(db2, "Execute", "UPDATE Items SET Val = 222 WHERE ID = 2", DbVersion120));
         Assert.Equal(3197, Fail(Method(rsDyn, "Edit")).Number);
 
         // Reading remaining rows via GetRows to EOF sets EOF = true and marks family populated cleanly.
-        Ok(Method(rsDyn, "GetRows", 10));
+        Ok(Method(rsDyn, "GetRows", 10)).ReleaseUntaken();
         Assert.True(BoolValue(Ok(Get(rsDyn, "EOF"))));
         Ok(Method(rsDyn, "Close"));
 
@@ -247,6 +248,9 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         Assert.False(string.IsNullOrEmpty(firstTag));
         Ok(Method(childRs, "Close"));
         Ok(Method(rsLinked, "Close"));
+        Ok(Method(fe, "Close"));
+        Ok(Method(db2, "Close"));
+        Ok(Method(db1, "Close"));
     }
 
     // -------------------------------------------------------------------------
@@ -316,6 +320,7 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         // Sticky non-null after mutation still refuses 0x80040E07:
         Ok(Put(pbFlag, "Value", true));
         Assert.Equal(unchecked((int)0x80040E07), Fail(Method(cmdBool, "Execute", Missing(), Missing(), 128)).Scode);
+        Ok(Method(cn, "Close"));
     }
 
     // -------------------------------------------------------------------------
@@ -462,6 +467,8 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         Assert.Equal(3, Int32Value(Ok(Get(Item(fCheck, "ID"), "Value"))));
         Assert.Equal("ThreeAdded", TextValue(Ok(Get(Item(fCheck, "Name"), "Value"))));
         Ok(Method(rsCheck, "Close"));
+        Ok(Method(cn2, "Close"));
+        Ok(Method(stm, "Close"));
     }
 
     // -------------------------------------------------------------------------
@@ -507,21 +514,26 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         // Dynaset (type = 2) on Jet 4 .mdb saved UNION remains honestly unrecorded (NotImplemented):
         Failure dynFail = Fail(Method(db, "OpenRecordset", "QUnion", DbOpenDynaset));
         Assert.Equal(unchecked((int)0x80004001), dynFail.Scode);
+        Ok(Method(db, "Close"));
     }
 
     private static byte[] BytesValueOf(CallResult result)
     {
-        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
-        Assert.Equal(VarType.Array | VarType.UI1, (VarType)v.Vt);
-        if (v.Pointer == 0)
+        try
+        {
+            NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+            Assert.Equal(VarType.Array | VarType.UI1, (VarType)v.Vt);
+            if (v.Pointer == 0)
+            {
+                return [];
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(v.Pointer);
+            Assert.Single(shape);
+            return new ReadOnlySpan<byte>(SafeArrays.ElementPointer(v.Pointer, shape[0].Lower), shape[0].Count).ToArray();
+        }
+        finally
         {
             result.ReleaseUntaken();
-            return [];
         }
-        (int Lower, int Count)[] shape = SafeArrays.Shape(v.Pointer);
-        Assert.Single(shape);
-        byte[] bytes = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(v.Pointer, shape[0].Lower), shape[0].Count).ToArray();
-        result.ReleaseUntaken();
-        return bytes;
     }
 }
