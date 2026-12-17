@@ -2593,22 +2593,27 @@ public static class DatabaseCompactor
                 continue;
             }
             int end = FindConnectSegmentEnd(connect, pos, out int eqOffset, out bool unterminatedBrace);
+            if (unterminatedBrace)
+            {
+                failure = "unterminated braced value in connect string";
+                return false;
+            }
             if (eqOffset >= 0)
             {
                 ReadOnlySpan<char> key = connect.AsSpan(pos, eqOffset - pos).Trim();
                 if (key.Equals("DATABASE", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (unterminatedBrace)
-                    {
-                        failure = "unterminated braced DATABASE value in connect string";
-                        return false;
-                    }
                     int valStart = eqOffset + 1;
                     int valEnd = end;
                     int pathEnd = valEnd;
-                    while (pathEnd > valStart && connect[pathEnd - 1] == '\0')
+                    // Only strip trailing Memo NUL-padding when DATABASE= is the final segment; any '\0' before ';'
+                    // is an embedded NUL inside the connect string and must fail Malformed.
+                    if (valEnd == connect.Length)
                     {
-                        pathEnd--;
+                        while (pathEnd > valStart && connect[pathEnd - 1] == '\0')
+                        {
+                            pathEnd--;
+                        }
                     }
                     int wsStart = valStart;
                     while (wsStart < pathEnd && connect[wsStart] is ' ' or '\t')
@@ -2646,7 +2651,7 @@ public static class DatabaseCompactor
                         return true;
                     }
 
-                    string path = connect[valStart..pathEnd];
+                    string path = connect[wsStart..pathEnd];
                     if (!TryResolveLinkedPath(path, workingDirectory, out string? resolved, out failure))
                     {
                         return false;
@@ -2658,7 +2663,7 @@ public static class DatabaseCompactor
                     string formatted = resolved.Contains(';') || resolved.StartsWith('{')
                         ? "{" + resolved.Replace("}", "}}", StringComparison.Ordinal) + "}"
                         : resolved;
-                    string updated = connect[..valStart] + formatted + connect[pathEnd..];
+                    string updated = connect[..wsStart] + formatted + connect[pathEnd..];
                     normalized = EncodeNormalizedLinkedPayload(updated, wasCompressed);
                     return true;
                 }

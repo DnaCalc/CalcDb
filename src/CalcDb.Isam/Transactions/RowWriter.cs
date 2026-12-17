@@ -956,11 +956,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     {
                         return NotWritten(insFailure!);
                     }
-                    // Inserting into an IgnoreNulls index (Null -> non-Null) removes no entry (so word0 must not be
-                    // decremented) and increments UniqueEntryCount (word1) when the key was not already present
-                    // (R-FMT-2 II-05: r-q-fmt-sort/dc-rules-accdb, r-q-fmt-sort/dc-rules-mdb,
-                    // r-q10-statistics-words/insert-new, r-q51-codecs-props-compact/dec-desc-keys-accdb,
-                    // r-q51-codecs-props-compact/dec-desc-keys-mdb).
+                    // Inserting into an IgnoreNulls index (Null -> non-Null) removes no entry, so bulk-built word0
+                    // must not be decremented (qualified.md R-FMT-2 II-05: each removal lowers word0 by one; an insert
+                    // never raises it; r-q10-statistics-words/insert-new, r-q51-codecs-props-compact/dec-desc-keys-accdb,
+                    // r-q51-codecs-props-compact/dec-desc-keys-mdb). Incrementing UniqueEntryCount (word1) when the new
+                    // key was not already present follows those INSERT records (inferred for IgnoreNulls UPDATE
+                    // Null -> non-Null pending a dedicated ACE discriminator probe).
                     if (!keyExisted)
                     {
                         incrementUnique.Add(physical.Number);
@@ -2166,7 +2167,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             failure = $"{index.Logical.Name}: {navFailure.Predicate}";
             return false;
         }
-        keyExisted = lb is { } hit && navigator.KeyMatches(hit, KeyBound.Low(newKey));
+        keyExisted = lb is { } hit && navigator.KeyEquals(hit, newKey);
+        if (navigator.LastFailure is { } eqFailure)
+        {
+            failure = $"{index.Logical.Name}: {eqFailure.Predicate}";
+            return false;
+        }
         byte[] newEntry = EncodeEntry(newKey, root);
         if (LeafForInsert(physical, newEntry, seen, out string? descentFailure) is not { } targetLeaf)
         {

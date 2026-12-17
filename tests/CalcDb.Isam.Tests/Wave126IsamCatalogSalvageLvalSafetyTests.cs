@@ -111,6 +111,8 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
         db = AppendLinkedTableRow(db, 0x0030_0002, "LnkPwdEsc", @"sub\real.accdb", @"MS Access;PWD={a}};DATABASE=fake};DATABASE=sub\real.accdb", "R2");
         db = AppendLinkedTableRow(db, 0x0030_0003, "LnkSemi", @"dir;sub\db.accdb", @";DATABASE={dir;sub\db.accdb};PWD=secret", "R3");
         db = AppendLinkedTableRow(db, 0x0030_0004, "LnkBraceEsc", @"dir}sub\db.accdb", @";DATABASE={dir}}sub\db.accdb}", "R4");
+        db = AppendLinkedTableRow(db, 0x0030_0006, "LnkLeadWsAbs", @"C:\abs\db.accdb", @";DATABASE= C:\abs\db.accdb;PWD=ok", "R6");
+        db = AppendLinkedTableRow(db, 0x0030_0007, "LnkLeadWsRel", @"sub\real.accdb", @";DATABASE= sub\real.accdb;PWD=ok", "R7");
 
         CompactResult compacted = DatabaseCompactor.Compact(db, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits, WorkingDirectory: workDir), D);
         Assert.True(compacted.Succeeded, $"{compacted.FailureKind}: {compacted.Detail}");
@@ -120,6 +122,8 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
         Assert.Equal($@"MS Access;PWD={{a}}}};DATABASE=fake}};DATABASE={expectedReal}", ReadCatalogEntry(compacted.Image!, "LnkPwdEsc").Connect);
         Assert.Equal($@";DATABASE={{{expectedSemi}}};PWD=secret", ReadCatalogEntry(compacted.Image!, "LnkSemi").Connect);
         Assert.Equal($@";DATABASE={{{expectedBrace.Replace("}", "}}", StringComparison.Ordinal)}}}", ReadCatalogEntry(compacted.Image!, "LnkBraceEsc").Connect);
+        Assert.Equal(@";DATABASE= C:\abs\db.accdb;PWD=ok", ReadCatalogEntry(compacted.Image!, "LnkLeadWsAbs").Connect);
+        Assert.Equal($@";DATABASE= {expectedReal};PWD=ok", ReadCatalogEntry(compacted.Image!, "LnkLeadWsRel").Connect);
 
         // 2. Unbraced relative path resolved against a working directory containing ';' is automatically braced.
         string semiWorkDir = Path.Combine(rootDir, "w126;semi");
@@ -153,6 +157,23 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
         CompactResult resUnterm = DatabaseCompactor.Compact(untermBrace, new CompactRequest(FileFormat.Ace2007, WorkingDirectory: workDir), D);
         Assert.False(resUnterm.Succeeded);
         Assert.Equal(CompactFailureKind.Malformed, resUnterm.FailureKind);
+
+        // Gate 4 Major #1 & Minor #2 regressions: embedded NUL immediately before ';' (unbraced and braced), and
+        // unterminated '{' in a preceding parameter before DATABASE=, MUST fail Malformed instead of passing silently.
+        byte[] nulBeforeSemi = AppendLinkedTableRow(baseDb, 0x0030_0014, "LnkNulSemi", "good.accdb", ";DATABASE=child.accdb\0;PWD=secret", "R");
+        CompactResult resNulSemi = DatabaseCompactor.Compact(nulBeforeSemi, new CompactRequest(FileFormat.Ace2007, WorkingDirectory: workDir), D);
+        Assert.False(resNulSemi.Succeeded);
+        Assert.Equal(CompactFailureKind.Malformed, resNulSemi.FailureKind);
+
+        byte[] bracedNulBeforeSemi = AppendLinkedTableRow(baseDb, 0x0030_0015, "LnkBracedNulSemi", "good.accdb", ";DATABASE={child.accdb}\0;PWD=secret", "R");
+        CompactResult resBracedNulSemi = DatabaseCompactor.Compact(bracedNulBeforeSemi, new CompactRequest(FileFormat.Ace2007, WorkingDirectory: workDir), D);
+        Assert.False(resBracedNulSemi.Succeeded);
+        Assert.Equal(CompactFailureKind.Malformed, resBracedNulSemi.FailureKind);
+
+        byte[] untermEarlier = AppendLinkedTableRow(baseDb, 0x0030_0016, "LnkUntermEarlier", "good.accdb", @"MS Access;PWD={oops;DATABASE=sub\real.accdb", "R");
+        CompactResult resUntermEarlier = DatabaseCompactor.Compact(untermEarlier, new CompactRequest(FileFormat.Ace2007, WorkingDirectory: workDir), D);
+        Assert.False(resUntermEarlier.Succeeded);
+        Assert.Equal(CompactFailureKind.Malformed, resUntermEarlier.FailureKind);
 
         // 4. ConservativeRepairer.Salvage on the same embedded-NUL database succeeds hermetically without throwing!
         ConservativeRepairResult salvageNul = ConservativeRepairer.Salvage(nulDb, RepairPolicy.Default, D);
