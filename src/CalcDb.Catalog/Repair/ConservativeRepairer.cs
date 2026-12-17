@@ -91,8 +91,26 @@ public static class ConservativeRepairer
                 return new ConservativeRepairResult(cleanCompact.Image, cleanManifest);
             }
 
-            // If clean source hits an unmodelled DatabaseCompactor shape (e.g. dropped columns / overflow / multi-page TDef),
-            // refuse cleanly rather than pretending repair succeeded.
+            // If clean source hits an unmodelled DatabaseCompactor format/shape (e.g. Ace2016/Ace2019, non-agile
+            // Ace2010, or multi-page TableDef), emit an explicit capability refusal without claiming corrupt headers (BUG-CRB-085).
+            if (cleanCompact.FailureKind is CompactFailureKind.NotModelled or CompactFailureKind.SortOrderNotModelled)
+            {
+                SalvageManifest capManifest = SalvageManifest.Create(
+                    audit.Format,
+                    audit.SourceLength,
+                    audit.SourceSha256,
+                    RepairStatus.UnsupportedCapability,
+                    isLossless: false,
+                    AccessFailureKind.None,
+                    null,
+                    audit.Entries,
+                    rebuiltIndexCount: 0,
+                    suppressedObjectCount: 0,
+                    notModelledTag: cleanCompact.NotModelledTag ?? "NotModelled.SalvageDestinationBuild",
+                    capabilityRefusalDetail: cleanCompact.Detail);
+                return new ConservativeRepairResult(null, capManifest);
+            }
+
             var cleanFailEntries = new List<SalvageEntry>(audit.Entries)
             {
                 new(
@@ -170,6 +188,7 @@ public static class ConservativeRepairer
         // Pass 1: clean each retained table's physical & logical indexes (preserving source li.Number for FK remapping).
         var preCleanedTables = new List<(AuditedTable Audited, TableDefinition CleanedDef)>();
         var retainedLogicalByTable = new Dictionary<int, HashSet<uint>>();
+        var suppressedRelationshipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (AuditedTable at in audit.AuditedTables)
         {
             if (at.IsSuppressed || at.Definition is null)
@@ -178,12 +197,13 @@ public static class ConservativeRepairer
             }
 
             TableDefinition cleanedDef = CleanTableIndexesForSalvage(
-                at, audit.SortOrder, d, entries, ref suppressedCount);
+                at, audit.SortOrder, d, entries, suppressedRelationshipNames, ref suppressedCount);
             preCleanedTables.Add((at, cleanedDef));
             retainedLogicalByTable[at.ObjectRow.Id] = [.. cleanedDef.LogicalIndexes.Select(static li => (uint)li.Number)];
         }
 
-        // Pass 2: suppress any FK whose RelatedTable or RelatedIndex was suppressed (preserving source li.Number).
+        // Pass 2: suppress any FK whose RelatedTable or RelatedIndex was suppressed (preserving source li.Number),
+        // recording its relationship name so FilterRelationships strips dangling MSysRelationships rows (BUG-CRB-085).
         var retainedTables = new List<DatabaseCompactor.SourceUserTable>(preCleanedTables.Count);
         foreach ((AuditedTable at, TableDefinition cleanedDef) in preCleanedTables)
         {
@@ -194,6 +214,10 @@ public static class ConservativeRepairer
                     && (!retainedLogicalByTable.TryGetValue((int)li.RelatedTable, out HashSet<uint>? parentLog)
                         || (li.RelatedIndex != 0xFFFFFFFFu && !parentLog.Contains(li.RelatedIndex))))
                 {
+                    if (!string.IsNullOrEmpty(li.Name))
+                    {
+                        suppressedRelationshipNames.Add(li.Name);
+                    }
                     suppressedCount++;
                     entries.Add(new SalvageEntry(
                         StartOffset: (long)at.ObjectRow.Id * d.PageSize,
@@ -249,6 +273,7 @@ public static class ConservativeRepairer
         {
             retainedTableNames.Add(t.Object.Name);
         }
+        bool isAccdb = audit.Format is not null && audit.Format != FileFormat.Jet4;
         foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
         {
             if (o.Type == d.Catalog.LocalTableType || o.Type is 4 or 6)
@@ -265,7 +290,7 @@ public static class ConservativeRepairer
             }
             else if (o.Type == d.Catalog.LocalTableType
                 && (DatabaseCompactor.CoreSystemTableIds.Contains(o.Id)
-                    || (audit.Format == FileFormat.Ace2007
+                    || (isAccdb
                         && DatabaseCompactor.AccdbComplexSystemTableIds.Contains(o.Id)
                         && o.Name.StartsWith("MSysComplex", StringComparison.Ordinal))))
             {
@@ -331,7 +356,7 @@ public static class ConservativeRepairer
             audit.QueriesDef!, audit.QueriesRows, retainedQueryIds);
 
         List<DatabaseCompactor.SourceRawRow> retainedRels = FilterRelationships(
-            audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, sourceTableNames, d, entries, ref suppressedCount);
+            audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, sourceTableNames, suppressedRelationshipNames, d, entries, ref suppressedCount);
 
         List<DatabaseCompactor.SourceRawRow> retainedComplexCols = FilterComplexColumns(
             audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds, suppressedIds);
@@ -342,7 +367,30 @@ public static class ConservativeRepairer
             targetCp = NewDatabaseRequest.WesternCodePage;
         }
 
-        bool isAccdb = audit.Format == FileFormat.Ace2007;
+        // Modern ACCDB formats whose destination header synthesis is not recorded (Ace2016, Ace2019, or non-agile Ace2010)
+        // return an explicit capability refusal preserving the real audit entries rather than claiming corrupt headers (BUG-CRB-085).
+        bool srcIsAgileFlaggedAce2010 = audit.Format == FileFormat.Ace2010
+            && sourceImage.Length > d.Header.Version.Offset + 1
+            && sourceImage.Span[d.Header.Version.Offset + 1] == 0x01;
+        bool canSynthesizeTarget = audit.Format is FileFormat.Jet4 or FileFormat.Ace2007 || srcIsAgileFlaggedAce2010;
+        if (!canSynthesizeTarget)
+        {
+            SalvageManifest capManifest = SalvageManifest.Create(
+                audit.Format,
+                audit.SourceLength,
+                audit.SourceSha256,
+                RepairStatus.UnsupportedCapability,
+                isLossless: false,
+                AccessFailureKind.None,
+                null,
+                entries,
+                rebuiltIndexes,
+                suppressedCount,
+                notModelledTag: "NotModelled.SalvageTargetFormat",
+                capabilityRefusalDetail: $"Salvage destination header synthesis for {audit.Format} is not recorded.");
+            return new ConservativeRepairResult(null, capManifest);
+        }
+
         CompactResult buildResult = DatabaseCompactor.BuildImageFromModel(
             d,
             audit.Format!.Value,
@@ -369,6 +417,24 @@ public static class ConservativeRepairer
 
         if (!buildResult.Succeeded || buildResult.Image is null)
         {
+            if (buildResult.FailureKind is CompactFailureKind.NotModelled or CompactFailureKind.SortOrderNotModelled)
+            {
+                SalvageManifest capManifest = SalvageManifest.Create(
+                    audit.Format,
+                    audit.SourceLength,
+                    audit.SourceSha256,
+                    RepairStatus.UnsupportedCapability,
+                    isLossless: false,
+                    AccessFailureKind.None,
+                    null,
+                    entries,
+                    rebuiltIndexes,
+                    suppressedCount,
+                    notModelledTag: buildResult.NotModelledTag ?? "NotModelled.SalvageDestinationBuild",
+                    capabilityRefusalDetail: buildResult.Detail);
+                return new ConservativeRepairResult(null, capManifest);
+            }
+
             entries.Add(new SalvageEntry(
                 StartOffset: 0,
                 Length: audit.SourceLength,
@@ -570,6 +636,7 @@ public static class ConservativeRepairer
         TextSortOrder sortOrder,
         FormatDescriptor d,
         List<SalvageEntry> entries,
+        HashSet<string> suppressedRelationshipNames,
         ref int suppressedCount)
     {
         TableDefinition def = at.Definition!;
@@ -620,6 +687,10 @@ public static class ConservativeRepairer
         {
             if (!physOldToNew.TryGetValue(li.PhysicalNumber, out int mappedPhys))
             {
+                if (li.RelatedTable != 0 && !string.IsNullOrEmpty(li.Name))
+                {
+                    suppressedRelationshipNames.Add(li.Name);
+                }
                 continue;
             }
             keptLog.Add(li with { PhysicalNumber = mappedPhys });
@@ -868,7 +939,7 @@ public static class ConservativeRepairer
 
             // 3. Any hidden f_<32hex>_* complex flat table or dynamic MSysComplexTypeVH_* table requires a recovered
             //    MSysComplexColumns and a retained conceptual+flat pair referencing it.
-            if (audit.Format == FileFormat.Ace2007)
+            if (audit.Format is not null && audit.Format != FileFormat.Jet4)
             {
                 foreach (AuditedTable at in audit.AuditedTables)
                 {
@@ -943,6 +1014,7 @@ public static class ConservativeRepairer
         List<DatabaseCompactor.SourceRawRow> relsRows,
         HashSet<string> retainedTableNames,
         HashSet<string> sourceTableNames,
+        HashSet<string> suppressedRelationshipNames,
         FormatDescriptor d,
         List<SalvageEntry> entries,
         ref int suppressedCount)
@@ -982,6 +1054,23 @@ public static class ConservativeRepairer
                         DestinationAssociation: null,
                         DefectEvidence: $"Relationship '{relName}' ({obj} -> {refObj}) references a suppressed table; relationship suppressed."));
                 }
+                continue;
+            }
+            string? relNameVal = colName is not null && DatabaseCompactor.TryReadText(r, colName, out string? rn, out _) ? rn : null;
+            if (!string.IsNullOrEmpty(relNameVal) && suppressedRelationshipNames.Contains(relNameVal))
+            {
+                suppressedCount++;
+                entries.Add(new SalvageEntry(
+                    StartOffset: 5L * d.PageSize,
+                    Length: d.PageSize,
+                    PageNumbers: [5u],
+                    NativeObjectId: 5,
+                    ObjectName: relNameVal,
+                    DamageClass: DamageClass.BrokenCatalogLink,
+                    OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
+                    RecoveryAction: "SuppressRelationshipWithSuppressedForeignKey",
+                    DestinationAssociation: null,
+                    DefectEvidence: $"Relationship '{relNameVal}' ({obj} -> {refObj}) had its backing foreign-key index suppressed; MSysRelationships row suppressed."));
                 continue;
             }
             filtered.Add(r);

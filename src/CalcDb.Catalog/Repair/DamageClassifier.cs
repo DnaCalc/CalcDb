@@ -25,6 +25,7 @@ internal sealed class AuditedTable
     public bool HasOwnershipConflict { get; set; }
     public bool IsSuppressed { get; set; }
     public List<int> DamagedIndexPhysicalNumbers { get; } = [];
+    public Dictionary<int, (List<uint> Pages, string? Failure)> DamagedIndexDetails { get; } = [];
     public List<int> UnsupportedOrCorruptIndexPhysicalNumbers { get; } = [];
     public List<uint> ClaimedPages { get; } = [];
 }
@@ -144,7 +145,7 @@ public static class DamageClassifier
             return UnrecoverableReport(null, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
-        if (profile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4))
+        if (profile.Format != FileFormat.Jet4 && !profile.IsAce)
         {
             entries.Add(new SalvageEntry(
                 StartOffset: 0,
@@ -156,7 +157,7 @@ public static class DamageClassifier
                 OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                 RecoveryAction: "RefuseUnsupportedFormatProfile",
                 DestinationAssociation: null,
-                DefectEvidence: $"Format profile {profile.Format} is outside the plaintext ACCDB (Ace2007) / Jet 4 (Jet4) salvage boundary."));
+                DefectEvidence: $"Format profile {profile.Format} is outside the plaintext ACCDB / Jet 4 audit boundary."));
             return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
@@ -269,7 +270,7 @@ public static class DamageClassifier
         }
 
         // Record ownership of MSysObjects and audit its rows (handling per-row/LVAL damage conservatively).
-        bool srcIsAccdb = profile.Format == FileFormat.Ace2007;
+        bool srcIsAccdb = profile.IsAce;
         var srcObjects = new List<DatabaseCompactor.SourceObjectRow>();
         var suppressedObjectIds = new HashSet<int>();
         var suppressedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -578,15 +579,26 @@ public static class DamageClassifier
                     logicalNames = $"phys#{physNum}";
                 }
 
-                uint[] ixPages = at.ClaimedPages.Count > 0 && phys.RootPage > 0 && phys.RootPage < pageCount
-                    ? [phys.RootPage]
-                    : [(uint)at.ObjectRow.Id];
+                at.DamagedIndexDetails.TryGetValue(physNum, out (List<uint> Pages, string? Failure) ixDetail);
+                uint[] ixPages = ixDetail.Pages is { Count: > 0 }
+                    ? [.. ixDetail.Pages.Where(p => p > 0 && p < pageCount).Distinct().Order()]
+                    : [];
+                if (ixPages.Length == 0)
+                {
+                    ixPages = phys.RootPage > 0 && phys.RootPage < pageCount
+                        ? [phys.RootPage]
+                        : [(uint)at.ObjectRow.Id];
+                }
+                uint errPage = ixDetail.Pages?.LastOrDefault(p => p > 0 && p < pageCount) is uint lastInBounds && lastInBounds > 0
+                    ? lastInBounds
+                    : ixPages[0];
+                string failSuffix = string.IsNullOrEmpty(ixDetail.Failure) ? string.Empty : $" ({ixDetail.Failure})";
 
                 if (at.AllRowsVerifiedComplete && !at.HasDataDamage && policy.AllowIndexRebuildOnVerifiedRows)
                 {
                     rebuiltIndexCount++;
                     entries.Add(new SalvageEntry(
-                        StartOffset: (long)ixPages[0] * d.PageSize,
+                        StartOffset: (long)errPage * d.PageSize,
                         Length: d.PageSize,
                         PageNumbers: ixPages,
                         NativeObjectId: at.ObjectRow.Id,
@@ -595,7 +607,7 @@ public static class DamageClassifier
                         OutcomeKind: SalvageOutcomeKind.VerifiedRetained,
                         RecoveryAction: "RebuildIndexFromVerifiedRows",
                         DestinationAssociation: $"table:{at.ObjectRow.Name};index:{logicalNames}",
-                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' was damaged while all {at.VerifiedRows.Count} table rows verified complete."));
+                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' was damaged{failSuffix} while all {at.VerifiedRows.Count} table rows verified complete."));
                 }
                 else
                 {
@@ -606,7 +618,7 @@ public static class DamageClassifier
                         at.UnsupportedOrCorruptIndexPhysicalNumbers.Add(physNum);
                     }
                     entries.Add(new SalvageEntry(
-                        StartOffset: (long)ixPages[0] * d.PageSize,
+                        StartOffset: (long)errPage * d.PageSize,
                         Length: d.PageSize,
                         PageNumbers: ixPages,
                         NativeObjectId: at.ObjectRow.Id,
@@ -615,7 +627,7 @@ public static class DamageClassifier
                         OutcomeKind: SalvageOutcomeKind.Uncertain,
                         RecoveryAction: "SuppressDamagedIndexWithoutCompleteRowClaim",
                         DestinationAssociation: null,
-                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' is damaged and table rows are not independently verified complete; index not rebuilt as complete."));
+                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' is damaged{failSuffix} and table rows are not independently verified complete; index not rebuilt as complete."));
                 }
             }
         }
@@ -1737,6 +1749,7 @@ public static class DamageClassifier
             if (!ixOk)
             {
                 result.DamagedIndexPhysicalNumbers.Add(phys.Number);
+                result.DamagedIndexDetails[phys.Number] = (ixPages, ixFail);
             }
         }
 

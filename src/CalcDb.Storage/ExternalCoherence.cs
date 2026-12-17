@@ -1257,7 +1257,14 @@ public static class ExternalInputCapture
                     using (pin)
                     {
                         byte[] copy = new byte[pin.Bytes.Length];
-                        pin.Bytes.CopyTo(copy);
+                        if (cache.Codec.Transforms(target.PageNumber))
+                        {
+                            cache.Codec.Decode(target.PageNumber, pin.Bytes, copy);
+                        }
+                        else
+                        {
+                            pin.Bytes.CopyTo(copy);
+                        }
                         ownedPage = copy;
                         ownedPages[target.PageNumber] = ownedPage;
                         capturedImageIds[target.PageNumber] = pin.Image;

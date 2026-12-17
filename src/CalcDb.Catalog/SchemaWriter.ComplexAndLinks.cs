@@ -1150,7 +1150,7 @@ public sealed partial class SchemaWriter
         PhysicalIndexSpec vhPhys = baseSpec.PhysicalIndexes[vhPhysIdx];
         foreach (uint pg in vhIdxPages)
         {
-            if (allocator.Free(p.Overlay, pg, out string? freeFail) is null)
+            if (!allocator.CanFree(p.Overlay, pg, out string? freeFail))
             {
                 return NotWritten(freeFail);
             }
@@ -1233,7 +1233,7 @@ public sealed partial class SchemaWriter
         }
         foreach (uint freed in plan.ReleasedPages)
         {
-            if (allocator.Free(overlay, freed, out string? freeFail) is null)
+            if (!allocator.CanFree(overlay, freed, out string? freeFail))
             {
                 work.Fail(freeFail!);
                 return false;

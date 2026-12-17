@@ -317,6 +317,7 @@ internal sealed class OverlayPage(ImageId baseImage, ImageId current)
 public sealed partial class PageCache
 {
     private readonly List<PrivateOverlay> _overlays = [];
+    private readonly List<PrivateOverlay> _transientOverlays = [];
 
     /// <summary>Create <paramref name="locker"/>'s private overlay; one per locker.</summary>
     public PrivateOverlay CreateOverlay(LockerId locker, ReadView? view = null)
@@ -347,7 +348,9 @@ public sealed partial class PageCache
         lock (_latch)
         {
             ObjectDisposedException.ThrowIf(_closed, this);
-            return new PrivateOverlay(this, locker, view);
+            var overlay = new PrivateOverlay(this, locker, view);
+            _transientOverlays.Add(overlay);
+            return overlay;
         }
     }
 
@@ -737,7 +740,10 @@ public sealed partial class PageCache
             }
             DiscardOverlayUnderLatch(overlay);
             overlay.Disposed = true;
-            _overlays.Remove(overlay);
+            if (!_overlays.Remove(overlay))
+            {
+                _transientOverlays.Remove(overlay);
+            }
         }
     }
 
