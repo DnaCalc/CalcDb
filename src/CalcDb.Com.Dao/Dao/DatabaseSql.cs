@@ -663,41 +663,6 @@ internal static unsafe class SelectRoute
     }
 
     /// <summary>
-    /// Open a <see cref="SelectCursor"/> over <paramref name="plan"/> with the page-source and snapshot-view rules of
-    /// <see cref="Open"/>; reused by <see cref="SelectRecordsetObject.Requery"/>. On failure, disposes any snapshot
-    /// view/overlay it created and returns null with either <paramref name="viewRefusal"/> or <paramref name="failure"/>.
-    /// </summary>
-    internal static SelectCursor? OpenCursor(
-        DatabaseObject database,
-        BoundSelect plan,
-        int recordsetType,
-        bool singleTableRowSelect,
-        bool hasOrderBy,
-        IReadOnlyList<NativeVariant?>? values,
-        out ReadView? snapshotView,
-        out PrivateOverlay? snapshotOverlay,
-        out SqlFailure? failure,
-        out CallResult? viewRefusal,
-        bool useReadOnlyFirstView = true,
-        bool dynamicJoinOverlay = false,
-        bool derived = false) =>
-        OpenCursor(
-            database,
-            plan,
-            recordsetType,
-            singleTableRowSelect,
-            hasOrderBy,
-            values,
-            out snapshotView,
-            out snapshotOverlay,
-            out _,
-            out failure,
-            out viewRefusal,
-            useReadOnlyFirstView,
-            dynamicJoinOverlay,
-            derived);
-
-    /// <summary>
     /// True when any projected column of <paramref name="plan"/> is Memo or OLE (or has an unmodelled expression type on
     /// a table containing Memo or OLE columns): long values may be fetched later and no retained record shows them in a
     /// post-publish SELECT snapshot (task zdh5).
@@ -1051,7 +1016,12 @@ internal static unsafe class SelectRoute
                 using PagePin? pin = liveOverlay.Pin(page).Pin;
                 if (pin is not null)
                 {
-                    frozen.Edit(page, new WholePage(pin.Bytes.ToArray()));
+                    EditResult edited = frozen.Edit(page, new WholePage(pin.Bytes.ToArray()));
+                    if (!edited.Succeeded)
+                    {
+                        frozen.Dispose();
+                        throw new InvalidOperationException($"LinkedSnapshotScope.FreezeOverlay failed to copy page {page}: {edited.Failure}");
+                    }
                 }
             }
             return frozen;
@@ -1207,6 +1177,12 @@ internal static unsafe class SelectRoute
         }
     }
 
+    /// <summary>
+    /// Open a <see cref="SelectCursor"/> over <paramref name="plan"/> with the page-source and snapshot-view rules of
+    /// <see cref="Open"/>; reused by <see cref="SelectRecordsetObject.Requery"/> and <see cref="SelectRecordsetObject.Clone"/>.
+    /// On failure, disposes any snapshot view/overlay/linked scope it created and returns null with either
+    /// <paramref name="viewRefusal"/> or <paramref name="failure"/>.
+    /// </summary>
     internal static SelectCursor? OpenCursor(
         DatabaseObject database,
         BoundSelect plan,
@@ -1223,6 +1199,14 @@ internal static unsafe class SelectRoute
         bool dynamicJoinOverlay = false,
         bool derived = false)
     {
+        database.Session.RefreshConflictInvalidatedPages();
+        if (database.Sql.HasLinkedTargetSessions)
+        {
+            foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
+            {
+                linkedSession.RefreshConflictInvalidatedPages();
+            }
+        }
         snapshotView = null;
         snapshotOverlay = null;
         linkedSnapshotScope = null;
@@ -1234,55 +1218,20 @@ internal static unsafe class SelectRoute
             8 => ResultKind.ForwardOnly,
             _ => ResultKind.Snapshot,
         };
-        bool hasLinkedSource = plan.Sources.Any(s => s.Table is { } t && database.Sql.IsLinkedTargetTable(t));
+        bool primaryIsLinked = singleTableRowSelect
+            && plan.Sources.Count == 1
+            && plan.Sources[0].Table is { } pt
+            && database.Sql.IsLinkedTargetTable(pt);
+        bool hasAnyLinkedSessions = database.Sql.HasLinkedTargetSessions;
         LinkedSnapshotScope? linkedScope = null;
         ISqlDatabase scanDatabase;
         if (recordsetType == 2 && (singleTableRowSelect || dynamicJoinOverlay))
         {
             scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, database.Workspace.Transactions), dynamicOverlay: true, snapshotOverlay: null, linkedSnapshots: null);
         }
-        else if (recordsetType is 4 or 8 && hasLinkedSource)
-        {
-            linkedScope = new LinkedSnapshotScope();
-            bool registerLinkedReadView = recordsetType == 4
-                && singleTableRowSelect
-                && hasOrderBy
-                && database.Workspace.Transactions.Depth == 0
-                && !ProjectsMemoOrOle(plan);
-            foreach (SourceSlot slot in plan.Sources)
-            {
-                if (slot.Table is { } t
-                    && database.Sql.TryGetLinkedTarget(t, out ComDatabaseSession? linkedSession, out _)
-                    && linkedSession is not null)
-                {
-                    if (!linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerLinkedReadView && snapshotView is null, out ReadView? linkedView, out ViewResult failedView))
-                    {
-                        linkedScope.Dispose();
-                        snapshotView?.Dispose();
-                        snapshotView = null;
-                        viewRefusal = CallResult.Fail(Failure.NotModelled(
-                            "NotModelled.Edit.SnapshotReadView",
-                            "OpenRecordset linked snapshot ReadView registration failed: " + (failedView.Detail ?? failedView.Failure.ToString())));
-                        failure = null;
-                        return null;
-                    }
-                    if (linkedView is not null)
-                    {
-                        snapshotView = linkedView;
-                    }
-                }
-            }
-            PrivateOverlay? localLive = database.Workspace.Transactions.OverlayOf(database.Cache);
-            if (localLive is not null)
-            {
-                snapshotOverlay = LinkedSnapshotScope.FreezeOverlay(database.Cache, localLive, view: null);
-            }
-            linkedSnapshotScope = linkedScope;
-            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
-        }
         else if (recordsetType == 4
             && singleTableRowSelect
-            && !hasLinkedSource
+            && !primaryIsLinked
             && hasOrderBy
             && useReadOnlyFirstView
             && database.ReadOnlyFirstView is { } staleRoView
@@ -1290,11 +1239,20 @@ internal static unsafe class SelectRoute
             && !ProjectsMemoOrOle(plan))
         {
             snapshotOverlay = database.Cache.CreateOverlay(EngineState.NextLocker(), staleRoView);
-            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedSnapshots: null);
+            if (hasAnyLinkedSessions)
+            {
+                linkedScope = new LinkedSnapshotScope();
+                foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
+                {
+                    _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
+                }
+                linkedSnapshotScope = linkedScope;
+            }
+            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
         }
         else if (recordsetType == 4
             && singleTableRowSelect
-            && !hasLinkedSource
+            && !primaryIsLinked
             && hasOrderBy
             && database.Workspace.Transactions.Depth == 0
             && !ProjectsMemoOrOle(plan))
@@ -1310,7 +1268,55 @@ internal static unsafe class SelectRoute
             }
             snapshotView = registered.View!;
             snapshotOverlay = database.Cache.CreateOverlay(EngineState.NextLocker(), snapshotView);
-            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedSnapshots: null);
+            if (hasAnyLinkedSessions)
+            {
+                linkedScope = new LinkedSnapshotScope();
+                foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
+                {
+                    _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
+                }
+                linkedSnapshotScope = linkedScope;
+            }
+            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
+        }
+        else if (recordsetType is 4 or 8 && hasAnyLinkedSessions)
+        {
+            // BUG-CRB-072 item 2: freeze every linked session's PrivateOverlay (covering top-level tables,
+            // UNION arms, derived tables, and subqueries) so snapshot/forward-only queries never expose
+            // later mutable workspace transaction writes on linked backends.
+            linkedScope = new LinkedSnapshotScope();
+            bool registerLinkedReadView = recordsetType == 4
+                && primaryIsLinked
+                && hasOrderBy
+                && database.Workspace.Transactions.Depth == 0
+                && !ProjectsMemoOrOle(plan);
+            if (registerLinkedReadView
+                && plan.Sources[0].Table is { } primaryLinkedTable
+                && database.Sql.TryGetLinkedTarget(primaryLinkedTable, out ComDatabaseSession? primaryLinkedSession, out _)
+                && primaryLinkedSession is not null)
+            {
+                if (!linkedScope.TryCapture(primaryLinkedSession.Cache, database.Workspace.Transactions.OverlayOf(primaryLinkedSession.Cache), registerReadView: true, out ReadView? linkedView, out ViewResult failedView))
+                {
+                    linkedScope.Dispose();
+                    viewRefusal = CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.Edit.SnapshotReadView",
+                        "OpenRecordset linked snapshot ReadView registration failed: " + (failedView.Detail ?? failedView.Failure.ToString())));
+                    failure = null;
+                    return null;
+                }
+                snapshotView = linkedView;
+            }
+            foreach (ComDatabaseSession linkedSession in database.Sql.ActiveLinkedSessions)
+            {
+                _ = linkedScope.TryCapture(linkedSession.Cache, database.Workspace.Transactions.OverlayOf(linkedSession.Cache), registerReadView: false, out _, out _);
+            }
+            PrivateOverlay? localLive = database.Workspace.Transactions.OverlayOf(database.Cache);
+            if (localLive is not null)
+            {
+                snapshotOverlay = LinkedSnapshotScope.FreezeOverlay(database.Cache, localLive, view: null);
+            }
+            linkedSnapshotScope = linkedScope;
+            scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
         }
         else
         {

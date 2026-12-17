@@ -1134,6 +1134,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         RecordMoveAfterEdit("Find");
         _lockEditsChangedDuringEdit = false;
         _frame?.Discard(); // FindFirst and its siblings discard a pending edit (CUR-EDIT)
+        DiscardComplexChildStage();
         _staleEditModeAfterCloneCloseAbort = false;
         FindResult result = criteria is null ? cursor.CriteriaFailed(direction) : cursor.Find(direction, criteria);
         if (result.Outcome is FindOutcome.Found or FindOutcome.NotFound)
@@ -1226,6 +1227,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         r._lockEditsChangedDuringEdit = false;
         wasAddNew = r._frame is { Mode: EditMode.AddNew };
         r._frame?.Discard();
+        r.DiscardComplexChildStage();
         if (wasAddNew)
         {
             r._explicitAutoNumberInAddNew = false;
@@ -1579,6 +1581,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 }
                 _lockEditsChangedDuringEdit = false;
                 _frame?.Discard(); // the move discards the edit (EditMode 0 after, CancelUpdate 3020)
+                DiscardComplexChildStage();
                 _readsNullAfterAddNewMoveZero = false;
                 rows++;
                 if (Cursor.MoveNext() is not (MoveOutcome.Moved or MoveOutcome.ReachedBoundary))
@@ -1769,10 +1772,6 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
             CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
-            if (childFlush.Failure is not null)
-            {
-                return childFlush;
-            }
             _readsNullAfterAddNewMoveZero = false;
             if (!abortedTransactions)
             {
@@ -1820,6 +1819,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             CaptureSeeChangesRow(invalidateChild: true);
             ClearChunkAppends();
+            if (childFlush.Failure is not null)
+            {
+                return childFlush;
+            }
         }
         return result;
     }
@@ -2461,6 +2464,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (failure is null)
         {
             _frame?.Discard();
+            DiscardComplexChildStage();
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
             _noCurrentAfterDeletedBookmark = false;
@@ -2552,6 +2556,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (failure is null)
         {
             _frame?.Discard();
+            DiscardComplexChildStage();
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
             _noCurrentAfterDeletedBookmark = false;
@@ -3069,11 +3074,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     if (member._frame is { Mode: EditMode.Edit } editFrame)
                     {
                         editFrame.Discard();
+                        member.DiscardComplexChildStage();
                         member._staleEditModeAfterCloneCloseAbort = true;
                     }
                     else
                     {
                         member._frame?.Discard();
+                        member.DiscardComplexChildStage();
                     }
                 }
                 Database.Workspace.AbortTransactionsForCloneClose(_family.Root);

@@ -400,7 +400,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             _getParentStage,
             _getOrCreateParentStage,
             _childBookmarkEpoch,
-            clonedRows: [.. _rows.Select(static s => s.CloneSlot())]);
+            clonedRows: [.. _rows]);
         CallResult res = Object(clone);
         clone.Release();
         return res;
@@ -841,6 +841,18 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             return Fail(3021, DaoErrors.NoCurrentRecord);
         }
         StagedComplexRowSlot slot = _rows[_pos];
+        if (_getParentStage?.Invoke() is { } existingStage
+            && existingStage.TryGetTable(_targetSession, _flatEntry.Id, out StagedComplexTable? existingTable)
+            && existingTable is not null)
+        {
+            StagedComplexRowSlot? reconciled = slot;
+            ReconcileRowsWithStagedTable(existingTable, ref reconciled);
+            slot = reconciled!;
+            if (slot.IsDeleted)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+        }
         NativeValue[]? values;
         if (slot.StagedValues is { } existingStaged)
         {
@@ -912,6 +924,8 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 {
                     // Preserve exact deferred-close AutoNumber bump recorded in
                     // evidence/r-q78-dao-inproc-ready-gate/att-nonempty-3058-pages (fce50923ad.a1 calls 51, 82).
+                    // Note: _frame intentionally stays in EditMode.AddNew until DiscardEdit()/Close() when Update fails 3058,
+                    // matching the recorded pre-CancelUpdate / Close deferred AutoNumber page write.
                     if (EnsureEditFrame(out CallResult initFail)
                         && (_frame!.Mode != EditMode.None || _frame.AddNew().Succeeded))
                     {
@@ -941,7 +955,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         int? fkId = _stagedEditFkId ?? _resolveParentFkId(true);
         DiscardEdit();
 
-        StagedComplexTable stagedTable = EnsureParentStagedTable(fkId);
+        StagedComplexTable stagedTable = EnsureParentStagedTable(fkId, ref editSlot);
         if (wasAdd)
         {
             var insertedSlot = new StagedComplexRowSlot(persistedRowId: null, stagedValues: committedValues);
@@ -970,10 +984,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         return CallResult.Nothing;
     }
 
-    private StagedComplexTable EnsureParentStagedTable(int? fkId)
+    private StagedComplexTable EnsureParentStagedTable(int? fkId, ref StagedComplexRowSlot? trackedSlot)
     {
         ComplexChildEditStage stage = _getOrCreateParentStage();
-        return stage.GetOrRegisterTable(_database, _targetSession, _flatEntry, _flatTable, _fkCol, _info, fkId, _rows);
+        StagedComplexTable stagedTable = stage.GetOrRegisterTable(_database, _targetSession, _flatEntry, _flatTable, _fkCol, _info, fkId, _rows);
+        ReconcileRowsWithStagedTable(stagedTable, ref trackedSlot);
+        return stagedTable;
     }
 
     private bool HasDuplicateKeyInStagedRows(NativeValue[] candidateValues, StagedComplexRowSlot? excludeSlot)
@@ -983,10 +999,22 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return false;
         }
-        for (int i = 0; i < _rows.Count; i++)
+        IReadOnlyList<StagedComplexRowSlot> slotsToCheck = _rows;
+        if (_getParentStage?.Invoke() is { } stage
+            && stage.TryGetTable(_targetSession, _flatEntry.Id, out StagedComplexTable? stagedTable)
+            && stagedTable is not null)
         {
-            StagedComplexRowSlot slot = _rows[i];
+            ReconcileRowsWithStagedTable(stagedTable, ref excludeSlot);
+            slotsToCheck = stagedTable.AllSlots;
+        }
+        for (int i = 0; i < slotsToCheck.Count; i++)
+        {
+            StagedComplexRowSlot slot = slotsToCheck[i];
             if (!slot.IsLive || ReferenceEquals(slot, excludeSlot))
+            {
+                continue;
+            }
+            if (excludeSlot?.PersistedRowId is { } excludedRid && slot.PersistedRowId == excludedRid)
             {
                 continue;
             }
@@ -1101,8 +1129,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             // BUG-CRB-090: stage child deletion in memory during an active parent Edit/AddNew so CancelUpdate,
             // failed parent Update, or parent Close discards with zero disk writes.
-            _ = EnsureParentStagedTable(_resolveParentFkId(false));
-            slot.IsDeleted = true;
+            StagedComplexRowSlot? canonicalSlot = slot;
+            _ = EnsureParentStagedTable(_resolveParentFkId(false), ref canonicalSlot);
+            if (canonicalSlot is null || canonicalSlot.IsDeleted)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            canonicalSlot.IsDeleted = true;
             _seenCount = Math.Max(0, _seenCount - 1);
             _getOrCreateParentStage().MarkMutated();
             return CallResult.Nothing;
@@ -1574,6 +1607,30 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             "<Unknown Error-message> HRESULT: &H800C000E",
             HelpFile: "jeterr40.chm",
             HelpContext: 4969980));
+
+    private void ReconcileRowsWithStagedTable(StagedComplexTable stagedTable, ref StagedComplexRowSlot? trackedSlot)
+    {
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            StagedComplexRowSlot local = _rows[i];
+            if (stagedTable.AllSlots.Contains(local))
+            {
+                continue;
+            }
+            if (local.PersistedRowId is { } rid)
+            {
+                StagedComplexRowSlot? canonical = stagedTable.AllSlots.FirstOrDefault(s => s.PersistedRowId == rid);
+                if (canonical is not null)
+                {
+                    _rows[i] = canonical;
+                    if (ReferenceEquals(trackedSlot, local))
+                    {
+                        trackedSlot = canonical;
+                    }
+                }
+            }
+        }
+    }
 }
 
 internal sealed unsafe class ComplexChildFieldsObject : DaoObject, IDaoEnumerableCollection

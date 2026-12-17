@@ -695,15 +695,24 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
 
     public TableDefinition? OpenComplexFlatTable(int flatTableId, out string? failure)
     {
-        if (flatTableId < 0 && _linkedComplexFlatTokens.TryGetValue(flatTableId, out var linkedFlat))
+        if (flatTableId < 0)
         {
+            if (!_linkedComplexFlatTokens.TryGetValue(flatTableId, out var linkedFlat))
+            {
+                failure = $"Unknown or stale linked complex flat table token {flatTableId}.";
+                return null;
+            }
             if (linkedFlat.Session is { } s)
             {
                 PrivateOverlay? linkedOverlay = host.Transactions.OverlayOf(s.Cache);
+                ulong linkedExtent = PageAllocator.ExtentOf(s.Cache, s.PageCount, linkedOverlay);
+                CatalogSnapshot linkedCatalog = linkedOverlay is not null && host.Transactions.HasSchemaChanges(s.Cache)
+                    ? CatalogBootstrap.Open(s.Cache, s.Format, linkedExtent, out _, readProperties: true, overlay: linkedOverlay) ?? s.Catalog
+                    : s.Catalog;
                 TableDefinition? flat = ComplexColumnsCatalog.OpenFlatTable(s.Cache, s.Format, linkedFlat.RealFlatTableId, out failure, linkedOverlay);
                 if (flat is not null)
                 {
-                    CatalogEntry? flatEntry = s.Catalog.Entries.FirstOrDefault(e => e.Id == linkedFlat.RealFlatTableId);
+                    CatalogEntry? flatEntry = linkedCatalog.Entries.FirstOrDefault(e => e.Id == linkedFlat.RealFlatTableId);
                     _linkedTableSessions[flat] = (s, flatEntry);
                 }
                 return flat;
@@ -717,6 +726,8 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
                 }
                 return flat;
             }
+            failure = $"Linked complex flat table token {flatTableId} has no target session.";
+            return null;
         }
         return ComplexColumnsCatalog.OpenFlatTable(
             host.Cache,
@@ -787,4 +798,9 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
         }
         return mapped;
     }
+
+    public bool HasLinkedTargetSessions => _linkedTableSessions.Count > 0;
+
+    public IEnumerable<ComDatabaseSession> ActiveLinkedSessions =>
+        _linkedTableSessions.Values.Select(static v => v.Session).Distinct();
 }

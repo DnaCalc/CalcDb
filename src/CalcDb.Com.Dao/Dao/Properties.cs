@@ -223,21 +223,17 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
     private static readonly InterfaceDecl Decl = DaoTypes.Properties;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, p => p.Forwarded is { } fwd ? Int16(fwd._specs.Count) : Int16(p._specs.Count)))
-        .Get("Item", (self, args) => { nint index = args[0]; return Live(self, p => p.Forwarded is { } fwd ? fwd.Item(index) : p.Item(index)); })
-        .Method("_NewEnum", (self, args) => Live(self, p => p.Forwarded is { } fwd
-            ? (fwd._entriesNotRecorded is { } fwhy
-                ? CallResult.Fail(Failure.NotModelled("NotModelled.PropertyEntries", fwhy))
-                : NewEnumResult(fwd))
-            : (p._entriesNotRecorded is { } why
-                ? CallResult.Fail(Failure.NotModelled("NotModelled.PropertyEntries", why))
-                : NewEnumResult(p))))
-        .Method("Append", (self, args) => { nint obj = args[0]; return Live(self, p => p.Forwarded is { } fwd ? fwd.Append(obj) : p.Append(obj)); })
-        .Method("Delete", (self, args) => { nint name = args[0]; return Live(self, p => p.Forwarded is { } fwd ? fwd.Delete(name) : p.Delete(name)); })
+        .Get("Count", (self, args) => Live(self, p => Int16(p._specs.Count)))
+        .Get("Item", (self, args) => { nint index = args[0]; return Live(self, p => p.Item(index)); })
+        .Method("_NewEnum", (self, args) => Live(self, p => p._entriesNotRecorded is { } why
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.PropertyEntries", why))
+            : NewEnumResult(p)))
+        .Method("Append", (self, args) => { nint obj = args[0]; return Live(self, p => p.Append(obj)); })
+        .Method("Delete", (self, args) => { nint name = args[0]; return Live(self, p => p.Delete(name)); })
         .Method("Refresh", (self, args) => Live(self, p => CallResult.Nothing));
 
     private DaoObject? _owner;
-    private Func<PropertiesObject?>? _forwardTarget;
+    private Func<(PropertiesObject? Target, CallResult? Error)>? _forwardTarget;
     private readonly List<PropertySpec> _specs;
     private CollectionNames _names;
     private readonly Dictionary<int, PropertyObject> _held = [];
@@ -264,13 +260,13 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     public DaoObject? Owner => _owner;
 
-    private PropertiesObject? Forwarded => _forwardTarget?.Invoke();
+    private PropertiesObject? Forwarded => _forwardTarget?.Invoke().Target;
 
     public bool IsOwnerInvalid => _owner is null || _owner.IsFinalReleased || _owner.Invalid
-        || (_forwardTarget is not null && (_forwardTarget() is { IsOwnerInvalid: true }));
+        || (_forwardTarget is not null && (_forwardTarget().Target is { IsOwnerInvalid: true }));
 
     /// <summary>Forward all collection operations to the attached owner's <see cref="PropertiesObject"/> once a draft TableDef/Field attaches (II-12, BUG-CRB-090).</summary>
-    internal void SetForwardTarget(Func<PropertiesObject?> target) => _forwardTarget = target;
+    internal void SetForwardTarget(Func<(PropertiesObject? Target, CallResult? Error)> target) => _forwardTarget = target;
 
     /// <summary>Update built-in Value/Precision/Scale property types when a draft Field's Type changes before Append (BUG-CRB-090).</summary>
     internal void RefreshBuiltInFieldType(short fieldType)
@@ -329,7 +325,20 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
     private static CallResult Live(ComObject self, Func<PropertiesObject, CallResult> op)
     {
         var p = (PropertiesObject)self;
-        return p.IsOwnerInvalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(p);
+        if (p.IsOwnerInvalid)
+        {
+            return p.Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        if (p._forwardTarget is { } resolve)
+        {
+            (PropertiesObject? fwd, CallResult? error) = resolve();
+            if (fwd is null)
+            {
+                return error ?? p.Fail(3420, DaoErrors.ObjectInvalid);
+            }
+            return fwd.IsOwnerInvalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(fwd);
+        }
+        return op(p);
     }
 
     private CallResult Item(nint index)
@@ -854,7 +863,7 @@ internal sealed unsafe class PropertyObject : DaoObject
         // field-properties-enum, r-dao-1b/field-properties-enumerated, r-fix-fmt-sort/fmt2-scalar-admission-decimal); no
         // record shows another built-in's failure through Properties, so the others answer as their getter.
         CallResult result = owner.Run(getter, []);
-        return owner is DefinitionFieldObject && _spec.Name == "Value" && result.Failure is { PublishesErrorInfo: true } failure
+        return owner is DefinitionFieldObject or NewFieldObject { AttachedField: not null } && _spec.Name == "Value" && result.Failure is { PublishesErrorInfo: true } failure
             ? CallResult.Fail(failure with { PublishesErrorInfo = false })
             : result;
     }

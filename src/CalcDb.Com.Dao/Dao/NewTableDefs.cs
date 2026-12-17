@@ -54,9 +54,17 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         .Get("Properties", (self, args) =>
         {
             var t = (NewTableDefObject)self;
-            if (t._attachedTableDef is not null && t._properties is { } existing)
+            if (t._attachedTableDef is { } attached && t._properties is { } existing)
             {
-                return t.Invalid ? t.Fail(3420, DaoErrors.ObjectInvalid) : Object(existing);
+                if (t.Invalid)
+                {
+                    return t.Fail(3420, DaoErrors.ObjectInvalid);
+                }
+                if (attached.EnsurePropertiesCollection(out CallResult? error) is not null)
+                {
+                    return Object(existing);
+                }
+                return error!.Value;
             }
             return ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties"))));
         })
@@ -126,7 +134,9 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     {
         attachedTable.AddRef();
         _attachedTableDef = attachedTable;
-        _properties?.SetForwardTarget(() => _attachedTableDef?.EnsurePropertiesCollection());
+        _properties?.SetForwardTarget(() => _attachedTableDef is { } t
+            ? (t.EnsurePropertiesCollection(out CallResult? err), err)
+            : (null, null));
         Fields.Attach(attachedTable);
         Indexes.Attach(attachedTable);
         if (attachedTable.Definition is { } attachedDef)
@@ -471,9 +481,17 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("Properties", (self, args) =>
         {
             var f = (NewFieldObject)self;
-            if (f._attachedField is not null && f._properties is { } existing)
+            if (f._attachedField is { } attached && f._properties is { } existing)
             {
-                return f.Invalid ? f.Fail(3420, DaoErrors.ObjectInvalid) : Object(existing);
+                if (f.Invalid)
+                {
+                    return f.Fail(3420, DaoErrors.ObjectInvalid);
+                }
+                if (attached.EnsurePropertiesCollection(out CallResult? error) is not null)
+                {
+                    return Object(existing);
+                }
+                return error!.Value;
             }
             return ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.TableDefField(x.Type), new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Property"))));
         })
@@ -1033,18 +1051,22 @@ internal sealed unsafe class NewFieldObject : DaoObject
     {
         _attachedOwner = owner;
         _attachedField = new DefinitionFieldObject(owner, table, column, indexColumn: null, ordinal);
-        _properties?.SetForwardTarget(() => _attachedField?.EnsurePropertiesCollection());
+        _properties?.SetForwardTarget(() => _attachedField is { } fld
+            ? (fld.EnsurePropertiesCollection(out CallResult? err), err)
+            : (null, null));
     }
 
     private CallResult SetType(nint value)
     {
         if (Args.Int32(value, null) is not (DbLong or DbText) and var type)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {type?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "a value that is not a number"} (dbText is recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {type?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "a value that is not a number"} (dbLong and dbText are accepted)"));
         }
         short newType = (short)Args.Int32(value, null)!.Value;
-        // BUG-CRB-090: keep draft Size consistent with the new DAO type's recorded default
-        // (evidence/r-q46-dao-ddl-multi/cf-long-accdb: dbLong -> 4; cf-text-default-accdb: dbText omitted -> 0, persisted as 255).
+        // BUG-CRB-090: keep draft Size aligned with CreateField's recorded defaults when Type changes
+        // (evidence/r-dao-1-err-1/draft-tabledef-field calls 50, 52: dbLong Size=4 and Type put to dbText;
+        // evidence/r-q46-dao-ddl-multi/cf-text-default-accdb: omitted dbText Size=0 persisted as 255 chars;
+        // exact post-SetType draft Field.Size readback on ACE 16 stays open for dedicated oracle verification).
         if (newType == DbLong)
         {
             Size = 4;

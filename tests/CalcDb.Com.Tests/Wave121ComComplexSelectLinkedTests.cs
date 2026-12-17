@@ -448,12 +448,42 @@ public sealed unsafe class Wave121ComComplexSelectLinkedTests : IDisposable
         AssertDaoError(Get(tblChild, "RecordCount"), 3420);
         Ok(Method(tblRs, "Close"));
 
-        // Case C: Read-only snapshot parent still refuses child AddNew with 3027
+        // Case C: Multiple child recordset handles & Clone() on the same column during a parent Edit
+        // share canonical staged slots (duplicate detection across handles + Clone Delete prevents flush).
+        SelectRecordsetObject multiRs = As<SelectRecordsetObject>(Method(db, "OpenRecordset", "SELECT * FROM T WHERE ID = 1", DbOpenDynaset));
+        DispatchObject h1 = As<DispatchObject>(Get(FieldObj(multiRs, "Tags"), "Value"));
+        DispatchObject h2 = As<DispatchObject>(Get(FieldObj(multiRs, "Tags"), "Value"));
+        Ok(Method(multiRs, "Edit"));
+        Ok(Method(h1, "AddNew"));
+        Ok(Put(FieldObj(h1, "Value"), "Value", "shared-new"));
+        Ok(Method(h1, "Update"));
+        // Second handle detects duplicate staged by h1 immediately (DAO 3820).
+        Ok(Method(h2, "AddNew"));
+        Ok(Put(FieldObj(h2, "Value"), "Value", "shared-new"));
+        AssertDaoError(Method(h2, "Update"), 3820);
+        Ok(Method(h2, "CancelUpdate"));
+        // Deleting the persisted 'late-sel' row via h2 removes it from the shared stage;
+        // Clone() deleting 'shared-new' also removes the staged insert cleanly.
+        Ok(Method(h2, "MoveFirst"));
+        Assert.Equal("late-sel", TextValue(Get(FieldObj(h2, "Value"), "Value")));
+        Ok(Method(h2, "Delete"));
+        Ok(Method(h1, "AddNew"));
+        Ok(Put(FieldObj(h1, "Value"), "Value", "kept-after-multi"));
+        Ok(Method(h1, "Update"));
+        DispatchObject h1Clone = As<DispatchObject>(Method(h1, "Clone"));
+        Ok(Method(h1Clone, "MoveFirst"));
+        Assert.Equal("shared-new", TextValue(Get(FieldObj(h1Clone, "Value"), "Value")));
+        Ok(Method(h1Clone, "Delete"));
+        Ok(Method(h1Clone, "Close"));
+        Ok(Method(multiRs, "Update"));
+        Ok(Method(multiRs, "Close"));
+
+        // Case D: Read-only snapshot parent still refuses child AddNew with 3027
         SelectRecordsetObject snapRs = As<SelectRecordsetObject>(Method(db, "OpenRecordset", "SELECT * FROM T ORDER BY ID", DbOpenSnapshot));
         DispatchObject snapChild = As<DispatchObject>(Get(FieldObj(snapRs, "Tags"), "Value"));
         AssertDaoError(Method(snapChild, "AddNew"), 3027);
         Ok(Method(snapChild, "Close"));
-        Assert.Equal(["late-sel"], ReadChildValues(snapRs, "Tags"));
+        Assert.Equal(["kept-after-multi"], ReadChildValues(snapRs, "Tags"));
         Ok(Method(snapRs, "MoveNext"));
         Assert.Equal(["late-tbl"], ReadChildValues(snapRs, "Tags"));
         Ok(Method(snapRs, "Close"));
@@ -564,14 +594,19 @@ public sealed unsafe class Wave121ComComplexSelectLinkedTests : IDisposable
         Assert.Equal("td-val", TextValue(Get(Item(preTdProps, "TagProp"), "Value")));
         Assert.Equal("fld-val", TextValue(Get(Item(preFldProps, "ColProp"), "Value")));
 
-        // Also test direct attached TableDef.Fields.Append on a field whose Properties was retrieved before Append.
+        // Also test direct attached TableDef.Fields.Append on a field whose Properties and Property("Value") were retrieved before Append.
         NewFieldObject fExtra = As<NewFieldObject>(Method(td, "CreateField", "Extra", 10, 30));
         DispatchObject preExtraProps = As<DispatchObject>(Get(fExtra, "Properties"));
+        DispatchObject preExtraValProp = Item(preExtraProps, "Value");
         DispatchObject extraProp = As<DispatchObject>(Method(fExtra, "CreateProperty", "ExtraTag", 10, "extra-val"));
         AssertDaoError(Method(preExtraProps, "Append", extraProp), 3219);
         Ok(Method(tdFields, "Append", fExtra));
         Ok(Method(preExtraProps, "Append", extraProp));
         Assert.Equal("extra-val", TextValue(Get(Item(preExtraProps, "ExtraTag"), "Value")));
+        // Pre-attach Property("Value") on attached Field strips PublishesErrorInfo (matching DefinitionFieldObject).
+        Failure extraValErr = Fail(Get(preExtraValProp, "Value"));
+        Assert.Equal(3219, extraValErr.Number);
+        Assert.False(extraValErr.PublishesErrorInfo);
 
         Ok(Method(db, "Close"));
 
@@ -896,23 +931,31 @@ public sealed unsafe class Wave121ComComplexSelectLinkedTests : IDisposable
         Ok(Method(localExp, "Close"));
         Ok(Method(linkedExp, "Close"));
 
-        // 6B-1: Depth-0 dbOpenSnapshot (ORDER BY ID) and multi-table join snapshot on LinkedBT stay isolated
-        // from subsequent uncommitted BeginTrans PrivateOverlay writes AND from CommitTrans publishes!
+        // 6B-1: Depth-0 dbOpenSnapshot (ORDER BY ID), multi-table join, derived table, and UNION ALL snapshots
+        // on LinkedBT stay isolated from subsequent uncommitted BeginTrans PrivateOverlay writes AND CommitTrans publishes!
         DispatchObject ws = Item(As<DispatchObject>(Get(eng, "Workspaces")), 0);
         SelectRecordsetObject d0Snap = As<SelectRecordsetObject>(Method(fe, "OpenRecordset", "SELECT ID, Name FROM LinkedBT ORDER BY ID", DbOpenSnapshot));
         SelectRecordsetObject joinSnap = As<SelectRecordsetObject>(Method(fe, "OpenRecordset", "SELECT LT.ID, LinkedBT.Name AS BName FROM LT INNER JOIN LinkedBT ON LT.ID = LinkedBT.ID ORDER BY LT.ID", DbOpenSnapshot));
+        SelectRecordsetObject derivedSnap = As<SelectRecordsetObject>(Method(fe, "OpenRecordset", "SELECT ID, Name FROM (SELECT ID, Name FROM LinkedBT) AS X ORDER BY ID", DbOpenSnapshot));
+        SelectRecordsetObject unionSnap = As<SelectRecordsetObject>(Method(fe, "OpenRecordset", "SELECT ID, Name FROM LinkedBT WHERE ID = 1 UNION ALL SELECT ID, Name FROM LinkedBT WHERE ID = 2", DbOpenSnapshot));
 
         Ok(Method(ws, "BeginTrans"));
         Ok(Method(fe, "Execute", "UPDATE LinkedBT SET Name = 'tx-uncommitted' WHERE ID = 1", DbFailOnError));
         Ok(Method(fe, "Execute", "INSERT INTO LinkedBT (ID, Name) VALUES (2, 'tx-row-2')", DbFailOnError));
 
-        // Uncommitted linked PrivateOverlay mutations must NOT leak into either depth-0 snapshot!
+        // Uncommitted linked PrivateOverlay mutations must NOT leak into ANY depth-0 snapshot!
         Assert.Equal("be-row-1", TextValue(Get(FieldObj(d0Snap, "Name"), "Value")));
         Ok(Method(d0Snap, "MoveNext"));
         Assert.True(BoolValue(Get(d0Snap, "EOF")));
         Assert.Equal("be-row-1", TextValue(Get(FieldObj(joinSnap, "BName"), "Value")));
         Ok(Method(joinSnap, "MoveNext"));
         Assert.True(BoolValue(Get(joinSnap, "EOF")));
+        Assert.Equal("be-row-1", TextValue(Get(FieldObj(derivedSnap, "Name"), "Value")));
+        Ok(Method(derivedSnap, "MoveNext"));
+        Assert.True(BoolValue(Get(derivedSnap, "EOF")));
+        Assert.Equal("be-row-1", TextValue(Get(FieldObj(unionSnap, "Name"), "Value")));
+        Ok(Method(unionSnap, "MoveNext"));
+        Assert.True(BoolValue(Get(unionSnap, "EOF")));
 
         // Live dynaset sees the uncommitted transaction overlay mutations ('tx-uncommitted' and row 2).
         SelectRecordsetObject txDyn = As<SelectRecordsetObject>(Method(fe, "OpenRecordset", "SELECT ID, Name FROM LinkedBT ORDER BY ID", DbOpenDynaset));
@@ -924,6 +967,8 @@ public sealed unsafe class Wave121ComComplexSelectLinkedTests : IDisposable
 
         Ok(Method(ws, "CommitTrans"));
         Ok(Method(joinSnap, "Close"));
+        Ok(Method(derivedSnap, "Close"));
+        Ok(Method(unionSnap, "Close"));
 
         // Even AFTER CommitTrans, d0Snap keeps its registered linked ReadView ('be-row-1', 1 row).
         Ok(Method(d0Snap, "MoveFirst"));
