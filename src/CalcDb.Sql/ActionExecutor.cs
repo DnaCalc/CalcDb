@@ -373,6 +373,13 @@ public static unsafe class ActionExecutor
 
         if (plan.HasDuplicateMakeTableField)
         {
+            if (route == SchemaRoute.Ado)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(
+                    SqlPhase.Execute,
+                    "NotModelled.MakeTableAdoDuplicateField",
+                    $"SELECT ... INTO duplicate output column on ADO route for '{plan.TargetName}' is not recorded (r-q52-ddl-make-domain/maketable-ado-*)"));
+            }
             // r-q52-ddl-make-domain/maketable-errors-dao-accdb, maketable-errors-dao-mdb call 22: SELECT ID, Qty AS ID INTO MT_DupCol
             // fails 3191 after SchemaWriter's 2-commit UniqueEntryCount rollback.
             SqlFailure dupFail = SqlFailure.Ace(SqlPhase.Execute, 3191, SqlMessages.CannotDefineFieldMoreThanOnce);
@@ -471,7 +478,14 @@ public static unsafe class ActionExecutor
                             allowGuidLiteralText: sourceIsGuid[r][c]))
                         {
                             ClearAll(convertedRow);
-                            return ActionOutcome.Fail(convFail!);
+                            if (!convFail!.IsNotModelled && !failOnError)
+                            {
+                                return ActionOutcome.Fail(SqlFailure.Open(
+                                    SqlPhase.Execute,
+                                    "NotModelled.MakeTableExpressionErrorWithoutFailOnError",
+                                    $"SELECT ... INTO conversion error without dbFailOnError: {convFail}"));
+                            }
+                            return ActionOutcome.Fail(convFail);
                         }
                     }
                     convertedRows.Add(convertedRow);
@@ -577,7 +591,7 @@ public static unsafe class ActionExecutor
             {
                 NewFieldType.YesNo => (NativeTypes.Boolean, 1, true),
                 NewFieldType.Byte => (NativeTypes.Byte, 1, true),
-                NewFieldType.Short => (NativeTypes.Integer, 2, !f.VariableLayout),
+                NewFieldType.Short => (NativeTypes.Integer, 2, true),
                 NewFieldType.Long => (NativeTypes.Long, 4, !f.VariableLayout),
                 NewFieldType.Counter => (NativeTypes.Long, 4, true),
                 NewFieldType.Currency => (NativeTypes.Currency, 8, !f.VariableLayout),

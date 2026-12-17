@@ -129,6 +129,34 @@ public sealed class Wave128SqlMakeTableAndPushdownTests
         Assert.Null(db.Table("MT_OrphanAce3464"));
         Assert.Equal(snapshotBeforeNotModelled, db.Image.Snapshot());
 
+        // Without dbFailOnError (options: 0), an ACE conversion error refuses honestly as
+        // NotModelled.MakeTableExpressionErrorWithoutFailOnError and leaves zero orphan table on disk.
+        ActionOutcome noFailConv;
+        unsafe
+        {
+            noFailConv = ActionExecutor.Execute(
+                "PARAMETERS p Long; SELECT ID, p AS Num INTO MT_OrphanNoFail FROM TSrc ORDER BY ID",
+                db,
+                options: 0,
+                parameters: [*badTextParam.Pointer]);
+        }
+        Assert.False(noFailConv.Succeeded);
+        Assert.Equal("NotModelled.MakeTableExpressionErrorWithoutFailOnError", noFailConv.Failure!.NotModelled);
+        Assert.Null(db.Table("MT_OrphanNoFail"));
+        Assert.Equal(snapshotBeforeNotModelled, db.Image.Snapshot());
+
+        // Duplicate output column on ADO route refuses honestly as NotModelled.MakeTableAdoDuplicateField
+        // before calling writer.CreateTable (zero bytes written; r-q52-ddl-make-domain/maketable-ado-*).
+        ActionOutcome adoDupMake = ActionExecutor.Execute(
+            "SELECT ID, S AS ID INTO MT_AdoDup FROM TSrc",
+            db,
+            options: 128,
+            source: ActionErrorSource.Ado);
+        Assert.False(adoDupMake.Succeeded);
+        Assert.Equal("NotModelled.MakeTableAdoDuplicateField", adoDupMake.Failure!.NotModelled);
+        Assert.Null(db.Table("MT_AdoDup"));
+        Assert.Equal(snapshotBeforeNotModelled, db.Image.Snapshot());
+
         // Positive control: valid SELECT ... INTO still creates and populates the table cleanly
         // (r-q52-ddl-make-domain/maketable-basic-dao-accdb).
         ActionOutcome okMake = ActionExecutor.Execute(
@@ -361,6 +389,14 @@ public sealed class Wave128SqlMakeTableAndPushdownTests
     [InlineData("Space$(ID) = ' '")]
     [InlineData("String(ID, 65) = 'A'")]
     [InlineData("String$(ID, 65) = 'A'")]
+    [InlineData("UCase$(V) = 'A'")]
+    [InlineData("LCase$(V) = 'a'")]
+    [InlineData("Trim$(V) = 'a'")]
+    [InlineData("LTrim$(V) = 'a'")]
+    [InlineData("RTrim$(V) = 'a'")]
+    [InlineData("Int(V) > 0")]
+    [InlineData("Fix(V) > 0")]
+    [InlineData("Sgn(V) > 0")]
     [InlineData("ID + 1 > 10")]
     [InlineData("ID - 1 > 0")]
     [InlineData("ID * 2 > 10")]
@@ -374,8 +410,9 @@ public sealed class Wave128SqlMakeTableAndPushdownTests
         {
             "Left", "Left$", "Right", "Right$", "Mid", "Mid$",
             "Chr", "Chr$", "ChrW", "ChrW$",
-            "DateSerial", "TimeSerial", "Round", "Abs",
+            "DateSerial", "TimeSerial", "Round", "Abs", "Int", "Fix", "Sgn",
             "Space", "Space$", "String", "String$",
+            "UCase$", "LCase$", "Trim$", "LTrim$", "RTrim$",
         };
         using SourceBinding odbcUnprovenOrder = CreateOdbcBinding(
             remoteCollation: "1033/1",
@@ -432,6 +469,60 @@ public sealed class Wave128SqlMakeTableAndPushdownTests
                 Assert.True(p.IsDelegated, $"{sql}: {string.Join("; ", p.Reasons)}");
                 Assert.Equal(CandidateProofKind.ExactDelegation, p.Kind);
             }
+        }
+    }
+
+    [Fact]
+    public void F170b_dollar_string_functions_block_unsafe_3VL_superset_and_positional_OrderBy_checks_projected_errors()
+    {
+        // Gate 4 Finding #1 (F-170(b), r-q47-bigint-expr-edges/meta-dollar-str-dao-ado-accdb):
+        // Nullable D = 5 AND LTrim$(V) = 'a' must NOT delegate D = 5 as SupersetCandidate on unproven error-order
+        // sources because Access 3VL evaluates LTrim$(V) on D IS NULL rows (raising ACE 3464 on Null).
+        using (SourceBinding defaultOdbc = CreateOdbcBinding(preservesErrorOrder: false))
+        {
+            using ExpressionSyntax supersetDollar = ExpressionSyntax.Parse("D = 5 AND LTrim$(V) = 'a'");
+            Assert.Null(supersetDollar.Failure);
+            CandidateProof p = PushdownEquivalenceChecker.Evaluate(
+                new DemandDescriptor("DollarSuperset3VL", QueryContext(), FilterSyntax: supersetDollar.Root),
+                defaultOdbc);
+            Assert.Equal(CandidateProofKind.LocalOnly, p.Kind);
+            Assert.False(p.IsDelegated);
+        }
+
+        // Gate 4 Finding #2 (F-170(b)/(d), II-14 §17): positional ORDER BY 1 must inspect the referenced
+        // projected syntax for potentially-erroring evaluations and conversions even when there is no WHERE clause.
+        var db = new SqlFixture(REncLinkLinkedSha);
+        string dbCollation = db.Context.SortOrderIdentity ?? "1033/1";
+        SourceCapabilities baseNative = SourceCapabilities.NativeAccess(1, dbCollation, db.Context.Ansi92Like, db.Context.Lcid);
+        using var noErrorOrderNative = new SourceBinding(
+            bindingGeneration: 1,
+            SourceAdapterFamily.NativeAccess,
+            "native-access-adapter",
+            "src.accdb#SRC",
+            1,
+            1,
+            1,
+            baseNative with
+            {
+                Filter = baseNative.Filter with { PreservesShortCircuitAndErrorOrder = false },
+                Projection = baseNative.Projection with { QualifiedConversionLcids = new HashSet<uint>() },
+            },
+            TestSchema);
+
+        using (BoundSelect? orderPosDiv = BoundSelect.Prepare("SELECT 1 / Amount AS Ratio FROM L ORDER BY 1", db, out SqlFailure? f1))
+        {
+            Assert.Null(f1);
+            CandidateProof p = PushdownEquivalenceChecker.EvaluateSelect(orderPosDiv!, noErrorOrderNative);
+            Assert.Equal(CandidateProofKind.LocalOnly, p.Kind);
+            Assert.Contains(PushdownDiscriminator.ExpressionDemandAndErrorOrder, p.RejectedDiscriminators);
+        }
+
+        using (BoundSelect? orderPosAdd = BoundSelect.Prepare("SELECT ID + 1 AS X FROM L ORDER BY 1", db, out SqlFailure? f2))
+        {
+            Assert.Null(f2);
+            CandidateProof p = PushdownEquivalenceChecker.EvaluateSelect(orderPosAdd!, noErrorOrderNative);
+            Assert.Equal(CandidateProofKind.LocalOnly, p.Kind);
+            Assert.Contains(PushdownDiscriminator.ExpressionDemandAndErrorOrder, p.RejectedDiscriminators);
         }
     }
 }

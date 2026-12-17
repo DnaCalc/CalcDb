@@ -188,16 +188,35 @@ internal static class Program
 
     /// <summary>
     /// Drain redirected stdout and stderr concurrently before waiting for exit so >4 KB of stderr never deadlocks
-    /// the child process pipe (BUG-CRB-022).
+    /// the child process pipe (BUG-CRB-022). Always observes <c>stderrTask</c> even if reading stdout or waiting fails.
     /// </summary>
     internal static string ReadProcessOutputToEnd(Process process)
     {
         ArgumentNullException.ThrowIfNull(process);
         Task<string> stderrTask = process.StandardError.ReadToEndAsync();
-        string stdout = process.StandardOutput.ReadToEnd();
-        process.WaitForExit();
-        string stderr = stderrTask.GetAwaiter().GetResult();
-        return stdout + stderr;
+        bool observedStderr = false;
+        try
+        {
+            string stdout = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            string stderr = stderrTask.GetAwaiter().GetResult();
+            observedStderr = true;
+            return stdout + stderr;
+        }
+        finally
+        {
+            if (!observedStderr)
+            {
+                try
+                {
+                    _ = stderrTask.GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    // Never mask the primary stdout/WaitForExit exception while draining stderrTask.
+                }
+            }
+        }
     }
 }
 

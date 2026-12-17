@@ -358,10 +358,18 @@ public static class PushdownEquivalenceChecker
         "TimeSerial",
         "Round",
         "Abs",
+        "Int",
+        "Fix",
+        "Sgn",
         "Space",
         "Space$",
         "String",
         "String$",
+        "UCase$",
+        "LCase$",
+        "Trim$",
+        "LTrim$",
+        "RTrim$",
     };
 
     private static readonly HashSet<string> HostOrDomainFunctionNames = new(StringComparer.OrdinalIgnoreCase)
@@ -1501,7 +1509,9 @@ public static class PushdownEquivalenceChecker
                 }
                 if (key.Syntax is not null)
                 {
-                    if (ContainsTextOrTypeConversion(key.Syntax, out string convName)
+                    SyntaxNode? positionalSyntax = TryResolvePositionalOrderSyntax(key, demand);
+                    SyntaxNode effectiveOrderSyntax = positionalSyntax ?? key.Syntax;
+                    if (ContainsTextOrTypeConversion(effectiveOrderSyntax, out string convName)
                         && (!binding.Capabilities.Projection.PreservesConversionPrecision
                             || !binding.Capabilities.Projection.QualifiedConversionLcids.Contains(demand.SqlContext.Lcid)))
                     {
@@ -1509,7 +1519,7 @@ public static class PushdownEquivalenceChecker
                         reasons.Add($"ORDER BY conversion '{convName}' cannot be delegated: source locale/precision for LCID {demand.SqlContext.Lcid} is not qualified (F-170(d)).");
                         localResiduals.Add($"LocalSortConversion:{convName}");
                     }
-                    if (ContainsPotentiallyErroringEvaluation(key.Syntax) && !binding.Capabilities.Filter.PreservesShortCircuitAndErrorOrder)
+                    if (ContainsPotentiallyErroringEvaluation(effectiveOrderSyntax) && !binding.Capabilities.Filter.PreservesShortCircuitAndErrorOrder)
                     {
                         AddUnique(discriminators, PushdownDiscriminator.ExpressionDemandAndErrorOrder);
                         reasons.Add($"ORDER BY key '{key.Label}' contains potentially-erroring expression and source does not guarantee Access short-circuit/error demand order (II-14 §17, F-170(b), T-PLAT-32).");
@@ -1581,8 +1591,37 @@ public static class PushdownEquivalenceChecker
         return false;
     }
 
+    private static SyntaxNode? TryResolvePositionalOrderSyntax(OrderKeyDemand key, DemandDescriptor demand)
+    {
+        if (key.Syntax is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } lit)
+        {
+            return null;
+        }
+        int ordinal = (VarType)lit.Value.Vt switch
+        {
+            VarType.UI1 => (byte)lit.Value.Int64,
+            VarType.I2 => (short)lit.Value.Int64,
+            VarType.I4 => (int)lit.Value.Int64,
+            VarType.I8 when lit.Value.Int64 is >= 1 and <= int.MaxValue => (int)lit.Value.Int64,
+            _ => -1,
+        };
+        if (ordinal < 1)
+        {
+            return null;
+        }
+        int idx = ordinal - 1;
+        return demand.ProjectedSyntaxes is not null && idx < demand.ProjectedSyntaxes.Count
+            ? demand.ProjectedSyntaxes[idx]
+            : null;
+    }
+
     private static bool IsPositionalTextOrderKey(OrderKeyDemand key, DemandDescriptor demand, SourceSchema schema)
     {
+        if (TryResolvePositionalOrderSyntax(key, demand) is { } projSyntax
+            && (projSyntax.Kind == SyntaxKind.Star || InvolvesTextOperand(projSyntax, schema)))
+        {
+            return true;
+        }
         if (key.Syntax is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } lit)
         {
             return false;
@@ -1595,22 +1634,11 @@ public static class PushdownEquivalenceChecker
             VarType.I8 when lit.Value.Int64 is >= 1 and <= int.MaxValue => (int)lit.Value.Int64,
             _ => -1,
         };
-        if (ordinal < 1)
-        {
-            return false;
-        }
         int idx = ordinal - 1;
-        if (demand.ProjectedSyntaxes is not null && idx < demand.ProjectedSyntaxes.Count
-            && (demand.ProjectedSyntaxes[idx].Kind == SyntaxKind.Star || InvolvesTextOperand(demand.ProjectedSyntaxes[idx], schema)))
-        {
-            return true;
-        }
-        if (demand.ProjectedBounds is not null && idx < demand.ProjectedBounds.Count
-            && BoundExpressionInvolvesText(demand.ProjectedBounds[idx]))
-        {
-            return true;
-        }
-        return false;
+        return ordinal >= 1
+            && demand.ProjectedBounds is not null
+            && idx < demand.ProjectedBounds.Count
+            && BoundExpressionInvolvesText(demand.ProjectedBounds[idx]);
     }
 
     private static bool InvolvesTextOperand(SyntaxNode? node, SourceSchema schema)
