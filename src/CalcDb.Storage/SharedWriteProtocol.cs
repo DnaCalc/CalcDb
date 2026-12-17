@@ -107,6 +107,10 @@ public sealed class LockRequest
     public string? FailureDetail { get; set; }
 
     public int? DaoError { get; set; }
+
+    public int? NativeError { get; set; }
+
+    public NativeRangeOutcome? NativeFailureOutcome { get; set; }
 }
 
 /// <summary>
@@ -190,7 +194,9 @@ public sealed record LockRequestResult(
     LockRequest Request,
     HeldGrantSet? Grants,
     string? FailureDetail = null,
-    int? DaoError = null);
+    int? DaoError = null,
+    int? NativeError = null,
+    NativeRangeOutcome? NativeFailureOutcome = null);
 
 /// <summary>
 /// Coordinates <see cref="LockRequest"/> reservation, finite local conflict wait outside latches, native range
@@ -376,6 +382,21 @@ public sealed class SharedLockRequestCoordinator
         NetworkSessionSupervisor? networkSupervisor,
         CancellationToken cancellation)
     {
+        if (request.ExpandedNativePlan.Count > 0 && nativeAdapter is null)
+        {
+            const string missingAdapterDetail = "ExpandedNativePlan is non-empty but no INativeRangeAdapter was supplied.";
+            lock (_latch)
+            {
+                request.State = LockRequestState.Failed;
+                request.PrimaryOutcome = LockRequestPrimaryOutcome.PlanFailed;
+                request.SecondaryReleaseOutcome = SecondaryReleaseOutcome.NotNeeded;
+                request.FailureDetail = missingAdapterDetail;
+                request.CompletionGeneration++;
+                _activeRequests.Remove(request.RequestId);
+            }
+            return new LockRequestResult(false, request, null, missingAdapterDetail);
+        }
+
         if (networkSupervisor is not null && !networkSupervisor.CanAdmitFreshOperation(isMutation: false, out string? netRefusal))
         {
             lock (_latch)
@@ -491,7 +512,7 @@ public sealed class SharedLockRequestCoordinator
         var held = new HeldGrantSet(request.LockerId, request.OwnerHandle, request.PlanGeneration);
         held.AddLocalClaims(request.LocalConflictFootprint);
 
-        if (request.ExpandedNativePlan.Count == 0 || nativeAdapter is null)
+        if (request.ExpandedNativePlan.Count == 0)
         {
             lock (_latch)
             {
@@ -503,6 +524,8 @@ public sealed class SharedLockRequestCoordinator
             }
             return new LockRequestResult(true, request, held);
         }
+
+        INativeRangeAdapter activeNativeAdapter = nativeAdapter!;
 
         // Step 3: Submit native plan outside metadata latches; track every acquired grant (including late grants on
         // cancellation races, F-78) and settle them explicitly on cancellation or partial-plan failure.
@@ -530,11 +553,12 @@ public sealed class SharedLockRequestCoordinator
                     acquiredNative,
                     localLocks,
                     localLifetime,
-                    nativeAdapter,
+                    activeNativeAdapter,
                     isCancellation: true,
                     lateGrantReceived: false,
                     failureDetail: "Request cancelled before submitting remaining native range acquisitions.",
                     nativeError: null,
+                    nativeFailureOutcome: NativeRangeOutcome.Aborted,
                     networkSupervisor: networkSupervisor);
             }
 
@@ -553,11 +577,12 @@ public sealed class SharedLockRequestCoordinator
                         acquiredNative,
                         localLocks,
                         localLifetime,
-                        nativeAdapter,
+                        activeNativeAdapter,
                         isCancellation: false,
                         lateGrantReceived: false,
                         failureDetail: pendingRefusal ?? "Network supervisor refused pending request registration.",
                         nativeError: null,
+                        nativeFailureOutcome: NativeRangeOutcome.Failed,
                         networkSupervisor: networkSupervisor);
                 }
 
@@ -575,11 +600,12 @@ public sealed class SharedLockRequestCoordinator
                         acquiredNative,
                         localLocks,
                         localLifetime,
-                        nativeAdapter,
+                        activeNativeAdapter,
                         isCancellation: false,
                         lateGrantReceived: false,
                         failureDetail: acqFault.Detail ?? $"Network fault at Acquisition ({acqFault.Disposition}).",
                         nativeError: acqFault.NativeError,
+                        nativeFailureOutcome: NativeRangeOutcome.Failed,
                         networkSupervisor: networkSupervisor);
                 }
             }
@@ -588,7 +614,7 @@ public sealed class SharedLockRequestCoordinator
             // native waits cancel promptly, while late grants arriving after a cancel race still settle via F-78.
             tracker?.RecordExternalAcquisition();
             tracker?.RecordSynchronizationCrossing();
-            NativeRangeAcquireResult natResult = nativeAdapter.Acquire(nativeReq, canonicalAliasGroup: null, linkedCts.Token);
+            NativeRangeAcquireResult natResult = activeNativeAdapter.Acquire(nativeReq, canonicalAliasGroup: null, linkedCts.Token);
             if (natResult.Granted && natResult.Grant is { } grant)
             {
                 if (networkSupervisor is not null)
@@ -623,10 +649,12 @@ public sealed class SharedLockRequestCoordinator
                                 request.PrimaryOutcome = LockRequestPrimaryOutcome.PlanUnresolved;
                                 request.SecondaryReleaseOutcome = SecondaryReleaseOutcome.ReleaseUncertain;
                                 request.FailureDetail = notifyFault.Detail ?? "Durable-open interruption during GrantNotification; grants retained.";
+                                request.NativeError = notifyFault.NativeError;
+                                request.NativeFailureOutcome = NativeRangeOutcome.Failed;
                                 request.CompletionGeneration++;
                                 _activeRequests.Remove(request.RequestId);
                             }
-                            return new LockRequestResult(false, request, held, request.FailureDetail, notifyFault.NativeError);
+                            return new LockRequestResult(false, request, held, request.FailureDetail, DaoError: null, NativeError: notifyFault.NativeError, NativeFailureOutcome: NativeRangeOutcome.Failed);
                         }
 
                         return SettleCancelledOrFailedWithGrants(
@@ -635,11 +663,12 @@ public sealed class SharedLockRequestCoordinator
                             acquiredNative,
                             localLocks,
                             localLifetime,
-                            nativeAdapter,
+                            activeNativeAdapter,
                             isCancellation: false,
                             lateGrantReceived: true,
                             failureDetail: notifyFault.Detail ?? $"Network fault during GrantNotification ({notifyFault.Disposition}).",
                             nativeError: notifyFault.NativeError,
+                            nativeFailureOutcome: NativeRangeOutcome.Failed,
                             networkSupervisor: networkSupervisor);
                     }
 
@@ -657,11 +686,12 @@ public sealed class SharedLockRequestCoordinator
                             acquiredNative,
                             localLocks,
                             localLifetime,
-                            nativeAdapter,
+                            activeNativeAdapter,
                             isCancellation: false,
                             lateGrantReceived: true,
                             failureDetail: grantRegRefusal ?? "Network supervisor refused grant registration after acquisition.",
                             nativeError: null,
+                            nativeFailureOutcome: NativeRangeOutcome.Failed,
                             networkSupervisor: networkSupervisor);
                     }
                 }
@@ -683,11 +713,12 @@ public sealed class SharedLockRequestCoordinator
                         acquiredNative,
                         localLocks,
                         localLifetime,
-                        nativeAdapter,
+                        activeNativeAdapter,
                         isCancellation: true,
                         lateGrantReceived: true,
                         failureDetail: "Late native grant arrived after cancellation or Close; grant retained and settled via exact release (F-78).",
                         nativeError: null,
+                        nativeFailureOutcome: NativeRangeOutcome.Aborted,
                         networkSupervisor: networkSupervisor);
                 }
                 continue;
@@ -702,11 +733,12 @@ public sealed class SharedLockRequestCoordinator
                 acquiredNative,
                 localLocks,
                 localLifetime,
-                nativeAdapter,
+                activeNativeAdapter,
                 isCancellation: abortedByCancellation,
                 lateGrantReceived: false,
                 failureDetail: natResult.FailureDetail ?? $"Native range request {nativeReq.RequestId} failed ({natResult.Outcome}).",
                 nativeError: natResult.NativeError,
+                nativeFailureOutcome: abortedByCancellation ? NativeRangeOutcome.Aborted : natResult.Outcome,
                 networkSupervisor: networkSupervisor);
         }
 
@@ -811,6 +843,7 @@ public sealed class SharedLockRequestCoordinator
         bool lateGrantReceived,
         string failureDetail,
         int? nativeError,
+        NativeRangeOutcome? nativeFailureOutcome = null,
         NetworkSessionSupervisor? networkSupervisor = null)
     {
         lock (_latch)
@@ -880,12 +913,20 @@ public sealed class SharedLockRequestCoordinator
                 request.State = isCancellation ? LockRequestState.Settled : LockRequestState.Failed;
             }
             request.FailureDetail = failureDetail;
-            request.DaoError = nativeError;
+            request.NativeError = nativeError;
+            request.NativeFailureOutcome = nativeFailureOutcome;
             request.CompletionGeneration++;
             _activeRequests.Remove(request.RequestId);
         }
 
-        return new LockRequestResult(false, request, anyReleaseFailed ? held : null, failureDetail, nativeError);
+        return new LockRequestResult(
+            false,
+            request,
+            anyReleaseFailed ? held : null,
+            failureDetail,
+            DaoError: null,
+            NativeError: nativeError,
+            NativeFailureOutcome: nativeFailureOutcome);
     }
 
     private static int CountDistinctAdditionalLockUnits(
