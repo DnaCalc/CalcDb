@@ -103,7 +103,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private QueryCatalog? _queries;
     private string? _queriesFailure;
     private List<string>? _queryOrder;
-    private HashSet<string>? _pendingTxnDeletedQueries;
+    private List<PendingTxnQueryDelete>? _pendingTxnQueryDeletes;
+    private List<(Isam.Transactions.ExplicitFrame Frame, List<string>? PriorOrder)>? _txnQueryOrderSnapshots;
+
+    private sealed class PendingTxnQueryDelete(
+        Isam.Transactions.ExplicitFrame frame,
+        string name,
+        int objectId,
+        int? savedTypeOverride,
+        string? savedSqlOverride)
+    {
+        public Isam.Transactions.ExplicitFrame Frame { get; set; } = frame;
+        public string Name { get; } = name;
+        public int ObjectId { get; } = objectId;
+        public int? SavedTypeOverride { get; } = savedTypeOverride;
+        public string? SavedSqlOverride { get; } = savedSqlOverride;
+    }
     private readonly Dictionary<int, int> _sessionQueryTypeOverrides = [];
     private readonly Dictionary<int, string> _sessionSavedSqlOverrides = [];
     private readonly List<TableDefObject> _heldTableDefs = [];
@@ -5117,6 +5132,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 }
             }
             ordered = [.. list];
+            if (_workspace.Transactions.Depth > 0)
+            {
+                SnapshotQueryOrderForTxn(_workspace.Transactions.Frames[^1]);
+            }
             _queryOrder = [.. ordered.Select(q => q.Name)];
         }
         else
@@ -5517,6 +5536,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             held.MarkDeleted();
         }
+        int? savedTypeOverride = _sessionQueryTypeOverrides.TryGetValue(deletedObjectId, out int tov) ? tov : null;
+        string? savedSqlOverride = _sessionSavedSqlOverrides.TryGetValue(deletedObjectId, out string? sov) ? sov : null;
         _sessionQueryTypeOverrides.Remove(deletedObjectId);
         _sessionSavedSqlOverrides.Remove(deletedObjectId);
         SqlSchemaGeneration++;
@@ -5526,7 +5547,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         else
         {
-            (_pendingTxnDeletedQueries ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(entry.Name);
+            // BUG-CRB-059 (II-12 §§16, 20; R-TXN-1 TXN-NEST; evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb,
+            // evidence/r-q60-ready-gate/querydef-delete-shared-lvprop-accdb): snapshot pre-mutation _queryOrder and session
+            // overrides per ExplicitFrame so Rollback reverts uncommitted order drift cleanly before explicit Refresh().
+            Isam.Transactions.ExplicitFrame txnFrame = workspace.Frames[^1];
+            SnapshotQueryOrderForTxn(txnFrame);
+            (_pendingTxnQueryDeletes ??= []).Add(new PendingTxnQueryDelete(
+                txnFrame,
+                entry.Name,
+                deletedObjectId,
+                savedTypeOverride,
+                savedSqlOverride));
         }
         queryDefs.Relist();
         return CallResult.Nothing;
@@ -5688,6 +5719,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             _relations = new DefinitionCollection(DaoTypes.Relations, "DAO.Relations", this, names, make, holdsDatabase: false)
             {
                 Membership = RelationsMembership,
+                PreserveHeldByName = true,
+                Refreshed = static (c, held) => c.Database.RelationsRefreshed(held),
                 Appender = static (c, arg) => c.Database.AppendRelation(c, arg),
                 Deleter = static (c, arg) => c.Database.DeleteRelation(c, arg),
                 ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 24
@@ -5847,12 +5880,17 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("Relations.Delete inside nested BeginTrans (depth > 1) is not recorded (qualified.md R-TXN-1 4nfc Open)"));
         }
+        string? targetName = null;
         if (RelationshipCatalog.Read(Cache, Format, Catalog, OverlayExtentPages, out _, workspace.OverlayOf(Cache)) is { } existingRels)
         {
             Relationship? existing = existingRels.FirstOrDefault(r => string.Equals(r.Name, name, StringComparison.OrdinalIgnoreCase));
-            if (existing is not null && (SharedHold(existing.Table) != TableHold.None || SharedHold(existing.ForeignTable) != TableHold.None))
+            if (existing is not null)
             {
-                return CallResult.Fail(Failure.NotImplemented($"Relations.Delete of '{existing.Name}' while a recordset of '{existing.Table}' or '{existing.ForeignTable}' is open is not recorded"));
+                targetName = existing.Name;
+                if (SharedHold(existing.Table) != TableHold.None || SharedHold(existing.ForeignTable) != TableHold.None)
+                {
+                    return CallResult.Fail(Failure.NotImplemented($"Relations.Delete of '{existing.Name}' while a recordset of '{existing.Table}' or '{existing.ForeignTable}' is open is not recorded"));
+                }
             }
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
@@ -5869,6 +5907,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             };
         }
         AcceptOutcome accepted = outcome.Accepted;
+        RelationObject? heldRel = relations.FindHeld(targetName ?? name) as RelationObject;
         if (workspace.Depth == 0 && outcome.PublishedAny)
         {
             _session.LastDeferredFieldAppendPage = null;
@@ -5876,11 +5915,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
+            heldRel?.InvalidateDropped();
             relations.Relist();
         }
         else if (workspace.Depth > 0 && accepted.Accepted)
         {
             ClearSameWorkspaceOverlaySchemaCaches();
+            heldRel?.InvalidateDropped();
             relations.Relist();
         }
         return accepted.Error is { } error ? EditPublication.Published(error)
@@ -6140,9 +6181,55 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         if (outermost)
         {
-            _pendingTxnDeletedQueries?.Clear();
             NotifyAllSessionsTransactionSettled();
         }
+
+        // BUG-CRB-059 (II-12 §§16, 20; R-TXN-1 TXN-NEST; evidence/r-q58-ready-gate/dao-delete-rel-and-tdef-in-txn-accdb
+        // 981030efb0.a1 calls 54-58; evidence/r-q60-ready-gate/querydef-delete-shared-lvprop-accdb 326c54db3d.a1 calls 45-47):
+        // ACE leaves cached DAO collections (TableDefs, QueryDefs, Relations) stale across Rollback until explicit Refresh(),
+        // so we do NOT auto-relist them here; we DO revert uncommitted _queryOrder snapshots and session overrides per
+        // ExplicitFrame and clear overlay caches so explicit Refresh() restores exact post-rollback membership and order.
+        if (_pendingTxnQueryDeletes is { Count: > 0 })
+        {
+            for (int i = _pendingTxnQueryDeletes.Count - 1; i >= 0; i--)
+            {
+                PendingTxnQueryDelete pending = _pendingTxnQueryDeletes[i];
+                if (outermost || ReferenceEquals(pending.Frame, level))
+                {
+                    _pendingTxnQueryDeletes.RemoveAt(i);
+                    if (pending.SavedTypeOverride is int tov)
+                    {
+                        _sessionQueryTypeOverrides[pending.ObjectId] = tov;
+                    }
+                    if (pending.SavedSqlOverride is { } sov)
+                    {
+                        _sessionSavedSqlOverrides[pending.ObjectId] = sov;
+                    }
+                }
+            }
+        }
+
+        if (_txnQueryOrderSnapshots is { Count: > 0 })
+        {
+            if (outermost)
+            {
+                _queryOrder = _txnQueryOrderSnapshots[0].PriorOrder;
+                _txnQueryOrderSnapshots.Clear();
+            }
+            else
+            {
+                for (int i = _txnQueryOrderSnapshots.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(_txnQueryOrderSnapshots[i].Frame, level))
+                    {
+                        _queryOrder = _txnQueryOrderSnapshots[i].PriorOrder;
+                        _txnQueryOrderSnapshots.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+        }
+
         ClearOverlaySchemaCache();
         _sessionTableDefFields?.Clear();
         foreach (IDatabaseRecordset r in _recordsets.ToArray())
@@ -6186,12 +6273,55 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         if (outermost)
         {
-            if (_pendingTxnDeletedQueries is { Count: > 0 } deletedQueries)
+            _txnQueryOrderSnapshots?.Clear();
+            if (_pendingTxnQueryDeletes is { Count: > 0 })
             {
-                _queryOrder?.RemoveAll(n => deletedQueries.Contains(n));
-                deletedQueries.Clear();
+                foreach (PendingTxnQueryDelete pending in _pendingTxnQueryDeletes)
+                {
+                    _queryOrder?.RemoveAll(n => string.Equals(n, pending.Name, StringComparison.OrdinalIgnoreCase));
+                }
+                _pendingTxnQueryDeletes.Clear();
             }
             NotifyAllSessionsTransactionSettled();
+        }
+        else if (_workspace.Transactions.Depth > 0)
+        {
+            Isam.Transactions.ExplicitFrame parent = _workspace.Transactions.Frames[^1];
+            if (_pendingTxnQueryDeletes is { Count: > 0 })
+            {
+                foreach (PendingTxnQueryDelete pending in _pendingTxnQueryDeletes)
+                {
+                    if (ReferenceEquals(pending.Frame, level))
+                    {
+                        pending.Frame = parent;
+                    }
+                }
+            }
+            if (_txnQueryOrderSnapshots is { Count: > 0 })
+            {
+                int levelIdx = -1;
+                bool parentHasSnapshot = false;
+                for (int i = 0; i < _txnQueryOrderSnapshots.Count; i++)
+                {
+                    if (ReferenceEquals(_txnQueryOrderSnapshots[i].Frame, level))
+                    {
+                        levelIdx = i;
+                    }
+                    if (ReferenceEquals(_txnQueryOrderSnapshots[i].Frame, parent))
+                    {
+                        parentHasSnapshot = true;
+                    }
+                }
+                if (levelIdx >= 0)
+                {
+                    List<string>? priorOrder = _txnQueryOrderSnapshots[levelIdx].PriorOrder;
+                    _txnQueryOrderSnapshots.RemoveAt(levelIdx);
+                    if (!parentHasSnapshot)
+                    {
+                        _txnQueryOrderSnapshots.Add((parent, priorOrder));
+                    }
+                }
+            }
         }
         ClearOverlaySchemaCache();
         if (outermost && hadSchemaChanges)
@@ -6565,6 +6695,63 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return null;
         }
         return [.. flat.Columns.Where(ComplexColumnsCatalog.IsValueColumn)];
+    }
+
+    private void SnapshotQueryOrderForTxn(Isam.Transactions.ExplicitFrame frame)
+    {
+        _txnQueryOrderSnapshots ??= [];
+        for (int i = 0; i < _txnQueryOrderSnapshots.Count; i++)
+        {
+            if (ReferenceEquals(_txnQueryOrderSnapshots[i].Frame, frame))
+            {
+                return;
+            }
+        }
+        _txnQueryOrderSnapshots.Add((frame, _queryOrder is null ? null : [.. _queryOrder]));
+    }
+
+    private void RelationsRefreshed(IReadOnlyList<(string Name, DaoObject Wrapper)> held)
+    {
+        // BUG-CRB-059 (II-12 §§16, 20; R-DAO-1 DAO-META/CAT-D): invalidate held RelationObject (and transitively its
+        // Fields collection and RelationFieldObject wrappers) when DROP CONSTRAINT or peer Relations.Delete removed
+        // or replaced the relationship before Relations.Refresh().
+        if (Relationships(out _) is not { } current)
+        {
+            return;
+        }
+        foreach ((_, DaoObject wrapper) in held)
+        {
+            if (wrapper is RelationObject rel && !rel.Invalid)
+            {
+                bool stillPresent = current.Any(r => RelationshipEquals(r, rel.Relationship));
+                if (!stillPresent)
+                {
+                    _relations?.Released(rel);
+                    rel.InvalidateDropped();
+                }
+            }
+        }
+    }
+
+    private static bool RelationshipEquals(Relationship a, Relationship b)
+    {
+        if (!string.Equals(a.Name, b.Name, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(a.Table, b.Table, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(a.ForeignTable, b.ForeignTable, StringComparison.OrdinalIgnoreCase)
+            || a.Attributes != b.Attributes
+            || a.Columns.Count != b.Columns.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < a.Columns.Count; i++)
+        {
+            if (!string.Equals(a.Columns[i].Referenced, b.Columns[i].Referenced, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(a.Columns[i].Foreign, b.Columns[i].Foreign, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }
 

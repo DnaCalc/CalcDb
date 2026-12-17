@@ -109,7 +109,7 @@ internal static class FieldValidationRuleValidator
                 // before checking aggregate functions. Other uninventoried functions stay NotModelled.Function.
                 if (bindFailure.NotModelled == "NotModelled.Function"
                     && ContainsCall(syntax.Root, "Sum")
-                    && HasMultipleTableColumns(syntax.Root, table))
+                    && HasMultipleTableColumns(syntax.Root, tableName, table, context))
                 {
                     return MultipleColumnsFailure();
                 }
@@ -304,7 +304,13 @@ internal static class FieldValidationRuleValidator
         }
 
         NativeVariant candidate = evaluated;
-        if (column.TypeCode == NativeTypes.Numeric && evaluated.Vt != (ushort)VarType.Null)
+        // BUG-CRB-059 (evidence/r-q66-ready-gate/value-diff-defaults-and-dup-create-sql-accdb 69b549cbae.a1 calls 59-61,
+        // matching EditFrame.cs): only draft DECIMAL(38, 0) is recorded as accepting fractional DefaultValue strings;
+        // over-scale defaults on other DECIMAL(p, s) columns stay refused cleanly via AssignmentConversion.
+        if (column.TypeCode == NativeTypes.Numeric
+            && column.NumericPrecision == 38
+            && column.NumericScale == 0
+            && evaluated.Vt != (ushort)VarType.Null)
         {
             unsafe
             {
@@ -442,14 +448,15 @@ internal static class FieldValidationRuleValidator
         return false;
     }
 
-    private static bool HasMultipleTableColumns(SyntaxNode root, TableDefinition table)
+    private static bool HasMultipleTableColumns(SyntaxNode root, string tableName, TableDefinition table, ExpressionContext context)
     {
         HashSet<int> ordinals = [];
-        CollectTableColumns(root, table, ordinals);
+        TextSortOrder? sortOrder = (context.DatabaseOrder as DatabaseCollation)?.Order;
+        CollectTableColumns(root, tableName, table, sortOrder, ordinals);
         return ordinals.Count > 1;
     }
 
-    private static void CollectTableColumns(SyntaxNode? node, TableDefinition table, HashSet<int> ordinals)
+    private static void CollectTableColumns(SyntaxNode? node, string tableName, TableDefinition table, TextSortOrder? sortOrder, HashSet<int> ordinals)
     {
         if (node is null || ordinals.Count > 1)
         {
@@ -457,21 +464,34 @@ internal static class FieldValidationRuleValidator
         }
         if (node.Kind == SyntaxKind.Name && node.Text is { Length: > 0 } name)
         {
-            foreach (ColumnDescriptor col in table.Columns)
+            if (TryFindTableColumn(table, name, sortOrder) is { } direct)
             {
-                if (string.Equals(col.Name, name, StringComparison.OrdinalIgnoreCase))
+                ordinals.Add(direct.Ordinal);
+                return;
+            }
+            // BUG-CRB-059: ExpressionSyntax.LexName parses table-qualified `[T].[V]` / `T.V` as a single
+            // SyntaxKind.Name token (`T.V`). Resolve qualifier against tableName and suffix against table.Columns.
+            for (int dot = name.IndexOf('.'); dot > 0 && dot < name.Length - 1; dot = name.IndexOf('.', dot + 1))
+            {
+                string qualifier = name[..dot];
+                if (!MatchesIdentifier(tableName, qualifier, sortOrder))
                 {
-                    ordinals.Add(col.Ordinal);
-                    break;
+                    continue;
+                }
+                string colCandidate = name[(dot + 1)..];
+                if (TryFindTableColumn(table, colCandidate, sortOrder) is { } qualified)
+                {
+                    ordinals.Add(qualified.Ordinal);
+                    return;
                 }
             }
             return;
         }
-        CollectTableColumns(node.Left, table, ordinals);
-        CollectTableColumns(node.Right, table, ordinals);
+        CollectTableColumns(node.Left, tableName, table, sortOrder, ordinals);
+        CollectTableColumns(node.Right, tableName, table, sortOrder, ordinals);
         foreach (SyntaxNode item in node.Items)
         {
-            CollectTableColumns(item, table, ordinals);
+            CollectTableColumns(item, tableName, table, sortOrder, ordinals);
         }
     }
 
@@ -545,4 +565,21 @@ internal static class FieldValidationRuleValidator
         }
         return null;
     }
+
+    private static ColumnDescriptor? TryFindTableColumn(TableDefinition table, string candidate, TextSortOrder? sortOrder)
+    {
+        foreach (ColumnDescriptor col in table.Columns)
+        {
+            if (MatchesIdentifier(col.Name, candidate, sortOrder))
+            {
+                return col;
+            }
+        }
+        return null;
+    }
+
+    private static bool MatchesIdentifier(string existing, string candidate, TextSortOrder? sortOrder) =>
+        sortOrder is not null
+            ? FieldNameComparison.FieldNameLookupClashOf(existing, candidate, sortOrder, out _) == FieldNameClash.Duplicate
+            : string.Equals(existing, candidate, StringComparison.OrdinalIgnoreCase);
 }

@@ -19,11 +19,16 @@ public struct ConnectData
 public sealed unsafe class ConnectionPoint(Guid interfaceId)
 {
     private const ushort DispatchMethod = 1;
+    private static readonly Guid DiidConnectionEvents = new("00001400-0000-0010-8000-00AA006D2EA4");
+    private static readonly Guid DiidRecordsetEvents = new("00001266-0000-0010-8000-00AA006D2EA4");
 
     private readonly List<SinkEntry> _sinks = [];
     private uint _nextCookie = 1;
 
     public Guid InterfaceId { get; } = interfaceId;
+
+    private bool IsDispinterfaceFallbackAllowed =>
+        InterfaceId == DiidConnectionEvents || InterfaceId == DiidRecordsetEvents;
 
     /// <summary>True when at least one sink is advised; callers short-circuit event setup when false.</summary>
     public bool HasSinks => _sinks.Count > 0;
@@ -39,6 +44,15 @@ public sealed unsafe class ConnectionPoint(Guid interfaceId)
         Guid wanted = InterfaceId;
         nint sinkDispatch = 0;
         int hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)pUnkSink)[0])(pUnkSink, &wanted, &sinkDispatch);
+        if (hr == HResults.E_NOINTERFACE && IsDispinterfaceFallbackAllowed)
+        {
+            // BUG-CRB-059 (II-13 §§11, 15; R-ADO-1 ADO-EVENT): dispinterface connection points
+            // (DIID_ConnectionEvents / DIID_RecordsetEvents) dispatch solely via IDispatch::Invoke,
+            // so late-bound sinks that expose IDispatch without the specific DIID connect via IDispatch.
+            Guid dispIid = ComIids.IDispatch;
+            sinkDispatch = 0;
+            hr = ((delegate* unmanaged<nint, Guid*, nint*, int>)(*(nint**)pUnkSink)[0])(pUnkSink, &dispIid, &sinkDispatch);
+        }
         if (hr < 0 || sinkDispatch == 0)
         {
             return HResults.CONNECT_E_CANNOTCONNECT;
