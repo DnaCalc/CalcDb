@@ -360,10 +360,15 @@ public static class UsageMaps
         var at = RowId.From(map);
         MapRules m = d.Map;
         uint refBitmapPage = 0;
-        using (PinLeaseResult mapLease = mapHold is null ? cache.PinLease(map.Page) : default)
+        bool hasWorkingMap = cache.TryGetWorkingPage(map.Page, out byte[]? workingMapBytes);
+        using (PinLeaseResult mapLease = !hasWorkingMap && mapHold is null ? cache.PinLease(map.Page) : default)
         {
             ReadOnlyMemory<byte> mapMem;
-            if (mapHold is not null)
+            if (hasWorkingMap)
+            {
+                mapMem = workingMapBytes!;
+            }
+            else if (mapHold is not null)
             {
                 if (!mapHold.TryGetBytes(map.Page, out mapMem, out _, out _))
                 {
@@ -450,8 +455,13 @@ public static class UsageMaps
         }
         bitmapPage = refBitmapPage;
         ReadOnlyMemory<byte> bmpMem;
-        using PinLeaseResult bmpLease = bitmapHold is null ? cache.PinLease(refBitmapPage) : default;
-        if (bitmapHold is not null)
+        bool hasWorkingBmp = cache.TryGetWorkingPage(refBitmapPage, out byte[]? workingBmpBytes);
+        using PinLeaseResult bmpLease = !hasWorkingBmp && bitmapHold is null ? cache.PinLease(refBitmapPage) : default;
+        if (hasWorkingBmp)
+        {
+            bmpMem = workingBmpBytes!;
+        }
+        else if (bitmapHold is not null)
         {
             if (!bitmapHold.TryGetBytes(refBitmapPage, out bmpMem, out _, out _))
             {

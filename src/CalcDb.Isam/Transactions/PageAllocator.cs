@@ -434,6 +434,10 @@ public sealed class PageAllocator
                 {
                     return false;
                 }
+                if (_pendingPage1 is not null)
+                {
+                    _pendingPage1[offset] &= (byte)~mask;
+                }
                 singleEdit = new PageEdit(m.GlobalMapPage, new BitDelta(offset, 0, mask), PageRole.Map);
                 multiEdits?.Add(singleEdit);
                 _handedOut.Add(candidate);
@@ -538,6 +542,11 @@ public sealed class PageAllocator
         uint allocPage = (uint)Math.Max(ExtentPages, inlineEnd);
         uint bitmapPage = allocPage + 1;
         int targetBlock = (int)(allocPage / perBitmap);
+        if (targetBlock > 0)
+        {
+            failure = $"NotModelled.GlobalMap.MultiBlockInlinePromotion: promoting an inline global map at page {allocPage} (block {targetBlock} >= 1, perBitmap {perBitmap}) is not recorded (BUG-CRB-081)";
+            return false;
+        }
         if ((int)(bitmapPage / perBitmap) != targetBlock)
         {
             failure = $"bitmap page {bitmapPage} crosses block boundary away from {allocPage}";
@@ -549,9 +558,8 @@ public sealed class PageAllocator
         bmpBytes[1] = 0x01;
         bmpBytes.AsSpan(m.BitmapPageBodyOffset).Fill(0xFF);
 
-        // Preserve inline window holes while clearing any pages already allocated/handed out in block 0.
-        uint inlineCopyEnd = (uint)Math.Min(perBitmap, inlineEnd);
-        for (uint p = 0; p < inlineCopyEnd; p++)
+        // Preserve inline window holes while clearing any pages already allocated/handed out or reserved in block 0.
+        for (uint p = 0; p < inlineEnd; p++)
         {
             ClearBitmapBit(bmpBytes, (int)p, m);
         }
@@ -561,25 +569,32 @@ public sealed class PageAllocator
             if ((inlineDecl.InlineBitmap[b / 8] & (1 << (b % 8))) != 0)
             {
                 uint p = inlineDecl.InlineBase + (uint)b;
-                if (p < perBitmap && !_handedOut.Contains(p))
+                if (p < perBitmap && !_handedOut.Contains(p) && !_reservedBlockPages.Contains(p))
                 {
                     SetBitmapBit(bmpBytes, (int)p, m);
                 }
             }
         }
-        for (uint p = inlineEnd; p < allocPage && p < perBitmap; p++)
+        for (uint p = inlineEnd; p < allocPage; p++)
         {
             ClearBitmapBit(bmpBytes, (int)p, m);
         }
         foreach (uint h in _handedOut)
         {
-            if (h / perBitmap == targetBlock)
+            if (h < perBitmap)
             {
-                ClearBitmapBit(bmpBytes, (int)(h % perBitmap), m);
+                ClearBitmapBit(bmpBytes, (int)h, m);
             }
         }
-        ClearBitmapBit(bmpBytes, (int)(allocPage % perBitmap), m);
-        ClearBitmapBit(bmpBytes, (int)(bitmapPage % perBitmap), m);
+        foreach (uint r in _reservedBlockPages)
+        {
+            if (r < perBitmap)
+            {
+                ClearBitmapBit(bmpBytes, (int)r, m);
+            }
+        }
+        ClearBitmapBit(bmpBytes, (int)allocPage, m);
+        ClearBitmapBit(bmpBytes, (int)bitmapPage, m);
 
         int pointerCount = Math.Max(17, targetBlock + 1);
         byte[] newDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
@@ -643,6 +658,13 @@ public sealed class PageAllocator
             if (h / perBitmap == actualBlock)
             {
                 ClearBitmapBit(bmpBytes, (int)(h % perBitmap), m);
+            }
+        }
+        foreach (uint r in _reservedBlockPages)
+        {
+            if (r / perBitmap == actualBlock)
+            {
+                ClearBitmapBit(bmpBytes, (int)(r % perBitmap), m);
             }
         }
         ClearBitmapBit(bmpBytes, (int)(allocPage % perBitmap), m);
@@ -829,6 +851,10 @@ public sealed class PageAllocator
             {
                 failure = $"page {page} is already free in the global map";
                 return null;
+            }
+            if (_pendingPage1 is not null)
+            {
+                _pendingPage1[offset] |= mask;
             }
             return new PageEdit(m.GlobalMapPage, new BitDelta(offset, mask, 0), PageRole.Map);
         }

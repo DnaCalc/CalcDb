@@ -46,6 +46,9 @@ public readonly struct PageSource
         ? coordinator.OverlayOf(Cache)
         : _overlaySource as PrivateOverlay;
 
+    /// <summary>True when backed by an in-flight rebased working-page dictionary rather than cache/overlay pins.</summary>
+    internal bool HasWorkingPages => _overlaySource is IReadOnlyDictionary<ulong, byte[]>;
+
     /// <summary>Try reading an in-flight rebased working page overlaid above <see cref="Cache"/>.</summary>
     internal bool TryGetWorkingPage(ulong page, out byte[]? bytes)
     {
