@@ -336,7 +336,27 @@ public static class ConservativeRepairer
             }
         }
 
-        // Filter MSysObjects, then build positive allowlists for MSysACEs, MSysQueries, MSysRelationships, and MSysComplexColumns.
+        // Filter MSysRelationships first so every suppressed relationship (whether from suppressed endpoint tables or
+        // suppressed Pass 1/Pass 2 FK indexes) also strips its MSysObjects Type = 8 row and MSysACEs rows atomically.
+        List<DatabaseCompactor.SourceRawRow> retainedRels = FilterRelationships(
+            audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, sourceTableNames, suppressedRelationshipNames, d, entries, ref suppressedCount);
+
+        if (suppressedRelationshipNames.Count > 0)
+        {
+            const short RelationshipObjectType = 8;
+            const int RelationshipsContainerId = 0x0F000003;
+            foreach (DatabaseCompactor.SourceObjectRow o in audit.SourceObjects)
+            {
+                if (o.Type == RelationshipObjectType
+                    && o.ParentId == RelationshipsContainerId
+                    && suppressedRelationshipNames.Contains(o.Name))
+                {
+                    suppressedIds.Add(o.Id);
+                }
+            }
+        }
+
+        // Filter MSysObjects, then build positive allowlists for MSysACEs, MSysQueries, and MSysComplexColumns.
         List<DatabaseCompactor.SourceObjectRow> retainedObjects =
         [
             .. audit.SourceObjects.Where(o =>
@@ -355,16 +375,26 @@ public static class ConservativeRepairer
         List<DatabaseCompactor.SourceRawRow> retainedQueries = FilterQueries(
             audit.QueriesDef!, audit.QueriesRows, retainedQueryIds);
 
-        List<DatabaseCompactor.SourceRawRow> retainedRels = FilterRelationships(
-            audit.RelationshipsDef!, audit.RelationshipsRows, retainedTableNames, sourceTableNames, suppressedRelationshipNames, d, entries, ref suppressedCount);
-
         List<DatabaseCompactor.SourceRawRow> retainedComplexCols = FilterComplexColumns(
             audit.ComplexColsDef, audit.ComplexColsRows, retainedLocalTableIds, suppressedIds);
 
         ushort requestedCp = audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage;
         if (!NewDatabaseRequest.TryResolveCompactTargetCodePage(audit.SortOrder, requestedCp, out ushort targetCp))
         {
-            targetCp = NewDatabaseRequest.WesternCodePage;
+            SalvageManifest sortCapManifest = SalvageManifest.Create(
+                audit.Format,
+                audit.SourceLength,
+                audit.SourceSha256,
+                RepairStatus.UnsupportedCapability,
+                isLossless: false,
+                AccessFailureKind.None,
+                null,
+                entries,
+                rebuiltIndexes,
+                suppressedCount,
+                notModelledTag: "NotModelled.SortOrder",
+                capabilityRefusalDetail: $"Salvage target sort order {audit.SortOrder} CP {requestedCp} is not recorded.");
+            return new ConservativeRepairResult(null, sortCapManifest);
         }
 
         // Modern ACCDB formats whose destination header synthesis is not recorded (Ace2016, Ace2019, or non-agile Ace2010)
@@ -1030,10 +1060,15 @@ public static class ConservativeRepairer
         {
             bool objOk = DatabaseCompactor.TryReadText(r, colObj, out string? obj, out _);
             bool refOk = DatabaseCompactor.TryReadText(r, colRef, out string? refObj, out _);
+            string? relNameVal = colName is not null && DatabaseCompactor.TryReadText(r, colName, out string? rn, out _) ? rn : null;
             if (!objOk || !refOk
                 || string.IsNullOrEmpty(obj) || !retainedTableNames.Contains(obj)
                 || string.IsNullOrEmpty(refObj) || !retainedTableNames.Contains(refObj))
             {
+                if (!string.IsNullOrEmpty(relNameVal))
+                {
+                    suppressedRelationshipNames.Add(relNameVal);
+                }
                 suppressedCount++;
                 // Pre-existing orphaned relationships (endpoint absent from sourceTableNames) were already logged by DamageClassifier.Audit.
                 bool bothExistedInSource = objOk && refOk
@@ -1041,7 +1076,7 @@ public static class ConservativeRepairer
                     && !string.IsNullOrEmpty(refObj) && sourceTableNames.Contains(refObj);
                 if (bothExistedInSource)
                 {
-                    string relName = colName is not null ? (DatabaseCompactor.ReadText(r, colName) ?? "<unnamed>") : "<unnamed>";
+                    string relName = relNameVal ?? "<unnamed>";
                     entries.Add(new SalvageEntry(
                         StartOffset: 5L * d.PageSize,
                         Length: d.PageSize,
@@ -1056,7 +1091,6 @@ public static class ConservativeRepairer
                 }
                 continue;
             }
-            string? relNameVal = colName is not null && DatabaseCompactor.TryReadText(r, colName, out string? rn, out _) ? rn : null;
             if (!string.IsNullOrEmpty(relNameVal) && suppressedRelationshipNames.Contains(relNameVal))
             {
                 suppressedCount++;

@@ -299,6 +299,24 @@ public static class SharedWriteCoordinator
             ? reqCodec
             : request.Cache.Codec;
 
+    private static ulong ResolveKnownExtentPages(SharedWritePreparationRequest request)
+    {
+        ulong extent = request.Cache.KnownExtentPages;
+        if (request.Cache.TryGetSourceExtentPages(out ulong sourceExtent) && sourceExtent > extent)
+        {
+            extent = sourceExtent;
+        }
+        if (request.ExternalReadCertificate is { } cert && request.Format.PageSize > 0)
+        {
+            ulong certExtent = cert.AdmittedReadBoundary.FileExtentBytes / (ulong)request.Format.PageSize;
+            if (certExtent > extent)
+            {
+                extent = certExtent;
+            }
+        }
+        return extent;
+    }
+
     /// <summary>
     /// Lazy decoding overlay used by <see cref="IndexNavigator"/> during encrypted/masked Step 8 traversal so
     /// interior/leaf index pages loaded from <see cref="PageCache"/> are decoded through <see cref="IPageCodec"/>
@@ -849,7 +867,7 @@ public static class SharedWriteCoordinator
 
                 List<PreparedRevision> revisions = [];
                 int revId = 0;
-                ulong preExtentPages = request.Cache.KnownExtentPages;
+                ulong preExtentPages = ResolveKnownExtentPages(request);
                 ulong maxPagePlusOne = preExtentPages;
                 foreach (KeyValuePair<ulong, byte[]> kvp in workingPages.OrderBy(k => k.Key))
                 {
@@ -1148,7 +1166,7 @@ public static class SharedWriteCoordinator
     {
         var loaded = new Dictionary<ulong, byte[]>();
         pages = loaded;
-        ulong knownExtent = request.Cache.KnownExtentPages;
+        ulong knownExtent = ResolveKnownExtentPages(request);
 
         bool TryLoadPage(ulong pageNumber, out string? loadError)
         {

@@ -12604,13 +12604,23 @@ public sealed partial class SchemaWriter
         var allocator = new PageAllocator(_cache, _d, currentExtent);
         foreach (uint freed in new[] { tdefPage, mapPage })
         {
-            if (allocator.Free(p.Overlay, freed, out string? freeFailure) is not { } freeEdit)
+            if (queueReleasedAtClose)
             {
-                return NotWritten(freeFailure);
+                if (!allocator.CanFree(p.Overlay, freed, out string? freeFailure))
+                {
+                    return NotWritten(freeFailure);
+                }
             }
-            if (!queueReleasedAtClose && !work.Apply(freeEdit))
+            else
             {
-                return work.NotWritten();
+                if (allocator.Free(p.Overlay, freed, out string? freeFailure) is not { } freeEdit)
+                {
+                    return NotWritten(freeFailure);
+                }
+                if (!work.Apply(freeEdit))
+                {
+                    return work.NotWritten();
+                }
             }
         }
         IPageDelta tdefDropDelta = shrunkTableDefSpec is not null

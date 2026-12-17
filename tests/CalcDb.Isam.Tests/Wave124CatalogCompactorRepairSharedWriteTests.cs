@@ -119,6 +119,42 @@ public sealed class Wave124CatalogCompactorRepairSharedWriteTests
         Assert.True(resizeIdx >= 0, "Expected EffectKind.ResizeExtent for newly appended page 4.");
         Assert.True(page4Idx > resizeIdx, "Append transfer for page 4 must follow ResizeExtent.");
         Assert.True(page1Idx > page4Idx, "NewTargetsFirst must schedule appended page 4 before existing page 1.");
+
+        // Gate 4 M3: On a fresh PageCache where NoteExtent was NEVER called (KnownExtentPages == 0),
+        // a WholePage rewrite of existing page 2 must still resolve source extent (4 pages) and compile as
+        // PageOrigin.Existing with ZERO spurious EffectKind.ResizeExtent!
+        var freshCache = new PageCache(new FilePageSource(file, PageSize, 4, (ulong)image.Length), file.Incarnation, PageSize, 16);
+        Assert.Equal(0UL, freshCache.KnownExtentPages);
+        using PrivateOverlay freshOverlay = freshCache.CreateOverlay(new LockerId(302));
+        byte[] rewritePage2 = new byte[PageSize];
+        rewritePage2[0] = 0x02;
+        rewritePage2[1] = 0x01;
+        Assert.True(freshOverlay.Edit(2, new WholePage(rewritePage2)).Succeeded);
+
+        PrepareProgramResult existingPrep = SharedWriteCoordinator.PreparePublicationProgram(new SharedWritePreparationRequest
+        {
+            AttemptSerial = 124011,
+            LockerId = new LockerId(302),
+            OwnerIncarnation = 1,
+            Cache = freshCache,
+            Overlay = freshOverlay,
+            Format = D,
+            Mode = SharedWriteMode.Local,
+            LocalLocks = new LocalLockManager(),
+            PublicationGate = new ExternalPublicationGate(),
+            LockBudget = new LockBudgetPolicy(),
+            Scheduler = new ImmediateScheduler(),
+            Receipts = new AcceptedSemanticReceipts(),
+            ProgramPolicy = ProgramPolicy.CrashOrderData,
+            PageRoles = new Dictionary<ulong, PageRole> { [2] = PageRole.Catalog },
+            AcceptedDeltas = [],
+        });
+        Assert.Equal(PrepareProgramStatus.Prepared, existingPrep.Status);
+        using PreparedParticipantProgram existingProgram = existingPrep.Prepared!;
+        Assert.Equal(4UL * PageSize, existingProgram.FileExtent);
+        Assert.DoesNotContain(existingProgram.Program.Effects, e => e.Kind == EffectKind.ResizeExtent);
+        NativeEffect page2Transfer = Assert.Single(existingProgram.Program.Effects, e => e.Kind == EffectKind.Transfer && e.PageNumber == 2);
+        Assert.Equal(PageOrigin.Existing, page2Transfer.Origin);
     }
 
     // -------------------------------------------------------------------------
@@ -433,11 +469,12 @@ public sealed class Wave124CatalogCompactorRepairSharedWriteTests
         TableDefinition dstChildDef = DecodeTableDef(dst, (uint)dstChild.Id);
         Assert.DoesNotContain(dstChildDef.LogicalIndexes, l => l.Name == "FK_Child_Parent");
 
-        // Zero dangling MSysRelationships rows remain!
+        // Zero dangling MSysRelationships rows AND zero orphaned MSysObjects Type = 8 rows remain!
         IReadOnlyList<Relationship>? dstRels = RelationshipCatalog.Read(dstCache, D, dstCat, dstMem.PageCount, out string? relFail);
         Assert.Null(relFail);
         Assert.NotNull(dstRels);
         Assert.DoesNotContain(dstRels!, r => r.Name == "FK_Child_Parent");
+        Assert.DoesNotContain(dstCat.Entries, e => e.Type == 8 && string.Equals(e.Name, "FK_Child_Parent", StringComparison.OrdinalIgnoreCase));
 
         NativeImageReport report = NativeImageInspector.VerifyStandalone(dst, D);
         Assert.Empty(report.Findings);
@@ -480,6 +517,17 @@ public sealed class Wave124CatalogCompactorRepairSharedWriteTests
         Assert.Equal("NotModelled.SortOrder", salvage2010V256.Manifest.NotModelledTag);
         Assert.Null(salvage2010V256.DestinationImage);
         Assert.Empty(salvage2010V256.Manifest.Entries);
+
+        // Gate 4 M1: Damaged Ace2010 v256 (GeneralSort 1033/1) must ALSO refuse as UnsupportedCapability
+        // (NotModelled.SortOrder), preserving real audit damage without silently synthesizing an unrecorded destination!
+        byte[] damaged2010V256 = [.. ace2010V256];
+        BinaryPrimitives.WriteUInt32LittleEndian(damaged2010V256.AsSpan((7 * PageSize) + D.IndexPage.Owner.Offset), 9999u);
+        ConservativeRepairResult damagedSalvage2010V256 = ConservativeRepairer.Salvage(damaged2010V256, descriptor: D);
+        Assert.Equal(RepairStatus.UnsupportedCapability, damagedSalvage2010V256.Manifest.Status);
+        Assert.Equal("NotModelled.SortOrder", damagedSalvage2010V256.Manifest.NotModelledTag);
+        Assert.Null(damagedSalvage2010V256.DestinationImage);
+        Assert.Contains(damagedSalvage2010V256.Manifest.Entries, e => e.DamageClass == DamageClass.DamagedIndexWithVerifiedRows);
+        Assert.DoesNotContain(damagedSalvage2010V256.Manifest.Entries, e => e.DamageClass == DamageClass.CorruptHeaderOrPageBounds);
 
         // 2. Clean plaintext Ace2016 (BigInt table) & Ace2019 (DateTime2 table) -> Audit clean;
         //    Salvage returns explicit UnsupportedCapability (never CorruptHeaderOrPageBounds!).

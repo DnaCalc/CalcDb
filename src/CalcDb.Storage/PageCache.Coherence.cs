@@ -709,7 +709,8 @@ public sealed partial class PageCache
         }
     }
 
-    private bool TryGetSourceExtentPages(PublicationAttempt attempt, out ulong extentPages)
+    /// <summary>Query the backing source/file's committed extent in pages without taking the cache latch (BUG-CRB-080).</summary>
+    public bool TryGetSourceExtentPages(out ulong extentPages)
     {
         if (_source.TryGetExtentPages(out extentPages))
         {
@@ -725,6 +726,16 @@ public sealed partial class PageCache
             catch (IOException)
             {
             }
+        }
+        extentPages = 0;
+        return false;
+    }
+
+    private bool TryGetSourceExtentPages(PublicationAttempt attempt, out ulong extentPages)
+    {
+        if (TryGetSourceExtentPages(out extentPages))
+        {
+            return true;
         }
         if (attempt.TargetFileExtentPages is { } targetExtentPages)
         {
