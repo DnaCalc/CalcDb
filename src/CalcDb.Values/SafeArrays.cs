@@ -268,13 +268,14 @@ public static unsafe class SafeArrays
 
     internal static bool TryValidateVartype(nint psa, VarType expectedElement, out int hresult, out string? failure)
     {
+        const ushort fadfRecord = 0x0020;
         const ushort fadfHaveIid = 0x0040;
         const ushort fadfHaveVartype = 0x0080;
         const ushort fadfBstr = 0x0100;
         const ushort fadfUnknown = 0x0200;
         const ushort fadfDispatch = 0x0400;
         const ushort fadfVariant = 0x0800;
-        const ushort fadfTypedMask = fadfHaveIid | fadfHaveVartype | fadfBstr | fadfUnknown | fadfDispatch | fadfVariant;
+        const ushort fadfTypedMask = fadfRecord | fadfHaveIid | fadfHaveVartype | fadfBstr | fadfUnknown | fadfDispatch | fadfVariant;
 
         ushort features = *(ushort*)((byte*)psa + TargetDeclarations.WindowsX64.SafeArray.FeaturesOffset);
         int vtHr = OleAut.SafeArrayGetVartype(psa, out ushort rawVt);
@@ -290,10 +291,13 @@ public static unsafe class SafeArrays
             failure = null;
             return true;
         }
-        if ((features & fadfTypedMask) != 0)
+        bool requiresDeclaredType = expectedElement is VarType.Bstr or VarType.Unknown or VarType.Dispatch or VarType.Variant;
+        if ((features & fadfTypedMask) != 0 || requiresDeclaredType)
         {
             hresult = OleAut.E_INVALIDARG;
-            failure = $"SAFEARRAY has typed feature flags 0x{features:X4} but SafeArrayGetVartype failed with {OleAut.Hr(vtHr)}.";
+            failure = requiresDeclaredType
+                ? $"SAFEARRAY for {expectedElement} requires declared element type metadata (features=0x{features:X4}, SafeArrayGetVartype={OleAut.Hr(vtHr)})."
+                : $"SAFEARRAY has typed feature flags 0x{features:X4} but SafeArrayGetVartype failed with {OleAut.Hr(vtHr)}.";
             return false;
         }
         hresult = OleAut.S_OK;

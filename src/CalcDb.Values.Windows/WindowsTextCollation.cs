@@ -48,6 +48,7 @@ public sealed class WindowsTextCollation : TextCollation
     public override unsafe bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
     {
         char empty = '\0';
+        bool validatedLocale = false;
         while (true)
         {
             int nl = left.IndexOf('\0');
@@ -55,7 +56,7 @@ public sealed class WindowsTextCollation : TextCollation
             ReadOnlySpan<char> segL = nl < 0 ? left : left[..nl];
             ReadOnlySpan<char> segR = nr < 0 ? right : right[..nr];
             int cmp;
-            if (segL.IsEmpty && segR.IsEmpty)
+            if (validatedLocale && segL.IsEmpty && segR.IsEmpty)
             {
                 cmp = 0;
             }
@@ -78,6 +79,7 @@ public sealed class WindowsTextCollation : TextCollation
                     order = 0;
                     return false;
                 }
+                validatedLocale = true;
                 cmp = raw - 2; // CSTR_LESS_THAN=1, CSTR_EQUAL=2, CSTR_GREATER_THAN=3
             }
             if (cmp != 0)

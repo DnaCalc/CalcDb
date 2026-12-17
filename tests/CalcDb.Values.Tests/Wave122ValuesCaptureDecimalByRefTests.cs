@@ -102,7 +102,49 @@ public sealed unsafe class Wave122ValuesCaptureDecimalByRefTests
             Assert.Equal(OleAut.S_OK, OleAut.SafeArrayDestroy(unkPsa));
         }
 
-        // 1e. Invalid SAFEARRAY element tags (VT_EMPTY / VT_NULL) fail closed as InvalidSource.
+        // 1e. Untyped (fFeatures == 0) SAFEARRAY descriptors must be rejected for pointer-bearing/structured types
+        // (Bstr/Unknown/Dispatch/Variant) while still permitting matching-stride plain scalars (Gate 4 Finding 1).
+        nint raw8 = SafeArrays.Create(VarType.I8, (0, 2));
+        nint raw24 = SafeArrays.Create(VarType.Variant, (0, 1));
+        ushort* feat8 = (ushort*)((byte*)raw8 + TargetDeclarations.WindowsX64.SafeArray.FeaturesOffset);
+        ushort* feat24 = (ushort*)((byte*)raw24 + TargetDeclarations.WindowsX64.SafeArray.FeaturesOffset);
+        ushort origFeat8 = *feat8;
+        ushort origFeat24 = *feat24;
+        try
+        {
+            *(long*)SafeArrays.ElementPointer(raw8, 0) = 0x1234_5678L;
+            *feat8 = 0;
+            *feat24 = 0;
+
+            foreach (VarType ptrElem in new[] { VarType.Bstr, VarType.Unknown, VarType.Dispatch })
+            {
+                var forged = new NativeVariant { Vt = (ushort)(VarType.Array | ptrElem), Pointer = raw8 };
+                CaptureResult badCap = ValueCapture.Capture(&forged, CaptureContract.ByValue, AllocationBudget.Unbounded());
+                Assert.False(badCap.Succeeded);
+                Assert.Equal(CaptureFailureKind.InvalidSource, badCap.Failure!.Kind);
+            }
+
+            var forgedVar = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.Variant), Pointer = raw24 };
+            CaptureResult badVarCap = ValueCapture.Capture(&forgedVar, CaptureContract.ByValue, AllocationBudget.Unbounded());
+            Assert.False(badVarCap.Succeeded);
+            Assert.Equal(CaptureFailureKind.InvalidSource, badVarCap.Failure!.Kind);
+
+            // Untyped plain scalar descriptor with matching 8-byte stride still captures cleanly.
+            var untypedScalar = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.I8), Pointer = raw8 };
+            CaptureResult okScalar = ValueCapture.Capture(&untypedScalar, CaptureContract.ByValue, AllocationBudget.Unbounded());
+            Assert.True(okScalar.Succeeded);
+            using OwnedVariant ownedScalar = okScalar.Value!;
+            Assert.Equal(0x1234_5678L, *(long*)SafeArrays.ElementPointer(ownedScalar.Pointer->Pointer, 0));
+        }
+        finally
+        {
+            *feat8 = origFeat8;
+            *feat24 = origFeat24;
+            Assert.Equal(OleAut.S_OK, OleAut.SafeArrayDestroy(raw8));
+            Assert.Equal(OleAut.S_OK, OleAut.SafeArrayDestroy(raw24));
+        }
+
+        // 1f. Invalid SAFEARRAY element tags (VT_EMPTY / VT_NULL) fail closed as InvalidSource.
         foreach (VarType bad in new[] { VarType.Empty, VarType.Null })
         {
             Assert.Equal(0u, SafeArrays.ExpectedElementSize(bad));
@@ -335,16 +377,22 @@ public sealed unsafe class Wave122ValuesCaptureDecimalByRefTests
         Assert.True(enUs.TryCompare("a\0", "a", out int nulAfterEnd));
         Assert.Equal(1, nulAfterEnd);
 
-        // Invalid/uninstalled LCID makes CompareStringW return 0 -> TryCompare returns false cleanly instead of throwing.
+        // Invalid/uninstalled LCID makes CompareStringW return 0 -> TryCompare returns false cleanly even for empty/NUL strings.
         const uint invalidLcid = 0x0000FFFFu;
         WindowsTextCollation bad = WindowsTextCollation.For(invalidLcid);
         Assert.False(bad.TryCompare("a", "b", out int badOrder));
         Assert.Equal(0, badOrder);
+        Assert.False(bad.TryCompare("", "", out int badEmptyOrder));
+        Assert.Equal(0, badEmptyOrder);
+        Assert.False(bad.TryCompare("\0", "", out int badNulOrder));
+        Assert.Equal(0, badNulOrder);
         Assert.Throws<InvalidOperationException>(() => bad.Compare("a", "b"));
+        Assert.Throws<InvalidOperationException>(() => bad.Compare("", ""));
 
         // ScalarKernel.TextOrder routes TryCompare == false to structured NotModelledCase.SortOrder refusal (never throws).
         using OwnedVariant a = OwnedVariant.FromText("Alpha");
         using OwnedVariant b = OwnedVariant.FromText("Beta");
+        using OwnedVariant emptyStr = OwnedVariant.FromText("");
         var ctx = new ExpressionContext(invalidLcid, TextCompareMode.Text, textOrder: bad);
         ScalarOutcome outcome = ScalarKernel.Apply(
             ScalarDescriptor.Binary(ScalarOperation.Equal, 1, OperandContract.Literal, OperandContract.Literal),
@@ -353,5 +401,13 @@ public sealed unsafe class Wave122ValuesCaptureDecimalByRefTests
             ctx);
         Assert.False(outcome.Succeeded);
         Assert.Equal(NotModelledCase.SortOrder, outcome.Failure.Case);
+
+        ScalarOutcome emptyOutcome = ScalarKernel.Apply(
+            ScalarDescriptor.Binary(ScalarOperation.Equal, 2, OperandContract.Literal, OperandContract.Literal),
+            *emptyStr.Pointer,
+            *emptyStr.Pointer,
+            ctx);
+        Assert.False(emptyOutcome.Succeeded);
+        Assert.Equal(NotModelledCase.SortOrder, emptyOutcome.Failure.Case);
     }
 }

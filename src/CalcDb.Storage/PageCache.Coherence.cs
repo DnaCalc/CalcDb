@@ -949,6 +949,7 @@ public sealed partial class PageCache
             Span<byte> final = _slots[slot].Backing.Span;
             PagePin? inputPin = page.Input;
             page.Input = null;
+            bool dynamicSlotCommitted = false;
             try
             {
                 if (spilledBaseCopy is not null)
@@ -992,6 +993,7 @@ public sealed partial class PageCache
                             {
                                 Unreserve(unbind);
                             }
+                            dynamicSlotCommitted = true;
                         }
                         var conflict = new RebaseConflict(page.PageNumber, i, delta.Footprint);
                         Abandon(attempt, $"Rebase conflict on page {page.PageNumber}: delta {i} ({delta.GetType().Name}, footprint {delta.Footprint}) was accepted over bytes another publication changed.");
@@ -1003,37 +1005,46 @@ public sealed partial class PageCache
                     : inputPin is not null
                         ? ComputeChangedSpan(inputPin.Bytes, final)
                         : new PageSpan(0, PageSize);
+
+                if (dynamicSlot is { } builtSlot)
+                {
+                    lock (_latch)
+                    {
+                        if (_closed)
+                        {
+                            Unreserve(builtSlot);
+                            dynamicSlotCommitted = true;
+                            Abandon(attempt, "The session is closed.");
+                            return new PublicationOutcome(false, attempt.Failure);
+                        }
+                        FrameSlot frame = _slots[builtSlot];
+                        _reserved--;
+                        var finalImage = new ImageId(page.Old.Page, ++_nextImageSerial);
+                        var record = new ImageRecord(finalImage)
+                        {
+                            Source = ImageSource.ResidentOnly,
+                            Owners = 1,
+                            Locker = attempt.Overlay.Locker.Value,
+                            Ready = new FrameHandle(builtSlot, frame.Generation),
+                        };
+                        _directory[finalImage] = record;
+                        frame.Record = record;
+                        SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
+                        frame.ReferenceBit = true;
+                        page.FinalImage = finalImage;
+                        dynamicSlotCommitted = true;
+                    }
+                }
             }
             finally
             {
                 inputPin?.Dispose();
-            }
-
-            if (dynamicSlot is { } builtSlot)
-            {
-                lock (_latch)
+                if (dynamicSlot is { } leakedSlot && !dynamicSlotCommitted)
                 {
-                    if (_closed)
+                    lock (_latch)
                     {
-                        Unreserve(builtSlot);
-                        Abandon(attempt, "The session is closed.");
-                        return new PublicationOutcome(false, attempt.Failure);
+                        Unreserve(leakedSlot);
                     }
-                    FrameSlot frame = _slots[builtSlot];
-                    _reserved--;
-                    var finalImage = new ImageId(page.Old.Page, ++_nextImageSerial);
-                    var record = new ImageRecord(finalImage)
-                    {
-                        Source = ImageSource.ResidentOnly,
-                        Owners = 1,
-                        Locker = attempt.Overlay.Locker.Value,
-                        Ready = new FrameHandle(builtSlot, frame.Generation),
-                    };
-                    _directory[finalImage] = record;
-                    frame.Record = record;
-                    SetFrameStateAndClass(frame, FrameState.Immutable, AdmissionClass.ReuseCandidate);
-                    frame.ReferenceBit = true;
-                    page.FinalImage = finalImage;
                 }
             }
         }
