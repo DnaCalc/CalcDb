@@ -346,6 +346,10 @@ public sealed class PooledCloseObligations
 
     public bool CloseCommitRequired { get; set; }
 
+    public bool SplitDeferredCloseEdits { get; set; }
+
+    public bool PendingReservedGap { get; set; }
+
     public bool Jet4MdbRollbackPending { get; set; }
 
     public bool RollbackExtentPending { get; set; }
@@ -362,10 +366,16 @@ public sealed class PooledCloseObligations
 
     public List<uint> PendingRetiredChainPages { get; } = [];
 
+    public Dictionary<uint, int> PendingDdlRollbackRowCountDeltas { get; } = [];
+
+    public Dictionary<uint, List<int>> PendingDdlRollbackUniqueEntryCounts { get; } = [];
+
     public bool HasWork => AllocatedGlobalMap
         || ReservedExtent
         || ReusableExtentSession
         || CloseCommitRequired
+        || SplitDeferredCloseEdits
+        || PendingReservedGap
         || Jet4MdbRollbackPending
         || RollbackExtentPending
         || SessionReservedExtent.Count > 0
@@ -373,7 +383,9 @@ public sealed class PooledCloseObligations
         || DeferredCloseEdits.Count > 0
         || PendingGroup2AllocatedPages.Count > 0
         || PendingRolledBackPages.Count > 0
-        || PendingRetiredChainPages.Count > 0;
+        || PendingRetiredChainPages.Count > 0
+        || PendingDdlRollbackRowCountDeltas.Count > 0
+        || PendingDdlRollbackUniqueEntryCounts.Count > 0;
 
     public void Clear()
     {
@@ -381,6 +393,8 @@ public sealed class PooledCloseObligations
         ReservedExtent = false;
         ReusableExtentSession = false;
         CloseCommitRequired = false;
+        SplitDeferredCloseEdits = false;
+        PendingReservedGap = false;
         Jet4MdbRollbackPending = false;
         RollbackExtentPending = false;
         SessionReservedExtent.Clear();
@@ -389,6 +403,8 @@ public sealed class PooledCloseObligations
         PendingGroup2AllocatedPages.Clear();
         PendingRolledBackPages.Clear();
         PendingRetiredChainPages.Clear();
+        PendingDdlRollbackRowCountDeltas.Clear();
+        PendingDdlRollbackUniqueEntryCounts.Clear();
     }
 }
 
@@ -1176,7 +1192,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     public bool NeedsCloseCommit(PageCache cache) =>
         _allocatedGlobalMap.Contains(cache)
         || _reservedExtent.Contains(cache)
+        || _rollbackExtentPending.Contains(cache)
         || _releaseAtClose.ContainsKey(cache)
+        || (_pendingRolledBackPages.TryGetValue(cache, out List<uint>? pendingRb) && pendingRb.Count > 0)
         || _deferredCatalogCommit.ContainsKey(cache)
         || _closeCommitRequired.Contains(cache)
         || _deferredCloseEdits.ContainsKey(cache);
@@ -1232,6 +1250,44 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.DeferredCloseEdits.AddRange(closeEdits);
         }
+        if (_splitDeferredCloseEdits.Remove(cache))
+        {
+            target.SplitDeferredCloseEdits = true;
+        }
+        if (_pendingReservedGap.Remove(cache))
+        {
+            target.PendingReservedGap = true;
+        }
+        foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+        {
+            int delta = _pendingDdlRollbackRowCountDeltas[key];
+            _pendingDdlRollbackRowCountDeltas.Remove(key);
+            if (delta != 0)
+            {
+                int combined = target.PendingDdlRollbackRowCountDeltas.GetValueOrDefault(key.Page) + delta;
+                if (combined == 0)
+                {
+                    target.PendingDdlRollbackRowCountDeltas.Remove(key.Page);
+                }
+                else
+                {
+                    target.PendingDdlRollbackRowCountDeltas[key.Page] = combined;
+                }
+            }
+        }
+        foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackUniqueEntryCounts.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+        {
+            List<int> counts = _pendingDdlRollbackUniqueEntryCounts[key];
+            _pendingDdlRollbackUniqueEntryCounts.Remove(key);
+            if (counts.Count > 0)
+            {
+                if (!target.PendingDdlRollbackUniqueEntryCounts.TryGetValue(key.Page, out List<int>? dest))
+                {
+                    target.PendingDdlRollbackUniqueEntryCounts[key.Page] = dest = [];
+                }
+                dest.AddRange(counts);
+            }
+        }
         if (_jet4MdbRollbackPending.Remove(cache))
         {
             target.Jet4MdbRollbackPending = true;
@@ -1264,6 +1320,44 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (source.CloseCommitRequired)
         {
             _closeCommitRequired.Add(cache);
+        }
+        if (source.SplitDeferredCloseEdits)
+        {
+            _splitDeferredCloseEdits.Add(cache);
+        }
+        if (source.PendingReservedGap)
+        {
+            _pendingReservedGap.Add(cache);
+        }
+        foreach ((uint page, int delta) in source.PendingDdlRollbackRowCountDeltas)
+        {
+            if (delta == 0)
+            {
+                continue;
+            }
+            (PageCache, uint) key = (cache, page);
+            int combined = _pendingDdlRollbackRowCountDeltas.GetValueOrDefault(key) + delta;
+            if (combined == 0)
+            {
+                _pendingDdlRollbackRowCountDeltas.Remove(key);
+            }
+            else
+            {
+                _pendingDdlRollbackRowCountDeltas[key] = combined;
+            }
+        }
+        foreach ((uint page, List<int> counts) in source.PendingDdlRollbackUniqueEntryCounts)
+        {
+            if (counts.Count == 0)
+            {
+                continue;
+            }
+            (PageCache, uint) key = (cache, page);
+            if (!_pendingDdlRollbackUniqueEntryCounts.TryGetValue(key, out List<int>? dest))
+            {
+                _pendingDdlRollbackUniqueEntryCounts[key] = dest = [];
+            }
+            dest.AddRange(counts);
         }
         if (source.Jet4MdbRollbackPending)
         {
@@ -7501,11 +7595,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 return (defOpen, defDetail);
             }
-            if (!_allocatedGlobalMap.Contains(cache)
-                && !_releaseAtClose.ContainsKey(cache)
-                && !_closeCommitRequired.Contains(cache)
-                && !_deferredCloseEdits.ContainsKey(cache))
+            if (!NeedsCloseCommit(cache))
             {
+                ClearCloseState(cache, ownedRollbackExtent: false);
                 return (MutationOpen.None, null);
             }
         }

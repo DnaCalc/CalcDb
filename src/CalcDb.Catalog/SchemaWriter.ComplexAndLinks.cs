@@ -511,6 +511,11 @@ public sealed partial class SchemaWriter
         {
             int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
             string guid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
+            string idxName = Truncate64($"{f.Name}_{guid32}");
+            if (ValidateInternalLogicalIndexInsertion(table, entry.Name, idxName) is { } idxRefusal)
+            {
+                return new SchemaOutcome(idxRefusal, default, _pageCount);
+            }
             IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
             ulong extent = _pageCount;
             DeferredCatalogCommitKind? allowedPendingKind =
@@ -731,7 +736,7 @@ public sealed partial class SchemaWriter
                 _pageCount);
         }
 
-        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps) is { } lvFail)
+        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps, EffectiveOverlay(workspace)) is { } lvFail)
         {
             return lvFail;
         }
@@ -741,6 +746,14 @@ public sealed partial class SchemaWriter
         string vhTypeGuid32 = (vhTypeGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
         string vhModifiedGuid36 = (vhModifiedGuidOverride ?? Guid.NewGuid()).ToString("D").ToUpperInvariant();
         string flatGuid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
+        if (existingVhRow is null)
+        {
+            string vhIdxName = Truncate64($"VersionHistory_{vhGuid36[..Math.Min(16, vhGuid36.Length)]}_{flatGuid32}");
+            if (ValidateInternalLogicalIndexInsertion(table, entry.Name, vhIdxName) is { } vhIdxRefusal)
+            {
+                return new SchemaOutcome(vhIdxRefusal, default, _pageCount);
+            }
+        }
 
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         ulong extent = _pageCount;
@@ -801,7 +814,7 @@ public sealed partial class SchemaWriter
         IReadOnlyList<SystemRow> existingComplexRows,
         ulong dateUpdateBits)
     {
-        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps) is { } lvFail)
+        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps, EffectiveOverlay(workspace)) is { } lvFail)
         {
             return lvFail;
         }
@@ -872,12 +885,21 @@ public sealed partial class SchemaWriter
                 break;
             }
         }
-        int vhLogIdx = baseSpec.LogicalIndexes.Count - 1;
+        int vhLogIdx = -1;
+        int vhLogCount = 0;
+        for (int i = 0; i < baseSpec.LogicalIndexes.Count; i++)
+        {
+            if (baseSpec.LogicalIndexes[i].PhysicalNumber == (uint)vhPhysIdx)
+            {
+                vhLogIdx = i;
+                vhLogCount++;
+            }
+        }
         if (vhPhysIdx != baseSpec.PhysicalIndexes.Count - 1
             || vhLogIdx < 0
-            || baseSpec.LogicalIndexes[vhLogIdx].PhysicalNumber != (uint)vhPhysIdx)
+            || vhLogCount != 1)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"clearing Field.AppendOnly (False) when '{vhColName}' is not the trailing index on '{entry.Name}' is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"clearing Field.AppendOnly (False) when '{vhColName}' is not the trailing physical index with a single logical index on '{entry.Name}' is not recorded"), default, _pageCount);
         }
         PhysicalIndexSpec vhPhys = baseSpec.PhysicalIndexes[vhPhysIdx];
         if (vhPhys.OwnedMap.Page != table.OwnedMap.Page)
@@ -1350,7 +1372,7 @@ public sealed partial class SchemaWriter
         var newCol = new ColumnSpec(f.Name, NativeTypes.Complex, nextColNum, baseSpec.VariableColumns, nextColId, (uint)complexId, ComplexColumnFlags, 0x00, fixedEnd, 4);
 
         uint physNum = (uint)baseSpec.PhysicalIndexes.Count;
-        uint logNum = (uint)baseSpec.LogicalIndexes.Count;
+        uint logNum = LowestUnusedLogicalIndexId(baseSpec.LogicalIndexes);
         string idxName = Truncate64($"{f.Name}_{guid32}");
         var newPhys = new PhysicalIndexSpec([new(nextColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tIdxSlot), tLeafPage, PrimaryKeyIndexFlags, ExtendedFlags: 0x02);
         var newLog = new LogicalIndexSpec(idxName, logNum, physNum, 0x00);
@@ -1360,7 +1382,7 @@ public sealed partial class SchemaWriter
             MaxColumns = checked((ushort)(baseSpec.MaxColumns + 1)),
             Columns = SortColumnsForTableDef([.. baseSpec.Columns, newCol]),
             PhysicalIndexes = [.. baseSpec.PhysicalIndexes, newPhys],
-            LogicalIndexes = [.. baseSpec.LogicalIndexes, newLog],
+            LogicalIndexes = InsertLogicalIndexInOrder(baseSpec.LogicalIndexes, newLog),
         };
         if (!WriteTableDefAndUpdateDate(work, allocator, entry, table.FirstPage, updatedSpec, dateUpdateBits, updatedFlags: entry.Flags | ComplexHostTableFlag))
         {
@@ -1461,9 +1483,10 @@ public sealed partial class SchemaWriter
             ushort vhColNum = currentSpec.MaxColumns;
             ushort vhFixedEnd = FixedEndOf(currentSpec);
             var vhCol = new ColumnSpec(vhColBase, NativeTypes.Complex, vhColNum, currentSpec.VariableColumns, 0, (uint)complexId, ComplexColumnFlags, ComplexHiddenExtendedFlags, vhFixedEnd, 4);
-            string vhIdxName = $"VersionHistory_{vhGuid36[..Math.Min(16, vhGuid36.Length)]}_{flatGuid32}";
+            string vhIdxName = Truncate64($"VersionHistory_{vhGuid36[..Math.Min(16, vhGuid36.Length)]}_{flatGuid32}");
+            uint vhLogNum = LowestUnusedLogicalIndexId(currentSpec.LogicalIndexes);
             var vhPhys = new PhysicalIndexSpec([new(vhColNum, true, AscendingColumnFlags)], new RowLocator(table.OwnedMap.Page, tVhSlot), tVhLeaf, PrimaryKeyIndexFlags, ExtendedFlags: 0x02);
-            var vhLog = new LogicalIndexSpec(Truncate64(vhIdxName), (uint)currentSpec.LogicalIndexes.Count, (uint)currentSpec.PhysicalIndexes.Count, 0x00);
+            var vhLog = new LogicalIndexSpec(vhIdxName, vhLogNum, (uint)currentSpec.PhysicalIndexes.Count, 0x00);
 
             byte[] tVhLeafBytes = EmptyLeaf(table.FirstPage);
             uint complexCounter = 0;
@@ -1473,7 +1496,7 @@ public sealed partial class SchemaWriter
                 MaxColumns = checked((ushort)(currentSpec.MaxColumns + 1)),
                 Columns = SortColumnsForTableDef([.. currentSpec.Columns, vhCol]),
                 PhysicalIndexes = [.. currentSpec.PhysicalIndexes, vhPhys],
-                LogicalIndexes = [.. currentSpec.LogicalIndexes, vhLog],
+                LogicalIndexes = InsertLogicalIndexInOrder(currentSpec.LogicalIndexes, vhLog),
             };
 
             if (table.RowCount > 0)
@@ -1607,11 +1630,21 @@ public sealed partial class SchemaWriter
             }
         }
 
-        // 3. Rewrite T's TableDef if we added the Memo column and/or fVersionHistory_<GUID36>.
+        // 3. Rewrite T's TableDef if we added the Memo column and/or fVersionHistory_<GUID36>, preserving tail bytes (R-PRESERVE-1).
         if (currentSpec != baseSpec)
         {
-            byte[] tdefBytes = new byte[_d.PageSize];
-            TableDefEncoder.Encode(tdefBytes, currentSpec, _d);
+            int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+            int encodedLen = EncodedTableDefLength(currentSpec);
+            if (encodedLen > maxSinglePage)
+            {
+                return NotWritten($"{entry.Name}'s TableDef needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
+            }
+            byte[]? priorTdefPage = PinCopy(new PageSource(_cache, p.Overlay), table.FirstPage);
+            if (priorTdefPage is null)
+            {
+                return NotWritten($"{entry.Name}'s TableDef page {table.FirstPage} could not be read");
+            }
+            byte[] tdefBytes = EncodeTableDefPreservingTail(currentSpec, priorTdefPage);
             if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(tdefBytes), PageRole.Catalog)))
             {
                 return work.NotWritten();
@@ -2103,8 +2136,20 @@ public sealed partial class SchemaWriter
         ulong dateUpdateBits,
         int? updatedFlags = null)
     {
-        byte[] newTdefBytes = new byte[_d.PageSize];
-        TableDefEncoder.Encode(newTdefBytes, updatedSpec, _d);
+        int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        int encodedLen = EncodedTableDefLength(updatedSpec);
+        if (encodedLen > maxSinglePage)
+        {
+            work.Fail($"{entry.Name}'s TableDef needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
+            return false;
+        }
+        byte[]? priorPage = PinCopy(new PageSource(_cache, work.Overlay), tdefPage);
+        if (priorPage is null)
+        {
+            work.Fail($"{entry.Name}'s TableDef page {tdefPage} could not be read");
+            return false;
+        }
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(updatedSpec, priorPage);
         return work.Apply(new PageEdit(tdefPage, new WholePage(newTdefBytes), PageRole.Catalog))
             && work.SetDateUpdate(this, entry, dateUpdateBits, allocator.ExtentPages, updatedFlags);
     }

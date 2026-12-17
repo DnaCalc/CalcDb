@@ -8307,41 +8307,55 @@ public sealed partial class SchemaWriter
         return work.Change(_cache, releasedAtClose);
     }
 
-    private bool TryReadTableLvProp(
-        CatalogEntry entry,
+    private bool TryReadEditableObjectLvProp(
+        RowId objectRow,
+        string objectLabel,
+        PrivateOverlay? overlay,
+        bool allowChain,
+        string? chainRefusalDetail,
         out LongValuePlan? oldPlan,
-        out List<string> names,
-        out List<PropertyMap> maps,
-        out SchemaRefusal? refusal,
-        PrivateOverlay? overlay = null)
+        out PropertyBlob? decodedBlob,
+        out int? objectId,
+        out SchemaRefusal? refusal)
     {
         oldPlan = null;
-        names = [];
-        maps = [];
+        decodedBlob = null;
+        objectId = null;
         refusal = null;
         TableDefinition objects = _catalog.ObjectTable;
+        ColumnDescriptor idCol = objects.Columns[Ordinal(objects, "Id")];
         ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
         var source = new PageSource(_cache, overlay ?? _overlay);
-        using RowView? objResolved = RowResolver.Resolve(source, _d, entry.Root, out TraversalFailure? objFailure);
+        using RowView? objResolved = RowResolver.Resolve(source, _d, objectRow, out TraversalFailure? objFailure);
         if (objResolved is not { } objRow)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} cannot be read: {objFailure?.Predicate ?? "deleted"}");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} cannot be read: {objFailure?.Predicate ?? "deleted"}");
             return false;
         }
         if (objRow.Data != objRow.Root)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} is an overflow row: rewriting it is not recorded");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} is an overflow row: rewriting it is not recorded");
             return false;
         }
         if (!RowEnvelope.TryOpen(objRow.Body, _d, out RowEnvelope env, out string? envFail))
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root}: {envFail}");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow}: {envFail}");
             return false;
         }
-        FieldRead lvRead = env.ReadField(lvPropCol, objects.KnownFixedEnd(env.ColumnCount, _d));
+        if (env.ColumnCount != objects.MaxColumns)
+        {
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} records {env.ColumnCount} of {objects.MaxColumns} columns");
+            return false;
+        }
+        int knownFixedEnd = objects.KnownFixedEnd(env.ColumnCount, _d);
+        FieldRead idRead = env.ReadField(idCol, knownFixedEnd);
+        objectId = idRead.Outcome == FieldOutcome.Bytes && idRead.End - idRead.Start >= 4
+            ? System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(objRow.Body.Slice(idRead.Start, 4))
+            : null;
+        FieldRead lvRead = env.ReadField(lvPropCol, knownFixedEnd);
         if (lvRead.Outcome == FieldOutcome.Malformed)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {lvRead.Failure}");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {lvRead.Failure}");
             return false;
         }
         if (lvRead.Outcome != FieldOutcome.Bytes)
@@ -8350,33 +8364,69 @@ public sealed partial class SchemaWriter
         }
         if (LongValuePlan.Inspect(objRow.Body[lvRead.Start..lvRead.End], out string? planFail) is not { } inspected)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {planFail}");
-            return false;
-        }
-        if (inspected.Form is not (LongValueForm.Inline or LongValueForm.SingleRow))
-        {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp has form {inspected.Form}, which is not recorded for ALTER TABLE");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {planFail}");
             return false;
         }
         oldPlan = inspected;
+        if (inspected.Form is not (LongValueForm.Inline or LongValueForm.SingleRow)
+            && !(allowChain && inspected.Form == LongValueForm.Chain))
+        {
+            refusal = new SchemaRefusal(null, chainRefusalDetail ?? $"{objectLabel} MSysObjects.LvProp has form {inspected.Form}, which is not recorded");
+            return false;
+        }
         NativeValue lvVal = FieldDecoder.Read(objRow, objects, lvPropCol, source, _d);
         if (lvVal.Kind != NativeKind.LongBinary || lvVal.Bytes is not { } rawBlob)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp could not be decoded ({lvVal.Kind}: {lvVal.Failure})");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp could not be decoded ({lvVal.Kind}: {lvVal.Failure})");
             return false;
         }
         if (PropertyBlob.Read(rawBlob, out string? blobFail) is not { } existingBlob)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {blobFail}");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {blobFail}");
             return false;
         }
-        if (existingBlob.OpaqueSections != 0 || existingBlob.NamesSections != 1)
+        if (existingBlob.OpaqueSections != 0)
         {
-            refusal = new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp holds {existingBlob.OpaqueSections} opaque and {existingBlob.NamesSections} Names section(s), which is not recorded");
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp holds {existingBlob.OpaqueSections} opaque section(s): rewriting opaque MR2 sections is not recorded");
             return false;
         }
-        names.AddRange(existingBlob.Names);
-        maps.AddRange(existingBlob.Maps);
+        if (existingBlob.NamesSections != 1)
+        {
+            refusal = new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp holds {existingBlob.NamesSections} Names section(s): only a single Names section is recorded");
+            return false;
+        }
+        decodedBlob = existingBlob;
+        return true;
+    }
+
+    private bool TryReadTableLvProp(
+        CatalogEntry entry,
+        out LongValuePlan? oldPlan,
+        out List<string> names,
+        out List<PropertyMap> maps,
+        out SchemaRefusal? refusal,
+        PrivateOverlay? overlay = null)
+    {
+        names = [];
+        maps = [];
+        if (!TryReadEditableObjectLvProp(
+            entry.Root,
+            $"table '{entry.Name}'",
+            overlay,
+            allowChain: false,
+            chainRefusalDetail: null,
+            out oldPlan,
+            out PropertyBlob? existingBlob,
+            out _,
+            out refusal))
+        {
+            return false;
+        }
+        if (existingBlob is not null)
+        {
+            names.AddRange(existingBlob.Names);
+            maps.AddRange(existingBlob.Maps);
+        }
         return true;
     }
 
@@ -9446,9 +9496,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef: {specFailure}"), default, _pageCount);
         }
-        byte[] reencoded = new byte[_d.PageSize];
-        TableDefEncoder.Encode(reencoded, spec, _d);
-        if (PinCopy(table.FirstPage) is not { } storedTdef || !storedTdef.AsSpan().SequenceEqual(reencoded))
+        if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, spec))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)"), default, _pageCount);
         }
@@ -9620,66 +9668,18 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef with field '{f.Name}' needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes; multi-page TableDef is not recorded)"), default, _pageCount);
         }
-        byte[] newTdefBytes = new byte[_d.PageSize];
-        TableDefEncoder.Encode(newTdefBytes, newSpec, _d);
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
 
         // Read and decode existing MSysObjects.LvProp so we append this field's ColumnValues map preserving existing Names & Maps.
-        TableDefinition objects = _catalog.ObjectTable;
-        ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
-        List<string> baseNames = [];
-        List<PropertyMap> baseMaps = [];
-        var lvSource = new PageSource(_cache, _overlay);
-        using (RowView? objResolved = RowResolver.Resolve(lvSource, _d, entry.Root, out TraversalFailure? objFailure))
+        if (!TryReadTableLvProp(entry, out _, out List<string> baseNames, out List<PropertyMap> baseMaps, out SchemaRefusal? lvRefusal, EffectiveOverlay(workspace)))
         {
-            if (objResolved is not { } objRow)
+            return new SchemaOutcome(lvRefusal, default, _pageCount);
+        }
+        foreach (PropertyMap m in baseMaps)
+        {
+            if (m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, f.Name, StringComparison.OrdinalIgnoreCase))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} cannot be read: {objFailure?.Predicate ?? "deleted"}"), default, _pageCount);
-            }
-            if (objRow.Data != objRow.Root)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} is an overflow row: rewriting it is not recorded"), default, _pageCount);
-            }
-            if (!RowEnvelope.TryOpen(objRow.Body, _d, out RowEnvelope env, out string? envFail))
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root}: {envFail}"), default, _pageCount);
-            }
-            FieldRead lvRead = env.ReadField(lvPropCol, objects.KnownFixedEnd(env.ColumnCount, _d));
-            if (lvRead.Outcome == FieldOutcome.Malformed)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {lvRead.Failure}"), default, _pageCount);
-            }
-            if (lvRead.Outcome == FieldOutcome.Bytes)
-            {
-                if (LongValuePlan.Inspect(objRow.Body[lvRead.Start..lvRead.End], out string? planFail) is not { } oldPlan)
-                {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {planFail}"), default, _pageCount);
-                }
-                if (oldPlan.Form is not (LongValueForm.Inline or LongValueForm.SingleRow))
-                {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' whose MSysObjects.LvProp has form {oldPlan.Form} is not recorded"), default, _pageCount);
-                }
-                NativeValue lvVal = FieldDecoder.Read(objRow, objects, lvPropCol, lvSource, _d);
-                if (lvVal.Kind != NativeKind.LongBinary || lvVal.Bytes is not { } rawBlob)
-                {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp could not be decoded ({lvVal.Kind}: {lvVal.Failure})"), default, _pageCount);
-                }
-                if (PropertyBlob.Read(rawBlob, out string? blobFail) is not { } existingBlob)
-                {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {blobFail}"), default, _pageCount);
-                }
-                if (existingBlob.OpaqueSections != 0 || existingBlob.NamesSections != 1)
-                {
-                    return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' whose MSysObjects.LvProp holds {existingBlob.OpaqueSections} opaque and {existingBlob.NamesSections} Names section(s) is not recorded"), default, _pageCount);
-                }
-                foreach (PropertyMap m in existingBlob.Maps)
-                {
-                    if (m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, f.Name, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp already holds a ColumnValues section for '{m.MapName}'"), default, _pageCount);
-                    }
-                }
-                baseNames.AddRange(existingBlob.Names);
-                baseMaps.AddRange(existingBlob.Maps);
+                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp already holds a ColumnValues section for '{m.MapName}'"), default, _pageCount);
             }
         }
 
@@ -9964,7 +9964,7 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"setting TableDef.{property} on table '{tableName}', which the catalog does not list as a user table"), default, _pageCount);
         }
-        if (TryLoadEditableTableLvProp(entry, out List<string> names, out List<PropertyMap> updatedMaps) is { } loadFailure)
+        if (TryLoadEditableTableLvProp(entry, out List<string> names, out List<PropertyMap> updatedMaps, EffectiveOverlay(workspace)) is { } loadFailure)
         {
             return loadFailure;
         }
@@ -10304,7 +10304,7 @@ public sealed partial class SchemaWriter
         }
 
         // Inspect the existing MSysObjects.LvProp blob and build the updated Names + Maps preserving existing order.
-        if (TryLoadEditableTableLvProp(entry, out List<string> names, out List<PropertyMap> updatedMaps) is { } loadFailure)
+        if (TryLoadEditableTableLvProp(entry, out List<string> names, out List<PropertyMap> updatedMaps, EffectiveOverlay(workspace)) is { } loadFailure)
         {
             return loadFailure;
         }
@@ -10388,69 +10388,29 @@ public sealed partial class SchemaWriter
     private SchemaOutcome? TryLoadEditableTableLvProp(
         CatalogEntry entry,
         out List<string> names,
-        out List<PropertyMap> maps)
+        out List<PropertyMap> maps,
+        PrivateOverlay? overlay = null)
     {
         names = [];
         maps = [];
-        TableDefinition objects = _catalog.ObjectTable;
-        ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
-        using RowView? tableObjResolved = RowResolver.Resolve(Source, _d, entry.Root, out TraversalFailure? objFailure);
-        if (tableObjResolved is not { } tableObjRow)
+        if (!TryReadEditableObjectLvProp(
+            entry.Root,
+            $"table '{entry.Name}'",
+            overlay,
+            allowChain: false,
+            chainRefusalDetail: $"replacing an existing chained MSysObjects.LvProp on table '{entry.Name}' is not recorded (qualified.md r-q37 Open: long-rule-replace-chained-accdb page 48 vs 47)",
+            out _,
+            out PropertyBlob? existingBlob,
+            out _,
+            out SchemaRefusal? refusal))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} cannot be read: {objFailure?.Predicate ?? "deleted"}"), default, _pageCount);
+            return new SchemaOutcome(refusal, default, _pageCount);
         }
-        if (tableObjRow.Data != tableObjRow.Root)
+        if (existingBlob is not null)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} is an overflow row: rewriting it is not recorded"), default, _pageCount);
+            names.AddRange(existingBlob.Names);
+            maps.AddRange(existingBlob.Maps);
         }
-        if (!RowEnvelope.TryOpen(tableObjRow.Body, _d, out RowEnvelope tableEnv, out string? tableEnvFail))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root}: {tableEnvFail}"), default, _pageCount);
-        }
-        if (tableEnv.ColumnCount != objects.MaxColumns)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} records {tableEnv.ColumnCount} of {objects.MaxColumns} columns"), default, _pageCount);
-        }
-        int knownFixedEnd = objects.KnownFixedEnd(tableEnv.ColumnCount, _d);
-        FieldRead lvRead = tableEnv.ReadField(lvPropCol, knownFixedEnd);
-        if (lvRead.Outcome == FieldOutcome.Malformed)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {lvRead.Failure}"), default, _pageCount);
-        }
-
-        PropertyBlob? existingBlob = null;
-        if (lvRead.Outcome == FieldOutcome.Bytes)
-        {
-            if (LongValuePlan.Inspect(tableObjRow.Body[lvRead.Start..lvRead.End], out string? planFail) is not { } inspected)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {planFail}"), default, _pageCount);
-            }
-            if (inspected.Form == LongValueForm.Chain)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"replacing an existing chained MSysObjects.LvProp on table '{entry.Name}' is not recorded (qualified.md r-q37 Open: long-rule-replace-chained-accdb page 48 vs 47)"), default, _pageCount);
-            }
-            NativeValue lvValue = FieldDecoder.Read(tableObjRow, objects, lvPropCol, Source, _d);
-            if (lvValue.Kind != NativeKind.LongBinary || lvValue.Bytes is not { } rawBlob)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp could not be decoded ({lvValue.Kind}: {lvValue.Failure})"), default, _pageCount);
-            }
-            if (PropertyBlob.Read(rawBlob, out string? blobFail) is not { } decoded)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {blobFail}"), default, _pageCount);
-            }
-            if (decoded.OpaqueSections != 0)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp holds {decoded.OpaqueSections} opaque section(s): rewriting opaque MR2 sections is not recorded"), default, _pageCount);
-            }
-            if (decoded.NamesSections != 1)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp holds {decoded.NamesSections} Names section(s): only a single Names section is recorded"), default, _pageCount);
-            }
-            existingBlob = decoded;
-        }
-
-        names = existingBlob is null ? [] : [.. existingBlob.Names];
-        maps = existingBlob is null ? [] : [.. existingBlob.Maps];
         return null;
     }
 
@@ -10616,70 +10576,20 @@ public sealed partial class SchemaWriter
         bool isJet4Mdb)
     {
 
-        TableDefinition objects = _catalog.ObjectTable;
-        ColumnDescriptor idCol = objects.Columns[Ordinal(objects, "Id")];
-        ColumnDescriptor lvPropCol = objects.Columns[Ordinal(objects, "LvProp")];
-        var readSource = new PageSource(_cache, workspace.OverlayOf(_cache));
-        using RowView? objResolved = RowResolver.Resolve(readSource, _d, objectRow, out TraversalFailure? objFailure);
-        if (objResolved is not { } objRow)
+        if (!TryReadEditableObjectLvProp(
+            objectRow,
+            objectLabel,
+            EffectiveOverlay(workspace),
+            allowChain: !isJet4Mdb,
+            chainRefusalDetail: $"mutating user property '{propertyName}' on {objectLabel} with a chained MSysObjects.LvProp in Jet 4 MDB is not recorded (evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb)",
+            out LongValuePlan? oldPlan,
+            out PropertyBlob? existingBlob,
+            out int? targetObjectId,
+            out SchemaRefusal? lvRefusal))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} cannot be read: {objFailure?.Predicate ?? "deleted"}"), default, _pageCount);
+            return new SchemaOutcome(lvRefusal, default, _pageCount);
         }
-        if (objRow.Data != objRow.Root)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} is an overflow row: rewriting it is not recorded"), default, _pageCount);
-        }
-        if (!RowEnvelope.TryOpen(objRow.Body, _d, out RowEnvelope env, out string? envFail))
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow}: {envFail}"), default, _pageCount);
-        }
-        if (env.ColumnCount != objects.MaxColumns)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects row {objectRow} records {env.ColumnCount} of {objects.MaxColumns} columns"), default, _pageCount);
-        }
-        int knownFixedEnd = objects.KnownFixedEnd(env.ColumnCount, _d);
-        FieldRead idRead = env.ReadField(idCol, knownFixedEnd);
-        int? targetObjectId = idRead.Outcome == FieldOutcome.Bytes && idRead.End - idRead.Start >= 4
-            ? System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(objRow.Body.Slice(idRead.Start, 4))
-            : null;
-        FieldRead lvRead = env.ReadField(lvPropCol, knownFixedEnd);
-        if (lvRead.Outcome == FieldOutcome.Malformed)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {lvRead.Failure}"), default, _pageCount);
-        }
-
-        PropertyBlob? existingBlob = null;
-        LongValueForm? existingForm = null;
-        if (lvRead.Outcome == FieldOutcome.Bytes)
-        {
-            if (LongValuePlan.Inspect(objRow.Body[lvRead.Start..lvRead.End], out string? planFail) is not { } inspected)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {planFail}"), default, _pageCount);
-            }
-            if (inspected.Form == LongValueForm.Chain && isJet4Mdb)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"mutating user property '{propertyName}' on {objectLabel} with a chained MSysObjects.LvProp in Jet 4 MDB is not recorded (evidence/r-q56-dao-ddl-props/prop-db-chained-lvprop-accdb)"), default, _pageCount);
-            }
-            existingForm = inspected.Form;
-            NativeValue lvValue = FieldDecoder.Read(objRow, objects, lvPropCol, readSource, _d);
-            if (lvValue.Kind != NativeKind.LongBinary || lvValue.Bytes is not { } rawBlob)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp could not be decoded ({lvValue.Kind}: {lvValue.Failure})"), default, _pageCount);
-            }
-            if (PropertyBlob.Read(rawBlob, out string? blobFail) is not { } decoded)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp: {blobFail}"), default, _pageCount);
-            }
-            if (decoded.OpaqueSections != 0)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp holds {decoded.OpaqueSections} opaque section(s): rewriting opaque MR2 sections is not recorded"), default, _pageCount);
-            }
-            if (decoded.NamesSections != 1)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, $"{objectLabel} MSysObjects.LvProp holds {decoded.NamesSections} Names section(s): only a single Names section is recorded"), default, _pageCount);
-            }
-            existingBlob = decoded;
-        }
+        LongValueForm? existingForm = oldPlan?.Form;
 
         List<string> names = existingBlob is null ? [] : [.. existingBlob.Names];
         List<PropertyMap> updatedMaps = existingBlob is null ? [] : [.. existingBlob.Maps];
@@ -13698,8 +13608,9 @@ public sealed partial class SchemaWriter
         updatesExistingLvProp = false;
         hadExistingCheckConstraints = false;
 
-        var source = new PageSource(_cache, overlay);
-        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, extent, out string? ccFailure, overlay) is not { } existingChecks)
+        PrivateOverlay? effectiveOverlay = overlay ?? _overlay;
+        var source = new PageSource(_cache, effectiveOverlay);
+        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, extent, out string? ccFailure, effectiveOverlay) is not { } existingChecks)
         {
             return new SchemaRefusal(null, ccFailure ?? "MSysObjects CHECK constraint catalog could not be read");
         }
@@ -13772,64 +13683,27 @@ public sealed partial class SchemaWriter
         nextId = maxNegativeId is int maxNeg ? maxNeg + 1 : int.MinValue;
 
         // Inspect table's existing MSysObjects.LvProp (merge recorded ColumnValues/ObjectValues; refuse unrecorded shapes by name).
-        using RowView? tableObjResolved = RowResolver.Resolve(source, _d, entry.Root, out TraversalFailure? objFailure);
-        if (tableObjResolved is not { } tableObjRow)
+        if (!TryReadEditableObjectLvProp(
+            entry.Root,
+            $"table '{entry.Name}'",
+            effectiveOverlay,
+            allowChain: false,
+            chainRefusalDetail: $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' whose MSysObjects.LvProp has form Chain is not recorded (only Inline and SingleRow are recorded: evidence/r-q43-schema-lval-index/chk-lvprop-*)",
+            out LongValuePlan? oldPlan,
+            out PropertyBlob? decodedBlob,
+            out _,
+            out SchemaRefusal? lvRefusal))
         {
-            return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} cannot be read: {objFailure?.Predicate ?? "deleted"}");
-        }
-        if (tableObjRow.Data != tableObjRow.Root)
-        {
-            return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} is an overflow row: rewriting it is not recorded");
-        }
-        if (!RowEnvelope.TryOpen(tableObjRow.Body, _d, out RowEnvelope tableEnv, out string? tableEnvFail))
-        {
-            return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root}: {tableEnvFail}");
-        }
-        if (tableEnv.ColumnCount != objects.MaxColumns)
-        {
-            return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects row {entry.Root} records {tableEnv.ColumnCount} of {objects.MaxColumns} columns");
-        }
-        int knownFixedEnd = objects.KnownFixedEnd(tableEnv.ColumnCount, _d);
-        FieldRead lvRead = tableEnv.ReadField(lvPropCol, knownFixedEnd);
-        if (lvRead.Outcome == FieldOutcome.Malformed)
-        {
-            return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {lvRead.Failure}");
+            return lvRefusal;
         }
 
         List<(string Name, string Expression)> pairs = [];
-        LongValuePlan? oldPlan = null;
         List<string> names = [];
         List<PropertyMap> mergedMaps = [];
         int objectMapIndex = -1;
         int existingCheckPropIndex = -1;
-        if (lvRead.Outcome == FieldOutcome.Bytes)
+        if (decodedBlob is not null)
         {
-            if (LongValuePlan.Inspect(tableObjRow.Body[lvRead.Start..lvRead.End], out string? planFail) is not { } inspected)
-            {
-                return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {planFail}");
-            }
-            oldPlan = inspected;
-            if (oldPlan.Form is not (LongValueForm.Inline or LongValueForm.SingleRow))
-            {
-                return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' whose MSysObjects.LvProp has form {oldPlan.Form} is not recorded (only Inline and SingleRow are recorded: evidence/r-q43-schema-lval-index/chk-lvprop-*)");
-            }
-            NativeValue lvValue = FieldDecoder.Read(tableObjRow, objects, lvPropCol, source, _d);
-            if (lvValue.Kind != NativeKind.LongBinary || lvValue.Bytes is not { } rawBlob)
-            {
-                return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp could not be decoded ({lvValue.Kind}: {lvValue.Failure})");
-            }
-            if (PropertyBlob.Read(rawBlob, out string? blobFail) is not { } decodedBlob)
-            {
-                return new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp: {blobFail}");
-            }
-            if (decodedBlob.OpaqueSections != 0)
-            {
-                return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' whose MSysObjects.LvProp holds {decodedBlob.OpaqueSections} opaque section(s) is not recorded");
-            }
-            if (decodedBlob.NamesSections != 1)
-            {
-                return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT CHECK on table '{entry.Name}' whose MSysObjects.LvProp holds {decodedBlob.NamesSections} Names section(s) is not recorded");
-            }
             HashSet<string> referencedNames = new(StringComparer.Ordinal);
             // Merge existing ColumnValues (Required, AllowZeroLength, ValidationRule/ValidationText) and ObjectValues
             // (ValidationRule, CheckConstraints) sections in stored order (evidence/r-q43-schema-lval-index/chk-lvprop-*).
@@ -17354,7 +17228,7 @@ public sealed partial class SchemaWriter
         {
             return NotWritten($"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)");
         }
-        var logical = new LogicalIndexSpec(index.Name, (uint)spec.LogicalIndexes.Count, physicalNumber, 0);
+        var logical = new LogicalIndexSpec(index.Name, LowestUnusedLogicalIndexId(spec.LogicalIndexes), physicalNumber, 0);
         List<LogicalIndexSpec> logicals = [.. spec.LogicalIndexes];
         int at = logicals.FindIndex(existing => CompareLogicalIndexNames(logical.Name, existing.Name) < 0);
         logicals.Insert(at < 0 ? logicals.Count : at, logical);
@@ -17365,8 +17239,7 @@ public sealed partial class SchemaWriter
         {
             return NotWritten($"{entry.Name}'s TableDef with aliased index {index.Name} needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
         }
-        byte[] tdef = new byte[_d.PageSize];
-        TableDefEncoder.Encode(tdef, newSpec, _d);
+        byte[] tdef = EncodeTableDefPreservingTail(newSpec, stored);
         if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(tdef), PageRole.Catalog)))
         {
             return work.NotWritten();
@@ -17451,8 +17324,18 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, "CREATE INDEX on a table with non-contiguous logical/physical index numbering (e.g. after DROP INDEX) is not recorded");
             }
             bool isParentRelIndex = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.Name.StartsWith(".r", StringComparison.Ordinal);
-            bool isSeparatedDaoFk = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && IsSeparatedBeforeHyphen(li.Name, newIndex.Name);
-            if (!isParentRelIndex && !isSeparatedDaoFk && !CanCompareLogicalIndexName(li.Name))
+            bool isSeparatedDaoFk = isDao && li.IndexType == _d.IndexDescriptor.ForeignKeyType && IsSeparatedBeforeHyphen(li.Name, newIndex.Name) && CanEncodeForLogicalIndexSort(li.Name);
+            bool prevIsParentRel = i > 0
+                && isDao
+                && table.LogicalIndexes[i - 1].IndexType == _d.IndexDescriptor.ForeignKeyType
+                && table.LogicalIndexes[i - 1].Name.StartsWith(".r", StringComparison.Ordinal);
+            bool isSeparatedVersionHistory = li.IndexType == 0
+                && li.Name.StartsWith("VersionHistory_", StringComparison.Ordinal)
+                && IsSeparatedBeforeHyphen(li.Name, newIndex.Name)
+                && (i == 0 || prevIsParentRel || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
+                && (i + 1 == count || IsSeparatedBeforeHyphen(li.Name, table.LogicalIndexes[i + 1].Name))
+                && CanEncodeForLogicalIndexSort(li.Name);
+            if (!isParentRelIndex && !isSeparatedDaoFk && !isSeparatedVersionHistory && !CanCompareLogicalIndexName(li.Name))
             {
                 return new SchemaRefusal(null, $"logical index name '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
@@ -17494,12 +17377,8 @@ public sealed partial class SchemaWriter
         GeneralIndexNameSort() is not null
         || (_sortOrder is { Reserved: 0, Version: 0 } && LocaleTextKeys.IsSupported(_sortOrder));
 
-    private bool CanCompareLogicalIndexName(string name)
+    private bool CanEncodeForLogicalIndexSort(string name)
     {
-        if (!IsAsciiIndexSortName(name))
-        {
-            return false;
-        }
         if (GeneralIndexNameSort() is not null)
         {
             return true;
@@ -17510,6 +17389,78 @@ public sealed partial class SchemaWriter
         }
         byte[] buf = new byte[LocaleTextKeys.MaxFieldBytesFor(name.Length)];
         return LocaleTextKeys.TryEncode(_sortOrder, name, ascending: true, buf, out _, TextKeyExtent.IndexedPrefix);
+    }
+
+    private bool CanCompareLogicalIndexName(string name) =>
+        IsAsciiIndexSortName(name) && CanEncodeForLogicalIndexSort(name);
+
+    private List<LogicalIndexSpec> InsertLogicalIndexInOrder(IReadOnlyList<LogicalIndexSpec> existingLogicals, LogicalIndexSpec added)
+    {
+        List<LogicalIndexSpec> logicals = [.. existingLogicals];
+        if (logicals.Count == 0)
+        {
+            logicals.Add(added);
+            return logicals;
+        }
+        int at = logicals.FindIndex(existing => CompareLogicalIndexNames(added.Name, existing.Name) < 0);
+        logicals.Insert(at < 0 ? logicals.Count : at, added);
+        return logicals;
+    }
+
+    private SchemaRefusal? ValidateInternalLogicalIndexInsertion(TableDefinition table, string tableName, string newIndexName)
+    {
+        if (table.LogicalIndexes.Count >= 32)
+        {
+            return new SchemaRefusal(null, $"adding logical index '{newIndexName}' on table '{tableName}': table already has {table.LogicalIndexes.Count} logical indexes (ACE limit 32)");
+        }
+        if (table.LogicalIndexes.Count == 0)
+        {
+            return null;
+        }
+        if (!SupportsLogicalIndexNameSortOrder())
+        {
+            return new SchemaRefusal(null, $"adding logical index '{newIndexName}' on '{tableName}' with existing indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
+        }
+        bool newAsciiComparable = CanCompareLogicalIndexName(newIndexName);
+        bool newEncodable = newAsciiComparable || CanEncodeForLogicalIndexSort(newIndexName);
+        bool newStartsAscii = newIndexName.Length > 0 && IsAsciiIndexSortChar(newIndexName[0]);
+        int count = table.LogicalIndexes.Count;
+        for (int i = 0; i < count; i++)
+        {
+            LogicalIndex li = table.LogicalIndexes[i];
+            bool liIsAscii = CanCompareLogicalIndexName(li.Name);
+            bool liIsParentRel = li.Name.StartsWith(".r", StringComparison.Ordinal) && CanEncodeForLogicalIndexSort(li.Name);
+            bool prevIsParentRel = i > 0 && table.LogicalIndexes[i - 1].Name.StartsWith(".r", StringComparison.Ordinal);
+            bool nextIsParentRel = i + 1 < count && table.LogicalIndexes[i + 1].Name.StartsWith(".r", StringComparison.Ordinal);
+            bool liSeparatedFromNeighbors =
+                (i == 0 || prevIsParentRel || IsSeparatedBeforeHyphen(table.LogicalIndexes[i - 1].Name, li.Name))
+                && (i + 1 == count || nextIsParentRel || IsSeparatedBeforeHyphen(li.Name, table.LogicalIndexes[i + 1].Name));
+            bool liComparable = liIsAscii
+                || liIsParentRel
+                || (IsSeparatedBeforeHyphen(li.Name, newIndexName) && liSeparatedFromNeighbors && CanEncodeForLogicalIndexSort(li.Name));
+            if (!liComparable)
+            {
+                return new SchemaRefusal(null, $"logical index name '{li.Name}' on '{tableName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+            }
+            bool pairComparable = newAsciiComparable
+                || (newEncodable && (IsSeparatedBeforeHyphen(newIndexName, li.Name) || (liIsParentRel && newStartsAscii)));
+            if (!pairComparable)
+            {
+                return new SchemaRefusal(null, $"logical index name '{newIndexName}' on '{tableName}': logical index name sort order against '{li.Name}' is recorded only for ASCII [A-Za-z0-9_] names or names separated before any punctuation under supported sort orders (FMT1-INDEX-ENUM Open)");
+            }
+            if (i > 0 && CompareLogicalIndexNames(table.LogicalIndexes[i - 1].Name, li.Name) >= 0)
+            {
+                return new SchemaRefusal(null, $"existing logical indexes '{table.LogicalIndexes[i - 1].Name}' and '{li.Name}' on '{tableName}' are not in supported logical index name order");
+            }
+            switch (FieldNameComparison.ConstraintNameLookupClashOf(li.Name, newIndexName, _sortOrder, out string? clashUndecided))
+            {
+                case FieldNameClash.Duplicate:
+                    return new SchemaRefusal(null, $"logical index '{newIndexName}' clashes with existing logical index '{li.Name}' on '{tableName}'");
+                case FieldNameClash.Undecided:
+                    return new SchemaRefusal(null, clashUndecided);
+            }
+        }
+        return null;
     }
 
     private int CompareLogicalIndexNames(string left, string right)
@@ -18074,6 +18025,8 @@ public sealed partial class SchemaWriter
         private readonly List<PageEdit> _edits = [];
         private readonly List<LockResource> _footprint = [];
         private string? _failure;
+
+        public PrivateOverlay Overlay => participant.Overlay;
 
         public void Fail(string failure) => _failure = failure;
 
