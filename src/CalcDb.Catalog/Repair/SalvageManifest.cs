@@ -13,6 +13,7 @@ public enum RepairStatus
     SalvagedWithManifest,
     AccessOrTransportFailure,
     UnrecoverableFormat,
+    UnsupportedCapability,
 }
 
 /// <summary>
@@ -179,6 +180,8 @@ public sealed record SalvageManifest
     public required int UncertainCount { get; init; }
     public required int RebuiltIndexCount { get; init; }
     public required int SuppressedObjectCount { get; init; }
+    public string? NotModelledTag { get; init; }
+    public string? CapabilityRefusalDetail { get; init; }
 
     /// <summary>Serialize this manifest deterministically to JSON.</summary>
     public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
@@ -193,7 +196,9 @@ public sealed record SalvageManifest
         string? accessFailureDetail,
         IEnumerable<SalvageEntry> entries,
         int rebuiltIndexCount,
-        int suppressedObjectCount)
+        int suppressedObjectCount,
+        string? notModelledTag = null,
+        string? capabilityRefusalDetail = null)
     {
         SalvageEntry[] sorted =
         [
@@ -240,6 +245,8 @@ public sealed record SalvageManifest
             UncertainCount = uncertain,
             RebuiltIndexCount = rebuiltIndexCount,
             SuppressedObjectCount = suppressedObjectCount,
+            NotModelledTag = notModelledTag,
+            CapabilityRefusalDetail = capabilityRefusalDetail,
         };
     }
 }

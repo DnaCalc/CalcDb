@@ -8083,7 +8083,7 @@ public sealed partial class SchemaWriter
     {
         var work = new Work(p);
         var allocator = new PageAllocator(_cache, _d, _pageCount);
-        if (allocator.Free(p.Overlay, rootPage, out string? freeFail) is null)
+        if (!allocator.CanFree(p.Overlay, rootPage, out string? freeFail))
         {
             return NotWritten(freeFail);
         }
@@ -8939,7 +8939,7 @@ public sealed partial class SchemaWriter
         if (mapRowToDelete is { } mapLoc && freedLeafPage is uint leaf)
         {
             var allocator = new PageAllocator(_cache, _d, _pageCount);
-            if (allocator.Free(p.Overlay, leaf, out string? freeFail) is null)
+            if (!allocator.CanFree(p.Overlay, leaf, out string? freeFail))
             {
                 return NotWritten(freeFail);
             }
@@ -12604,13 +12604,23 @@ public sealed partial class SchemaWriter
         var allocator = new PageAllocator(_cache, _d, currentExtent);
         foreach (uint freed in new[] { tdefPage, mapPage })
         {
-            if (allocator.Free(p.Overlay, freed, out string? freeFailure) is not { } freeEdit)
+            if (queueReleasedAtClose)
             {
-                return NotWritten(freeFailure);
+                if (!allocator.CanFree(p.Overlay, freed, out string? freeFailure))
+                {
+                    return NotWritten(freeFailure);
+                }
             }
-            if (!queueReleasedAtClose && !work.Apply(freeEdit))
+            else
             {
-                return work.NotWritten();
+                if (allocator.Free(p.Overlay, freed, out string? freeFailure) is not { } freeEdit)
+                {
+                    return NotWritten(freeFailure);
+                }
+                if (!work.Apply(freeEdit))
+                {
+                    return work.NotWritten();
+                }
             }
         }
         IPageDelta tdefDropDelta = shrunkTableDefSpec is not null
@@ -12939,7 +12949,7 @@ public sealed partial class SchemaWriter
                 }
                 if (DataPages.IsEmpty(oldCopy, _d, lval: true))
                 {
-                    if (allocator.Free(overlay, oldPage, out string? freeFailure) is null)
+                    if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
                     {
                         work.Fail(freeFailure!);
                         return false;
@@ -13005,8 +13015,12 @@ public sealed partial class SchemaWriter
                     }
                     if (DataPages.IsEmpty(oldCopy, _d, lval: true))
                     {
-                        if (allocator.Free(overlay, oldPage, out string? freeFailure) is null
-                            || !work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
+                        if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
+                        {
+                            work.Fail(freeFailure!);
+                            return false;
+                        }
+                        if (!work.Apply(new PageEdit(oldPage, new LvalDeleteAndReleaseDelta(oldSlot, _d), PageRole.Data))
                             || !ApplyMapBit(work, overlay, lvMaps.OwnedMap, oldPage, member: false, out _)
                             || !ApplyMapBit(work, overlay, lvMaps.FreeMap, oldPage, member: false, out _))
                         {
@@ -13069,7 +13083,7 @@ public sealed partial class SchemaWriter
                             work.Fail($"MSysObjects.LvProp LVAL page {oldPage} still holds other live slots after deleting slot {oldSlot}: spilling from a shared MSysObjects LVAL page is not recorded");
                             return false;
                         }
-                        if (allocator.Free(overlay, oldPage, out string? freeFailure) is null)
+                        if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
                         {
                             work.Fail(freeFailure!);
                             return false;
@@ -13312,7 +13326,7 @@ public sealed partial class SchemaWriter
                 }
                 else
                 {
-                    if (allocator.Free(overlay, oldPage, out string? freeFailure) is null)
+                    if (!allocator.CanFree(overlay, oldPage, out string? freeFailure))
                     {
                         work.Fail(freeFailure!);
                         return false;
@@ -16841,7 +16855,7 @@ public sealed partial class SchemaWriter
             // evidence/r-q15-ddl-open/counter-drop-pages, evidence/r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb,
             // r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-mdb, r-q73-lab-ready-gate/drop-table-after-drop-index-and-complex-drop-accdb:
             // leave page 1 untouched live and free all owned pages in page 1 at Close.
-            if (allocator.Free(p.Overlay, freed, out string? freeFailure) is null)
+            if (!allocator.CanFree(p.Overlay, freed, out string? freeFailure))
             {
                 return NotWritten(freeFailure);
             }

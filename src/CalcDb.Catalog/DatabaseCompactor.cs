@@ -2937,13 +2937,9 @@ public static class DatabaseCompactor
                 uint maxP = set.Max();
                 uint baseP = minP & ~7u;
                 int spanBytes = (int)((maxP - baseP) / 8) + 1;
-                if (spanBytes <= 64)
+                if (spanBytes <= MapDeclaration.DefaultInlineBitmapBytes)
                 {
-                    decl = MapDeclaration.EncodeInline(baseP, set, d, bitmapBytes: 64);
-                }
-                else if (spanBytes <= 256)
-                {
-                    decl = MapDeclaration.EncodeInline(baseP, set, d, bitmapBytes: spanBytes);
+                    decl = MapDeclaration.EncodeInline(baseP, set, d, bitmapBytes: MapDeclaration.DefaultInlineBitmapBytes);
                 }
                 else
                 {
@@ -2960,51 +2956,102 @@ public static class DatabaseCompactor
 
     private static byte[] EncodeType1ReferenceMap(uint[] setPages, List<byte[]> allPages, FormatDescriptor d)
     {
-        // Type-1 bitmap pages: each page (kind 0x05, subtype 0x01) holds 4092 bitmap bytes = 32,736 page bits.
-        int bitsPerPage = (d.PageSize - 4) * 8;
-        uint maxPage = setPages.Max();
-        int bitmapPageCount = (int)(maxPage / (uint)bitsPerPage) + 1;
-        uint[] bmpPages = new uint[bitmapPageCount];
-        for (int b = 0; b < bitmapPageCount; b++)
-        {
-            uint bp = AllocatePage(allPages, d);
-            allPages[(int)bp][0] = 0x05;
-            allPages[(int)bp][1] = 0x01;
-            bmpPages[b] = bp;
-        }
+        // Type-1 bitmap pages (BUG-CRB-085): each page (kind 0x05, subtype 0x01) holds 4092 bitmap bytes = 32,736
+        // page bits (1 = owned). Declaration is 1 + Math.Max(17, maxBlock + 1) * 4 bytes (minimum 69 bytes matching
+        // ACE's 69-byte inline slot width; see PageAllocator.TryPromoteInlineToReference and RowWriter).
+        MapRules m = d.Map;
+        int bitsPerPage = (d.PageSize - m.BitmapPageBodyOffset) * 8;
+        var byBlock = new SortedDictionary<int, byte[]>();
+        int maxBlock = 0;
         foreach (uint p in setPages)
         {
             int bIdx = (int)(p / (uint)bitsPerPage);
+            if (bIdx > maxBlock)
+            {
+                maxBlock = bIdx;
+            }
+            if (!byBlock.TryGetValue(bIdx, out byte[]? bmp))
+            {
+                bmp = new byte[d.PageSize];
+                bmp[0] = 0x05;
+                bmp[1] = 0x01;
+                byBlock[bIdx] = bmp;
+            }
             int bit = (int)(p % (uint)bitsPerPage);
-            allPages[(int)bmpPages[bIdx]][4 + (bit / 8)] |= (byte)(1 << (bit % 8));
+            bmp[m.BitmapPageBodyOffset + (bit / 8)] |= (byte)(1 << (bit % 8));
         }
-        byte[] decl = new byte[1 + (bitmapPageCount * 4)];
-        decl[0] = 0x01;
-        for (int b = 0; b < bitmapPageCount; b++)
+        int pointerCount = Math.Max(17, maxBlock + 1);
+        byte[] decl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
+        m.Type.Write(decl, 1);
+        foreach ((int bIdx, byte[] bmp) in byBlock)
         {
-            BinaryPrimitives.WriteUInt32LittleEndian(decl.AsSpan(1 + (b * 4)), bmpPages[b]);
+            uint bp = AllocatePage(allPages, d);
+            bmp.CopyTo(allPages[(int)bp], 0);
+            BinaryPrimitives.WriteUInt32LittleEndian(
+                decl.AsSpan(m.ReferencePointersOffset + (bIdx * m.ReferencePointerBytes), 4),
+                bp);
         }
         return decl;
     }
 
     private static CompactResult? WriteGlobalUsageMapPage(List<byte[]> pages, FormatDescriptor d)
     {
-        // Page 1: owner 1, slot 0 = free pages past end (always base 0 so low freed pages remain addressable via
-        // MapPages.TryInlineBit, matching ACE r-par-1-fold & r-q2-cat-txn-lock-idx-accdb), slot 1 = empty.
+        // Page 1: owner 1, slot 0 = global free map (1 = free, 0 = allocated; base 0 so low freed pages remain
+        // addressable via MapPages.TryInlineBit, matching ACE r-par-1-fold & r-q2-cat-txn-lock-idx-accdb), slot 1 = empty.
+        // BUG-CRB-085: keep inline 0x00 fixed at 64 bitmap bytes (512 bits) only when totalPages < 512 so slot 0
+        // always retains >= 1 trailing free bit; promote totalPages >= 512 to ACE's 69-byte (1 + Math.Max(17, n) * 4)
+        // Type-1 (0x01) reference declaration backed by 0x05 0x01 bitmap pages.
         DataPages.Initialize(pages[1], owner: 1, d);
+        MapRules m = d.Map;
         uint totalPages = (uint)pages.Count;
-        int bitmapBytes = totalPages <= 512
-            ? MapDeclaration.DefaultInlineBitmapBytes
-            : (int)((((totalPages + 63u) / 64u) * 8u));
-        uint bitLimit = (uint)(bitmapBytes * 8);
-        byte[] slot0 = MapDeclaration.EncodeInlineRange(0, totalPages, bitLimit, d, bitmapBytes);
+        byte[] slot0;
+        if (totalPages < (uint)(MapDeclaration.DefaultInlineBitmapBytes * 8))
+        {
+            uint bitLimit = (uint)(MapDeclaration.DefaultInlineBitmapBytes * 8);
+            slot0 = MapDeclaration.EncodeInlineRange(0, totalPages, bitLimit, d, MapDeclaration.DefaultInlineBitmapBytes);
+        }
+        else
+        {
+            int bitsPerPage = (d.PageSize - m.BitmapPageBodyOffset) * 8;
+            int bitmapPageCount = (int)(totalPages / (uint)bitsPerPage) + 1;
+            while ((ulong)(totalPages + (uint)bitmapPageCount) >= (ulong)bitmapPageCount * (ulong)bitsPerPage)
+            {
+                bitmapPageCount++;
+            }
+            uint[] bmpPages = new uint[bitmapPageCount];
+            for (int b = 0; b < bitmapPageCount; b++)
+            {
+                uint bp = AllocatePage(pages, d);
+                byte[] bmp = pages[(int)bp];
+                bmp[0] = 0x05;
+                bmp[1] = 0x01;
+                bmp.AsSpan(m.BitmapPageBodyOffset).Fill(0xFF);
+                bmpPages[b] = bp;
+            }
+            uint finalTotalPages = (uint)pages.Count;
+            for (uint p = 0; p < finalTotalPages; p++)
+            {
+                int bIdx = (int)(p / (uint)bitsPerPage);
+                int bit = (int)(p % (uint)bitsPerPage);
+                pages[(int)bmpPages[bIdx]][m.BitmapPageBodyOffset + (bit / 8)] &= (byte)~(1 << (bit % 8));
+            }
+            int pointerCount = Math.Max(17, bitmapPageCount);
+            slot0 = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
+            m.Type.Write(slot0, 1);
+            for (int b = 0; b < bitmapPageCount; b++)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    slot0.AsSpan(m.ReferencePointersOffset + (b * m.ReferencePointerBytes), 4),
+                    bmpPages[b]);
+            }
+        }
         byte[] slot1 = MapDeclaration.EncodeInline(0, [], d);
         if (!DataPages.TryAppendRow(pages[1], slot0, d, out _, out string? fail)
             || !DataPages.TryAppendRow(pages[1], slot1, d, out _, out fail))
         {
             return CompactResult.Fail(
                 CompactFailureKind.NotModelled,
-                $"Page 1 global usage map for {totalPages} pages exceeds inline map capacity: {fail}",
+                $"Page 1 global usage map for {pages.Count} pages exceeds map page capacity: {fail}",
                 "NotModelled.CompactUsageMap");
         }
         return null;

@@ -140,7 +140,7 @@ public sealed partial class PageCache
             // or a publication's preservation.
             Dictionary<ImageId, int> expected = [];
             void Expect(ImageId image) => expected[image] = expected.GetValueOrDefault(image) + 1;
-            foreach (PrivateOverlay overlay in _overlays)
+            void AuditOverlay(PrivateOverlay overlay)
             {
                 Dictionary<int, HashSet<ulong>> expectedScopePages = [];
                 foreach ((ulong pageNumber, OverlayPage page) in overlay.Pages)
@@ -190,6 +190,14 @@ public sealed partial class PageCache
                         violations.Add($"Overlay scope {scope} tracked {recorded.Count} pages but {expectedCount} pages hold a scope-before for it.");
                     }
                 }
+            }
+            foreach (PrivateOverlay overlay in _overlays)
+            {
+                AuditOverlay(overlay);
+            }
+            foreach (PrivateOverlay overlay in _transientOverlays)
+            {
+                AuditOverlay(overlay);
             }
             foreach (ulong pageNumber in _historyPages)
             {

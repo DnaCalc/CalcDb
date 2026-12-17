@@ -25,6 +25,7 @@ internal sealed class AuditedTable
     public bool HasOwnershipConflict { get; set; }
     public bool IsSuppressed { get; set; }
     public List<int> DamagedIndexPhysicalNumbers { get; } = [];
+    public Dictionary<int, (List<uint> Pages, uint FailingPage, string? Failure)> DamagedIndexDetails { get; } = [];
     public List<int> UnsupportedOrCorruptIndexPhysicalNumbers { get; } = [];
     public List<uint> ClaimedPages { get; } = [];
 }
@@ -144,7 +145,7 @@ public static class DamageClassifier
             return UnrecoverableReport(null, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
-        if (profile.Format is not (FileFormat.Ace2007 or FileFormat.Jet4))
+        if (profile.Format != FileFormat.Jet4 && !profile.IsAce)
         {
             entries.Add(new SalvageEntry(
                 StartOffset: 0,
@@ -156,7 +157,7 @@ public static class DamageClassifier
                 OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                 RecoveryAction: "RefuseUnsupportedFormatProfile",
                 DestinationAssociation: null,
-                DefectEvidence: $"Format profile {profile.Format} is outside the plaintext ACCDB (Ace2007) / Jet 4 (Jet4) salvage boundary."));
+                DefectEvidence: $"Format profile {profile.Format} is outside the plaintext ACCDB / Jet 4 audit boundary."));
             return UnrecoverableReport(profile.Format, bytes.Length, sha256, pageCount, isEncrypted: false, entries, suppressedObjectCount);
         }
 
@@ -269,7 +270,7 @@ public static class DamageClassifier
         }
 
         // Record ownership of MSysObjects and audit its rows (handling per-row/LVAL damage conservatively).
-        bool srcIsAccdb = profile.Format == FileFormat.Ace2007;
+        bool srcIsAccdb = profile.IsAce;
         var srcObjects = new List<DatabaseCompactor.SourceObjectRow>();
         var suppressedObjectIds = new HashSet<int>();
         var suppressedTableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -578,15 +579,26 @@ public static class DamageClassifier
                     logicalNames = $"phys#{physNum}";
                 }
 
-                uint[] ixPages = at.ClaimedPages.Count > 0 && phys.RootPage > 0 && phys.RootPage < pageCount
-                    ? [phys.RootPage]
-                    : [(uint)at.ObjectRow.Id];
+                at.DamagedIndexDetails.TryGetValue(physNum, out (List<uint> Pages, uint FailingPage, string? Failure) ixDetail);
+                uint[] ixPages = ixDetail.Pages is { Count: > 0 }
+                    ? [.. ixDetail.Pages.Where(p => p > 0 && p < pageCount).Distinct().Order()]
+                    : [];
+                if (ixPages.Length == 0)
+                {
+                    ixPages = phys.RootPage > 0 && phys.RootPage < pageCount
+                        ? [phys.RootPage]
+                        : [(uint)at.ObjectRow.Id];
+                }
+                uint errPage = ixDetail.FailingPage > 0 && ixDetail.FailingPage < pageCount
+                    ? ixDetail.FailingPage
+                    : ixPages[0];
+                string failSuffix = string.IsNullOrEmpty(ixDetail.Failure) ? string.Empty : $" ({ixDetail.Failure})";
 
                 if (at.AllRowsVerifiedComplete && !at.HasDataDamage && policy.AllowIndexRebuildOnVerifiedRows)
                 {
                     rebuiltIndexCount++;
                     entries.Add(new SalvageEntry(
-                        StartOffset: (long)ixPages[0] * d.PageSize,
+                        StartOffset: (long)errPage * d.PageSize,
                         Length: d.PageSize,
                         PageNumbers: ixPages,
                         NativeObjectId: at.ObjectRow.Id,
@@ -595,7 +607,7 @@ public static class DamageClassifier
                         OutcomeKind: SalvageOutcomeKind.VerifiedRetained,
                         RecoveryAction: "RebuildIndexFromVerifiedRows",
                         DestinationAssociation: $"table:{at.ObjectRow.Name};index:{logicalNames}",
-                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' was damaged while all {at.VerifiedRows.Count} table rows verified complete."));
+                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' was damaged{failSuffix} while all {at.VerifiedRows.Count} table rows verified complete."));
                 }
                 else
                 {
@@ -606,7 +618,7 @@ public static class DamageClassifier
                         at.UnsupportedOrCorruptIndexPhysicalNumbers.Add(physNum);
                     }
                     entries.Add(new SalvageEntry(
-                        StartOffset: (long)ixPages[0] * d.PageSize,
+                        StartOffset: (long)errPage * d.PageSize,
                         Length: d.PageSize,
                         PageNumbers: ixPages,
                         NativeObjectId: at.ObjectRow.Id,
@@ -615,7 +627,7 @@ public static class DamageClassifier
                         OutcomeKind: SalvageOutcomeKind.Uncertain,
                         RecoveryAction: "SuppressDamagedIndexWithoutCompleteRowClaim",
                         DestinationAssociation: null,
-                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' is damaged and table rows are not independently verified complete; index not rebuilt as complete."));
+                        DefectEvidence: $"Physical index {physNum} ({logicalNames}) on table '{at.ObjectRow.Name}' is damaged{failSuffix} and table rows are not independently verified complete; index not rebuilt as complete."));
                 }
             }
         }
@@ -1355,14 +1367,16 @@ public static class DamageClassifier
         {
             bool ixOk = AuditPhysicalIndex(
                 image, pageCount, table, phys, verifiedRows, allRowsVerified,
-                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+                sortOrder, policy, d, out List<uint> ixPages, out uint ixFailPage, out string? ixFail);
             foreach (uint p in ixPages)
             {
                 addClaim(p, (int)table.FirstPage, "MSysObjects", "Index", phys.Number);
             }
             if (!ixOk)
             {
-                uint errPage = phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : table.FirstPage;
+                uint errPage = ixFailPage > 0 && ixFailPage < pageCount
+                    ? ixFailPage
+                    : (phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : table.FirstPage);
                 if (allRowsVerified && policy.AllowIndexRebuildOnVerifiedRows)
                 {
                     rebuiltIndexCount++;
@@ -1433,14 +1447,16 @@ public static class DamageClassifier
         {
             bool ixOk = AuditPhysicalIndex(
                 image, pageCount, table, phys, rowsOut, allRowsOk && !anyRowFailed,
-                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+                sortOrder, policy, d, out List<uint> ixPages, out uint ixFailPage, out string? ixFail);
             foreach (uint p in ixPages)
             {
                 addClaim(p, objectId, tableName, "Index", phys.Number);
             }
             if (!ixOk)
             {
-                uint errPage = phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : (uint)objectId;
+                uint errPage = ixFailPage > 0 && ixFailPage < pageCount
+                    ? ixFailPage
+                    : (phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : (uint)objectId);
                 if (allRowsOk && !anyRowFailed && policy.AllowIndexRebuildOnVerifiedRows)
                 {
                     rebuiltIndexCount++;
@@ -1545,14 +1561,16 @@ public static class DamageClassifier
         {
             bool ixOk = AuditPhysicalIndex(
                 image, pageCount, table, phys, rawRows, allRowsOk && !anyRowFailed,
-                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+                sortOrder, policy, d, out List<uint> ixPages, out uint ixFailPage, out string? ixFail);
             foreach (uint p in ixPages)
             {
                 addClaim(p, 4, "MSysQueries", "Index", phys.Number);
             }
             if (!ixOk)
             {
-                uint errPage = phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : 4u;
+                uint errPage = ixFailPage > 0 && ixFailPage < pageCount
+                    ? ixFailPage
+                    : (phys.RootPage > 0 && phys.RootPage < pageCount ? phys.RootPage : 4u);
                 if (allRowsOk && !anyRowFailed && policy.AllowIndexRebuildOnVerifiedRows)
                 {
                     rebuiltIndexCount++;
@@ -1728,7 +1746,7 @@ public static class DamageClassifier
         {
             bool ixOk = AuditPhysicalIndex(
                 image, pageCount, tdef, phys, result.VerifiedRows, result.AllRowsVerifiedComplete,
-                sortOrder, policy, d, out List<uint> ixPages, out string? ixFail);
+                sortOrder, policy, d, out List<uint> ixPages, out uint ixFailPage, out string? ixFail);
             foreach (uint p in ixPages)
             {
                 addClaim(p, obj.Id, obj.Name, "Index", phys.Number);
@@ -1737,6 +1755,7 @@ public static class DamageClassifier
             if (!ixOk)
             {
                 result.DamagedIndexPhysicalNumbers.Add(phys.Number);
+                result.DamagedIndexDetails[phys.Number] = (ixPages, ixFailPage, ixFail);
             }
         }
 
@@ -2536,9 +2555,11 @@ public static class DamageClassifier
         RepairPolicy policy,
         FormatDescriptor d,
         out List<uint> visitedPages,
+        out uint failingPage,
         out string? failure)
     {
         visitedPages = [];
+        failingPage = 0;
         failure = null;
 
         if (phys.RootPage == 0 || phys.RootPage >= pageCount)
@@ -2555,7 +2576,7 @@ public static class DamageClassifier
         if (!TraverseIndexSubtree(
             bytes, pageCount, table, phys.RootPage, depth: 0, expectedLevel: null,
             policy, d, visited, visitedPages, leavesInOrder, leafEntries,
-            out _, out _, out failure))
+            out _, out _, out failingPage, out failure))
         {
             return false;
         }
@@ -2570,6 +2591,7 @@ public static class DamageClassifier
             uint expectedNext = i == leavesInOrder.Count - 1 ? 0u : leavesInOrder[i + 1].Page;
             if (leaf.PreviousPeer != expectedPrev || leaf.NextPeer != expectedNext)
             {
+                failingPage = leafPage;
                 failure = $"index leaf {leafPage} peer links (prev={leaf.PreviousPeer}, next={leaf.NextPeer}) disagree with left-to-right tree order (expected prev={expectedPrev}, next={expectedNext})";
                 return false;
             }
@@ -2577,6 +2599,7 @@ public static class DamageClassifier
             {
                 if (prevNonEmptyLast is not null && IndexKeys.Compare(prevNonEmptyLast, leafFullEntries[0]) >= 0)
                 {
+                    failingPage = leafPage;
                     failure = $"index leaf {leafPage} first entry does not strictly follow last entry of previous non-empty leaf {prevNonEmptyPage}";
                     return false;
                 }
@@ -2626,6 +2649,7 @@ public static class DamageClassifier
 
             if (leafEntries.Count != expectedRows.Count)
             {
+                failingPage = phys.RootPage;
                 failure = $"index leaf entry count {leafEntries.Count} disagrees with verified row count {expectedRows.Count}";
                 return false;
             }
@@ -2635,11 +2659,13 @@ public static class DamageClassifier
             {
                 if (!expectedRows.Contains(rid) || !seenRows.Add(rid))
                 {
+                    failingPage = phys.RootPage;
                     failure = $"index leaf references unexpected or duplicate row {rid}";
                     return false;
                 }
                 if (allKeysEncoded && expectedKeysByRow.TryGetValue(rid, out byte[]? expectedKey) && !key.AsSpan().SequenceEqual(expectedKey))
                 {
+                    failingPage = phys.RootPage;
                     failure = $"index leaf key for row {rid} disagrees with encoded column value";
                     return false;
                 }
@@ -2664,10 +2690,12 @@ public static class DamageClassifier
         List<(byte[] Key, RowId Row)> leafEntries,
         out byte[]? minEntry,
         out byte[]? maxEntry,
+        out uint failingPage,
         out string? failure)
     {
         minEntry = null;
         maxEntry = null;
+        failingPage = pg < pageCount ? pg : 0u;
         failure = null;
 
         if (depth >= policy.MaxBTreeDepth)
@@ -2817,8 +2845,9 @@ public static class DamageClassifier
             if (!TraverseIndexSubtree(
                 bytes, pageCount, table, child, depth + 1, childLevel,
                 policy, d, visited, visitedPages, leavesInOrder, leafEntries,
-                out byte[]? cMin, out byte[]? cMax, out failure))
+                out byte[]? cMin, out byte[]? cMax, out uint childFailPage, out failure))
             {
+                failingPage = childFailPage != 0 ? childFailPage : pg;
                 return false;
             }
             minEntry ??= cMin;
@@ -2828,6 +2857,7 @@ public static class DamageClassifier
                 ReadOnlySpan<byte> prevFence = pageEntries[i - 1].AsSpan(0, pageEntries[i - 1].Length - 4);
                 if (IndexKeys.Compare(cMin, prevFence) <= 0)
                 {
+                    failingPage = pg;
                     failure = $"index interior {pg} child {child} min entry is not strictly above previous fence [{i - 1}]";
                     return false;
                 }
@@ -2835,6 +2865,7 @@ public static class DamageClassifier
             ReadOnlySpan<byte> fence = pageEntries[i].AsSpan(0, pageEntries[i].Length - 4);
             if (cMax is not null && IndexKeys.Compare(cMax, fence) > 0)
             {
+                failingPage = pg;
                 failure = $"index interior {pg} child {child} max entry exceeds fence [{i}]";
                 return false;
             }
@@ -2847,8 +2878,9 @@ public static class DamageClassifier
         if (!TraverseIndexSubtree(
             bytes, pageCount, table, decoded.TailChild, depth + 1, childLevel,
             policy, d, visited, visitedPages, leavesInOrder, leafEntries,
-            out byte[]? tailMin, out byte[]? tailMax, out failure))
+            out byte[]? tailMin, out byte[]? tailMax, out uint tailFailPage, out failure))
         {
+            failingPage = tailFailPage != 0 ? tailFailPage : pg;
             return false;
         }
         if (pageEntries.Length > 0 && tailMin is not null)
@@ -2856,6 +2888,7 @@ public static class DamageClassifier
             ReadOnlySpan<byte> lastFence = pageEntries[^1].AsSpan(0, pageEntries[^1].Length - 4);
             if (IndexKeys.Compare(tailMin, lastFence) <= 0)
             {
+                failingPage = pg;
                 failure = $"index interior {pg} tail child {decoded.TailChild} min entry is not strictly above last fence";
                 return false;
             }

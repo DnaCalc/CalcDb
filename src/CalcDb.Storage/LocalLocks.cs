@@ -222,6 +222,10 @@ public sealed class LocalLockManager
     /// <summary>Move every count of <paramref name="from"/> to <paramref name="to"/>, keeping each page held throughout.</summary>
     public void Convert(LockerId locker, LockLifetime from, LockLifetime to)
     {
+        if (from == to)
+        {
+            return;
+        }
         lock (_latch)
         {
             foreach (PageGrant grant in _grants.Values)

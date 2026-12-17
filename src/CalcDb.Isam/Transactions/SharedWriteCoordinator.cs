@@ -294,15 +294,38 @@ public static class SharedWriteCoordinator
 {
     private static ulong s_nextNativeRequestId;
 
+    private static IPageCodec ResolveCodec(SharedWritePreparationRequest request, ulong pageNumber) =>
+        request.PageCodec is { } reqCodec && reqCodec.Transforms(pageNumber)
+            ? reqCodec
+            : request.Cache.Codec;
+
+    private static ulong ResolveKnownExtentPages(SharedWritePreparationRequest request)
+    {
+        ulong extent = request.Cache.KnownExtentPages;
+        if (request.Cache.TryGetSourceExtentPages(out ulong sourceExtent) && sourceExtent > extent)
+        {
+            extent = sourceExtent;
+        }
+        if (request.ExternalReadCertificate is { } cert && request.Format.PageSize > 0)
+        {
+            ulong certExtent = cert.AdmittedReadBoundary.FileExtentBytes / (ulong)request.Format.PageSize;
+            if (certExtent > extent)
+            {
+                extent = certExtent;
+            }
+        }
+        return extent;
+    }
+
     /// <summary>
-    /// Lazy decoding overlay used by <see cref="IndexNavigator"/> during encrypted Step 8 traversal so interior/leaf
-    /// index pages loaded from <see cref="PageCache"/> are decoded through <see cref="IPageCodec"/> without adding
-    /// unmodified interior pages to <c>workingPages</c> (H3, II-14 §37).
+    /// Lazy decoding overlay used by <see cref="IndexNavigator"/> during encrypted/masked Step 8 traversal so
+    /// interior/leaf index pages loaded from <see cref="PageCache"/> are decoded through <see cref="IPageCodec"/>
+    /// without adding unmodified interior pages to <c>workingPages</c> (H3, II-14 §37, BUG-CRB-080).
     /// </summary>
     private sealed class DecodingWorkingPagesView(
         PageCache cache,
         Dictionary<ulong, byte[]> workingPages,
-        IPageCodec codec,
+        IPageCodec? requestCodec,
         CoordinationMeasurementTracker? tracker) : IReadOnlyDictionary<ulong, byte[]>
     {
         private readonly Dictionary<ulong, byte[]> _decodedReadOnly = [];
@@ -335,6 +358,9 @@ public static class SharedWriteCoordinator
                 value = cached;
                 return true;
             }
+            IPageCodec codec = requestCodec is not null && requestCodec.Transforms(key)
+                ? requestCodec
+                : cache.Codec;
             if (!codec.Transforms(key))
             {
                 value = null!;
@@ -704,9 +730,10 @@ public static class SharedWriteCoordinator
                         uint resolvedLeafPage = idxDelta.TargetLeafPage;
                         if (idxDelta.TraverseFromRoot || resolvedLeafPage == 0)
                         {
-                            IReadOnlyDictionary<ulong, byte[]> navPages = request.PageCodec is { } navCodec
-                                ? new DecodingWorkingPagesView(request.Cache, workingPages, navCodec, request.MeasurementTracker)
-                                : workingPages;
+                            IReadOnlyDictionary<ulong, byte[]> navPages =
+                                request.PageCodec is not null || request.Cache.Codec is not IdentityPageCodec
+                                    ? new DecodingWorkingPagesView(request.Cache, workingPages, request.PageCodec, request.MeasurementTracker)
+                                    : workingPages;
                             var workingSource = new PageSource(request.Cache, navPages);
                             var nav = new IndexNavigator(workingSource, request.Format, idxDelta.PhysicalIndex, idxDelta.TableDefPage);
                             IndexPosition? found = nav.LowerBound(KeyBound.Low(idxDelta.NewKeyBytes));
@@ -757,7 +784,8 @@ public static class SharedWriteCoordinator
                             using (leafPin.Pin)
                             {
                                 request.MeasurementTracker?.RecordImagePin();
-                                if (request.PageCodec is { } leafCodec && leafCodec.Transforms(resolvedLeafPage))
+                                IPageCodec leafCodec = ResolveCodec(request, resolvedLeafPage);
+                                if (leafCodec.Transforms(resolvedLeafPage))
                                 {
                                     leafBytes = new byte[leafPin.Pin.Bytes.Length];
                                     leafCodec.Decode(resolvedLeafPage, leafPin.Pin.Bytes, leafBytes);
@@ -839,15 +867,16 @@ public static class SharedWriteCoordinator
 
                 List<PreparedRevision> revisions = [];
                 int revId = 0;
-                ulong maxPagePlusOne = request.Cache.KnownExtentPages;
-                IPageCodec? codec = request.PageCodec;
+                ulong preExtentPages = ResolveKnownExtentPages(request);
+                ulong maxPagePlusOne = preExtentPages;
                 foreach (KeyValuePair<ulong, byte[]> kvp in workingPages.OrderBy(k => k.Key))
                 {
                     PageRole role = request.PageRoles is not null && request.PageRoles.TryGetValue(kvp.Key, out PageRole r)
                         ? r
                         : PageRole.Unclassified;
                     byte[] storedBytes;
-                    if (codec is not null && codec.Transforms(kvp.Key))
+                    IPageCodec codec = ResolveCodec(request, kvp.Key);
+                    if (codec.Transforms(kvp.Key))
                     {
                         storedBytes = new byte[kvp.Value.Length];
                         codec.Encode(kvp.Key, kvp.Value, storedBytes);
@@ -862,6 +891,10 @@ public static class SharedWriteCoordinator
                         storedBytes = kvp.Value;
                     }
                     revisions.Add(new PreparedRevision(revId++, kvp.Key, storedBytes) { Role = role });
+                    if (!newOverlayPages.Contains(kvp.Key) && kvp.Key + 1UL > preExtentPages)
+                    {
+                        preExtentPages = kvp.Key + 1UL;
+                    }
                     if (kvp.Key + 1UL > maxPagePlusOne)
                     {
                         maxPagePlusOne = kvp.Key + 1UL;
@@ -895,10 +928,13 @@ public static class SharedWriteCoordinator
                     tracker.RecordSynchronizationCrossing();
                 }
 
+                // BUG-CRB-080 (II-03 §6.1): pass pre-growth committed extent so newly allocated pages (p >= preExtentPages)
+                // compile as PageOrigin.Append with EffectKind.ResizeExtent and NewTargetsFirst ordering.
+                ulong preExtentBytes = checked(preExtentPages * (ulong)request.Format.PageSize);
                 ulong fileExtentBytes = checked(maxPagePlusOne * (ulong)request.Format.PageSize);
                 var unit = new PreparedUnit(request.Format.PageSize, revisions);
                 ProgramPolicy policy = request.ProgramPolicy ?? PublicationPolicy.Ordinary;
-                ProgramCompilation compilation = NativeProgram.Compile(unit, policy, request.Cache.FileIncarnation, fileExtentBytes);
+                ProgramCompilation compilation = NativeProgram.Compile(unit, policy, request.Cache.FileIncarnation, preExtentBytes);
                 if (!compilation.Succeeded || compilation.Program is null)
                 {
                     request.PublicationGate.Release(gateLease);
@@ -1130,7 +1166,7 @@ public static class SharedWriteCoordinator
     {
         var loaded = new Dictionary<ulong, byte[]>();
         pages = loaded;
-        ulong knownExtent = request.Cache.KnownExtentPages;
+        ulong knownExtent = ResolveKnownExtentPages(request);
 
         bool TryLoadPage(ulong pageNumber, out string? loadError)
         {
@@ -1148,7 +1184,8 @@ public static class SharedWriteCoordinator
             using (pin.Pin)
             {
                 request.MeasurementTracker?.RecordImagePin();
-                if (request.PageCodec is { } codec && codec.Transforms(pageNumber))
+                IPageCodec codec = ResolveCodec(request, pageNumber);
+                if (codec.Transforms(pageNumber))
                 {
                     byte[] decoded = new byte[pin.Pin.Bytes.Length];
                     codec.Decode(pageNumber, pin.Pin.Bytes, decoded);
