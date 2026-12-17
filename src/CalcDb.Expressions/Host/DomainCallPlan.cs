@@ -312,6 +312,8 @@ public sealed class DomainCallPlan : IDisposable
             normalizedDomain,
             use,
             hostContext,
+            catalogSource,
+            importedQueries,
             out DomainFragmentProgram? projProgram,
             out failure,
             out admissionCause))
@@ -337,6 +339,8 @@ public sealed class DomainCallPlan : IDisposable
                 normalizedDomain,
                 use,
                 hostContext,
+                catalogSource,
+                importedQueries,
                 out critProgram,
                 out failure,
                 out admissionCause))
@@ -437,6 +441,8 @@ public sealed class DomainCallPlan : IDisposable
         string domainName,
         ExpressionUse use,
         ExpressionHostContext? hostContext,
+        IDomainCatalogSource? catalogSource,
+        List<string>? importedQueries,
         out DomainFragmentProgram? fragment,
         out ExpressionFailure? failure,
         out SandboxAdmissionCause admissionCause)
@@ -490,7 +496,10 @@ public sealed class DomainCallPlan : IDisposable
             referencedFunctions,
             resolvedHostFunctions,
             hostNamespaces,
-            dependencies);
+            dependencies,
+            evalDepth: 0,
+            catalogSource: catalogSource,
+            importedQueries: importedQueries);
 
         fragment = new DomainFragmentProgram(
             isProjection,
@@ -516,7 +525,9 @@ public sealed class DomainCallPlan : IDisposable
         List<FunctionDescriptor> resolvedHostFunctions,
         List<string> hostNamespaces,
         List<PortabilityDependency> dependencies,
-        int evalDepth = 0)
+        int evalDepth = 0,
+        IDomainCatalogSource? catalogSource = null,
+        List<string>? importedQueries = null)
     {
         if (node is null)
         {
@@ -577,11 +588,30 @@ public sealed class DomainCallPlan : IDisposable
                                 resolvedHostFunctions,
                                 hostNamespaces,
                                 dependencies,
-                                evalDepth + 1);
+                                evalDepth + 1,
+                                catalogSource,
+                                importedQueries);
                         }
                     }
                 }
             }
+            else if (FunctionInventory.Resolve(fnName) is { Availability: FunctionAvailability.Domain })
+            {
+                InspectNestedDomainCall(
+                    node,
+                    fnName,
+                    domainName,
+                    use,
+                    hostContext,
+                    referencedFunctions,
+                    resolvedHostFunctions,
+                    hostNamespaces,
+                    dependencies,
+                    evalDepth,
+                    catalogSource,
+                    importedQueries);
+            }
+
             bool resolvedInHost = false;
             if (hostContext?.Registry is { } reg)
             {
@@ -618,24 +648,211 @@ public sealed class DomainCallPlan : IDisposable
                     PortabilityOrigin.DomainCall($"{domainName}:{fnName}", node.Offset)));
             }
         }
-        else if (node.Kind == SyntaxKind.Name
-            && !string.IsNullOrWhiteSpace(node.Text)
-            && TryGetHostNamespaceCapability(node.Text, out string namespaceCapability))
+        else if (node.Kind == SyntaxKind.Name && !string.IsNullOrWhiteSpace(node.Text))
         {
-            hostNamespaces.Add(node.Text);
-            dependencies.Add(PortabilityDependency.AccessHost(
-                "Access.Host",
-                HostCapabilityIds.AccessHost(namespaceCapability),
-                PortabilityOrigin.DomainCall($"{domainName}:{node.Text}", node.Offset),
-                $"Host namespace '{node.Text}'"));
+            if (TryGetHostNamespaceCapability(node.Text, out string namespaceCapability))
+            {
+                hostNamespaces.Add(node.Text);
+                dependencies.Add(PortabilityDependency.AccessHost(
+                    "Access.Host",
+                    HostCapabilityIds.AccessHost(namespaceCapability),
+                    PortabilityOrigin.DomainCall($"{domainName}:{node.Text}", node.Offset),
+                    $"Host namespace '{node.Text}'"));
+            }
+
+            // Match BoundExpression's zero-arg host PropertyGet resolution so host property references inside
+            // domain fragments are tracked as host dependencies instead of misclassified Portable.
+            if (hostContext?.Registry is { } propReg)
+            {
+                HostResolutionResult propRes = propReg.Resolve(node.Text, use, hostContext.Route, out HostInvokerLease? propLease, HostMemberKind.PropertyGet);
+                using (propLease)
+                {
+                    if (propRes.Status == HostResolutionStatus.Resolved && propRes.Descriptor is { } propDesc)
+                    {
+                        referencedFunctions.Add(node.Text);
+                        resolvedHostFunctions.Add(propDesc);
+                        if (propDesc.PortabilityRequirement.MakesNonPortable)
+                        {
+                            dependencies.Add(propDesc.PortabilityRequirement with
+                            {
+                                Origin = PortabilityOrigin.DomainCall($"{domainName}:{node.Text}", node.Offset),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
-        InspectNode(node.Left, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth);
-        InspectNode(node.Right, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth);
+        InspectNode(node.Left, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth, catalogSource, importedQueries);
+        InspectNode(node.Right, domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth, catalogSource, importedQueries);
         for (int i = 0; i < node.Items.Count; i++)
         {
-            InspectNode(node.Items[i], domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth);
+            InspectNode(node.Items[i], domainName, use, hostContext, referencedFunctions, resolvedHostFunctions, hostNamespaces, dependencies, evalDepth, catalogSource, importedQueries);
         }
+    }
+
+    private static void InspectNestedDomainCall(
+        SyntaxNode node,
+        string fnName,
+        string outerDomainName,
+        ExpressionUse use,
+        ExpressionHostContext? hostContext,
+        List<string> referencedFunctions,
+        List<FunctionDescriptor> resolvedHostFunctions,
+        List<string> hostNamespaces,
+        List<PortabilityDependency> dependencies,
+        int evalDepth,
+        IDomainCatalogSource? catalogSource,
+        List<string>? importedQueries)
+    {
+        if (node.Items.Count < 2)
+        {
+            return;
+        }
+
+        string nestedDomainLabel = fnName;
+        SyntaxNode domainArg = node.Items[1];
+        if (domainArg is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { Length: > 0 } rawNestedDomain }
+            && !string.IsNullOrWhiteSpace(rawNestedDomain))
+        {
+            nestedDomainLabel = NormalizeDomainName(rawNestedDomain);
+            if (catalogSource is not null)
+            {
+                DomainCatalogResolution resolved = catalogSource.ResolveDomain(nestedDomainLabel);
+                if (resolved.Exists)
+                {
+                    if (resolved.SourceKind == DomainSourceKind.SavedQuery)
+                    {
+                        if (importedQueries is not null
+                            && !importedQueries.Contains(resolved.NormalizedName, StringComparer.OrdinalIgnoreCase))
+                        {
+                            importedQueries.Add(resolved.NormalizedName);
+                        }
+                        if (resolved.NestedQueryPortability is { } nestedPort)
+                        {
+                            PortabilityRequirements propagated = nestedPort.WithParentProvenance(
+                                PortabilityOrigin.SavedQuery(resolved.NormalizedName));
+                            foreach (PortabilityDependency dep in propagated.Dependencies)
+                            {
+                                dependencies.Add(dep);
+                            }
+                        }
+                    }
+                    if (importedQueries is not null && resolved.ImportedQueryDependencies is not null)
+                    {
+                        foreach (string q in resolved.ImportedQueryDependencies)
+                        {
+                            if (!importedQueries.Contains(q, StringComparer.OrdinalIgnoreCase))
+                            {
+                                importedQueries.Add(q);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            dependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                PortabilityOrigin.DomainCall($"{outerDomainName}:{fnName}", node.Offset),
+                $"Dynamic domain target in nested {fnName} inside domain '{outerDomainName}'"));
+        }
+
+        InspectNestedDomainFragmentArg(
+            node.Items[0],
+            isProjection: true,
+            fnName,
+            outerDomainName,
+            nestedDomainLabel,
+            use,
+            hostContext,
+            referencedFunctions,
+            resolvedHostFunctions,
+            hostNamespaces,
+            dependencies,
+            evalDepth,
+            catalogSource,
+            importedQueries);
+
+        if (node.Items.Count >= 3)
+        {
+            InspectNestedDomainFragmentArg(
+                node.Items[2],
+                isProjection: false,
+                fnName,
+                outerDomainName,
+                nestedDomainLabel,
+                use,
+                hostContext,
+                referencedFunctions,
+                resolvedHostFunctions,
+                hostNamespaces,
+                dependencies,
+                evalDepth,
+                catalogSource,
+                importedQueries);
+        }
+    }
+
+    private static void InspectNestedDomainFragmentArg(
+        SyntaxNode argNode,
+        bool isProjection,
+        string fnName,
+        string outerDomainName,
+        string nestedDomainLabel,
+        ExpressionUse use,
+        ExpressionHostContext? hostContext,
+        List<string> referencedFunctions,
+        List<FunctionDescriptor> resolvedHostFunctions,
+        List<string> hostNamespaces,
+        List<PortabilityDependency> dependencies,
+        int evalDepth,
+        IDomainCatalogSource? catalogSource,
+        List<string>? importedQueries)
+    {
+        if (argNode is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } text })
+        {
+            dependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                PortabilityOrigin.DomainCall($"{outerDomainName}:{fnName}", argNode.Offset),
+                $"Dynamic {(isProjection ? "projection" : "criteria")} argument in nested {fnName} inside domain '{outerDomainName}'"));
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(text)
+            || (isProjection && fnName.Equals("DCount", StringComparison.OrdinalIgnoreCase) && text.AsSpan().Trim().SequenceEqual("*")))
+        {
+            return;
+        }
+
+        if (evalDepth >= MaxEvalInspectionDepth)
+        {
+            dependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                PortabilityOrigin.DomainCall($"{outerDomainName}:{fnName}", argNode.Offset),
+                $"Nested {fnName} exceeded static inspection depth ({MaxEvalInspectionDepth}) inside domain '{outerDomainName}'"));
+            return;
+        }
+
+        using ExpressionSyntax innerSyntax = ExpressionSyntax.Parse(text);
+        if (innerSyntax.Failure is not null || innerSyntax.Root is null)
+        {
+            dependencies.Add(PortabilityDependency.UnresolvedDynamic(
+                PortabilityOrigin.DomainCall($"{outerDomainName}:{fnName}", argNode.Offset),
+                $"Unparseable literal {(isProjection ? "projection" : "criteria")} in nested {fnName} inside domain '{outerDomainName}'"));
+            return;
+        }
+
+        InspectNode(
+            innerSyntax.Root,
+            nestedDomainLabel,
+            use,
+            hostContext,
+            referencedFunctions,
+            resolvedHostFunctions,
+            hostNamespaces,
+            dependencies,
+            evalDepth + 1,
+            catalogSource,
+            importedQueries);
     }
 
     public static bool IsHostNamespaceReference(string name) =>

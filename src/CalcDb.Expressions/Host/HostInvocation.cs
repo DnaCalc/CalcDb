@@ -787,7 +787,9 @@ public sealed class HostOperationScope : IDisposable
         {
             if (HasWaitingExclusiveLockRequest)
             {
-                denialReason = "QueuePrecedenceBlocked: an exclusive X lock waiter is queued ahead of nested shared access.";
+                denialReason = ancestor is null
+                    ? "QueuePrecedenceBlocked: an exclusive X lock waiter is queued ahead of host access."
+                    : "QueuePrecedenceBlocked: an exclusive X lock waiter is queued ahead of nested shared access.";
                 return false;
             }
 
@@ -1196,12 +1198,16 @@ public static unsafe class HostInvocation
         try
         {
             // Ancestor + queue-precedence check without sleeping on a suspended ancestor (T-EXPR-59).
-            if (ancestorInvocation is not null
-                && !operationScope.TryAcquireOrBorrowNestedGrant(requiresExclusiveNestedGrant, ancestorInvocation, out string? grantDenial))
+            // Runs for both top-level (ancestorInvocation == null) and nested invocations so top-level host calls
+            // also yield to queued exclusive X lock waiters.
+            if (!operationScope.TryAcquireOrBorrowNestedGrant(requiresExclusiveNestedGrant, ancestorInvocation, out string? grantDenial))
             {
+                string notModelled = ancestorInvocation is null
+                    ? "NotModelled.QueuePrecedenceBlocked"
+                    : "NotModelled.IncompatibleNestedGrant";
                 return CompleteFailure(
                     attempt,
-                    ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.IncompatibleNestedGrant", grantDenial!),
+                    ExpressionFailure.Open(ExpressionPhase.Evaluate, notModelled, grantDenial!),
                     SandboxAdmissionCause.HostUnavailableOrUnsupportedRoute,
                     ExternalEntryState.NotEntered);
             }

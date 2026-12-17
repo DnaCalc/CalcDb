@@ -1225,7 +1225,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                         }
                         return call;
                     }
-                    return new SyntaxNode { Kind = SyntaxKind.Name, Text = t.Text, Offset = t.Start };
+                    return new SyntaxNode { Kind = SyntaxKind.Name, Text = t.Text, Bracketed = t.Bracketed, Offset = t.Start };
                 case TokenKind.Symbol when t.Text == "(":
                     {
                         Token innerFirst = Peek();

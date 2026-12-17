@@ -2878,15 +2878,19 @@ public static unsafe class ActionExecutor
             return SelectCursor.EvaluateSubquery(subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
         }
 
-        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure)
+        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
+            EvaluateDomain(function, args, site, out result, out _, out failure);
+
+        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure)
         {
             if (database is null)
             {
                 result = default;
+                isExtendedDateTime = false;
                 failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.DomainFunction", $"domain function {function} requires a database context");
                 return false;
             }
-            return DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, hostContext);
+            return DomainEvaluator.Evaluate(database, function, args, site, out result, out isExtendedDateTime, out failure, hostContext);
         }
     }
 
@@ -2907,6 +2911,9 @@ public static unsafe class ActionExecutor
 
         public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             _inner.EvaluateDomain(function, args, site, out result, out failure);
+
+        public bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure) =>
+            _inner.EvaluateDomain(function, args, site, out result, out isExtendedDateTime, out failure);
     }
 
     internal static bool ColumnUsesBigInt(BoundSelect select, int colIndex)

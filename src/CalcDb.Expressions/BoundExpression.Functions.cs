@@ -130,19 +130,15 @@ public sealed unsafe partial class BoundExpression
                 result = StrReverse(ref sp, ins);
                 return true;
             case ExprFunction.Format:
-                result = EvalFormat(ref sp, ins, dollar: false);
-                return true;
+                return EvalFormat(ref sp, ins, dollar: false, out result);
             case ExprFunction.FormatDollar:
-                result = EvalFormat(ref sp, ins, dollar: true);
-                return true;
+                return EvalFormat(ref sp, ins, dollar: true, out result);
             case ExprFunction.FormatNumber:
             case ExprFunction.FormatCurrency:
             case ExprFunction.FormatPercent:
-                result = EvalFormatNumeric(ref sp, ins);
-                return true;
+                return EvalFormatNumeric(ref sp, ins, out result);
             case ExprFunction.FormatDateTime:
-                result = EvalFormatDateTime(ref sp, ins);
-                return true;
+                return EvalFormatDateTime(ref sp, ins, out result);
             case ExprFunction.DateAdd:
                 result = EvalDateAdd(ref sp, ins);
                 return true;
@@ -170,11 +166,9 @@ public sealed unsafe partial class BoundExpression
                 result = EvalDateComponent(ref sp, ins);
                 return true;
             case ExprFunction.DateValue:
-                result = EvalDateOrTimeValue(ref sp, ins, timeOnly: false);
-                return true;
+                return EvalDateOrTimeValue(ref sp, ins, timeOnly: false, out result);
             case ExprFunction.TimeValue:
-                result = EvalDateOrTimeValue(ref sp, ins, timeOnly: true);
-                return true;
+                return EvalDateOrTimeValue(ref sp, ins, timeOnly: true, out result);
             case ExprFunction.TimeSerial:
                 result = EvalTimeSerial(ref sp, ins);
                 return true;
@@ -1600,6 +1594,14 @@ public sealed unsafe partial class BoundExpression
         result = default;
         try
         {
+            if (_stack[first].ExtendedDateTimeTag)
+            {
+                LastFailure = ExpressionFailure.Open(
+                    ExpressionPhase.Evaluate,
+                    "NotModelled.ExtendedDateTimeIsNumeric",
+                    "IsNumeric on DATETIME2 is not recorded");
+                return false;
+            }
             NativeVariant v = _stack[first].Value;
             bool ok;
             switch ((VarType)v.Vt)

@@ -97,6 +97,17 @@ public interface IExpressionRow
         failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.DomainFunction", $"{function}: domain function evaluation is not supported by this row");
         return false;
     }
+
+    /// <summary>
+    /// Evaluate a SQL domain aggregate function (<c>DLookup</c>, <c>DCount</c>, …) with <paramref name="args"/>
+    /// (borrowed for the call), also reporting whether <paramref name="result"/> carries an
+    /// <c>ExtendedDateTimeTag</c> (<c>DATETIME2</c>).
+    /// </summary>
+    bool EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out bool isExtendedDateTime, out ExpressionFailure? failure)
+    {
+        isExtendedDateTime = false;
+        return EvaluateDomain(function, args, site, out result, out failure);
+    }
 }
 
 /// <summary>
@@ -381,6 +392,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
     /// <summary>Whether the last successful evaluation produced a GUID value (from a <c>GUID</c> column or <c>{guid {...}}</c> literal).</summary>
     public bool ValueIsGuid => _stack[0].GuidTag;
+
+    /// <summary>Whether the last successful evaluation carries an <c>ExtendedDateTimeTag</c> (<c>DATETIME2</c> column, subquery, or domain result).</summary>
+    public bool ValueIsExtendedDateTime => _stack[0].ExtendedDateTimeTag;
 
     /// <summary>The failure of the last evaluation, set only on its failure path.</summary>
     public ExpressionFailure? LastFailure { get; private set; }
@@ -1043,11 +1057,22 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         Span<NativeVariant> args = argBuf[..n];
                         for (int i = 0; i < n; i++)
                         {
+                            if (stack[first + i].ExtendedDateTimeTag)
+                            {
+                                LastFailure = ExpressionFailure.Open(
+                                    ExpressionPhase.Evaluate,
+                                    "NotModelled.ExtendedDateTimeDomainArg",
+                                    $"{ins.Domain}: passing a DATETIME2 column or value as a domain-function argument is not recorded");
+                                LastFailureWasSubqueryOrDomain = true;
+                                Unwind(sp);
+                                return false;
+                            }
                             args[i] = stack[first + i].Value;
                         }
                         NativeVariant domVal = default;
+                        bool domIsDt2 = false;
                         ExpressionFailure? domFail = null;
-                        bool ok = row is not null && row.EvaluateDomain(ins.Domain, args, ins.Descriptor, out domVal, out domFail);
+                        bool ok = row is not null && row.EvaluateDomain(ins.Domain, args, ins.Descriptor, out domVal, out domIsDt2, out domFail);
                         domFail ??= ok ? null : ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.DomainFunction", $"{ins.Domain}: domain function evaluation requires a SQL row");
                         for (int i = first; i < sp; i++)
                         {
@@ -1064,7 +1089,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         stack[sp].Value = domVal;
                         stack[sp].Owned = domVal.Vt is (ushort)VarType.Bstr or (ushort)(VarType.Array | VarType.UI1);
                         stack[sp].BooleanTag = domVal.Vt == (ushort)VarType.Bool;
-                        stack[sp].ExtendedDateTimeTag = false;
+                        stack[sp].ExtendedDateTimeTag = domIsDt2;
                         stack[sp].GuidTag = false;
                         sp++;
                         continue;
@@ -1074,6 +1099,26 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         int n = ins.Operand;
                         int first = sp - n;
                         BoundFunction boundFn = _hostFunctions[ins.Descriptor];
+                        if (_hostContext is null
+                            || _hostContext.Registry is null
+                            || !string.Equals(_hostContext.BindingScopeIdentity, boundFn.BindingScopeIdentity, StringComparison.Ordinal)
+                            || _hostContext.BindingScopeGeneration != boundFn.BindingScopeGeneration)
+                        {
+                            for (int i = first; i < sp; i++)
+                            {
+                                Release(ref stack[i]);
+                            }
+                            sp = first;
+                            LastAdmissionCause = SandboxAdmissionCause.EntryRevokedOrChanged;
+                            LastFailure = HostInvocation.MapAdmissionDenial(
+                                boundFn.Descriptor.CanonicalName,
+                                SandboxAdmissionCause.EntryRevokedOrChanged,
+                                _hostContext?.Route ?? HostExpressionRoute.StandaloneDao,
+                                $"Bound host function '{boundFn.Descriptor.CanonicalName}' cannot execute across a missing registry or changed binding scope.",
+                                _active.Use);
+                            Unwind(sp);
+                            return false;
+                        }
                         HostCallInput[] callInputs = n == 0 ? [] : new HostCallInput[n];
                         for (int i = 0; i < n; i++)
                         {
@@ -1088,11 +1133,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             }
                             callInputs[i] = HostCallInput.Value(stack[first + i].Value, boundFn.ExpressionNodeId + 1 + i);
                         }
-                        HostOperationScope scope = _hostContext?.OperationScope ?? _defaultOperationScope!;
+                        HostOperationScope scope = _hostContext.OperationScope ?? _defaultOperationScope!;
+                        using HostInvokerLease callLease = boundFn.Lease.CloneLease();
                         HostInvocationOutcome hostOutcome = HostInvocation.PrepareAndExecute(
                             boundFn.Descriptor,
-                            _hostContext?.Registry,
-                            _hostContext!.PolicyPublisher,
+                            _hostContext.Registry,
+                            _hostContext.PolicyPublisher,
                             scope,
                             callInputs,
                             _hostContext.Route,
@@ -1100,6 +1146,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             boundFn.ExpressionNodeId,
                             inputOccurrence,
                             nestedHostCallOrdinal++,
+                            pinnedRegistryIncarnation: boundFn.RegistryIncarnation,
                             use: _active.Use,
                             enableOccurrenceReplayProtection: enableReplayProtection);
 
@@ -1474,8 +1521,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
         {
             return false;
         }
-        (int Lower, int Count)[] shape = SafeArrays.Shape(v.Pointer);
-        if (shape.Length != 1 || shape[0].Count != ExtendedDateTimeCodec.PayloadBytes)
+        if (!SafeArrays.TryGetShape(v.Pointer, out (int Lower, int Count)[] shape, out _, out _)
+            || shape.Length != 1
+            || shape[0].Count != ExtendedDateTimeCodec.PayloadBytes)
         {
             return false;
         }

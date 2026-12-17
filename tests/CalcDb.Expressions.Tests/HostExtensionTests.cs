@@ -960,7 +960,6 @@ public sealed unsafe class HostExtensionTests
         {
             HoldsFreshViewAdmission = true,
             HoldsEditGrant = true,
-            HasWaitingExclusiveLockRequest = true,
         };
 
         using var registry = new HostFunctionRegistry();
@@ -977,6 +976,9 @@ public sealed unsafe class HostExtensionTests
         HostInvocationOutcome? nestedOutcome = null;
         using var outerOwner = new DelegateInvokerOwner("P", 1, req =>
         {
+            // T-EXPR-59: another owner queues exclusive X while the ancestor holds view/edit grants,
+            // before the nested shared request under its holder.
+            scope.HasWaitingExclusiveLockRequest = true;
             nestedOutcome = HostInvocation.PrepareAndExecute(
                 innerDesc, registry,
                 new SandboxPolicyPublisher(SandboxPolicy.CreateOptInDnaHost(["dna.host.p.outer", "dna.host.p.nested"])),
