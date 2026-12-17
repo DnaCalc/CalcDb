@@ -736,12 +736,14 @@ try {
             }
             if ($needNativePublish) {
                 $pubSw = [Diagnostics.Stopwatch]::StartNew()
-                $dirs = @((Closure 'CalcDb.Com') | ForEach-Object { $projects[$_].Dir }) + @('Directory.Build.props', 'global.json')
+                $dirs = @((Closure 'CalcDb.Com') | ForEach-Object { $projects[$_].Dir }) + @('Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props', 'global.json')
                 $sources = git -C $work ls-files -co --exclude-standard -- $dirs | Sort-Object
                 $text = ($sources | ForEach-Object { "$_ $((Get-FileHash (Join-Path $work $_) -Algorithm SHA256).Hash)" }) -join "`n"
                 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
-                $stamp = Join-Path $work "artifacts\native\calcdb-native-sources.sha256"
-                if ((Test-Path $stamp) -and (Get-Content $stamp -Raw).Trim() -eq $hash) { Step "native deployment current (CalcDb.Com closure unchanged)" }
+                $nativeDir = Join-Path $work "artifacts\native"
+                $stamp = Join-Path $nativeDir "calcdb-native-sources.sha256"
+                $nativeOutputsPresent = (Test-Path (Join-Path $nativeDir "CalcDb.dll")) -and (Test-Path (Join-Path $nativeDir "CalcDb.DAO.tlb")) -and (Test-Path (Join-Path $nativeDir "CalcDb.ADODB.tlb"))
+                if ($nativeOutputsPresent -and (Test-Path $stamp) -and (Get-Content $stamp -Raw).Trim() -eq $hash) { Step "native deployment current (CalcDb.Com closure unchanged)" }
                 else {
                     $pub = dotnet publish src/CalcDb.Com -r win-x64 -c Release -o artifacts/native @msbuildArgs -v q 2>&1
                     if ($LASTEXITCODE) { $failed++; Add-PhaseFailure "publish"; $pub | Select-String ' error ' | Select-Object -First 20 | ForEach-Object { "  $_" }; Step "PUBLISH FAILED" }

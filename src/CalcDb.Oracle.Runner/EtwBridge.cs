@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Text.Json;
@@ -76,16 +77,55 @@ internal sealed class EtwBridge
             maxSeconds,
             settleMs = 3000,
         }));
-        using (var schtasks = Process.Start(new ProcessStartInfo("schtasks.exe", $"/run /tn {Task}") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!)
+        var startInfo = new ProcessStartInfo("schtasks.exe", $"/run /tn {Task}")
         {
-            schtasks.WaitForExit(15000);
-            if (schtasks.ExitCode != 0)
-            {
-                Status($"schtasks /run {Task} exited {schtasks.ExitCode}: {schtasks.StandardError.ReadToEnd().Trim()}");
-                return;
-            }
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        if (!RunLaunchProcess(startInfo, 15000, $"schtasks /run {Task}"))
+        {
+            return;
         }
         _ = WaitForReady(TimeSpan.FromSeconds(20));
+    }
+
+    internal bool RunLaunchProcess(ProcessStartInfo startInfo, int timeoutMs, string label)
+    {
+        using Process? process = Process.Start(startInfo);
+        if (process is null)
+        {
+            Status($"{label} did not start");
+            return false;
+        }
+        // Drain redirected pipes asynchronously so large output cannot fill the OS pipe buffer before WaitForExit.
+        Task<string>? stdoutTask = startInfo.RedirectStandardOutput ? process.StandardOutput.ReadToEndAsync() : null;
+        Task<string>? stderrTask = startInfo.RedirectStandardError ? process.StandardError.ReadToEndAsync() : null;
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+            }
+            _ = process.WaitForExit(5000);
+            Status($"{label} timed out after {timeoutMs / 1000.0:0.##} s");
+            return false;
+        }
+        if (stdoutTask is not null)
+        {
+            _ = stdoutTask.Wait(2000);
+        }
+        if (process.ExitCode != 0)
+        {
+            string stderr = stderrTask is not null && stderrTask.Wait(2000) ? stderrTask.Result.Trim() : "";
+            Status($"{label} exited {process.ExitCode}: {stderr}");
+            return false;
+        }
+        return true;
     }
 
     /// <summary>

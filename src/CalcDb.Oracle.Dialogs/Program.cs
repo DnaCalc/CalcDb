@@ -89,17 +89,23 @@ internal static partial class Program
         {
             ((InvokePattern)pattern).Invoke();
             pressed = rule.Press;
-            // A dialog closes; a window such as the VBA editor stays and changes its title (break mode ends).
+            // A dialog closes or hides (SW_HIDE); a window such as the VBA editor stays and changes its title (break mode ends).
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            while (IsWindow(hwnd) && TitleOf(hwnd) == title && clock.ElapsedMilliseconds < 5000)
+            while (IsWindow(hwnd) && IsWindowVisible(hwnd) && TitleOf(hwnd) == title && clock.ElapsedMilliseconds < 5000)
             {
                 Thread.Sleep(50);
             }
-            outcome = !IsWindow(hwnd)
+            bool closed = !IsWindow(hwnd);
+            bool hidden = !closed && !IsWindowVisible(hwnd);
+            string? currentTitle = closed || hidden ? null : TitleOf(hwnd);
+            // Sealer.SealParticipant recognizes an answered dialog by Outcome containing "closed" or "changed" (Sealer.cs).
+            outcome = closed
                 ? $"invoked '{rule.Press}'; the dialog closed after {clock.ElapsedMilliseconds} ms"
-                : TitleOf(hwnd) != title
-                    ? $"invoked '{rule.Press}'; the window title changed after {clock.ElapsedMilliseconds} ms to '{TitleOf(hwnd)}'"
-                    : $"invoked '{rule.Press}'; the window is unchanged after 5 s";
+                : hidden
+                    ? $"invoked '{rule.Press}'; the dialog closed (hidden) after {clock.ElapsedMilliseconds} ms"
+                    : currentTitle != title
+                        ? $"invoked '{rule.Press}'; the window title changed after {clock.ElapsedMilliseconds} ms to '{currentTitle}'"
+                        : $"invoked '{rule.Press}'; the window is unchanged after 5 s";
         }
         return new DialogObservation
         {
@@ -159,4 +165,8 @@ internal static partial class Program
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool IsWindow(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsWindowVisible(nint hwnd);
 }

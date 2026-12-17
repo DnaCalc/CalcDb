@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text;
 using CalcDb.Evidence;
+using System.ComponentModel;
 
 namespace CalcDb.Oracle.Runner;
 
@@ -73,8 +74,7 @@ internal static partial class Program
             using BrokerClient client = BrokerClient.Connect(pipe, TimeSpan.FromSeconds(3), "calcdb-oracle broker --stop");
             int pid = client.BrokerProcessId;
             client.Shutdown(TimeSpan.FromSeconds(30));
-            using Process? process = Process.GetProcesses().FirstOrDefault(p => p.Id == pid);
-            if (process is not null && !process.WaitForExit(TimeSpan.FromMinutes(10)))
+            if (!WaitForProcessExit(pid, TimeSpan.FromMinutes(10)))
             {
                 Console.WriteLine($"broker pid {pid} is still stopping");
                 return 1;
@@ -86,6 +86,23 @@ internal static partial class Program
         {
             Console.WriteLine($"no broker on pipe {pipe}");
             return 1;
+        }
+    }
+
+    internal static bool WaitForProcessExit(int pid, TimeSpan timeout)
+    {
+        if (pid <= 0)
+        {
+            return true;
+        }
+        try
+        {
+            using Process process = Process.GetProcessById(pid);
+            return process.WaitForExit(timeout);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception)
+        {
+            return true;
         }
     }
 
@@ -116,7 +133,7 @@ internal static partial class Program
     /// get and compares it under <c>calls.trace</c> with the fresh answer retained in DIR for the same program (the reuse
     /// comparison). The one-attempt path (<c>run</c>, <c>batch</c>, <c>compare-set</c>) is unchanged.
     /// </summary>
-    private static int AskCommand(JobStore store, Options options)
+    private static int AskCommand(JobStore store, Options options, string artifactsDir)
     {
         if (options.Get("via") != "broker")
         {
@@ -207,7 +224,7 @@ internal static partial class Program
         int mismatched = 0;
         if (options.Get("compare-fresh") is { } freshDir)
         {
-            mismatched = CompareWithFresh(client, questions, answers.Values, Path.GetFullPath(freshDir), wait);
+            mismatched = CompareWithFresh(store, artifactsDir, client, questions, answers.Values, Path.GetFullPath(freshDir), wait);
         }
         return complete == questions.Count && mismatched == 0 ? 0 : 3;
     }
@@ -217,8 +234,12 @@ internal static partial class Program
     /// fresh answer (no prehistory, or position 0) of the same program, its declarations aside, under <c>calls.trace</c>.
     /// Returns how many did not match (missing fresh answers included).
     /// </summary>
-    private static int CompareWithFresh(BrokerClient client, IReadOnlyList<Question> questions, IEnumerable<BrokerAnswer> answers, string dir, TimeSpan wait)
+    private static int CompareWithFresh(JobStore store, string artifactsDir, BrokerClient client, IReadOnlyList<Question> questions, IEnumerable<BrokerAnswer> answers, string dir, TimeSpan wait) =>
+        CompareWithFresh(store, artifactsDir, questions, answers, dir, sha => client.Get(sha, wait));
+
+    internal static int CompareWithFresh(JobStore store, string artifactsDir, IReadOnlyList<Question> questions, IEnumerable<BrokerAnswer> answers, string dir, Func<string, byte[]?> fetchBySha)
     {
+        var retained = new ArtifactStore(artifactsDir, Path.Combine(store.Root, "cas"));
         var fresh = Directory.EnumerateFiles(dir, "*.json", SearchOption.AllDirectories)
             .Select(EvidenceJson.Read<EvidenceRecord>)
             .Where(r => r.Manifest.IsComplete && r.Capture is { } c && (c.Session is null || c.Session.Position == 0))
@@ -233,14 +254,35 @@ internal static partial class Program
             {
                 status = "NoFreshAnswer";
             }
-            else if (a.CaptureSha256 is null || client.Get(a.CaptureSha256, wait) is not { } bytes)
+            else if (a.CaptureSha256 is null || fetchBySha(a.CaptureSha256) is not { } bytes)
             {
                 status = nameof(Corpus.ComparisonStatus.EvidenceIncomplete);
             }
             else
             {
                 Capture capture = EvidenceJson.Deserialize<Capture>(Encoding.UTF8.GetString(bytes));
-                Corpus.ComparisonRecord verdict = Corpus.CallTraceComparison.Compare($"{a.Probe} (broker)", record.Manifest.AttemptId, record.Capture!, a.AttemptId!, capture, candidateModule: null);
+                Func<string, byte[]?> oracleAttemptFiles = AttemptFiles(store, retained, record.Manifest.AttemptId, record.Manifest.Artifacts);
+                Func<string, byte[]?> oracleFiles = sha => oracleAttemptFiles(sha)
+                    ?? (store.FindContent(sha) is { } local ? File.ReadAllBytes(local) : null);
+                IReadOnlyList<ArtifactRef> candidateArtifacts = a.AttemptId is not null
+                    ? store.GetManifest(a.AttemptId)?.Artifacts ?? capture.Artifacts
+                    : capture.Artifacts;
+                Func<string, byte[]?>? candidateAttemptFiles = a.AttemptId is not null
+                    ? AttemptFiles(store, retained, a.AttemptId, candidateArtifacts)
+                    : null;
+                Func<string, byte[]?> candidateFiles = sha => candidateAttemptFiles?.Invoke(sha)
+                    ?? (retained.Locate(sha) is { } kept ? File.ReadAllBytes(kept) : null)
+                    ?? (store.FindContent(sha) is { } local ? File.ReadAllBytes(local) : null)
+                    ?? fetchBySha(sha);
+                Corpus.ComparisonRecord verdict = Corpus.CallTraceComparison.Compare(
+                    $"{a.Probe} (broker)",
+                    record.Manifest.AttemptId,
+                    record.Capture!,
+                    a.AttemptId ?? "(none)",
+                    capture,
+                    candidateModule: null,
+                    oracleFiles: oracleFiles,
+                    candidateFiles: candidateFiles);
                 status = verdict.Status.ToString();
                 foreach (Corpus.Difference d in verdict.Differences.Take(6))
                 {

@@ -98,7 +98,7 @@ internal static partial class Program
                 "verify-ace" => VerifyAceCommand.Run(store, options, repo),
                 "reuse" => OperatingSystem.IsWindows() ? Reuse(store, options, repo, evidenceDir, artifactsDir) : throw new InvalidOperationException("The long-lived ACE worker runs only on a Windows oracle host."),
                 "broker" => OperatingSystem.IsWindows() ? BrokerCommand(store, options, repo, evidenceDir, artifactsDir) : throw new InvalidOperationException("The broker runs only on a Windows oracle host."),
-                "ask" => AskCommand(store, options),
+                "ask" => AskCommand(store, options, artifactsDir),
                 "seal" => SealAbandoned(store, options),
                 "fixtures" => FixturesReport(store, repo, options),
                 "prune" => Prune(store, options),
@@ -786,26 +786,42 @@ internal static partial class Program
     private static int SealAbandoned(JobStore store, Options options)
     {
         JobRecord job = store.GetJob(options.Require("token"));
-        CaptureManifest manifest = SealAbandonedJob(store, job, IsAlive, IsRunnerAlive);
+        CaptureManifest manifest = SealAbandonedJob(store, job, IsWorkerAlive, IsRunnerAlive);
         Console.WriteLine(EvidenceJson.Serialize(manifest));
         return 0;
     }
 
     internal static CaptureManifest SealAbandonedJob(JobStore store, JobRecord job, Func<int, bool>? isWorkerAlive = null, Func<int, DateTimeOffset?, bool>? isRunnerAlive = null)
     {
-        (AttemptRecord attempt, List<OwnerReport> owners) = InspectAbandoned(store, job, isWorkerAlive ?? IsAlive, isRunnerAlive ?? IsRunnerAlive);
+        Func<int, DateTimeOffset?, bool> workerCheck = isWorkerAlive is null
+            ? IsWorkerAlive
+            : (pid, _) => isWorkerAlive(pid);
+        return SealAbandonedJob(store, job, workerCheck, isRunnerAlive);
+    }
+
+    internal static CaptureManifest SealAbandonedJob(JobStore store, JobRecord job, Func<int, DateTimeOffset?, bool> isWorkerAlive, Func<int, DateTimeOffset?, bool>? isRunnerAlive = null)
+    {
+        (AttemptRecord attempt, List<OwnerReport> owners) = InspectAbandoned(store, job, isWorkerAlive, isRunnerAlive ?? IsRunnerAlive);
         return store.Seal(attempt, owners);
     }
 
     /// <summary>
     /// Settle every job in <paramref name="store"/> left in <see cref="JobState.Prepared"/> or
     /// <see cref="JobState.Running"/> whose preparing runner and owned workers are all gone, through the same
-    /// <see cref="SealAbandonedJob"/> path as <c>calcdb-oracle seal</c> (task 35gb). Refuses without sealing anything
-    /// when any unsettled job still has a live owning runner or a live owned worker.
+    /// <see cref="SealAbandonedJob(JobStore, JobRecord, Func{int, bool}?, Func{int, DateTimeOffset?, bool}?)"/> path
+    /// as <c>calcdb-oracle seal</c> (task 35gb). Refuses without sealing anything when any unsettled job still has a
+    /// live owning runner or a live owned worker.
     /// </summary>
     internal static IReadOnlyList<SettledAttempt> SettleAbandoned(JobStore store, TextWriter? output = null, Func<int, bool>? isWorkerAlive = null, Func<int, DateTimeOffset?, bool>? isRunnerAlive = null)
     {
-        isWorkerAlive ??= IsAlive;
+        Func<int, DateTimeOffset?, bool> workerCheck = isWorkerAlive is null
+            ? IsWorkerAlive
+            : (pid, _) => isWorkerAlive(pid);
+        return SettleAbandoned(store, output, workerCheck, isRunnerAlive);
+    }
+
+    internal static IReadOnlyList<SettledAttempt> SettleAbandoned(JobStore store, TextWriter? output, Func<int, DateTimeOffset?, bool> isWorkerAlive, Func<int, DateTimeOffset?, bool>? isRunnerAlive = null)
+    {
         isRunnerAlive ??= IsRunnerAlive;
         string jobsDir = Path.Combine(store.Root, "jobs");
         if (!Directory.Exists(jobsDir))
@@ -841,7 +857,7 @@ internal static partial class Program
         return settled;
     }
 
-    private static (AttemptRecord Attempt, List<OwnerReport> Owners) InspectAbandoned(JobStore store, JobRecord job, Func<int, bool> isWorkerAlive, Func<int, DateTimeOffset?, bool> isRunnerAlive)
+    private static (AttemptRecord Attempt, List<OwnerReport> Owners) InspectAbandoned(JobStore store, JobRecord job, Func<int, DateTimeOffset?, bool> isWorkerAlive, Func<int, DateTimeOffset?, bool> isRunnerAlive)
     {
         string attemptId = job.Attempts.Count > 0 ? job.Attempts[^1] : throw new InvalidOperationException("The job has no attempt.");
         if (store.GetManifest(attemptId) is not null)
@@ -859,8 +875,9 @@ internal static partial class Program
         foreach (string participant in (string[])["a", .. question.Peers.Select(pt => pt.Name)])
         {
             string started = Path.Combine(dir, "receipts", participant == "a" ? "started.json" : $"started.{participant}.json");
-            int? pid = File.Exists(started) ? EvidenceJson.Read<StartedReceipt>(started).ProcessId : null;
-            if (pid is { } id && isWorkerAlive(id))
+            StartedReceipt? receipt = File.Exists(started) ? EvidenceJson.Read<StartedReceipt>(started) : null;
+            int? pid = receipt?.ProcessId;
+            if (pid is { } id && isWorkerAlive(id, receipt!.StartedUtc))
             {
                 throw new InvalidOperationException($"Worker process {id} of {attemptId} is still running; it is not settled.");
             }
@@ -904,12 +921,42 @@ internal static partial class Program
         return 0;
     }
 
-    private static bool IsAlive(int pid)
+    internal static readonly TimeSpan WorkerStartClockTolerance = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// A worker writes <see cref="StartedReceipt.StartedUtc"/> after its process has already launched (immediately for
+    /// a fresh worker, or later for a long-lived pooled worker). A live process whose OS start time is more than
+    /// <see cref="WorkerStartClockTolerance"/> after the receipt cannot be the original worker (its PID was recycled).
+    /// </summary>
+    internal static bool MatchesWorkerStartTime(DateTimeOffset processStartUtc, DateTimeOffset? receiptStartedUtc) =>
+        receiptStartedUtc is not { } receiptUtc || processStartUtc <= receiptUtc + WorkerStartClockTolerance;
+
+    internal static bool IsWorkerAlive(int pid, DateTimeOffset? startedUtc)
     {
         try
         {
             using Process process = Process.GetProcessById(pid);
-            return process.ProcessName.StartsWith("CalcDb.Oracle.Worker", StringComparison.OrdinalIgnoreCase) && !process.HasExited;
+            if (!process.ProcessName.StartsWith("CalcDb.Oracle.Worker", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            try
+            {
+                if (process.HasExited)
+                {
+                    return false;
+                }
+                if (startedUtc is { } expected)
+                {
+                    DateTimeOffset actual = process.StartTime.ToUniversalTime();
+                    return MatchesWorkerStartTime(actual, expected);
+                }
+                return true;
+            }
+            catch (Win32Exception)
+            {
+                return true;
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
@@ -1075,18 +1122,24 @@ internal static partial class Program
         string dir = EtwCheckDirectory(store, DateTime.UtcNow);
         Directory.CreateDirectory(dir);
         EtwBridge etw = EtwBridge.Start(dir, 60);
-        string probe = Path.Combine(dir, "probe.bin");
-        using (var f = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough))
+        try
         {
-            f.Write(new byte[8192]);
-            f.Flush(flushToDisk: true);
+            string probe = Path.Combine(dir, "probe.bin");
+            using (var f = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.Read, 4096, FileOptions.WriteThrough))
+            {
+                f.Write(new byte[8192]);
+                f.Flush(flushToDisk: true);
+            }
+            using (var f = new FileStream(Path.Combine(dir, "lazy.bin"), FileMode.Create, FileAccess.Write, FileShare.Read, 4096))
+            {
+                f.Write(new byte[65536]);
+            }
+            Thread.Sleep(TimeSpan.FromSeconds(15));
         }
-        using (var f = new FileStream(Path.Combine(dir, "lazy.bin"), FileMode.Create, FileAccess.Write, FileShare.Read, 4096))
+        finally
         {
-            f.Write(new byte[65536]);
+            etw.Stop();
         }
-        Thread.Sleep(TimeSpan.FromSeconds(15));
-        etw.Stop();
         string status = Path.Combine(dir, "artifacts", EtwBridge.StatusFile);
         string trace = Path.Combine(dir, "artifacts", EtwBridge.TraceFile);
         Console.WriteLine("status: " + (File.Exists(status) ? File.ReadAllText(status) : "none"));
