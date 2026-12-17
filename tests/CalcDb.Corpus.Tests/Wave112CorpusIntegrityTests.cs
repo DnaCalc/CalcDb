@@ -69,6 +69,16 @@ public sealed class Wave112CorpusIntegrityTests
         Assert.Equal("o2", crossEventReused[1]["result"]!["identity"]!.GetValue<string>());
         Assert.Equal("o1", crossEventFresh[0]["result"]!["identity"]!.GetValue<string>());
         Assert.Equal("o2", crossEventFresh[1]["result"]!["identity"]!.GetValue<string>());
+
+        // Held binding (u1) combined with unheld intra-event alias (u4, u4) in the same event:
+        // u1 keeps its held label o1 while u4 aliases to [o2, o2].
+        JsonNode[] mixed = CallTraceComparison.HeldIdentities([
+            JsonNode.Parse("""{"target":"db","member":"Open","result":{"vt":9,"identity":"u1"},"bind":"rs"}""")!,
+            JsonNode.Parse("""{"target":"rs","member":"Batch","result":{"vt":9,"identity":"u1"},"byRefAfter":[{"vt":9,"identity":"u4"},{"vt":9,"identity":"u4"}]}""")!,
+        ]);
+        Assert.Equal("o1", mixed[1]["result"]!["identity"]!.GetValue<string>());
+        Assert.Equal("o2", mixed[1]["byRefAfter"]![0]!["identity"]!.GetValue<string>());
+        Assert.Equal("o2", mixed[1]["byRefAfter"]![1]!["identity"]!.GetValue<string>());
     }
 
     [Fact]
@@ -172,6 +182,22 @@ public sealed class Wave112CorpusIntegrityTests
         string oddHex = normalizedOdd["result"]!["bytes"]!.GetValue<string>();
         Assert.EndsWith("ab", oddHex, StringComparison.Ordinal);
         Assert.Equal(("<attempt>/inputs/db.accdb".Length * 2) + 1, normalizedOdd["result"]!["byteLength"]!.GetValue<int>());
+
+        // 3. VT_BYREF|VT_BSTR (0x4008) also splices surrogate-safely, while non-BSTR VT_UI1 ArrayValue.Bytes is never altered.
+        CapturedValue byRefBstr = CapturedValue.FromBstrBytes(oracleSurrogateA) with { Vt = 0x4008, VtName = "VT_BYREF|VT_BSTR" };
+        JsonNode normalizedByRef = CallTraceComparison.Normalized(MakeInvoke(byRefBstr), oracleDir);
+        Assert.Contains("00d8", normalizedByRef["result"]!["bytes"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.DoesNotContain("fdff", normalizedByRef["result"]!["bytes"]!.GetValue<string>(), StringComparison.Ordinal);
+
+        string rawArrayHex = Convert.ToHexStringLower(oracleSurrogateA);
+        var ui1Array = new CapturedValue
+        {
+            Vt = 0x2011,
+            VtName = "VT_ARRAY|VT_UI1",
+            Array = new ArrayValue(17, [new ArrayBound(0, oracleSurrogateA.Length)]) { Bytes = rawArrayHex },
+        };
+        JsonNode normalizedUi1 = CallTraceComparison.Normalized(MakeInvoke(ui1Array), oracleDir);
+        Assert.Equal(rawArrayHex, normalizedUi1["result"]!["array"]!["bytes"]!.GetValue<string>());
     }
 
     [Fact]
@@ -216,6 +242,13 @@ public sealed class Wave112CorpusIntegrityTests
         NativeImageVerdict odbcFlagsVerdict = NativeImageComparison.Compare(odbcImage, odbcFlagsMutated);
         Assert.Equal(ComparisonStatus.Mismatched, odbcFlagsVerdict.Status);
         Assert.Contains(odbcFlagsVerdict.Findings, f => f.Code == "SchemaLinkedTableMismatch");
+
+        // Missing/extra linked table detection (comparing a DB with linked tables against one without).
+        byte[] noLinksImage = Bytes(CatQueriesSha);
+        NativeImageVerdict missingLinkVerdict = NativeImageComparison.Compare(baseImage, noLinksImage);
+        Assert.Contains(missingLinkVerdict.Findings, f => f.Code == "SchemaMissingLinkedTable" && f.Path == "linkedTable[LKP]");
+        NativeImageVerdict extraLinkVerdict = NativeImageComparison.Compare(noLinksImage, baseImage);
+        Assert.Contains(extraLinkVerdict.Findings, f => f.Code == "SchemaExtraLinkedTable" && f.Path == "linkedTable[LKP]");
     }
 
     [Theory]
@@ -248,6 +281,13 @@ public sealed class Wave112CorpusIntegrityTests
         NativeImageVerdict verdict = NativeImageComparison.Compare(baseImage, mutatedFlags);
         Assert.Equal(ComparisonStatus.Mismatched, verdict.Status);
         Assert.Contains(verdict.Findings, f => f.Code == "SchemaCheckConstraintMismatch" && f.Path == $"check[{check.Name}]");
+
+        // Missing/extra CHECK constraint detection (comparing against a DB without CHECK constraints).
+        byte[] noChecksImage = Bytes(CatQueriesSha);
+        NativeImageVerdict missingCheck = NativeImageComparison.Compare(baseImage, noChecksImage);
+        Assert.Contains(missingCheck.Findings, f => f.Code == "SchemaMissingCheckConstraint" && f.Path == $"check[{check.Name}]");
+        NativeImageVerdict extraCheck = NativeImageComparison.Compare(noChecksImage, baseImage);
+        Assert.Contains(extraCheck.Findings, f => f.Code == "SchemaExtraCheckConstraint" && f.Path == $"check[{check.Name}]");
     }
 
     [Fact]

@@ -987,7 +987,23 @@ public static class NativeImageComparison
     private static string CheckConstraintSignature(CheckConstraintCatalogEntry c) =>
         string.Create(
             CultureInfo.InvariantCulture,
-            $"name={c.Name};table={c.TableName};expr={c.Expression};flags=0x{unchecked((uint)c.Flags):X8};parent=0x{unchecked((uint)c.ParentId):X8};notAdmitted={c.NotAdmitted ?? "-"}");
+            $"name={c.Name};table={c.TableName};expr={c.Expression};flags=0x{unchecked((uint)c.Flags):X8};parent=0x{unchecked((uint)c.ParentId):X8};notAdmitted={NormalizeCheckNotAdmitted(c.NotAdmitted)}");
+
+    private static string NormalizeCheckNotAdmitted(string? notAdmitted)
+    {
+        if (notAdmitted is null)
+        {
+            return "-";
+        }
+        // CheckConstraintCatalog.Read prefixes NotAdmitted with "MSysObjects Type 9 row <page>:<slot>...: <reasons>";
+        // strip the physical RowId prefix so structural comparison stays invariant to physical row placement (II-15 §14).
+        if (notAdmitted.StartsWith("MSysObjects Type 9 row ", StringComparison.Ordinal)
+            && notAdmitted.IndexOf(": ", StringComparison.Ordinal) is int colon and >= 0)
+        {
+            return notAdmitted[(colon + 2)..];
+        }
+        return notAdmitted;
+    }
 
     private static string RelationSignature(Relationship r) =>
         string.Create(

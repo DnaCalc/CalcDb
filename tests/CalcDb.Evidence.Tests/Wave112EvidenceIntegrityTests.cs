@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using CalcDb.Evidence.Effects;
 
 namespace CalcDb.Evidence.Tests;
@@ -34,6 +33,7 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
     [InlineData("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")]
     [InlineData("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")]
     [InlineData("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0")]
+    [InlineData("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")]
     public void Path_traversal_and_malformed_sha256_digests_are_rejected_across_ArtifactStore_JobStore_and_OracleBroker(string badSha)
     {
         string artifactsDir = Path.Combine(_root, "artifacts");
@@ -58,12 +58,22 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
 
         using var broker = CreateBroker(store, _ => throw new InvalidOperationException("should not run"));
         Assert.Throws<OracleProtocolException>(() => broker.Get(new GetBody(badSha, 0)));
+        Assert.Throws<OracleProtocolException>(() => broker.Put(new PutBody(badSha, 0, 0, "")));
 
         ErrorBody? submitErr = broker.Submit(
             new ClientSubmitBody("req1", 1, true, [new SubmitItem { QuestionSha256 = badSha }]),
             new RecordingSink());
         Assert.NotNull(submitErr);
         Assert.Equal("malformed", submitErr.Code);
+
+        // Inline Question carrying a malformed FixtureInput.Sha256 is also rejected upfront before enqueuing.
+        Question badInputQuestion = MakeQuestion("bad-input") with { Inputs = [new FixtureInput("main", "db.accdb", badSha, 4096)] };
+        Assert.Throws<EvidenceFormatException>(() => store.SubmitOrQuery("bad-inp", badInputQuestion, PooledAdmission.NativeEnvironment));
+        ErrorBody? inlineErr = broker.Submit(
+            new ClientSubmitBody("req1-inline", 1, true, [new SubmitItem { Question = badInputQuestion }]),
+            new RecordingSink());
+        Assert.NotNull(inlineErr);
+        Assert.Equal("malformed", inlineErr.Code);
     }
 
     [Theory]
@@ -74,6 +84,7 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
     [InlineData(@"C:\Windows\win.ini")]
     [InlineData("qk2-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
     [InlineData("qk1-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")]
+    [InlineData("qk1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")]
     public void Path_traversal_and_malformed_question_keys_are_rejected_by_JobStore_and_OracleBroker(string badKey)
     {
         var store = new JobStore(Path.Combine(_root, "store-qk"));
@@ -85,6 +96,12 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
             new RecordingSink());
         Assert.NotNull(submitErr);
         Assert.Equal("malformed", submitErr.Code);
+
+        // Null inputs are rejected cleanly without NullReferenceException or unhandled ArgumentNullException on Broker.Put/Get.
+        Assert.Throws<ArgumentException>(() => store.GetQuestion(null!));
+        Assert.Throws<ArgumentException>(() => store.FindContent(null!));
+        Assert.Throws<OracleProtocolException>(() => broker.Get(new GetBody(null!, 0)));
+        Assert.Throws<OracleProtocolException>(() => broker.Put(new PutBody(null!, 0, 0, "")));
     }
 
     [Fact]
@@ -128,6 +145,17 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
         Assert.Equal(sha, Hashing.Sha256File(located!));
         Assert.Equal(expected, reader.ReadAll(sha));
         Assert.Empty(Directory.EnumerateFiles(freshCas, "*.tmp-*"));
+
+        // Pre-existing valid cache file in another fresh cache dir is verified and reused without rewriting.
+        string validCas = Path.Combine(_root, "valid-cas");
+        Directory.CreateDirectory(validCas);
+        string validCached = Path.Combine(validCas, sha);
+        File.WriteAllBytes(validCached, expected);
+        DateTime stampedUtc = new(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(validCached, stampedUtc);
+        var validReader = new ArtifactStore(artifactsDir, validCas);
+        Assert.Equal(validCached, validReader.Locate(sha));
+        Assert.Equal(stampedUtc, File.GetLastWriteTimeUtc(validCached));
     }
 
     [Fact]
@@ -263,6 +291,9 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
             [
                 new ArtifactRef("inside", "test", "artifacts/inside.bin", insideBytes.Length, Hashing.Sha256Hex(insideBytes)),
                 new ArtifactRef("escaped", "test", relativeEscape, secretBytes.Length, Hashing.Sha256Hex(secretBytes)),
+                new ArtifactRef("rooted-inside", "test", insideFile, insideBytes.Length, Hashing.Sha256Hex(insideBytes)),
+                new ArtifactRef("empty-path", "test", "   ", insideBytes.Length, Hashing.Sha256Hex(insideBytes)),
+                new ArtifactRef("nul-path", "test", "artifacts/bad\0.bin", insideBytes.Length, Hashing.Sha256Hex(insideBytes)),
             ],
             CaptureErrors = [],
         };
@@ -275,8 +306,11 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
         CaptureManifest manifest = store.Seal(attempt, new OwnerReport { Launched = true, ProcessId = Environment.ProcessId, Ownership = "fake", ExitCode = 0, ExitObserved = true });
         Assert.False(manifest.IsComplete);
         Assert.Contains(manifest.Problems, p => p.Contains("escaped", StringComparison.Ordinal) && p.Contains("missing", StringComparison.Ordinal));
+        Assert.Contains(manifest.Problems, p => p.Contains("rooted-inside", StringComparison.Ordinal) && p.Contains("missing", StringComparison.Ordinal));
+        Assert.Contains(manifest.Problems, p => p.Contains("empty-path", StringComparison.Ordinal) && p.Contains("missing", StringComparison.Ordinal));
+        Assert.Contains(manifest.Problems, p => p.Contains("nul-path", StringComparison.Ordinal));
         Assert.Single(manifest.Artifacts, a => a.Role == "inside");
-        Assert.DoesNotContain(manifest.Artifacts, a => a.Role == "escaped");
+        Assert.DoesNotContain(manifest.Artifacts, a => a.Role is "escaped" or "rooted-inside" or "empty-path" or "nul-path");
     }
 
     [Fact]
@@ -339,6 +373,14 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
             .. EffectTraceCodec.EncodeRecordBytes(EffectTraceEventKind.Terminal, EffectTraceOptions.None, 1, 0, 0, 0, 0, 0, 2, EffectPayloadKind.TerminalSummary, EffectTraceCodec.EncodeTerminalPayload(new TerminalTraceSummary(2, 0, false, [], "ok"))),
         ];
         Assert.Equal(TraceDecodeStatus.InvalidPayloadFormat, EffectTraceCodec.DecodeStream(nonEmptyEmptyStream).Error!.Status);
+
+        // TerminalSummary payload on a non-Terminal event is rejected with InvalidPayloadFormat.
+        byte[] misplacedTerminalPayloadStream =
+        [
+            .. EffectTraceCodec.EncodeRecordBytes(EffectTraceEventKind.Acquire, EffectTraceOptions.None, 0, 1, 1, 1, 1, 0, 1, EffectPayloadKind.TerminalSummary, EffectTraceCodec.EncodeTerminalPayload(new TerminalTraceSummary(1, 0, false, [], "ok"))),
+            .. EffectTraceCodec.EncodeRecordBytes(EffectTraceEventKind.Terminal, EffectTraceOptions.None, 1, 0, 0, 0, 0, 0, 2, EffectPayloadKind.TerminalSummary, EffectTraceCodec.EncodeTerminalPayload(new TerminalTraceSummary(2, 0, false, [], "ok"))),
+        ];
+        Assert.Equal(TraceDecodeStatus.InvalidPayloadFormat, EffectTraceCodec.DecodeStream(misplacedTerminalPayloadStream).Error!.Status);
     }
 
     [Fact]
@@ -386,6 +428,21 @@ public sealed class Wave112EvidenceIntegrityTests : IDisposable
         Assert.True(divOutcome.IsDivergent);
         Assert.Equal(1, divOutcome.Divergence!.StepIndex);
         Assert.Contains("absent from ready set", divOutcome.Divergence.Reason, StringComparison.Ordinal);
+
+        // 3. Unsubmitted Complete reports illegal completion without matching submission.
+        var unsubBuf = new EffectTraceBuffer(1024, 160);
+        Assert.True(unsubBuf.TryWrite(EffectTraceEventKind.Complete, EffectTraceOptions.None, operationId: 99, ownerId: 1, resourceId: 5, generation: 2, causalEventId: 0, virtualTick: 1, EffectPayloadKind.CompletionReceipt, completePayload));
+        Assert.True(unsubBuf.TryWriteTerminal([], "ok", virtualTick: 2));
+        ReplayOutcome unsubOutcome = EffectTraceReplayer.VerifyAndReplay(
+            manifest,
+            manifest,
+            unsubBuf.ToArray(),
+            () => 0,
+            _ => [new ReadyDecision(99, EffectTraceEventKind.Complete, 1, 5, 2, "arg-cmp")],
+            (_, _, _) => true);
+        Assert.False(unsubOutcome.Succeeded);
+        Assert.True(unsubOutcome.IsDivergent);
+        Assert.Equal("Illegal completion without matching submission.", unsubOutcome.FailureReason);
     }
 
     private static OracleBroker CreateBroker(JobStore store, Func<string, CaptureManifest> runOwned) => new(

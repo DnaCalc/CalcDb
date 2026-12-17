@@ -210,7 +210,7 @@ public sealed partial class OracleBroker : IDisposable
                 }
                 else if (item.QuestionSha256 is { } sha)
                 {
-                    if (!Sha256Text().IsMatch(sha))
+                    if (!ArtifactStore.IsValidSha256(sha))
                     {
                         throw new EvidenceFormatException($"questionSha256 '{sha}' must be a lower-case SHA-256");
                     }
@@ -229,6 +229,13 @@ public sealed partial class OracleBroker : IDisposable
                     throw new EvidenceFormatException("a submit item names no question");
                 }
                 q.Validate();
+                foreach (FixtureInput input in q.Inputs)
+                {
+                    if (!ArtifactStore.IsValidSha256(input.Sha256))
+                    {
+                        throw new EvidenceFormatException($"input '{input.Role}' sha256 '{input.Sha256}' must be a lower-case SHA-256");
+                    }
+                }
                 questions.Add((q, item.Environment));
             }
         }
@@ -694,7 +701,7 @@ public sealed partial class OracleBroker : IDisposable
     /// <summary>Receive a chunk of content by hash; content the store already has is complete at once.</summary>
     public PutAck Put(PutBody put)
     {
-        if (!Sha256Text().IsMatch(put.Sha256) || put.Total < 0 || put.Offset < 0)
+        if (!ArtifactStore.IsValidSha256(put.Sha256) || put.Total < 0 || put.Offset < 0)
         {
             throw new OracleProtocolException("put needs a lower-case SHA-256 and non-negative offset and total");
         }
@@ -741,7 +748,7 @@ public sealed partial class OracleBroker : IDisposable
     /// <summary>A chunk of content the store holds or a capture an answer named; null when the broker has no such content.</summary>
     public GetChunk? Get(GetBody get)
     {
-        if (get.Sha256 is null || !Sha256Text().IsMatch(get.Sha256))
+        if (!ArtifactStore.IsValidSha256(get.Sha256))
         {
             throw new OracleProtocolException("get needs a lower-case SHA-256");
         }
@@ -976,7 +983,7 @@ public sealed partial class OracleBroker : IDisposable
             {
                 result = slot.Run.AskOne(work.Item.Token);
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or EvidenceFormatException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or EvidenceFormatException or UnauthorizedAccessException or ArgumentException)
             {
                 Fail(work, "not-run", "the question could not be prepared: " + ex.Message, Millis(began));
             }
@@ -1069,7 +1076,7 @@ public sealed partial class OracleBroker : IDisposable
                     Finish(work, _host.RunOwned(work.Item.Token), null, Millis(began));
                 }
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException or EvidenceFormatException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or EvidenceFormatException or UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception)
             {
                 Fail(work, "tier2-failed", ex.Message, Millis(began));
             }
@@ -1107,9 +1114,6 @@ public sealed partial class OracleBroker : IDisposable
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_-]{0,59}$")]
     private static partial Regex RequestId();
 
-    [GeneratedRegex("^[0-9a-f]{64}$")]
-    private static partial Regex Sha256Text();
-
     private sealed class SinkChannel(IAnswerSink sink)
     {
         private readonly Lock _lock = new();
@@ -1126,40 +1130,37 @@ public sealed partial class OracleBroker : IDisposable
 
         public void Drain()
         {
-            while (true)
+            Action<IAnswerSink> next;
+            lock (_lock)
             {
-                Action<IAnswerSink> next;
-                lock (_lock)
+                if (_draining || !_queue.TryDequeue(out next!))
                 {
-                    if (_draining || !_queue.TryDequeue(out next!))
-                    {
-                        return;
-                    }
-                    _draining = true;
+                    return;
                 }
-                try
+                _draining = true;
+            }
+            try
+            {
+                while (true)
                 {
-                    while (true)
+                    next(sink);
+                    lock (_lock)
                     {
-                        next(sink);
-                        lock (_lock)
+                        if (!_queue.TryDequeue(out next!))
                         {
-                            if (!_queue.TryDequeue(out next!))
-                            {
-                                _draining = false;
-                                return;
-                            }
+                            _draining = false;
+                            return;
                         }
                     }
                 }
-                catch
+            }
+            catch
+            {
+                lock (_lock)
                 {
-                    lock (_lock)
-                    {
-                        _draining = false;
-                    }
-                    throw;
+                    _draining = false;
                 }
+                throw;
             }
         }
     }

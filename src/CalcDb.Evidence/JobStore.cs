@@ -47,6 +47,13 @@ public sealed partial class JobStore
     {
         RequireToken(token);
         question.Validate();
+        foreach (FixtureInput input in question.Inputs)
+        {
+            if (!ArtifactStore.IsValidSha256(input.Sha256))
+            {
+                throw new EvidenceFormatException($"Input '{input.Role}' sha256 '{input.Sha256}' must match [0-9a-f]{{64}}.");
+            }
+        }
         string key = question.Key();
         string questionPath = Path.Combine(QuestionsDir, key + ".json");
         if (!File.Exists(questionPath))
@@ -251,7 +258,7 @@ public sealed partial class JobStore
     }
 
     internal static bool IsValidQuestionKey(string? key) =>
-        key is not null && QuestionKeyPattern().IsMatch(key);
+        key is { Length: 68 } && QuestionKeyPattern().IsMatch(key);
 
     private static void RequireQuestionKey(string key)
     {
@@ -264,6 +271,6 @@ public sealed partial class JobStore
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")]
     private static partial Regex TokenPattern();
 
-    [GeneratedRegex("^qk1-[0-9a-f]{64}$")]
+    [GeneratedRegex(@"\Aqk1-[0-9a-f]{64}\z")]
     private static partial Regex QuestionKeyPattern();
 }

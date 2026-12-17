@@ -258,12 +258,21 @@ public static class Sealer
             : trimmedAttemptDir + Path.DirectorySeparatorChar;
         foreach (ArtifactRef artifact in capture.Artifacts)
         {
-            if (string.IsNullOrWhiteSpace(artifact.RelativePath))
+            if (string.IsNullOrWhiteSpace(artifact.RelativePath) || Path.IsPathRooted(artifact.RelativePath))
             {
                 problems.Add($"Artifact '{artifact.Role}' is missing at {artifact.RelativePath}.");
                 continue;
             }
-            string full = Path.GetFullPath(Path.Combine(attemptDir, artifact.RelativePath));
+            string full;
+            try
+            {
+                full = Path.GetFullPath(Path.Combine(attemptDir, artifact.RelativePath));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                problems.Add($"Artifact '{artifact.Role}' has an invalid path {artifact.RelativePath}: {ex.Message}");
+                continue;
+            }
             if (!full.StartsWith(attemptRoot, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
             {
                 problems.Add($"Artifact '{artifact.Role}' is missing at {artifact.RelativePath}.");

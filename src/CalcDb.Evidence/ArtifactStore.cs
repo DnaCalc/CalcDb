@@ -51,11 +51,11 @@ public sealed partial class ArtifactStore
     /// </summary>
     public static bool RetainsKind(string kind) => kind is "etw-file-io" or "lifecycle-trace" or "lock-file";
 
-    [GeneratedRegex("^[0-9a-f]{64}$")]
+    [GeneratedRegex(@"\A[0-9a-f]{64}\z")]
     private static partial Regex Sha256Pattern();
 
     internal static bool IsValidSha256(string? sha256) =>
-        sha256 is not null && Sha256Pattern().IsMatch(sha256);
+        sha256 is { Length: 64 } && Sha256Pattern().IsMatch(sha256);
 
     internal static void RequireSha256(string sha256, string paramName)
     {
