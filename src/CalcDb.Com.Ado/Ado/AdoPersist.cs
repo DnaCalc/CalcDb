@@ -1468,20 +1468,40 @@ internal static unsafe class AdoXmlPersistCodec
                 }
                 else if (child.Name == rsNs + "insert")
                 {
-                    foreach (XElement insRow in child.Elements(zNs + "row"))
+                    int insertCount = 0;
+                    foreach (XElement insChild in child.Elements())
                     {
-                        OwnedVariant[] vals = ParseXmlRowElement(insRow, columns);
+                        if (insChild.Name != zNs + "row")
+                        {
+                            goto InvalidXml;
+                        }
+                        OwnedVariant[] vals = ParseXmlRowElement(insChild, columns);
                         isUpdatable = true;
                         rows.Add(new PersistedRow(ClientRowState.New, vals, AdoAdtgCodec.CreateNullVariants(columns.Count), new bool[columns.Count], ++stagingOrder));
+                        insertCount++;
+                    }
+                    if (insertCount == 0)
+                    {
+                        goto InvalidXml;
                     }
                 }
                 else if (child.Name == rsNs + "delete")
                 {
-                    foreach (XElement delRow in child.Elements(zNs + "row"))
+                    int deleteCount = 0;
+                    foreach (XElement delChild in child.Elements())
                     {
-                        OwnedVariant[] origVals = ParseXmlRowElement(delRow, columns);
+                        if (delChild.Name != zNs + "row")
+                        {
+                            goto InvalidXml;
+                        }
+                        OwnedVariant[] origVals = ParseXmlRowElement(delChild, columns);
                         isUpdatable = true;
                         rows.Add(new PersistedRow(ClientRowState.Deleted, AdoAdtgCodec.CloneVariants(origVals), origVals, new bool[columns.Count], ++stagingOrder));
+                        deleteCount++;
+                    }
+                    if (deleteCount == 0)
+                    {
+                        goto InvalidXml;
                     }
                 }
                 else
@@ -1617,7 +1637,25 @@ internal static unsafe class AdoXmlPersistCodec
             case 7:
                 {
                     double oa = val.Pointer->Double;
-                    DateTime dt = DateTime.FromOADate(oa);
+                    if (!double.IsFinite(oa) || oa <= -657435.0 || oa >= 2958466.0)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistXmlOutOfRangeDate",
+                            $"XML persistence for out-of-range OLE Automation Date {oa} on column '{col.Name}' is not recorded");
+                        return false;
+                    }
+                    DateTime dt;
+                    try
+                    {
+                        dt = DateTime.FromOADate(oa);
+                    }
+                    catch (ArgumentException)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistXmlOutOfRangeDate",
+                            $"XML persistence for out-of-range OLE Automation Date {oa} on column '{col.Name}' is not recorded");
+                        return false;
+                    }
                     formatted = dt.ToString("yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture).TrimEnd('0').TrimEnd('.');
                     return true;
                 }

@@ -344,9 +344,11 @@ internal sealed unsafe class AdoFilterExpression
                 }
             case VarType.R4:
                 {
-                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
+                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)
+                        || !double.IsFinite(d)
+                        || Math.Abs(d) > float.MaxValue)
                     {
-                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable numeric literal '{lit.Text}' (not recorded)");
+                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable or out-of-range numeric literal '{lit.Text}' (not recorded)");
                         return false;
                     }
                     float f = BitConverter.Int32BitsToSingle((int)v->Int64);
@@ -355,9 +357,10 @@ internal sealed unsafe class AdoFilterExpression
                 }
             case VarType.R8:
                 {
-                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
+                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)
+                        || !double.IsFinite(d))
                     {
-                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable numeric literal '{lit.Text}' (not recorded)");
+                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable or out-of-range numeric literal '{lit.Text}' (not recorded)");
                         return false;
                     }
                     cmp = v->Double.CompareTo(d);
@@ -722,6 +725,15 @@ internal sealed unsafe class AdoFilterExpression
                 if (close < 0)
                 {
                     adoError = AdoErrors.ArgumentsWrongType;
+                    return false;
+                }
+                if (close + 1 < _src.Length && _src[close + 1] == '"')
+                {
+                    // No retained ACE record decides doubled "" inside double-quoted Filter literals (only S = "alpha"
+                    // is recorded in evidence/r-ado-1b/view-filter-literals #155); refuse honestly by name.
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoFilterDoubleQuotedEscape",
+                        "Recordset.Filter/Find doubled \"\" inside a double-quoted literal is not recorded");
                     return false;
                 }
                 _pos = close + 1;

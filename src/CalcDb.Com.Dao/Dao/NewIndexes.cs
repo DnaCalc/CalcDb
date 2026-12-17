@@ -88,7 +88,7 @@ internal sealed unsafe class NewIndexObject : DaoObject
     /// <summary>True once appended to an attached TableDef's Indexes collection.</summary>
     public bool IsAttached => _attachedIndex is not null;
 
-    public override bool Invalid => _attachedIndex is { Invalid: true };
+    public override bool Invalid => _attachedIndex is { Invalid: true } || AppendedTo is { Invalid: true };
 
     protected override OperationTable Table => Operations;
 
@@ -158,7 +158,7 @@ internal sealed unsafe class NewIndexObject : DaoObject
         {
             return attached.Run(Decl.Member(memberName, kind), args);
         }
-        return draftOp(x);
+        return x.Invalid ? x.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(x);
     }
 
     protected override void OnFinalRelease()

@@ -170,15 +170,30 @@ public static unsafe class ByRefVariants
         VarType targetType = targetRef->Type & ~VarType.ByRef;
         nint targetPtr = targetRef->Pointer;
 
+        if (!TryDereference(newValue, out NativeVariant effective, out _))
+        {
+            hresult = VarTypes.IsByRef(newValue->Type) && newValue->Pointer == 0
+                ? OleAut.E_INVALIDARG
+                : OleAut.DISP_E_BADVARTYPE;
+            return false;
+        }
+
         if (targetType == VarType.Variant)
         {
             NativeVariant staged = default;
             OleAut.VariantInit(&staged);
-            int copyHr = OleAut.VariantCopyInd(&staged, newValue);
-            if (copyHr != OleAut.S_OK)
+            if (VarTypes.IsArray(effective.Type) && effective.Pointer == 0)
             {
-                hresult = copyHr;
-                return false;
+                staged = effective;
+            }
+            else
+            {
+                int copyHr = OleAut.VariantCopyInd(&staged, &effective);
+                if (copyHr != OleAut.S_OK)
+                {
+                    hresult = copyHr;
+                    return false;
+                }
             }
             NativeVariant* dest = (NativeVariant*)targetPtr;
             int clearHr = OleAut.VariantClear(dest);
@@ -191,12 +206,6 @@ public static unsafe class ByRefVariants
             *dest = staged;
             hresult = OleAut.S_OK;
             return true;
-        }
-
-        if (!TryDereference(newValue, out NativeVariant effective, out _))
-        {
-            hresult = OleAut.DISP_E_BADVARTYPE;
-            return false;
         }
 
         if (targetType == VarType.Bstr)
@@ -224,7 +233,7 @@ public static unsafe class ByRefVariants
             {
                 NativeVariant staged = default;
                 OleAut.VariantInit(&staged);
-                int hr = OleAut.VariantChangeTypeEx(&staged, newValue, lcid, 0, (ushort)VarType.Bstr);
+                int hr = OleAut.VariantChangeTypeEx(&staged, &effective, lcid, 0, (ushort)VarType.Bstr);
                 if (hr < 0)
                 {
                     hresult = hr;
@@ -255,9 +264,25 @@ public static unsafe class ByRefVariants
                 hresult = OleAut.DISP_E_TYPEMISMATCH;
                 return false;
             }
+            if (effective.Pointer == 0)
+            {
+                nint oldNullPsa = *(nint*)targetPtr;
+                if (oldNullPsa != 0)
+                {
+                    int destroyNullHr = OleAut.SafeArrayDestroy(oldNullPsa);
+                    if (destroyNullHr != OleAut.S_OK)
+                    {
+                        hresult = destroyNullHr;
+                        return false;
+                    }
+                }
+                *(nint*)targetPtr = 0;
+                hresult = OleAut.S_OK;
+                return true;
+            }
             NativeVariant staged = default;
             OleAut.VariantInit(&staged);
-            int copyHr = OleAut.VariantCopyInd(&staged, newValue);
+            int copyHr = OleAut.VariantCopyInd(&staged, &effective);
             if (copyHr != OleAut.S_OK)
             {
                 hresult = copyHr;
@@ -294,7 +319,7 @@ public static unsafe class ByRefVariants
             {
                 NativeVariant staged = default;
                 OleAut.VariantInit(&staged);
-                int hr = OleAut.VariantChangeTypeEx(&staged, newValue, lcid, 0, (ushort)targetType);
+                int hr = OleAut.VariantChangeTypeEx(&staged, &effective, lcid, 0, (ushort)targetType);
                 if (hr < 0)
                 {
                     hresult = hr;
@@ -328,7 +353,7 @@ public static unsafe class ByRefVariants
             else if (coerce)
             {
                 OleAut.VariantInit(&staged);
-                int hr = OleAut.VariantChangeTypeEx(&staged, newValue, lcid, 0, (ushort)VarType.Decimal);
+                int hr = OleAut.VariantChangeTypeEx(&staged, &effective, lcid, 0, (ushort)VarType.Decimal);
                 if (hr < 0)
                 {
                     hresult = hr;
@@ -356,7 +381,7 @@ public static unsafe class ByRefVariants
             else if (coerce)
             {
                 OleAut.VariantInit(&staged);
-                int hr = OleAut.VariantChangeTypeEx(&staged, newValue, lcid, 0, (ushort)targetType);
+                int hr = OleAut.VariantChangeTypeEx(&staged, &effective, lcid, 0, (ushort)targetType);
                 if (hr < 0)
                 {
                     _ = OleAut.VariantClear(&staged);

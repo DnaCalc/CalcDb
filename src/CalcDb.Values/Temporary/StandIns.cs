@@ -234,11 +234,8 @@ internal static unsafe partial class StandIns
         {
             return OleAut.NotAvailableOnPlatform;
         }
-        int clear = Clear(dest);
-        if (clear != OleAut.S_OK)
-        {
-            return clear;
-        }
+        // Stage owned payloads (SAFEARRAY copy / BSTR copy / COM AddRef) BEFORE Clear(dest)
+        // so aliased or locked targets never trigger UAF or lose their existing payload on failure.
         NativeVariant copy = *src;
         if ((vt & VarType.ByRef) == 0)
         {
@@ -262,6 +259,15 @@ internal static unsafe partial class StandIns
             {
                 _ = OleAut.AddRef(src->Pointer);
             }
+        }
+        int clear = Clear(dest);
+        if (clear != OleAut.S_OK)
+        {
+            if ((vt & VarType.ByRef) == 0)
+            {
+                _ = Clear(&copy);
+            }
+            return clear;
         }
         *dest = copy;
         return OleAut.S_OK;
@@ -295,18 +301,40 @@ internal static unsafe partial class StandIns
             }
             return Copy(dest, inner);
         }
+        if ((target & VarType.Array) != 0)
+        {
+            // Stage array copy BEFORE Clear(dest) so self-aliased VT_BYREF | VT_ARRAY pointing at &dest->Pointer
+            // never triggers UAF or corrupts a locked destination array (II-13 §9, T-INT-37).
+            nint psa = *(nint*)reference;
+            value.Vt = (ushort)target;
+            if (psa != 0)
+            {
+                int hr = CopyArray(psa, out nint copied);
+                if (hr != OleAut.S_OK)
+                {
+                    return hr;
+                }
+                value.Pointer = copied;
+            }
+            int clearArr = Clear(dest);
+            if (clearArr != OleAut.S_OK)
+            {
+                _ = Clear(&value);
+                return clearArr;
+            }
+            *dest = value;
+            return OleAut.S_OK;
+        }
         int size = ElementSize(target);
-        if ((target & VarType.Array) != 0 || target is VarType.Record or VarType.Decimal || size == 0)
+        if (target is VarType.Record or VarType.Decimal || size == 0)
         {
             return OleAut.NotAvailableOnPlatform;
         }
         value.Vt = (ushort)target;
         Buffer.MemoryCopy(reference, &value.Int64, 8, size);
-        int clear = Clear(dest);
-        if (clear != OleAut.S_OK)
-        {
-            return clear;
-        }
+        // Stage owned payloads (BSTR copy / COM AddRef) BEFORE Clear(dest) so self-aliased
+        // VT_BYREF | VT_BSTR or VT_BYREF | VT_DISPATCH/VT_UNKNOWN pointing at &dest->Pointer
+        // never triggers a use-after-free (II-13 §9, T-INT-37).
         if (target == VarType.Bstr)
         {
             value.Pointer = CopyBstr(value.Pointer);
@@ -314,6 +342,12 @@ internal static unsafe partial class StandIns
         else if (target is VarType.Unknown or VarType.Dispatch && value.Pointer != 0)
         {
             _ = OleAut.AddRef(value.Pointer);
+        }
+        int clear = Clear(dest);
+        if (clear != OleAut.S_OK)
+        {
+            _ = Clear(&value);
+            return clear;
         }
         *dest = value;
         return OleAut.S_OK;
