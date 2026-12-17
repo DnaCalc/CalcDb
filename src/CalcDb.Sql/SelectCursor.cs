@@ -6363,6 +6363,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (textScratch is not null)
                     {
                         ArrayPool<char>.Shared.Return(textScratch);
+                        textScratch = null;
                     }
                     textScratch = ArrayPool<char>.Shared.Rent(Math.Max(256, chars.Length));
                 }
@@ -7080,6 +7081,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
+                ClearProbe(probe, n);
                 ClearSlots(values);
             }
             var distinctRows = new List<ResultRow>(kept.Count);
@@ -7599,6 +7601,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
+                ClearProbe(probe, keys);
                 groupCompositeKeys.Dispose();
             }
             if (unprobedMixedBigInt is not null)
@@ -8403,6 +8406,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             finally
             {
+                ClearProbe(probe, keys);
                 groupCompositeKeys.Dispose();
                 if (fixedTextVariants is not null)
                 {
@@ -8624,6 +8628,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (_probeBuf is not null)
                     {
                         ArrayPool<byte>.Shared.Return(_probeBuf);
+                        _probeBuf = null;
                     }
                     _probeBuf = ArrayPool<byte>.Shared.Rent(need);
                 }

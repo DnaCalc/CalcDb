@@ -549,7 +549,7 @@ internal static unsafe class AdoFieldValues
                 }
                 return CallResult.OfOwnedBstr(v.Pointer == 0
                     ? Bstrs.FromUnits(0, 0, static (_, _) => { })
-                    : Bstrs.FromUnits(Bstrs.Chars(v.Pointer).Length, v.Pointer, static (dest, src) => Bstrs.Chars(src).CopyTo(dest)));
+                    : Bstrs.FromBytes(Bstrs.Bytes(v.Pointer)));
             default:
                 {
                     OwnedVariant? ov = FromSqlVariant(v, desc, isClientCursor, out refusal);
@@ -585,7 +585,7 @@ internal static unsafe class AdoFieldValues
             case VarType.Bstr:
                 return cell->Pointer == 0
                     ? CallResult.OfOwnedBstr(0)
-                    : CallResult.OfOwnedBstr(Bstrs.FromUnits(Bstrs.Chars(cell->Pointer).Length, cell->Pointer, static (dest, src) => Bstrs.Chars(src).CopyTo(dest)));
+                    : CallResult.OfOwnedBstr(Bstrs.FromBytes(Bstrs.Bytes(cell->Pointer)));
             default:
                 return CallResult.Of(preserveReference ? source.CopyPreservingReference() : Clone(source));
         }

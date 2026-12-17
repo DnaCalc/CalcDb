@@ -4067,13 +4067,21 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             nint array = rows == 0
                 ? SafeArrays.Create(VarType.Variant, (0, 0), (0, colCount))
                 : SafeArrays.Create(VarType.Variant, (0, colCount), (0, outputRows));
-            NativeVariant* data = rows == 0 || colCount == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
-            for (int i = 0; i < cells.Count; i++)
+            try
             {
-                data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
-                cells[i] = default;
+                NativeVariant* data = rows == 0 || colCount == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
+                for (int i = 0; i < cells.Count; i++)
+                {
+                    data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
+                    cells[i] = default;
+                }
+                return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
             }
-            return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
+            catch
+            {
+                OleAut.SafeArrayDestroy(array);
+                throw;
+            }
         }
         finally
         {
@@ -4887,12 +4895,23 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private SourceCacheEntry[]? _sourceCache;
     private ulong _sourceCacheSerial;
+    private int _sourceCacheSqlGen;
+    private int _sourceCacheCatalogEpoch;
+    private PrivateOverlay? _sourceCacheOverlay;
     private BoundSelect? _sourceCachePlan;
 
     private SourceCacheEntry[] EnsureSourceCache()
     {
         ulong serial = Database.Session.Cache.PublishedSerial;
-        if (_sourceCache is { } cached && _sourceCacheSerial == serial && ReferenceEquals(_sourceCachePlan, Plan))
+        int sqlGen = Database.SqlSchemaGeneration;
+        int catalogEpoch = Database.ExternalCatalogEpoch;
+        PrivateOverlay? overlay = Database.Workspace.Transactions.OverlayOf(Database.Session.Cache);
+        if (_sourceCache is { } cached
+            && _sourceCacheSerial == serial
+            && _sourceCacheSqlGen == sqlGen
+            && _sourceCacheCatalogEpoch == catalogEpoch
+            && ReferenceEquals(_sourceCacheOverlay, overlay)
+            && ReferenceEquals(_sourceCachePlan, Plan))
         {
             return cached;
         }
@@ -4906,6 +4925,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         _sourceCache = entries;
         _sourceCacheSerial = serial;
+        _sourceCacheSqlGen = sqlGen;
+        _sourceCacheCatalogEpoch = catalogEpoch;
+        _sourceCacheOverlay = overlay;
         _sourceCachePlan = Plan;
         return entries;
     }

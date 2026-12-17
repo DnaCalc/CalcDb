@@ -1602,13 +1602,21 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             nint array = rows == 0
                 ? SafeArrays.Create(VarType.Variant, (0, 0), (0, columns.Count))
                 : SafeArrays.Create(VarType.Variant, (0, columns.Count), (0, rows));
-            NativeVariant* data = rows == 0 || columns.Count == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
-            for (int i = 0; i < cells.Count; i++)
+            try
             {
-                data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
-                cells[i] = default;
+                NativeVariant* data = rows == 0 || columns.Count == 0 ? null : (NativeVariant*)SafeArrays.ElementPointer(array, 0, 0);
+                for (int i = 0; i < cells.Count; i++)
+                {
+                    data[i] = cells[i]; // dimension 1 (the field) varies fastest; ownership moves to SAFEARRAY
+                    cells[i] = default;
+                }
+                return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
             }
-            return CallResult.Of(OwnedVariant.TakeArray(array, VarType.Variant));
+            catch
+            {
+                OleAut.SafeArrayDestroy(array);
+                throw;
+            }
         }
         finally
         {
@@ -1636,6 +1644,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             NativeVariant v = cells[i];
             if (v.Vt != 0)
             {
+                cells[i] = default;
                 OleAut.VariantClear(&v);
             }
         }

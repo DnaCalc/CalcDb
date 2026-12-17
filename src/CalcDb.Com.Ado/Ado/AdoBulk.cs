@@ -142,16 +142,15 @@ internal static unsafe class AdoBulk
                         TransferCell(val, dst);
                     }
                 }
+                rs.AdvancePositionAfterBulk(startIndex + rowCount);
+                rs.ClearConnectionErrors();
+                return CallResult.Of(OwnedVariant.TakeArray(psaDirect, VarType.Variant));
             }
             catch
             {
                 OleAut.SafeArrayDestroy(psaDirect);
                 throw;
             }
-
-            rs.AdvancePositionAfterBulk(startIndex + rowCount);
-            rs.ClearConnectionErrors();
-            return CallResult.Of(OwnedVariant.TakeArray(psaDirect, VarType.Variant));
         }
 
         // Unknown-count cursor (e.g. server ForwardOnly): flat NativeVariant buffer avoids per-cell OwnedVariant allocations (D-STRING-1, The Plan §3.2).
@@ -206,6 +205,9 @@ internal static unsafe class AdoBulk
                         idx++;
                     }
                 }
+                rs.AdvancePositionAfterBulk(current);
+                rs.ClearConnectionErrors();
+                return CallResult.Of(OwnedVariant.TakeArray(psa, VarType.Variant));
             }
             catch
             {
@@ -216,10 +218,6 @@ internal static unsafe class AdoBulk
             {
                 ClearCells(flatCells);
             }
-
-            rs.AdvancePositionAfterBulk(current);
-            rs.ClearConnectionErrors();
-            return CallResult.Of(OwnedVariant.TakeArray(psa, VarType.Variant));
         }
         catch
         {
