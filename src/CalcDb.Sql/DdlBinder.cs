@@ -1006,7 +1006,20 @@ public static class DdlBinder
                 {
                     sb.Append(", ");
                 }
-                sb.Append(p.Name).Append(' ');
+                if (p.WasDelimited || !IsPlainProcedureParameterName(p.Name))
+                {
+                    if (string.IsNullOrWhiteSpace(p.Name)
+                        || p.Name.IndexOfAny(['[', ']']) >= 0
+                        || p.Name.Any(char.IsControl))
+                    {
+                        return Fail(BindOpen("NotModelled.QueryDefDelimitedIdentifier", $"CREATE PROCEDURE parameter name '[{p.Name}]' contains disallowed bracket, whitespace-only, or control characters"), out failure);
+                    }
+                    sb.Append('[').Append(p.Name).Append("] ");
+                }
+                else
+                {
+                    sb.Append(p.Name).Append(' ');
+                }
                 switch (p.DataType.Kind)
                 {
                     case DdlTypeKind.Long:
@@ -1034,6 +1047,28 @@ public static class DdlBinder
         failure = null;
         return new BoundDdl(stmt, BoundDdlKind.CreateQuery, CreateQuery: new CreateQueryDefRequest(stmt.ProcedureName, compiled.Family, compiled.Rows!, IsAdoDdl: true));
     }
+
+    private static bool IsPlainProcedureParameterName(string name)
+    {
+        if (name.Length == 0 || !(char.IsLetter(name[0]) || name[0] == '_'))
+        {
+            return false;
+        }
+        foreach (char c in name)
+        {
+            bool valid = char.IsLetterOrDigit(c)
+                || c == '_'
+                || (c > 0x7F && !char.IsWhiteSpace(c) && !char.IsControl(c));
+            if (!valid)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsCalculatedColumn(ColumnDescriptor col) =>
+        col.CalculatedResultType is not null || ScalarCodecs.IsCalculated(col, D.Payload);
 
     private static BoundDdl? BindDropQuery(DdlStatement stmt, string name, out SqlFailure? failure, SchemaRoute route)
     {
@@ -2148,6 +2183,10 @@ public static class DdlBinder
                     return BindAce(3018, SqlMessages.CouldNotFindField);
                 }
                 ColumnDescriptor existing = table.Columns[existingIdx];
+                if (IsCalculatedColumn(existing))
+                {
+                    return BindOpen("NotModelled.DdlCalculatedColumn", $"ALTER TABLE ALTER COLUMN on calculated column '{existing.Name}' is not recorded");
+                }
                 if (alterCol.DataType.Kind == DdlTypeKind.Counter && !existing.IsAutoNumber)
                 {
                     // r-def-expr-sql/ddl-alter-column-forms: changing a non-AutoNumber column to COUNTER fails 3259;
@@ -2273,12 +2312,17 @@ public static class DdlBinder
                 {
                     return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{setDef.ColumnName}' SET DEFAULT on nonexistent column is not recorded");
                 }
+                ColumnDescriptor setDefCol = table.Columns[existingIdx];
+                if (IsCalculatedColumn(setDefCol))
+                {
+                    return BindOpen("NotModelled.DdlCalculatedColumn", $"ALTER TABLE ALTER COLUMN '{setDefCol.Name}' SET DEFAULT on calculated column is not recorded");
+                }
                 boundPlan = new BoundDdl(
                     stmt,
                     BoundDdlKind.AlterModifyColumn,
                     AlterModifyColumn: new AlterModifyColumnRequest(
                         stmt.TableName,
-                        table.Columns[existingIdx].Name,
+                        setDefCol.Name,
                         AlterColumnKind.SetDefault,
                         Route: route,
                         DefaultValue: setDef.DefaultExpression));
@@ -2295,12 +2339,17 @@ public static class DdlBinder
                 {
                     return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{dropDef.ColumnName}' DROP DEFAULT on nonexistent column is not recorded");
                 }
+                ColumnDescriptor dropDefCol = table.Columns[existingIdx];
+                if (IsCalculatedColumn(dropDefCol))
+                {
+                    return BindOpen("NotModelled.DdlCalculatedColumn", $"ALTER TABLE ALTER COLUMN '{dropDefCol.Name}' DROP DEFAULT on calculated column is not recorded");
+                }
                 boundPlan = new BoundDdl(
                     stmt,
                     BoundDdlKind.AlterModifyColumn,
                     AlterModifyColumn: new AlterModifyColumnRequest(
                         stmt.TableName,
-                        table.Columns[existingIdx].Name,
+                        dropDefCol.Name,
                         AlterColumnKind.DropDefault,
                         Route: route));
                 return null;

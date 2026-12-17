@@ -162,8 +162,22 @@ public sealed class SelectSyntax : IDisposable
     }
 }
 
+/// <summary>Classification of a parsed item inside a crosstab <c>PIVOT expr IN (...)</c> fixed heading list.</summary>
+internal enum PivotInItemKind : byte
+{
+    Raw = 0,
+    TextLiteral = 1,
+    DateLiteral = 2,
+}
+
 /// <summary>An item inside a crosstab <c>PIVOT expr IN (...)</c> fixed heading list.</summary>
-internal sealed record PivotInItem(string RawText, bool IsQuoted, int Offset);
+internal sealed record PivotInItem(
+    string RawText,
+    bool IsQuoted,
+    int Offset,
+    PivotInItemKind Kind = PivotInItemKind.Raw,
+    string? UnescapedText = null,
+    double? DateValue = null);
 
 /// <summary>
 /// A parsed Access crosstab clause (<c>TRANSFORM expr [AS alias] SELECT ... FROM ... GROUP BY ... PIVOT expr [IN (...)]</c>)
@@ -1569,9 +1583,15 @@ public static class SqlParser
                 {
                     return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
                 }
+                bool isQuoted = raw.Length >= 2 && ((raw[0] == '\'' && raw[^1] == '\'') || (raw[0] == '"' && raw[^1] == '"'));
                 bool looksSelect = raw.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
                     && (raw.Length == 6 || char.IsWhiteSpace(raw[6]));
-                if (!looksSelect)
+                if (looksSelect)
+                {
+                    // r-sql-13b/pivot-in-list-forms call 85: PIVOT p IN (SELECT p FROM PV) treats the text as a literal heading.
+                    items.Add(new PivotInItem(raw, isQuoted, itemStart));
+                }
+                else
                 {
                     using ExpressionSyntax parsed = ExpressionSyntax.ParseFragment(raw, 0, ParseSubquery, out int consumed);
                     if (parsed.Failure is { } itemFailure)
@@ -1590,9 +1610,29 @@ public static class SqlParser
                         int stop = FindCloseParenAfter(_p);
                         return new SqlFailure(SqlPhase.Parse, 3075, $"{StripInExpression(ExpressionMessages.MissingOperator)}{SqlFailure.QueryExpression}{s[pivotStart..stop].TrimEnd()}'.") { ExcerptExact = true };
                     }
+                    SyntaxNode? root = parsed.Root;
+                    if (root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } unescaped })
+                    {
+                        items.Add(new PivotInItem(raw, IsQuoted: true, itemStart, PivotInItemKind.TextLiteral, UnescapedText: unescaped));
+                    }
+                    else if (root is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Date } && root.Value.Vt == (ushort)CalcDb.Foundation.VarType.Date)
+                    {
+                        items.Add(new PivotInItem(raw, IsQuoted: false, itemStart, PivotInItemKind.DateLiteral, DateValue: root.Value.Double));
+                    }
+                    else if (root is { Kind: SyntaxKind.Literal }
+                        || root is { Kind: SyntaxKind.Unary, Operation: CalcDb.Values.Scalar.ScalarOperation.Negate, Left: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } }
+                        || root is { Kind: SyntaxKind.Name }
+                        || (isQuoted && root is { Kind: SyntaxKind.Binary, Operation: CalcDb.Values.Scalar.ScalarOperation.Concatenate, Left: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text }, Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } }))
+                    {
+                        // r-sql-13b/pivot-in-list-forms calls 5, 25 ('a' & ''), 45, 55, 75 ([p1]), 115 (-5), 155 (True/False), 165 (-1),
+                        // r-sql-13b/pivot-parameter-positions pp0 (pa).
+                        items.Add(new PivotInItem(raw, isQuoted, itemStart));
+                    }
+                    else
+                    {
+                        return Open("NotModelled.PivotInExpression", $"non-literal expression '{raw}' in PIVOT ... IN (...) (not recorded in r-sql-13b/pivot-in-list-forms)");
+                    }
                 }
-                bool isQuoted = raw.Length >= 2 && ((raw[0] == '\'' && raw[^1] == '\'') || (raw[0] == '"' && raw[^1] == '"'));
-                items.Add(new PivotInItem(raw, isQuoted, itemStart));
                 if (TakeSymbol(','))
                 {
                     continue;

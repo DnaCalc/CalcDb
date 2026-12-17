@@ -303,6 +303,7 @@ public sealed record QueryParameter(string Name, int DaoType, bool Declared, int
         7 => VarType.R8,
         8 => VarType.Date,
         9 or 11 => VarType.Array | VarType.UI1,
+        19 => VarType.I8,
         _ => VarType.Bstr,
     };
 }
@@ -707,6 +708,20 @@ internal static class CrosstabHeading
     public static BoundPivotInEntry ParseInEntry(PivotInItem item, int? pivotDaoType)
     {
         string raw = item.RawText;
+        if (item.Kind == PivotInItemKind.TextLiteral)
+        {
+            string inner = item.UnescapedText ?? "";
+            if (inner.Length == 0)
+            {
+                // r-sql-13b/pivot-in-list-forms call 95 (qs10): PIVOT p IN ('') produces heading "<>" and matches Null rows like IN (Null).
+                return new BoundPivotInEntry("<>", PivotInMatchKind.Null, null, false, 0, 0);
+            }
+            return new BoundPivotInEntry(Sanitize(inner, trimTrailing: false), PivotInMatchKind.Text, inner, false, 0, 0);
+        }
+        if (item.Kind == PivotInItemKind.DateLiteral && item.DateValue is double parsedOaDate)
+        {
+            return new BoundPivotInEntry(DateTime.FromOADate(parsedOaDate).ToString("yyyy/MM/dd", CultureInfo.InvariantCulture), PivotInMatchKind.Date, raw, false, 0, parsedOaDate);
+        }
         if (item.IsQuoted)
         {
             string inner = raw[1..^1];
@@ -728,10 +743,10 @@ internal static class CrosstabHeading
         }
         if (raw.Length >= 2 && raw[0] == '#' && raw[^1] == '#')
         {
-            string dateText = raw[1..^1].Trim();
-            if (DateTime.TryParse(dateText, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out DateTime dt))
+            ReadOnlySpan<char> dateText = raw.AsSpan(1, raw.Length - 2).Trim();
+            if (ScalarLiterals.TryDate(dateText, out NativeVariant dateVar))
             {
-                return new BoundPivotInEntry(dt.ToString("yyyy/MM/dd", CultureInfo.InvariantCulture), PivotInMatchKind.Date, raw, false, 0, dt.ToOADate());
+                return new BoundPivotInEntry(DateTime.FromOADate(dateVar.Double).ToString("yyyy/MM/dd", CultureInfo.InvariantCulture), PivotInMatchKind.Date, raw, false, 0, dateVar.Double);
             }
         }
         if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double num))
@@ -1624,9 +1639,11 @@ public sealed class BoundSelect : IDisposable
             }
             UnionConversion conversion = conversions[i];
             int? size = sizes[i];
-            bool allowBinarySlot = conversion.Target == (VarType.Array | VarType.UI1);
-            var slotSchema = new FixedDerivedSlot(new SlotBinding(i, conversion.Target, conversion.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, AllowBareBinary: allowBinarySlot));
-            BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBinarySlot)!;
+            bool isExtDt = conversion.DaoType == 26;
+            bool isGuid = conversion.DaoType == 15;
+            bool allowBinarySlot = conversion.Target == (VarType.Array | VarType.UI1) && !isExtDt;
+            var slotSchema = new FixedDerivedSlot(new SlotBinding(i, conversion.Target, conversion.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, IsExtendedDateTime: isExtDt, IsGuid: isGuid, AllowBareBinary: allowBinarySlot, AllowBareGuid: isGuid));
+            BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[i].Name }, slotSchema, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBinarySlot, allowBareGuid: isGuid)!;
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, 0, Source.Length);
@@ -1676,13 +1693,29 @@ public sealed class BoundSelect : IDisposable
                         // r-sql-13b/union-order-by-forms calls 45 (ORDER BY 1 DESC) and 105 (ORDER BY 2, 1):
                         // 1-based ordinal selects slot (pos - 1) directly (safe even with duplicate output column names).
                         UnionConversion conv = conversions[pos - 1];
-                        var posSchema = new FixedDerivedSlot(new SlotBinding(pos - 1, conv.Target, conv.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived));
-                        BoundExpression? posKey = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[pos - 1].Name }, posSchema, Context, HostContext, out ExpressionFailure? pf);
+                        bool posGuid = conv.DaoType == 15;
+                        var posSchema = new FixedDerivedSlot(new SlotBinding(
+                            pos - 1,
+                            conv.Target,
+                            conv.DaoType == 1 ? StaticType.Boolean : StaticType.Value,
+                            OperandOrigin.Derived,
+                            IsExtendedDateTime: conv.DaoType == 26,
+                            IsGuid: posGuid,
+                            AllowBareBinary: conv.DaoType is 9 or 11,
+                            AllowBareGuid: posGuid));
+                        BoundExpression? posKey = BoundExpression.Bind(
+                            new SyntaxNode { Kind = SyntaxKind.Name, Text = Arms[0].ColumnList[pos - 1].Name },
+                            posSchema,
+                            Context,
+                            HostContext,
+                            out ExpressionFailure? pf,
+                            allowBareBinary: conv.DaoType == 9,
+                            allowBareGuid: posGuid);
                         if (pf is not null)
                         {
                             return SqlFailure.Of(pf, SqlPhase.Bind, Source, o.Expression.Start, o.Expression.End);
                         }
-                        Order.Add(new OrderKey(posKey!, o.Descending));
+                        Order.Add(new OrderKey(posKey!, o.Descending, MemoPrefix: conv.DaoType == 12, IsGuid: posGuid));
                         continue;
                     }
                     return SqlFailure.Ace(SqlPhase.Bind, 3070, $"The Microsoft Access database engine does not recognize '{o.Expression.Text(Source).Trim()}' as a valid field name or expression.");
@@ -1696,12 +1729,25 @@ public sealed class BoundSelect : IDisposable
                 string compacted = CompactExpressionQuote(o.Expression.Text(Source).Trim());
                 return SqlFailure.Ace(SqlPhase.Bind, 3351, $"The ORDER BY expression ({compacted}) includes fields that are not selected by the query. Only those fields requested in the first query can be included in an ORDER BY expression.");
             }
-            BoundExpression? key = BoundExpression.Bind(o.Expression.Syntax.Root!, output, Context, HostContext, out ExpressionFailure? f);
+            UnionConversion? namedConv = output.Substitute(o.Expression.Syntax.Root!) is { } namedSlot
+                && namedSlot.Slot >= 0
+                && namedSlot.Slot < conversions.Length
+                ? conversions[namedSlot.Slot]
+                : null;
+            bool namedGuid = namedConv?.DaoType == 15;
+            BoundExpression? key = BoundExpression.Bind(
+                o.Expression.Syntax.Root!,
+                output,
+                Context,
+                HostContext,
+                out ExpressionFailure? f,
+                allowBareBinary: namedConv?.DaoType == 9,
+                allowBareGuid: namedGuid);
             if (f is not null)
             {
                 return SqlFailure.Of(f, SqlPhase.Bind, Source, o.Expression.Start, o.Expression.End);
             }
-            Order.Add(new OrderKey(key!, o.Descending));
+            Order.Add(new OrderKey(key!, o.Descending, MemoPrefix: namedConv?.DaoType == 12, IsGuid: namedGuid));
         }
         return null;
     }
@@ -2089,7 +2135,7 @@ public sealed class BoundSelect : IDisposable
             if (slot >= ParameterSlot0)
             {
                 QueryParameter p = parameters[slot - ParameterSlot0];
-                return (p.Declaring, p.DaoType == 20);
+                return (p.Declaring, p.DaoType is 20 or 26);
             }
             if (slot >= DerivedSlot0 && slot < ComplexSlot0)
             {
@@ -2136,7 +2182,17 @@ public sealed class BoundSelect : IDisposable
             {
                 QueryParameter dp = parameters[declaredIdx];
                 dp.Used = true;
-                return new SlotBinding(ParameterSlot0 + declaredIdx, dp.Declaring, dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value, OperandOrigin.Parameter, dp.DaoType == 20, IsDeclaredParameter: true, AllowBareBinary: dp.DaoType is 9 or 11);
+                bool isGuidParam = dp.DaoType == 15;
+                return new SlotBinding(
+                    ParameterSlot0 + declaredIdx,
+                    dp.Declaring,
+                    dp.DaoType == 1 ? StaticType.Boolean : StaticType.Value,
+                    OperandOrigin.Parameter,
+                    IsExtendedDateTime: dp.DaoType is 20 or 26,
+                    IsGuid: isGuidParam,
+                    AllowBareBinary: dp.DaoType is 9 or 11,
+                    IsDeclaredParameter: true,
+                    AllowBareGuid: isGuidParam);
             }
             if (Column(name, out _) is not null || (!TreatAliasesAsParameters && aliases.Contains(name)))
             {
@@ -2388,7 +2444,7 @@ public sealed class BoundSelect : IDisposable
         {
             if (slot < keys.Count)
             {
-                return (keyTypes[slot].Declared, keyFields[slot]?.Column.TypeCode == NativeTypes.ExtendedDateTime);
+                return (keyTypes[slot].Declared, IsExtendedDateTimeKey(slot));
             }
             if (slot < OuterSlot0)
             {
@@ -2445,6 +2501,50 @@ public sealed class BoundSelect : IDisposable
             return null;
         }
 
+        private bool IsExtendedDateTimeKey(int slot) =>
+            keyFields[slot]?.Column.TypeCode == NativeTypes.ExtendedDateTime
+            || keyStaticTypes[slot].FieldType == 26;
+
+        private bool IsGuidKey(int slot) =>
+            keyFields[slot]?.Column.TypeCode == NativeTypes.Guid
+            || keyStaticTypes[slot].FieldType == 15;
+
+        private SlotBinding GroupKeySlot(int slot)
+        {
+            bool isGuid = IsGuidKey(slot);
+            return new SlotBinding(
+                slot,
+                keyTypes[slot].Declared,
+                keyTypes[slot].Type,
+                OperandOrigin.Field,
+                IsExtendedDateTime: IsExtendedDateTimeKey(slot),
+                IsGuid: isGuid,
+                AllowBareGuid: isGuid);
+        }
+
+        public bool IsBareGuidSlot(SyntaxNode node)
+        {
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (SameExpression(node, keys[i]))
+                {
+                    return IsGuidKey(i);
+                }
+            }
+            if (node is { Kind: SyntaxKind.Name, Text: { } keyName } && FindKeySlot(keyName) is int keySlot and >= 0)
+            {
+                return IsGuidKey(keySlot);
+            }
+            for (int i = 0; i < aggregates.Count; i++)
+            {
+                if (ReferenceEquals(aggregates[i].Node, node))
+                {
+                    return aggregates[i].FieldType == 15;
+                }
+            }
+            return false;
+        }
+
         public override SlotBinding? Substitute(SyntaxNode node)
         {
             for (int i = 0; i < keys.Count; i++)
@@ -2452,14 +2552,14 @@ public sealed class BoundSelect : IDisposable
                 if (SameExpression(node, keys[i]))
                 {
                     keyReferenced[i] = true;
-                    return new SlotBinding(i, keyTypes[i].Declared, keyTypes[i].Type);
+                    return GroupKeySlot(i);
                 }
             }
             if (node is { Kind: SyntaxKind.Name, Text: { } keyName } && FindKeySlot(keyName) is int keySlot and >= 0)
             {
                 // r-sql-13b/sub-correlated-select-list #740: qualified outer reference (JA.g) to an unqualified GROUP BY key (g).
                 keyReferenced[keySlot] = true;
-                return new SlotBinding(keySlot, keyTypes[keySlot].Declared, keyTypes[keySlot].Type);
+                return GroupKeySlot(keySlot);
             }
             for (int i = 0; i < aggregates.Count; i++)
             {
@@ -4490,14 +4590,16 @@ public sealed class BoundSelect : IDisposable
             }
             int? daoType = ColumnFacts.DaoType(valCol);
             bool isBool = daoType == 1;
+            bool isGuid = daoType == 15;
             return new SlotBinding(
                 ComplexSlot0 + existingIdx,
                 isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(daoType),
                 isBool ? StaticType.Boolean : StaticType.Value,
                 OperandOrigin.Derived,
                 daoType == 26,
-                IsGuid: daoType == 15,
-                AllowBareBinary: daoType == 11);
+                IsGuid: isGuid,
+                AllowBareBinary: daoType is 9 or 11,
+                AllowBareGuid: isGuid);
         }
 
         private SqlFailure? BindPlainPositionKey(ResultColumn target, OrderItem o, out BoundExpression? key, out SyntaxNode keyRoot)
@@ -4525,8 +4627,8 @@ public sealed class BoundSelect : IDisposable
                 ResultColumn innerCol = bound.SourceList[posSrc].Subquery!.Columns[posCol];
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
                 bool isBool = innerCol.FieldType == 1;
-                var schema = new FixedDerivedSlot(new SlotBinding(derivedSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15));
-                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: true, allowBareGuid: true);
+                var schema = new FixedDerivedSlot(new SlotBinding(derivedSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15, AllowBareBinary: innerCol.FieldType is 9 or 11));
+                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: innerCol.FieldType == 9, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
             if (target.Program.BareSlot is int complexSlot && complexSlot >= ComplexSlot0 && complexSlot < ParameterSlot0)
@@ -4535,8 +4637,9 @@ public sealed class BoundSelect : IDisposable
                 int? ft = ColumnFacts.DaoType(exp.ValueColumn);
                 keyRoot = new SyntaxNode { Kind = SyntaxKind.Name, Text = target.Name };
                 bool isBool = ft == 1;
-                var schema = new FixedDerivedSlot(new SlotBinding(complexSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, ft == 26, IsGuid: ft == 15));
-                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: true, allowBareGuid: true);
+                bool isGuid = ft == 15;
+                var schema = new FixedDerivedSlot(new SlotBinding(complexSlot, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(ft), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, ft == 26, IsGuid: isGuid, AllowBareBinary: ft is 9 or 11, AllowBareGuid: isGuid));
+                key = BoundExpression.Bind(keyRoot, schema, _context, _hostContext, out ExpressionFailure? f, allowBareBinary: ft == 9, allowBareGuid: true);
                 return f is not null ? SqlFailure.Of(f, SqlPhase.Bind, syntax.Source, o.Expression.Start, o.Expression.End) : null;
             }
             keyRoot = o.Expression.Syntax.Root!;
@@ -6016,7 +6119,7 @@ public sealed class BoundSelect : IDisposable
                         ResultColumn innerCol = sub.Columns[i];
                         s.ReferencedColumns![i] = true;
                         bool isBool = innerCol.FieldType == 1 || innerCol.Program.Type == StaticType.Boolean;
-                        var slotBinding = new SlotBinding(DerivedSlot0 + i, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15);
+                        var slotBinding = new SlotBinding(DerivedSlot0 + i, isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(innerCol.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, innerCol.FieldType == 26, IsGuid: innerCol.FieldType == 15, AllowBareBinary: innerCol.FieldType is 9 or 11);
                         var schema = new FixedDerivedSlot(slotBinding);
                         BoundExpression program = BoundExpression.Bind(new SyntaxNode { Kind = SyntaxKind.Name, Text = innerCol.Name }, schema, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary: true, allowBareGuid: true)!;
                         if (failure is not null)
@@ -6361,10 +6464,12 @@ public sealed class BoundSelect : IDisposable
                 {
                     orderExpr = o.Expression;
                 }
+                SyntaxNode orderRoot = orderExpr.Syntax.Root!;
+                bool isGuidOrder = output.IsBareGuidSlot(orderRoot);
                 output.Item = orderExpr.Text(syntax.Source);
                 _scope.TreatAliasesAsParameters = true;
                 bool[] savedKeyRefs = [.. bound.KeyReferenced];
-                SqlFailure? of = Program(orderExpr, output, out BoundExpression? key);
+                SqlFailure? of = Program(orderExpr, output, out BoundExpression? key, allowBareGuid: isGuidOrder);
                 _scope.TreatAliasesAsParameters = false;
                 if (of is not null)
                 {
@@ -6382,13 +6487,12 @@ public sealed class BoundSelect : IDisposable
                     }
                 }
                 bool memoPrefix = bareGroupKey && bound.KeyMemoPrefix[key!.BareSlot!.Value];
-                SyntaxNode orderRoot = orderExpr.Syntax.Root!;
                 if (!memoPrefix && Walk(orderRoot).Any(n => (output.KeyColumn(n) is { } kc && EffectiveType(kc) == NativeTypes.Memo) || output.Aggregate(n)?.FieldType == 12))
                 {
                     key.Dispose();
                     return Open("NotModelled.LongValueOrder", "ORDER BY over a Memo expression or aggregate in a grouped SELECT");
                 }
-                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, IsMixedTextIIf(orderRoot)));
+                bound.Order.Add(new OrderKey(key!, o.Descending, memoPrefix, IsMixedTextIIf(orderRoot), isGuidOrder));
             }
             return null;
         }

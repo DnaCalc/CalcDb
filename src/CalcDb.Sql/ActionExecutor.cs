@@ -2109,6 +2109,11 @@ public static unsafe class ActionExecutor
                         return null;
                 }
             }
+            if (reader.Scan.LastFailure is { } scanFail)
+            {
+                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", scanFail.Predicate);
+                return null;
+            }
             failure = null;
             return ids;
         }
@@ -2575,16 +2580,8 @@ public static unsafe class ActionExecutor
                 // fractional digits to column.NumericScale ('12.34575' -> 12.3457), fails 3464 on bad text ('abc'),
                 // and fails 3761 when integer magnitude exceeds column.NumericPrecision ('999999999999999.0').
                 NativeVariant source = incoming;
-                if (column.NumericPrecision == 38 && column.NumericScale == 0)
-                {
-                    if (OwnedVariant.TryChangeScalar(&source, VarType.Decimal, context.Lcid, out converted, out _))
-                    {
-                        return true;
-                    }
-                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into DECIMAL(38,0) column '{column.Name}'");
-                    return false;
-                }
-                if (column.NumericPrecision is 0 or > 28 || column.NumericScale > column.NumericPrecision)
+                bool isDraftDecimal38 = column.NumericPrecision == 38 && column.NumericScale == 0;
+                if (!isDraftDecimal38 && (column.NumericPrecision is 0 or > 28 || column.NumericScale > column.NumericPrecision))
                 {
                     failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"DECIMAL({column.NumericPrecision},{column.NumericScale}) column '{column.Name}'");
                     return false;
@@ -2604,8 +2601,13 @@ public static unsafe class ActionExecutor
                         failure = SqlFailure.Ace(SqlPhase.Execute, AceError.Overflow, SqlMessages.Overflow);
                         return false;
                     }
-                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into DECIMAL column '{column.Name}' (hr 0x{hr:X8})");
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into DECIMAL({column.NumericPrecision},{column.NumericScale}) column '{column.Name}' (hr 0x{hr:X8})");
                     return false;
+                }
+                if (isDraftDecimal38)
+                {
+                    converted = decVar;
+                    return true;
                 }
                 DecimalValue dv = OwnedVariant.ReadDecimal(decVar);
                 UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;

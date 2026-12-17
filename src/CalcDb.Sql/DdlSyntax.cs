@@ -183,7 +183,7 @@ public sealed record AlterTableStatement(
     : DdlStatement(Source, DdlKind.AlterTable);
 
 /// <summary>One parameter declaration in ADO <c>CREATE PROCEDURE name (p1 LONG, p2 TEXT(20)) AS …</c> (r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-*).</summary>
-public sealed record DdlProcedureParameter(string Name, DdlDataType DataType);
+public sealed record DdlProcedureParameter(string Name, DdlDataType DataType, bool WasDelimited = false);
 
 /// <summary>ADO <c>CREATE VIEW name AS select_sql</c> (r-q50-jk44-ddl-vis/ddl-view-create-drop-*).</summary>
 public sealed record CreateViewStatement(
@@ -651,10 +651,9 @@ public static class DdlParser
                 return null;
             }
             Skip();
-            string body = s[_p..].Trim();
-            if (body.EndsWith(';'))
+            if (!TryTrimSingleTrailingSemicolon(s[_p..], out string body, out failure))
             {
-                body = body[..^1].TrimEnd();
+                return null;
             }
             if (body.Length == 0)
             {
@@ -663,6 +662,38 @@ public static class DdlParser
             }
             failure = null;
             return new CreateViewStatement(s, viewName, body);
+        }
+
+        private static bool TryTrimSingleTrailingSemicolon(string rawBody, out string body, out SqlFailure? failure)
+        {
+            body = "";
+            failure = null;
+            ReadOnlySpan<char> span = rawBody.AsSpan().Trim();
+            int searchStart = 0;
+            if (span.StartsWith("PARAMETERS", StringComparison.OrdinalIgnoreCase)
+                && (span.Length == 10 || !(char.IsLetterOrDigit(span[10]) || span[10] == '_')))
+            {
+                int paramSemi = SqlParser.FindTopLevelSemicolon(span);
+                if (paramSemi >= 0)
+                {
+                    searchStart = paramSemi + 1;
+                }
+            }
+            int semi = SqlParser.FindTopLevelSemicolon(span[searchStart..]);
+            if (semi >= 0)
+            {
+                int absSemi = searchStart + semi;
+                if (!span[(absSemi + 1)..].IsWhiteSpace())
+                {
+                    // Matches ExpectEnd (DdlTests.cs:527): trailing tokens or extra semicolons after ';' in DDL are unrecorded.
+                    failure = Open("NotModelled.DdlTrailingAfterSemicolon", "tokens after ';' in DDL statement (only terminating ';' is recorded)");
+                    return false;
+                }
+                body = span[..absSemi].TrimEnd().ToString();
+                return true;
+            }
+            body = span.ToString();
+            return true;
         }
 
         private CreateProcedureStatement? ParseCreateProcedure(out SqlFailure? failure)
@@ -683,28 +714,30 @@ public static class DdlParser
                 }
                 while (true)
                 {
-                        string? pName = ReadIdentifier(IdentifierMode.OtherDdlName, out SqlFailure? pNameFail);
-                        if (pName is null)
-                        {
-                            failure = pNameFail ?? Open("NotModelled.DdlCreateProcedureSyntax", "missing or malformed parameter name in CREATE PROCEDURE");
-                            return null;
-                        }
-                        DdlDataType? pType = ParseDataType(isAlter: true, allowAnsi92: false, out failure);
-                        if (pType is null)
-                        {
-                            return null;
-                        }
-                        parameters.Add(new DdlProcedureParameter(pName, pType));
-                        if (TakeSymbol(','))
-                        {
-                            continue;
-                        }
-                        if (TakeSymbol(')'))
-                        {
-                            break;
-                        }
-                        failure = Open("NotModelled.DdlCreateProcedureSyntax", "expected ',' or ')' in CREATE PROCEDURE parameter list");
+                    Skip();
+                    bool pWasDelimited = _p < s.Length && s[_p] is '[' or '`';
+                    string? pName = ReadIdentifier(IdentifierMode.OtherDdlName, out SqlFailure? pNameFail);
+                    if (pName is null)
+                    {
+                        failure = pNameFail ?? Open("NotModelled.DdlCreateProcedureSyntax", "missing or malformed parameter name in CREATE PROCEDURE");
                         return null;
+                    }
+                    DdlDataType? pType = ParseDataType(isAlter: true, allowAnsi92: false, out failure);
+                    if (pType is null)
+                    {
+                        return null;
+                    }
+                    parameters.Add(new DdlProcedureParameter(pName, pType, pWasDelimited));
+                    if (TakeSymbol(','))
+                    {
+                        continue;
+                    }
+                    if (TakeSymbol(')'))
+                    {
+                        break;
+                    }
+                    failure = Open("NotModelled.DdlCreateProcedureSyntax", "expected ',' or ')' in CREATE PROCEDURE parameter list");
+                    return null;
                 }
             }
             if (!TakeWord("AS"))
@@ -713,10 +746,9 @@ public static class DdlParser
                 return null;
             }
             Skip();
-            string body = s[_p..].Trim();
-            if (body.EndsWith(';'))
+            if (!TryTrimSingleTrailingSemicolon(s[_p..], out string body, out failure))
             {
-                body = body[..^1].TrimEnd();
+                return null;
             }
             if (body.Length == 0)
             {
