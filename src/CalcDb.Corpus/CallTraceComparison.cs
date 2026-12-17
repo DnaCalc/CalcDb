@@ -18,7 +18,7 @@ namespace CalcDb.Corpus;
 /// revision 13 task tpjw; revision 14 task t9vc, normalization <c>ace-clock-fields</c>) — and kept page-aligned
 /// <c>nativeRead</c> observations are compared by the same clock-field rule; otherwise by SHA-256, as before.
 /// </remarks>
-public static class CallTraceComparison
+public static partial class CallTraceComparison
 {
     public static ComparisonRule Rule { get; } = new()
     {
@@ -34,7 +34,7 @@ public static class CallTraceComparison
                 "Only the exact attempt directory of each capture is replaced, in both backslash and forward-slash forms (revision 9, task fgx5), in text, BSTR bytes and their length together, across arguments and results.",
                 "A different file name, relative path, or slash style after the directory still differs.", ["II-15 §4 attempt-local copies"]),
             new("run-time-fields", "Times, waits, thread and process identifiers, the file identities of each attempt's own copies and the class-registration view describe the run, not the behaviour.",
-                "atUtc, lastWriteUtc, startedUtc, waitedMs, threadId, processId, fileId, volumeSerial and registration are not compared.",
+                "atUtc, lastWriteUtc, startedUtc, waitedMs, threadId, processId, fileId, volumeSerial, registration, and ephemeral OS process ID digits inside suspend/kill SyncEvent.Name are not compared.",
                 "Event order, kinds and all results are still compared.", ["II-15 §5"]),
             new("release-count", "IUnknown::Release returns a count COM documents for test purposes only; internal references differ by implementation.",
                 "The returned count of a release event, and of an activation step's Release (\"Release N\"), is not compared (revision 4, task 2nqn: ACE's activation Release gives 2, then 0 at the next Release).",
@@ -2582,6 +2582,11 @@ public static class CallTraceComparison
                 }
             }
         }
+        if (e is SyncEvent { Kind: "suspend" or "kill" } && node is JsonObject sync
+            && sync["name"] is JsonValue syncNameVal && syncNameVal.TryGetValue(out string? syncName))
+        {
+            sync["name"] = NormalizeSyncEventPid(syncName);
+        }
         string trimmed = attemptDirectory.TrimEnd('\\', '/');
         string backslash = trimmed.Replace('/', '\\');
         string forward = trimmed.Replace('\\', '/');
@@ -2910,4 +2915,18 @@ public static class CallTraceComparison
         spliced = result;
         return true;
     }
+
+    /// <summary>
+    /// Normalize only ephemeral OS process ID digits inside <c>suspend</c>/<c>kill</c> <see cref="SyncEvent.Name"/>
+    /// strings emitted by <c>CalcDb.Oracle.Worker</c> (<c>evidence/r-q2-cat-txn-lock/ex-race-suspend-opener-mid-open-5ms</c>
+    /// and <c>25ms</c>, participant <c>b:4</c>), preserving participant labels, delays, thread counts, failure counts,
+    /// outcomes, and exit codes.
+    /// </summary>
+    internal static string NormalizeSyncEventPid(string name) =>
+        SyncEventPidPattern().Replace(name, "<pid>");
+
+    [System.Text.RegularExpressions.GeneratedRegex(
+        @"(?<=of process )\d+(?= suspended)|(?<=: process )\d+(?= had already exited)|(?<=refused: process )\d+(?= is not this attempt's worker)|(?<=TerminateProcess\()\d+(?=\) )",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex SyncEventPidPattern();
 }

@@ -39,8 +39,9 @@ public static class DefaultAdminSecurity
         [(byte)(plaintextSid[0] ^ keystream[0]), (byte)(plaintextSid[1] ^ keystream[1])];
 
     /// <summary>
-    /// The file's SID keystream from its stored page 0 (restoring the empty-password creation-day mask on
-    /// ACCDB Agile-encrypted files; <c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>).
+    /// The file's SID keystream from its stored page 0 (standard <see cref="DatabaseHeaderEncoder.DeriveSidKeystream"/>
+    /// over the header-decoded page 0 across plaintext, Jet 4 password/encrypted, and ACCDB Agile-encrypted files;
+    /// <c>evidence/r-enc-link/create-enc-accdb-pwd</c>, <c>create-srcpwd</c>, <c>rekey-pwd-accdb</c>).
     /// </summary>
     public static byte[] Keystream(ReadOnlySpan<byte> storedPage0, FormatDescriptor d)
     {

@@ -609,13 +609,22 @@ public sealed class EditFrame : IDisposable
             _ticket = newTicket;
             _cells[auto.Ordinal] = new EditCell { State = CellState.Accepted, Value = new NativeValue(NativeKind.Long) { Integer = _ticket.Value, Bits = (uint)(int)_ticket.Value } };
         }
+        int nextComplexFloor = -1;
         foreach (ColumnSemantics colSem in s.Columns)
         {
             ColumnDescriptor col = colSem.Column;
             if (col.TypeCode == NativeTypes.Complex && _cells[col.Ordinal].State == CellState.Unset)
             {
                 PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
-                int nextId = (_table.Writer?.MaxInt32ColumnValue(col, seen) ?? 0) + 1;
+                if (nextComplexFloor < 0)
+                {
+                    nextComplexFloor = _table.Writer is { } cw
+                        ? unchecked((int)cw.ReadLiveComplexAutoNumber(seen))
+                        : unchecked((int)s.Table.ComplexAutoNumber);
+                }
+                int maxExisting = _table.Writer?.MaxInt32ColumnValue(col, seen) ?? 0;
+                int nextId = Math.Max(nextComplexFloor, maxExisting) + 1;
+                nextComplexFloor = nextId;
                 _cells[col.Ordinal] = new EditCell
                 {
                     State = CellState.Accepted,
@@ -794,7 +803,11 @@ public sealed class EditFrame : IDisposable
             return (int)cell.Value.Integer;
         }
         PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
-        int nextId = (_table.Writer?.MaxInt32ColumnValue(column, seen) ?? 0) + 1;
+        int storedComplex = _table.Writer is { } cw
+            ? unchecked((int)cw.ReadLiveComplexAutoNumber(seen))
+            : unchecked((int)_table.Semantics.Table.ComplexAutoNumber);
+        int maxExisting = _table.Writer?.MaxInt32ColumnValue(column, seen) ?? 0;
+        int nextId = Math.Max(storedComplex, maxExisting) + 1;
         cell.State = CellState.Accepted;
         cell.Value = new NativeValue(NativeKind.Long) { Integer = nextId, Bits = unchecked((uint)nextId) };
         cell.Assigned = true;
@@ -1814,6 +1827,24 @@ public sealed class EditFrame : IDisposable
         EditMode mode = Mode;
         uint? acceptedAutoFloor = null;
         bool reseedAcceptedAuto = false;
+        uint? complexAutoFloor = null;
+        foreach (ColumnSemantics colSem in s.Columns)
+        {
+            ColumnDescriptor col = colSem.Column;
+            if (col.TypeCode == NativeTypes.Complex
+                && values[col.Ordinal].Kind == NativeKind.Long
+                && values[col.Ordinal].Integer > 0)
+            {
+                uint cid = unchecked((uint)(int)values[col.Ordinal].Integer);
+                if (mode == EditMode.AddNew
+                    || _originals is null
+                    || _originals[col.Ordinal].Kind != NativeKind.Long
+                    || _originals[col.Ordinal].Integer != values[col.Ordinal].Integer)
+                {
+                    complexAutoFloor = complexAutoFloor is { } prev ? Math.Max(prev, cid) : cid;
+                }
+            }
+        }
         CompiledChange physical;
         if (mode == EditMode.Edit && _original is { } stored && _table.Writer is { } editWriter)
         {
@@ -1829,7 +1860,8 @@ public sealed class EditFrame : IDisposable
                 reusableExtentSession: _workspace.HasReusableExtentSession(editWriter.File),
                 allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(editWriter.File),
                 allowInteriorReserved: _workspace.InStatement,
-                allowPastExtentGap: !_workspace.IsExclusiveSession(editWriter.File));
+                allowPastExtentGap: !_workspace.IsExclusiveSession(editWriter.File),
+                complexAutoNumberFloor: complexAutoFloor);
         }
         else if (mode == EditMode.AddNew && _table.Writer is { } insertWriter)
         {
@@ -1857,7 +1889,8 @@ public sealed class EditFrame : IDisposable
                 reusableExtentSession: _workspace.HasReusableExtentSession(insertWriter.File),
                 allowNonContiguousReserved: _workspace.InStatement && _workspace.AllowNonContiguousReserved(insertWriter.File),
                 allowInteriorReserved: _workspace.InStatement,
-                allowPastExtentGap: !_workspace.IsExclusiveSession(insertWriter.File));
+                allowPastExtentGap: !_workspace.IsExclusiveSession(insertWriter.File),
+                complexAutoNumberFloor: complexAutoFloor);
         }
         else
         {
@@ -2036,7 +2069,7 @@ public sealed class EditFrame : IDisposable
             && !_workspace.InStatement
             && _table.Writer is { } deferWriter)
         {
-            CompiledChange countsCommit = deferWriter.CompileTableDefCounts(+1, deferredIncrements, []);
+            CompiledChange countsCommit = deferWriter.CompileTableDefCounts(+1, deferredIncrements, [], complexAutoNumberFloor: complexAutoFloor);
             if (countsCommit.Change is null)
             {
                 return new UpdateOutcome(null, MutationOpen.Publication, countsCommit.NotWritten);

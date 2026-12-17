@@ -720,9 +720,8 @@ public sealed class Wave118CorpusRunnerVerdictSafetyTests : IDisposable
     {
         FormatDescriptor d = FormatDescriptor.Jet4Family;
         var ts = new DateTime(2026, 12, 16, 12, 0, 0, DateTimeKind.Utc);
-        byte[] plain = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts), d);
-        byte[] encryptedA = EncryptAgile(plain, "pw_w118", d);
-        byte[] encryptedB = EncryptAgile(NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts.AddHours(1)), d), "pw_w118", d);
+        byte[] encryptedA = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts) with { Password = "pw_w118" }, d);
+        byte[] encryptedB = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(ts.AddHours(1)) with { Password = "pw_w118" }, d);
 
         var store = new JobStore(Path.Combine(_root, "pwd-commands-store"));
         string a1Dir = store.AttemptDirectory("enc.a1");
@@ -893,19 +892,6 @@ public sealed class Wave118CorpusRunnerVerdictSafetyTests : IDisposable
         Assert.Equal(FieldOutcome.Bytes, fr.Outcome);
         Assert.True(fr.End > fr.Start);
         body[fr.Start] ^= 0x01;
-    }
-
-    private static byte[] EncryptAgile(byte[] plain, string password, FormatDescriptor d)
-    {
-        byte[] encrypted = (byte[])plain.Clone();
-        IFormatPageCipher cipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(encrypted.AsSpan(0, d.PageSize), password, d);
-        int pages = encrypted.Length / d.PageSize;
-        for (int p = 1; p < pages; p++)
-        {
-            int off = p * d.PageSize;
-            cipher.Encode((uint)p, plain.AsSpan(off, d.PageSize), encrypted.AsSpan(off, d.PageSize));
-        }
-        return encrypted;
     }
 
     private static void WritePasswordCapture(string attemptDir, string attemptId, string password)

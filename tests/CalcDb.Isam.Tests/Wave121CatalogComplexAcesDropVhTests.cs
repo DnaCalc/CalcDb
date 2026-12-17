@@ -235,7 +235,7 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
     }
 
     [Fact]
-    public void DefaultAdminSecurity_Keystream_restores_dayMask_on_agile_encrypted_accdb()
+    public void DefaultAdminSecurity_Keystream_folds_agile_password_fill_bytes()
     {
         byte[] plainImage = CreateEmptyAccdb();
         byte[] plainPage0 = plainImage[..D.PageSize];
@@ -250,8 +250,13 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
             DocumentKey: Enumerable.Range(10, 32).Select(static i => (byte)i).ToArray());
         _ = DatabaseProtection.ApplyAccdbAgileHeaderProtection(agilePage0, "OpenSesame1!", D, material);
 
+        // ACE 16 derives SID keystreams uniformly via DeriveSidKeystream(decodedPage0) including the Agile
+        // EncodingKey[0] ^ dayMask password bytes (evidence/r-enc-link/create-enc-accdb-pwd 662616842c.a1).
+        byte[] expectedAgileKs = new byte[2];
+        DatabaseHeaderEncoder.DeriveSidKeystream(HeaderMask.Decode(agilePage0, D), expectedAgileKs);
         byte[] agileKs = DefaultAdminSecurity.Keystream(agilePage0, D);
-        Assert.Equal(plainKs, agileKs);
+        Assert.NotEqual(plainKs, agileKs);
+        Assert.Equal(expectedAgileKs, agileKs);
     }
 
     [Fact]

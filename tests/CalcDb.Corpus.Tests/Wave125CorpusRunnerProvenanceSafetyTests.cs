@@ -468,10 +468,10 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
         NativeImageReport report = NativeImageInspector.VerifyStandalone(cxOracle, D);
         Assert.True(report.IsValid, string.Join("; ", report.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
 
-        // 1. Renumbering ComplexID (parent T.Tags + flat _Tags) AND surrogate PK (T_Tags) in a rebuilt/compacted copy must STILL MATCH!
+        // 1. Renumbering ComplexID (parent T.Tags + flat _Tags) AND surrogate PK (T_Tags) in a copy with matching ComplexAutoNumber must STILL MATCH!
         byte[] renumbered = BuildComplexDataCopy(
-            parentRows: [(1, 10), (2, 20)],
-            flatRows: [(10, 101, "alpha"), (10, 102, "beta"), (20, 103, "gamma")],
+            parentRows: [(1, 2), (2, 1)],
+            flatRows: [(2, 101, "alpha"), (2, 102, "beta"), (1, 103, "gamma")],
             Guid.Parse("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
         byte[] baseline = BuildComplexDataCopy(
             parentRows: [(1, 1), (2, 2)],
@@ -484,8 +484,8 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
 
         // 2. Swapping multi-value sets between parent rows (same flat payloads overall, wrong parent ownership!) MUST FAIL!
         byte[] swapped = BuildComplexDataCopy(
-            parentRows: [(1, 10), (2, 20)],
-            flatRows: [(10, 101, "gamma"), (20, 102, "alpha"), (20, 103, "beta")],
+            parentRows: [(1, 2), (2, 1)],
+            flatRows: [(2, 101, "gamma"), (1, 102, "alpha"), (1, 103, "beta")],
             Guid.Parse("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
         NativeImageVerdict swappedVerdict = NativeImageComparison.Compare(baseline, swapped, D);
         Assert.Equal(ComparisonStatus.Mismatched, swappedVerdict.Status);
@@ -493,8 +493,8 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
 
         // 3. Adding an orphan flat row (ComplexID=999 unreferenced by parent T) MUST FAIL with ComplexOrphanFlatRow!
         byte[] withOrphan = BuildComplexDataCopy(
-            parentRows: [(1, 10), (2, 20)],
-            flatRows: [(10, 101, "alpha"), (10, 102, "beta"), (20, 103, "gamma"), (999, 104, "orphan")],
+            parentRows: [(1, 2), (2, 1)],
+            flatRows: [(2, 101, "alpha"), (2, 102, "beta"), (1, 103, "gamma"), (999, 104, "orphan")],
             Guid.Parse("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
         NativeImageVerdict orphanVerdict = NativeImageComparison.Compare(baseline, withOrphan, D);
         Assert.Equal(ComparisonStatus.Mismatched, orphanVerdict.Status);
@@ -586,13 +586,9 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
     public void NativeImageInspector_Agile_SID_keystream_uses_DatabaseHeaderEncoder_and_matches_plain_security_descriptors()
     {
         byte[] plain = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTs), D);
-        byte[] encrypted = (byte[])plain.Clone();
-        IFormatPageCipher cipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(encrypted.AsSpan(0, D.PageSize), "pw125", D);
-        for (int p = 1; p < encrypted.Length / D.PageSize; p++)
-        {
-            int off = p * D.PageSize;
-            cipher.Encode((uint)p, plain.AsSpan(off, D.PageSize), encrypted.AsSpan(off, D.PageSize));
-        }
+        byte[] encrypted = NewDatabaseSynthesizer.SynthesizeImage(
+            NewDatabaseRequest.AccdbGeneral(FixedTs) with { Password = "pw125" },
+            D);
 
         NativeImageVerdict verdict = NativeImageComparison.Compare(
             plain,
@@ -600,7 +596,9 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
             D,
             options: new NativeImageInspectionOptions(Passwords: ["pw125"]));
         Assert.True(verdict.Status == ComparisonStatus.Matched, string.Join("; ", verdict.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
-        Assert.Equal(verdict.OracleReport!.SidKeystream, verdict.CandidateReport!.SidKeystream);
+        Assert.NotNull(verdict.OracleReport!.SidKeystream);
+        Assert.NotNull(verdict.CandidateReport!.SidKeystream);
+        Assert.False(verdict.OracleReport.SidKeystream!.AsSpan().SequenceEqual(verdict.CandidateReport.SidKeystream));
     }
 
     // -------------------------------------------------------------------------

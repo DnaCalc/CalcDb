@@ -160,10 +160,7 @@ public static class DatabaseCompactor
         DatabaseHeader srcHeader = DatabaseHeader.Decode(srcPage0, d);
         ushort srcCodePage = BinaryPrimitives.ReadUInt16LittleEndian(decodedSrcHeader.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
         byte[] srcSidKeystream = new byte[2];
-        DatabaseHeaderEncoder.DeriveSidKeystream(
-            decodedSrcHeader,
-            srcSidKeystream,
-            accdbAgileEncrypted: srcProtection!.Kind == DatabaseProtectionKind.AccdbAgileEncrypted);
+        DatabaseHeaderEncoder.DeriveSidKeystream(decodedSrcHeader, srcSidKeystream);
 
         TextSortOrder targetSort = request.TargetSortOrder ?? srcHeader.SortOrder;
         ushort requestedCodePage = request.TargetCodePage
@@ -395,9 +392,22 @@ public static class DatabaseCompactor
         // Page 0: Target header + target SID keystream.
         byte[] dstSidKeystream = new byte[2];
         DatabaseHeaderEncoder.Encode(pages[0], effectiveTargetFormat, targetSort, targetCodePage, creationDateBits, d, dstSidKeystream);
+        IFormatPageCipher? dstCipher = null;
         if (!dstIsAccdb && dstJet4EncKey is not null)
         {
             DatabaseProtection.ApplyJet4HeaderProtection(pages[0], dstPassword, dstJet4EncKey, d, dstSidKeystream);
+            if (dstJet4EncKey.Length == 4)
+            {
+                dstCipher = new Jet4Rc4PageCipher(dstJet4EncKey);
+            }
+        }
+        else if (dstIsAccdb && dstPassword is { Length: > 0 })
+        {
+            // Apply Agile header protection before writing MSysACEs/MSysObjects so target SIDs use the Agile header's
+            // keystream, matching ACE 16 (evidence/r-enc-link/rekey-pwd-accdb 2587772546.a1;
+            // evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb a68320f3ea.a1 pga3).
+            dstCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], dstPassword, d, accdbEncryptionMaterial);
+            DatabaseHeaderEncoder.DeriveSidKeystream(HeaderMask.Decode(pages[0], d), dstSidKeystream);
         }
 
         // Fixed ACCDB complex system tables (18..40) when target is ACCDB.
@@ -550,17 +560,7 @@ public static class DatabaseCompactor
             return globalMapFail;
         }
 
-        // 16. Apply target encryption if requested and flatten pages into contiguous byte array.
-        IFormatPageCipher? dstCipher = null;
-        if (!dstIsAccdb && dstJet4EncKey is { Length: 4 })
-        {
-            dstCipher = new Jet4Rc4PageCipher(dstJet4EncKey);
-        }
-        else if (dstIsAccdb && dstPassword is { Length: > 0 })
-        {
-            dstCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], dstPassword, d, accdbEncryptionMaterial);
-        }
-
+        // 16. Encrypt pages 1..N under target cipher if requested and flatten pages into contiguous byte array.
         byte[] image = new byte[pages.Count * d.PageSize];
         pages[0].CopyTo(image, 0);
         if (dstCipher is not null)

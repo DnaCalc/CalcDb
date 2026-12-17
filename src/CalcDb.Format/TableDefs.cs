@@ -579,7 +579,7 @@ public static class TableDefUpdater
     public static bool TryUpdateCounts(Span<byte> firstPage, int rowCountDelta, uint? autoNumberFloor, IReadOnlyList<int> incrementUniqueEntryCounts, FormatDescriptor d, out string? failure) =>
         TryUpdateCounts(firstPage, rowCountDelta, autoNumberFloor, incrementUniqueEntryCounts, [], d, out failure);
 
-    public static bool TryUpdateCounts(Span<byte> firstPage, int rowCountDelta, uint? autoNumberFloor, IReadOnlyList<int> incrementUniqueEntryCounts, IReadOnlyList<int> decrementEntryCounts, FormatDescriptor d, out string? failure)
+    public static bool TryUpdateCounts(Span<byte> firstPage, int rowCountDelta, uint? autoNumberFloor, IReadOnlyList<int> incrementUniqueEntryCounts, IReadOnlyList<int> decrementEntryCounts, FormatDescriptor d, out string? failure, uint? complexAutoNumberFloor = null)
     {
         failure = null;
         if (firstPage.Length != d.PageSize || firstPage[d.DataPage.Kind.Offset] != 0x02)
@@ -630,6 +630,17 @@ public static class TableDefUpdater
             if (increment < 0 ? candidate < stored : candidate > stored)
             {
                 t.AutoNumber.Write(firstPage, floor);
+            }
+        }
+        if (complexAutoNumberFloor is uint complexFloor)
+        {
+            // W-07/R-COMPLEX-1 (evidence/r-cplx-rebuild/create-cx-types MByte TDEF+28=2, create-cx-attach T TDEF+28=6,
+            // create-cx-mv-text T TDEF+28=99, r-fix-cat-txn/create-cx-history-accdb T TDEF+28=3): TDEF+28 advances
+            // monotonically with each allocated complex/VersionHistory row ID and does not decrement on delete.
+            uint storedComplex = (uint)t.ComplexAutoNumber.Read(firstPage);
+            if (complexFloor > storedComplex)
+            {
+                t.ComplexAutoNumber.Write(firstPage, complexFloor);
             }
         }
         for (int i = 0; i < decrementEntryCounts.Count; i++)

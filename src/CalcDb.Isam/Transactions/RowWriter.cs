@@ -497,7 +497,7 @@ public sealed class IndexEntryDelete(byte[] oldEntry, FormatDescriptor d) : IPag
 /// takes <c>autoNumberFloor</c> when it is higher, or exactly when <c>reseedAutoNumber</c> is set: the reseed of a
 /// refused 3022 on the AutoNumber's own primary key (<see cref="SameWidthWriter.CompileRefusedUniqueInsert"/>).
 /// </summary>
-public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor, int[] incrementUniqueEntryCounts, int[] decrementEntryCounts, FormatDescriptor d, bool reseedAutoNumber = false) : IPageDelta
+public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor, int[] incrementUniqueEntryCounts, int[] decrementEntryCounts, FormatDescriptor d, bool reseedAutoNumber = false, uint? complexAutoNumberFloor = null) : IPageDelta
 {
     public TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor, int[] incrementUniqueEntryCounts, FormatDescriptor d)
         : this(rowCountDelta, autoNumberFloor, incrementUniqueEntryCounts, [], d)
@@ -507,6 +507,8 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
     public int RowCountDelta => rowCountDelta;
 
     public uint? AutoNumberFloor => autoNumberFloor;
+
+    public uint? ComplexAutoNumberFloor => complexAutoNumberFloor;
 
     public IReadOnlyList<int> IncrementUniqueEntryCounts => incrementUniqueEntryCounts;
 
@@ -520,7 +522,7 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
 
     public void Apply(Span<byte> decodedPage)
     {
-        if (!TryApply(decodedPage, rowCountDelta, autoNumberFloor, reseedAutoNumber, incrementUniqueEntryCounts, decrementEntryCounts, d, out string? failure))
+        if (!TryApply(decodedPage, rowCountDelta, autoNumberFloor, reseedAutoNumber, incrementUniqueEntryCounts, decrementEntryCounts, d, out string? failure, complexAutoNumberFloor))
         {
             throw new FormatViolationException($"TableDef counts update: {failure}");
         }
@@ -535,7 +537,8 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
         IReadOnlyList<int> incrementUniqueEntryCounts,
         IReadOnlyList<int> decrementEntryCounts,
         FormatDescriptor d,
-        out string? failure)
+        out string? failure,
+        uint? complexAutoNumberFloor = null)
     {
         if (reseedAutoNumber && autoNumberFloor is not null)
         {
@@ -551,7 +554,7 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
                 return false;
             }
         }
-        if (!TableDefUpdater.TryUpdateCounts(firstPage, rowCountDelta, reseedAutoNumber ? null : autoNumberFloor, incrementUniqueEntryCounts, decrementEntryCounts, d, out failure))
+        if (!TableDefUpdater.TryUpdateCounts(firstPage, rowCountDelta, reseedAutoNumber ? null : autoNumberFloor, incrementUniqueEntryCounts, decrementEntryCounts, d, out failure, complexAutoNumberFloor))
         {
             return false;
         }
@@ -568,11 +571,13 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
 /// without altering any other TableDef byte (R-TXN-1 TXN-STMT, R-CRASH-1 CRASH-ORDER;
 /// <c>evidence/r-q18-statements/ins-dup-fail</c>, <c>ins-dup-fail-txn</c>, <c>ins-dup-fail-count</c>).
 /// </summary>
-public sealed class TableDefCounterSnapshotDelta(uint rowCount, uint autoNumber, uint[] uniqueEntryCounts, FormatDescriptor d) : IPageDelta
+public sealed class TableDefCounterSnapshotDelta(uint rowCount, uint autoNumber, uint[] uniqueEntryCounts, FormatDescriptor d, uint complexAutoNumber = 0) : IPageDelta
 {
     public uint RowCount => rowCount;
 
     public uint AutoNumber => autoNumber;
+
+    public uint ComplexAutoNumber => complexAutoNumber;
 
     public IReadOnlyList<uint> UniqueEntryCounts => uniqueEntryCounts;
 
@@ -586,6 +591,7 @@ public sealed class TableDefCounterSnapshotDelta(uint rowCount, uint autoNumber,
         }
         d.TableDef.RowCount.Write(decodedPage, rowCount);
         d.TableDef.AutoNumber.Write(decodedPage, autoNumber);
+        d.TableDef.ComplexAutoNumber.Write(decodedPage, complexAutoNumber);
         for (int idx = 0; idx < uniqueEntryCounts.Length; idx++)
         {
             int w1Off = TableDefUpdater.UniqueEntryCountOffset(idx, d);
@@ -604,6 +610,7 @@ public sealed class TableDefCounterSnapshotDelta(uint rowCount, uint autoNumber,
         }
         uint rows = (uint)d.TableDef.RowCount.Read(tableDefPage);
         uint auto = (uint)d.TableDef.AutoNumber.Read(tableDefPage);
+        uint complexAuto = (uint)d.TableDef.ComplexAutoNumber.Read(tableDefPage);
         int realIndexes = (int)d.TableDef.RealIndexCount.Read(tableDefPage);
         var uniqueCounts = new uint[realIndexes];
         for (int idx = 0; idx < realIndexes; idx++)
@@ -613,7 +620,7 @@ public sealed class TableDefCounterSnapshotDelta(uint rowCount, uint autoNumber,
                 return null;
             }
         }
-        return new TableDefCounterSnapshotDelta(rows, auto, uniqueCounts, d);
+        return new TableDefCounterSnapshotDelta(rows, auto, uniqueCounts, d, complexAuto);
     }
 }
 
@@ -795,7 +802,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool reusableExtentSession = false,
         bool allowNonContiguousReserved = false,
         bool allowInteriorReserved = false,
-        bool allowPastExtentGap = false)
+        bool allowPastExtentGap = false,
+        uint? complexAutoNumberFloor = null)
     {
         PageAllocator CreateAllocator() => new(
             _cache,
@@ -1012,7 +1020,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             changedPhysical.Add(physical.Number);
         }
-        if (changedPhysical.Count > 0 || incrementUnique.Count > 0)
+        if (changedPhysical.Count > 0 || incrementUnique.Count > 0 || complexAutoNumberFloor is not null)
         {
             using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
             if (tdefPin is null)
@@ -1027,14 +1035,15 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     decrementBulk.Add(physNum);
                 }
             }
-            if (decrementBulk.Count > 0 || incrementUnique.Count > 0)
+            uint? effectiveComplexFloor = complexAutoNumberFloor is uint cf && cf > (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) ? cf : null;
+            if (decrementBulk.Count > 0 || incrementUnique.Count > 0 || effectiveComplexFloor is not null)
             {
                 byte[] tdefCopy = tdefPin.Bytes.ToArray();
-                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, incrementUnique, decrementBulk, _d, out string? tdefFailure))
+                if (!TableDefUpdater.TryUpdateCounts(tdefCopy, 0, null, incrementUnique, decrementBulk, _d, out string? tdefFailure, effectiveComplexFloor))
                 {
                     return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
                 }
-                edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, null, [.. incrementUnique], [.. decrementBulk], _d), PageRole.Catalog));
+                edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(0, null, [.. incrementUnique], [.. decrementBulk], _d, complexAutoNumberFloor: effectiveComplexFloor), PageRole.Catalog));
                 AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
             }
         }
@@ -1122,7 +1131,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool reusableExtentSession = false,
         bool allowNonContiguousReserved = false,
         bool allowInteriorReserved = false,
-        bool allowPastExtentGap = false)
+        bool allowPastExtentGap = false,
+        uint? complexAutoNumberFloor = null)
     {
         if (_pageCount == 0)
         {
@@ -1354,11 +1364,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
             }
             byte[] tdefCopy = tdefPin.Bytes.ToArray();
-            if (!TableDefCountsDelta.TryApply(tdefCopy, +1, autoNumberFloor, reseedAutoNumber, incrementUnique, [], _d, out string? tdefFailure))
+            if (!TableDefCountsDelta.TryApply(tdefCopy, +1, autoNumberFloor, reseedAutoNumber, incrementUnique, [], _d, out string? tdefFailure, complexAutoNumberFloor))
             {
                 return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
             }
-            edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(+1, autoNumberFloor, [.. incrementUnique], [], _d, reseedAutoNumber), PageRole.Catalog));
+            edits.Add(new PageEdit(_table.FirstPage, new TableDefCountsDelta(+1, autoNumberFloor, [.. incrementUnique], [], _d, reseedAutoNumber, complexAutoNumberFloor), PageRole.Catalog));
             AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
         }
         IReadOnlyList<uint> newlyReserved = externalAllocator is null && allocator.NewlyReservedExtentPages.Count > 0 ? [.. allocator.NewlyReservedExtentPages] : [];
@@ -1705,7 +1715,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// <summary>
     /// Compile a combined TableDef counter commit (row count delta plus index UniqueEntryCount increments and decrements).
     /// </summary>
-    public CompiledChange CompileTableDefCounts(int rowCountDelta, IReadOnlyList<int> incrementEntryCounts, IReadOnlyList<int> decrementEntryCounts, PrivateOverlay? seen = null)
+    public CompiledChange CompileTableDefCounts(int rowCountDelta, IReadOnlyList<int> incrementEntryCounts, IReadOnlyList<int> decrementEntryCounts, PrivateOverlay? seen = null, uint? complexAutoNumberFloor = null)
     {
         using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
         if (tdefPin is null)
@@ -1713,13 +1723,13 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return NotWritten($"TableDef page {_table.FirstPage} could not be pinned");
         }
         byte[] tdefCopy = tdefPin.Bytes.ToArray();
-        if (!TableDefUpdater.TryUpdateCounts(tdefCopy, rowCountDelta, null, incrementEntryCounts, decrementEntryCounts, _d, out string? tdefFailure))
+        if (!TableDefUpdater.TryUpdateCounts(tdefCopy, rowCountDelta, null, incrementEntryCounts, decrementEntryCounts, _d, out string? tdefFailure, complexAutoNumberFloor))
         {
             return NotWritten($"TableDef {_table.FirstPage}: {tdefFailure}");
         }
         return new CompiledChange(new PhysicalChange(
             _cache,
-            [new PageEdit(_table.FirstPage, new TableDefCountsDelta(rowCountDelta, null, [.. incrementEntryCounts], [.. decrementEntryCounts], _d), PageRole.Catalog)],
+            [new PageEdit(_table.FirstPage, new TableDefCountsDelta(rowCountDelta, null, [.. incrementEntryCounts], [.. decrementEntryCounts], _d, complexAutoNumberFloor: complexAutoNumberFloor), PageRole.Catalog)],
             [new LockResource(_table.FirstPage, LockPurpose.TableDef)]), null);
     }
 
@@ -4588,6 +4598,13 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     }
 
     private static CompiledChange NotWritten(string why) => new(null, why);
+
+    /// <summary>Read the live <c>TableDef.ComplexAutoNumber</c> counter (<c>TDEF+28</c>) as seen through <paramref name="seen"/>.</summary>
+    public uint ReadLiveComplexAutoNumber(PrivateOverlay? seen = null)
+    {
+        using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
+        return tdefPin is not null ? (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) : _table.ComplexAutoNumber;
+    }
 }
 
 /// <summary>The key value of a native field value, as the one key codec takes it (II-05 §4); null for a kind no key encodes.</summary>

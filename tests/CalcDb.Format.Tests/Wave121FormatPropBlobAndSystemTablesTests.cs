@@ -7,10 +7,11 @@ namespace CalcDb.Format.Tests;
 /// <list type="bullet">
 ///   <item>Case-insensitive <see cref="PropertyBlob.Map"/> and <see cref="ScalarCodecs.BindCalculatedResults"/>
 ///     (<c>ResultType</c> lookup) (<c>BUG-CRB-107</c>).</item>
-///   <item><see cref="DatabaseHeaderEncoder.DeriveSidKeystream(ReadOnlySpan{byte}, Span{byte}, bool)"/> and
-///     <see cref="DatabaseHeaderEncoder.DeriveSidKeystreamFromStoredPage0"/> restoring the empty-password
-///     creation-day mask on ACCDB Agile-encrypted files
-///     (<c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>).</item>
+///   <item><see cref="DatabaseHeaderEncoder.DeriveSidKeystream(ReadOnlySpan{byte}, Span{byte})"/> and
+///     <see cref="DatabaseHeaderEncoder.DeriveSidKeystreamFromStoredPage0"/> folding <c>decoded[0x42..0x6A) ^ dayMask</c>
+///     uniformly across plaintext, Jet 4 password, and ACCDB Agile-encrypted files
+///     (<c>evidence/r-enc-link/create-enc-accdb-pwd</c>, <c>create-srcpwd</c>, <c>rekey-pwd-accdb</c>,
+///     <c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>).</item>
 /// </list>
 /// </summary>
 public sealed class Wave121FormatPropBlobAndSystemTablesTests
@@ -88,7 +89,7 @@ public sealed class Wave121FormatPropBlobAndSystemTablesTests
     }
 
     [Fact]
-    public void DeriveSidKeystreamFromStoredPage0_restores_agile_empty_password_dayMask()
+    public void DeriveSidKeystreamFromStoredPage0_folds_agile_password_fill_bytes()
     {
         byte[] plainPage0 = new byte[D.PageSize];
         byte[] plainKeystream = new byte[2];
@@ -104,20 +105,17 @@ public sealed class Wave121FormatPropBlobAndSystemTablesTests
             DocumentKey: Enumerable.Range(1, 32).Select(static i => (byte)i).ToArray());
         _ = DatabaseProtection.ApplyAccdbAgileHeaderProtection(agilePage0, "AgileSecret1!", D, material);
 
-        // Without Agile flag, decoded[0x42..0x6A] contains EncodingKey[0] ^ dayMask so raw DeriveSidKeystream diverges.
+        // ACE 16 folds decoded[0x42..0x6A) ^ dayMask (EncodingKey[0] repeated 40 times) into the RC4 SID keystream
+        // uniformly across CreateDatabase/CompactDatabase/MSysACEs (evidence/r-enc-link/create-enc-accdb-pwd
+        // 662616842c.a1, create-srcpwd bac013f138.a1, rekey-pwd-accdb 2587772546.a1).
         byte[] decodedAgile = HeaderMask.Decode(agilePage0, D);
-        byte[] rawAgileKs = new byte[2];
-        DatabaseHeaderEncoder.DeriveSidKeystream(decodedAgile, rawAgileKs, accdbAgileEncrypted: false);
-        Assert.NotEqual(plainKeystream, rawAgileKs);
-
-        // With Agile flag and via DeriveSidKeystreamFromStoredPage0, the original empty-password SID keystream is recovered.
-        byte[] restoredKs = new byte[2];
-        DatabaseHeaderEncoder.DeriveSidKeystream(decodedAgile, restoredKs, accdbAgileEncrypted: true);
-        Assert.Equal(plainKeystream, restoredKs);
+        byte[] expectedAgileKs = new byte[2];
+        DatabaseHeaderEncoder.DeriveSidKeystream(decodedAgile, expectedAgileKs);
+        Assert.NotEqual(plainKeystream, expectedAgileKs);
 
         byte[] fromStoredKs = new byte[2];
         DatabaseHeaderEncoder.DeriveSidKeystreamFromStoredPage0(agilePage0, D, fromStoredKs);
-        Assert.Equal(plainKeystream, fromStoredKs);
+        Assert.Equal(expectedAgileKs, fromStoredKs);
     }
 
     [Fact]

@@ -340,9 +340,55 @@ public static class DatabasePasswordService
             }
         }
 
+        byte[] oldDecoded = HeaderMask.Decode(currentPage0, d);
+        Span<byte> oldSidKeystream = stackalloc byte[2];
+        DatabaseHeaderEncoder.DeriveSidKeystream(oldDecoded, oldSidKeystream);
+
         byte[] newPage0 = currentPage0.ToArray();
         IFormatPageCipher oldCipher = encryptedFile.ActiveCipher;
         IFormatPageCipher newCipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(newPage0, newPassword, d, accdbMaterial);
+
+        byte[] newDecoded = HeaderMask.Decode(newPage0, d);
+        Span<byte> newSidKeystream = stackalloc byte[2];
+        DatabaseHeaderEncoder.DeriveSidKeystream(newDecoded, newSidKeystream);
+        byte xor0 = (byte)(oldSidKeystream[0] ^ newSidKeystream[0]);
+        byte xor1 = (byte)(oldSidKeystream[1] ^ newSidKeystream[1]);
+
+        const int HeaderUpdateStart = 0x0014;
+        var edits = new List<PageEdit>
+        {
+            new(0, new BytePatch(HeaderUpdateStart, newPage0[HeaderUpdateStart..DatabaseHeaderEncoder.TrailingTableOffset]), PageRole.NativeState),
+        };
+        var footprint = new List<LockResource>
+        {
+            new(0, LockPurpose.TableDef),
+        };
+
+        // Re-mask MSysObjects.Owner and MSysACEs.SID under the new Agile header's SID keystream before modifying disk
+        // pages (evidence/r-enc-link/create-enc-accdb-newpwd 9137038646.a1;
+        // evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb a68320f3ea.a1 pga2/pga5/pg256b).
+        if (!TryCollectSidPatches(source, catalog, catalog.ObjectTable, "Owner", pageCount, d, xor0, xor1, edits, footprint, out string? objTag, out string? objFail))
+        {
+            return new NewPasswordOutcome(null, null, objTag ?? "NotModelled.NewPassword", objFail);
+        }
+        if (catalog.TablesContainer is { } tablesContainer
+            && catalog.ByName(tablesContainer, "MSysACEs").Single is { } acesEntry
+            && TableDefSegmentView.Open((uint)acesEntry.Id, p =>
+            {
+                using PagePin? pin = source.Pin(p).Pin;
+                return pin?.Bytes.ToArray();
+            }, d, 64, out _) is { } acesView
+            && TableDefDecoder.Decode(acesView, (uint)acesEntry.Id, d, out _) is { } acesTable)
+        {
+            if (!TryCollectSidPatches(source, catalog, acesTable, "SID", pageCount, d, xor0, xor1, edits, footprint, out string? aceTag, out string? aceFail))
+            {
+                return new NewPasswordOutcome(null, null, aceTag ?? "NotModelled.NewPassword", aceFail);
+            }
+        }
+        else
+        {
+            return new NewPasswordOutcome(null, null, "NotModelled.NewPassword", "MSysACEs table could not be opened for SID validation/re-masking");
+        }
 
         int pageSize = d.PageSize;
         byte[] plainBuf = ArrayPool<byte>.Shared.Rent(pageSize);
@@ -395,8 +441,6 @@ public static class DatabasePasswordService
 
             encryptedFile.SwapCipher(newCipher);
 
-            const int HeaderUpdateStart = 0x0014;
-            var headerEdit = new PageEdit(0, new BytePatch(HeaderUpdateStart, newPage0[HeaderUpdateStart..DatabaseHeaderEncoder.TrailingTableOffset]), PageRole.NativeState);
             using MutationSemantics objectSemantics = MutationSemantics.Compile(
                 "MSysObjects",
                 catalog.ObjectTable,
@@ -409,16 +453,19 @@ public static class DatabasePasswordService
                 objectSemantics,
                 p =>
                 {
-                    EditResult edited = p.Edit(headerEdit.Page, headerEdit.Delta);
-                    if (!edited.Succeeded)
+                    foreach (PageEdit edit in edits)
                     {
-                        return new CompiledChange(null, $"Database.NewPassword (ACCDB Agile) failed on page 0: {edited.Failure} {edited.Detail}");
+                        EditResult edited = p.Edit(edit.Page, edit.Delta);
+                        if (!edited.Succeeded)
+                        {
+                            return new CompiledChange(null, $"Database.NewPassword (ACCDB Agile) failed on page {edit.Page}: {edited.Failure} {edited.Detail}");
+                        }
                     }
                     return new CompiledChange(
                         new PhysicalChange(
                             cache,
-                            [headerEdit],
-                            [new LockResource(0, LockPurpose.TableDef)]),
+                            edits,
+                            footprint),
                         NotWritten: null);
                 });
             if (!accepted.Accepted || accepted.Error is not null || accepted.Open != MutationOpen.None)

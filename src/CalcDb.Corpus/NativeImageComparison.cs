@@ -103,7 +103,7 @@ public static partial class NativeImageComparison
         {
             ComplexCatalogMap oracleComplex = ExtractComplexCatalogMap(oracle);
             ComplexCatalogMap candidateComplex = ExtractComplexCatalogMap(candidate);
-            CompareCatalogAndSchema(oracle, candidate, oracleComplex, candidateComplex, d, oracleAttemptDirectory, candidateAttemptDirectory, AddFinding);
+            CompareCatalogAndSchema(oracle, candidate, oracleComplex, candidateComplex, d, oracleAttemptDirectory, candidateAttemptDirectory, AddFinding, notes);
             CompareLogicalRowMultisets(oracle, candidate, oracleComplex, candidateComplex, digest, AddFinding, notes);
         }
         else if (!hasFault && !hasUnresolved)
@@ -145,7 +145,8 @@ public static partial class NativeImageComparison
         FormatDescriptor d,
         string? oracleAttemptDirectory,
         string? candidateAttemptDirectory,
-        Action<StructuralFinding> addFinding)
+        Action<StructuralFinding> addFinding,
+        List<string> notes)
     {
         if (oracle.Profile!.IsAce != candidate.Profile!.IsAce)
         {
@@ -239,7 +240,7 @@ public static partial class NativeImageComparison
         CompareQueries(oracle.Queries, candidate.Queries, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, oracleComplex, candidateComplex, addFinding);
         CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
-        CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, addFinding);
+        CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, addFinding, notes);
     }
 
     private static void CompareTableSchema(
@@ -1158,10 +1159,11 @@ public static partial class NativeImageComparison
         NativeImageReport candidate,
         ComplexCatalogMap oracleComplex,
         ComplexCatalogMap candidateComplex,
-        Action<StructuralFinding> addFinding)
+        Action<StructuralFinding> addFinding,
+        List<string> notes)
     {
-        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex);
-        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex);
+        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex, "oracle", notes);
+        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex, "candidate", notes);
         if (oSec is null && cSec is null)
         {
             return;
@@ -1230,7 +1232,11 @@ public static partial class NativeImageComparison
         Dictionary<string, int> AceCounts,
         bool AcesMalformed);
 
-    private static SecurityCatalog? ExtractSecurityCatalog(NativeImageReport report, ComplexCatalogMap complex)
+    private static SecurityCatalog? ExtractSecurityCatalog(
+        NativeImageReport report,
+        ComplexCatalogMap complex,
+        string side,
+        List<string> notes)
     {
         InspectedTable? objects = report.SystemTables.FirstOrDefault(t => string.Equals(t.Entry.Name, "MSysObjects", StringComparison.OrdinalIgnoreCase));
         if (objects is null)
@@ -1247,7 +1253,11 @@ public static partial class NativeImageComparison
             return null;
         }
 
-        var rawObjects = new List<(int Id, int ParentId, string Name, short Type, string OwnerHex)>(objects.Rows.Count);
+        const int TablesContainerId = 0x0F000001;
+        const int DatabasesContainerId = 0x0F000002;
+        const int RootContainerId = 0x0F000000;
+
+        var rawRows = new List<(int Id, int ParentId, string RawName, string CanonicalName, short Type, NativeValue OwnerValue, byte[]? UnmaskedOwner2)>(objects.Rows.Count);
         var idToName = new Dictionary<int, string>(objects.Rows.Count);
         foreach (InspectedRow row in objects.Rows)
         {
@@ -1263,16 +1273,63 @@ public static partial class NativeImageComparison
             string rawName = row.Values[nameIdx].Text ?? "";
             short type = (short)row.Values[typeIdx].Integer;
             string canonicalName = complex.CanonicalFlatNamesById.TryGetValue(id, out string? flat) ? flat : rawName;
-            string ownerHex = FormatUnmaskedSid(row.Values[ownerIdx], report.SidKeystream);
-            rawObjects.Add((id, parentId, canonicalName, type, ownerHex));
+            NativeValue ownerVal = row.Values[ownerIdx];
+            byte[]? unmasked2 = ownerVal.Kind != NativeKind.Null
+                && ownerVal.Bytes is { Length: 2 } ob
+                && report.SidKeystream is { Length: 2 } ks
+                ? [(byte)(ob[0] ^ ks[0]), (byte)(ob[1] ^ ks[1])]
+                : null;
+            rawRows.Add((id, parentId, rawName, canonicalName, type, ownerVal, unmasked2));
             idToName.TryAdd(id, canonicalName);
         }
 
-        var objectsByKey = new Dictionary<string, (string DisplayName, string OwnerHex)>(StringComparer.OrdinalIgnoreCase);
-        var idToCanonicalKey = new Dictionary<int, string>(rawObjects.Count);
-        foreach ((int id, int parentId, string name, short type, string ownerHex) in rawObjects)
+        // ACE 16 ACCDB Database.NewPassword scans MSysObjects in ParentIdName order and exits early upon hitting
+        // MSysComplexColumns (Owner = NULL), re-masking Databases, Relationships, Tables, and MSysACEs (plus all
+        // MSysACEs.SID rows) while leaving every later MSysObjects.Owner row shifted by a uniform non-zero
+        // stale-keystream delta (oldKs ^ newKs) that also propagates across subsequent CompactDatabase calls
+        // (evidence/r-enc-link/create-enc-accdb-newpwd 9137038646.a1;
+        //  evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb a68320f3ea.a1 pga2/pga3/pga4/pg256b).
+        // Verify all 8 built-in system anchors before normalizing post-MSysComplexColumns rows so single-row or
+        // genuine SID mismatches are never masked.
+        bool hasStaleOwnerDelta = TryDetectAceNewPasswordStaleOwnerDelta(
+            report, rawRows, RootContainerId, TablesContainerId, DatabasesContainerId, out byte staleDelta0, out byte staleDelta1);
+        if (hasStaleOwnerDelta)
         {
-            string parentLabel = parentId == 0x0F000000
+            notes.Add(string.Create(CultureInfo.InvariantCulture, $"{side}: ace-newpassword-stale-owner-delta(0x{staleDelta0:x2}{staleDelta1:x2})"));
+        }
+
+        var objectsByKey = new Dictionary<string, (string DisplayName, string OwnerHex)>(StringComparer.OrdinalIgnoreCase);
+        var idToCanonicalKey = new Dictionary<int, string>(rawRows.Count);
+        foreach ((int id, int parentId, string rawName, string name, short type, NativeValue ownerVal, byte[]? unmasked2) in rawRows)
+        {
+            string ownerHex;
+            if (hasStaleOwnerDelta
+                && unmasked2 is { Length: 2 } u2
+                && IsAfterComplexColumnsInParentIdNameOrder(parentId, rawName, TablesContainerId))
+            {
+                bool isPostAnchor =
+                    (parentId == TablesContainerId && (string.Equals(rawName, "MSysObjects", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(rawName, "MSysQueries", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(rawName, "MSysRelationships", StringComparison.OrdinalIgnoreCase)))
+                    || (parentId == DatabasesContainerId && string.Equals(rawName, "MSysDb", StringComparison.OrdinalIgnoreCase));
+                byte fixed0 = (byte)(u2[0] ^ staleDelta0);
+                byte fixed1 = (byte)(u2[1] ^ staleDelta1);
+                if (isPostAnchor || (!IsBuiltInSid(u2[0], u2[1]) && IsBuiltInSid(fixed0, fixed1)))
+                {
+                    Span<byte> fixedSid = [fixed0, fixed1];
+                    ownerHex = Convert.ToHexStringLower(fixedSid);
+                }
+                else
+                {
+                    ownerHex = Convert.ToHexStringLower(u2);
+                }
+            }
+            else
+            {
+                ownerHex = FormatUnmaskedSid(ownerVal, report.SidKeystream);
+            }
+
+            string parentLabel = parentId == RootContainerId
                 ? "root"
                 : idToName.TryGetValue(parentId, out string? pn) ? pn : $"parent:0x{unchecked((uint)parentId):X8}";
             string key = string.Create(CultureInfo.InvariantCulture, $"{parentLabel}|{type}|{name}");
@@ -1308,12 +1365,9 @@ public static partial class NativeImageComparison
             string objKey = idToCanonicalKey.TryGetValue(objId, out string? resolved)
                 ? resolved
                 : string.Create(CultureInfo.InvariantCulture, $"orphan:{objId}");
-            string sig = string.Create(
-                CultureInfo.InvariantCulture,
-                $"obj={objKey};acm=0x{unchecked((uint)acm):X8};inh={(inh ? 1 : 0)};sid={sidHex}");
+            string sig = string.Create(CultureInfo.InvariantCulture, $"{objKey}|acm=0x{unchecked((uint)acm):X8}|inh={inh}|sid={sidHex}");
             aceCounts[sig] = aceCounts.GetValueOrDefault(sig) + 1;
         }
-
         return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: false);
     }
 
@@ -1915,4 +1969,88 @@ public static partial class NativeImageComparison
         }
         return sb.ToString();
     }
+
+    private static bool TryDetectAceNewPasswordStaleOwnerDelta(
+        NativeImageReport report,
+        List<(int Id, int ParentId, string RawName, string CanonicalName, short Type, NativeValue OwnerValue, byte[]? UnmaskedOwner2)> rows,
+        int rootContainerId,
+        int tablesContainerId,
+        int databasesContainerId,
+        out byte delta0,
+        out byte delta1)
+    {
+        delta0 = 0;
+        delta1 = 0;
+        if (report.Profile is not { IsAce: true } || report.SidKeystream is not { Length: 2 })
+        {
+            return false;
+        }
+
+        bool hasNullComplexCols = false;
+        byte[]? tables = null, databases = null, relationships = null, msysAces = null;
+        byte[]? msysObjects = null, msysQueries = null, msysRelationships = null, msysDb = null;
+
+        foreach ((_, int parentId, string rawName, _, _, NativeValue ownerVal, byte[]? u2) in rows)
+        {
+            if (parentId == rootContainerId)
+            {
+                if (string.Equals(rawName, "Tables", StringComparison.OrdinalIgnoreCase)) tables = u2;
+                else if (string.Equals(rawName, "Databases", StringComparison.OrdinalIgnoreCase)) databases = u2;
+                else if (string.Equals(rawName, "Relationships", StringComparison.OrdinalIgnoreCase)) relationships = u2;
+            }
+            else if (parentId == tablesContainerId)
+            {
+                if (string.Equals(rawName, "MSysACEs", StringComparison.OrdinalIgnoreCase)) msysAces = u2;
+                else if (string.Equals(rawName, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase) && ownerVal.Kind == NativeKind.Null) hasNullComplexCols = true;
+                else if (string.Equals(rawName, "MSysObjects", StringComparison.OrdinalIgnoreCase)) msysObjects = u2;
+                else if (string.Equals(rawName, "MSysQueries", StringComparison.OrdinalIgnoreCase)) msysQueries = u2;
+                else if (string.Equals(rawName, "MSysRelationships", StringComparison.OrdinalIgnoreCase)) msysRelationships = u2;
+            }
+            else if (parentId == databasesContainerId)
+            {
+                if (string.Equals(rawName, "MSysDb", StringComparison.OrdinalIgnoreCase)) msysDb = u2;
+            }
+        }
+
+        if (!hasNullComplexCols
+            || !IsSid(tables, 0x02, 0x03)
+            || !IsSid(databases, 0x02, 0x03)
+            || !IsSid(relationships, 0x02, 0x03)
+            || !IsSid(msysAces, 0x02, 0x03)
+            || msysObjects is null
+            || msysQueries is null
+            || msysRelationships is null
+            || msysDb is null)
+        {
+            return false;
+        }
+
+        byte d0 = (byte)(msysObjects[0] ^ 0x02);
+        byte d1 = (byte)(msysObjects[1] ^ 0x03);
+        if ((d0 | d1) == 0)
+        {
+            return false;
+        }
+        if ((byte)(msysQueries[0] ^ d0) != 0x02 || (byte)(msysQueries[1] ^ d1) != 0x03
+            || (byte)(msysRelationships[0] ^ d0) != 0x02 || (byte)(msysRelationships[1] ^ d1) != 0x03
+            || (byte)(msysDb[0] ^ d0) != 0x03 || (byte)(msysDb[1] ^ d1) != 0x01)
+        {
+            return false;
+        }
+
+        delta0 = d0;
+        delta1 = d1;
+        return true;
+    }
+
+    private static bool IsAfterComplexColumnsInParentIdNameOrder(int parentId, string rawName, int tablesContainerId) =>
+        parentId > tablesContainerId
+        || (parentId == tablesContainerId && StringComparer.OrdinalIgnoreCase.Compare(rawName, "MSysComplexColumns") > 0);
+
+    private static bool IsSid(byte[]? sid, byte b0, byte b1) =>
+        sid is { Length: 2 } && sid[0] == b0 && sid[1] == b1;
+
+    private static bool IsBuiltInSid(byte b0, byte b1) =>
+        (b0 == 0x02 && b1 is 0x01 or 0x03 or 0x04)
+        || (b0 == 0x03 && b1 == 0x01);
 }
