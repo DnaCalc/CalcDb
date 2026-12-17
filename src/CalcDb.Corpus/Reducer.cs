@@ -57,34 +57,46 @@ public sealed record FailureSignature(string Kind, string Field, string Operatio
         {
             return null;
         }
-        // Path forms (CallTraceComparison): "<programPath> <jsonPath>" or "event <n> (<programPath>)".
+        // Path forms (CallTraceComparison): "<programPath> <jsonPath>", "event <n> (<programPath>)",
+        // or peer-prefixed "<participant>:<programPath> <jsonPath>" / "<participant>:event <n> (<programPath>)".
+        CompareSet.TrySplitParticipantPrefix(first.Path, out string? participant, out string innerPath);
         string programPath;
         string field = "";
         if (first.Kind == EventCountKind)
         {
-            int open = first.Path.IndexOf('(', StringComparison.Ordinal);
-            programPath = open < 0 ? "" : first.Path[(open + 1)..].TrimEnd(')');
+            int open = innerPath.IndexOf('(', StringComparison.Ordinal);
+            int close = open >= 0 ? innerPath.IndexOf(')', open + 1) : -1;
+            programPath = open < 0 ? "" : close > open ? innerPath[(open + 1)..close] : innerPath[(open + 1)..].TrimEnd(')');
+            if (CompareSet.TrySplitParticipantPrefix(programPath, out string? innerParticipant, out string stripped))
+            {
+                participant ??= innerParticipant;
+                programPath = stripped;
+            }
         }
         else
         {
-            int space = first.Path.IndexOf(' ', StringComparison.Ordinal);
-            programPath = space < 0 ? first.Path : first.Path[..space];
-            field = space < 0 ? "" : first.Path[(space + 1)..];
+            int space = innerPath.IndexOf(' ', StringComparison.Ordinal);
+            programPath = space < 0 ? innerPath : innerPath[..space];
+            field = space < 0 ? "" : innerPath[(space + 1)..];
         }
         int index = TopLevelIndex(programPath);
-        string operation = index >= 0 && index < question.Program.Count ? EvidenceJson.SerializeLine(question.Program[index]) : "";
-        return (new FailureSignature(first.Kind, field, operation), index < question.Program.Count ? index : -1);
+        IReadOnlyList<Operation>? program = participant is null || string.Equals(participant, "a", StringComparison.OrdinalIgnoreCase)
+            ? question.Program
+            : question.Peers.FirstOrDefault(p => string.Equals(p.Name, participant, StringComparison.OrdinalIgnoreCase))?.Program;
+        string operation = program is not null && index >= 0 && index < program.Count ? EvidenceJson.SerializeLine(program[index]) : "";
+        return (new FailureSignature(first.Kind, field, operation), program is not null && index >= 0 && index < program.Count ? index : -1);
     }
 
-    /// <summary>The top-level operation of a program path such as <c>7</c> or <c>9[2].0</c>, or -1.</summary>
+    /// <summary>The top-level operation of a program path such as <c>7</c>, <c>b:7</c>, or <c>9[2].0</c>, or -1.</summary>
     public static int TopLevelIndex(string programPath)
     {
+        CompareSet.TrySplitParticipantPrefix(programPath, out _, out string inner);
         int end = 0;
-        while (end < programPath.Length && char.IsAsciiDigit(programPath[end]))
+        while (end < inner.Length && char.IsAsciiDigit(inner[end]))
         {
             end++;
         }
-        return end > 0 && int.TryParse(programPath.AsSpan(0, end), NumberStyles.None, CultureInfo.InvariantCulture, out int index) ? index : -1;
+        return end > 0 && int.TryParse(inner.AsSpan(0, end), NumberStyles.None, CultureInfo.InvariantCulture, out int index) ? index : -1;
     }
 }
 

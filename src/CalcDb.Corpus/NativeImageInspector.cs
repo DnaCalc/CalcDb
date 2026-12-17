@@ -77,6 +77,7 @@ public sealed record NativeImageReport
     public required int PageCount { get; init; }
     public TextSortOrder? SortOrder { get; init; }
     public ushort? CodePage { get; init; }
+    public byte[]? SidKeystream { get; init; }
     public PropertyBlob? DatabaseProperties { get; init; }
     public IReadOnlyList<InspectedTable> SystemTables { get; init; } = [];
     public IReadOnlyList<InspectedTable> UserTables { get; init; } = [];
@@ -231,6 +232,7 @@ public static class NativeImageInspector
         }
 
         bool authenticatedProtection = false;
+        bool isAccdbAgileEncrypted = false;
         if (opts.Passwords is { Count: > 0 } candidatePasswords
             && DatabaseProtection.Inspect(page0, d) is { } protInfo
             && (protInfo.RequiresPassword || protInfo.Kind == DatabaseProtectionKind.Jet4Encrypted)
@@ -245,6 +247,7 @@ public static class NativeImageInspector
                 if (DatabaseProtection.TryAuthenticate(page0, pwd, out _, out IFormatPageCipher cipher, out _, d))
                 {
                     authenticatedProtection = true;
+                    isAccdbAgileEncrypted = protInfo.Kind == DatabaseProtectionKind.AccdbAgileEncrypted;
                     if (cipher.Transforms(1))
                     {
                         byte[] decrypted = imageBytes.ToArray();
@@ -291,7 +294,7 @@ public static class NativeImageInspector
             };
         }
 
-        VerifyPage0OpaqueRegions(page0, d, findings, authenticatedProtection, out TextSortOrder sortOrder, out ushort codePage, out _);
+        VerifyPage0OpaqueRegions(page0, d, findings, authenticatedProtection, isAccdbAgileEncrypted, out TextSortOrder sortOrder, out ushort codePage, out _, out byte[]? sidKeystream);
 
         // View 4: Global usage map on page 1.
         var pageOwnership = new OwnershipTracker(pageCount);
@@ -410,7 +413,6 @@ public static class NativeImageInspector
 
         foreach (CatalogEntry entry in catalog.LocalTables(d))
         {
-            bool isSystem = entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase);
             string tablePath = $"table[{entry.Name}]";
             if (entry.Id <= 0 || entry.Id >= pageCount)
             {
@@ -452,6 +454,7 @@ public static class NativeImageInspector
 
             PropertyBlob? tableProps = entry.Properties is { Length: > 0 } tb ? PropertyBlob.Read(tb, out _) : null;
             TableDefinition table = ScalarCodecs.BindCalculatedResults(rawTable, tableProps, d.Payload);
+            bool isSystem = IsBuiltInSystemTable(entry, table);
             liveTableOwners.Add(table.FirstPage);
 
             foreach (StreamSegment seg in table.Segments)
@@ -495,6 +498,7 @@ public static class NativeImageInspector
             PageCount = pageCount,
             SortOrder = sortOrder,
             CodePage = codePage,
+            SidKeystream = sidKeystream,
             DatabaseProperties = dbProperties,
             SystemTables = systemTables,
             UserTables = userTables,
@@ -505,6 +509,30 @@ public static class NativeImageInspector
             Findings = findings,
             Notes = notes,
         };
+    }
+
+    private static bool IsBuiltInSystemTable(CatalogEntry entry, TableDefinition table)
+    {
+        if (entry.Name.Equals("MSysObjects", StringComparison.OrdinalIgnoreCase)
+            || entry.Name.Equals("MSysACEs", StringComparison.OrdinalIgnoreCase)
+            || entry.Name.Equals("MSysQueries", StringComparison.OrdinalIgnoreCase)
+            || entry.Name.Equals("MSysRelationships", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        // ACCDB built-in complex system tables (TableType 0x4E, Flags has dbSystemObject 0x80000000;
+        // MSysComplexColumns + MSysComplexType_*). MSysComplexColumns is compared explicitly in NativeImageComparison.
+        if (entry.Name.StartsWith("MSysComplex", StringComparison.OrdinalIgnoreCase)
+            && (entry.Flags & unchecked((int)0x80000000)) != 0)
+        {
+            return true;
+        }
+        // Other Access internal system tables (TableType 0x53 'S' with dbSystemObject flag).
+        // Non-core MSys* tables with TableType == 0x4E (such as MSysCompactError / MSysCompactErrors or user-created
+        // MSys* tables) stay in UserTables so schema and logical row multisets are strictly compared (II-15 §14).
+        return table.TableType == 0x53
+            && entry.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)
+            && (entry.Flags & unchecked((int)0x80000000)) != 0;
     }
 
     private static List<InspectedLinkedTable> ReadLinkedTables(
@@ -642,10 +670,13 @@ public static class NativeImageInspector
         FormatDescriptor d,
         List<StructuralFinding> findings,
         bool allowAuthenticatedHeaderPassword,
+        bool isAccdbAgileEncrypted,
         out TextSortOrder sortOrder,
         out ushort codePage,
-        out bool hasNonEmptyPassword)
+        out bool hasNonEmptyPassword,
+        out byte[]? sidKeystream)
     {
+        sidKeystream = null;
         // Unmasked reserved bytes between version byte (0x14) and MaskStart (0x18).
         // Ace2010+ (version >= 0x03) sets 0x15 = 0x01 after Agile encryption (kept after clear/compact, evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb).
         int reservedStart = d.Header.Version.Offset + d.Header.Version.Width;
@@ -688,6 +719,33 @@ public static class NativeImageInspector
         }
         codePage = BinaryPrimitives.ReadUInt16LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CodePageOffset));
         hasNonEmptyPassword = CheckNonEmptyHeaderPassword(decoded);
+        // Creation DATE at decoded 0x72..0x7A must be finite; also used to derive the SID RC4 keystream.
+        double creationDate = BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CreationDateOffset)));
+        bool validCreationDate = double.IsFinite(creationDate) && creationDate >= int.MinValue && creationDate <= int.MaxValue;
+        if (validCreationDate)
+        {
+            byte[] ks = new byte[2];
+            if (isAccdbAgileEncrypted)
+            {
+                // ACE Agile encryption fills decoded[0x42..0x6A] with EncodingKey[0] ^ dayMask without re-masking
+                // MSysObjects.Owner or MSysACEs.SID (DatabaseProtection.ApplyAccdbAgileHeaderProtection, a68320f3ea.a1).
+                // Restore the empty-password dayMask before deriving the SID keystream.
+                byte[] sidDecoded = (byte[])decoded.Clone();
+                uint creationDay = unchecked((uint)(int)creationDate);
+                Span<byte> dayMask = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(dayMask, creationDay);
+                for (int i = 0; i < DatabaseHeaderEncoder.PasswordBytes; i++)
+                {
+                    sidDecoded[DatabaseHeaderEncoder.PasswordOffset + i] = dayMask[i & 3];
+                }
+                DatabaseHeaderEncoder.DeriveSidKeystream(sidDecoded, ks);
+            }
+            else
+            {
+                DatabaseHeaderEncoder.DeriveSidKeystream(decoded, ks);
+            }
+            sidKeystream = ks;
+        }
         if (hasNonEmptyPassword && !allowAuthenticatedHeaderPassword)
         {
             findings.Add(new StructuralFinding(
@@ -698,9 +756,7 @@ public static class NativeImageInspector
                 Severity: StructuralSeverity.Unresolved));
         }
 
-        // Creation DATE at decoded 0x72..0x7A must be finite.
-        double creationDate = BitConverter.UInt64BitsToDouble(BinaryPrimitives.ReadUInt64LittleEndian(decoded.AsSpan(DatabaseHeaderEncoder.CreationDateOffset)));
-        if (!double.IsFinite(creationDate) || creationDate < int.MinValue || creationDate > int.MaxValue)
+        if (!validCreationDate)
         {
             findings.Add(new StructuralFinding(
                 StructuralView.AllocationAndOpaque,
@@ -1205,7 +1261,7 @@ public static class NativeImageInspector
                 for (int i = 0; i < table.Columns.Count; i++)
                 {
                     ColumnDescriptor col = table.Columns[i];
-                    if (col.TypeCode is NativeTypes.Memo or NativeTypes.Ole && !ScalarCodecs.IsCalculated(col, d.Payload))
+                    if (col.UsesLongValueStorage || col.CalculatedResultType == NativeTypes.Ole)
                     {
                         VerifyLongValueField(bytes, d, pageCount, rowView, table, tableName, col,
                             lvalOwnedByCol.GetValueOrDefault(col.PhysicalNumber), globalFreePages, ownership, verifiedSlotPages, findings);

@@ -18,6 +18,7 @@ internal static class InspectImageCommand
     {
         string? path = options.Get("path");
         string label;
+        IReadOnlyList<string>? tracePasswords = null;
         if (path is not null)
         {
             label = path;
@@ -41,10 +42,13 @@ internal static class InspectImageCommand
             }
             path = matches[0];
             label = $"{attempt}/{Path.GetRelativePath(dir, path).Replace('\\', '/')}";
+            tracePasswords = VerifyAceCommand.ReadAttemptTracePasswords(store, attempt);
         }
 
         byte[] bytes = File.ReadAllBytes(path);
-        var inspectionOptions = new NativeImageInspectionOptions(RequireExactTableDefRowCount: options.Has("strict-row-count"));
+        var inspectionOptions = new NativeImageInspectionOptions(
+            RequireExactTableDefRowCount: options.Has("strict-row-count"),
+            Passwords: tracePasswords is { Count: > 0 } ? tracePasswords : null);
         NativeImageReport report = NativeImageInspector.VerifyStandalone(bytes, options: inspectionOptions);
         Console.Write(Render(report, label));
         return report.IsValid ? 0 : 1;

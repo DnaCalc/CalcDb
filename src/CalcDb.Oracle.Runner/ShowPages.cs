@@ -178,30 +178,35 @@ internal static class ShowPages
         return sb.ToString();
     }
 
-    /// <summary>The kept reads of a capture, by point, in order.</summary>
+    /// <summary>The kept reads of a capture, by point (keyed per open handle and file so interleaved handles never conflate), in order.</summary>
     private static List<Point> KeptPoints(Capture capture)
     {
         var points = new List<Point>();
         var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+        var openPoints = new Dictionary<(string Handle, string File), Point>();
         string label = "start";
-        Point? current = null;
         foreach (CaptureEvent e in capture.Events)
         {
             switch (e)
             {
                 case FilesEvent files:
                     label = files.Label;
-                    current = null;
+                    openPoints.Clear();
                     break;
-                case HandleEvent { Op: "open" } or HandleEvent { Op: "close" }:
-                    current = null;
+                case HandleEvent { Op: "open" or "close", Handle: var handle }:
+                    foreach ((string Handle, string File) key in openPoints.Keys.Where(k => string.Equals(k.Handle, handle, StringComparison.Ordinal)).ToArray())
+                    {
+                        openPoints.Remove(key);
+                    }
                     break;
-                case HandleEvent { Op: "read", Success: true, Bytes: { } hex, Offset: { } offset }:
-                    if (current is null)
+                case HandleEvent { Op: "read", Success: true, Handle: var handle, RelativePath: var relPath, Bytes: { } hex, Offset: { } offset }:
+                    (string Handle, string File) pointKey = (handle, (relPath ?? "").Replace('\\', '/').ToLowerInvariant());
+                    if (!openPoints.TryGetValue(pointKey, out Point? current))
                     {
                         int n = seen.GetValueOrDefault(label) + 1;
                         seen[label] = n;
                         current = new Point(n == 1 ? label : $"{label}#{n}", []);
+                        openPoints[pointKey] = current;
                         points.Add(current);
                     }
                     current.Ranges.Add(new Range(offset, Convert.FromHexString(hex)));
@@ -213,11 +218,54 @@ internal static class ShowPages
 
     private static ReadOnlyMemory<byte>? Covering(Point point, long offset, int length)
     {
+        if (length == 0)
+        {
+            return ReadOnlyMemory<byte>.Empty;
+        }
         foreach (Range r in point.Ranges)
         {
             if (offset >= r.Offset && offset + length <= r.Offset + r.Bytes.Length)
             {
                 return r.Bytes.AsMemory((int)(offset - r.Offset), length);
+            }
+        }
+
+        // Stitch contiguous or overlapping kept ranges covering [offset, offset + length).
+        long end = offset + length;
+        List<Range>? overlapping = null;
+        foreach (Range r in point.Ranges)
+        {
+            if (r.Bytes.Length > 0 && r.Offset < end && r.Offset + r.Bytes.Length > offset)
+            {
+                (overlapping ??= []).Add(r);
+            }
+        }
+        if (overlapping is null || overlapping.Count < 2)
+        {
+            return null;
+        }
+        overlapping.Sort(static (a, b) => a.Offset.CompareTo(b.Offset));
+        byte[] stitched = new byte[length];
+        long cursor = offset;
+        foreach (Range r in overlapping)
+        {
+            if (r.Offset > cursor)
+            {
+                return null;
+            }
+            long rEnd = r.Offset + r.Bytes.Length;
+            if (rEnd <= cursor)
+            {
+                continue;
+            }
+            int srcOff = (int)(cursor - r.Offset);
+            int dstOff = (int)(cursor - offset);
+            int take = (int)Math.Min(rEnd - cursor, end - cursor);
+            Buffer.BlockCopy(r.Bytes, srcOff, stitched, dstOff, take);
+            cursor += take;
+            if (cursor == end)
+            {
+                return stitched;
             }
         }
         return null;

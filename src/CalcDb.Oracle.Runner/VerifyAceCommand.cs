@@ -1,6 +1,7 @@
 using System.Globalization;
 using CalcDb.Corpus;
 using CalcDb.Evidence;
+using CalcDb.Format;
 
 namespace CalcDb.Oracle.Runner;
 
@@ -84,7 +85,8 @@ internal static class VerifyAceCommand
                     "db",
                     fileName,
                     $"verify-ace {artifact.AttemptId} {artifact.Role}");
-                Question question = BuildProbeQuestion(input, artifact);
+                ProbeTargets targets = ResolveProbeTargets(store, artifact);
+                Question question = BuildProbeQuestion(input, artifact, targets.Password, targets.UserTableNames, targets.HasLinkedTables);
                 string token = $"verify-ace.{i + 1}.{shortSha}";
                 tempStore.SubmitOrQuery(token, question, "windows-x64-ace-local");
 
@@ -238,31 +240,163 @@ internal static class VerifyAceCommand
         return sampled;
     }
 
-    internal static Question BuildProbeQuestion(FixtureInput input, CandidateDbArtifact artifact) => new()
+    internal sealed record ProbeTargets(string? Password, IReadOnlyList<string> UserTableNames, bool HasLinkedTables);
+
+    private const int MaxForwardOnlyReadTables = 16;
+
+    /// <summary>
+    /// Resolve any trace password from the candidate attempt's <c>capture.json</c> (verified against page 0 via
+    /// <see cref="DatabaseProtection.TryAuthenticate"/> so unrelated passwords are never passed to unprotected
+    /// databases) and collect local user table names for lightweight forward-only reads.
+    /// </summary>
+    internal static ProbeTargets ResolveProbeTargets(JobStore store, CandidateDbArtifact artifact)
     {
-        Probe = "verify-ace/" + artifact.CaseId,
-        BookRefs = ["T-COMPACT-1"],
-        Description = $"ACE 16 read-only opener audit for {artifact.CaseId} ({artifact.Role}, {artifact.Sha256[..Math.Min(12, artifact.Sha256.Length)]})",
-        CallerSurface = "native-idispatch/x64",
-        InvokeLcid = 1033,
-        ObservationRecipe = ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
-        Inputs = [input],
-        Program =
+        IReadOnlyList<string> tracePasswords = ReadAttemptTracePasswords(store, artifact.AttemptId);
+        if (!File.Exists(artifact.FilePath))
+        {
+            return new ProbeTargets(tracePasswords.Count > 0 ? tracePasswords[0] : null, [], HasLinkedTables: false);
+        }
+
+        byte[] bytes = File.ReadAllBytes(artifact.FilePath);
+        string? password = SelectMatchingPassword(bytes, tracePasswords);
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(
+            bytes,
+            options: new NativeImageInspectionOptions(Passwords: password is null ? null : [password]));
+
+        List<string> userTables =
         [
+            .. report.UserTables
+                .Where(t => (t.Entry.Flags & unchecked((int)0x80000008)) == 0
+                    && !IsGeneratedComplexFlatTableName(t.Entry.Name))
+                .Select(t => t.Entry.Name)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(MaxForwardOnlyReadTables),
+        ];
+        return new ProbeTargets(password, userTables, report.LinkedTables.Count > 0);
+    }
+
+    internal static IReadOnlyList<string> ReadAttemptTracePasswords(JobStore store, string attemptId)
+    {
+        string capturePath = Path.Combine(store.AttemptDirectory(attemptId), "capture.json");
+        if (!File.Exists(capturePath))
+        {
+            return [];
+        }
+        try
+        {
+            Capture capture = EvidenceJson.Read<Capture>(capturePath);
+            return CallTraceComparison.ExtractTracePasswords(capture);
+        }
+        catch (Exception ex) when (ex is EvidenceFormatException or IOException or System.Text.Json.JsonException)
+        {
+            return [];
+        }
+    }
+
+    internal static string? SelectMatchingPassword(ReadOnlySpan<byte> imageBytes, IReadOnlyList<string> tracePasswords)
+    {
+        if (tracePasswords.Count == 0 || imageBytes.Length < 8)
+        {
+            return null;
+        }
+        // CFBF-encrypted ACCDB container: page 0 is wrapped in CFBF so DatabaseProtection.Inspect cannot verify it offline.
+        if (imageBytes.Slice(0, 8).SequenceEqual((ReadOnlySpan<byte>)[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]))
+        {
+            return tracePasswords[0];
+        }
+        FormatDescriptor d = FormatDescriptor.Jet4Family;
+        if (imageBytes.Length < d.PageSize)
+        {
+            return null;
+        }
+        ReadOnlySpan<byte> page0 = imageBytes[..d.PageSize];
+        DatabaseProtectionInfo? protInfo = DatabaseProtection.Inspect(page0, d);
+        if (protInfo is null || !protInfo.RequiresPassword)
+        {
+            return null;
+        }
+        foreach (string pwd in tracePasswords)
+        {
+            if (string.IsNullOrEmpty(pwd))
+            {
+                continue;
+            }
+            if (DatabaseProtection.TryAuthenticate(page0, pwd, out _, out _, out _, d))
+            {
+                return pwd;
+            }
+        }
+        return tracePasswords[0];
+    }
+
+    internal static Question BuildProbeQuestion(
+        FixtureInput input,
+        CandidateDbArtifact artifact,
+        string? password = null,
+        IReadOnlyList<string>? userTableNames = null,
+        bool hasLinkedTables = false)
+    {
+        string connect = string.IsNullOrEmpty(password) ? "" : $";PWD={password}";
+        var program = new List<Operation>
+        {
             new CreateObject("DAO.DBEngine.120", "eng"),
-            new Invoke("eng", "OpenDatabase", DispatchKind.Method, [new InputPathArg("db"), new BoolArg(false), new BoolArg(true), new BstrArg("")]) { Bind = "db" },
+            new Invoke("eng", "OpenDatabase", DispatchKind.Method, [new InputPathArg("db"), new BoolArg(false), new BoolArg(true), new BstrArg(connect)]) { Bind = "db" },
             new Invoke("db", "TableDefs", DispatchKind.PropertyGet, []) { Bind = "tdfs" },
             new Invoke("tdfs", "Count", DispatchKind.PropertyGet, []),
-            new ForEachItem("tdfs", "td", 512, [new Invoke("td", "Name", DispatchKind.PropertyGet, [])]),
-            new Invoke("db", "QueryDefs", DispatchKind.PropertyGet, []) { Bind = "qdfs" },
-            new Invoke("qdfs", "Count", DispatchKind.PropertyGet, []),
-            new Invoke("db", "Close", DispatchKind.Method, []),
-            new Release("qdfs"),
-            new Release("tdfs"),
-            new Release("db"),
-            new Release("eng"),
-        ],
-    };
+        };
+
+        // Enumerate all TableDef names without calling TableDef.Indexes on MSys* system tables (which ACE 16
+        // rejects with DAO 3110 under default Admin, r-cat-1b/tabledef-members-ddl) or resolving absent external
+        // linked-table targets, then inspect Fields.Count and Indexes.Count on each local user table explicitly.
+        _ = hasLinkedTables;
+        program.Add(new ForEachItem("tdfs", "td", 512, [new Invoke("td", "Name", DispatchKind.PropertyGet, [])]));
+        foreach (string tableName in (userTableNames ?? []).Take(MaxForwardOnlyReadTables))
+        {
+            program.Add(new Invoke("tdfs", "Item", DispatchKind.MethodOrGet, [new BstrArg(tableName)]) { Bind = "ltd" });
+            program.Add(new Invoke("ltd", "Fields", DispatchKind.PropertyGet, []) { Bind = "tdFields" });
+            program.Add(new Invoke("tdFields", "Count", DispatchKind.PropertyGet, []));
+            program.Add(new Release("tdFields"));
+            program.Add(new Invoke("ltd", "Indexes", DispatchKind.PropertyGet, []) { Bind = "tdIndexes" });
+            program.Add(new Invoke("tdIndexes", "Count", DispatchKind.PropertyGet, []));
+            program.Add(new Release("tdIndexes"));
+            program.Add(new Release("ltd"));
+        }
+
+        program.Add(new Invoke("db", "QueryDefs", DispatchKind.PropertyGet, []) { Bind = "qdfs" });
+        program.Add(new Invoke("qdfs", "Count", DispatchKind.PropertyGet, []));
+        program.Add(new ForEachItem("qdfs", "qd", 512,
+        [
+            new Invoke("qd", "Name", DispatchKind.PropertyGet, []),
+            new Invoke("qd", "SQL", DispatchKind.PropertyGet, []),
+        ]));
+
+        // Exercise data pages via a lightweight forward-only Recordset open + EOF check on local user tables.
+        foreach (string tableName in (userTableNames ?? []).Take(MaxForwardOnlyReadTables))
+        {
+            program.Add(new Invoke("db", "OpenRecordset", DispatchKind.Method, [new BstrArg(tableName), new I4Arg(8)]) { Bind = "rs" });
+            program.Add(new Invoke("rs", "EOF", DispatchKind.PropertyGet, []));
+            program.Add(new Invoke("rs", "Close", DispatchKind.Method, []));
+            program.Add(new Release("rs"));
+        }
+
+        program.Add(new Invoke("db", "Close", DispatchKind.Method, []));
+        program.Add(new Release("qdfs"));
+        program.Add(new Release("tdfs"));
+        program.Add(new Release("db"));
+        program.Add(new Release("eng"));
+
+        return new()
+        {
+            Probe = "verify-ace/" + artifact.CaseId,
+            BookRefs = ["T-COMPACT-1"],
+            Description = $"ACE 16 read-only opener audit for {artifact.CaseId} ({artifact.Role}, {artifact.Sha256[..Math.Min(12, artifact.Sha256.Length)]})",
+            CallerSurface = "native-idispatch/x64",
+            InvokeLcid = 1033,
+            ObservationRecipe = ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+            Inputs = [input],
+            Program = program,
+        };
+    }
 
     internal static AceProbeResult EvaluateCapture(CaptureManifest manifest, Capture? capture)
     {
@@ -314,4 +448,20 @@ internal static class VerifyAceCommand
         hr is { Length: >= 3 }
         && hr.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
         && hr[2] is >= '8' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
+
+    private static bool IsGeneratedComplexFlatTableName(string tableName)
+    {
+        if (tableName.Length <= 35 || tableName.Length > 64 || !tableName.StartsWith("f_", StringComparison.Ordinal) || tableName[34] != '_')
+        {
+            return false;
+        }
+        for (int i = 2; i < 34; i++)
+        {
+            if (!Uri.IsHexDigit(tableName[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 }

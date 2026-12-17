@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using CalcDb.Catalog;
 using CalcDb.Format;
 using CalcDb.Isam;
@@ -32,7 +34,7 @@ public sealed record NativeImageVerdict(
 /// strictly enforcing structural schema parity, logical row multiset parity (§13), B-tree integrity,
 /// allocation ownership, and header invariants.
 /// </summary>
-public static class NativeImageComparison
+public static partial class NativeImageComparison
 {
     public delegate ulong RowDigest(ReadOnlySpan<byte> encodedRow);
 
@@ -45,7 +47,9 @@ public static class NativeImageComparison
         FormatDescriptor? descriptor = null,
         int maxFindings = 64,
         RowDigest? digest = null,
-        NativeImageInspectionOptions? options = null)
+        NativeImageInspectionOptions? options = null,
+        string? oracleAttemptDirectory = null,
+        string? candidateAttemptDirectory = null)
     {
         FormatDescriptor d = descriptor ?? FormatDescriptor.Jet4Family;
         digest ??= Sha256Digest;
@@ -99,7 +103,7 @@ public static class NativeImageComparison
         {
             ComplexCatalogMap oracleComplex = ExtractComplexCatalogMap(oracle);
             ComplexCatalogMap candidateComplex = ExtractComplexCatalogMap(candidate);
-            CompareCatalogAndSchema(oracle, candidate, oracleComplex, candidateComplex, d, AddFinding);
+            CompareCatalogAndSchema(oracle, candidate, oracleComplex, candidateComplex, d, oracleAttemptDirectory, candidateAttemptDirectory, AddFinding);
             CompareLogicalRowMultisets(oracle, candidate, oracleComplex, candidateComplex, digest, AddFinding, notes);
         }
         else if (!hasFault && !hasUnresolved)
@@ -139,6 +143,8 @@ public static class NativeImageComparison
         ComplexCatalogMap oracleComplex,
         ComplexCatalogMap candidateComplex,
         FormatDescriptor d,
+        string? oracleAttemptDirectory,
+        string? candidateAttemptDirectory,
         Action<StructuralFinding> addFinding)
     {
         if (oracle.Profile!.IsAce != candidate.Profile!.IsAce)
@@ -229,10 +235,11 @@ public static class NativeImageComparison
 
         CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
 
-        CompareLinkedTables(oracle.LinkedTables, candidate.LinkedTables, addFinding);
+        CompareLinkedTables(oracle.LinkedTables, candidate.LinkedTables, oracleAttemptDirectory, candidateAttemptDirectory, addFinding);
         CompareQueries(oracle.Queries, candidate.Queries, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, addFinding);
         CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
+        CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, addFinding);
     }
 
     private static void CompareTableSchema(
@@ -864,6 +871,8 @@ public static class NativeImageComparison
     private static void CompareLinkedTables(
         IReadOnlyList<InspectedLinkedTable> oracle,
         IReadOnlyList<InspectedLinkedTable> candidate,
+        string? oracleAttemptDirectory,
+        string? candidateAttemptDirectory,
         Action<StructuralFinding> addFinding)
     {
         var oByName = ToSafeLookup(oracle, t => t.Entry.Name, StringComparer.OrdinalIgnoreCase,
@@ -883,7 +892,7 @@ public static class NativeImageComparison
                     $"linkedTable[{cl!.Entry.Name}]",
                     $"Candidate contains extra linked table '{cl.Entry.Name}'.",
                     Expected: "(absent)",
-                    Actual: LinkedTableSignature(cl)));
+                    Actual: LinkedTableSignature(cl, candidateAttemptDirectory)));
                 continue;
             }
             if (!hasC)
@@ -893,7 +902,7 @@ public static class NativeImageComparison
                     "SchemaMissingLinkedTable",
                     $"linkedTable[{ol!.Entry.Name}]",
                     $"Candidate is missing linked table '{ol.Entry.Name}'.",
-                    Expected: LinkedTableSignature(ol),
+                    Expected: LinkedTableSignature(ol, oracleAttemptDirectory),
                     Actual: "(absent)"));
                 continue;
             }
@@ -910,8 +919,8 @@ public static class NativeImageComparison
                     Actual: cl.Entry.Name));
             }
 
-            string expSig = LinkedTableSignature(ol);
-            string actSig = LinkedTableSignature(cl);
+            string expSig = LinkedTableSignature(ol, oracleAttemptDirectory);
+            string actSig = LinkedTableSignature(cl, candidateAttemptDirectory);
             if (!string.Equals(expSig, actSig, StringComparison.Ordinal))
             {
                 addFinding(new StructuralFinding(
@@ -927,10 +936,265 @@ public static class NativeImageComparison
         }
     }
 
-    private static string LinkedTableSignature(InspectedLinkedTable t) =>
+    private static string LinkedTableSignature(InspectedLinkedTable t, string? attemptDirectory) =>
         string.Create(
             CultureInfo.InvariantCulture,
-            $"type={t.Entry.Type};flags=0x{unchecked((uint)t.Entry.Flags):X8};connect={t.Connect ?? "-"};database={t.Database ?? "-"};foreignName={t.ForeignName ?? "-"}");
+            $"type={t.Entry.Type};flags=0x{unchecked((uint)t.Entry.Flags):X8};connect={NormalizeLinkedPathText(t.Connect, attemptDirectory)};database={NormalizeLinkedPathText(t.Database, attemptDirectory)};foreignName={t.ForeignName ?? "-"}");
+
+    /// <summary>
+    /// Normalize attempt-work-dir path prefixes inside linked-table <c>MSysObjects.Database</c> and
+    /// <c>MSysObjects.Connect</c> strings (<c>...\attempts\&lt;attemptId&gt;\work\...</c> and
+    /// <c>...\attempts\&lt;attemptId&gt;\inputs\...</c> -&gt; <c>&lt;work&gt;</c> / <c>&lt;inputs&gt;</c>) while
+    /// preserving the trailing slash style, subpath, filename, and all other connect-string attributes
+    /// (II-15 §§4, 14; <c>r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages</c>).
+    /// </summary>
+    internal static string NormalizeLinkedPathText(string? value, string? attemptDirectory = null)
+    {
+        if (value is null)
+        {
+            return "-";
+        }
+        string result = value;
+        if (!string.IsNullOrWhiteSpace(attemptDirectory))
+        {
+            string trimmed = attemptDirectory.TrimEnd('\\', '/');
+            if (trimmed.Length > 0)
+            {
+                string backslash = trimmed.Replace('/', '\\');
+                string forward = trimmed.Replace('\\', '/');
+                result = ReplaceAttemptSubdirs(result, backslash);
+                if (!string.Equals(forward, backslash, StringComparison.Ordinal))
+                {
+                    result = ReplaceAttemptSubdirs(result, forward);
+                }
+            }
+        }
+        result = AttemptSubdirPattern().Replace(result, static m => $"<{m.Groups["dir"].Value.ToLowerInvariant()}>");
+        return result;
+    }
+
+    private static string ReplaceAttemptSubdirs(string text, string dirPrefix)
+    {
+        text = ReplaceBoundedPrefix(text, dirPrefix + "\\work", "<work>");
+        text = ReplaceBoundedPrefix(text, dirPrefix + "/work", "<work>");
+        text = ReplaceBoundedPrefix(text, dirPrefix + "\\inputs", "<inputs>");
+        text = ReplaceBoundedPrefix(text, dirPrefix + "/inputs", "<inputs>");
+        text = ReplaceBoundedPrefix(text, dirPrefix + "\\artifacts", "<artifacts>");
+        text = ReplaceBoundedPrefix(text, dirPrefix + "/artifacts", "<artifacts>");
+        text = ReplaceBoundedPrefix(text, dirPrefix, "<attempt>");
+        return text;
+    }
+
+    private static string ReplaceBoundedPrefix(string text, string prefix, string replacement)
+    {
+        int idx = text.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            return text;
+        }
+        var sb = new StringBuilder(text.Length);
+        int pos = 0;
+        while (idx >= 0)
+        {
+            int end = idx + prefix.Length;
+            bool bounded = end == text.Length || text[end] is '\\' or '/' or ';' or '"' or '\'';
+            if (bounded)
+            {
+                sb.Append(text, pos, idx - pos);
+                sb.Append(replacement);
+                pos = end;
+            }
+            else
+            {
+                sb.Append(text, pos, end - pos);
+                pos = end;
+            }
+            idx = text.IndexOf(prefix, pos, StringComparison.OrdinalIgnoreCase);
+        }
+        sb.Append(text, pos, text.Length - pos);
+        return sb.ToString();
+    }
+
+    [GeneratedRegex(@"(?:[A-Za-z]:[\\/][^;=\r\n""']*?|(?<=^|[;=""'])/[^;=\r\n""']*?)[\\/]attempts[\\/][^\\/;\r\n""']+[\\/](?<dir>work|inputs|artifacts)(?=[\\/]|$|;|""|')", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex AttemptSubdirPattern();
+
+    private static void CompareSecurityDescriptors(
+        NativeImageReport oracle,
+        NativeImageReport candidate,
+        ComplexCatalogMap oracleComplex,
+        ComplexCatalogMap candidateComplex,
+        Action<StructuralFinding> addFinding)
+    {
+        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex);
+        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex);
+        if (oSec is null && cSec is null)
+        {
+            return;
+        }
+        if (oSec is null || cSec is null)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaAcesMalformed",
+                "MSysACEs",
+                $"MSysObjects/MSysACEs security catalog is missing on {(oSec is null ? "oracle" : "candidate")}."));
+            return;
+        }
+
+        // Compare unmasked MSysObjects.Owner on objects present on both sides (canonicalized by parent/type/name).
+        foreach (string key in oSec.ObjectsByKey.Keys.Intersect(cSec.ObjectsByKey.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            (string oName, string oOwner) = oSec.ObjectsByKey[key];
+            (_, string cOwner) = cSec.ObjectsByKey[key];
+            if (!string.Equals(oOwner, cOwner, StringComparison.Ordinal))
+            {
+                addFinding(new StructuralFinding(
+                    StructuralView.CatalogAndSchema,
+                    "SchemaObjectOwnerMismatch",
+                    $"MSysObjects[{oName}].Owner",
+                    $"MSysObjects.Owner differs on '{oName}'.",
+                    Expected: oOwner,
+                    Actual: cOwner));
+            }
+        }
+
+        if (oSec.AcesMalformed || cSec.AcesMalformed)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaAcesMalformed",
+                "MSysACEs",
+                $"MSysACEs is missing expected schema columns on {(oSec.AcesMalformed ? "oracle" : "candidate")}."));
+            return;
+        }
+
+        // Compare MSysACEs as an order-independent multiset of (canonicalObjectKey, ACM, FInheritable, unmaskedSID).
+        foreach (string aceSig in oSec.AceCounts.Keys.Union(cSec.AceCounts.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            int oCount = oSec.AceCounts.GetValueOrDefault(aceSig);
+            int cCount = cSec.AceCounts.GetValueOrDefault(aceSig);
+            if (oCount == cCount)
+            {
+                continue;
+            }
+            string code = oCount == 0 ? "SchemaExtraAce"
+                : cCount == 0 ? "SchemaMissingAce"
+                : "SchemaAceMultiplicityMismatch";
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                code,
+                "MSysACEs",
+                $"MSysACEs descriptor mismatch for ({aceSig}).",
+                Expected: string.Create(CultureInfo.InvariantCulture, $"{oCount} occurrence(s)"),
+                Actual: string.Create(CultureInfo.InvariantCulture, $"{cCount} occurrence(s)")));
+        }
+    }
+
+    private sealed record SecurityCatalog(
+        Dictionary<string, (string DisplayName, string OwnerHex)> ObjectsByKey,
+        Dictionary<string, int> AceCounts,
+        bool AcesMalformed);
+
+    private static SecurityCatalog? ExtractSecurityCatalog(NativeImageReport report, ComplexCatalogMap complex)
+    {
+        InspectedTable? objects = report.SystemTables.FirstOrDefault(t => string.Equals(t.Entry.Name, "MSysObjects", StringComparison.OrdinalIgnoreCase));
+        if (objects is null)
+        {
+            return null;
+        }
+        int idIdx = FindColumnValueIndex(objects.Definition, "Id");
+        int parentIdx = FindColumnValueIndex(objects.Definition, "ParentId");
+        int nameIdx = FindColumnValueIndex(objects.Definition, "Name");
+        int typeIdx = FindColumnValueIndex(objects.Definition, "Type");
+        int ownerIdx = FindColumnValueIndex(objects.Definition, "Owner");
+        if (idIdx < 0 || parentIdx < 0 || nameIdx < 0 || typeIdx < 0 || ownerIdx < 0)
+        {
+            return null;
+        }
+
+        var rawObjects = new List<(int Id, int ParentId, string Name, short Type, string OwnerHex)>(objects.Rows.Count);
+        var idToName = new Dictionary<int, string>(objects.Rows.Count);
+        foreach (InspectedRow row in objects.Rows)
+        {
+            if (row.Values[idIdx].Kind != NativeKind.Long
+                || row.Values[parentIdx].Kind != NativeKind.Long
+                || row.Values[nameIdx].Kind != NativeKind.Text
+                || row.Values[typeIdx].Kind != NativeKind.Integer)
+            {
+                continue;
+            }
+            int id = (int)row.Values[idIdx].Integer;
+            int parentId = (int)row.Values[parentIdx].Integer;
+            string rawName = row.Values[nameIdx].Text ?? "";
+            short type = (short)row.Values[typeIdx].Integer;
+            string canonicalName = complex.CanonicalFlatNamesById.TryGetValue(id, out string? flat) ? flat : rawName;
+            string ownerHex = FormatUnmaskedSid(row.Values[ownerIdx], report.SidKeystream);
+            rawObjects.Add((id, parentId, canonicalName, type, ownerHex));
+            idToName.TryAdd(id, canonicalName);
+        }
+
+        var objectsByKey = new Dictionary<string, (string DisplayName, string OwnerHex)>(StringComparer.OrdinalIgnoreCase);
+        var idToCanonicalKey = new Dictionary<int, string>(rawObjects.Count);
+        foreach ((int id, int parentId, string name, short type, string ownerHex) in rawObjects)
+        {
+            string parentLabel = parentId == 0x0F000000
+                ? "root"
+                : idToName.TryGetValue(parentId, out string? pn) ? pn : $"parent:0x{unchecked((uint)parentId):X8}";
+            string key = string.Create(CultureInfo.InvariantCulture, $"{parentLabel}|{type}|{name}");
+            idToCanonicalKey.TryAdd(id, key);
+            objectsByKey.TryAdd(key, (name, ownerHex));
+        }
+
+        InspectedTable? aces = report.SystemTables.FirstOrDefault(t => string.Equals(t.Entry.Name, "MSysACEs", StringComparison.OrdinalIgnoreCase));
+        var aceCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (aces is null)
+        {
+            return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: true);
+        }
+        int aceObjIdx = FindColumnValueIndex(aces.Definition, "ObjectId");
+        int aceAcmIdx = FindColumnValueIndex(aces.Definition, "ACM");
+        int aceInhIdx = FindColumnValueIndex(aces.Definition, "FInheritable");
+        int aceSidIdx = FindColumnValueIndex(aces.Definition, "SID");
+        if (aceObjIdx < 0 || aceAcmIdx < 0 || aceInhIdx < 0 || aceSidIdx < 0)
+        {
+            return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: true);
+        }
+
+        foreach (InspectedRow row in aces.Rows)
+        {
+            if (row.Values[aceObjIdx].Kind != NativeKind.Long || row.Values[aceAcmIdx].Kind != NativeKind.Long)
+            {
+                continue;
+            }
+            int objId = (int)row.Values[aceObjIdx].Integer;
+            int acm = (int)row.Values[aceAcmIdx].Integer;
+            bool inh = row.Values[aceInhIdx].Kind == NativeKind.Boolean && row.Values[aceInhIdx].Boolean;
+            string sidHex = FormatUnmaskedSid(row.Values[aceSidIdx], report.SidKeystream);
+            string objKey = idToCanonicalKey.TryGetValue(objId, out string? resolved)
+                ? resolved
+                : string.Create(CultureInfo.InvariantCulture, $"orphan:{objId}");
+            string sig = string.Create(
+                CultureInfo.InvariantCulture,
+                $"obj={objKey};acm=0x{unchecked((uint)acm):X8};inh={(inh ? 1 : 0)};sid={sidHex}");
+            aceCounts[sig] = aceCounts.GetValueOrDefault(sig) + 1;
+        }
+
+        return new SecurityCatalog(objectsByKey, aceCounts, AcesMalformed: false);
+    }
+
+    private static string FormatUnmaskedSid(NativeValue value, byte[]? sidKeystream)
+    {
+        if (value.Kind == NativeKind.Null || value.Bytes is null)
+        {
+            return "(null)";
+        }
+        if (value.Bytes.Length == 2 && sidKeystream is { Length: 2 })
+        {
+            Span<byte> unmasked = [(byte)(value.Bytes[0] ^ sidKeystream[0]), (byte)(value.Bytes[1] ^ sidKeystream[1])];
+            return Convert.ToHexStringLower(unmasked);
+        }
+        return Convert.ToHexStringLower(value.Bytes);
+    }
 
     private static void CompareCheckConstraints(
         IReadOnlyList<CheckConstraintCatalogEntry> oracle,
@@ -1213,6 +1477,7 @@ public static class NativeImageComparison
                 case NativeKind.Long:
                 case NativeKind.Currency:
                 case NativeKind.BigInt:
+                case NativeKind.CalculatedError:
                     BinaryPrimitives.WriteInt64BigEndian(buf, v.Integer);
                     stream.Write(buf);
                     break;
@@ -1274,6 +1539,8 @@ public static class NativeImageComparison
                     stream.Write(buf[..4]);
                     stream.Write(failBytes);
                     break;
+                default:
+                    throw new UnreachableException($"Unhandled NativeKind '{v.Kind}'.");
             }
         }
         return stream.ToArray();

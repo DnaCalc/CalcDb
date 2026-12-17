@@ -731,7 +731,11 @@ public static class AceClockFields
     /// <summary>
     /// Normalizes a live (<c>0x01</c>) or freed (<c>0x09</c>) compiled-plan LVAL page identified by
     /// <see cref="CompiledPlanMagic"/>. Keeps page kind, <c>"LVAL"</c> marker, and <c>rowCount</c> strictly compared,
-    /// and verifies <c>FreeCount</c>, slot flags, and zero free gap on live pages.
+    /// and verifies <c>FreeCount</c> and slot flags on live pages (ACE can leave vacated bytes below <c>slotStart</c>
+    /// in the free gap, e.g. <c>evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb</c> a2 page 49
+    /// <c>0x9a..0x9c = ff ff ff</c> before <c>slotStart = 0x9d</c>, so <c>[16, slotStart)</c> is not required to be
+    /// all zeros). On freed <c>0x09</c> pages, also normalizes non-zero tick stamps at <c>page[8..12]</c> preserved by
+    /// <see cref="DataPages.MarkReleased"/>.
     /// </summary>
     private static bool TryNormalizeCompiledPlanLvalPage(uint pageNumber, long pageFileOffset, ReadOnlySpan<byte> page,
         Span<byte> normalizedPage, FormatDescriptor d, List<ClockField> fields, out uint pageStamp)
@@ -797,6 +801,12 @@ public static class AceClockFields
             if (nz + CompiledPlanMagic.Length > page.Length || !page.Slice(nz, CompiledPlanMagic.Length).SequenceEqual(CompiledPlanMagic))
             {
                 return false;
+            }
+            pageStamp = BinaryPrimitives.ReadUInt32LittleEndian(page[8..]);
+            if (pageStamp != 0)
+            {
+                normalizedPage.Slice(8, 4).Clear();
+                fields.Add(new ClockField(ClockFieldKind.CompiledPlanLval, pageFileOffset + 8, 4, $"freed compiled-plan LVAL page {pageNumber} stamp"));
             }
             normalizedPage.Slice(16).Clear();
             fields.Add(new ClockField(ClockFieldKind.CompiledPlanLval, pageFileOffset + 16, page.Length - 16, $"freed compiled-plan LVAL page {pageNumber} payload"));

@@ -83,6 +83,21 @@ internal static partial class Program
         CaptureManifest a = store.GetManifest(first) ?? throw new FileNotFoundException($"No manifest for {first}.");
         CaptureManifest b = store.GetManifest(second) ?? throw new FileNotFoundException($"No manifest for {second}.");
         Func<string, byte[]?> firstFiles = AttemptFiles(store, retained, first, a.Artifacts), secondFiles = AttemptFiles(store, retained, second, b.Artifacts);
+        NativeImageInspectionOptions? structuralOptions = null;
+        string firstDir = store.AttemptDirectory(first);
+        string secondDir = store.AttemptDirectory(second);
+        if (structural)
+        {
+            Evidence.Capture? capA = TryReadAttemptCapture(store, first);
+            Evidence.Capture? capB = TryReadAttemptCapture(store, second);
+            firstDir = capA?.Environment.AttemptDirectory ?? firstDir;
+            secondDir = capB?.Environment.AttemptDirectory ?? secondDir;
+            IReadOnlyList<string> passwords = CallTraceComparison.ExtractTracePasswords(capA, capB);
+            if (passwords.Count > 0)
+            {
+                structuralOptions = new NativeImageInspectionOptions(Passwords: passwords);
+            }
+        }
         int equal = 0, different = 0;
         foreach (ArtifactRef x in a.Artifacts.Where(IsDatabase))
         {
@@ -95,14 +110,39 @@ internal static partial class Program
                 Console.WriteLine($"{first} / {second} {x.Role}: bytes not available (pruned, not retained), not compared");
                 continue;
             }
-            bool same = ShowFileVerdict($"{first} / {second} {x.Role}", xb, yb, x.Sha256 == y.Sha256, structural);
+            bool same = ShowFileVerdict($"{first} / {second} {x.Role}", xb, yb, x.Sha256 == y.Sha256, structural, structuralOptions, firstDir, secondDir);
             equal += same ? 1 : 0;
             different += same ? 0 : 1;
         }
         return (equal, different);
     }
 
-    internal static bool ShowFileVerdict(string label, byte[] expected, byte[] actual, bool identical = false, bool structural = false)
+    private static Evidence.Capture? TryReadAttemptCapture(JobStore store, string attemptId)
+    {
+        string capturePath = Path.Combine(store.AttemptDirectory(attemptId), "capture.json");
+        if (!File.Exists(capturePath))
+        {
+            return null;
+        }
+        try
+        {
+            return EvidenceJson.Read<Evidence.Capture>(capturePath);
+        }
+        catch (Exception ex) when (ex is EvidenceFormatException or IOException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal static bool ShowFileVerdict(
+        string label,
+        byte[] expected,
+        byte[] actual,
+        bool identical = false,
+        bool structural = false,
+        NativeImageInspectionOptions? structuralOptions = null,
+        string? oracleAttemptDirectory = null,
+        string? candidateAttemptDirectory = null)
     {
         if (identical)
         {
@@ -111,7 +151,12 @@ internal static partial class Program
         }
         if (structural)
         {
-            NativeImageVerdict sv = NativeImageComparison.Compare(expected, actual);
+            NativeImageVerdict sv = NativeImageComparison.Compare(
+                expected,
+                actual,
+                options: structuralOptions,
+                oracleAttemptDirectory: oracleAttemptDirectory,
+                candidateAttemptDirectory: candidateAttemptDirectory);
             Console.WriteLine(sv.Matched
                 ? $"{label}: structurally equal"
                 : $"{label}: STRUCTURAL {sv.Status} ({sv.Findings.Count} finding(s))");
