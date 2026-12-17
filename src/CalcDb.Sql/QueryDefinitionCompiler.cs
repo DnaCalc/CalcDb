@@ -231,7 +231,7 @@ public static class QueryDefinitionCompiler
             // r-fix-wire-ado/create-ado5 QEmpty (`SELECT * FROM K WHERE 1=0;`): [0x00, 0xFF, 0x05(Name1=K), 0x08(Expr), 0x03(Flag=1)].
             // r-cplx-rebuild/create-rb-rich-accdb (pg 55 slots 0..5), create-rb-rich-mdb (pg 32 slots 0..5),
             // r-fmt-1/create-accdb-querydef (pg 46 slots 6..11), create-mdb-querydef (pg 23 slots 6..11),
-            // r-fmt-2-pres-1/create-pres-accdb..pres4-accdb: [0x00, 0xFF, 0x02(Parameter)*, 0x05(Name1=T), 0x08(Expr), 0x03(Flag=1)].
+            // r-fmt-2-pres-1/create-pres-accdb: [0x00, 0xFF, 0x02(Parameter)*, 0x05(Name1=T), 0x08(Expr), 0x03(Flag=1)].
             var sb = new RowBuilder(startFlag);
             EmitParameters(sb, select.Parameters);
             sb.Add(QueryAttributes.Source, name1: starTable);
