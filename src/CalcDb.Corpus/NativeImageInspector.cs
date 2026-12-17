@@ -232,7 +232,6 @@ public static class NativeImageInspector
         }
 
         bool authenticatedProtection = false;
-        bool isAccdbAgileEncrypted = false;
         if (DatabaseProtection.Inspect(page0, d) is { } protInfo
             && protInfo.Kind is DatabaseProtectionKind.Jet4PasswordOnly or DatabaseProtectionKind.Jet4Encrypted or DatabaseProtectionKind.AccdbAgileEncrypted)
         {
@@ -265,7 +264,6 @@ public static class NativeImageInspector
             if (authenticatedCipher is not null)
             {
                 authenticatedProtection = true;
-                isAccdbAgileEncrypted = protInfo.Kind == DatabaseProtectionKind.AccdbAgileEncrypted;
                 if (authenticatedCipher.Transforms(1))
                 {
                     byte[] decrypted = imageBytes.ToArray();
@@ -310,7 +308,7 @@ public static class NativeImageInspector
             };
         }
 
-        VerifyPage0OpaqueRegions(page0, d, findings, authenticatedProtection, isAccdbAgileEncrypted, out TextSortOrder sortOrder, out ushort codePage, out _, out byte[]? sidKeystream);
+        VerifyPage0OpaqueRegions(page0, d, findings, authenticatedProtection, out TextSortOrder sortOrder, out ushort codePage, out _, out byte[]? sidKeystream);
 
         // View 4: Global usage map on page 1.
         var pageOwnership = new OwnershipTracker(pageCount);
@@ -686,7 +684,6 @@ public static class NativeImageInspector
         FormatDescriptor d,
         List<StructuralFinding> findings,
         bool allowAuthenticatedHeaderPassword,
-        bool isAccdbAgileEncrypted,
         out TextSortOrder sortOrder,
         out ushort codePage,
         out bool hasNonEmptyPassword,
@@ -741,7 +738,7 @@ public static class NativeImageInspector
         if (validCreationDate)
         {
             byte[] ks = new byte[2];
-            DatabaseHeaderEncoder.DeriveSidKeystream(decoded, ks, isAccdbAgileEncrypted);
+            DatabaseHeaderEncoder.DeriveSidKeystream(decoded, ks);
             sidKeystream = ks;
         }
         if (hasNonEmptyPassword && !allowAuthenticatedHeaderPassword)

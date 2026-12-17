@@ -2205,6 +2205,44 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// </summary>
     public void ReleasePublished(PageCache file) => file.Locks.ReleaseAll(Locker, LockLifetime.UntilPublished);
 
+    /// <summary>
+    /// Discard unpublished depth-0 overlay, pending accepted entries, staged commit removals, and publication
+    /// locks for <paramref name="cache"/> after a pre-effect publication failure (zero native writes, not
+    /// unresolved) when the caller reverts the underlying file (for example <c>DatabasePasswordService</c>
+    /// reverting a failed ACCDB Agile re-key).
+    /// </summary>
+    public bool DiscardUnpublishedDepth0Participant(PageCache cache)
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        if (_frames.Count > 0 || _unresolved.Contains(cache))
+        {
+            return false;
+        }
+
+        ReleasePublished(cache);
+        for (int ci = _pending.Count - 1; ci >= 0; ci--)
+        {
+            AcceptedRowChange change = _pending[ci];
+            if (change.Physical is { } physical && ReferenceEquals(physical.File, cache))
+            {
+                IndexRemoved(change);
+                _pending.RemoveAt(ci);
+            }
+        }
+        _pendingCloseCommit.Remove(cache);
+        _pendingGroup2AllocatedPages.Remove(cache);
+        _stagedCommitRemovals.Remove(cache);
+        foreach ((PageCache Cache, ulong Page) key in _sideEffectRoles.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
+        {
+            _sideEffectRoles.Remove(key);
+        }
+        if (_participants.Remove(cache, out FileParticipant? participant))
+        {
+            participant.Dispose();
+        }
+        return true;
+    }
+
     /// <summary>The number of open BeginTrans levels.</summary>
     public int Depth => _frames.Count;
 

@@ -19,7 +19,7 @@ namespace CalcDb.Isam.Tests;
 ///     <c>false</c> on <c>MSysComplexTypeVH_*</c> type tables) verified via <see cref="NativeImageComparison.Compare"/>
 ///     against sealed ACE 16 artifacts (<c>evidence/r-cplx-rebuild/create-cx-types</c>,
 ///     <c>evidence/r-cplx-rebuild/create-cx-attach</c>, <c>evidence/r-fix-cat-txn/create-cx-history-accdb</c>);
-///     <see cref="DefaultAdminSecurity.Keystream"/> Agile empty-password <c>dayMask</c> restoration;
+///     <see cref="DefaultAdminSecurity.Keystream"/> Agile page-0 SID keystream derivation;
 ///     <c>CompileAppendComplexField</c> / <c>TryValidateAppendSchemaState</c> <c>MaxColumns</c> and <c>&gt;= 255</c> guards.</item>
 ///   <item><b>Bundle 2 (<c>BUG-CRB-107</c>):</b>
 ///     <see cref="SchemaWriter.DropTable"/> multi-segment <c>TableDef</c> refusal (<c>NotModelled.DropMultiSegmentTableDef</c>),
@@ -235,7 +235,7 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
     }
 
     [Fact]
-    public void DefaultAdminSecurity_Keystream_restores_dayMask_on_agile_encrypted_accdb()
+    public void DefaultAdminSecurity_Keystream_folds_agile_password_fill_bytes()
     {
         byte[] plainImage = CreateEmptyAccdb();
         byte[] plainPage0 = plainImage[..D.PageSize];
@@ -250,8 +250,13 @@ public sealed class Wave121CatalogComplexAcesDropVhTests
             DocumentKey: Enumerable.Range(10, 32).Select(static i => (byte)i).ToArray());
         _ = DatabaseProtection.ApplyAccdbAgileHeaderProtection(agilePage0, "OpenSesame1!", D, material);
 
+        // ACE 16 derives SID keystreams uniformly via DeriveSidKeystream(decodedPage0) including the Agile
+        // EncodingKey[0] ^ dayMask password bytes (evidence/r-enc-link/create-enc-accdb-pwd 662616842c.a1).
+        byte[] expectedAgileKs = new byte[2];
+        DatabaseHeaderEncoder.DeriveSidKeystream(HeaderMask.Decode(agilePage0, D), expectedAgileKs);
         byte[] agileKs = DefaultAdminSecurity.Keystream(agilePage0, D);
-        Assert.Equal(plainKs, agileKs);
+        Assert.NotEqual(plainKs, agileKs);
+        Assert.Equal(expectedAgileKs, agileKs);
     }
 
     [Fact]

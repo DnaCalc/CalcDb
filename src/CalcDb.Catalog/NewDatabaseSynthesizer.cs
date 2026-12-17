@@ -388,11 +388,23 @@ public static class NewDatabaseSynthesizer
         Span<byte> sidKeystream = stackalloc byte[2];
         DatabaseHeaderEncoder.Encode(pages[0], request.Format, request.SortOrder, request.CodePage, request.CreationDateBits, d, sidKeystream);
 
-        byte[]? jet4EncKey = null;
+        IFormatPageCipher? cipher = null;
         if (isJet4 && (request.Password is { Length: > 0 } || request.EncryptJet4))
         {
-            jet4EncKey = request.EncryptJet4 ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [];
+            byte[] jet4EncKey = request.EncryptJet4 ? (request.Jet4EncodingKey ?? DatabaseProtection.CreateRandomEncodingKey()) : [];
             DatabaseProtection.ApplyJet4HeaderProtection(pages[0], request.Password, jet4EncKey, d, sidKeystream);
+            if (jet4EncKey.Length == 4)
+            {
+                cipher = new Jet4Rc4PageCipher(jet4EncKey);
+            }
+        }
+        else if (!isJet4 && request.Password is { Length: > 0 })
+        {
+            // Apply Agile header protection before writing MSysObjects/MSysACEs so the SID keystream folds the
+            // Agile EncodingKey[0] ^ dayMask password bytes, matching ACE 16 (evidence/r-enc-link/create-enc-accdb-pwd
+            // 662616842c.a1 and create-srcpwd bac013f138.a1).
+            cipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], request.Password, d, request.AccdbEncryptionMaterial);
+            DatabaseHeaderEncoder.DeriveSidKeystream(HeaderMask.Decode(pages[0], d), sidKeystream);
         }
 
         // Page 1: Global usage map (owner 1; slot 0 = free pages [pageCount..512), slot 1 = empty).
@@ -459,16 +471,6 @@ public static class NewDatabaseSynthesizer
             IndexPages.InitializeLeaf(pages[20], owner: 18, d);
             IndexPages.InitializeLeaf(pages[21], owner: 18, d);
             IndexPages.InitializeLeaf(pages[22], owner: 18, d);
-        }
-
-        IFormatPageCipher? cipher = null;
-        if (isJet4 && jet4EncKey is { Length: 4 })
-        {
-            cipher = new Jet4Rc4PageCipher(jet4EncKey);
-        }
-        else if (!isJet4 && request.Password is { Length: > 0 })
-        {
-            cipher = DatabaseProtection.ApplyAccdbAgileHeaderProtection(pages[0], request.Password, d, request.AccdbEncryptionMaterial);
         }
 
         if (cipher is not null)

@@ -489,7 +489,11 @@ public static class DatabaseProtection
 
     /// <summary>
     /// Write or clear ACE Agile encryption metadata in <paramref name="storedPage0"/> and return the active page cipher
-    /// (does not increment the page-0 commit counter or rewrite pages 1..N; SID keystream is unchanged).
+    /// (does not increment the page-0 commit counter or rewrite pages 1..N; because <c>decoded[0x42..0x6A)</c> changes
+    /// to <c>EncodingKey[0] ^ dayMask</c>, the RC4 SID keystream derived by
+    /// <see cref="DatabaseHeaderEncoder.DeriveSidKeystream"/> changes accordingly, as observed in
+    /// <c>evidence/r-enc-link/create-enc-accdb-pwd</c>, <c>create-srcpwd</c>, <c>rekey-pwd-accdb</c>,
+    /// <c>create-enc-accdb-newpwd</c>, and <c>evidence/r-q64-ready-gate/database-newpassword-and-encryption-accdb-mdb</c>).
     /// </summary>
     public static IFormatPageCipher ApplyAccdbAgileHeaderProtection(
         Span<byte> storedPage0,
