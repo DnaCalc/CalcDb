@@ -1077,7 +1077,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
 
     public FieldResult Read(string fieldName)
     {
-        ColumnDescriptor? column = Table.Columns.FirstOrDefault(c => c.Name == fieldName);
+        ColumnDescriptor? column = Table.FindColumn(fieldName);
         return column is null ? new FieldResult(default, CursorFailure.UnknownField, fieldName) : Read(column);
     }
 

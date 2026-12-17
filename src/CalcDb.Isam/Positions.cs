@@ -798,6 +798,9 @@ public sealed class ScanSource(ScanNavigator navigator) : IOrderedSource<RowId>,
 public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<RowId>, IDisposable
 {
     private IndexPosition? _last;
+    private byte[] _lastKey = [];
+    private int _lastKeyLen;
+    private bool _hasLastKey;
 
     public void Dispose() { }
 
@@ -805,6 +808,15 @@ public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<Ro
     public IndexNavigator Navigator => navigator;
 
     public TraversalFailure? LastFailure { get; private set; }
+
+    private RowId? Finish(IndexPosition? position)
+    {
+        TraversalFailure? stepFailure = navigator.LastFailure;
+        _last = position;
+        _hasLastKey = position is { } p && navigator.TryCopyKeyBytes(p, ref _lastKey, out _lastKeyLen);
+        LastFailure = stepFailure ?? navigator.LastFailure;
+        return position?.Row;
+    }
 
     public RowId? Next(RowId? after)
     {
@@ -816,18 +828,27 @@ public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<Ro
         else if (_last is { } kept && kept.Row == row)
         {
             IndexPosition? current = navigator.Revalidate(kept);
-            next = current is { } at
-                ? navigator.Next(at)
-                : navigator.LastFailure is null ? navigator.AtOrAfter(kept) : null;
+            if (current is { } at && (!_hasLastKey || navigator.KeyEquals(at, _lastKey.AsSpan(0, _lastKeyLen))))
+            {
+                next = navigator.Next(at);
+            }
+            else if (navigator.LastFailure is null)
+            {
+                next = _hasLastKey
+                    ? navigator.NextAfterMovedOrDeleted(kept, _lastKey.AsSpan(0, _lastKeyLen))
+                    : navigator.AtOrAfter(kept);
+            }
+            else
+            {
+                next = null;
+            }
         }
         else
         {
             IndexPosition? found = navigator.Find(row);
             next = found is { } at ? navigator.Next(at) : null;
         }
-        LastFailure = navigator.LastFailure;
-        _last = next;
-        return next?.Row;
+        return Finish(next);
     }
 
     public RowId? Previous(RowId? before)
@@ -840,17 +861,26 @@ public sealed class IndexRowSource(IndexNavigator navigator) : IOrderedSource<Ro
         else if (_last is { } kept && kept.Row == row)
         {
             IndexPosition? current = navigator.Revalidate(kept);
-            prev = current is { } at
-                ? navigator.Previous(at)
-                : navigator.LastFailure is null ? navigator.BeforeDeleted(kept) : null;
+            if (current is { } at && (!_hasLastKey || navigator.KeyEquals(at, _lastKey.AsSpan(0, _lastKeyLen))))
+            {
+                prev = navigator.Previous(at);
+            }
+            else if (navigator.LastFailure is null)
+            {
+                prev = _hasLastKey
+                    ? navigator.PreviousBeforeMovedOrDeleted(kept, _lastKey.AsSpan(0, _lastKeyLen))
+                    : navigator.BeforeDeleted(kept);
+            }
+            else
+            {
+                prev = null;
+            }
         }
         else
         {
             IndexPosition? found = navigator.Find(row);
             prev = found is { } at ? navigator.Previous(at) : null;
         }
-        LastFailure = navigator.LastFailure;
-        _last = prev;
-        return prev?.Row;
+        return Finish(prev);
     }
 }

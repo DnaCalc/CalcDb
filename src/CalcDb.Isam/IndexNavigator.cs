@@ -61,6 +61,8 @@ public sealed class IndexNavigator
     private readonly FormatDescriptor _d;
     private readonly uint _owner;
     private readonly Dictionary<uint, (ImageId Image, IndexPage Page)> _decoded = [];
+    private readonly Dictionary<uint, (bool Owned, uint BitmapPage, ImageId? BitmapImage)> _ownedCache = [];
+    private ImageId? _ownedMapImage;
     private ulong _serial;
     private PrivateOverlay? _overlay;
 
@@ -270,13 +272,30 @@ public sealed class IndexNavigator
     /// <summary>
     /// First entry after a position whose row was deleted or whose key changed (r-def-cursor-dao/delete-by-other-cursor-current-row,
     /// r-cursor-1/id-key-change): keeps duplicate-key ordinal order when a duplicate of <paramref name="oldKey"/> shifted into
-    /// <paramref name="oldPos"/>, otherwise seeks strictly past <paramref name="oldKey"/>.
+    /// <paramref name="oldPos"/>, otherwise seeks strictly past <paramref name="oldKey"/>. Falls back cleanly from
+    /// <see cref="PhysicalIndex.RootPage"/> when <paramref name="oldPos"/>'s leaf was promoted to interior or removed from
+    /// <see cref="PhysicalIndex.OwnedMap"/> (BUG-CRB-089).
     /// </summary>
     public IndexPosition? NextAfterMovedOrDeleted(IndexPosition oldPos, ReadOnlySpan<byte> oldKey)
     {
-        if (AtOrAfter(oldPos) is { } shifted && KeyEquals(shifted, oldKey))
+        LastFailure = null;
+        if (TryStaleSafeLeaf(oldPos.Leaf, out bool staleLeaf) is { } p)
         {
-            return shifted;
+            IndexPosition? shifted = oldPos.Ordinal >= 0 && oldPos.Ordinal < p.Count
+                ? At(oldPos.Leaf, oldPos.Ordinal, p)
+                : NextFrom(oldPos.Leaf, p);
+            if (shifted is { } s && KeyEquals(s, oldKey))
+            {
+                return s;
+            }
+            if (LastFailure is not null)
+            {
+                return null;
+            }
+        }
+        else if (!staleLeaf && LastFailure is not null)
+        {
+            return null;
         }
         return LowerBound(KeyBound.After(oldKey));
     }
@@ -284,13 +303,31 @@ public sealed class IndexNavigator
     /// <summary>
     /// Last entry before a position whose row was deleted or whose key changed (r-def-cursor-dao/delete-by-other-cursor-current-row,
     /// r-cursor-1/id-key-change): keeps duplicate-key ordinal order when a duplicate of <paramref name="oldKey"/> precedes
-    /// <paramref name="oldPos"/>, otherwise seeks strictly before <paramref name="oldKey"/>.
+    /// <paramref name="oldPos"/>, otherwise seeks strictly before <paramref name="oldKey"/>. Falls back cleanly from
+    /// <see cref="PhysicalIndex.RootPage"/> when <paramref name="oldPos"/>'s leaf was promoted to interior or removed from
+    /// <see cref="PhysicalIndex.OwnedMap"/> (BUG-CRB-089).
     /// </summary>
     public IndexPosition? PreviousBeforeMovedOrDeleted(IndexPosition oldPos, ReadOnlySpan<byte> oldKey)
     {
-        if (BeforeDeleted(oldPos) is { } shifted && KeyEquals(shifted, oldKey))
+        LastFailure = null;
+        if (TryStaleSafeLeaf(oldPos.Leaf, out bool staleLeaf) is { } p)
         {
-            return shifted;
+            int ordinal = Math.Min(oldPos.Ordinal, p.Count);
+            IndexPosition? shifted = ordinal > 0
+                ? At(oldPos.Leaf, ordinal - 1, p)
+                : PreviousFrom(oldPos.Leaf, p);
+            if (shifted is { } s && KeyEquals(s, oldKey))
+            {
+                return s;
+            }
+            if (LastFailure is not null)
+            {
+                return null;
+            }
+        }
+        else if (!staleLeaf && LastFailure is not null)
+        {
+            return null;
         }
         return Before(LowerBound(KeyBound.Low(oldKey)));
     }
@@ -531,13 +568,15 @@ public sealed class IndexNavigator
     }
 
     /// <summary>
-    /// <paramref name="at"/> if its entry still names its row, else the row's entry found again (a publication moved it
-    /// within its leaf: W-05/same-width-mutation), or null when the index no longer holds the row.
+    /// <paramref name="at"/> if its entry still names its row on a live owned leaf, else the row's entry found again
+    /// from <see cref="PhysicalIndex.RootPage"/> (a publication moved it within its leaf, promoted the leaf to an
+    /// interior root via SplitRoot, or unlinked/collapsed the leaf out of <see cref="PhysicalIndex.OwnedMap"/>:
+    /// W-05/same-width-mutation, BUG-CRB-089), or null when the index no longer holds the row.
     /// </summary>
     public IndexPosition? Revalidate(IndexPosition at)
     {
         LastFailure = null;
-        if (Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count)
+        if (TryStaleSafeLeaf(at.Leaf, out bool staleLeaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count)
         {
             IndexEntryView e = p.Entry(at.Ordinal);
             if (e.DataPage == at.Row.Page && e.RowSlot == at.Row.Row)
@@ -545,11 +584,108 @@ public sealed class IndexNavigator
                 return at;
             }
         }
+        else if (!staleLeaf && LastFailure is not null)
+        {
+            return null;
+        }
         return Find(at.Row);
+    }
+
+    private void SyncCacheGeneration(out PrivateOverlay? overlay)
+    {
+        ulong serial = _source.Cache.PublishedSerial;
+        overlay = _source.Overlay;
+        if (serial != _serial || !ReferenceEquals(overlay, _overlay))
+        {
+            _decoded.Clear();
+            _ownedCache.Clear();
+            _ownedMapImage = null;
+            _serial = serial;
+            _overlay = overlay;
+        }
+    }
+
+    private bool TryCheckOwned(uint page, out TraversalFailure? failure)
+    {
+        failure = null;
+        if (page == Index.RootPage || Index.OwnedMap.Page == 0)
+        {
+            return true;
+        }
+        if (_source.HasWorkingPages)
+        {
+            return UsageMaps.ContainsPage(_source, _d, Index.OwnedMap, page, out _, out failure);
+        }
+        SyncCacheGeneration(out PrivateOverlay? overlay);
+        if (overlay is not null)
+        {
+            ImageId? currentMapImage = _source.CurrentImage(overlay, Index.OwnedMap.Page);
+            if (currentMapImage is null || currentMapImage != _ownedMapImage)
+            {
+                _ownedCache.Clear();
+                _ownedMapImage = currentMapImage;
+            }
+        }
+        if (_ownedCache.TryGetValue(page, out (bool Owned, uint BitmapPage, ImageId? BitmapImage) cached)
+            && (overlay is null
+                || cached.BitmapPage == 0
+                || (_source.CurrentImage(overlay, cached.BitmapPage) is { } curBmp && curBmp == cached.BitmapImage)))
+        {
+            return cached.Owned;
+        }
+        bool owned = UsageMaps.ContainsPage(_source, _d, Index.OwnedMap, page, out uint bitmapPage, out failure);
+        if (failure is not null)
+        {
+            return false;
+        }
+        if (_ownedCache.Count >= DecodedPageLimit)
+        {
+            _ownedCache.Clear();
+        }
+        ImageId? bmpImg = overlay is not null && bitmapPage != 0 ? _source.CurrentImage(overlay, bitmapPage) : null;
+        _ownedCache[page] = (owned, bitmapPage, bmpImg);
+        return owned;
+    }
+
+    private IndexPage? TryStaleSafeLeaf(uint page, out bool staleLeaf)
+    {
+        staleLeaf = false;
+        if (!TryCheckOwned(page, out TraversalFailure? ownerFailure))
+        {
+            if (ownerFailure is not null)
+            {
+                LastFailure = ownerFailure;
+                return null;
+            }
+            staleLeaf = true;
+            return null;
+        }
+        if (Page(page) is not { } p)
+        {
+            return null;
+        }
+        if (!p.IsLeaf)
+        {
+            staleLeaf = true;
+            return null;
+        }
+        return p;
     }
 
     private IndexPage? Leaf(uint page)
     {
+        if (!TryCheckOwned(page, out TraversalFailure? ownerFailure))
+        {
+            if (ownerFailure is not null)
+            {
+                LastFailure = ownerFailure;
+            }
+            else
+            {
+                Fail($"index {Index.Number}: page {page} is not in index owned map", page);
+            }
+            return null;
+        }
         if (Page(page) is not { } p)
         {
             return null;
@@ -583,14 +719,7 @@ public sealed class IndexNavigator
         // A publication or overlay transition may have changed any page this navigator decoded (W-05/same-width-mutation,
         // task hm8k); through an overlay a private revision may too, so a kept page is used only while it is the page's
         // image in the source.
-        ulong serial = _source.Cache.PublishedSerial;
-        PrivateOverlay? overlay = _source.Overlay;
-        if (serial != _serial || !ReferenceEquals(overlay, _overlay))
-        {
-            _decoded.Clear();
-            _serial = serial;
-            _overlay = overlay;
-        }
+        SyncCacheGeneration(out PrivateOverlay? overlay);
         if (_decoded.TryGetValue(page, out (ImageId Image, IndexPage Page) kept)
             && (overlay is null || _source.CurrentImage(overlay, page) == kept.Image))
         {

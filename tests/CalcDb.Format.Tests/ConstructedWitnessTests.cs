@@ -342,17 +342,28 @@ public sealed class ConstructedWitnessTests
         Assert.Equal(254, decoded!.Columns.Count);
         Assert.Equal("C253", decoded.Columns[253].Name);
 
-        // Trailing continuation slice in (4080..4088] refuses rather than underflowing ushort free count.
+        // BUG-CRB-081: stream lengths in (8176..8184] require 3 pages so the final continuation page free count
+        // (PageSize - 2 * ContinuationDataOffset - sliceLen) never underflows.
         var edgeCols = new List<ColumnSpec>(200);
         for (int i = 0; i < 200; i++)
         {
-            string cname = i < 44 ? $"X{i:D5}" : $"XX{i:D5}"; // 44*14 + 156*16 + 5065 = 8177 -> final slice = 4081
+            string cname = i < 44 ? $"X{i:D5}" : $"XX{i:D5}"; // 44*14 + 156*16 + 5065 = 8177 -> remaining 4081
             edgeCols.Add(new ColumnSpec(cname, NativeTypes.Long, (ushort)i, 0, (ushort)i, 0, 1, 0, (ushort)(i * 4), 4));
         }
         TableDefSpec edgeSpec = spec with { MaxColumns = 200, Columns = edgeCols };
         int edgeLen = TableDefEncoder.EncodedLength(edgeSpec, D);
         Assert.InRange(edgeLen - D.PageSize, chunkCap - D.TableDef.ContinuationDataOffset + 1, chunkCap);
-        byte[][] edgeBufs = [new byte[D.PageSize], new byte[D.PageSize]];
-        Assert.Throws<InvalidOperationException>(() => TableDefEncoder.EncodePages(edgeBufs, [10u, 11u], edgeSpec, D));
+        Assert.Equal(3, TableDefEncoder.RequiredPageCount(edgeLen, D));
+        Assert.Throws<ArgumentException>(() => TableDefEncoder.EncodePages([new byte[D.PageSize], new byte[D.PageSize]], [10u, 11u], edgeSpec, D));
+        byte[][] edgeBufs3 = [new byte[D.PageSize], new byte[D.PageSize], new byte[D.PageSize]];
+        uint[] edgeNums3 = [10u, 11u, 12u];
+        Assert.Equal(edgeLen, TableDefEncoder.EncodePages(edgeBufs3, edgeNums3, edgeSpec, D));
+        Assert.Equal((ushort)(chunkCap - D.TableDef.ContinuationDataOffset), System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(edgeBufs3[2].AsSpan(2)));
+        var edgeMap = edgeNums3.Zip(edgeBufs3).ToDictionary(x => x.First, x => x.Second);
+        TableDefSegmentView edgeView = TableDefSegmentView.Open(10u, p => edgeMap.TryGetValue(p, out byte[]? b) ? b : null, D, 3, out string? edgeViewErr)!;
+        Assert.Null(edgeViewErr);
+        TableDefinition? edgeDecoded = TableDefDecoder.Decode(edgeView, 10u, D, out string? edgeDecErr);
+        Assert.Null(edgeDecErr);
+        Assert.Equal(200, edgeDecoded!.Columns.Count);
     }
 }

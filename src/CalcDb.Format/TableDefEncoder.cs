@@ -126,8 +126,10 @@ public static class TableDefEncoder
     /// <summary>
     /// Number of pages required to store a TableDef logical stream of <paramref name="streamLength"/> bytes
     /// (II-04 §1.2; evidence/r-q-fmt-sort/wide-accdb, r-fmt-1-accdb-wide). Returns 1 for single-page definitions
-    /// fitting within <c>PageSize - ContinuationDataOffset</c>; otherwise page 0 holds <c>PageSize</c> logical bytes
-    /// and each continuation page holds <c>PageSize - ContinuationDataOffset</c> logical bytes.
+    /// fitting within <c>PageSize - ContinuationDataOffset</c>; otherwise page 0 holds <c>PageSize</c> logical bytes,
+    /// each non-final continuation page holds <c>PageSize - ContinuationDataOffset</c> logical bytes, and the final
+    /// continuation page holds at most <c>PageSize - 2 * ContinuationDataOffset</c> logical bytes so its free count
+    /// stays non-negative (BUG-CRB-081).
     /// </summary>
     public static int RequiredPageCount(int streamLength, FormatDescriptor d)
     {
@@ -138,7 +140,7 @@ public static class TableDefEncoder
             return 1;
         }
         int remaining = Math.Max(0, streamLength - d.PageSize);
-        return 1 + Math.Max(1, (remaining + chunkCap - 1) / chunkCap);
+        return 1 + Math.Max(1, (remaining + t.ContinuationDataOffset + chunkCap - 1) / chunkCap);
     }
 
     /// <summary>

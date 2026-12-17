@@ -422,6 +422,12 @@ public static class ExtendedDateTimeCodec
             return false;
         }
         long ticks = (long)timeUnits * mult;
+        // 24:00:00.0000000 is valid exclusively on 9999-12-31 (MaxDays) via 8th-digit half-up rounding
+        // (evidence/r-q-fmt-sort/dt2-ticks-accdb, evidence/r-q49-dt2-draftprops/dt2-update-invalid-accdb; BUG-CRB-081).
+        if (ticks == ExtendedDateTimeValue.TicksPerDay && (long)days < ExtendedDateTimeValue.MaxDays)
+        {
+            return false;
+        }
         value = new ExtendedDateTimeValue((long)days, ticks);
         return true;
     }

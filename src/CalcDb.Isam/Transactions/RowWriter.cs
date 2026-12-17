@@ -1480,9 +1480,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         {
             AddUnique(footprint, new LockResource(e.Page, e.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.DataPage));
         }
+        foreach (uint lvReleased in lvReleasedAtClose)
+        {
+            AddUnique(footprint, new LockResource(lvReleased, LockPurpose.DataPage));
+        }
         if (releasePage)
         {
             lvReleasedAtClose.Add(root.Page);
+            AddUnique(footprint, new LockResource(root.Page, LockPurpose.DataPage));
         }
         uint[] releasedAtClose = [.. lvReleasedAtClose];
         if (releasePage)
@@ -1588,6 +1593,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             if (target.Leaf != physical.RootPage && entries.Length <= 1)
             {
                 int before = edits.Count;
+                int beforeReleased = lvReleasedAtClose.Count;
                 if (!UnlinkEmptyIndexLeaf(physical, target.Leaf, leaf, seen, edits, releasedAtCloseList: lvReleasedAtClose, out string? unlinkFailure))
                 {
                     return NotWritten($"{index.Logical.Name}: {unlinkFailure}");
@@ -1597,6 +1603,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     PageEdit pe = edits[ei];
                     AddUnique(footprint, new LockResource(pe.Page, pe.Role == PageRole.Map ? LockPurpose.Map : LockPurpose.IndexLeaf));
+                }
+                for (int ri = beforeReleased; ri < lvReleasedAtClose.Count; ri++)
+                {
+                    AddUnique(footprint, new LockResource(lvReleasedAtClose[ri], LockPurpose.IndexLeaf));
                 }
                 AddUnique(footprint, new LockResource(target.Leaf, LockPurpose.IndexLeaf));
                 removedPhysical.Add(physical.Number);
@@ -3346,7 +3356,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"removing single-row LVAL slot {loc.Row} empties LVAL page {loc.Page}: retiring an emptied LVAL page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                     return false;
                 }
-                if (allocator.Free(seen, loc.Page, out failure) is null)
+                if (!allocator.CanFree(seen, loc.Page, out failure))
                 {
                     return false;
                 }
@@ -3437,17 +3447,22 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"the long-value owned map: {failure}";
                     return false;
                 }
-                if (allocator.Free(seen, chainPage, out failure) is not { } freeGlobal)
-                {
-                    failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
-                    return false;
-                }
                 if (isRecordedCatalogOleChainRelease)
                 {
+                    if (!allocator.CanFree(seen, chainPage, out failure))
+                    {
+                        failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
+                        return false;
+                    }
                     releasedAtClose!.Add(chainPage);
                 }
                 else
                 {
+                    if (allocator.Free(seen, chainPage, out failure) is not { } freeGlobal)
+                    {
+                        failure = $"freeing chained LVAL page {chainPage} in page 1: {failure}";
+                        return false;
+                    }
                     edits.Add(freeGlobal);
                 }
             }
@@ -4192,6 +4207,20 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         List<uint>? releasedAtCloseList,
         out string? failure)
     {
+        int editsStart = edits.Count;
+        int releasedStart = releasedAtCloseList?.Count ?? 0;
+        void RollbackUnlink()
+        {
+            if (edits.Count > editsStart)
+            {
+                edits.RemoveRange(editsStart, edits.Count - editsStart);
+            }
+            if (releasedAtCloseList is not null && releasedAtCloseList.Count > releasedStart)
+            {
+                releasedAtCloseList.RemoveRange(releasedStart, releasedAtCloseList.Count - releasedStart);
+            }
+        }
+
         byte[][] leafEntries = IndexPages.Entries(leaf);
         byte[]? hintKey = leafEntries.Length > 0 ? leafEntries[0] : null;
         if (!FindPathToIndexPage(physical, leafPage, hintKey, seen, edits, out List<uint> path, out failure) || path.Count < 2)
@@ -4209,6 +4238,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (!TryApplyMapBit(physical.OwnedMap, leafPage, seen, edits, allocator: null, out failure, member: false))
         {
+            RollbackUnlink();
             return false;
         }
         if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(leafPage))
@@ -4224,6 +4254,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             if (parentRaw is null || IndexPages.Decode(parentRaw, _d, out failure) is not { } parent || parent.IsLeaf)
             {
                 failure = $"interior page {parentPage} cannot be read";
+                RollbackUnlink();
                 return false;
             }
             List<byte[]> pEntries = [.. IndexPages.Entries(parent)];
@@ -4246,6 +4277,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 if (at < 0)
                 {
                     failure = $"interior page {parentPage} does not reference child {childToRemove}";
+                    RollbackUnlink();
                     return false;
                 }
                 pEntries.RemoveAt(at);
@@ -4269,12 +4301,23 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     if (soleRaw is null)
                     {
                         failure = $"sole child page {soleChild} cannot be read";
+                        RollbackUnlink();
                         return false;
+                    }
+                    // BUG-CRB-089: strip any redundant peer BytePatch targeting soleChild emitted by this unlink
+                    // before unowning soleChild and collapsing its contents into RootPage.
+                    for (int i = edits.Count - 1; i >= editsStart; i--)
+                    {
+                        if (edits[i].Page == soleChild && edits[i].Role == PageRole.Index && edits[i].Delta is BytePatch)
+                        {
+                            edits.RemoveAt(i);
+                        }
                     }
                     byte[] collapsedRoot = soleRaw.ToArray();
                     IndexPages.SetPeers(collapsedRoot, 0, 0, _d);
                     if (!TryApplyMapBit(physical.OwnedMap, soleChild, seen, edits, allocator: null, out failure, member: false))
                     {
+                        RollbackUnlink();
                         return false;
                     }
                     if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(soleChild))
@@ -4288,6 +4331,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 byte[] updatedRoot = parentRaw.ToArray();
                 if (!IndexPages.TryMakeInterior(updatedRoot, pEntries, tail, parent.Level, _d, out failure))
                 {
+                    RollbackUnlink();
                     return false;
                 }
                 edits.Add(new PageEdit(physical.RootPage, new WholePage(updatedRoot), PageRole.Index));
@@ -4307,6 +4351,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 }
                 if (!TryApplyMapBit(physical.OwnedMap, parentPage, seen, edits, allocator: null, out failure, member: false))
                 {
+                    RollbackUnlink();
                     return false;
                 }
                 if (releasedAtCloseList is not null && !releasedAtCloseList.Contains(parentPage))
@@ -4317,11 +4362,21 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 continue;
             }
 
+            if (childCount == 1)
+            {
+                // BUG-CRB-089: never write a 0-fence (Count == 0, TailChild != 0) non-root interior page;
+                // non-root interior single-child underflow / redistribution is not recorded.
+                failure = $"NotModelled.Index.NonRootInteriorSingleChildUnderflow: unlinking child {childToRemove} leaves non-root interior page {parentPage} with a single child; interior redistribution/merge is not recorded";
+                RollbackUnlink();
+                return false;
+            }
+
             byte[] updatedInterior = parentRaw.ToArray();
             uint prevPeer = parent.PreviousPeer;
             uint nextPeer = parent.NextPeer;
             if (!IndexPages.TryMakeInterior(updatedInterior, pEntries, tail, parent.Level, _d, out failure))
             {
+                RollbackUnlink();
                 return false;
             }
             IndexPages.SetPeers(updatedInterior, prevPeer, nextPeer, _d);

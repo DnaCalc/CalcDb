@@ -255,7 +255,7 @@ public sealed class BrowserTableCursor : IDisposable, IBrowserManagedCursor
             return new BrowserFieldReadResult(false, default, closed);
         }
 
-        ColumnDescriptor? column = Table.Columns.FirstOrDefault(c => c.Name == fieldName);
+        ColumnDescriptor? column = Table.FindColumn(fieldName);
         if (column is null)
         {
             return new BrowserFieldReadResult(
@@ -289,7 +289,7 @@ public sealed class BrowserTableCursor : IDisposable, IBrowserManagedCursor
             return new BrowserOwnedValueReadResult(false, null, closed);
         }
 
-        ColumnDescriptor? column = Table.Columns.FirstOrDefault(c => c.Name == fieldName);
+        ColumnDescriptor? column = Table.FindColumn(fieldName);
         if (column is null)
         {
             return new BrowserOwnedValueReadResult(
@@ -804,7 +804,7 @@ public sealed class BrowserPopulationCursor : IDisposable, IBrowserManagedCursor
             return new BrowserFieldReadResult(false, default, closed);
         }
 
-        ColumnDescriptor? column = Table.Columns.FirstOrDefault(c => c.Name == fieldName);
+        ColumnDescriptor? column = Table.FindColumn(fieldName);
         if (column is null)
         {
             return new BrowserFieldReadResult(
@@ -838,7 +838,7 @@ public sealed class BrowserPopulationCursor : IDisposable, IBrowserManagedCursor
             return new BrowserOwnedValueReadResult(false, null, closed);
         }
 
-        ColumnDescriptor? column = Table.Columns.FirstOrDefault(c => c.Name == fieldName);
+        ColumnDescriptor? column = Table.FindColumn(fieldName);
         if (column is null)
         {
             return new BrowserOwnedValueReadResult(

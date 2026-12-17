@@ -473,7 +473,7 @@ public sealed record MapDeclaration(byte Type, uint InlineBase, byte[] InlineBit
         return bit / 8 < InlineBitmap.Length && (InlineBitmap[bit / 8] & (1 << (int)(bit % 8))) != 0;
     }
 
-    /// <summary>For a reference map: the bitmap page, absolute byte and bit holding <paramref name="page"/> (II-03 §1.4).</summary>
+    /// <summary>For a reference map: the bitmap page, absolute byte and bit holding <paramref name="page"/> (II-03 §1.4), or null for sparse (0) or out-of-range blocks (BUG-CRB-081).</summary>
     public (uint BitmapPage, long AbsoluteByte, byte Bit)? ReferenceLocation(uint page, FormatDescriptor d)
     {
         if (IsInline)
@@ -486,8 +486,13 @@ public sealed record MapDeclaration(byte Type, uint InlineBase, byte[] InlineBit
         {
             return null;
         }
+        uint bitmapPage = BitmapPages[block];
+        if (bitmapPage == 0)
+        {
+            return null;
+        }
         long within = page % perBitmap;
         long offset = d.Map.BitmapPageBodyOffset + (within / 8);
-        return (BitmapPages[block], ((long)BitmapPages[block] * d.PageSize) + offset, (byte)(1 << (int)(within % 8)));
+        return (bitmapPage, ((long)bitmapPage * d.PageSize) + offset, (byte)(1 << (int)(within % 8)));
     }
 }

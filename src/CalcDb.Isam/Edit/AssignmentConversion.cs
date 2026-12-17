@@ -170,47 +170,50 @@ public static unsafe class AssignmentConversion
         switch (resultType)
         {
             case NativeTypes.Numeric:
-            {
-                NativeVariant source = incoming;
-                if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, lcid, out NativeVariant decVariant, out hr))
-                {
-                    result = Open(MutationOpen.ConversionNotRecorded);
-                    break;
-                }
-                DecimalValue dv = OwnedVariant.ReadDecimal(decVariant);
-                UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
-                return new ConversionResult(NativeValue.Of(new NativeDecimal(magnitude != 0 && dv.Negative, magnitude, dv.Scale)));
-            }
-            case NativeTypes.Text or NativeTypes.Memo:
-            {
-                string text;
-                if (vt == VarType.Bstr)
-                {
-                    text = incoming.Pointer == 0 ? "" : new string(Bstrs.Chars(incoming.Pointer));
-                }
-                else if (vt == VarType.Bool)
-                {
-                    text = (short)incoming.Int64 != 0 ? "-1" : "0";
-                }
-                else
                 {
                     NativeVariant source = incoming;
-                    using OwnedVariant? converted = OwnedVariant.ChangeType(&source, VarType.Bstr, lcid, 0, out hr);
-                    if (converted is null || hr != 0)
+                    if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, lcid, out NativeVariant decVariant, out hr))
                     {
                         result = Open(MutationOpen.ConversionNotRecorded);
                         break;
                     }
-                    text = new string(Bstrs.Chars(converted.Pointer->Pointer));
+                    if (!OwnedVariant.TryReadDecimal(decVariant, out DecimalValue dv, out _))
+                    {
+                        return Open(MutationOpen.ConversionNotRecorded);
+                    }
+                    UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+                    return new ConversionResult(NativeValue.Of(new NativeDecimal(magnitude != 0 && dv.Negative, magnitude, dv.Scale)));
                 }
-                if (resultType == NativeTypes.Text && text.Length > 243)
+            case NativeTypes.Text or NativeTypes.Memo:
                 {
-                    // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1, CTFromM):
-                    // calculated dbText truncates values longer than 243 chars at 243.
-                    text = text[..243];
+                    string text;
+                    if (vt == VarType.Bstr)
+                    {
+                        text = incoming.Pointer == 0 ? "" : new string(Bstrs.Chars(incoming.Pointer));
+                    }
+                    else if (vt == VarType.Bool)
+                    {
+                        text = (short)incoming.Int64 != 0 ? "-1" : "0";
+                    }
+                    else
+                    {
+                        NativeVariant source = incoming;
+                        using OwnedVariant? converted = OwnedVariant.ChangeType(&source, VarType.Bstr, lcid, 0, out hr);
+                        if (converted is null || hr != 0)
+                        {
+                            result = Open(MutationOpen.ConversionNotRecorded);
+                            break;
+                        }
+                        text = new string(Bstrs.Chars(converted.Pointer->Pointer));
+                    }
+                    if (resultType == NativeTypes.Text && text.Length > 243)
+                    {
+                        // evidence/r-q74-lab-ready-gate/calc-memo-decimal-empty-accdb (60435d744e.a1, CTFromM):
+                        // calculated dbText truncates values longer than 243 chars at 243.
+                        text = text[..243];
+                    }
+                    return new ConversionResult(new NativeValue(NativeKind.Text) { Text = text });
                 }
-                return new ConversionResult(new NativeValue(NativeKind.Text) { Text = text });
-            }
             case NativeTypes.Boolean:
                 result = Scalar(incoming, VarType.Bool, lcid, allowDaoConversions: false, out hr);
                 break;
@@ -263,16 +266,13 @@ public static unsafe class AssignmentConversion
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        (int Lower, int Count)[] shape;
-        try
-        {
-            shape = SafeArrays.Shape(incoming.Pointer);
-        }
-        catch (Exception ex) when (ex is OverflowException or AutomationServiceException { HResult: DispOverflow })
+        if (!SafeArrays.TryGetShape(incoming.Pointer, out (int Lower, int Count)[] shape, out int shapeHr, out _))
         {
             // BUG-CRB-034 (II-07 §14, R-FMT-2): cElements > int.MaxValue overflowed SafeArrayGetUBound (DISP_E_OVERFLOW)
-            // or signed bound arithmetic (OverflowException).
-            return new ConversionResult(default, new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Field));
+            // or signed bound arithmetic; 0-dim / malformed descriptors fail closed as ConversionNotRecorded.
+            return shapeHr == DispOverflow
+                ? new ConversionResult(default, new MutationError(MutationError.RecordTooLarge, MutationErrorSource.Field))
+                : Open(MutationOpen.ConversionNotRecorded);
         }
         if (shape.Length != 1)
         {
@@ -320,16 +320,13 @@ public static unsafe class AssignmentConversion
         {
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        (int Lower, int Count)[] shape;
-        try
-        {
-            shape = SafeArrays.Shape(incoming.Pointer);
-        }
-        catch (Exception ex) when (ex is OverflowException or AutomationServiceException { HResult: DispOverflow })
+        if (!SafeArrays.TryGetShape(incoming.Pointer, out (int Lower, int Count)[] shape, out int shapeHr, out _))
         {
             // BUG-CRB-034 (II-07 §14, R-FMT-2): cElements > int.MaxValue overflowed SafeArrayGetUBound (DISP_E_OVERFLOW)
-            // or signed bound arithmetic (OverflowException) -> 3163 FieldTooSmall.
-            return new ConversionResult(default, new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field));
+            // or signed bound arithmetic -> 3163 FieldTooSmall; 0-dim / malformed descriptors fail closed as ConversionNotRecorded.
+            return shapeHr == DispOverflow
+                ? new ConversionResult(default, new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field))
+                : Open(MutationOpen.ConversionNotRecorded);
         }
         if (shape.Length != 1)
         {
@@ -411,7 +408,10 @@ public static unsafe class AssignmentConversion
             }
             return Open(MutationOpen.ConversionNotRecorded);
         }
-        DecimalValue dv = OwnedVariant.ReadDecimal(result);
+        if (!OwnedVariant.TryReadDecimal(result, out DecimalValue dv, out _))
+        {
+            return Open(MutationOpen.ConversionNotRecorded);
+        }
         UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
         byte scale = dv.Scale;
         if (isSqlDraftDecimal38)
