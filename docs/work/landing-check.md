@@ -90,6 +90,7 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
   ByRef Move and Seek that r-q2-cursor-dao/byref-dao-move-seek records and qualified.md states; its reviewer and the
   organizer checked only what it admitted).
 - One of everything: extend the writer, reader or helper that exists; never add a second one.
+- **Cross-repo contract audit (Entry 96):** whenever you add a default-interface method on a shared core interface (`IPageSource`, `ISqlDatabase`, `IPositionedFile`, `INativeRangeAdapter`) or tighten a shared core helper from non-throwing to throwing (`OwnedVariant.*`, `SafeArrays.*`), run a quick `rg` across ALL of `src/` (not just your active `.slnf`) to verify every implementer and caller outside your filter before committing.
 - Use `roslynskills` MCP (`AGENTS.md`, C# navigation and edits) with the canonical `<worktree>\CalcDb.<Area>.slnf` (or
   `<worktree>\CalcDb.slnx` when tracing across areas) as `workspace_path` for C# exploration, semantic
   refactoring/edits, and fast compile checks; batch any `calcdb-oracle show` inspections into one command up front (The
