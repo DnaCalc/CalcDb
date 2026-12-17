@@ -98,8 +98,14 @@ internal static partial class PrivateDesktop
 
         public int ExitCode => GetExitCodeProcess(Process, out uint code) ? unchecked((int)code) : -1;
 
+        private int _disposed;
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
             StdinWrite.Dispose();
             StdoutRead?.Dispose();
             _ = CloseHandle(Thread);
@@ -131,68 +137,78 @@ internal static partial class PrivateDesktop
     private static Launched StartSuspendedLocked(string exe, IReadOnlyList<string> args, string workingDirectory, string logPath, string desktop, bool pipeStdout, IReadOnlyDictionary<string, string?>? environment)
     {
         var sa = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), InheritHandle = 1 };
-        if (!CreatePipe(out SafeFileHandle readEnd, out SafeFileHandle writeEnd, ref sa, 0))
+        SafeFileHandle? readEnd = null, writeEnd = null, outRead = null, outWrite = null, log = null;
+        GCHandle envHandle = default;
+        bool transferred = false;
+        try
         {
-            throw new Win32Exception(Marshal.GetLastPInvokeError(), "CreatePipe failed");
-        }
-        _ = SetHandleInformation(writeEnd, 1 /* HANDLE_FLAG_INHERIT */, 0);
-        SafeFileHandle? outRead = null, outWrite = null;
-        if (pipeStdout)
-        {
-            if (!CreatePipe(out outRead, out outWrite, ref sa, 0))
+            if (!CreatePipe(out readEnd, out writeEnd, ref sa, 0))
             {
                 throw new Win32Exception(Marshal.GetLastPInvokeError(), "CreatePipe failed");
             }
-            // Only the worker holds the write end, so its death is the end of the stream.
-            _ = SetHandleInformation(outRead, 1 /* HANDLE_FLAG_INHERIT */, 0);
-        }
-        SafeFileHandle log = CreateFileW(logPath, 0x40000000 /* GENERIC_WRITE */, 1 | 2, ref sa, 2 /* CREATE_ALWAYS */, 0x80, 0);
-        if (log.IsInvalid)
-        {
-            throw new Win32Exception(Marshal.GetLastPInvokeError(), "log file");
-        }
-        var si = new StartupInfo
-        {
-            Cb = Marshal.SizeOf<StartupInfo>(),
-            Desktop = "WinSta0\\" + desktop,
-            Flags = 0x100, // STARTF_USESTDHANDLES
-            StdInput = readEnd.DangerousGetHandle(),
-            StdOutput = (outWrite ?? log).DangerousGetHandle(),
-            StdError = log.DangerousGetHandle(),
-        };
-        string commandLine = string.Join(' ', new[] { exe }.Concat(args).Select(Quote));
-        const uint CreateSuspended = 0x4, CreateNoWindow = 0x08000000, CreateUnicodeEnvironment = 0x400;
-        char[] cmd = (commandLine + "\0").ToCharArray();
-        nint envBlock = 0;
-        GCHandle envHandle = default;
-        if (environment is { Count: > 0 })
-        {
-            char[] envChars = BuildUnicodeEnvironmentBlock(environment);
-            envHandle = GCHandle.Alloc(envChars, GCHandleType.Pinned);
-            envBlock = envHandle.AddrOfPinnedObject();
-        }
-        bool ok;
-        int error;
-        try
-        {
-            ok = CreateProcessW(null, cmd, 0, 0, true, CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment, envBlock, workingDirectory, ref si, out ProcessInformation pi);
-            error = Marshal.GetLastPInvokeError();
-            readEnd.Dispose();
-            log.Dispose();
-            outWrite?.Dispose();
+            if (!SetHandleInformation(writeEnd, 1 /* HANDLE_FLAG_INHERIT */, 0))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation failed");
+            }
+            if (pipeStdout)
+            {
+                if (!CreatePipe(out outRead, out outWrite, ref sa, 0))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "CreatePipe failed");
+                }
+                // Only the worker holds the write end, so its death is the end of the stream.
+                if (!SetHandleInformation(outRead, 1 /* HANDLE_FLAG_INHERIT */, 0))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetHandleInformation failed");
+                }
+            }
+            log = CreateFileW(logPath, 0x40000000 /* GENERIC_WRITE */, 1 | 2, ref sa, 2 /* CREATE_ALWAYS */, 0x80, 0);
+            if (log.IsInvalid)
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "log file");
+            }
+            var si = new StartupInfo
+            {
+                Cb = Marshal.SizeOf<StartupInfo>(),
+                Desktop = "WinSta0\\" + desktop,
+                Flags = 0x100, // STARTF_USESTDHANDLES
+                StdInput = readEnd.DangerousGetHandle(),
+                StdOutput = (outWrite ?? log).DangerousGetHandle(),
+                StdError = log.DangerousGetHandle(),
+            };
+            string commandLine = string.Join(' ', new[] { exe }.Concat(args).Select(Quote));
+            const uint CreateSuspended = 0x4, CreateNoWindow = 0x08000000, CreateUnicodeEnvironment = 0x400;
+            char[] cmd = (commandLine + "\0").ToCharArray();
+            nint envBlock = 0;
+            if (environment is { Count: > 0 })
+            {
+                char[] envChars = BuildUnicodeEnvironmentBlock(environment);
+                envHandle = GCHandle.Alloc(envChars, GCHandleType.Pinned);
+                envBlock = envHandle.AddrOfPinnedObject();
+            }
+            bool ok = CreateProcessW(null, cmd, 0, 0, true, CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment, envBlock, workingDirectory, ref si, out ProcessInformation pi);
+            int error = Marshal.GetLastPInvokeError();
             if (!ok)
             {
-                writeEnd.Dispose();
-                outRead?.Dispose();
                 throw new Win32Exception(error, "CreateProcess failed");
             }
-            return new Launched { Process = pi.Process, Thread = pi.Thread, ProcessId = pi.ProcessId, StdinWrite = writeEnd, StdoutRead = outRead };
+            var launched = new Launched { Process = pi.Process, Thread = pi.Thread, ProcessId = pi.ProcessId, StdinWrite = writeEnd, StdoutRead = outRead };
+            transferred = true;
+            return launched;
         }
         finally
         {
             if (envHandle.IsAllocated)
             {
                 envHandle.Free();
+            }
+            readEnd?.Dispose();
+            log?.Dispose();
+            outWrite?.Dispose();
+            if (!transferred)
+            {
+                writeEnd?.Dispose();
+                outRead?.Dispose();
             }
         }
     }
@@ -292,7 +308,62 @@ internal static partial class PrivateDesktop
         into.Add($"pid {pid} hwnd 0x{(long)hwnd:X} class '{new string(cls, 0, Math.Max(0, clsLength))}' title '{new string(title, 0, Math.Max(0, titleLength))}' visible {IsWindowVisible(hwnd)}");
     }
 
-    private static string Quote(string s) => s.Contains(' ', StringComparison.Ordinal) || s.Length == 0 ? "\"" + s.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"" : s;
+    /// <summary>
+    /// Quote one command-line argument using Windows <c>CommandLineToArgvW</c> rules: wrap empty strings or strings
+    /// containing whitespace or double quotes, double backslashes immediately before a double quote, and double
+    /// trailing backslashes before the closing quote (OR-OWN).
+    /// </summary>
+    internal static string Quote(string s)
+    {
+        if (s.Length == 0)
+        {
+            return "\"\"";
+        }
+        bool needsQuotes = false;
+        foreach (char c in s)
+        {
+            if (char.IsWhiteSpace(c) || c == '"')
+            {
+                needsQuotes = true;
+                break;
+            }
+        }
+        if (!needsQuotes)
+        {
+            return s;
+        }
+        var sb = new StringBuilder(s.Length + 4);
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char c in s)
+        {
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', (backslashes * 2) + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+        }
+        if (backslashes > 0)
+        {
+            sb.Append('\\', backslashes * 2);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
 
     private delegate bool EnumProc(nint hwnd, nint state);
 

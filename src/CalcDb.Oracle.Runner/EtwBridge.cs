@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.Versioning;
 using System.Text.Json;
@@ -76,16 +77,47 @@ internal sealed class EtwBridge
             maxSeconds,
             settleMs = 3000,
         }));
-        using (var schtasks = Process.Start(new ProcessStartInfo("schtasks.exe", $"/run /tn {Task}") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!)
+        var startInfo = new ProcessStartInfo("schtasks.exe", $"/run /tn {Task}")
         {
-            schtasks.WaitForExit(15000);
-            if (schtasks.ExitCode != 0)
-            {
-                Status($"schtasks /run {Task} exited {schtasks.ExitCode}: {schtasks.StandardError.ReadToEnd().Trim()}");
-                return;
-            }
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        if (!RunLaunchProcess(startInfo, 15000, $"schtasks /run {Task}"))
+        {
+            return;
         }
         _ = WaitForReady(TimeSpan.FromSeconds(20));
+    }
+
+    internal bool RunLaunchProcess(ProcessStartInfo startInfo, int timeoutMs, string label)
+    {
+        using Process? process = Process.Start(startInfo);
+        if (process is null)
+        {
+            Status($"{label} did not start");
+            return false;
+        }
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill(entireProcessTree: true);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+            }
+            _ = process.WaitForExit(5000);
+            Status($"{label} timed out after {timeoutMs / 1000.0:0.##} s");
+            return false;
+        }
+        if (process.ExitCode != 0)
+        {
+            Status($"{label} exited {process.ExitCode}: {process.StandardError.ReadToEnd().Trim()}");
+            return false;
+        }
+        return true;
     }
 
     /// <summary>

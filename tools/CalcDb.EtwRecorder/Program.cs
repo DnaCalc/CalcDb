@@ -32,8 +32,8 @@ internal static class Program
     {
         if (args.Contains("--selftest"))
         {
-            // Needs no elevation and no kernel session: the file-naming decision on synthetic event sequences.
-            string? failure = FileNames.SelfTest();
+            // Needs no elevation and no kernel session: file-naming and path/writer safety self-tests.
+            string? failure = FileNames.SelfTest() ?? SelfTest();
             Console.Error.WriteLine(failure ?? "selftest ok");
             return failure is null ? 0 : 1;
         }
@@ -57,15 +57,28 @@ internal static class Program
         {
             return 4;
         }
-        string done = Path.Combine(queue, "done-" + Safe(request.Id));
+        string safeId = Safe(request.Id);
+        if (safeId.Length == 0)
+        {
+            return 4;
+        }
+        string done = Path.Combine(queue, "done-" + safeId);
         try
         {
+            if (string.IsNullOrWhiteSpace(request.WatchDir))
+            {
+                throw new InvalidDataException("request.watchDir is missing or empty.");
+            }
+            if (string.IsNullOrWhiteSpace(request.Out))
+            {
+                throw new InvalidDataException("request.out is missing or empty.");
+            }
             string allowedRoot = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "allowed-root.txt")).Trim();
             string watch = Validate(allowedRoot, request.WatchDir);
             string output = Validate(watch, request.Out);
-            string devicePrefix = DevicePath(watch);
-            using var writer = new StreamWriter(output, append: false, new UTF8Encoding(false)) { AutoFlush = false };
-            (int written, string unnamed) = Record(request, queue, watch, devicePrefix, writer);
+            string devicePrefix = NormalizeDevicePrefix(DevicePath(watch));
+            using var writer = new SynchronizedTraceWriter(output);
+            (int written, string unnamed) = Record(safeId, request, queue, devicePrefix, writer);
             File.WriteAllText(done, $"ok {written} events ({unnamed})");
             return 0;
         }
@@ -76,11 +89,10 @@ internal static class Program
         }
     }
 
-    private static (int Written, string Unnamed) Record(Request request, string queue, string watch, string devicePrefix, StreamWriter writer)
+    private static (int Written, string Unnamed) Record(string safeId, Request request, string queue, string devicePrefix, SynchronizedTraceWriter writer)
     {
         var names = new FileNames();
-        int written = 0;
-        using var session = new TraceEventSession("CalcDbEtwRecorder-" + Safe(request.Id));
+        using var session = new TraceEventSession("CalcDbEtwRecorder-" + safeId);
         session.StopOnDispose = true;
         session.EnableProvider(Provider, TraceEventLevel.Verbose, Keywords);
         session.Source.Dynamic.All += e =>
@@ -109,12 +121,11 @@ internal static class Program
                     line[char.ToLowerInvariant(field[0]) + field[1..]] = v is ulong or long or int or uint ? Convert.ToString(v, CultureInfo.InvariantCulture) : v?.ToString();
                 }
             }
-            writer.WriteLine(JsonSerializer.Serialize(line));
-            written++;
+            _ = writer.TryWriteLine(JsonSerializer.Serialize(line));
         };
         var processing = Task.Run(() => session.Source.Process());
-        File.WriteAllText(Path.Combine(queue, "ready-" + Safe(request.Id)), "ready");
-        string stop = Path.Combine(queue, "stop-" + Safe(request.Id));
+        File.WriteAllText(Path.Combine(queue, "ready-" + safeId), "ready");
+        string stop = Path.Combine(queue, "stop-" + safeId);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         while (!File.Exists(stop) && clock.Elapsed.TotalSeconds < Math.Clamp(request.MaxSeconds, 1, 3600))
         {
@@ -123,11 +134,11 @@ internal static class Program
         // Let the lazy writer's last writes arrive before the session stops.
         Thread.Sleep(Math.Clamp(request.SettleMs, 0, 30000));
         session.Stop();
-        processing.Wait(TimeSpan.FromSeconds(30));
+        _ = processing.Wait(TimeSpan.FromSeconds(30));
         writer.Flush();
         // How many events (of any file, any process) never got a name: a trace where this is high is missing writes.
         string unnamed = $"{names.Unnamed} events unnamed, {names.UnnamedWrites} of them writes";
-        return (written, unnamed);
+        return (writer.Written, unnamed);
     }
 
     private static ulong Ulong(TraceEvent e, string field)
@@ -140,24 +151,60 @@ internal static class Program
         return v switch { ulong u => u, long l => unchecked((ulong)l), int i => unchecked((ulong)i), uint u => u, _ => 0 };
     }
 
-    /// <summary>The full path, if it lies strictly inside <paramref name="root"/> and no component below the root is a reparse point.</summary>
-    private static string Validate(string root, string path)
+    /// <summary>
+    /// The full path, if it lies strictly inside <paramref name="root"/> and neither the target nor any directory
+    /// component from the drive root through <paramref name="root"/> down to its parent is a reparse point.
+    /// </summary>
+    internal static string Validate(string root, string path, Func<string, bool>? isReparsePoint = null)
     {
-        string fullRoot = Path.GetFullPath(root).TrimEnd('\\');
-        string full = Path.GetFullPath(path);
-        if (!full.StartsWith(fullRoot + "\\", StringComparison.OrdinalIgnoreCase))
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            throw new UnauthorizedAccessException("Allowed root path is empty.");
+        }
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidDataException("Target path is empty.");
+        }
+        string fullRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (!full.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
         {
             throw new UnauthorizedAccessException($"{full} is outside {fullRoot}.");
         }
-        for (string? dir = Path.GetDirectoryName(full); dir is not null && dir.Length > fullRoot.Length; dir = Path.GetDirectoryName(dir))
+        Func<string, bool> checkReparse = isReparsePoint ?? HasReparsePointAttribute;
+        if (checkReparse(full))
         {
-            if (Directory.Exists(dir) && (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
+            throw new UnauthorizedAccessException($"{full} is a reparse point.");
+        }
+        string? driveRoot = Path.GetPathRoot(full);
+        for (string? dir = Path.GetDirectoryName(full); dir is not null; dir = Path.GetDirectoryName(dir))
+        {
+            if (driveRoot is not null && string.Equals(dir, driveRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            if (checkReparse(dir))
             {
                 throw new UnauthorizedAccessException($"{dir} is a reparse point.");
             }
         }
         return full;
     }
+
+    private static bool HasReparsePointAttribute(string path)
+    {
+        try
+        {
+            return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    internal static string NormalizeDevicePrefix(string devicePath) =>
+        devicePath.TrimEnd('\\') + "\\";
 
     /// <summary>The NT device form of a path (\Device\HarddiskVolumeN\...), as Kernel-File events name files.</summary>
     private static string DevicePath(string path)
@@ -173,11 +220,219 @@ internal static class Program
         return device + path[drive.Length..];
     }
 
-    private static string Safe(string id) => string.Concat(id.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_'));
+    internal static string Safe(string? id) =>
+        string.IsNullOrEmpty(id) ? "" : string.Concat(id.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_'));
+
+    internal static string? SelfTest()
+    {
+        // 1. Safe(id) rejects null, empty, and punctuation-only ids.
+        if (Safe(null).Length != 0 || Safe("").Length != 0 || Safe("!!!").Length != 0 || Safe("abc-1_2!").Length != 7)
+        {
+            return "Safe(id) failed";
+        }
+
+        // 2. NormalizeDevicePrefix prevents sibling directory prefix bleed (attempt-1 vs attempt-10).
+        string prefix = NormalizeDevicePrefix(@"\Device\HarddiskVolume3\store\attempts\attempt-1");
+        if (prefix != @"\Device\HarddiskVolume3\store\attempts\attempt-1\")
+        {
+            return "NormalizeDevicePrefix trailing slash missing";
+        }
+        if (@"\Device\HarddiskVolume3\store\attempts\attempt-10\a.accdb".StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return "sibling attempt-10 matched attempt-1 prefix";
+        }
+        if (!@"\Device\HarddiskVolume3\store\attempts\attempt-1\a.accdb".StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return "child file did not match attempt-1 prefix";
+        }
+
+        // 3. Validate checks every component from drive root through fullRoot down to parent AND target itself.
+        string tempRoot = Path.Combine(Path.GetTempPath(), "calcdb-etw-selftest-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string realBase = Path.Combine(tempRoot, "real");
+            string realSub = Path.Combine(realBase, "sub");
+            string realAttempt = Path.Combine(realSub, "attempt-1");
+            string realArtifacts = Path.Combine(realAttempt, "artifacts");
+            Directory.CreateDirectory(realArtifacts);
+            string validOut = Path.Combine(realArtifacts, "etw-file-io.jsonl");
+
+            if (!string.Equals(Validate(realSub, validOut), validOut, StringComparison.OrdinalIgnoreCase))
+            {
+                return "valid path rejected";
+            }
+
+            // Outside root must throw UnauthorizedAccessException.
+            try
+            {
+                _ = Validate(realSub, Path.Combine(realBase, "escape.jsonl"));
+                return "outside-root path was not rejected";
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            // Synthetic target file reparse point must throw UnauthorizedAccessException.
+            try
+            {
+                _ = Validate(realSub, validOut, p => string.Equals(p, validOut, StringComparison.OrdinalIgnoreCase));
+                return "target file reparse point was not rejected";
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            // Real NTFS directory junctions (unelevated mklink /J): ancestor above root, fullRoot itself, intermediate, and target.
+            string ancestorLink = Path.Combine(tempRoot, "ancestor-link");
+            string rootLink = Path.Combine(tempRoot, "root-link");
+            string childLink = Path.Combine(realAttempt, "linked-artifacts");
+            CreateJunction(ancestorLink, realBase);
+            CreateJunction(rootLink, realSub);
+            CreateJunction(childLink, realArtifacts);
+
+            string[] mustReject =
+            [
+                // Ancestor above fullRoot is a junction
+                Path.Combine(ancestorLink, "sub", "attempt-1", "artifacts", "etw.jsonl"),
+                // fullRoot itself is a junction
+                Path.Combine(rootLink, "attempt-1", "artifacts", "etw.jsonl"),
+                // Intermediate component below fullRoot is a junction
+                Path.Combine(childLink, "etw.jsonl"),
+                // Target itself is a junction (watchDir = junction)
+                childLink,
+            ];
+            string[] roots =
+            [
+                Path.Combine(ancestorLink, "sub"),
+                rootLink,
+                realSub,
+                realSub,
+            ];
+            for (int i = 0; i < mustReject.Length; i++)
+            {
+                try
+                {
+                    _ = Validate(roots[i], mustReject[i]);
+                    return $"reparse case {i} ({mustReject[i]}) was not rejected";
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
+
+        // 4. SynchronizedTraceWriter never throws ObjectDisposedException if callback writes after Dispose.
+        using var backing = new StringWriter();
+        var syncWriter = new SynchronizedTraceWriter(backing);
+        if (!syncWriter.TryWriteLine("line-1") || syncWriter.Written != 1)
+        {
+            return "SynchronizedTraceWriter failed before dispose";
+        }
+        syncWriter.Dispose();
+        if (syncWriter.TryWriteLine("line-after-dispose") || syncWriter.Written != 1)
+        {
+            return "SynchronizedTraceWriter wrote after dispose";
+        }
+        syncWriter.Flush();
+        return null;
+    }
+
+    private static void CreateJunction(string linkPath, string targetPath)
+    {
+        using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        })!;
+        if (!proc.WaitForExit(10000) || proc.ExitCode != 0)
+        {
+            throw new IOException($"mklink /J failed: {proc.StandardError.ReadToEnd()}");
+        }
+    }
+
+    internal sealed class SynchronizedTraceWriter : IDisposable
+    {
+        private readonly Lock _gate = new();
+        private readonly TextWriter _writer;
+        private bool _disposed;
+        private int _written;
+
+        public SynchronizedTraceWriter(string outputPath)
+            : this(new StreamWriter(outputPath, append: false, new UTF8Encoding(false)) { AutoFlush = false })
+        {
+        }
+
+        internal SynchronizedTraceWriter(TextWriter writer) => _writer = writer;
+
+        public int Written
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _written;
+                }
+            }
+        }
+
+        public bool TryWriteLine(string line)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                _writer.WriteLine(line);
+                _written++;
+                return true;
+            }
+        }
+
+        public void Flush()
+        {
+            lock (_gate)
+            {
+                if (!_disposed)
+                {
+                    _writer.Flush();
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                _writer.Flush();
+                _writer.Dispose();
+            }
+        }
+    }
 
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
-    private sealed record Request(string Id, string WatchDir, string Out, int MaxSeconds = 600, int SettleMs = 3000);
+    private sealed record Request(string? Id, string? WatchDir, string? Out, int MaxSeconds = 600, int SettleMs = 3000);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint QueryDosDeviceW(string device, [Out] char[] target, uint max);

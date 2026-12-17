@@ -32,20 +32,45 @@ internal static partial class OwnedWorker
         {
             Directory.CreateDirectory(poolDir);
             _dialogsPath = dialogsPath;
-            _job = JobObject.CreateKillOnClose();
-            _process = PrivateDesktop.StartSuspended(workerPath, ["--serve"], poolDir, Path.Combine(poolDir, sessionId + ".log"), PrivateDesktop.Name, pipeStdout: true);
-            if (!_job.TryAssign(_process.Process, out int error))
+            JobObject? job = null;
+            PrivateDesktop.Launched? process = null;
+            FileStream? stdin = null;
+            FileStream? stdout = null;
+            FramePump? pump = null;
+            try
             {
-                _process.Terminate(1);
-                _ = _process.Wait(Timeout.InfiniteTimeSpan);
-                _process.Dispose();
-                _job.Dispose();
-                throw new Win32Exception(error, "the long-lived worker could not be put in its kill-on-close job; it was ended before it ran");
+                job = JobObject.CreateKillOnClose();
+                process = PrivateDesktop.StartSuspended(workerPath, ["--serve"], poolDir, Path.Combine(poolDir, sessionId + ".log"), PrivateDesktop.Name, pipeStdout: true);
+                if (!job.TryAssign(process.Process, out int error))
+                {
+                    throw new Win32Exception(error, "the long-lived worker could not be put in its kill-on-close job; it was ended before it ran");
+                }
+                stdin = new FileStream(process.StdinWrite, FileAccess.Write);
+                stdout = new FileStream(process.StdoutRead!, FileAccess.Read);
+                pump = new FramePump(stdout);
+                stdout = null; // owned by pump
+                process.Resume();
+
+                _job = job;
+                _process = process;
+                _stdin = stdin;
+                _pump = pump;
+                _pids = [process.ProcessId];
             }
-            _pids = [_process.ProcessId];
-            _stdin = new FileStream(_process.StdinWrite, FileAccess.Write);
-            _pump = new FramePump(new FileStream(_process.StdoutRead!, FileAccess.Read));
-            _process.Resume();
+            catch
+            {
+                pump?.Dispose();
+                stdout?.Dispose();
+                stdin?.Dispose();
+                if (process is not null)
+                {
+                    process.Terminate(1);
+                    _ = process.Wait(Timeout.InfiniteTimeSpan);
+                    process.Dispose();
+                }
+                job?.Dispose();
+                throw;
+            }
         }
 
         public int ProcessId => _process.ProcessId;
@@ -62,6 +87,7 @@ internal static partial class OwnedWorker
 
         private void Sample()
         {
+            RefreshActivePids(_pids, _process.ProcessId, _job.ProcessIds());
             (List<string> user, List<string> priv) = PrivateDesktop.WindowsOf(_pids);
             Collect(user, _onUser);
             Collect(priv, _onPrivate);
@@ -70,6 +96,32 @@ internal static partial class OwnedWorker
                 // No dialog policy is admitted to a long-lived worker: a dialog is described, and the deadline ends it.
                 HandleDialogs(_dialogsPath, _attemptDir, PrivateDesktop.Name, null, [], _job, _pids, _described, _dialogs);
             }
+        }
+
+        internal static void RefreshActivePids(HashSet<int> pids, int workerProcessId, IEnumerable<int> jobProcessIds)
+        {
+            pids.Clear();
+            _ = pids.Add(workerProcessId);
+            foreach (int pid in jobProcessIds)
+            {
+                _ = pids.Add(pid);
+            }
+        }
+
+        internal static void ResetQuestionState(
+            HashSet<int> pids,
+            int workerProcessId,
+            Dictionary<int, SortedSet<string>> onUser,
+            Dictionary<int, SortedSet<string>> onPrivate,
+            HashSet<(nint, string)> described,
+            List<DialogObservation> dialogs)
+        {
+            pids.Clear();
+            _ = pids.Add(workerProcessId);
+            onUser.Clear();
+            onPrivate.Clear();
+            described.Clear();
+            dialogs.Clear();
         }
 
         public void Kill()
@@ -100,9 +152,7 @@ internal static partial class OwnedWorker
                 WindowsOnPrivateDesktop = All(_onPrivate),
                 Dialogs = _dialogs.Count > 0 ? [.. _dialogs] : null,
             };
-            _onUser.Clear();
-            _onPrivate.Clear();
-            _dialogs.Clear();
+            ResetQuestionState(_pids, _process.ProcessId, _onUser, _onPrivate, _described, _dialogs);
             _attemptDir = null;
             return report;
         }

@@ -78,12 +78,13 @@ internal static partial class Program
         // OR-REUSE: each reused answer against the fresh answer of the same question, every case in the denominator.
         string ledger = Path.Combine(store.Root, "reuse", runId + ".jsonl");
         Directory.CreateDirectory(Path.GetDirectoryName(ledger)!);
+        var retained = new ArtifactStore(artifactsDir, Path.Combine(store.Root, "cas"));
         var counts = new SortedDictionary<string, int>(StringComparer.Ordinal);
         foreach (Question question in questions)
         {
             foreach (string arm in (string[])["forward", "reverse"])
             {
-                Corpus.ComparisonRecord verdict = CompareReuse(store, question, answers[("fresh", question.Key())], answers[(arm, question.Key())], arm);
+                Corpus.ComparisonRecord verdict = CompareReuse(store, retained, question, answers[("fresh", question.Key())], answers[(arm, question.Key())], arm);
                 EvidenceJson.AppendLine(ledger, verdict);
                 counts[verdict.Status.ToString()] = counts.GetValueOrDefault(verdict.Status.ToString()) + 1;
                 Console.WriteLine($"{verdict.Status,-18} {arm,-8} {question.Probe}");
@@ -110,7 +111,7 @@ internal static partial class Program
         return counts.Keys.All(k => k == nameof(Corpus.ComparisonStatus.Matched)) ? 0 : 3;
     }
 
-    private static Corpus.ComparisonRecord CompareReuse(JobStore store, Question question, PooledResult fresh, PooledResult reused, string arm)
+    internal static Corpus.ComparisonRecord CompareReuse(JobStore store, ArtifactStore retained, Question question, PooledResult fresh, PooledResult reused, string arm)
     {
         Capture? Read(PooledResult r) => r.Manifest is { IsComplete: true } m && File.Exists(Path.Combine(store.AttemptDirectory(m.AttemptId), "capture.json"))
             ? EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(m.AttemptId), "capture.json"))
@@ -128,6 +129,14 @@ internal static partial class Program
                 Notes = [$"fresh {fresh.Manifest?.Capture ?? "not run"}, {arm} {reused.Manifest?.Capture ?? "not run"}"],
             };
         }
-        return Corpus.CallTraceComparison.Compare($"{question.Probe} ({arm})", fresh.AttemptId!, a, reused.AttemptId!, b, candidateModule: null);
+        return Corpus.CallTraceComparison.Compare(
+            $"{question.Probe} ({arm})",
+            fresh.AttemptId!,
+            a,
+            reused.AttemptId!,
+            b,
+            candidateModule: null,
+            oracleFiles: AttemptFiles(store, retained, fresh.AttemptId!, fresh.Manifest!.Artifacts),
+            candidateFiles: AttemptFiles(store, retained, reused.AttemptId!, reused.Manifest!.Artifacts));
     }
 }
