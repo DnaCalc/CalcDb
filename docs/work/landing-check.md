@@ -42,8 +42,10 @@ persistent check worktree and gave code writers worktrees of their own.
    MCP/`roscli` call with what it decided. A stretch under about 300 lines has the organizer's review only.
 5. **Land.** The landing check below, then the merge, the push, and the organizer's bookkeeping.
 6. **Compare.** The core compare set in the background after the landing; the wide set once a day. A probe round that
-   adds a folder adds it to `probes/compare-set-wide.json` in the organizer's bookkeeping commit after its landing:
-   r-q27 to r-q35 were left out until 2026-11-24, so the wide runs did not count them.
+   adds an evidenced folder under `probes/` adds that folder name to `probes/compare-set-wide.json` **on the probe
+   branch before running `-Land`** (by the organizer before landing, or explicitly authorized in the prober's brief),
+   so `Wave113ProbesCompareHygieneTests.Compare_set_wide_covers_every_evidenced_probe_folder_outside_excluded_by_construction`
+   passes on the first run (Review #10, Entry 99).
 
 ### The child's report
 
@@ -79,7 +81,9 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
   (NativeAOT publish is opt-in via `-PublishNative`, so managed `CalcDb.Com.Tests` runs default to `Category!=NativeAot`
   without the 30–60 s NativeAOT publish). Run long checks asynchronously as background shell commands
   (`WaitMsBeforeAsync` / `NotificationTimeoutSeconds`); never sleep-poll them in a loop.
-- Every rule cites the record (folder/question, call, page and offset) that shows its very case. A byte or a value no
+- Every rule cites the record (folder/question, call, page and offset) that shows its very case. Never use `{a,b}`
+  brace shorthands or `..` range shorthands in `evidence/<folder>/<question>` citations (the citation checker validates
+  each literal path verbatim; Review #10, Entry 99), and never cite `.lab/` paths. A byte or a value no
   record decides: stop and report it, or refuse it by name and list it under Open; never guess. Tests replay the
   record's kept pages or calls.
 - **A failing test: read its record first.** A mismatch with the record is fixed in the code; an assertion changes only
@@ -92,7 +96,9 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
 - One of everything: extend the writer, reader or helper that exists; never add a second one.
 - **Cross-repo contract audit (Entry 96):** whenever you add a default-interface method on a shared core interface (`IPageSource`, `ISqlDatabase`, `IPositionedFile`, `INativeRangeAdapter`) or tighten a shared core helper from non-throwing to throwing (`OwnedVariant.*`, `SafeArrays.*`), run a quick `rg` across ALL of `src/` (not just your active `.slnf`) to verify every implementer and caller outside your filter before committing.
 - Use `roslynskills` MCP (`AGENTS.md`, C# navigation and edits) with the canonical `<worktree>\CalcDb.<Area>.slnf` (or
-  `<worktree>\CalcDb.slnx` when tracing across areas) as `workspace_path` for C# exploration, semantic
+  `<worktree>\CalcDb.slnx` when tracing or editing across areas, e.g., when a `CalcDb.Corpus` track also edits
+  `CalcDb.Isam.Tests` or `CalcDb.Com.Tests`, so `roslyn_edit_transaction` covers every owned `.cs` file without falling
+  back to `edit_file`; Review #10, Entry 99) as `workspace_path` for C# exploration, semantic
   refactoring/edits, and fast compile checks; batch any `calcdb-oracle show` inspections into one command up front (The
   Plan §4.1).
 - Do not touch the bookkeeping files (register.md, qualified.md, book-proposals.md, compare-baseline*.tsv,
