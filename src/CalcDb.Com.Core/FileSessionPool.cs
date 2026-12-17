@@ -155,6 +155,21 @@ public sealed class InProcessFileCoordinator
         }
     }
 
+    /// <summary>
+    /// Update the registered read-only state of an attached session under <c>_gate</c>
+    /// (I-09, R-LOCK-2 RO-PAIR, R-LOCK-3; e.g. when a shared read-only DAO session admits a shared read/write binding).
+    /// </summary>
+    public void UpdateSessionReadOnly(ComDatabaseSession session, bool readOnly)
+    {
+        lock (_gate)
+        {
+            if (_sessions.TryGetValue(session, out SessionRegistration existing))
+            {
+                _sessions[session] = existing with { ReadOnly = readOnly };
+            }
+        }
+    }
+
     private bool HasExclusiveConflictCore(
         EngineKind kind,
         bool exclusive,

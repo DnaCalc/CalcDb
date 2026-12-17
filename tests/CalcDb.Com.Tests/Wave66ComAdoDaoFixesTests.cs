@@ -101,6 +101,7 @@ public sealed unsafe class Wave66ComAdoDaoFixesTests : ComManagedTestBase
             AdoRecordsetObject reopened = CreateAdoRecordset();
             Ok(Method(reopened, "Open", persistedFile));
             Assert.Equal(1, Int32Value(Ok(Get(reopened, "State"))));
+            Assert.Equal(4, Int32Value(Ok(Get(reopened, "LockType"))));
             Assert.Equal(3, Int32Value(Ok(Get(reopened, "RecordCount"))));
             List<Dictionary<string, object?>> rows = ReadAdoRows(reopened);
             Assert.Equal([3, 50], [rows[0]["Id"], rows[0]["Score"]]);
@@ -109,10 +110,12 @@ public sealed unsafe class Wave66ComAdoDaoFixesTests : ComManagedTestBase
             Ok(Method(reopened, "Close"));
         }
 
-        // Regression check: non-file SQL text without ActiveConnection stays refused (not misrouted to File)
+        // r-q79-ready-gate/ado-open-persisted-no-adcmdfile (d6a0684fb6.a1 #45-#46):
+        // 1-arg connectionless Open(nonExistentPath/SQL text) with omitted Options fails 0x800A0E7D (ConnectionCannotBeUsed) with State = 0.
         AdoRecordsetObject badNoConn = CreateAdoRecordset();
         Failure noConnFail = Fail(Method(badNoConn, "Open", "SELECT * FROM Items"));
-        Assert.Equal(HResults.E_NOTIMPL, noConnFail.Scode);
+        Assert.Equal(unchecked((int)0x800A0E7D), noConnFail.Scode);
+        Assert.Equal(0, Int32Value(Ok(Get(badNoConn, "State"))));
 
         // BUG-SMP-041 (read-only Client Static 3,3,1 / MemoryRowSource): Save respects active _viewMap (Filter / Sort).
         string roAdtgPath = TempPath("w66_filtered_readonly.adtg");
@@ -126,6 +129,7 @@ public sealed unsafe class Wave66ComAdoDaoFixesTests : ComManagedTestBase
 
         AdoRecordsetObject roReopened = CreateAdoRecordset();
         Ok(Method(roReopened, "Open", roAdtgPath));
+        Assert.Equal(1, Int32Value(Ok(Get(roReopened, "LockType"))));
         Assert.Equal(3, Int32Value(Ok(Get(roReopened, "RecordCount"))));
         List<Dictionary<string, object?>> roRows = ReadAdoRows(roReopened);
         Assert.Equal([1, 3, 4], [roRows[0]["Id"], roRows[1]["Id"], roRows[2]["Id"]]);

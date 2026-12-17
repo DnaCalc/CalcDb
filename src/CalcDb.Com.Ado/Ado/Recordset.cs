@@ -2756,9 +2756,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
             recordCountSource: rcSource,
             selectShape: selectShape,
             openedWithAsyncFetch: openedWithAsyncFetch);
-        connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, sourceCommand, this);
+        // r-q79-ready-gate/ado-open-event-order-accdb (9b4998bcdf.a1 #14, #23, #32, #41, #51),
+        // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #99, #136):
+        // RecordsetEvents WillMove(10, adStatusCantDeny=3)/MoveComplete(10, null, adStatusOK=1) fire BEFORE
+        // ConnectionEvents ExecuteComplete(0, null, adStatusOK=1, pCmd, rs, cn).
         AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
+        connection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, sourceCommand, this);
         return true;
     }
 
@@ -6233,6 +6237,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 _rows is null || _rows.IsEmpty ? AdoEventStatus.ErrorsOccurred : AdoEventStatus.Ok,
                 this);
         }
+        else if (_rows is null || _rows.IsEmpty)
+        {
+            // r-q79-ready-gate/ado-open-event-order-accdb (9b4998bcdf.a1 #43, #53):
+            // Empty client static (3,3,3) and server keyset (2,1,3) cursors emit EndOfRecordset(fMoreData=0, adStatus=1)
+            // before WillMove(10, 1)/MoveComplete(10, null, 1) on first BOF/EOF realization.
+            AdoEvents.EndOfRecordset(_events, this);
+        }
         AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.Ok, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
     }
@@ -7368,7 +7379,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             using (fileData!)
             {
-                CallResult openRes = OpenFromPersisted(fileData!, _activeConnection, _lockTypeExplicit ? _requestedLockType : 4);
+                // r-q79-ready-gate/ado-open-persisted-no-adcmdfile (d6a0684fb6.a1 #21-#26, #33-#38):
+                // Connectionless 1-arg Recordset.Open(filePath) with omitted Options (adCmdUnspecified) and omitted LockType
+                // opens read-only persisted ADTG/XML files with LockType = 1 (adLockReadOnly), while updatable persisted
+                // payloads default to 4 (adLockBatchOptimistic; matching r-q76-lab-ready-gate/ado-param-reuse-and-stream-lineseparator).
+                int defaultPersistLock = connectionlessPersistedFile
+                    ? (fileData!.IsUpdatable ? 4 : 1)
+                    : 4;
+                CallResult openRes = OpenFromPersisted(fileData!, _activeConnection, _lockTypeExplicit ? _requestedLockType : defaultPersistLock);
                 if (openRes.Failure is null && _activeConnection is { IsPersistenceOpen: true })
                 {
                     _activeConnection.ClearErrors();
@@ -7391,6 +7409,18 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 && _fields is { HasFabricatedColumns: true })
             {
                 return OpenFromFabricated(_fields.GetFabricatedColumns());
+            }
+            if (!string.IsNullOrEmpty(_source)
+                && cmdType == AdoSqlText.AdCmdUnspecified
+                && IsMissingArg(connArg)
+                && IsMissingArg(cursorArg)
+                && IsMissingArg(lockArg)
+                && IsMissingArg(optionsArg))
+            {
+                // r-q79-ready-gate/ado-open-persisted-no-adcmdfile (d6a0684fb6.a1 #45-#46):
+                // 1-arg connectionless Open(nonExistentPath) with omitted Options (adCmdUnspecified)
+                // fails 0x800A0E7D (AdoErrors.ConnectionCannotBeUsed) with State = 0.
+                return FailAdo(AdoErrors.ConnectionCannotBeUsed);
             }
             return NotImplemented("Recordset.Open without a connection (non-file connectionless Recordset is not recorded)");
         }
@@ -8257,8 +8287,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
             case (3, 1): // r-fix-wire-ado/ado-rs-cursors-writable c4
                 effectiveCursor = 3; effectiveLock = 1; hasBookmarks = true; supportedOptions = ServerScrollBase;
                 return true;
+            case (3, 3): // r-q79-ready-gate/ado-open-event-order-accdb (9b4998bcdf.a1 rs2 #21-#26): Server Static + Optimistic -> Keyset + Optimistic (same promotion as (3, 4) m8)
             case (3, 4): // r-ado-1b/rs-lock-matrix m8: Server Static + BatchOptimistic -> Keyset + BatchOptimistic
-                effectiveCursor = 1; effectiveLock = 4; hasBookmarks = true; supportedOptions = ServerScrollBase | EditBits;
+                effectiveCursor = 1; effectiveLock = requestedLock; hasBookmarks = true; supportedOptions = ServerScrollBase | EditBits;
                 return true;
             default:
                 refusal = Failure.NotModelled(
@@ -8316,9 +8347,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _selectShape = selectShape;
         _hasBookmarks = hasBookmarks;
         _supportedOptions = supportedOptions;
-        // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #139):
-        // Non-empty client batch cursors also defer their initial WillMove(10)/MoveComplete(10) until first field access/move.
-        _initialPositionPending = effectiveCursorLocation == 2 || (rowSource is ClientBatchRowSource && !rowSource.IsEmpty);
+        // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #139),
+        // r-q79-ready-gate/ado-open-event-order-accdb (9b4998bcdf.a1 #16, #25, #34, #43, #53):
+        // Opened server and client cursors (empty and non-empty) defer their initial position realization
+        // until first EOF/BOF/Field/AddNew/Delete/Close access (not on RecordCount).
+        _initialPositionPending = !_isClone && (effectiveCursorLocation == 2
+            || (effectiveCursorLocation == 3
+                && !openedFromExecute
+                && recordCountSource is not (AdoRecordCountSource.Persisted or AdoRecordCountSource.Schema)));
         _bothBofEofAfterForwardMove = false;
         _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
