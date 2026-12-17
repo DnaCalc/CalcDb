@@ -147,7 +147,7 @@ public sealed class SelectSyntax : IDisposable
         }
     }
 
-    private static void DisposeSource(SourceSyntax source)
+    internal static void DisposeSource(SourceSyntax? source)
     {
         switch (source)
         {
@@ -2351,6 +2351,8 @@ public static class SqlParser
         {
             if (Primary(statement, out source) is { } f)
             {
+                SelectSyntax.DisposeSource(source);
+                source = null;
                 return f;
             }
             while (JoinWord() is { } kind)
@@ -2358,16 +2360,25 @@ public static class SqlParser
                 int at = _p;
                 if (Primary(statement, out SourceSyntax? right) is { } rf)
                 {
+                    SelectSyntax.DisposeSource(right);
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
                     return rf;
                 }
                 if (!TakeWord("ON"))
                 {
+                    SelectSyntax.DisposeSource(right);
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
                     return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
                 }
                 Skip();
                 int onStart = _p;
                 if (Expression(statement, out Fragment? on) is { } of)
                 {
+                    SelectSyntax.DisposeSource(right);
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
                     return of;
                 }
                 if (JoinWord(peekOnly: true) is not null || IsWord("ON"))
@@ -2375,6 +2386,9 @@ public static class SqlParser
                     // r-sql-1/b-join-nesting #36, r-sql-13b/join-nesting-four-tables #25/#35/#45/#55/#95/#115
                     // (unparenthesized JOIN), and r-sql-13b/join-keyword-forms #95 (duplicate ON):
                     // ACE reads on into the next JOIN or duplicate ON and omits the final character in the 3075 quote.
+                    SelectSyntax.DisposeSource(right);
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
                     return MissingOperator(onStart, trimLastChar: true);
                 }
                 source = new JoinSource(kind, source!, right!, on!, at);
@@ -2436,9 +2450,17 @@ public static class SqlParser
                 }
                 if (Source(statement, out source) is { } f)
                 {
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
                     return f;
                 }
-                return TakeSymbol(')') ? null : SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+                if (!TakeSymbol(')'))
+                {
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
+                    return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+                }
+                return null;
             }
             bool bracketed = _p < s.Length && s[_p] == '[';
             string? name = Name();

@@ -1957,6 +1957,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
     }
 
+    internal static bool AreVariantsSame(in NativeVariant a, in NativeVariant b) => Preparer.Same(a, b);
+
     /// <summary>The work of an open (II-11 §§11–14), as a small object whose failures release what it copied.</summary>
     private sealed class Preparer(
         BoundSelect plan,
@@ -7278,37 +7280,67 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private static long Count(TopClause top, int rows) => top.Percent ? (long)Math.Ceiling(rows * top.Count / 100.0) : (long)Math.Floor(top.Count);
 
-        private static bool Same(in NativeVariant a, in NativeVariant b)
+        internal static bool Same(in NativeVariant a, in NativeVariant b)
         {
             if (a.Vt != b.Vt)
             {
                 return false;
             }
-            if (a.Vt == (ushort)VarType.Bstr)
+            switch ((VarType)a.Vt)
             {
-                return Bstrs.Chars(a.Pointer).SequenceEqual(Bstrs.Chars(b.Pointer));
-            }
-            if (a.Vt == (ushort)(VarType.Array | VarType.UI1))
-            {
-                if (a.Pointer == b.Pointer)
-                {
+                case VarType.Empty or VarType.Null:
                     return true;
-                }
-                if (a.Pointer == 0 || b.Pointer == 0)
-                {
-                    return false;
-                }
-                (int lowerA, int countA) = SafeArrays.Shape(a.Pointer)[0];
-                (int lowerB, int countB) = SafeArrays.Shape(b.Pointer)[0];
-                if (lowerA != lowerB || countA != countB)
-                {
-                    return false;
-                }
-                return countA == 0 || new ReadOnlySpan<byte>(SafeArrays.ElementPointer(a.Pointer, lowerA), countA)
-                    .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(b.Pointer, lowerB), countB));
+                case VarType.I1 or VarType.UI1:
+                    return (byte)a.Int64 == (byte)b.Int64;
+                case VarType.I2 or VarType.UI2 or VarType.Bool:
+                    return (short)a.Int64 == (short)b.Int64;
+                case VarType.I4 or VarType.UI4 or VarType.Error or VarType.Int or VarType.UInt or VarType.R4:
+                    return (int)a.Int64 == (int)b.Int64;
+                case VarType.I8 or VarType.UI8 or VarType.Currency or VarType.R8 or VarType.Date:
+                    return a.Int64 == b.Int64;
+                case VarType.Decimal:
+                    if (OwnedVariant.TryReadDecimal(a, out DecimalValue da, out _)
+                        && OwnedVariant.TryReadDecimal(b, out DecimalValue db, out _))
+                    {
+                        return da.Scale == db.Scale
+                            && da.Negative == db.Negative
+                            && da.High32 == db.High32
+                            && da.Low64 == db.Low64;
+                    }
+                    NativeVariant dx = a, dy = b;
+                    return new ReadOnlySpan<byte>((byte*)&dx + 2, 14).SequenceEqual(new ReadOnlySpan<byte>((byte*)&dy + 2, 14));
+                case VarType.Bstr:
+                    return Bstrs.Bytes(a.Pointer).SequenceEqual(Bstrs.Bytes(b.Pointer));
+                case VarType.Array | VarType.UI1:
+                    {
+                        if (a.Pointer == b.Pointer)
+                        {
+                            return true;
+                        }
+                        if (a.Pointer == 0 || b.Pointer == 0)
+                        {
+                            return false;
+                        }
+                        (int Lower, int Count)[] shapeA = SafeArrays.Shape(a.Pointer);
+                        (int Lower, int Count)[] shapeB = SafeArrays.Shape(b.Pointer);
+                        if (shapeA.Length != 1 || shapeB.Length != 1)
+                        {
+                            return false;
+                        }
+                        (int lowerA, int countA) = shapeA[0];
+                        (int lowerB, int countB) = shapeB[0];
+                        if (lowerA != lowerB || countA != countB)
+                        {
+                            return false;
+                        }
+                        return countA == 0 || new ReadOnlySpan<byte>(SafeArrays.ElementPointer(a.Pointer, lowerA), countA)
+                            .SequenceEqual(new ReadOnlySpan<byte>(SafeArrays.ElementPointer(b.Pointer, lowerB), countB));
+                    }
+                case VarType.Unknown or VarType.Dispatch:
+                    return a.Pointer == b.Pointer;
+                default:
+                    return a.Int64 == b.Int64 && a.Pointer2 == b.Pointer2;
             }
-            NativeVariant x = a, y = b;
-            return new ReadOnlySpan<byte>(&x, 16).SequenceEqual(new ReadOnlySpan<byte>(&y, 16));
         }
 
         private int[]? _ordered;

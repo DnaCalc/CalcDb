@@ -109,6 +109,14 @@ public static class AggregateStateCodec
         failure = null;
         int keyCount = state.Keys.Length;
         int aggCount = state.Accumulators.Length;
+        if (keyCount > ushort.MaxValue || aggCount > ushort.MaxValue)
+        {
+            failure = SqlFailure.TempWork(
+                SqlPhase.Open,
+                "TempWork.TooManyCells",
+                $"aggregate state arity ({keyCount}, {aggCount}) exceeds ushort.MaxValue");
+            return false;
+        }
         if (state.CompletedCellCount < 0 || state.CompletedCellCount > aggCount)
         {
             failure = SqlFailure.TempWork(
@@ -118,14 +126,26 @@ public static class AggregateStateCodec
             return false;
         }
 
+        int maxFrame = context?.MaxRecordFrameBytes ?? TempCodecContext.DefaultMaxRecordFrameBytes;
+        ulong prefixBytes = (ulong)EnvelopeHeaderBytes + ((ulong)aggCount * FixedAccumulatorBytes);
+        ulong minTotalBytes = prefixBytes + TempRecordCodec.HeaderBytes;
+        if (minTotalBytes > (ulong)maxFrame)
+        {
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempRecordFrameTooLarge",
+                $"encoded aggregate state minimum length {minTotalBytes} exceeds limit {maxFrame}");
+            return false;
+        }
+
         int startPos = destination.Count;
         Span<byte> env = AppendSpan(destination, EnvelopeHeaderBytes);
         env.Clear();
         BinaryPrimitives.WriteUInt32LittleEndian(env[4..], state.DescriptorVersion);
         BinaryPrimitives.WriteUInt64LittleEndian(env[8..], state.StateVersion);
         BinaryPrimitives.WriteInt32LittleEndian(env[16..], state.CompletedCellCount);
-        BinaryPrimitives.WriteUInt16LittleEndian(env[20..], checked((ushort)keyCount));
-        BinaryPrimitives.WriteUInt16LittleEndian(env[22..], checked((ushort)aggCount));
+        BinaryPrimitives.WriteUInt16LittleEndian(env[20..], (ushort)keyCount);
+        BinaryPrimitives.WriteUInt16LittleEndian(env[22..], (ushort)aggCount);
 
         // Write fixed numeric accumulator array (69 bytes per accumulator).
         if (aggCount > 0)
@@ -146,20 +166,23 @@ public static class AggregateStateCodec
             }
         }
 
-        // Write group keys + retained aggregate Value variants using TempRecordCodec.
+        // Write group keys + retained aggregate Value variants using TempRecordCodec with the remaining frame budget
+        // so any frame overflow unwinds registered TempOwnerHandles and COM refcounts atomically (Gate 4 F-1).
         var variants = new NativeVariant[keyCount + aggCount];
         state.Keys.CopyTo(variants, 0);
         for (int a = 0; a < aggCount; a++)
         {
             variants[keyCount + a] = state.Accumulators[a].Value;
         }
-        if (!TempRecordCodec.TryEncode(
+        int remainingFrameBudget = maxFrame - (int)prefixBytes;
+        if (!TempRecordCodec.TryEncodeCore(
                 variants,
                 state.OrderToken,
                 provenanceHandle: state.DescriptorVersion,
                 keyDescriptorId,
                 flags: 0,
                 destination,
+                remainingFrameBudget,
                 out failure,
                 context,
                 cancellation))
@@ -169,6 +192,15 @@ public static class AggregateStateCodec
         }
 
         uint totalBytes = checked((uint)(destination.Count - startPos));
+        if (totalBytes > (uint)maxFrame)
+        {
+            CollectionsMarshal.SetCount(destination, startPos);
+            failure = SqlFailure.ResourceExceeded(
+                SqlPhase.Open,
+                "Resource.TempRecordFrameTooLarge",
+                $"encoded aggregate state length {totalBytes} exceeds limit {maxFrame}");
+            return false;
+        }
         BinaryPrimitives.WriteUInt32LittleEndian(CollectionsMarshal.AsSpan(destination)[startPos..], totalBytes);
         return true;
     }
@@ -1085,10 +1117,25 @@ public sealed class SpillableAggregateStore : IDisposable
     public bool TryDrainInKeyOrder(Func<AggregateGroupState, SqlFailure?> onGroup, out SqlFailure? failure)
     {
         failure = null;
+        if (_disposed)
+        {
+            failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.AggregateStoreDisposed", "aggregate store has been disposed");
+            return false;
+        }
+        if (_cancellation.IsCancellationRequested)
+        {
+            failure = SettleOnCancel();
+            return false;
+        }
         if (_runs.Count == 0)
         {
             for (int i = 0; i < _residentSorted.Count; i++)
             {
+                if (_cancellation.IsCancellationRequested)
+                {
+                    failure = SettleOnCancel();
+                    return false;
+                }
                 AggregateGroupState s = _residentSorted[i].State;
                 BudgetLease l = _residentSorted[i].Lease;
                 _budget.Release(ref l);
@@ -1120,6 +1167,11 @@ public sealed class SpillableAggregateStore : IDisposable
 
         while (_runs.Count > ComputeAggregateMergeFanIn(needsOutputRun: false))
         {
+            if (_cancellation.IsCancellationRequested)
+            {
+                failure = SettleOnCancel();
+                return false;
+            }
             if (!TryCompactRuns(out failure))
             {
                 return false;
