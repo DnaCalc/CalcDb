@@ -26,6 +26,16 @@ public interface IPageSource
     /// still wants the load; the call returns only after its native request has settled, whatever the outcome.
     /// </summary>
     PageLoad Load(ImageId image, Memory<byte> frame, CancellationToken unwanted);
+
+    /// <summary>
+    /// Optional query for the current number of complete pages backed by this source, used when deciding whether a
+    /// whole-page overwrite targets an existing page whose before-image must be preserved for live rollback.
+    /// </summary>
+    bool TryGetExtentPages(out ulong pageCount)
+    {
+        pageCount = 0;
+        return false;
+    }
 }
 
 /// <summary>The settled result of one load; <see cref="Detail"/> keeps the source's own record (for example a <see cref="PageReadResult"/>).</summary>
@@ -1350,8 +1360,10 @@ public sealed partial class PageCache
         _scanFrames += frame.SetStateAndClass(state, admission);
 
     /// <summary>
-    /// Once nothing owns an image and no load reads its spill record, the record is released (a resident frame stays as
-    /// reclaimable garbage); once nothing holds or loads it either, the image leaves the directory. Under the latch.
+    /// Once nothing owns an image and no load reads its spill record, the record is released (restoring
+    /// <see cref="ImageSource.Native"/> if the native file currently backs this image, otherwise leaving a resident
+    /// frame as reclaimable garbage); once nothing holds or loads it either, the image leaves the directory. Under the
+    /// latch.
     /// </summary>
     private void DropIfUnreferenced(ImageRecord record)
     {
@@ -1359,11 +1371,16 @@ public sealed partial class PageCache
         {
             return;
         }
+        bool nativeBacked = NativeBacks(record.Id);
         if (record.Spill is { } locator)
         {
             _spill!.Release(locator); // the store's own slot table; no I/O
             record.Spill = null;
-            record.Source = ImageSource.ResidentOnly;
+            record.Source = nativeBacked ? ImageSource.Native : ImageSource.ResidentOnly;
+        }
+        else if (record.Source == ImageSource.ResidentOnly && nativeBacked)
+        {
+            record.Source = ImageSource.Native;
         }
         if (record.Ready is null)
         {

@@ -185,8 +185,13 @@ public static unsafe partial class ScalarKernel
         {
             // fields-meta-decimal-expressions (N + N), create-fdec-dao-put & create-fdec-sql-literal (FDecS + FDecS),
             // dec-scale-compare (c + c, a + b, a * b, a - b).
-            byte sa = OwnedVariant.ReadDecimal(*a).Scale;
-            byte sb = OwnedVariant.ReadDecimal(*b).Scale;
+            if (!OwnedVariant.TryReadDecimal(*a, out DecimalValue decA, out _)
+                || !OwnedVariant.TryReadDecimal(*b, out DecimalValue decB, out _))
+            {
+                return false;
+            }
+            byte sa = decA.Scale;
+            byte sb = decB.Scale;
             bool mismatchedPair = (sa == 4 && sb == 20) || (sa == 20 && sb == 4);
             return d.Operation switch
             {
@@ -706,12 +711,22 @@ public static unsafe partial class ScalarKernel
             }
             if (ta == VarType.I8 && tb == VarType.Decimal)
             {
-                int ord = ((decimal)a->Int64).CompareTo(OwnedVariant.ReadDecimal(*b).ToDecimal());
+                if (!OwnedVariant.TryReadDecimal(*b, out DecimalValue decB, out _))
+                {
+                    failed = Failure(d, OleAut.E_INVALIDARG);
+                    return 0;
+                }
+                int ord = ((decimal)a->Int64).CompareTo(decB.ToDecimal());
                 return ord < 0 ? 0 : ord > 0 ? 2 : 1;
             }
             if (tb == VarType.I8 && ta == VarType.Decimal)
             {
-                int ord = OwnedVariant.ReadDecimal(*a).ToDecimal().CompareTo((decimal)b->Int64);
+                if (!OwnedVariant.TryReadDecimal(*a, out DecimalValue decA, out _))
+                {
+                    failed = Failure(d, OleAut.E_INVALIDARG);
+                    return 0;
+                }
+                int ord = decA.ToDecimal().CompareTo((decimal)b->Int64);
                 return ord < 0 ? 0 : ord > 0 ? 2 : 1;
             }
         }

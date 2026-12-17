@@ -301,12 +301,16 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         adapter.RegisterLockFile(lockA, "handle-a");
         adapter.RegisterLockFile(lockB, "handle-b");
 
-        // Two logical borrowers on handle-a share one kernel lock via canonicalAliasGroup.
+        // Two logical borrowers on handle-a share one kernel lock via canonicalAliasGroup when covered (BUG-CRB-102);
+        // an uncovered disjoint offset acquires its own kernel lock instead of falsely borrowing.
         NativeRangeAcquireResult first = adapter.Acquire(
-            MakeRequest(1, LockerA, "handle-a", NativeResourceNamespace.LockFile, 0x40005401UL, 1UL, NativeLockMode.Shared),
+            MakeRequest(1, LockerA, "handle-a", NativeResourceNamespace.LockFile, 0x40005401UL, 4UL, NativeLockMode.Shared),
             canonicalAliasGroup: "read-gate");
         NativeRangeAcquireResult borrowed = adapter.Acquire(
-            MakeRequest(2, LockerB, "handle-a", NativeResourceNamespace.LockFile, 0x50005401UL, 1UL, NativeLockMode.Shared),
+            MakeRequest(2, LockerB, "handle-a", NativeResourceNamespace.LockFile, 0x40005402UL, 2UL, NativeLockMode.Shared),
+            canonicalAliasGroup: "read-gate");
+        NativeRangeAcquireResult disjoint = adapter.Acquire(
+            MakeRequest(5, LockerB, "handle-a", NativeResourceNamespace.LockFile, 0x50005401UL, 1UL, NativeLockMode.Shared),
             canonicalAliasGroup: "read-gate");
 
         Assert.True(first.Granted);
@@ -314,6 +318,10 @@ public sealed class WindowsNativeRangeAdapterTests : IDisposable
         Assert.True(borrowed.BorrowedExisting);
         Assert.Same(first.Grant, borrowed.Grant);
         Assert.Equal(2, first.Grant!.LogicalBorrowers.Count);
+        Assert.True(disjoint.Granted);
+        Assert.False(disjoint.BorrowedExisting);
+        Assert.NotSame(first.Grant, disjoint.Grant);
+        Assert.True(adapter.Release(disjoint.Grant!, LockerB).Succeeded);
         Assert.Single(adapter.ActiveGrants);
 
         // Distinct handle-b with same canonicalAliasGroup does NOT borrow and contends through LockFileEx.
