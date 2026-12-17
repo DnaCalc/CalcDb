@@ -22,6 +22,8 @@ namespace CalcDb.Com.Ado;
 /// </summary>
 internal sealed unsafe class KeysetRowSource : IAdoRowSource
 {
+    private readonly record struct DeletedKeysetRow(int Index, RowId RowId, int InsertDepth, int DeleteDepth);
+
     private readonly AdoOpenSession _session;
     private readonly TableDefinition _table;
     private readonly AdoFieldDescriptor[] _columns;
@@ -29,6 +31,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private readonly string[] _heldTables;
     private readonly List<RowId> _rowIds;
     private readonly List<int> _rowDepths;
+    private readonly List<DeletedKeysetRow> _deletedTombstones = [];
     private readonly AdoKeysetCursor _cursor;
     private readonly EditFrame? _frame;
     private readonly bool _lockPessimistic;
@@ -47,7 +50,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     internal bool IsFailedAddPutUnconsumed => _failedAddPut && !_failedAddPutRead;
     internal bool IsFailedAddPutNumericRead => _failedAddPut && _failedAddPutRead && _failedAddPutIsNumeric;
     private bool _failedDelete;
-    private bool _hasPendingDateTime2BstrPut;
+    private HashSet<int>? _pendingDateTime2BstrColumns;
     private bool _hasKeysetShapeMutated;
     private int _recordStatus;
     private OwnedVariant[]? _originalSnapshot;
@@ -346,14 +349,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         if (_currentIndex >= 0 && _currentIndex < _rowIds.Count)
         {
+            if (_deletedAtDepth > 0)
+            {
+                // W-09 / R-ADO-1 ADO-TXN: retain a tombstone while an explicit transaction is active
+                // so RollbackTrans restores the deleted RowId into _rowIds in exact order.
+                _deletedTombstones.Add(new DeletedKeysetRow(_currentIndex, _rowIds[_currentIndex], _rowDepths[_currentIndex], _deletedAtDepth));
+            }
             _rowIds.RemoveAt(_currentIndex);
             _rowDepths.RemoveAt(_currentIndex);
             _hasKeysetShapeMutated = true;
         }
+        DisposeOriginalSnapshot();
         _deletedCurrent = false;
         _deletedAtDepth = -1;
         _failedDelete = false;
-        _hasPendingDateTime2BstrPut = false;
+        _pendingDateTime2BstrColumns?.Clear();
         _recordStatus = 0;
         _currentIndex = -1;
         return true;
@@ -372,6 +382,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         if (index != _currentIndex)
         {
+            DisposeOriginalSnapshot();
+            if (_frame is null || _frame.Mode == EditMode.None)
+            {
+                _pendingDateTime2BstrColumns?.Clear();
+            }
             _deletedCurrent = false;
             _deletedAtDepth = -1;
             _failedDelete = false;
@@ -602,6 +617,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 return false;
             }
             CaptureOriginalSnapshot(fromFrame: false);
+            _pendingDateTime2BstrColumns?.Clear();
             startedImplicitEdit = true;
         }
 
@@ -841,11 +857,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #134/#140: OLE-parseable BSTR put on DATETIME2 is
             // accepted in-buffer and cancelled via CancelUpdate(); committing it via Update() is refused by name.
-            _hasPendingDateTime2BstrPut = true;
+            (_pendingDateTime2BstrColumns ??= []).Add(ordinal);
         }
         else if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Null)
         {
-            _hasPendingDateTime2BstrPut = false;
+            _pendingDateTime2BstrColumns?.Remove(ordinal);
         }
         return true;
     }
@@ -1013,7 +1029,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _failedAddPutRead = false;
         _failedAddPutIsNumeric = false;
         _failedDelete = false;
-        _hasPendingDateTime2BstrPut = false;
+        _pendingDateTime2BstrColumns?.Clear();
         _recordStatus = 0;
         // Finding #12: Field.OriginalValue during AddNew is not recorded and is refused before reaching ReadOriginalValue.
         DisposeOriginalSnapshot();
@@ -1048,7 +1064,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
 
-        if (_hasPendingDateTime2BstrPut)
+        if (_pendingDateTime2BstrColumns is { Count: > 0 })
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoDateTime2Commit",
@@ -1107,6 +1123,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _failedAddPutRead = false;
         _failedAddPutIsNumeric = false;
         _failedDelete = false;
+        _pendingDateTime2BstrColumns?.Clear();
 
         if (wasAddNew)
         {
@@ -1149,7 +1166,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _failedAddPutRead = false;
         _failedAddPutIsNumeric = false;
         _failedDelete = false;
-        _hasPendingDateTime2BstrPut = false;
+        _pendingDateTime2BstrColumns?.Clear();
         _recordStatus = 0;
     }
 
@@ -1185,6 +1202,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
         // r-oledb-odbc/rowlife-clone-delete-requery #24-25: self-Delete sets Status = 262144 (adRecDBDeleted).
+        _pendingDateTime2BstrColumns?.Clear();
         _deletedCurrent = true;
         _deletedAtDepth = _session.Transactions.Depth;
         _recordStatus = 262144;
@@ -1204,18 +1222,52 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             _deletedAtDepth = newDepth;
         }
+        if (newDepth == 0)
+        {
+            _deletedTombstones.Clear();
+        }
+        else
+        {
+            for (int i = 0; i < _deletedTombstones.Count; i++)
+            {
+                DeletedKeysetRow t = _deletedTombstones[i];
+                int clampedIns = t.InsertDepth > newDepth ? newDepth : t.InsertDepth;
+                int clampedDel = t.DeleteDepth > newDepth ? newDepth : t.DeleteDepth;
+                if (clampedIns != t.InsertDepth || clampedDel != t.DeleteDepth)
+                {
+                    _deletedTombstones[i] = t with { InsertDepth = clampedIns, DeleteDepth = clampedDel };
+                }
+            }
+        }
     }
 
     public bool OnTransactionRolledBack(int newDepth, out int clampedCount)
     {
-        bool droppedRows = false;
+        bool shapeChanged = false;
+        // Replay consumed delete tombstones in reverse chronological order BEFORE dropping rolled-back inserts,
+        // restoring each RowId at its exact original keyset index (W-09 / R-ADO-1 ADO-TXN).
+        for (int i = _deletedTombstones.Count - 1; i >= 0; i--)
+        {
+            DeletedKeysetRow t = _deletedTombstones[i];
+            if (t.DeleteDepth > newDepth)
+            {
+                _deletedTombstones.RemoveAt(i);
+                int insertAt = Math.Clamp(t.Index, 0, _rowIds.Count);
+                _rowIds.Insert(insertAt, t.RowId);
+                _rowDepths.Insert(insertAt, t.InsertDepth);
+                if (t.InsertDepth <= newDepth)
+                {
+                    shapeChanged = true;
+                }
+            }
+        }
         for (int i = _rowIds.Count - 1; i >= 0; i--)
         {
             if (_rowDepths[i] > newDepth)
             {
                 _rowIds.RemoveAt(i);
                 _rowDepths.RemoveAt(i);
-                droppedRows = true;
+                shapeChanged = true;
             }
         }
         // Finding #2: only clear _deletedCurrent when the delete belonged to a rolled-back scope (_deletedAtDepth > newDepth).
@@ -1229,6 +1281,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             // TransactionCoordinator.Rollback() already dropped active EditFrames at outer rollback (and refuses inner rollback with a pending edit).
             DisposeOriginalSnapshot();
+            _pendingDateTime2BstrColumns?.Clear();
             _failedAddPut = false;
             _failedAddPutOrdinal = -1;
             _failedAddPutRead = false;
@@ -1244,7 +1297,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             _currentIndex = _rowIds.Count - 1;
         }
         clampedCount = _rowIds.Count;
-        return droppedRows;
+        return shapeChanged;
     }
 
     public void Dispose()
@@ -1460,7 +1513,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         public int? OnRowInserted(RowId row)
         {
             owner._rowIds.Add(row);
-            owner._rowDepths.Add(0);
+            owner._rowDepths.Add(owner._session.Transactions.Depth);
             owner._hasKeysetShapeMutated = true;
             return owner._rowIds.Count - 1;
         }

@@ -127,7 +127,11 @@ internal sealed unsafe class StreamObject : AdoObject
         _bytes.Clear();
         _bytes.Add(0xFF);
         _bytes.Add(0xFE);
-        _bytes.AddRange(Encoding.Unicode.GetBytes(xmlText));
+        if (xmlText.Length > 0)
+        {
+            // I-02 / II-02 §3 / T-INT-35: preserve raw UTF-16LE code units without U+FFFD lone-surrogate replacement.
+            AppendUtf16LeCodeUnits(_bytes, xmlText);
+        }
         _position = 0;
     }
 
@@ -403,7 +407,10 @@ internal sealed unsafe class StreamObject : AdoObject
         }
 
         ReadOnlySpan<byte> data = new(SafeArrays.ElementPointer(v.Pointer, 0), count);
-        WriteRawBytes(data);
+        if (!TryWriteRawBytes(data))
+        {
+            return StreamSizeOverflow();
+        }
         return CallResult.Nothing;
     }
 
@@ -520,7 +527,10 @@ internal sealed unsafe class StreamObject : AdoObject
                     return NotModelled("NotModelled.AdoStreamWriteTextNonAscii", "Stream.WriteText with non-ASCII characters under Charset='ascii' is not recorded");
                 }
             }
-            WriteAsciiTextCore(payload);
+            if (!TryWriteAsciiTextCore(payload))
+            {
+                return StreamSizeOverflow();
+            }
         }
         else if (IsUtf8Charset(_charset))
         {
@@ -533,11 +543,17 @@ internal sealed unsafe class StreamObject : AdoObject
             {
                 return NotModelled("NotModelled.AdoStreamWriteTextLoneSurrogate", "Stream.WriteText with a lone UTF-16 surrogate under Charset='utf-8' is not recorded");
             }
-            WriteUtf8BytesCore(encoded);
+            if (!TryWriteUtf8BytesCore(encoded))
+            {
+                return StreamSizeOverflow();
+            }
         }
         else
         {
-            WriteUnicodeTextCore(payload);
+            if (!TryWriteUnicodeTextCore(payload))
+            {
+                return StreamSizeOverflow();
+            }
         }
         return CallResult.Nothing;
     }
@@ -907,8 +923,11 @@ internal sealed unsafe class StreamObject : AdoObject
             {
                 byte[] chunk = new byte[take];
                 _bytes.CopyTo(_position, chunk, 0, take);
+                if (!dest.TryWriteRawBytes(chunk))
+                {
+                    return StreamSizeOverflow();
+                }
                 _position += take;
-                dest.WriteRawBytes(chunk);
             }
             return CallResult.Nothing;
         }
@@ -940,8 +959,11 @@ internal sealed unsafe class StreamObject : AdoObject
             }
             // r-q-ado-misc/stream-text-ops #46-47: 3 ascii bytes copied into open Unicode stream -> Size 8 (2B BOM + 6B UTF-16LE).
             string text = DecodeAscii(_position, availBytes);
+            if (!dest.TryWriteUnicodeTextCore(text))
+            {
+                return StreamSizeOverflow();
+            }
             _position = _bytes.Count;
-            dest.WriteUnicodeTextCore(text);
             return CallResult.Nothing;
         }
 
@@ -976,8 +998,11 @@ internal sealed unsafe class StreamObject : AdoObject
                 }
                 if (decoded.Length > 0)
                 {
+                    if (!dest.TryWriteUtf8TextCore(decoded))
+                    {
+                        return StreamSizeOverflow();
+                    }
                     _position = _bytes.Count;
-                    dest.WriteUtf8TextCore(decoded);
                 }
             }
             else
@@ -1002,8 +1027,11 @@ internal sealed unsafe class StreamObject : AdoObject
                 if (byteOffset > 0)
                 {
                     string chunk = StrictUtf8.GetString(remaining[..byteOffset]);
+                    if (!dest.TryWriteUtf8TextCore(chunk))
+                    {
+                        return StreamSizeOverflow();
+                    }
                     _position = readPos + byteOffset;
-                    dest.WriteUtf8TextCore(chunk);
                 }
             }
             return CallResult.Nothing;
@@ -1028,11 +1056,11 @@ internal sealed unsafe class StreamObject : AdoObject
                 return NotModelled("NotModelled.AdoStreamCopyToBomOnly", "Stream.CopyTo of a BOM-only or odd-byte 0-character Unicode stream is not recorded");
             }
             string decoded = DecodeUtf16Le(readPos, availChars);
-            _position = _bytes.Count;
-            if (decoded.Length > 0)
+            if (decoded.Length > 0 && !dest.TryWriteUnicodeTextCore(decoded))
             {
-                dest.WriteUnicodeTextCore(decoded);
+                return StreamSizeOverflow();
             }
+            _position = _bytes.Count;
             return CallResult.Nothing;
         }
 
@@ -1184,18 +1212,29 @@ internal sealed unsafe class StreamObject : AdoObject
         _ => "\r\n",
     };
 
-    private void WriteAsciiTextCore(string text)
+    private bool TryWriteAsciiTextCore(string text)
     {
-        if (text.Length > 0)
+        if (text.Length == 0)
         {
-            byte[] encoded = Encoding.ASCII.GetBytes(text);
-            WriteRawBytes(encoded);
+            return true;
         }
+        if (text.Length > int.MaxValue - _position)
+        {
+            return false;
+        }
+        byte[] encoded = Encoding.ASCII.GetBytes(text);
+        return TryWriteRawBytes(encoded);
     }
 
-    private void WriteUnicodeTextCore(string text)
+    private bool TryWriteUnicodeTextCore(string text)
     {
-        if (_position == 0 && _bytes.Count == 0)
+        bool needsBom = _position == 0 && _bytes.Count == 0;
+        int bomBytes = needsBom ? 2 : 0;
+        if (text.Length > (int.MaxValue - _position - bomBytes) / 2)
+        {
+            return false;
+        }
+        if (needsBom)
         {
             // r-str-ado-act/ado-stream #12/#19, r-q-ado-misc/stream-text-ops #8: first Unicode write emits UTF-16LE BOM FF FE.
             _bytes.Add(0xFF);
@@ -1204,20 +1243,54 @@ internal sealed unsafe class StreamObject : AdoObject
         }
         if (text.Length > 0)
         {
-            byte[] encoded = Encoding.Unicode.GetBytes(text);
-            WriteRawBytes(encoded);
+            // I-02 / II-02 §3 / T-INT-35: preserve raw UTF-16LE code units (including lone surrogates)
+            // without Encoding.Unicode U+FFFD replacement, matching DecodeUtf16Le.
+            if (BitConverter.IsLittleEndian)
+            {
+                return TryWriteRawBytes(MemoryMarshal.AsBytes(text.AsSpan()));
+            }
+            byte[] encoded = new byte[text.Length * 2];
+            for (int i = 0; i < text.Length; i++)
+            {
+                ushort u = text[i];
+                encoded[i * 2] = (byte)u;
+                encoded[(i * 2) + 1] = (byte)(u >> 8);
+            }
+            return TryWriteRawBytes(encoded);
+        }
+        return true;
+    }
+
+    private static void AppendUtf16LeCodeUnits(List<byte> target, string text)
+    {
+        if (BitConverter.IsLittleEndian)
+        {
+            target.AddRange(MemoryMarshal.AsBytes(text.AsSpan()));
+            return;
+        }
+        for (int i = 0; i < text.Length; i++)
+        {
+            ushort u = text[i];
+            target.Add((byte)u);
+            target.Add((byte)(u >> 8));
         }
     }
 
-    private void WriteUtf8TextCore(string text)
+    private bool TryWriteUtf8TextCore(string text)
     {
         byte[] encoded = text.Length > 0 ? StrictUtf8.GetBytes(text) : [];
-        WriteUtf8BytesCore(encoded);
+        return TryWriteUtf8BytesCore(encoded);
     }
 
-    private void WriteUtf8BytesCore(ReadOnlySpan<byte> encoded)
+    private bool TryWriteUtf8BytesCore(ReadOnlySpan<byte> encoded)
     {
-        if (_position == 0 && _bytes.Count == 0)
+        bool needsBom = _position == 0 && _bytes.Count == 0;
+        int bomBytes = needsBom ? 3 : 0;
+        if (encoded.Length > int.MaxValue - _position - bomBytes)
+        {
+            return false;
+        }
+        if (needsBom)
         {
             // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 6-8, 26-27:
             // first UTF-8 write emits UTF-8 BOM EF BB BF.
@@ -1228,8 +1301,9 @@ internal sealed unsafe class StreamObject : AdoObject
         }
         if (encoded.Length > 0)
         {
-            WriteRawBytes(encoded);
+            return TryWriteRawBytes(encoded);
         }
+        return true;
     }
 
     private static string? ReadTextOrNullBstr(nint arg)
@@ -1246,8 +1320,12 @@ internal sealed unsafe class StreamObject : AdoObject
         return Args.Text((nint)(&deref));
     }
 
-    private void WriteRawBytes(ReadOnlySpan<byte> data)
+    internal bool TryWriteRawBytes(ReadOnlySpan<byte> data)
     {
+        if (data.Length > int.MaxValue - _position)
+        {
+            return false;
+        }
         int end = _position + data.Length;
         if (end <= _bytes.Count)
         {
@@ -1269,7 +1347,11 @@ internal sealed unsafe class StreamObject : AdoObject
             }
         }
         _position = end;
+        return true;
     }
+
+    private static CallResult StreamSizeOverflow() =>
+        NotModelled("NotModelled.AdoStreamSizeOverflow", "Stream write exceeding maximum 32-bit length (int.MaxValue bytes) is not modelled");
 
     private string DecodeUtf16Le(int byteOffset, int charCount)
     {

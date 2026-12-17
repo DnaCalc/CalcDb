@@ -720,6 +720,10 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
 
     private CallResult SetBookmark(nint value)
     {
+        if (value == 0)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Complex child Bookmark put of a null variant pointer"));
+        }
         NativeVariant deref = ByRefValues.Dereference(Args.Cell(value));
         NativeVariant* v = &deref;
         if (v->Vt != (ushort)(VarType.Array | VarType.UI1) || v->Pointer == 0 || SafeArrays.ElementType(v->Pointer) != VarType.UI1)
@@ -740,7 +744,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             _pos = -1;
             return Fail(3159, "Not a valid bookmark.");
         }
-        if (target >= _rows.Count)
+        if (target < 0 || target >= _rows.Count)
         {
             return Fail(3001, DaoErrors.InvalidArgument);
         }
@@ -1283,7 +1287,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             displayPath = Path.GetFullPath(filePath);
         }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
         {
             displayPath = filePath;
         }
@@ -1340,7 +1344,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             }
             return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"LoadFromFile('{displayPath}') failed with {ex.GetType().Name}: {ex.Message}"));
         }
@@ -1446,7 +1450,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
                 HelpFile: null,
                 HelpContext: -1));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.AttachmentFileIo", $"SaveToFile('{filePath}') failed with {ex.GetType().Name}: {ex.Message}"));
         }

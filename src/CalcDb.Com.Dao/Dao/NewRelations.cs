@@ -64,6 +64,8 @@ internal sealed unsafe class NewRelationObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
     protected override void OnFinalRelease() => Fields.Release();
 
     private static CallResult Live(ComObject self, Func<NewRelationObject, CallResult> op)
@@ -126,14 +128,17 @@ internal sealed unsafe class NewRelationObject : DaoObject
 }
 
 /// <summary>The Fields collection of a draft <see cref="NewRelationObject"/>.</summary>
-internal sealed unsafe class NewRelationFieldsObject : DaoObject
+internal sealed unsafe class NewRelationFieldsObject : DaoObject, IDaoEnumerableCollection
 {
     private static readonly InterfaceDecl Decl = DaoTypes.Fields;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Count", (self, args) => Live(self, c => Int16(c._members.Count)))
+        .Get("Item", (self, args) => { nint index = args[0]; return Live(self, c => c.Item(index)); })
         .Method("Append", (self, args) => { nint field = args[0]; return Live(self, c => c.Append(field)); })
-        .Method("Refresh", (self, args) => Live(self, c => CallResult.Nothing));
+        .Method("Delete", (self, args) => Live(self, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftRelationFieldsDelete", "Delete on a draft Relation.Fields collection is not recorded"))))
+        .Method("Refresh", (self, args) => Live(self, _ => CallResult.Nothing))
+        .Method("_NewEnum", (self, args) => Live(self, c => NewEnumResult(c)));
 
     private readonly NewRelationObject _relation;
     private readonly List<NewRelationFieldObject> _members = [];
@@ -146,10 +151,39 @@ internal sealed unsafe class NewRelationFieldsObject : DaoObject
 
     protected override OperationTable Table => Operations;
 
+    EngineState IDaoEnumerableCollection.Engine => Engine;
+
+    bool IDaoEnumerableCollection.IsEnumInvalid => Invalid;
+
+    string IDaoEnumerableCollection.EnumClosedSource => Source;
+
+    int IDaoEnumerableCollection.EnumCount => _members.Count;
+
+    nint IDaoEnumerableCollection.EnumDispatchAt(int index)
+    {
+        nint dispatch;
+        _members[index].QueryInterface(ComIids.IDispatch, &dispatch);
+        return dispatch;
+    }
+
+    void IDaoEnumerableCollection.AddRefCollection() => AddRef();
+
+    void IDaoEnumerableCollection.ReleaseCollection() => Release();
+
     private static CallResult Live(ComObject self, Func<NewRelationFieldsObject, CallResult> op)
     {
         var c = (NewRelationFieldsObject)self;
         return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : op(c);
+    }
+
+    private CallResult Item(nint index)
+    {
+        int? ordinal = CollectionLookup.Find(index, new CollectionNames([.. _members.Select(m => m.Name)]), out bool objectIndex);
+        if (objectIndex)
+        {
+            return CallResult.Fail(Failure.NotImplemented("Relation.Fields.Item with an object index"));
+        }
+        return ordinal is int i ? Object(_members[i]) : Fail(3265, DaoErrors.ItemNotFound);
     }
 
     private CallResult Append(nint arg)
@@ -184,13 +218,16 @@ internal sealed unsafe class NewRelationFieldObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Field3;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Name", (self, args) => Text(((NewRelationFieldObject)self).Name))
-        .Put("Name", (self, args) => { ((NewRelationFieldObject)self).Name = Args.Text(args[^1]) ?? ""; return CallResult.Nothing; })
-        .Get("ForeignName", (self, args) => Text(((NewRelationFieldObject)self).ForeignName))
-        .Put("ForeignName", (self, args) => { ((NewRelationFieldObject)self).ForeignName = Args.Text(args[^1]) ?? ""; return CallResult.Nothing; });
+        .Get("Name", (self, args) => Live(self, f => Text(f.Name)))
+        .Put("Name", (self, args) => { nint v = args[^1]; return Live(self, f => { f.Name = Args.Text(v) ?? ""; return CallResult.Nothing; }); })
+        .Get("ForeignName", (self, args) => Live(self, f => Text(f.ForeignName)))
+        .Put("ForeignName", (self, args) => { nint v = args[^1]; return Live(self, f => { f.ForeignName = Args.Text(v) ?? ""; return CallResult.Nothing; }); });
+
+    private readonly NewRelationObject _relation;
 
     public NewRelationFieldObject(NewRelationObject relation, string name) : base(Decl, Vtable, relation.Engine, "DAO.Field")
     {
+        _relation = relation;
         Name = name;
         ForeignName = "";
     }
@@ -201,5 +238,13 @@ internal sealed unsafe class NewRelationFieldObject : DaoObject
 
     public NewRelationFieldsObject? AppendedTo { get; set; }
 
+    public override bool Invalid => _relation.Invalid || (AppendedTo is { Invalid: true });
+
     protected override OperationTable Table => Operations;
+
+    private static CallResult Live(ComObject self, Func<NewRelationFieldObject, CallResult> op)
+    {
+        var f = (NewRelationFieldObject)self;
+        return f.Invalid ? f.Fail(3420, DaoErrors.ObjectInvalid) : op(f);
+    }
 }

@@ -344,9 +344,11 @@ internal sealed unsafe class AdoFilterExpression
                 }
             case VarType.R4:
                 {
-                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
+                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)
+                        || !double.IsFinite(d)
+                        || Math.Abs(d) > float.MaxValue)
                     {
-                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable numeric literal '{lit.Text}' (not recorded)");
+                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable or out-of-range numeric literal '{lit.Text}' (not recorded)");
                         return false;
                     }
                     float f = BitConverter.Int32BitsToSingle((int)v->Int64);
@@ -355,9 +357,10 @@ internal sealed unsafe class AdoFilterExpression
                 }
             case VarType.R8:
                 {
-                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d))
+                    if (!double.TryParse(lit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d)
+                        || !double.IsFinite(d))
                     {
-                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable numeric literal '{lit.Text}' (not recorded)");
+                        failure = Failure.NotImplemented($"Recordset.Filter/Find unparseable or out-of-range numeric literal '{lit.Text}' (not recorded)");
                         return false;
                     }
                     cmp = v->Double.CompareTo(d);
@@ -710,22 +713,45 @@ internal sealed unsafe class AdoFilterExpression
 
             if (c == '"')
             {
-                // evidence/r-ado-1b/view-filter-literals #155: S = "alpha" succeeds and returns 0 rows (quotes kept as literal text).
+                // evidence/r-ado-1b/view-filter-literals #155: S = "alpha" succeeds and returns 0 rows (outer quotes kept
+                // as literal text); decode doubled "" escapes inside double-quoted literals matching single-quoted ''.
                 if (isLike)
                 {
                     refusal = Failure.NotImplemented("Recordset.Filter/Find LIKE with double-quoted pattern (not recorded)");
                     return false;
                 }
-                int start = _pos;
                 _pos++;
-                int close = _src.IndexOf('"', _pos);
-                if (close < 0)
+                var chars = new System.Text.StringBuilder();
+                chars.Append('"');
+                bool closed = false;
+                while (_pos < _src.Length)
+                {
+                    char ch = _src[_pos++];
+                    if (ch == '"')
+                    {
+                        if (_pos < _src.Length && _src[_pos] == '"')
+                        {
+                            chars.Append('"');
+                            _pos++;
+                        }
+                        else
+                        {
+                            chars.Append('"');
+                            closed = true;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        chars.Append(ch);
+                    }
+                }
+                if (!closed)
                 {
                     adoError = AdoErrors.ArgumentsWrongType;
                     return false;
                 }
-                _pos = close + 1;
-                literal = new AdoFilterLiteral(AdoFilterLiteralKind.DoubleQuotedText, _src[start.._pos], 0);
+                literal = new AdoFilterLiteral(AdoFilterLiteralKind.DoubleQuotedText, chars.ToString(), 0);
                 return true;
             }
 

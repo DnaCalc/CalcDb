@@ -144,7 +144,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
                     if (colIdx >= 0)
                     {
                         ColumnDescriptor col = attachedDef.Columns[colIdx];
-                        df.Attach(attachedTable, attachedFields, col, colIdx);
+                        df.Attach(attachedTable, attachedFields, col, col.Ordinal);
                         attachedFields.RegisterHeld(col.Name, df);
                     }
                 }
@@ -520,7 +520,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
         _attachedField?.InvalidateDeleted();
     }
 
-    public override bool Invalid => _deleted || (_attachedOwner is { } owner && owner.Invalid) || (_attachedField is { } af && af.Invalid);
+    public override bool Invalid => _deleted
+        || (_attachedOwner is { } owner && owner.Invalid)
+        || (_attachedField is { } af && af.Invalid)
+        || (AppendedTo is { Invalid: true });
 
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewFieldObject, CallResult> draftOp)
     {
