@@ -136,7 +136,7 @@ public sealed class LinkedTargetSession : IDisposable
             detail = $"Could not use '{fullPath}'; file already in use.";
             return null;
         }
-        if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
+        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out OpenResult opened) is not { } file)
         {
             error = opened.PathNotFound
                 ? LinkedTargetError.FileNotFound

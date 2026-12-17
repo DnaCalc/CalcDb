@@ -1017,7 +1017,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (!readOnly && session.ReadOnly)
         {
-            OpenResult upgrade = session.UpgradeFileToSharedReadWrite();
+            OpenResult upgrade = session.TryOpenFileSharedReadWriteCandidate(out WindowsFile? candidate);
             if (!upgrade.Succeeded)
             {
                 if (upgrade.NativeError == 5)
@@ -1036,12 +1036,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 writerSlot = LockFile.Join(full, Environment.MachineName, workspace.UserName, out int? lockError);
                 if (writerSlot is null)
                 {
+                    candidate?.Dispose();
                     if (lockError == 5)
                     {
                         return workspace.Fail(3051, DaoErrors.CannotOpenOrWriteFile(LockFile.PathFor(name)));
                     }
                     return CallResult.Fail(Failure.NotImplemented($"OpenDatabase read/write beside a read-only binding when the lock file cannot be joined (Win32 {lockError}; T-LOCK-11)"));
                 }
+            }
+            if (!session.CommitFileSharedReadWriteUpgrade(candidate))
+            {
+                writerSlot?.Dispose();
+                return CallResult.Fail(Failure.NotImplemented("OpenDatabase read/write beside a read-only binding when the session file was closed or poisoned during upgrade"));
             }
             session.AdmitWriter(writerSlot);
         }
@@ -2605,7 +2611,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             if (!ReadOnly && joinedSession.ReadOnly)
             {
-                OpenResult upgrade = joinedSession.UpgradeFileToSharedReadWrite();
+                OpenResult upgrade = joinedSession.TryOpenFileSharedReadWriteCandidate(out WindowsFile? candidate);
                 if (!upgrade.Succeeded)
                 {
                     error = upgrade.SharingViolation ? LinkedTargetError.FileInUse : LinkedTargetError.ReadFailure;
@@ -2620,10 +2626,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     writerSlot = LockFile.Join(fullPath, Environment.MachineName, _workspace.UserName, out int? lockError);
                     if (writerSlot is null)
                     {
+                        candidate?.Dispose();
                         error = LinkedTargetError.ReadFailure;
                         failure = $"linked database '{fullPath}' lock file could not be joined (Win32 {lockError})";
                         return null;
                     }
+                }
+                if (!joinedSession.CommitFileSharedReadWriteUpgrade(candidate))
+                {
+                    writerSlot?.Dispose();
+                    error = LinkedTargetError.ReadFailure;
+                    failure = $"linked database '{fullPath}' could not commit read/write handle upgrade";
+                    return null;
                 }
                 joinedSession.AdmitWriter(writerSlot);
             }
@@ -6553,11 +6567,6 @@ internal sealed unsafe class DatabaseObject : DaoObject
     }
 
     /// <summary>
-    /// The closing commit of the file's last binding: ends every attached Workspace's lazy burst on this cache, flushes any
-    /// remaining deferred catalog commits, and consolidates all close-commit obligations across closed Workspaces into a
-    /// single closing commit (<c>evidence/r-q52-ddl-make-domain/mh-twows-both-close-commit-accdb</c>, <c>-mdb</c>).
-    /// </summary>
-    /// <summary>
     /// Release a <see cref="PooledFileSession"/> whose lifetime was extended past <see cref="DatabaseObject"/> close
     /// because its <see cref="WorkspaceObject"/> still owned an active transaction on <see cref="ComDatabaseSession.Cache"/>
     /// (R-LOCK-1 EX-LIFE: <c>evidence/r-q-cat-txn-lock/ex-life-child-and-transaction-owner</c> a5..a7;
@@ -6585,6 +6594,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
+    /// <summary>
+    /// The closing commit of the file's last binding: ends every attached Workspace's lazy burst on this cache, flushes any
+    /// remaining deferred catalog commits, and consolidates all close-commit obligations across closed Workspaces into a
+    /// single closing commit (<c>evidence/r-q52-ddl-make-domain/mh-twows-both-close-commit-accdb</c>, <c>-mdb</c>).
+    /// </summary>
     private CallResult CloseCommitSession(PooledFileSession pooled) => CloseCommitSession(pooled, _workspace.Transactions);
 
     private static CallResult CloseCommitSession(PooledFileSession pooled, TransactionCoordinator fallbackCoordinator)

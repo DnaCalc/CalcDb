@@ -572,4 +572,95 @@ public sealed unsafe class Wave129ComLockRequeryParamParityTests : ComManagedTes
             Assert.Contains(expectedContains, f.Description, StringComparison.OrdinalIgnoreCase);
         }
     }
+
+    [Fact]
+    public void Gate4_MultiHandleCloseDuringActiveTransaction_ReleasesAllDeferredHoldersOnRollback()
+    {
+        string path = CreateSampleDatabase(".accdb", DbVersion120);
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+
+        nint wPtr = TakeDispatchPtr(Ok(Method(eng, "CreateWorkspace", "g4multi", "Admin", "")));
+        DispatchObject w = ComObject.Recover<DispatchObject>(wPtr);
+
+        // Open db1 exclusive RW, start txn, mutate, close db1 (deferred holder #1).
+        DatabaseObject db1 = Recover<DatabaseObject>(Ok(Method(w, "OpenDatabase", path, true, false)));
+        Ok(Method(w, "BeginTrans"));
+        Ok(Method(db1, "Execute", "UPDATE T SET S = 'tx1' WHERE ID = 1", 128));
+        Ok(Method(db1, "Close"));
+        AssertExternalSharedRwBlocked(path);
+
+        // Open db2 on the same file in the same Workspace while txn is still open, then close db2 (deferred holder #2).
+        DatabaseObject db2 = Recover<DatabaseObject>(Ok(Method(w, "OpenDatabase", path, false, false)));
+        Ok(Method(db2, "Close"));
+        AssertExternalSharedRwBlocked(path);
+
+        // Rollback must release ALL deferred holders so external open immediately succeeds with zero handle leak!
+        Ok(Method(w, "Rollback"));
+        AssertExternalSharedRwAdmitted(path);
+        Marshal.Release(wPtr);
+    }
+
+    [Fact]
+    public void Gate4_LinkedTargetSessionAndAdoSqlRead_CoexistWithSharedReadWriteTarget()
+    {
+        string targetPath = CreateSampleDatabase(".accdb", DbVersion120);
+        string hostPath = TempPath(".accdb");
+
+        DBEngineObject engHost = CreateDaoEngine(fresh: true);
+        DatabaseObject hostCreate = CreateDaoDatabase(hostPath, options: DbVersion120, engine: engHost);
+        NewTableDefObject linkDraft = Recover<NewTableDefObject>(Ok(Method(hostCreate, "CreateTableDef", "LK")));
+        Ok(Put(linkDraft, "Connect", $";DATABASE={targetPath}"));
+        Ok(Put(linkDraft, "SourceTableName", "T"));
+        Ok(Method(Recover<DispatchObject>(Ok(Get(hostCreate, "TableDefs"))), "Append", linkDraft));
+        Ok(Method(hostCreate, "Close"));
+
+        // Hold targetPath SharedReadWrite via an external handle (simulating another ACE/DAO/ADO shared writer).
+        using WindowsFile extSharedRw = WindowsFile.Open(targetPath, Admission.SharedReadWrite).File!;
+        using LockFile extLock = LockFile.Join(targetPath, "EXTWRITER", "admin", out _)!;
+
+        // LinkedTargetSession.Open (SharedReadOnly) must coexist with SharedReadWrite!
+        using (LinkedTargetSession? direct = LinkedTargetSession.Open(targetPath, out LinkedTargetError err, out _))
+        {
+            Assert.NotNull(direct);
+            Assert.Equal(LinkedTargetError.None, err);
+        }
+
+        // ADO SQL SELECT over the linked table must also succeed while targetPath is held SharedReadWrite!
+        AdoConnectionObject adoHost = OpenAceConnection(hostPath, mode: 3);
+        AdoRecordsetObject adoRs = CreateAdoRecordset();
+        Ok(Method(adoRs, "Open", "SELECT ID, S FROM LK WHERE ID = 1", adoHost, 0, 1, 1));
+        Assert.Equal(1, ReadAdoInt32Field(adoRs, "ID"));
+        Ok(Method(adoRs, "Close"));
+        Ok(Method(adoHost, "Close"));
+    }
+
+    [Fact]
+    public void Gate4_PooledJoinUpgradeLockFileFailure_PreservesSharedReadOnlyHandleForExternalReaders()
+    {
+        string path = CreateSampleDatabase(".accdb", DbVersion120);
+        string lockPath = LockFile.PathFor(path);
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+
+        DatabaseObject ro = OpenDaoPath(path, exclusive: false, readOnly: true, engine: eng);
+        try
+        {
+            // Flip the active .laccdb read-only so joining a second writable binding fails LockFile.Join with Win32 5 -> DAO 3051.
+            File.SetAttributes(lockPath, FileAttributes.ReadOnly);
+            AssertOpenDaoFailure(eng, path, exclusive: false, readOnly: false, expectedNumber: 3051, expectedContains: lockPath);
+
+            // Because upgrade is atomic, ro must STILL hold SharedReadOnly (GENERIC_READ), NOT SharedReadWrite:
+            // an external Admission.ReaderOnly (GENERIC_READ | FILE_SHARE_READ) open must still succeed!
+            OpenResult extReader = WindowsFile.Open(path, Admission.ReaderOnly);
+            Assert.True(extReader.Succeeded, $"Expected external ReaderOnly open to succeed after failed Join upgrade, got Win32 {extReader.NativeError}");
+            extReader.File!.Dispose();
+        }
+        finally
+        {
+            if (File.Exists(lockPath))
+            {
+                File.SetAttributes(lockPath, FileAttributes.Normal);
+            }
+            Ok(Method(ro, "Close"));
+        }
+    }
 }

@@ -50,7 +50,7 @@ public sealed class InProcessFileCoordinator
 
     public string FullPath { get; }
 
-    /// <summary>The most recent UTC timestamp observed after any in-process session coordinated here wrote to disk.</summary>
+    /// <summary>The most recent UTC timestamp observed after any in-process session coordinated here wrote or flushed to disk.</summary>
     public DateTime LastLocalWriteUtc
     {
         get
@@ -58,6 +58,22 @@ public sealed class InProcessFileCoordinator
             lock (_gate)
             {
                 return _lastLocalWriteUtc;
+            }
+        }
+    }
+
+    /// <summary>Record the current OS write timestamp after an in-process <see cref="SessionFile.Flush"/> completes.</summary>
+    public void RecordLocalFlushUtc(DateTime utc)
+    {
+        if (utc == default)
+        {
+            return;
+        }
+        lock (_gate)
+        {
+            if (utc > _lastLocalWriteUtc)
+            {
+                _lastLocalWriteUtc = utc;
             }
         }
     }

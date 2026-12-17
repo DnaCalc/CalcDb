@@ -22,11 +22,11 @@ public enum Admission
     /// <summary>Reader-only sharing: read access, FILE_SHARE_READ alone, which denies a writer while it is held.</summary>
     ReaderOnly,
 
-    /// <summary>Shared read-only (R-LOCK-1 EX-OPEN, R-LOCK-2 RO-PAIR/RO-ACTUAL): read access with FILE_SHARE_READ | FILE_SHARE_WRITE, admitting concurrent readers and shared writers while denying exclusive opens.</summary>
-    SharedReadOnly,
-
     /// <summary>Read/write with read and write sharing: only for later shared-writing work and byte-range lock tests.</summary>
     SharedReadWrite,
+
+    /// <summary>Shared read-only (R-LOCK-1 EX-OPEN, R-LOCK-2 RO-PAIR/RO-ACTUAL): read access with FILE_SHARE_READ | FILE_SHARE_WRITE, admitting concurrent readers and shared writers while denying exclusive opens.</summary>
+    SharedReadOnly,
 }
 
 /// <summary>The outcome of a byte-range lock request (T-LOCK-13, EX-RANGE).</summary>

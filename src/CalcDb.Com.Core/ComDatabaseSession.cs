@@ -132,6 +132,32 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
+    /// Open a candidate <see cref="Admission.SharedReadWrite"/> handle alongside this session's
+    /// <see cref="Admission.SharedReadOnly"/> handle without mutating the active handle until
+    /// <see cref="CommitFileSharedReadWriteUpgrade"/> is called.
+    /// </summary>
+    public OpenResult TryOpenFileSharedReadWriteCandidate(out WindowsFile? candidate)
+    {
+        if (_file is { } file)
+        {
+            return file.TryOpenSharedReadWriteCandidate(out candidate);
+        }
+        candidate = null;
+        return new OpenResult(null, 6, false);
+    }
+
+    /// <summary>Atomically commit a validated <paramref name="candidate"/> handle into the backing <see cref="SessionFile"/>.</summary>
+    public bool CommitFileSharedReadWriteUpgrade(WindowsFile? candidate)
+    {
+        if (_file is { } file)
+        {
+            return file.CommitSharedReadWriteUpgrade(candidate);
+        }
+        candidate?.Dispose();
+        return false;
+    }
+
+    /// <summary>
     /// Upgrade the backing <see cref="SessionFile"/> from <see cref="Admission.SharedReadOnly"/> to
     /// <see cref="Admission.SharedReadWrite"/> when a writable binding joins a read-only pooled session.
     /// </summary>
@@ -302,6 +328,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             if (_file is { } file)
             {
                 file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker);
+                file.OnFlushed = utc => coordinator.RecordLocalFlushUtc(utc);
             }
             Cache.OnWriteLockAcquired = (_, resources) =>
             {
@@ -323,6 +350,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             if (_file is { } file)
             {
                 file.OnPagesWritten = null;
+                file.OnFlushed = null;
             }
             Cache.OnWriteLockAcquired = null;
             _fileCoordinator = null;

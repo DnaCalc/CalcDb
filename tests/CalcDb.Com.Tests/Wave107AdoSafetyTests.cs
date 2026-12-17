@@ -668,7 +668,7 @@ public sealed unsafe class Wave107AdoSafetyTests : ComManagedTestBase
 
     // -------------------------------------------------------------------------
     // Deliverable 6 (BUG-CRB-040): Recordset.Requery close/event ordering
-    // (r-q64-ready-gate seq 185-191) and shared Clone buffer refusal
+    // (r-q64-ready-gate seq 185-191) and shared Clone buffer Requery (r-q2-ado-misc/book-static-exchange)
     // -------------------------------------------------------------------------
 
     [Fact]

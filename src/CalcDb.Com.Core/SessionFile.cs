@@ -176,8 +176,9 @@ public sealed class SessionFile : IPositionedFile
             return opened.File is { } file ? new SharedBacking(full, file, registered: false) : null;
         }
 
-        public OpenResult UpgradeToSharedReadWrite()
+        public OpenResult TryOpenSharedReadWriteCandidate(out WindowsFile? candidate)
         {
+            candidate = null;
             lock (_ioGate)
             {
                 if (_poisoned || _handle is null)
@@ -188,23 +189,61 @@ public sealed class SessionFile : IPositionedFile
                 {
                     return new OpenResult(_handle, null, false);
                 }
-                // SharedReadOnly (GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE) admits opening a SharedReadWrite
-                // handle alongside it with zero gap, failing Win32 5 on a read-only file or Win32 32 if an external
-                // reader excludes write sharing.
-                OpenResult upgraded = OpenHandle(_fullPath, Admission.SharedReadWrite);
-                if (upgraded.File is not { } file)
+            }
+            // Open outside _ioGate while the current SharedReadOnly handle stays alive (zero gap and zero lock-order
+            // coupling with LockFile.Join); caller commits the swap via CommitSharedReadWriteUpgrade only after
+            // LockFile.Join succeeds, or disposes candidate on failure.
+            OpenResult opened = OpenHandle(_fullPath, Admission.SharedReadWrite);
+            if (opened.File is not { } file)
+            {
+                return opened;
+            }
+            if (!MatchesIdentity(file.Identity))
+            {
+                file.Dispose();
+                return new OpenResult(null, ErrorInvalidHandle, false);
+            }
+            candidate = file;
+            return opened;
+        }
+
+        public bool CommitSharedReadWriteUpgrade(WindowsFile? candidate)
+        {
+            if (candidate is null)
+            {
+                lock (_ioGate)
                 {
-                    return upgraded;
+                    return !_poisoned && _handle is { Admission: Admission.Exclusive or Admission.SharedReadWrite };
                 }
-                if (!MatchesIdentity(file.Identity))
+            }
+            lock (_ioGate)
+            {
+                if (_poisoned || _handle is null)
                 {
-                    file.Dispose();
-                    return new OpenResult(null, ErrorInvalidHandle, false);
+                    candidate.Dispose();
+                    return false;
+                }
+                if (_handle.Admission is Admission.Exclusive or Admission.SharedReadWrite)
+                {
+                    candidate.Dispose();
+                    return true;
                 }
                 _handle.Dispose();
-                _handle = file;
-                return upgraded;
+                _handle = candidate;
+                return true;
             }
+        }
+
+        public OpenResult UpgradeToSharedReadWrite()
+        {
+            OpenResult opened = TryOpenSharedReadWriteCandidate(out WindowsFile? candidate);
+            if (!opened.Succeeded)
+            {
+                return opened;
+            }
+            return CommitSharedReadWriteUpgrade(candidate)
+                ? opened
+                : new OpenResult(null, _poisonNativeError ?? ErrorInvalidHandle, false);
         }
 
         private int _writerLeases;
@@ -253,25 +292,46 @@ public sealed class SessionFile : IPositionedFile
                 Admission targetAdmission = previousAdmission == Admission.SharedReadOnly
                     ? Admission.SharedReadWrite
                     : Admission.SingleWriterShareRead;
-                _handle.Dispose();
-                _handle = null;
-                OpenResult writer = OpenHandle(_fullPath, targetAdmission);
-                if (writer.File is not { } file)
+                if (previousAdmission == Admission.SharedReadOnly)
                 {
-                    string why = writer.SharingViolation
-                        ? "another open of the file excludes the writer lease (II-09 §3 Step 1: read/write access, FILE_SHARE_READ)"
-                        : $"the file cannot be opened for writing (Win32 {writer.NativeError})";
-                    return RestoreUnderLock(why, previousAdmission);
+                    // Open SharedReadWrite before closing SharedReadOnly so there is no gap for an external exclusive opener.
+                    OpenResult writer = OpenHandle(_fullPath, targetAdmission);
+                    if (writer.File is not { } upgraded)
+                    {
+                        return writer.SharingViolation
+                            ? "another open of the file excludes shared read/write admission (FILE_SHARE_READ | FILE_SHARE_WRITE)"
+                            : $"the file cannot be opened for writing (Win32 {writer.NativeError})";
+                    }
+                    if (!MatchesIdentity(upgraded.Identity))
+                    {
+                        upgraded.Dispose();
+                        return "the path names another file object than the session's";
+                    }
+                    _handle.Dispose();
+                    _handle = upgraded;
                 }
-                if (!MatchesIdentity(file.Identity))
+                else
                 {
-                    file.Dispose();
-                    return RestoreUnderLock("the path names another file object than the session's", previousAdmission);
+                    _handle.Dispose();
+                    _handle = null;
+                    OpenResult writer = OpenHandle(_fullPath, targetAdmission);
+                    if (writer.File is not { } file)
+                    {
+                        string why = writer.SharingViolation
+                            ? "another open of the file excludes the writer lease (II-09 §3 Step 1: read/write access, FILE_SHARE_READ)"
+                            : $"the file cannot be opened for writing (Win32 {writer.NativeError})";
+                        return RestoreUnderLock(why, previousAdmission);
+                    }
+                    if (!MatchesIdentity(file.Identity))
+                    {
+                        file.Dispose();
+                        return RestoreUnderLock("the path names another file object than the session's", previousAdmission);
+                    }
+                    _handle = file;
                 }
-                _handle = file;
                 byte[] onDisk = new byte[cache.PageSize];
                 byte[]? decodedScratch = cipher is not null ? new byte[cache.PageSize] : null;
-                ulong extent = file.GetExtent();
+                ulong extent = _handle.GetExtent();
                 foreach (ulong page in pages)
                 {
                     if ((page + 1) * (ulong)cache.PageSize > extent)
@@ -470,6 +530,18 @@ public sealed class SessionFile : IPositionedFile
         SharedBacking.OpenDedicated(path, admission, out opened) is { } backing ? new SessionFile(backing) : null;
 
     /// <summary>
+    /// Open a candidate <see cref="Admission.SharedReadWrite"/> handle alongside a <see cref="Admission.SharedReadOnly"/>
+    /// handle without modifying this session's active handle yet; pair with <see cref="CommitSharedReadWriteUpgrade"/>
+    /// once companion <see cref="LockFile.Join"/> succeeds (or dispose <paramref name="candidate"/> on failure).
+    /// </summary>
+    public OpenResult TryOpenSharedReadWriteCandidate(out WindowsFile? candidate) =>
+        _backing.TryOpenSharedReadWriteCandidate(out candidate);
+
+    /// <summary>Atomically swap a validated <paramref name="candidate"/> handle into this session, closing the prior read-only handle.</summary>
+    public bool CommitSharedReadWriteUpgrade(WindowsFile? candidate) =>
+        _backing.CommitSharedReadWriteUpgrade(candidate);
+
+    /// <summary>
     /// Upgrade a <see cref="Admission.SharedReadOnly"/> session handle to <see cref="Admission.SharedReadWrite"/>
     /// when a writable in-process DAO binding joins a read-only pooled session (R-LOCK-2 RO-INPROC).
     /// </summary>
@@ -510,6 +582,9 @@ public sealed class SessionFile : IPositionedFile
 
     /// <summary>Optional callback invoked whenever <see cref="WriteAt"/> writes complete page bytes to the OS file, with the written page numbers and current extent in pages.</summary>
     public Action<IReadOnlyCollection<ulong>, ulong>? OnPagesWritten { get; set; }
+
+    /// <summary>Optional callback invoked after <see cref="Flush"/> succeeds, reporting the updated local write UTC timestamp.</summary>
+    public Action<DateTime>? OnFlushed { get; set; }
 
     /// <summary>
     /// The session's page cache (II-03 §4.1, §5.2): <paramref name="frames"/> frames over this file, with a spill store the
@@ -629,7 +704,15 @@ public sealed class SessionFile : IPositionedFile
         return receipt;
     }
 
-    public FileOperationResult Flush() => _backing.Flush();
+    public FileOperationResult Flush()
+    {
+        FileOperationResult result = _backing.Flush();
+        if (result.Succeeded)
+        {
+            OnFlushed?.Invoke(_backing.LastLocalWriteUtc);
+        }
+        return result;
+    }
 
     public ulong GetExtent() => _backing.GetExtent();
 

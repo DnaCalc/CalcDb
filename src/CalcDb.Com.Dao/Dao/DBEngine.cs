@@ -1244,7 +1244,8 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     {
         public ComDatabaseSession Session { get; } = session;
         public PooledFileSession? HeldPooled { get; set; } = heldPooled;
-        public bool IsOwnWriter { get; set; } = isOwnWriter;
+        public int DeferredHolders { get; set; } = heldPooled is not null ? 1 : 0;
+        public int DeferredOwnWriters { get; set; } = heldPooled is not null && isOwnWriter ? 1 : 0;
     }
 
     private readonly List<DatabaseObject> _databases = [];
@@ -2215,10 +2216,14 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             ClosedTransactionSession existing = _closedTransactionSessions[i];
             if (ReferenceEquals(existing.Session, session))
             {
-                if (heldPooled is not null && existing.HeldPooled is null)
+                if (heldPooled is not null)
                 {
-                    existing.HeldPooled = heldPooled;
-                    existing.IsOwnWriter = isOwnWriter;
+                    existing.HeldPooled ??= heldPooled;
+                    existing.DeferredHolders++;
+                    if (isOwnWriter)
+                    {
+                        existing.DeferredOwnWriters++;
+                    }
                 }
                 return;
             }
@@ -2243,13 +2248,24 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             }
             _closedTransactionSessions.RemoveAt(i);
             bool stillHeld = _databases.Any(d => !d.Closed && d.HoldsSessionCache(session.Cache));
-            if (entry.HeldPooled is { } heldPooled)
+            if (entry.HeldPooled is { } heldPooled && entry.DeferredHolders > 0)
             {
                 if (!stillHeld)
                 {
                     session.NotifyTransactionSettled(Transactions.Locker);
                 }
-                DatabaseObject.ReleaseDeferredPooledSession(heldPooled, entry.IsOwnWriter, Transactions, stillHeld);
+                int remainingHolders = entry.DeferredHolders;
+                int remainingWriters = entry.DeferredOwnWriters;
+                for (int r = 0; r < remainingHolders; r++)
+                {
+                    bool releaseAsWriter = remainingWriters > 0;
+                    if (releaseAsWriter)
+                    {
+                        remainingWriters--;
+                    }
+                    bool stillMore = stillHeld || (r + 1) < remainingHolders;
+                    DatabaseObject.ReleaseDeferredPooledSession(heldPooled, releaseAsWriter, Transactions, stillMore);
+                }
             }
             else if (!stillHeld)
             {
