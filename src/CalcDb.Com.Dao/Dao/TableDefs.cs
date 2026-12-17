@@ -1294,6 +1294,25 @@ internal sealed unsafe class TableDefObject : DaoObject
         _owner.Released(this);
         _owner.Release();
     }
+
+    internal PropertiesObject? EnsurePropertiesCollection()
+    {
+        if (_blobFailure is not null)
+        {
+            return null;
+        }
+        if (_properties is null)
+        {
+            PropertyMutationHost? host = IsSystem
+                ? null
+                : new PropertyMutationHost(
+                    Append: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true, tableDef: this),
+                    Update: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false, tableDef: this),
+                    Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this));
+            _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap), host);
+        }
+        return _properties;
+    }
 }
 
 /// <summary>
@@ -2042,6 +2061,30 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         _table?.Release();
         _owner.Released(this);
         _owner.Release();
+    }
+
+    internal PropertiesObject? EnsurePropertiesCollection()
+    {
+        if (_table is not { } t)
+        {
+            _properties ??= new PropertiesObject(this, 24, "the Properties entries of an index field (indexfield-members-each records only Count 24)");
+            return _properties;
+        }
+        if (ColumnFacts.DaoType(_column, _owner.Database, t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id, t) is not int type)
+        {
+            return null;
+        }
+        if (_properties is null)
+        {
+            PropertyMutationHost? host = t.IsSystem
+                ? null
+                : new PropertyMutationHost(
+                    Append: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: true, tableDef: t),
+                    Update: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: false, tableDef: t),
+                    Delete: name => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, name, propertyValue: null, isAppend: false, tableDef: t));
+            _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), ColumnMap(t)), host);
+        }
+        return _properties;
     }
 }
 

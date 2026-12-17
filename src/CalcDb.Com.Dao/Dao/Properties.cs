@@ -223,16 +223,21 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
     private static readonly InterfaceDecl Decl = DaoTypes.Properties;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
-        .Get("Count", (self, args) => Live(self, p => Int16(p._specs.Count)))
-        .Get("Item", (self, args) => { nint index = args[0]; return Live(self, p => p.Item(index)); })
-        .Method("_NewEnum", (self, args) => Live(self, p => p._entriesNotRecorded is { } why
-            ? CallResult.Fail(Failure.NotModelled("NotModelled.PropertyEntries", why))
-            : NewEnumResult(p)))
-        .Method("Append", (self, args) => { nint obj = args[0]; return Live(self, p => p.Append(obj)); })
-        .Method("Delete", (self, args) => { nint name = args[0]; return Live(self, p => p.Delete(name)); })
+        .Get("Count", (self, args) => Live(self, p => p.Forwarded is { } fwd ? Int16(fwd._specs.Count) : Int16(p._specs.Count)))
+        .Get("Item", (self, args) => { nint index = args[0]; return Live(self, p => p.Forwarded is { } fwd ? fwd.Item(index) : p.Item(index)); })
+        .Method("_NewEnum", (self, args) => Live(self, p => p.Forwarded is { } fwd
+            ? (fwd._entriesNotRecorded is { } fwhy
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.PropertyEntries", fwhy))
+                : NewEnumResult(fwd))
+            : (p._entriesNotRecorded is { } why
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.PropertyEntries", why))
+                : NewEnumResult(p))))
+        .Method("Append", (self, args) => { nint obj = args[0]; return Live(self, p => p.Forwarded is { } fwd ? fwd.Append(obj) : p.Append(obj)); })
+        .Method("Delete", (self, args) => { nint name = args[0]; return Live(self, p => p.Forwarded is { } fwd ? fwd.Delete(name) : p.Delete(name)); })
         .Method("Refresh", (self, args) => Live(self, p => CallResult.Nothing));
 
     private DaoObject? _owner;
+    private Func<PropertiesObject?>? _forwardTarget;
     private readonly List<PropertySpec> _specs;
     private CollectionNames _names;
     private readonly Dictionary<int, PropertyObject> _held = [];
@@ -259,12 +264,38 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     public DaoObject? Owner => _owner;
 
-    public bool IsOwnerInvalid => _owner is null || _owner.IsFinalReleased || _owner.Invalid;
+    private PropertiesObject? Forwarded => _forwardTarget?.Invoke();
+
+    public bool IsOwnerInvalid => _owner is null || _owner.IsFinalReleased || _owner.Invalid
+        || (_forwardTarget is not null && (_forwardTarget() is { IsOwnerInvalid: true }));
+
+    /// <summary>Forward all collection operations to the attached owner's <see cref="PropertiesObject"/> once a draft TableDef/Field attaches (II-12, BUG-CRB-090).</summary>
+    internal void SetForwardTarget(Func<PropertiesObject?> target) => _forwardTarget = target;
+
+    /// <summary>Update built-in Value/Precision/Scale property types when a draft Field's Type changes before Append (BUG-CRB-090).</summary>
+    internal void RefreshBuiltInFieldType(short fieldType)
+    {
+        short valueType = fieldType is >= 101 and <= 109 ? (short)18 : fieldType;
+        for (int i = 0; i < _specs.Count; i++)
+        {
+            PropertySpec s = _specs[i];
+            if (s.Stored is null && s.Name is "Value" or "Precision" or "Scale" && s.Type != valueType)
+            {
+                PropertySpec updated = s with { Type = valueType };
+                _specs[i] = updated;
+                if (_held.TryGetValue(i, out PropertyObject? held))
+                {
+                    held.UpdateSpec(updated);
+                }
+            }
+        }
+    }
 
     /// <summary>Detach this collection from its owning DAO COM object during the owner's <c>OnFinalRelease</c> (II-12, BUG-CRB-045).</summary>
     internal void DetachOwner()
     {
         _owner = null;
+        _forwardTarget = null;
         _host = null;
     }
 
@@ -272,12 +303,16 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     bool IDaoEnumerableCollection.IsEnumInvalid => IsOwnerInvalid;
     string IDaoEnumerableCollection.EnumClosedSource => Source;
-    int IDaoEnumerableCollection.EnumCount => _specs.Count;
+    int IDaoEnumerableCollection.EnumCount => Forwarded is { } fwd ? fwd._specs.Count : _specs.Count;
     void IDaoEnumerableCollection.AddRefCollection() => AddRef();
     void IDaoEnumerableCollection.ReleaseCollection() => Release();
 
     nint IDaoEnumerableCollection.EnumDispatchAt(int index)
     {
+        if (Forwarded is { } fwd)
+        {
+            return ((IDaoEnumerableCollection)fwd).EnumDispatchAt(index);
+        }
         nint dispatch;
         if (_held.TryGetValue(index, out PropertyObject? held))
         {
@@ -773,7 +808,7 @@ internal sealed unsafe class PropertyObject : DaoObject
         }
 
         if (string.Equals(_spec!.Name, "AppendOnly", StringComparison.OrdinalIgnoreCase)
-            && owner is DefinitionFieldObject attachedField)
+            && (owner as DefinitionFieldObject ?? (owner as NewFieldObject)?.AttachedField) is { } attachedField)
         {
             return attachedField.PutAppendOnly(arg);
         }

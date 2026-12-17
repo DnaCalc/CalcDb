@@ -51,7 +51,15 @@ internal sealed unsafe class NewTableDefObject : DaoObject
             nint ddl = args.Length > 3 ? args[3] : 0;
             return ForwardOrDraft(self, "CreateProperty", InvokeKind.Method, args, t => PropertyObject.CreateDraft(t.Engine, t.Source, name, type, value, ddl));
         })
-        .Get("Properties", (self, args) => ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, t => Object(t._properties ??= new PropertiesObject(t, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties")))))
+        .Get("Properties", (self, args) =>
+        {
+            var t = (NewTableDefObject)self;
+            if (t._attachedTableDef is not null && t._properties is { } existing)
+            {
+                return t.Invalid ? t.Fail(3420, DaoErrors.ObjectInvalid) : Object(existing);
+            }
+            return ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.TableDef, new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Properties"))));
+        })
         .Get("Fields", (self, args) => ForwardOrDraft(self, "Fields", InvokeKind.PropertyGet, args, t => Object(t.Fields)))
         .Get("Indexes", (self, args) => ForwardOrDraft(self, "Indexes", InvokeKind.PropertyGet, args, t => Object(t.Indexes)))
         .Method("RefreshLink", (self, args) => ForwardOrDraft(self, "RefreshLink", InvokeKind.Method, args, t => t.Fail(3219, DaoErrors.InvalidOperation)))
@@ -118,6 +126,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     {
         attachedTable.AddRef();
         _attachedTableDef = attachedTable;
+        _properties?.SetForwardTarget(() => _attachedTableDef?.EnsurePropertiesCollection());
         Fields.Attach(attachedTable);
         Indexes.Attach(attachedTable);
         if (attachedTable.Definition is { } attachedDef)
@@ -459,7 +468,15 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Get("FieldSize", (self, args) => ForwardOrDraft(self, "FieldSize", InvokeKind.PropertyGet, args, f => f.Fail(3267, DaoErrors.RecordsetFieldOnly)))
         .Get("OriginalValue", (self, args) => ForwardOrDraft(self, "OriginalValue", InvokeKind.PropertyGet, args, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("VisibleValue", (self, args) => ForwardOrDraft(self, "VisibleValue", InvokeKind.PropertyGet, args, f => f.Fail(3251, DaoErrors.NotSupportedForType)))
-        .Get("Properties", (self, args) => ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, f => Object(f._properties ??= new PropertiesObject(f, BuiltInProperties.TableDefField(f.Type), new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Property")))))
+        .Get("Properties", (self, args) =>
+        {
+            var f = (NewFieldObject)self;
+            if (f._attachedField is not null && f._properties is { } existing)
+            {
+                return f.Invalid ? f.Fail(3420, DaoErrors.ObjectInvalid) : Object(existing);
+            }
+            return ForwardOrDraft(self, "Properties", InvokeKind.PropertyGet, args, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.TableDefField(x.Type), new PropertyMutationHost(null, null, null, DetachedAppendErrorSource: "DAO.Property"))));
+        })
         .Method("CreateProperty", (self, args) =>
         {
             nint name = args.Length > 0 ? args[0] : 0;
@@ -1016,6 +1033,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
     {
         _attachedOwner = owner;
         _attachedField = new DefinitionFieldObject(owner, table, column, indexColumn: null, ordinal);
+        _properties?.SetForwardTarget(() => _attachedField?.EnsurePropertiesCollection());
     }
 
     private CallResult SetType(nint value)
@@ -1024,9 +1042,21 @@ internal sealed unsafe class NewFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.DraftFieldType", $"a draft field's Type put of {type?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "a value that is not a number"} (dbText is recorded)"));
         }
-        Type = (short)Args.Int32(value, null)!.Value;
+        short newType = (short)Args.Int32(value, null)!.Value;
+        // BUG-CRB-090: keep draft Size consistent with the new DAO type's recorded default
+        // (evidence/r-q46-dao-ddl-multi/cf-long-accdb: dbLong -> 4; cf-text-default-accdb: dbText omitted -> 0, persisted as 255).
+        if (newType == DbLong)
+        {
+            Size = 4;
+        }
+        else if (newType == DbText && Type != DbText)
+        {
+            Size = 0;
+        }
+        Type = newType;
         IsAttachedDecimal = false;
         ExtendedKind = DraftExtendedKind.None;
+        _properties?.RefreshBuiltInFieldType(newType);
         return CallResult.Nothing;
     }
 
@@ -1169,7 +1199,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
 
     public short Type { get; private set; }
 
-    public int Size { get; }
+    public int Size { get; private set; }
 
     protected override OperationTable Table => Operations;
 

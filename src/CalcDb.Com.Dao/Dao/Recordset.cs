@@ -338,54 +338,45 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private ulong _seeChangesSerial;
     private int _childRowToken;
     private int _childBookmarkEpoch;
-    private bool _hadComplexChildMutationInEdit;
-    private List<Action>? _complexChildUndoActions;
+    private ComplexChildEditStage? _complexChildStage;
     internal int ChildRowToken => _childRowToken;
     internal int ChildBookmarkEpoch => _childBookmarkEpoch;
 
-    internal void OnComplexChildMutationInParentEdit(Action? undoAction)
-    {
-        _hadComplexChildMutationInEdit = true;
-        if (undoAction is not null)
-        {
-            (_complexChildUndoActions ??= []).Add(undoAction);
-        }
-    }
+    internal ComplexChildEditStage? CurrentComplexChildStage => _complexChildStage;
 
-    private bool CommitComplexChildMutationOnParentUpdate()
+    internal ComplexChildEditStage GetOrCreateComplexChildStage() => _complexChildStage ??= new ComplexChildEditStage();
+
+    private CallResult CommitComplexChildStageOnParentUpdate(out bool abortedTransactions)
     {
-        _complexChildUndoActions?.Clear();
-        if (_hadComplexChildMutationInEdit)
+        abortedTransactions = false;
+        if (_complexChildStage is { HasMutations: true } stage)
         {
-            _hadComplexChildMutationInEdit = false;
+            _complexChildStage = null;
             if (_openLevels.Length == 0 && Database.Workspace.Transactions.Depth > 0)
             {
+                stage.Discard();
                 Database.Workspace.AbortTransactionsForComplexParentUpdate(_family.Root);
-                return true;
+                abortedTransactions = true;
+                return CallResult.Nothing;
             }
+            return stage.FlushToStorage();
         }
-        return false;
+        _complexChildStage?.Discard();
+        _complexChildStage = null;
+        return CallResult.Nothing;
     }
 
-    private void RollbackComplexChildMutationsIfAny()
+    private void DiscardComplexChildStage()
     {
-        _hadComplexChildMutationInEdit = false;
-        if (_complexChildUndoActions is { Count: > 0 } actions)
-        {
-            Action[] copy = [.. actions];
-            actions.Clear();
-            for (int i = copy.Length - 1; i >= 0; i--)
-            {
-                copy[i]();
-            }
-        }
+        _complexChildStage?.Discard();
+        _complexChildStage = null;
     }
 
     private void CaptureSeeChangesRow(bool invalidateChild = true)
     {
         if (invalidateChild)
         {
-            RollbackComplexChildMutationsIfAny();
+            DiscardComplexChildStage();
             _childRowToken++;
         }
         if (RecordsetType != 2 || !RecordsetOptions.HasSeeChanges(_options) || Closed || Cursor.Bof || Cursor.Eof
@@ -1713,8 +1704,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (editResult.Failure is null)
         {
             _readsNullAfterAddNewMoveZero = false;
-            _hadComplexChildMutationInEdit = false;
-            _complexChildUndoActions?.Clear();
+            DiscardComplexChildStage();
             ClearChunkAppends();
         }
         return editResult;
@@ -1744,8 +1734,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (addResult.Failure is null)
         {
             _readsNullAfterAddNewMoveZero = false;
-            _hadComplexChildMutationInEdit = false;
-            _complexChildUndoActions?.Clear();
+            DiscardComplexChildStage();
             _noCurrentAfterDeletedBookmark = false;
             ClearChunkAppends();
         }
@@ -1779,7 +1768,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
-            bool abortedTransactions = CommitComplexChildMutationOnParentUpdate();
+            CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
+            if (childFlush.Failure is not null)
+            {
+                return childFlush;
+            }
             _readsNullAfterAddNewMoveZero = false;
             if (!abortedTransactions)
             {
@@ -2009,8 +2002,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         if (outermost)
         {
-            _hadComplexChildMutationInEdit = false;
-            _complexChildUndoActions?.Clear();
+            DiscardComplexChildStage();
         }
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
@@ -2330,7 +2322,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (r.Failure is null)
         {
-            RollbackComplexChildMutationsIfAny();
+            DiscardComplexChildStage();
             _childRowToken++;
             ClearChunkAppends();
         }
@@ -2602,7 +2594,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         switch (Cursor)
         {
             case TableCursor table:
-                cloned = table.Clone(out TraversalFailure? failure, pageCount: Database.PageCount);
+                ulong cloneExtent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
+                cloned = table.Clone(out TraversalFailure? failure, pageCount: cloneExtent);
                 if (cloned is null)
                 {
                     return CallResult.Fail(Failure.NotImplemented("Clone when the table cannot be traversed: " + failure?.Predicate));
@@ -2690,9 +2683,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             newTempSlot = Database.Engine.PeekFreeTempSlot(excludingSlot: _family.TempSlot);
             newBookmarkBase = Database.ResolveKeysetBookmarkBase(RecordsetType, pop.Table, newTempSlot.Value, excludingFamilyRoot: _family.Root, out newBookmarkBaseRefusal);
         }
+        ulong requeryExtent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
         bool requeried = updateBookmarkBase
-            ? pop.Requery(newBookmarkBase, out TraversalFailure? failure, source, StoragePageCount)
-            : pop.Requery(out failure, source, StoragePageCount);
+            ? pop.Requery(newBookmarkBase, out TraversalFailure? failure, source, requeryExtent)
+            : pop.Requery(out failure, source, requeryExtent);
         if (!requeried)
         {
             if (failure?.Predicate is { } predicate && predicate.StartsWith("NotModelled.", StringComparison.Ordinal))
@@ -2715,6 +2709,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _family.ResetEditTracking(null);
         _family.ClearDeletedBookmarks();
         _frame?.Discard();
+        DiscardComplexChildStage();
         _readsNullAfterAddNewMoveZero = false;
         _noCurrentAfterDeletedBookmark = false;
         foreach (RecordsetObject member in _family.Live)
@@ -2980,7 +2975,6 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private CallResult Close()
     {
-        RollbackComplexChildMutationsIfAny();
         int depth = Database.Workspace.Transactions.Depth, openDepth = _openLevels.Length;
         if (depth > openDepth)
         {
@@ -3020,7 +3014,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     {
         if (!Closed)
         {
-            RollbackComplexChildMutationsIfAny();
+            DiscardComplexChildStage();
             _staleEditModeAfterCloneCloseAbort = false;
             _readsNullAfterAddNewMoveZero = false;
             _frame?.Dispose();
@@ -3503,10 +3497,11 @@ internal sealed unsafe class FieldObject : DaoObject
         }
         if (column.TypeCode == NativeTypes.Complex)
         {
-            int? fkId;
+            int? initialFkId;
             if (recordset.FrameIfMade is { Mode: not EditMode.None } editFrame)
             {
-                fkId = editFrame.EnsureComplexColumnId(column);
+                FieldResult editRead = editFrame.Read(column);
+                initialFkId = editRead.Succeeded && editRead.Value.Kind == NativeKind.Long ? (int)editRead.Value.Integer : null;
             }
             else
             {
@@ -3531,7 +3526,7 @@ internal sealed unsafe class FieldObject : DaoObject
                 {
                     return CallResult.Fail(Failure.NotImplemented($"Field.Value when complex FK cannot be read: {read.Failure} {read.Detail}"));
                 }
-                fkId = read.Value.Kind == NativeKind.Long ? (int)read.Value.Integer : null;
+                initialFkId = read.Value.Kind == NativeKind.Long ? (int)read.Value.Integer : null;
             }
             int openToken = recordset.ChildRowToken;
             return ComplexChildRecordsetObject.Open(
@@ -3539,14 +3534,27 @@ internal sealed unsafe class FieldObject : DaoObject
                 recordset.LinkedTargetSession ?? recordset.Database.Session,
                 (int)recordset.Cursor.Table.FirstPage,
                 column,
-                fkId,
                 () => recordset.Closed || recordset.ChildRowToken != openToken,
                 () => !recordset.Closed && recordset.Updatable,
                 () => !recordset.Closed && recordset.Updatable && recordset.FrameIfMade is { Mode: not EditMode.None },
                 recordset.ChildBookmarkEpoch,
                 out _,
                 parentRecordset: recordset,
-                onChildMutationInParentEdit: recordset.OnComplexChildMutationInParentEdit);
+                resolveParentFkId: allocate =>
+                {
+                    if (recordset.FrameIfMade is { Mode: not EditMode.None } ef)
+                    {
+                        if (allocate)
+                        {
+                            return ef.EnsureComplexColumnId(column);
+                        }
+                        FieldResult r = ef.Read(column);
+                        return r.Succeeded && r.Value.Kind == NativeKind.Long ? (int)r.Value.Integer : null;
+                    }
+                    return initialFkId;
+                },
+                getParentStage: () => recordset.CurrentComplexChildStage,
+                getOrCreateParentStage: recordset.GetOrCreateComplexChildStage);
         }
         if (recordset.FrameIfMade is { Mode: not EditMode.None } frame)
         {

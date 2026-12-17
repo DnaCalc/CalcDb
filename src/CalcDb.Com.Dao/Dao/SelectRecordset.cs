@@ -177,6 +177,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private (ulong Page, ImageId Image)[]? _openOverlaySnapshot;
     private ReadView? _snapshotView;
     private PrivateOverlay? _snapshotOverlay;
+    private IDisposable? _linkedSnapshotScope;
     private ulong _openPublishedSerial;
     private readonly bool _isSingleTableRowSelect;
     private readonly bool _hasOrderBy;
@@ -230,47 +231,38 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
     private int _childRowToken;
     private int _childBookmarkEpoch;
-    private bool _hadComplexChildMutationInEdit;
-    private List<Action>? _complexChildUndoActions;
+    private ComplexChildEditStage? _complexChildStage;
     internal int ChildRowToken => _childRowToken;
     internal int ChildBookmarkEpoch => _childBookmarkEpoch;
 
-    internal void OnComplexChildMutationInParentEdit(Action? undoAction)
-    {
-        _hadComplexChildMutationInEdit = true;
-        if (undoAction is not null)
-        {
-            (_complexChildUndoActions ??= []).Add(undoAction);
-        }
-    }
+    internal ComplexChildEditStage? CurrentComplexChildStage => _complexChildStage;
 
-    private bool CommitComplexChildMutationOnParentUpdate()
+    internal ComplexChildEditStage GetOrCreateComplexChildStage() => _complexChildStage ??= new ComplexChildEditStage();
+
+    private CallResult CommitComplexChildStageOnParentUpdate(out bool abortedTransactions)
     {
-        _complexChildUndoActions?.Clear();
-        if (_hadComplexChildMutationInEdit)
+        abortedTransactions = false;
+        if (_complexChildStage is { HasMutations: true } stage)
         {
-            _hadComplexChildMutationInEdit = false;
+            _complexChildStage = null;
             if (_openLevels.Length == 0 && Database.Workspace.Transactions.Depth > 0)
             {
+                stage.Discard();
                 Database.Workspace.AbortTransactionsForComplexParentUpdate(_selectFamily?.Root ?? this);
-                return true;
+                abortedTransactions = true;
+                return CallResult.Nothing;
             }
+            return stage.FlushToStorage();
         }
-        return false;
+        _complexChildStage?.Discard();
+        _complexChildStage = null;
+        return CallResult.Nothing;
     }
 
-    private void RollbackComplexChildMutationsIfAny()
+    private void DiscardComplexChildStage()
     {
-        _hadComplexChildMutationInEdit = false;
-        if (_complexChildUndoActions is { Count: > 0 } actions)
-        {
-            Action[] copy = [.. actions];
-            actions.Clear();
-            for (int i = copy.Length - 1; i >= 0; i--)
-            {
-                copy[i]();
-            }
-        }
+        _complexChildStage?.Discard();
+        _complexChildStage = null;
     }
     private readonly int _options;
     private readonly JoinKeys? _joinKeys;
@@ -381,7 +373,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         object? planRef = null,
         IReadOnlyList<NativeVariant?>? initialParameterValues = null,
         bool fromTempQueryDef = false,
-        bool hasFixedCrosstabPivotIn = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        bool hasFixedCrosstabPivotIn = false,
+        IDisposable? linkedSnapshotScope = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -422,6 +415,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _openOverlay = database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         _snapshotView = snapshotView;
         _snapshotOverlay = snapshotOverlay;
+        _linkedSnapshotScope = linkedSnapshotScope;
         _openPublishedSerial = primarySession.Cache.PublishedSerial;
         _isSingleTableRowSelect = singleTableRowSelect;
         _hasOrderBy = hasOrderBy;
@@ -726,8 +720,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _frame?.Discard();
             _pendingEditSurvivedCommit = false;
-            _hadComplexChildMutationInEdit = false;
-            _complexChildUndoActions?.Clear();
+            DiscardComplexChildStage();
         }
         // W-08 / R-TXN-1 (evidence/r-def-cat-txn/txn-close-original-recordset-while-clone-holds-level 376ee07e15.a1
         // calls 11-14, 18-19, 31-32): discard appended keyset slots inserted inside the rolled-back level so a
@@ -1213,7 +1206,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             SelectCursor? tmp = SelectRoute.OpenCursor(
                 Database, Plan, RecordsetType, _isSingleTableRowSelect, _hasOrderBy,
                 values: null,
-                out ReadView? tmpView, out PrivateOverlay? tmpOverlay,
+                out ReadView? tmpView, out PrivateOverlay? tmpOverlay, out IDisposable? tmpLinkedScope,
                 out SqlFailure? tmpFailure, out CallResult? tmpViewRefusal);
             if (tmp is null)
             {
@@ -1245,6 +1238,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             finally
             {
                 tmp.Dispose();
+                tmpLinkedScope?.Dispose();
                 tmpOverlay?.Dispose();
                 tmpView?.Dispose();
             }
@@ -4242,7 +4236,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return true;
         }
         int nextOrdinal = _selectOrdinal < 0 ? 0 : _selectOrdinal + 1;
-        MoveOutcome move = _deletedOrdinals is { Count: > 0 }
+        MoveOutcome move = _deletedOrdinals is { Count: > 0 } || _deletedRows is { Count: > 0 }
             ? StepCursorNextNonDeleted(ref nextOrdinal)
             : Cursor.MoveNext();
         if (Cursor.FetchFailure is { } fetch)
@@ -4301,6 +4295,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _addedRowEof = false;
             _selectOrdinal = (int)Math.Max(0, Cursor.RecordCount) + firstAdded;
             _movedSinceOpen = true;
+            _familyPopulatedHere = true;
+            if (_selectFamily is not null)
+            {
+                _selectFamily.FullyPopulated = true;
+            }
             CaptureSeeChangesRow();
             reachedEnd = false;
             return true;
@@ -4388,6 +4387,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 values: null,
                 out ReadView? cloneView,
                 out PrivateOverlay? cloneOverlay,
+                out IDisposable? cloneLinkedScope,
                 out SqlFailure? failure,
                 out CallResult? viewRefusal);
             if (cloneCursor is null)
@@ -4427,7 +4427,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _pessimistic,
                 _queryEntry,
                 _selectFamily,
-                _planRef);
+                _planRef,
+                linkedSnapshotScope: cloneLinkedScope);
             if (RecordsetType == 2 && _selectFamily.FullyPopulated)
             {
                 clone.EnsureFamilyPopulation();
@@ -4558,7 +4559,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         SelectCursor? next = SelectRoute.OpenCursor(
             Database, Plan, RecordsetType, _isSingleTableRowSelect, _hasOrderBy,
             values: _initialParameterValues,
-            out ReadView? nextSnapshotView, out PrivateOverlay? nextSnapshotOverlay,
+            out ReadView? nextSnapshotView, out PrivateOverlay? nextSnapshotOverlay, out IDisposable? nextLinkedScope,
             out SqlFailure? failure, out CallResult? viewRefusal,
             useReadOnlyFirstView: false,
             dynamicJoinOverlay: _isUpdatableJoin,
@@ -4580,6 +4581,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (allowNoOrderByDynasetAfterEdit)
         {
             _frame?.Discard();
+            DiscardComplexChildStage();
             _editReader?.Position(null);
             ClearChunkAppends();
         }
@@ -4590,10 +4592,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         SelectCursor previousCursor = Cursor;
         PrivateOverlay? previousSnapshotOverlay = _snapshotOverlay;
         ReadView? previousSnapshotView = _snapshotView;
+        IDisposable? previousLinkedScope = _linkedSnapshotScope;
         ComDatabaseSession primarySession = PrimarySession;
         Cursor = next;
         _snapshotView = nextSnapshotView;
         _snapshotOverlay = nextSnapshotOverlay;
+        _linkedSnapshotScope = nextLinkedScope;
         _openOverlay = Database.Workspace.Transactions.OverlayOf(primarySession.Cache);
         _openOverlaySnapshot = RecordsetType == 4 && _openOverlay is { } overlay ? CaptureOverlayPages(overlay) : null;
         _openPublishedSerial = primarySession.Cache.PublishedSerial;
@@ -4630,6 +4634,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         ClearSnapshotRows();
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);
         previousCursor.Dispose();
+        previousLinkedScope?.Dispose();
         previousSnapshotOverlay?.Dispose();
         previousSnapshotView?.Dispose();
         if (RecordsetType == 4)
@@ -4877,7 +4882,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (invalidateChild)
         {
-            RollbackComplexChildMutationsIfAny();
+            DiscardComplexChildStage();
             _childRowToken++;
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
@@ -5536,8 +5541,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
-            _hadComplexChildMutationInEdit = false;
-            _complexChildUndoActions?.Clear();
+            DiscardComplexChildStage();
             ClearChunkAppends();
         }
         return editRes;
@@ -5622,8 +5626,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
-            _hadComplexChildMutationInEdit = false;
-            _complexChildUndoActions?.Clear();
+            DiscardComplexChildStage();
             ClearChunkAppends();
         }
         return addResult;
@@ -6199,7 +6202,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
-            bool abortedTransactions = CommitComplexChildMutationOnParentUpdate();
+            CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
+            if (childFlush.Failure is not null)
+            {
+                return childFlush;
+            }
             if (!abortedTransactions)
             {
                 if (mode == EditMode.AddNew && _appendOnly)
@@ -6356,7 +6363,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(frame.CancelUpdate());
         if (result.Failure is null)
         {
-            RollbackComplexChildMutationsIfAny();
+            DiscardComplexChildStage();
             _pendingEditSurvivedCommit = false;
             _editReader?.Position(null);
             _childRowToken++;
@@ -6515,7 +6522,6 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
 
     private CallResult Close()
     {
-        RollbackComplexChildMutationsIfAny();
         int depth = Database.Workspace.Transactions.Depth, openDepth = _openLevels.Length;
         if (depth > openDepth)
         {
@@ -6541,7 +6547,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     {
         if (!Closed)
         {
-            RollbackComplexChildMutationsIfAny();
+            DiscardComplexChildStage();
             _frame?.Dispose();
             _frame = null;
             ClearChunkAppends();
@@ -6589,6 +6595,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 }
                 _initialParameterValues = null;
             }
+            _linkedSnapshotScope?.Dispose();
+            _linkedSnapshotScope = null;
             _snapshotOverlay?.Dispose();
             _snapshotView?.Dispose();
             _parentFamily?.Derived?.Remove(this);
@@ -6619,6 +6627,60 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _fields?.Release();
         Database.Release();
     }
+
+    internal bool TryReadCurrentRowIdComplexFk(ColumnSource complexSc, out int? fkId, out CallResult error)
+    {
+        fkId = null;
+        error = default;
+        RowId? rowId = null;
+        if (IsOnAddedRow)
+        {
+            if (_keyset.SlotAt(_addedRowIndex) is { } slot)
+            {
+                rowId = _isUpdatableJoin
+                    ? (complexSc.SourceIndex == 0 ? slot.Primary : slot.Secondary)
+                    : slot.Primary;
+            }
+        }
+        else if (IsAppendOnly)
+        {
+            if (_appendOnlyRows is not null && _appendOnlyIndex >= 0 && _appendOnlyIndex < _appendOnlyRows.Count)
+            {
+                rowId = _appendOnlyRows[_appendOnlyIndex];
+            }
+        }
+        if (rowId is not { } row)
+        {
+            return true;
+        }
+        ComDatabaseSession srcSession = SessionOfSource(complexSc.SourceIndex, out _);
+        ulong extent = PageAllocator.ExtentOf(srcSession.Cache, srcSession.PageCount, Database.Workspace.Transactions.OverlayOf(srcSession.Cache));
+        using RowReader? reader = RowReader.Open(new PageSource(srcSession.Cache, Database.Workspace.Transactions), srcSession.Format, complexSc.Table, extent, out TraversalFailure? openFail);
+        if (reader is null)
+        {
+            error = CallResult.Fail(Failure.NotImplemented($"Complex field FK reader open failed on appended row: {openFail?.Predicate}"));
+            return false;
+        }
+        reader.Position(row);
+        FieldResult read = reader.Read(complexSc.Column);
+        if (read.Failure == CursorFailure.DeletedRecord)
+        {
+            error = CallResult.Fail(Failure.Dao(3167, "DAO.Field", DaoErrors.RecordDeleted) with { PublishesErrorInfo = true });
+            return false;
+        }
+        if (read.Failure == CursorFailure.NoCurrentRecord)
+        {
+            error = CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
+            return false;
+        }
+        if (!read.Succeeded)
+        {
+            error = CallResult.Fail(Failure.NotImplemented($"Complex field FK read failed on appended row: {read.Failure} {read.Detail}"));
+            return false;
+        }
+        fkId = read.Value.Kind == NativeKind.Long ? (int)read.Value.Integer : null;
+        return true;
+    }
 }
 
 /// <summary>The VARIANT result of a value the SQL layer made: a result cell, or a QueryDef's parameter value.</summary>
@@ -6647,14 +6709,18 @@ internal static unsafe class SqlResults
             return CallResult.Of(OwnedVariant.TakeArray(0, VarType.UI1));
         }
         (int Lower, int Count)[] shape = SafeArrays.Shape(source);
-        if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)
+        // BUG-CRB-096: admit 0-byte 1-D VT_ARRAY|VT_UI1 (matching Recordset.cs), rejecting only negative counts or non-0 lower bounds.
+        if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count < 0)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.SqlByteArrayShape", $"{member} of a {shape.Length}D VT_ARRAY|VT_UI1 (not recorded)"));
         }
         int length = shape[0].Count;
         nint copy = SafeArrays.Create(VarType.UI1, (0, length));
-        new ReadOnlySpan<byte>(SafeArrays.ElementPointer(source, 0), length)
-            .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), length));
+        if (length > 0)
+        {
+            new ReadOnlySpan<byte>(SafeArrays.ElementPointer(source, 0), length)
+                .CopyTo(new Span<byte>(SafeArrays.ElementPointer(copy, 0), length));
+        }
         return CallResult.Of(OwnedVariant.TakeArray(copy, VarType.UI1));
     }
 }
@@ -8074,10 +8140,11 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } complexSc }
             && complexSc.Column.TypeCode == NativeTypes.Complex)
         {
-            int? fkId;
+            int? initialFkId;
             if (recordset.FrameForSourceIfEditing(complexSc.SourceIndex) is { Mode: not EditMode.None } complexEditFrame)
             {
-                fkId = complexEditFrame.EnsureComplexColumnId(complexSc.Column);
+                FieldResult editRead = complexEditFrame.Read(complexSc.Column);
+                initialFkId = editRead.Succeeded && editRead.Value.Kind == NativeKind.Long ? (int)editRead.Value.Integer : null;
             }
             else
             {
@@ -8087,11 +8154,23 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                         ? CallResult.Fail(Failure.Dao(3021, "DAO.Recordset", DaoErrors.NoCurrentRecord))
                         : CallResult.Fail(Failure.Dao(3021, "DAO.Field", DaoErrors.NoCurrentRecord) with { PublishesErrorInfo = true });
                 }
-                if (!recordset.Cursor.Read(ordinal, out NativeVariant fkVar, out SqlFailure? readFail))
+                // BUG-CRB-096: check IsOnAddedRow / IsAppendOnly BEFORE Cursor.Read so reading a complex column
+                // on an AddNew+Update row resolves that appended row's own complex FK instead of the base cursor's row or EOF.
+                if (recordset.IsOnAddedRow || recordset.IsAppendOnly)
                 {
-                    return CallResult.Fail(Failure.NotImplemented($"Complex field FK read failed: {readFail?.Message}"));
+                    if (!recordset.TryReadCurrentRowIdComplexFk(complexSc, out initialFkId, out CallResult addedFkErr))
+                    {
+                        return addedFkErr;
+                    }
                 }
-                fkId = fkVar.Vt == (ushort)VarType.I4 ? (int)fkVar.Int64 : null;
+                else
+                {
+                    if (!recordset.Cursor.Read(ordinal, out NativeVariant fkVar, out SqlFailure? readFail))
+                    {
+                        return CallResult.Fail(Failure.NotImplemented($"Complex field FK read failed: {readFail?.Message}"));
+                    }
+                    initialFkId = fkVar.Vt == (ushort)VarType.I4 ? (int)fkVar.Int64 : null;
+                }
             }
             int openToken = recordset.ChildRowToken;
             return ComplexChildRecordsetObject.Open(
@@ -8099,7 +8178,6 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 recordset.SessionOfSource(complexSc.SourceIndex, out _),
                 (int)complexSc.Table.FirstPage,
                 complexSc.Column,
-                fkId,
                 () => recordset.Closed || recordset.ChildRowToken != openToken,
                 () => !recordset.Closed
                     && !(recordset.RecordsetType == 2 && recordset.IsKnownNonUpdatable)
@@ -8111,7 +8189,21 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 recordset.ChildBookmarkEpoch,
                 out _,
                 parentRecordset: recordset,
-                onChildMutationInParentEdit: recordset.OnComplexChildMutationInParentEdit);
+                resolveParentFkId: allocate =>
+                {
+                    if (recordset.FrameForSourceIfEditing(complexSc.SourceIndex) is { Mode: not EditMode.None } ef)
+                    {
+                        if (allocate)
+                        {
+                            return ef.EnsureComplexColumnId(complexSc.Column);
+                        }
+                        FieldResult r = ef.Read(complexSc.Column);
+                        return r.Succeeded && r.Value.Kind == NativeKind.Long ? (int)r.Value.Integer : null;
+                    }
+                    return initialFkId;
+                },
+                getParentStage: () => recordset.CurrentComplexChildStage,
+                getOrCreateParentStage: recordset.GetOrCreateComplexChildStage);
         }
         if (recordset.Cursor.Columns[ordinal] is { Origin: ColumnOrigin.BaseColumn, SourceColumn: { } sc }
             && recordset.FrameForSourceIfEditing(sc.SourceIndex) is { } frame)
