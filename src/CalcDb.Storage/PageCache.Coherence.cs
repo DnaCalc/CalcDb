@@ -161,6 +161,8 @@ public sealed class PublicationAttempt : IDisposable
 
     internal bool RetainBeforeImages { get; set; }
 
+    internal ulong? TargetFileExtentPages { get; set; }
+
     internal bool ContinuationTaken { get; set; }
 
     internal bool RollbackInFlight { get; set; }
@@ -246,6 +248,16 @@ public sealed class PublicationAttempt : IDisposable
         if (options.RetainBeforeImages)
         {
             RetainBeforeImages = true;
+        }
+        if (RetainBeforeImages && TargetFileExtentPages is null)
+        {
+            try
+            {
+                TargetFileExtentPages = file.GetExtent() / (ulong)_cache.PageSize;
+            }
+            catch (IOException)
+            {
+            }
         }
         using CancellationTokenSource? linkedDrainCts = cancellation.CanBeCanceled
             && options.Cancellation.CanBeCanceled
@@ -697,9 +709,45 @@ public sealed partial class PageCache
         }
     }
 
+    private bool TryGetSourceExtentPages(PublicationAttempt attempt, out ulong extentPages)
+    {
+        if (_source.TryGetExtentPages(out extentPages))
+        {
+            return true;
+        }
+        if (_source is IPositionedFile positioned)
+        {
+            try
+            {
+                extentPages = positioned.GetExtent() / (ulong)PageSize;
+                return true;
+            }
+            catch (IOException)
+            {
+            }
+        }
+        if (attempt.TargetFileExtentPages is { } targetExtentPages)
+        {
+            extentPages = targetExtentPages;
+            return true;
+        }
+        extentPages = 0;
+        return false;
+    }
+
     internal PublicationOutcome SelectAndReserve(PublicationAttempt attempt)
     {
+        // BUG-CRB-102: determine existing-page eligibility from the backing source/file extent outside _latch so
+        // RetainBeforeImages on WholePage overwrites does not drop preservation when KnownExtentPages == 0.
+        bool hasSourceExtent = false;
+        ulong sourceExtentPages = 0;
+        if (attempt.RetainBeforeImages && attempt.Pages.Exists(static p => !p.NeedsBase))
+        {
+            hasSourceExtent = TryGetSourceExtentPages(attempt, out sourceExtentPages);
+        }
+
         int needed;
+        bool hasUnpinnedBase;
         lock (_latch)
         {
             Expect(attempt, PublicationStep.AdmissionHeld);
@@ -709,20 +757,26 @@ public sealed partial class PageCache
                 entry.Publication = attempt;
                 // The registered obligations: any view at or after the old image's serial selects it, whether or not it
                 // ever requested the page (T-PAGER-18, T-LOCK-66).
-                page.ViewsNeedOld = AnyView(entry.CurrentFrom, ulong.MaxValue)
-                    || (attempt.RetainBeforeImages && !page.NeedsBase && page.PageNumber < KnownExtentPages);
+                bool existingBeforeImage = attempt.RetainBeforeImages
+                    && !page.NeedsBase
+                    && (hasSourceExtent
+                        ? page.PageNumber < sourceExtentPages
+                        : (KnownExtentPages == 0 || page.PageNumber < KnownExtentPages));
+                page.ViewsNeedOld = AnyView(entry.CurrentFrom, ulong.MaxValue) || existingBeforeImage;
                 if (page.ViewsNeedOld)
                 {
                     TryOwnResident(page);
                 }
             }
             needed = attempt.Pages.Count + attempt.Pages.Count(p => p.ViewsNeedOld && !p.OwnsOld);
+            hasUnpinnedBase = attempt.Pages.Exists(static p => p.NeedsBase && p.Input is null);
         }
         // Reserve preservation and final-image capacity before any freeze, so loaders cannot hold every frame while
-        // the writer waits for one (II-03 §4.2). When a spill store is present and the unit exceeds RAM capacity,
-        // verify at least one working frame is obtainable and spill prepared/preserved images incrementally (II-03 §5.2).
+        // the writer waits for one (II-03 §4.2). When a spill store is present and the unit exceeds RAM capacity (or
+        // BeginPublication deferred base pins under tight frame counts), verify at least one working frame is obtainable
+        // and spill prepared/preserved images incrementally (II-03 §5.2).
         bool spillBacked = false;
-        if (_spill is not null && needed > _slots.Length)
+        if (_spill is not null && (needed > _slots.Length || hasUnpinnedBase))
         {
             spillBacked = true;
         }
@@ -765,6 +819,22 @@ public sealed partial class PageCache
                 return PublicationOutcome.Ok;
             }
         }
+
+        // Release any pre-pinned base frames before probing spill-backed working capacity so our own Input pins do not
+        // starve ReserveWithPressure on tight frame counts; Prepare re-pins each page.Old one at a time before Freeze.
+        List<PagePin> prePinnedInputs = [];
+        lock (_latch)
+        {
+            foreach (AttemptPage page in attempt.Pages)
+            {
+                if (page.Input is { } pin)
+                {
+                    prePinnedInputs.Add(pin);
+                    page.Input = null;
+                }
+            }
+        }
+        prePinnedInputs.ForEach(static p => p.Dispose());
 
         if (needed > 0)
         {
@@ -816,11 +886,8 @@ public sealed partial class PageCache
         {
             int? dynamicSlot = null;
             int slot;
+            byte[]? spilledBaseCopy = null;
             if (page.FinalSlot is { } reservedSlot)
-            {
-                slot = reservedSlot;
-            }
-            else
             {
                 if (page.NeedsBase && page.Input is null)
                 {
@@ -831,6 +898,43 @@ public sealed partial class PageCache
                         return new PublicationOutcome(false, attempt.Failure);
                     }
                     page.Input = input.Pin;
+                }
+                slot = reservedSlot;
+            }
+            else
+            {
+                // Spill-backed dynamic slot path: read and unpin page.Old BEFORE ReserveWithPressure so a tight cache
+                // (including FrameCount == 1) never deadlocks against its own Input pin or leaks a pin on failure.
+                if (page.NeedsBase)
+                {
+                    PagePin? basePin = page.Input;
+                    page.Input = null;
+                    if (basePin is null)
+                    {
+                        PinResult input = Pin(page.Old);
+                        if (!input.Succeeded)
+                        {
+                            Abandon(attempt, $"The latest committed page {page.PageNumber} could not be read: {input.Failure} {input.Detail}");
+                            return new PublicationOutcome(false, attempt.Failure);
+                        }
+                        basePin = input.Pin;
+                    }
+                    spilledBaseCopy = new byte[PageSize];
+                    try
+                    {
+                        basePin!.Bytes.CopyTo(spilledBaseCopy);
+                        if (attempt.RetainBeforeImages && !page.OwnsOld)
+                        {
+                            lock (_latch)
+                            {
+                                TryOwnResident(page);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        basePin!.Dispose();
+                    }
                 }
                 if (ReserveWithPressure(out string? reserveFailure) is not { } allocated)
                 {
@@ -847,7 +951,11 @@ public sealed partial class PageCache
             page.Input = null;
             try
             {
-                if (inputPin is not null)
+                if (spilledBaseCopy is not null)
+                {
+                    spilledBaseCopy.AsSpan().CopyTo(final);
+                }
+                else if (inputPin is not null)
                 {
                     inputPin.Bytes.CopyTo(final);
                     if (attempt.RetainBeforeImages && !page.OwnsOld)
@@ -890,9 +998,11 @@ public sealed partial class PageCache
                         return new PublicationOutcome(false, attempt.Failure, conflict);
                     }
                 }
-                page.ChangedSpan = inputPin is not null
-                    ? ComputeChangedSpan(inputPin.Bytes, final)
-                    : new PageSpan(0, PageSize);
+                page.ChangedSpan = spilledBaseCopy is not null
+                    ? ComputeChangedSpan(spilledBaseCopy, final)
+                    : inputPin is not null
+                        ? ComputeChangedSpan(inputPin.Bytes, final)
+                        : new PageSpan(0, PageSize);
             }
             finally
             {
@@ -2000,8 +2110,9 @@ public sealed partial class PageCache
 
     /// <summary>
     /// Restore <paramref name="oldImage"/> as backed by the native file once <paramref name="entry"/> is Readable with
-    /// <see cref="PageEntry.NativeSource"/> == <paramref name="oldImage"/> (II-03 §§4.2, 5.2, 6.2; BUG-CRB-043).
-    /// Releases any obsolete spill slot (when no spill load is in flight) and restores <see cref="ImageSource.Native"/>.
+    /// <see cref="PageEntry.NativeSource"/> == <paramref name="oldImage"/> and no owner remains (II-03 §§4.2, 5.2, 6.2;
+    /// BUG-CRB-043, BUG-CRB-102). Releases any obsolete spill slot (when no spill load is in flight) and restores
+    /// <see cref="ImageSource.Native"/>.
     /// </summary>
     private void RestoreNativeSourceUnderLatch(PageEntry entry, ImageId oldImage)
     {
@@ -2021,10 +2132,10 @@ public sealed partial class PageCache
         {
             return;
         }
-        if (oldRecord.Ready is null && oldRecord.Owners > 0)
+        if (oldRecord.Owners > 0)
         {
-            // Keep spill backing while an evicted record still has an active owner so conservation never observes
-            // an owned record without frame, load, or spill backing.
+            // Keep spill/resident backing while another active owner still retains this image so CLOCK eviction cannot
+            // violate conservation; DropIfUnreferenced restores ImageSource.Native once the last owner leaves.
             return;
         }
         if (oldRecord.Spill is { } locator)
@@ -2033,7 +2144,7 @@ public sealed partial class PageCache
             oldRecord.Spill = null;
         }
         oldRecord.Source = ImageSource.Native;
-        if (oldRecord.Owners == 0 && oldRecord.Ready is null && oldRecord.Loading is null)
+        if (oldRecord.Ready is null && oldRecord.Loading is null)
         {
             _directory.Remove(oldRecord.Id);
         }

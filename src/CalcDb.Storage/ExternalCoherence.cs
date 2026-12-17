@@ -227,6 +227,18 @@ public sealed class NativeGrant
         }
         return ExactOffset < otherEnd && offset < selfEnd;
     }
+
+    /// <summary>Whether this grant covers the entire byte interval <c>[offset, offset + length)</c> in <paramref name="ns"/> (BUG-CRB-102).</summary>
+    public bool Covers(NativeResourceNamespace ns, ulong offset, ulong length)
+    {
+        if (ns != ResourceNamespace
+            || !NativeRangeAddress.TryComputeEnd(offset, length, out ulong requestEnd)
+            || !NativeRangeAddress.TryComputeEnd(ExactOffset, ExactLength, out ulong selfEnd))
+        {
+            return false;
+        }
+        return ExactOffset <= offset && requestEnd <= selfEnd;
+    }
 }
 
 /// <summary>Outcome of submitting one <see cref="NativeRangeRequest"/> through <see cref="INativeRangeAdapter"/>.</summary>
@@ -329,7 +341,7 @@ public sealed class PortableNativeRangeAdapter : INativeRangeAdapter
                 if (canonicalAliasGroup is not null
                     && string.Equals(existing.CanonicalAliasGroup, canonicalAliasGroup, StringComparison.Ordinal)
                     && existing.TargetHandleOwner == request.TargetHandleOwner
-                    && existing.ResourceNamespace == request.ResourceNamespace)
+                    && existing.Covers(request.ResourceNamespace, request.Offset, request.Length))
                 {
                     bool sameOwner = existing.HasBorrower(request.LogicalOwnerId);
                     bool compatibleMode = existing.ExactNativeMode == NativeLockMode.Shared
@@ -648,10 +660,26 @@ public static class ExternalAddressCodec
         return (page, slot);
     }
 
-    public static (uint Page, byte Slot) Decode(ReadOnlySpan<byte> fourBytes, ExternalAddressEncoding encoding) =>
-        encoding == ExternalAddressEncoding.IndexEntrySuffixPageThenSlot
-            ? DecodeIndexSuffix(fourBytes)
-            : DecodeRowLocator(fourBytes);
+    public static (uint Page, byte Slot) Decode(ReadOnlySpan<byte> fourBytes, ExternalAddressEncoding encoding) => encoding switch
+    {
+        ExternalAddressEncoding.IndexEntrySuffixPageThenSlot => DecodeIndexSuffix(fourBytes),
+        ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage => DecodeRowLocator(fourBytes),
+        ExternalAddressEncoding.LittleEndianPageNumber32 => DecodePageNumber32(fourBytes, bigEndian: false),
+        ExternalAddressEncoding.BigEndianIndexChildPage32 => DecodePageNumber32(fourBytes, bigEndian: true),
+        _ => throw new ArgumentOutOfRangeException(nameof(encoding), encoding, "Unknown ExternalAddressEncoding."),
+    };
+
+    private static (uint Page, byte Slot) DecodePageNumber32(ReadOnlySpan<byte> fourBytes, bool bigEndian)
+    {
+        if (fourBytes.Length != 4)
+        {
+            throw new ArgumentException("32-bit page locator requires exactly 4 bytes.", nameof(fourBytes));
+        }
+        uint page = bigEndian
+            ? BinaryPrimitives.ReadUInt32BigEndian(fourBytes)
+            : BinaryPrimitives.ReadUInt32LittleEndian(fourBytes);
+        return (page, 0);
+    }
 }
 
 /// <summary>A verified reference edge discovered during <see cref="ExternalInputCapture.CaptureNativeInput"/>.</summary>
@@ -894,7 +922,7 @@ public sealed class ExternalReadWindow : IDisposable
     private readonly ulong _sessionIncarnation;
     private readonly string _handleOwner;
     private readonly List<(NativeResourceRecipe Recipe, NativeGrant Grant, bool Borrowed)> _acquired = [];
-    private readonly Dictionary<string, NativeGrant> _grantsByCanonicalGroup = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<NativeGrant>> _grantsByCanonicalGroup = new(StringComparer.Ordinal);
     private readonly List<ulong> _releasedGrantIds = [];
     private readonly List<NativeGrant> _retainedObligations = [];
     private ulong _requestSeq;
@@ -941,12 +969,31 @@ public sealed class ExternalReadWindow : IDisposable
                 $"NotModelled.UnqualifiedRole: recipe {recipe.Role} lacks SupportingCaptureIds or QualifiedEnvironment.");
         }
 
-        string canonicalGroup = _profile.CanonicalizeAlias(recipe.CanonicalAliasGroup);
-        if (_grantsByCanonicalGroup.TryGetValue(canonicalGroup, out NativeGrant? existing)
-            && existing.ReleaseState == NativeGrantReleaseState.Active
-            && (existing.ExactNativeMode == NativeLockMode.Exclusive || recipe.Mode == NativeLockMode.Shared))
+        // BUG-CRB-102: evaluate exact (offset, length) and incorporate LogicalAlias before checking borrowable grants
+        // so an active grant on one page never satisfies an uncovered range on another page.
+        (ulong offset, ulong length) = recipe.OffsetAndLengthRule(target);
+        if (!NativeRangeAddress.TryComputeEnd(offset, length, out _))
         {
-            return (true, ExternalCaptureOutcomeKind.Captured, null);
+            return (false, ExternalCaptureOutcomeKind.FailedBeforeEffect,
+                $"Invalid 64-bit native range offset=0x{offset:X} length=0x{length:X} for role {recipe.Role}.");
+        }
+
+        string canonicalGroup = !string.IsNullOrWhiteSpace(target.LogicalAlias)
+            && _profile.CanonicalAliases.TryGetValue(target.LogicalAlias, out string? mappedAlias)
+            ? mappedAlias
+            : _profile.CanonicalizeAlias(recipe.CanonicalAliasGroup);
+
+        if (_grantsByCanonicalGroup.TryGetValue(canonicalGroup, out List<NativeGrant>? existingGrants))
+        {
+            foreach (NativeGrant existing in existingGrants)
+            {
+                if (existing.ReleaseState == NativeGrantReleaseState.Active
+                    && existing.Covers(recipe.NativeHandleRole, offset, length)
+                    && (existing.ExactNativeMode == NativeLockMode.Exclusive || recipe.Mode == NativeLockMode.Shared))
+                {
+                    return (true, ExternalCaptureOutcomeKind.Captured, null);
+                }
+            }
         }
 
         if (recipe.OrderRank < _highestRank)
@@ -964,7 +1011,6 @@ public sealed class ExternalReadWindow : IDisposable
             }
         }
 
-        (ulong offset, ulong length) = recipe.OffsetAndLengthRule(target);
         var req = new NativeRangeRequest
         {
             RequestId = ++_requestSeq,
@@ -986,7 +1032,14 @@ public sealed class ExternalReadWindow : IDisposable
         }
 
         _acquired.Add((recipe, acquired.Grant, acquired.BorrowedExisting));
-        _grantsByCanonicalGroup[canonicalGroup] = acquired.Grant;
+        if (!_grantsByCanonicalGroup.TryGetValue(canonicalGroup, out List<NativeGrant>? groupGrants))
+        {
+            _grantsByCanonicalGroup[canonicalGroup] = groupGrants = [];
+        }
+        if (!groupGrants.Contains(acquired.Grant))
+        {
+            groupGrants.Add(acquired.Grant);
+        }
         if (recipe.OrderRank > _highestRank)
         {
             _highestRank = recipe.OrderRank;

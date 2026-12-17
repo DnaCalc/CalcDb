@@ -335,7 +335,11 @@ public sealed unsafe class ManagedVariantProjection : IEquatable<ManagedVariantP
         }
         if (vt == VarType.Decimal)
         {
-            projection = FromDecimal(OwnedVariant.ReadDecimal(cell));
+            if (!OwnedVariant.TryReadDecimal(cell, out DecimalValue dec, out refusal))
+            {
+                return false;
+            }
+            projection = FromDecimal(dec);
             return true;
         }
         if (vt == VarType.Bstr)

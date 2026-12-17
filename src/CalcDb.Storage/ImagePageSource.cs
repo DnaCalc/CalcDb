@@ -30,4 +30,10 @@ public sealed class ImagePageSource(ReadOnlyMemory<byte> fileImage, int pageSize
         }
         return new ImagePageSource(image, pageSize);
     }
+
+    public bool TryGetExtentPages(out ulong pageCount)
+    {
+        pageCount = PageCount;
+        return true;
+    }
 }

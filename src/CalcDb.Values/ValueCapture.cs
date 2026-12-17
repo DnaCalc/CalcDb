@@ -116,34 +116,40 @@ public static unsafe class ValueCapture
         }
         nint psa = v->Pointer;
         VarType element = VarTypes.Base(type);
-        if (psa == 0 || VarTypes.IsPlainScalar(element) || element == VarType.Bstr)
+        if (element is VarType.Empty or VarType.Null)
         {
-            return CaptureBranch.NoForeignCode;
+            refusal = new CaptureFailure(CaptureFailureKind.InvalidSource, $"Invalid SAFEARRAY element type {element}.");
+            return null;
         }
-        if (VarTypes.IsObject(element))
-        {
-            return CaptureBranch.ElementwiseCallout;
-        }
-        if (element != VarType.Variant)
+        bool isPlainOrBstr = VarTypes.IsPlainScalar(element) || element == VarType.Bstr;
+        bool isObject = VarTypes.IsObject(element);
+        if (!isPlainOrBstr && !isObject && element != VarType.Variant)
         {
             refusal = new CaptureFailure(CaptureFailureKind.UnsupportedCaptureForm, $"An array of {element} has no safe copy recipe.");
             return null;
         }
-        if (depth >= contract.MaxNesting)
+        if (psa == 0)
         {
-            refusal = new CaptureFailure(CaptureFailureKind.UnsupportedCaptureForm, $"Nested arrays deeper than {contract.MaxNesting}.");
-            return null;
+            return CaptureBranch.NoForeignCode;
         }
-        if (!SafeArrays.TryGetShape(psa, out (int Lower, int Count)[] shape, out int shapeHr, out string? shapeFailure))
+        if (!SafeArrays.TryValidateDescriptor(psa, element, out (int Lower, int Count)[] shape, out _, out int shapeHr, out string? shapeFailure))
         {
-            refusal = shapeHr == OleAut.DISP_E_OVERFLOW || shapeHr == OleAut.E_INVALIDARG
-                ? new CaptureFailure(CaptureFailureKind.InvalidSource, shapeFailure ?? "Array size overflows.")
+            refusal = shapeHr is OleAut.DISP_E_OVERFLOW or OleAut.E_INVALIDARG or OleAut.DISP_E_BADVARTYPE
+                ? new CaptureFailure(CaptureFailureKind.InvalidSource, shapeFailure ?? "Invalid SAFEARRAY descriptor.")
                 : new CaptureFailure(CaptureFailureKind.PlatformFailure, shapeFailure ?? "SafeArray metadata query failed during inspection.") { HResult = shapeHr };
             return null;
         }
-        if (shape.Length == 0)
+        if (isPlainOrBstr)
         {
-            refusal = new CaptureFailure(CaptureFailureKind.InvalidSource, "SAFEARRAY has zero dimensions.");
+            return CaptureBranch.NoForeignCode;
+        }
+        if (isObject)
+        {
+            return CaptureBranch.ElementwiseCallout;
+        }
+        if (depth >= contract.MaxNesting)
+        {
+            refusal = new CaptureFailure(CaptureFailureKind.UnsupportedCaptureForm, $"Nested arrays deeper than {contract.MaxNesting}.");
             return null;
         }
         long count;
@@ -246,19 +252,14 @@ public static unsafe class ValueCapture
                 return null;
             }
             VarType element = VarTypes.Base(type);
-            if (!SafeArrays.TryGetShape(psa, out (int Lower, int Count)[] shape, out int shapeHr, out string? shapeFailure))
+            if (!SafeArrays.TryValidateDescriptor(psa, element, out (int Lower, int Count)[] shape, out uint elementSize, out int shapeHr, out string? shapeFailure))
             {
-                return shapeHr == OleAut.DISP_E_OVERFLOW || shapeHr == OleAut.E_INVALIDARG
-                    ? new CaptureFailure(CaptureFailureKind.InvalidSource, shapeFailure ?? "Array size overflows.")
+                return shapeHr is OleAut.DISP_E_OVERFLOW or OleAut.E_INVALIDARG or OleAut.DISP_E_BADVARTYPE
+                    ? new CaptureFailure(CaptureFailureKind.InvalidSource, shapeFailure ?? "Invalid SAFEARRAY descriptor.")
                     : new CaptureFailure(CaptureFailureKind.PlatformFailure, shapeFailure ?? "SafeArray metadata query failed.") { HResult = shapeHr };
-            }
-            if (shape.Length == 0)
-            {
-                return new CaptureFailure(CaptureFailureKind.InvalidSource, "SAFEARRAY has zero dimensions.");
             }
             long count;
             long bytes;
-            uint elementSize = OleAut.SafeArrayGetElemsize(psa);
             try
             {
                 count = SafeArrays.ElementCount(shape);
@@ -293,6 +294,13 @@ public static unsafe class ValueCapture
             CaptureFailure? failure = null;
             try
             {
+                uint copyElementSize = OleAut.SafeArrayGetElemsize(copy);
+                if (copyElementSize != elementSize)
+                {
+                    return new CaptureFailure(
+                        CaptureFailureKind.InvalidSource,
+                        $"Source SAFEARRAY element size {elementSize} does not match destination element size {copyElementSize} for {element}.");
+                }
                 int hrFrom = OleAut.SafeArrayAccessData(psa, &from);
                 if (hrFrom != OleAut.S_OK)
                 {
@@ -313,7 +321,16 @@ public static unsafe class ValueCapture
                     }
                     if (VarTypes.IsPlainScalar(element))
                     {
-                        Buffer.MemoryCopy(from, to, count * elementSize, count * elementSize);
+                        long copyBytes;
+                        try
+                        {
+                            copyBytes = checked(count * copyElementSize);
+                        }
+                        catch (OverflowException)
+                        {
+                            return new CaptureFailure(CaptureFailureKind.InvalidSource, "Array size overflows.");
+                        }
+                        Buffer.MemoryCopy(from, to, copyBytes, copyBytes);
                     }
                     else if (element == VarType.Bstr)
                     {
@@ -413,17 +430,12 @@ public static unsafe class ValueCapture
             CaptureFailure? failure = null;
             try
             {
-                if (!SafeArrays.TryGetShape(psa, out (int Lower, int Count)[] shape, out int shapeHr, out string? shapeFailure))
+                if (!SafeArrays.TryValidateDescriptor(psa, element, out (int Lower, int Count)[] shape, out uint elementSize, out int shapeHr, out string? shapeFailure))
                 {
-                    return failure = shapeHr == OleAut.DISP_E_OVERFLOW || shapeHr == OleAut.E_INVALIDARG
-                        ? new CaptureFailure(CaptureFailureKind.InvalidSource, shapeFailure ?? "Array size overflows.")
+                    return failure = shapeHr is OleAut.DISP_E_OVERFLOW or OleAut.E_INVALIDARG or OleAut.DISP_E_BADVARTYPE
+                        ? new CaptureFailure(CaptureFailureKind.InvalidSource, shapeFailure ?? "Invalid SAFEARRAY descriptor.")
                         : new CaptureFailure(CaptureFailureKind.PlatformFailure, shapeFailure ?? "SafeArray metadata query failed.") { HResult = shapeHr };
                 }
-                if (shape.Length == 0)
-                {
-                    return failure = new CaptureFailure(CaptureFailureKind.InvalidSource, "SAFEARRAY has zero dimensions.");
-                }
-                uint elementSize = OleAut.SafeArrayGetElemsize(psa);
                 long count;
                 long bytes;
                 try
@@ -451,6 +463,13 @@ public static unsafe class ValueCapture
                 {
                     return failure = new CaptureFailure(CaptureFailureKind.AllocationFailed, "SafeArrayCreate failed.") { HResult = ex.HResult };
                 }
+                uint copyElementSize = OleAut.SafeArrayGetElemsize(copy);
+                if (copyElementSize != elementSize)
+                {
+                    return failure = new CaptureFailure(
+                        CaptureFailureKind.InvalidSource,
+                        $"Source SAFEARRAY element size {elementSize} does not match destination element size {copyElementSize} for {element}.");
+                }
                 int hrTo = OleAut.SafeArrayAccessData(copy, &to);
                 if (hrTo != OleAut.S_OK)
                 {
@@ -463,7 +482,7 @@ public static unsafe class ValueCapture
                 }
                 for (long i = 0; i < count; i++)
                 {
-                    if (!SameStructure(psa, shape, elementSize))
+                    if (!SameStructure(psa, shape, elementSize, element))
                     {
                         return failure = new CaptureFailure(CaptureFailureKind.StructureChanged, $"The source array's structure changed before element {i}.");
                     }
@@ -529,9 +548,11 @@ public static unsafe class ValueCapture
             }
         }
 
-        private static bool SameStructure(nint psa, (int Lower, int Count)[] shape, uint elementSize)
+        private static bool SameStructure(nint psa, (int Lower, int Count)[] shape, uint elementSize, VarType element)
         {
-            if (OleAut.SafeArrayGetDim(psa) != shape.Length || OleAut.SafeArrayGetElemsize(psa) != elementSize)
+            if (OleAut.SafeArrayGetDim(psa) != shape.Length
+                || OleAut.SafeArrayGetElemsize(psa) != elementSize
+                || !SafeArrays.TryValidateVartype(psa, element, out _, out _))
             {
                 return false;
             }

@@ -38,6 +38,10 @@ public static unsafe class SafeArrays
             throw new ArgumentException("SAFEARRAY pointer is null.", nameof(psa));
         }
         uint dims = OleAut.SafeArrayGetDim(psa);
+        if (dims == 0)
+        {
+            throw new ArgumentException("SAFEARRAY has zero dimensions.", nameof(psa));
+        }
         var shape = new (int, int)[dims];
         for (uint d = 1; d <= dims; d++)
         {
@@ -53,8 +57,8 @@ public static unsafe class SafeArrays
     }
 
     /// <summary>
-    /// Query the array's shape through the API without throwing on null pointers, Automation errors, or
-    /// overflowing/wrapped bounds (cElements &gt; Int32.MaxValue).
+    /// Query the array's shape through the API without throwing on null pointers, zero dimensions, Automation errors,
+    /// or overflowing/wrapped bounds (cElements &gt; Int32.MaxValue).
     /// </summary>
     public static bool TryGetShape(nint psa, out (int Lower, int Count)[] shape, out int hresult, out string? failure)
     {
@@ -68,6 +72,12 @@ public static unsafe class SafeArrays
             return false;
         }
         uint dims = OleAut.SafeArrayGetDim(psa);
+        if (dims == 0)
+        {
+            hresult = OleAut.E_INVALIDARG;
+            failure = "SAFEARRAY has zero dimensions.";
+            return false;
+        }
         var result = new (int, int)[dims];
         for (uint d = 1; d <= dims; d++)
         {
@@ -174,5 +184,120 @@ public static unsafe class SafeArrays
         {
             throw new AutomationServiceException("SAFEARRAY service", hr);
         }
+    }
+
+    /// <summary>
+    /// Expected element byte stride on Windows x64 for a supported SAFEARRAY element <see cref="VarType"/>, or 0
+    /// when the element type is invalid or unsupported for SAFEARRAY storage (BUG-CRB-103).
+    /// </summary>
+    public static uint ExpectedElementSize(VarType elementType)
+    {
+        if ((elementType & ~VarType.TypeMask) != 0)
+        {
+            return 0;
+        }
+        return elementType switch
+        {
+            VarType.I1 or VarType.UI1 => 1u,
+            VarType.I2 or VarType.UI2 or VarType.Bool => 2u,
+            VarType.I4 or VarType.UI4 or VarType.R4 or VarType.Error or VarType.Int or VarType.UInt => 4u,
+            VarType.I8 or VarType.UI8 or VarType.R8 or VarType.Currency or VarType.Date => 8u,
+            VarType.Bstr or VarType.Dispatch or VarType.Unknown => (uint)TargetDeclarations.WindowsX64.PointerSize,
+            VarType.Decimal => (uint)TargetDeclarations.WindowsX64.Decimal.Size,
+            VarType.Variant => (uint)TargetDeclarations.WindowsX64.Variant.ArrayStride,
+            _ => 0u,
+        };
+    }
+
+    /// <summary>
+    /// Validate a SAFEARRAY descriptor's dimension count (<c>cDims &gt;= 1</c>), element stride
+    /// (<c>SafeArrayGetElemsize</c>), declared <c>VARTYPE</c> (<c>SafeArrayGetVartype</c> when present or when
+    /// <c>FADF_HAVEVARTYPE</c>/<c>FADF_HAVEIID</c>/typed feature flags are set), and bounds before reading or copying
+    /// elements (BUG-CRB-103).
+    /// </summary>
+    internal static bool TryValidateDescriptor(
+        nint psa,
+        VarType expectedElement,
+        out (int Lower, int Count)[] shape,
+        out uint elementSize,
+        out int hresult,
+        out string? failure)
+    {
+        shape = [];
+        elementSize = 0;
+        hresult = OleAut.S_OK;
+        failure = null;
+
+        if (psa == 0)
+        {
+            hresult = OleAut.E_INVALIDARG;
+            failure = "SAFEARRAY pointer is null.";
+            return false;
+        }
+        uint expectedSize = ExpectedElementSize(expectedElement);
+        if (expectedSize == 0)
+        {
+            hresult = OleAut.DISP_E_BADVARTYPE;
+            failure = $"SAFEARRAY element type {expectedElement} has no supported element size.";
+            return false;
+        }
+        if (OleAut.SafeArrayGetDim(psa) == 0)
+        {
+            hresult = OleAut.E_INVALIDARG;
+            failure = "SAFEARRAY has zero dimensions.";
+            return false;
+        }
+        uint actualSize = OleAut.SafeArrayGetElemsize(psa);
+        if (actualSize != expectedSize)
+        {
+            hresult = OleAut.E_INVALIDARG;
+            failure = $"SAFEARRAY element size {actualSize} does not match expected stride {expectedSize} for {expectedElement}.";
+            return false;
+        }
+        if (!TryValidateVartype(psa, expectedElement, out hresult, out failure))
+        {
+            return false;
+        }
+        if (!TryGetShape(psa, out shape, out hresult, out failure))
+        {
+            return false;
+        }
+        elementSize = actualSize;
+        return true;
+    }
+
+    internal static bool TryValidateVartype(nint psa, VarType expectedElement, out int hresult, out string? failure)
+    {
+        const ushort fadfHaveIid = 0x0040;
+        const ushort fadfHaveVartype = 0x0080;
+        const ushort fadfBstr = 0x0100;
+        const ushort fadfUnknown = 0x0200;
+        const ushort fadfDispatch = 0x0400;
+        const ushort fadfVariant = 0x0800;
+        const ushort fadfTypedMask = fadfHaveIid | fadfHaveVartype | fadfBstr | fadfUnknown | fadfDispatch | fadfVariant;
+
+        ushort features = *(ushort*)((byte*)psa + TargetDeclarations.WindowsX64.SafeArray.FeaturesOffset);
+        int vtHr = OleAut.SafeArrayGetVartype(psa, out ushort rawVt);
+        if (vtHr == OleAut.S_OK)
+        {
+            if ((VarType)rawVt != expectedElement)
+            {
+                hresult = OleAut.E_INVALIDARG;
+                failure = $"SAFEARRAY VARTYPE {(VarType)rawVt} does not match VARIANT element type {expectedElement}.";
+                return false;
+            }
+            hresult = OleAut.S_OK;
+            failure = null;
+            return true;
+        }
+        if ((features & fadfTypedMask) != 0)
+        {
+            hresult = OleAut.E_INVALIDARG;
+            failure = $"SAFEARRAY has typed feature flags 0x{features:X4} but SafeArrayGetVartype failed with {OleAut.Hr(vtHr)}.";
+            return false;
+        }
+        hresult = OleAut.S_OK;
+        failure = null;
+        return true;
     }
 }

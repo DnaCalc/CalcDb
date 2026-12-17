@@ -40,7 +40,12 @@ public sealed class WindowsTextCollation : TextCollation
     /// <summary>The cached Windows Text collation for <paramref name="lcid"/>.</summary>
     public static WindowsTextCollation For(uint lcid) => Cache.GetOrAdd(lcid, static id => new WindowsTextCollation(id));
 
-    public override unsafe int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right)
+    public override int Compare(ReadOnlySpan<char> left, ReadOnlySpan<char> right) =>
+        TryCompare(left, right, out int order)
+            ? order
+            : throw new InvalidOperationException($"CompareStringW failed for LCID {Lcid}.");
+
+    public override unsafe bool TryCompare(ReadOnlySpan<char> left, ReadOnlySpan<char> right, out int order)
     {
         char empty = '\0';
         while (true)
@@ -70,25 +75,30 @@ public sealed class WindowsTextCollation : TextCollation
                 }
                 if (raw == 0)
                 {
-                    throw new InvalidOperationException($"CompareStringW failed for LCID {Lcid}.");
+                    order = 0;
+                    return false;
                 }
                 cmp = raw - 2; // CSTR_LESS_THAN=1, CSTR_EQUAL=2, CSTR_GREATER_THAN=3
             }
             if (cmp != 0)
             {
-                return cmp < 0 ? -1 : 1;
+                order = cmp < 0 ? -1 : 1;
+                return true;
             }
             if (nl < 0 && nr < 0)
             {
-                return 0;
+                order = 0;
+                return true;
             }
             if (nl < 0)
             {
-                return -1;
+                order = -1;
+                return true;
             }
             if (nr < 0)
             {
-                return 1;
+                order = 1;
+                return true;
             }
             left = left[(nl + 1)..];
             right = right[(nr + 1)..];

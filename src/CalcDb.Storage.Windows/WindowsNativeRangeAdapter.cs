@@ -15,7 +15,7 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
     private readonly Lock _latch = new();
     private readonly object _inFlightReleaseGate = new();
     private readonly Dictionary<(string TargetHandleOwner, NativeResourceNamespace Namespace), HandleRegistration> _handles = [];
-    private readonly Dictionary<(string TargetHandleOwner, NativeResourceNamespace Namespace, string CanonicalAliasGroup), InFlightAliasAcquire> _inFlightAliasAcquires = [];
+    private readonly Dictionary<(string TargetHandleOwner, NativeResourceNamespace Namespace, string CanonicalAliasGroup), List<InFlightAliasAcquire>> _inFlightAliasAcquires = [];
     private readonly List<GrantEntry> _active = [];
     private readonly Dictionary<NativeGrant, GrantEntry> _entriesByGrant = new(ReferenceEqualityComparer.Instance);
     private ulong _nextGrantId;
@@ -184,7 +184,7 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        if (!NativeRangeAddress.TryComputeEnd(request.Offset, request.Length, out _))
+        if (!NativeRangeAddress.TryComputeEnd(request.Offset, request.Length, out ulong requestEnd))
         {
             request.Outcome = NativeRangeOutcome.Failed;
             request.FailureDetail = $"Invalid 64-bit native range offset=0x{request.Offset:X} length=0x{request.Length:X}.";
@@ -239,19 +239,32 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
                         return aliasResult;
                     }
 
-                    if (_inFlightAliasAcquires.TryGetValue(aliasKey, out InFlightAliasAcquire? inFlight))
+                    if (_inFlightAliasAcquires.TryGetValue(aliasKey, out List<InFlightAliasAcquire>? inFlightList))
                     {
-                        // Do not block a WaitIntent.Immediate caller indefinitely behind a blocking Wait caller;
-                        // if it bypasses and races to a second kernel grant, post-lock revalidation unlocks the duplicate.
-                        if (!inFlight.IsBlockingWait || request.WaitIntent == NativeWaitIntent.Wait)
+                        foreach (InFlightAliasAcquire inFlight in inFlightList)
                         {
-                            waitForAlias = inFlight.Done;
+                            // Wait only on an in-flight acquisition whose range actually covers [Offset, requestEnd);
+                            // do not block an Immediate caller behind a blocking Wait caller.
+                            if (inFlight.Covers(request.Offset, requestEnd)
+                                && (!inFlight.IsBlockingWait || request.WaitIntent == NativeWaitIntent.Wait))
+                            {
+                                waitForAlias = inFlight.Done;
+                                break;
+                            }
                         }
                     }
-                    else
+                    if (waitForAlias is null)
                     {
-                        ownedAliasGate = new InFlightAliasAcquire(new ManualResetEventSlim(false), request.WaitIntent == NativeWaitIntent.Wait);
-                        _inFlightAliasAcquires[aliasKey] = ownedAliasGate;
+                        ownedAliasGate = new InFlightAliasAcquire(
+                            new ManualResetEventSlim(false),
+                            request.WaitIntent == NativeWaitIntent.Wait,
+                            request.Offset,
+                            requestEnd);
+                        if (inFlightList is null)
+                        {
+                            _inFlightAliasAcquires[aliasKey] = inFlightList = [];
+                        }
+                        inFlightList.Add(ownedAliasGate);
                     }
                 }
 
@@ -454,10 +467,13 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
             {
                 lock (_latch)
                 {
-                    if (_inFlightAliasAcquires.TryGetValue(aliasKey, out InFlightAliasAcquire? current)
-                        && ReferenceEquals(current, ownedAliasGate))
+                    if (_inFlightAliasAcquires.TryGetValue(aliasKey, out List<InFlightAliasAcquire>? currentList))
                     {
-                        _inFlightAliasAcquires.Remove(aliasKey);
+                        currentList.Remove(ownedAliasGate);
+                        if (currentList.Count == 0)
+                        {
+                            _inFlightAliasAcquires.Remove(aliasKey);
+                        }
                     }
                 }
                 ownedAliasGate.Done.Set();
@@ -665,7 +681,10 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
 
     private sealed record HandleRegistration(WindowsFile File, LockFile? LockFile, bool DisposeWithAdapter);
 
-    private sealed record InFlightAliasAcquire(ManualResetEventSlim Done, bool IsBlockingWait);
+    private sealed record InFlightAliasAcquire(ManualResetEventSlim Done, bool IsBlockingWait, ulong Offset, ulong End)
+    {
+        public bool Covers(ulong offset, ulong end) => Offset <= offset && end <= End;
+    }
 
     private sealed class GrantEntry(NativeGrant grant, WindowsFile file, LockReceipt receipt)
     {
@@ -689,7 +708,7 @@ public sealed class WindowsNativeRangeAdapter : INativeRangeAdapter, IDisposable
             }
             if (string.Equals(existing.CanonicalAliasGroup, canonicalAliasGroup, StringComparison.Ordinal)
                 && string.Equals(existing.TargetHandleOwner, request.TargetHandleOwner, StringComparison.Ordinal)
-                && existing.ResourceNamespace == request.ResourceNamespace)
+                && existing.Covers(request.ResourceNamespace, request.Offset, request.Length))
             {
                 bool sameOwner = existing.HasBorrower(request.LogicalOwnerId);
                 bool compatibleMode = existing.ExactNativeMode == NativeLockMode.Shared

@@ -48,9 +48,9 @@ public static unsafe class ByRefVariants
     }
 
     /// <summary>
-    /// Returns <c>true</c> when two <c>VT_BYREF</c> cells alias the same target slot, including when one is
-    /// <c>VT_BYREF | VT_VARIANT</c> pointing to a 24-byte <see cref="NativeVariant"/> and the other points into that
-    /// cell's payload region.
+    /// Returns <c>true</c> when two <c>VT_BYREF</c> cells reference overlapping memory intervals
+    /// <c>[a, a + widthA) ∩ [b, b + widthB) != ∅</c> across all referent types using overflow-safe <c>nuint</c>
+    /// arithmetic (BUG-CRB-103).
     /// </summary>
     public static bool AreAliased(NativeVariant* first, NativeVariant* second)
     {
@@ -64,19 +64,15 @@ public static unsafe class ByRefVariants
         {
             return false;
         }
-        if (a == b)
+        nuint ua = (nuint)a;
+        nuint ub = (nuint)b;
+        if (ua == ub)
         {
             return true;
         }
-        if (first->Type == (VarType.ByRef | VarType.Variant) && (nuint)(b - a) < (nuint)sizeof(NativeVariant))
-        {
-            return true;
-        }
-        if (second->Type == (VarType.ByRef | VarType.Variant) && (nuint)(a - b) < (nuint)sizeof(NativeVariant))
-        {
-            return true;
-        }
-        return false;
+        nuint widthA = ReferentWidth(first->Type);
+        nuint widthB = ReferentWidth(second->Type);
+        return ua < ub ? (ub - ua) < widthA : (ua - ub) < widthB;
     }
 
     /// <summary>
@@ -521,4 +517,29 @@ public static unsafe class ByRefVariants
         VarType.Empty or VarType.Null => 0,
         _ => -1,
     };
+
+    /// <summary>Byte width of the lvalue addressed by a <c>VT_BYREF | T</c> tag on Windows x64.</summary>
+    internal static nuint ReferentWidth(VarType byRefType)
+    {
+        VarType referentType = byRefType & ~VarType.ByRef;
+        if (VarTypes.IsArray(referentType))
+        {
+            return (nuint)sizeof(nint);
+        }
+        VarType baseType = VarTypes.Base(referentType);
+        if (baseType == VarType.Variant)
+        {
+            return (nuint)sizeof(NativeVariant);
+        }
+        if (baseType == VarType.Decimal)
+        {
+            return (nuint)TargetDeclarations.WindowsX64.Decimal.Size;
+        }
+        if (baseType is VarType.Bstr or VarType.Dispatch or VarType.Unknown)
+        {
+            return (nuint)sizeof(nint);
+        }
+        int scalar = ScalarWidth(baseType);
+        return scalar > 0 ? (nuint)scalar : 1;
+    }
 }

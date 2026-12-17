@@ -33,10 +33,12 @@ public static class ScalarLiterals
             value.Int64 = i;
             return true;
         }
-        // A value too small for Decimal's scale reads as Decimal 0 in .NET; ACE keeps it a Double (r-expr-1b/op-concat-number-forms
-        // and conv-cstr-forms: 4.94065645841247E-324 & '' is "4.94065645841247E-324").
-        if (decimal.TryParse(spelling, NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent, CultureInfo.InvariantCulture, out decimal d)
-            && (d != 0 || !HasNonZeroDigit(spelling)))
+        // BUG-CRB-103: verify exact non-rounding 96-bit / scale <= 28 decimal representation before accepting VT_I4 or
+        // VT_DECIMAL. .NET decimal.TryParse silently rounds excess fractional digits (collapsing 1.000...001 to Long 1
+        // and rounding >28-digit fractions into VT_DECIMAL instead of falling through to VT_R8); ACE keeps values beyond
+        // Decimal's exact 96-bit/scale-28 domain as VT_R8 (r-expr-1b/op-concat-number-forms and conv-cstr-forms:
+        // 4.94065645841247E-324 & '' is "4.94065645841247E-324").
+        if (TryParseExactDecimal(spelling, out decimal d))
         {
             // r-wire/expr-literal-tags (#422 1E0, #968 -0.0, #1004 0.0), r-expr-1b/num-abs-sgn-int-fix (#44, #563),
             // r-def-expr-sql/expr-literals-numeric-suffix-radix (#177 1E3, #241 .5E1, #1641 1.0, #1833 1E0, #1897 0.0E5):
@@ -77,10 +79,175 @@ public static class ScalarLiterals
         return false;
     }
 
-    private static bool HasNonZeroDigit(ReadOnlySpan<char> spelling)
+    /// <summary>
+    /// Exact, non-rounding parser for unsigned ASCII decimal/exponent literal spellings into 96-bit / scale 0..28
+    /// <see cref="decimal"/>. Returns <see langword="false"/> if the spelling is malformed or if any non-zero digit
+    /// would be rounded or lost beyond 96 bits or scale 28 (BUG-CRB-103).
+    /// </summary>
+    private static bool TryParseExactDecimal(ReadOnlySpan<char> spelling, out decimal result)
     {
-        int exponent = spelling.IndexOfAny('e', 'E');
-        return (exponent < 0 ? spelling : spelling[..exponent]).IndexOfAnyInRange('1', '9') >= 0;
+        result = default;
+        if (spelling.IsEmpty)
+        {
+            return false;
+        }
+
+        int expPos = spelling.IndexOfAny('e', 'E');
+        ReadOnlySpan<char> mantissaSpan = expPos < 0 ? spelling : spelling[..expPos];
+
+        bool sawDot = false;
+        int digitCount = 0;
+        int fracDigits = 0;
+        int firstNonZeroIdx = -1;
+        int lastNonZeroIdx = -1;
+        int firstNonZeroDigitPos = -1;
+        int lastNonZeroDigitPos = -1;
+
+        for (int i = 0; i < mantissaSpan.Length; i++)
+        {
+            char c = mantissaSpan[i];
+            if (c == '.')
+            {
+                if (sawDot)
+                {
+                    return false;
+                }
+                sawDot = true;
+                continue;
+            }
+            if (c is < '0' or > '9')
+            {
+                return false;
+            }
+            int pos = digitCount++;
+            if (sawDot)
+            {
+                fracDigits++;
+            }
+            if (c != '0')
+            {
+                if (firstNonZeroDigitPos < 0)
+                {
+                    firstNonZeroDigitPos = pos;
+                    firstNonZeroIdx = i;
+                }
+                lastNonZeroDigitPos = pos;
+                lastNonZeroIdx = i;
+            }
+        }
+
+        if (digitCount == 0)
+        {
+            return false;
+        }
+
+        long exp = 0;
+        if (expPos >= 0)
+        {
+            int p = expPos + 1;
+            bool expNeg = false;
+            if (p < spelling.Length && spelling[p] is '+' or '-')
+            {
+                expNeg = spelling[p] == '-';
+                p++;
+            }
+            if (p >= spelling.Length)
+            {
+                return false;
+            }
+            const long maxExpClamp = 1_000_000_000L;
+            long expMag = 0;
+            for (; p < spelling.Length; p++)
+            {
+                char c = spelling[p];
+                if (c is < '0' or > '9')
+                {
+                    return false;
+                }
+                if (expMag < maxExpClamp)
+                {
+                    expMag = (expMag * 10L) + (c - '0');
+                    if (expMag > maxExpClamp)
+                    {
+                        expMag = maxExpClamp;
+                    }
+                }
+            }
+            exp = expNeg ? -expMag : expMag;
+        }
+
+        if (firstNonZeroDigitPos < 0)
+        {
+            result = 0m;
+            return true;
+        }
+
+        int sigCount = lastNonZeroDigitPos - firstNonZeroDigitPos + 1;
+        if (sigCount > 29)
+        {
+            return false;
+        }
+
+        UInt128 max96 = ((UInt128)uint.MaxValue << 64) | ulong.MaxValue;
+        UInt128 max96Div10 = max96 / 10u;
+
+        UInt128 mantissa = 0;
+        for (int i = firstNonZeroIdx; i <= lastNonZeroIdx; i++)
+        {
+            char c = mantissaSpan[i];
+            if (c == '.')
+            {
+                continue;
+            }
+            mantissa = (mantissa * 10u) + (uint)(c - '0');
+        }
+        if (mantissa > max96)
+        {
+            return false;
+        }
+
+        int trailingZeros = (digitCount - 1) - lastNonZeroDigitPos;
+        long minScale = (long)fracDigits - trailingZeros - exp;
+        if (minScale > 28)
+        {
+            return false;
+        }
+
+        int finalScale;
+        if (minScale < 0)
+        {
+            long zerosToAppend = -minScale;
+            if (zerosToAppend > 28)
+            {
+                return false;
+            }
+            for (int k = 0; k < (int)zerosToAppend; k++)
+            {
+                if (mantissa > max96Div10)
+                {
+                    return false;
+                }
+                mantissa *= 10u;
+            }
+            finalScale = 0;
+        }
+        else
+        {
+            long writtenScale = (long)fracDigits - exp;
+            int desiredScale = (int)Math.Clamp(writtenScale, minScale, 28L);
+            finalScale = (int)minScale;
+            while (finalScale < desiredScale && mantissa <= max96Div10)
+            {
+                mantissa *= 10u;
+                finalScale++;
+            }
+        }
+
+        uint lo = (uint)mantissa;
+        uint mid = (uint)(mantissa >> 32);
+        uint hi = (uint)(mantissa >> 64);
+        result = new decimal((int)lo, (int)mid, (int)hi, isNegative: false, (byte)finalScale);
+        return true;
     }
 
     /// <summary>The DATE of a <c>#…#</c> literal's inner text through VariantChangeTypeEx under <see cref="LiteralLocale"/>; false when it is not a date.</summary>

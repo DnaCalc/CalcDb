@@ -215,16 +215,11 @@ public sealed unsafe class OwnedVariant : IDisposable
         return ReadDecimal(*_cell);
     }
 
-    /// <summary>Read the <see cref="DecimalValue"/> fields of a <see cref="VarType.Decimal"/> cell.</summary>
-    public static DecimalValue ReadDecimal(in NativeVariant cell)
-    {
-        fixed (NativeVariant* p = &cell)
-        {
-            byte* b = (byte*)p;
-            DecimalLayout d = TargetDeclarations.WindowsX64.Decimal;
-            return new DecimalValue(b[d.ScaleOffset], b[d.SignOffset] == d.NegativeSign, *(uint*)(b + d.High32Offset), *(ulong*)(b + d.Low64Offset));
-        }
-    }
+    /// <summary>Read the <see cref="DecimalValue"/> fields of a <see cref="VarType.Decimal"/> (or 16-byte <c>DECIMAL</c> overlay) cell.</summary>
+    public static DecimalValue ReadDecimal(in NativeVariant cell) =>
+        TryReadDecimal(in cell, out DecimalValue value, out string? failure)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(cell), failure);
 
     private void Require(VarType type)
     {
@@ -495,6 +490,37 @@ public sealed unsafe class OwnedVariant : IDisposable
         finally
         {
             Volatile.Write(ref _settling, 0);
+        }
+    }
+
+    /// <summary>
+    /// Read and validate the <see cref="DecimalValue"/> fields of a <see cref="VarType.Decimal"/> (or 16-byte
+    /// <c>DECIMAL</c> overlay) cell, verifying <c>Scale &lt;= 28</c> and canonical sign byte (<c>0x00</c> or
+    /// <c>0x80</c>) (BUG-CRB-103).
+    /// </summary>
+    public static bool TryReadDecimal(in NativeVariant cell, out DecimalValue value, out string? failure)
+    {
+        fixed (NativeVariant* p = &cell)
+        {
+            byte* b = (byte*)p;
+            DecimalLayout d = TargetDeclarations.WindowsX64.Decimal;
+            byte scale = b[d.ScaleOffset];
+            byte sign = b[d.SignOffset];
+            if (scale > d.MaxScale)
+            {
+                value = default;
+                failure = $"VT_DECIMAL scale {scale} exceeds maximum {d.MaxScale}.";
+                return false;
+            }
+            if (sign != 0 && sign != d.NegativeSign)
+            {
+                value = default;
+                failure = $"VT_DECIMAL sign byte 0x{sign:X2} is non-canonical (expected 0x00 or 0x{d.NegativeSign:X2}).";
+                return false;
+            }
+            value = new DecimalValue(scale, sign == d.NegativeSign, *(uint*)(b + d.High32Offset), *(ulong*)(b + d.Low64Offset));
+            failure = null;
+            return true;
         }
     }
 }

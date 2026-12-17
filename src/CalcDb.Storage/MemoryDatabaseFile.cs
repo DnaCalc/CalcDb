@@ -128,4 +128,10 @@ public sealed class MemoryDatabaseFile(byte[] image, int pageSize, ulong incarna
         BackendReportedCount = (ulong)proven,
         ProvenPrefixBytes = (ulong)proven,
     };
+
+    public bool TryGetExtentPages(out ulong pageCount)
+    {
+        pageCount = PageCount;
+        return true;
+    }
 }

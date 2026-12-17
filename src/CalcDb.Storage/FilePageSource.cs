@@ -32,4 +32,18 @@ public sealed class FilePageSource(IPositionedFile file, uint pageSize, ulong ma
             ? new PageLoad(true, null, read)
             : new PageLoad(false, $"Page {image.Page.PageNumber}: {read.Outcome} after {read.BytesReceived} bytes.", read);
     }
+
+    public bool TryGetExtentPages(out ulong pageCount)
+    {
+        try
+        {
+            pageCount = file.GetExtent() / pageSize;
+            return true;
+        }
+        catch (IOException)
+        {
+            pageCount = 0;
+            return false;
+        }
+    }
 }

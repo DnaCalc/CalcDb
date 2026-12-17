@@ -42,7 +42,7 @@ public sealed class ExternalCoherentReadTests
                     NativeHandleRole = NativeResourceNamespace.LockFile,
                     OrderRank = 1,
                     OffsetAndLengthRuleDescription = "Capture-backed read topology coordination gate",
-                    OffsetAndLengthRule = t => (0x200000UL + (t.PageNumber * 4UL), 1UL),
+                    OffsetAndLengthRule = _ => (0x200000UL, 1UL),
                     Mode = NativeLockMode.Shared,
                     SupportingCaptureIds = ["r-q70-rlock3", "r-lock-3-4-txn/read-role-edit-existing-readers"],
                     QualifiedEnvironment = "Windows 11 x64 ACE 16.0",

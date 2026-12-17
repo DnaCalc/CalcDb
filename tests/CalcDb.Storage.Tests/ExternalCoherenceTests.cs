@@ -141,7 +141,8 @@ public sealed class ExternalCoherenceTests
         Assert.Equal(NativeGrantReleaseState.Released, adj1.Grant.ReleaseState);
         Assert.Equal(NativeGrantReleaseState.Active, adj2.Grant.ReleaseState);
 
-        // Canonical alias borrowing keeps one native grant while tracking distinct logical borrowers.
+        // Canonical alias borrowing keeps one native grant when the existing grant covers the requested range
+        // while tracking distinct logical borrowers (BUG-CRB-102); a disjoint range acquires its own grant.
         NativeRangeAcquireResult alias1 = adapter.Acquire(new NativeRangeRequest
         {
             RequestId = 4,
@@ -150,12 +151,23 @@ public sealed class ExternalCoherenceTests
             FileSessionIncarnation = 1,
             ResourceNamespace = NativeResourceNamespace.LockFile,
             Offset = 0x100000010UL,
-            Length = 4UL,
+            Length = 8UL,
             SharedOrExclusive = NativeLockMode.Shared,
         }, canonicalAliasGroup: "read-gate");
         NativeRangeAcquireResult alias2 = adapter.Acquire(new NativeRangeRequest
         {
             RequestId = 5,
+            Generation = 1,
+            LogicalOwnerId = ownerB,
+            FileSessionIncarnation = 1,
+            ResourceNamespace = NativeResourceNamespace.LockFile,
+            Offset = 0x100000012UL,
+            Length = 4UL,
+            SharedOrExclusive = NativeLockMode.Shared,
+        }, canonicalAliasGroup: "read-gate");
+        NativeRangeAcquireResult aliasDisjoint = adapter.Acquire(new NativeRangeRequest
+        {
+            RequestId = 10,
             Generation = 1,
             LogicalOwnerId = ownerB,
             FileSessionIncarnation = 1,
@@ -170,6 +182,10 @@ public sealed class ExternalCoherenceTests
         Assert.True(alias2.BorrowedExisting);
         Assert.Same(alias1.Grant, alias2.Grant);
         Assert.Equal(2, alias1.Grant!.LogicalBorrowers.Count);
+        Assert.True(aliasDisjoint.Granted);
+        Assert.False(aliasDisjoint.BorrowedExisting);
+        Assert.NotSame(alias1.Grant, aliasDisjoint.Grant);
+        Assert.True(adapter.Release(aliasDisjoint.Grant!, ownerB).Succeeded);
 
         // First borrower release decrements borrowers without dropping the native grant; second release unlocks.
         Assert.True(adapter.Release(alias1.Grant, ownerA).Succeeded);
@@ -200,7 +216,8 @@ public sealed class ExternalCoherenceTests
         Assert.False(cancelled.Granted);
         Assert.Equal(NativeRangeOutcome.Aborted, cancelled.Outcome);
 
-        // Canonical alias MUST NOT allow a second distinct locker to borrow an Exclusive grant.
+        // Canonical alias MUST NOT allow a second distinct locker to borrow a covered Exclusive grant;
+        // the same owner borrows a covered sub-range without duplicating the grant (BUG-CRB-102).
         adapter.FailReleaseWhen = null;
         NativeRangeAcquireResult exclA = adapter.Acquire(new NativeRangeRequest
         {
@@ -210,7 +227,7 @@ public sealed class ExternalCoherenceTests
             FileSessionIncarnation = 1,
             ResourceNamespace = NativeResourceNamespace.LockFile,
             Offset = 0x200000000UL,
-            Length = 4UL,
+            Length = 8UL,
             SharedOrExclusive = NativeLockMode.Exclusive,
         }, canonicalAliasGroup: "exclusive-gate");
         NativeRangeAcquireResult exclB = adapter.Acquire(new NativeRangeRequest
@@ -220,7 +237,7 @@ public sealed class ExternalCoherenceTests
             LogicalOwnerId = ownerB,
             FileSessionIncarnation = 1,
             ResourceNamespace = NativeResourceNamespace.LockFile,
-            Offset = 0x200000004UL,
+            Offset = 0x200000002UL,
             Length = 4UL,
             SharedOrExclusive = NativeLockMode.Exclusive,
         }, canonicalAliasGroup: "exclusive-gate");
@@ -231,13 +248,14 @@ public sealed class ExternalCoherenceTests
             LogicalOwnerId = ownerA,
             FileSessionIncarnation = 1,
             ResourceNamespace = NativeResourceNamespace.LockFile,
-            Offset = 0x200000008UL,
+            Offset = 0x200000004UL,
             Length = 4UL,
             SharedOrExclusive = NativeLockMode.Exclusive,
         }, canonicalAliasGroup: "exclusive-gate");
         Assert.True(exclA.Granted);
         Assert.False(exclB.Granted);
         Assert.True(exclSelf.Granted && exclSelf.BorrowedExisting);
+        Assert.Same(exclA.Grant, exclSelf.Grant);
     }
 
     [Fact]
