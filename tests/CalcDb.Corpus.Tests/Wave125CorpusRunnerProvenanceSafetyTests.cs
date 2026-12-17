@@ -285,6 +285,23 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
         Assert.Equal(ComparisonStatus.AcceptedDifference, verdict.Status);
         Assert.Empty(verdict.Differences);
         Assert.True(verdict.Notes.Count >= 5);
+
+        // 2. Nested Enumerate: outer DAO collection explicitly releases early, inner ADO collection has implicit release at 7[0].0[0].release.
+        //    Outer must NOT steal inner's binding ("innerItem"), so innerItem remains ADO while outerItem remains DAO!
+        Capture BuildNested(bool cand)
+        {
+            string hr = cand ? "0x80004002" : EvidenceSlim.SOk;
+            return MakeCapture(cand ? "cn.a1" : "on.a1", cand, cand ? [@"C:\native\CalcDb.dll"] : [@"C:\ace\ACEDAO.DLL", @"C:\ace\MSADO15.DLL"],
+                new CreateEvent { Seq = 1, ProgramPath = "1", ProgId = "DAO.DBEngine.120", ClsidFromProgIdHresult = EvidenceSlim.SOk, CoCreateInstanceHresult = EvidenceSlim.SOk, Bind = "daoCol", Registration = new RegistrationView("test") },
+                new CreateEvent { Seq = 2, ProgramPath = "2", ProgId = "ADODB.Connection", ClsidFromProgIdHresult = EvidenceSlim.SOk, CoCreateInstanceHresult = EvidenceSlim.SOk, Bind = "adoCol", Registration = new RegistrationView("test") },
+                new EnumEvent { Seq = 3, ProgramPath = "7[0].next", Target = "daoCol", NewEnumHresult = EvidenceSlim.SOk, Steps = [new EnumStep("Next", EvidenceSlim.SOk) { Fetched = 1, Item = new CapturedValue { Vt = 9, Identity = "u1" } }] },
+                new ReleaseEvent { Seq = 4, ProgramPath = "7[0].0", Target = "outerItem", ReturnedCount = 0, Implicit = false },
+                new EnumEvent { Seq = 5, ProgramPath = "7[0].1[0].next", Target = "adoCol", NewEnumHresult = EvidenceSlim.SOk, Steps = [new EnumStep("Next", EvidenceSlim.SOk) { Fetched = 1, Item = new CapturedValue { Vt = 9, Identity = "u2" } }] },
+                Qi(6, "7[0].1[0].0", "innerItem", hr),
+                new ReleaseEvent { Seq = 7, ProgramPath = "7[0].1[0].release", Target = "innerItem", ReturnedCount = 0, Implicit = true });
+        }
+        ComparisonRecord nestedVerdict = CallTraceComparison.Compare("nested-enum", "on.a1", BuildNested(false), "cn.a1", BuildNested(true), "CalcDb.dll");
+        Assert.Equal(ComparisonStatus.AcceptedDifference, nestedVerdict.Status);
     }
 
     // -------------------------------------------------------------------------
@@ -740,6 +757,7 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
             // Create & ActivationEvent classified by ProgId/Class & HRESULT!
             new("f-act", "f-act/create-adox", nameof(ComparisonStatus.Mismatched), 1, "create", "1 $.coCreateInstanceHresult [create]: expected \"0x00000000\" actual \"0x80040154\""),
             new("f-act", "f-act/act-conn", nameof(ComparisonStatus.Mismatched), 1, "activation", "2 $.steps[1] [ActivationEvent]: expected \"CoCreateInstance 0x00000000\" actual \"CoCreateInstance 0x80004002\""),
+            new("f-act", "f-act/missing-peer", nameof(ComparisonStatus.Mismatched), 1, "participant", "b:capture [participant]: expected capture.b.json actual (missing)"),
         ]);
 
         CompareStops.Report report = CompareStops.Analyze(store, run);
@@ -755,5 +773,6 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
         Assert.Equal("ADOX.Catalog 0x80040154", byCase["f-act/create-adox"].Detail);
         Assert.Equal("(activation:ADODB.Connection:0x80004002)", byCase["f-act/act-conn"].Stop);
         Assert.Equal("ADODB.Connection CoCreateInstance 0x80004002", byCase["f-act/act-conn"].Detail);
+        Assert.Equal(CompareStops.ParticipantStop, byCase["f-act/missing-peer"].Stop);
     }
 }

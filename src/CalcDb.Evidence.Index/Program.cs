@@ -217,23 +217,28 @@ internal static class Program
             {
                 artifacts.Rows.Add([id, a.Role ?? "", a.Kind ?? "", a.Sha256 ?? "", (double)a.Length]);
             }
-            string? primaryParticipant = null;
+            var seenParticipants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (record.Capture is { } primary)
             {
-                primaryParticipant = string.IsNullOrEmpty(primary.Participant) ? "a" : primary.Participant;
+                string primaryParticipant = string.IsNullOrEmpty(primary.Participant) ? "a" : primary.Participant;
+                seenParticipants.Add(primaryParticipant);
                 IndexCaptureEvents(id, primaryParticipant, primary, errors, observations, moduleSets, knownSets);
             }
             if (record.ParticipantCaptures is { Count: > 0 } peers)
             {
                 foreach ((string peerName, IndexedCapture? peerCapture) in peers.OrderBy(kv => kv.Key, StringComparer.Ordinal))
                 {
-                    if (peerCapture is null || string.Equals(peerName, primaryParticipant, StringComparison.Ordinal))
+                    if (peerCapture is null)
                     {
                         continue;
                     }
                     string participant = string.IsNullOrEmpty(peerName)
                         ? (string.IsNullOrEmpty(peerCapture.Participant) ? "peer" : peerCapture.Participant)
                         : peerName;
+                    if (!seenParticipants.Add(participant))
+                    {
+                        continue;
+                    }
                     IndexCaptureEvents(id, participant, peerCapture, errors, observations, moduleSets, knownSets);
                 }
             }

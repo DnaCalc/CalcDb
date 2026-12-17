@@ -118,6 +118,22 @@ public sealed class Wave125EvidencePoolIndexSafetyTests : IDisposable
                 ]
               },
               "participantCaptures": {
+                "A": {
+                  "participant": "A",
+                  "environment": { "toolingRevision": "rev-1", "bookRevision": "book-v1.1" },
+                  "events": [
+                    {
+                      "event": "invoke",
+                      "seq": 1,
+                      "excepInfo": {
+                        "scode": "0x800A0C74",
+                        "source": { "text": "DAO.Recordset" },
+                        "description": { "text": "Duplicate case-variant primary must be skipped." },
+                        "helpContext": 5003188
+                      }
+                    }
+                  ]
+                },
                 "b": {
                   "participant": "b",
                   "environment": { "toolingRevision": "rev-1", "bookRevision": "book-v1.1" },
@@ -425,13 +441,19 @@ public sealed class Wave125EvidencePoolIndexSafetyTests : IDisposable
             },
             Prepare = token => store.PrepareAttempt(token, "rev", "book"),
             RunOwned = _ => throw new InvalidOperationException("fresh-worker must not use tier-2 RunOwned"),
-            Retain = attemptId => Program.RetainAttempt(
-                store,
-                attemptId,
-                "broker fresh-worker test",
-                evidenceDir,
-                artifactsDir,
-                Program.BrokerRetentionPath(evidenceDir, attemptId, EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(attemptId), "capture.json")))),
+            Retain = attemptId =>
+            {
+                string attemptDir = store.AttemptDirectory(attemptId);
+                Capture cap = EvidenceJson.Read<Capture>(Path.Combine(attemptDir, "capture.json"));
+                string? isolation = EvidenceJson.Read<Question>(Path.Combine(attemptDir, "question.json")).Isolation;
+                return Program.RetainAttempt(
+                    store,
+                    attemptId,
+                    "broker fresh-worker test",
+                    evidenceDir,
+                    artifactsDir,
+                    Program.BrokerRetentionPath(evidenceDir, attemptId, cap, isolation));
+            },
         };
 
         using var broker = new OracleBroker(store, new BrokerOptions
@@ -465,8 +487,27 @@ public sealed class Wave125EvidencePoolIndexSafetyTests : IDisposable
         Assert.NotNull(resolved);
         Assert.Equal(ans.AttemptId, resolved!.RecordId);
 
-        // Contrast: a capture with prehistory (Position == 1) routes to or-reuse AND is rejected by OracleRecord!
-        Capture reusedCapture = EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(ans.AttemptId!), "capture.json")) with
+        // Contrast 1: a position-0 capture with isolation null / "pooled" (e.g. --purpose or-reuse) MUST still route to or-reuse AND be rejected by OracleRecord!
+        Capture pos0Capture = EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(ans.AttemptId!), "capture.json"));
+        string? pooledPos0Path = Program.BrokerRetentionPath(evidenceDir, "pooled0.a1", pos0Capture, isolation: null);
+        Assert.NotNull(pooledPos0Path);
+        Assert.Contains(Path.Combine("r-oracle-1", "or-reuse"), pooledPos0Path!, StringComparison.OrdinalIgnoreCase);
+
+        string pooledOnlyEvidence = Path.Combine(_root, "pooled-pos0-evidence");
+        Question qPooled = qFresh with { Isolation = "pooled" };
+        EvidenceRecord pooledPos0Rec = EvidenceJson.Read<EvidenceRecord>(ans.Record) with
+        {
+            QuestionKey = qPooled.Key(),
+            Question = qPooled,
+            Manifest = EvidenceJson.Read<EvidenceRecord>(ans.Record).Manifest with { QuestionKey = qPooled.Key() },
+        };
+        string pooledPos0RecPath = Program.RecordPath(pooledOnlyEvidence, qPooled, "pooled0.a1");
+        Directory.CreateDirectory(Path.GetDirectoryName(pooledPos0RecPath)!);
+        EvidenceJson.WriteAtomic(pooledPos0RecPath, pooledPos0Rec);
+        Assert.Null(Program.OracleRecord(pooledOnlyEvidence, qPooled));
+
+        // Contrast 2: a capture with prehistory (Position == 1) routes to or-reuse AND is rejected by OracleRecord!
+        Capture reusedCapture = pos0Capture with
         {
             Session = new WorkerSession
             {
@@ -477,7 +518,7 @@ public sealed class Wave125EvidencePoolIndexSafetyTests : IDisposable
                 Prehistory = [new PriorQuestion(0, "prev.a1", "qk1-prev", Execution.ReturnedSuccess, new ResetReport(WorkerReset.ReleaseBindings, 0, "0x00000000", 1033, 1033))],
             },
         };
-        string? reusedPath = Program.BrokerRetentionPath(evidenceDir, "reused.a1", reusedCapture);
+        string? reusedPath = Program.BrokerRetentionPath(evidenceDir, "reused.a1", reusedCapture, isolation: "fresh-worker");
         Assert.NotNull(reusedPath);
         Assert.Contains(Path.Combine("r-oracle-1", "or-reuse"), reusedPath!, StringComparison.OrdinalIgnoreCase);
 
@@ -487,6 +528,61 @@ public sealed class Wave125EvidencePoolIndexSafetyTests : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(reusedRecPath)!);
         EvidenceJson.WriteAtomic(reusedRecPath, reusedRec);
         Assert.Null(Program.OracleRecord(reusedOnlyEvidence, qFresh));
+    }
+
+    [Fact]
+    public void OracleBroker_refreshes_slot_Session_ProcessId_and_RestartsInWindow_when_AskOne_replaces_dead_idle_worker()
+    {
+        var store = new JobStore(Path.Combine(_root, "broker-idle-replace-store"));
+        var launched = new List<FakeWorker>();
+        var host = new BrokerHost
+        {
+            Launch = _ =>
+            {
+                lock (launched)
+                {
+                    var w = new FakeWorker(4000 + launched.Count, () => Behaviour.Answer);
+                    launched.Add(w);
+                    return w;
+                }
+            },
+            Prepare = token => store.PrepareAttempt(token, "rev", "book"),
+            RunOwned = _ => throw new InvalidOperationException("pooled test must not hit tier 2"),
+        };
+        using var broker = new OracleBroker(store, new BrokerOptions
+        {
+            Workers = 1,
+            CoolDown = TimeSpan.FromMilliseconds(50),
+            HealthInterval = TimeSpan.FromMinutes(10), // long interval so RunBatch -> AskOne detects the dead idle worker!
+            QualifiedCards = new HashSet<string>(StringComparer.Ordinal) { "test" },
+            Name = "bir",
+        }, host);
+        broker.Start();
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (broker.Status().State != "OK")
+        {
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(10));
+            Thread.Sleep(20);
+        }
+        SlotStatus before = Assert.Single(broker.Status().Slots);
+        Assert.Equal(4000, before.ProcessId);
+
+        // Crash idle worker externally before submitting a pooled request.
+        launched[0].Crash();
+
+        var sink = new CollectSink();
+        Assert.Null(broker.Submit(new ClientSubmitBody("rep", 1, false, [new SubmitItem { Question = BrokerTests.Read("r-after-crash", effects: "none") }]), sink));
+        Assert.True(sink.DoneEvent.Wait(TimeSpan.FromSeconds(10)));
+
+        BrokerAnswer ans = Assert.Single(sink.Answers);
+        Assert.Equal("Complete", ans.Capture);
+        Assert.Equal(4001, ans.ProcessId);
+
+        SlotStatus after = Assert.Single(broker.Status().Slots);
+        Assert.Equal(ans.Worker, after.Worker);
+        Assert.Equal(4001, after.ProcessId);
+        Assert.Equal(1, after.RestartsInWindow);
     }
 
     private sealed class CollectSink : IAnswerSink

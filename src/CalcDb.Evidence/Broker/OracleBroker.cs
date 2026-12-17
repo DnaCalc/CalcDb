@@ -992,6 +992,28 @@ public sealed partial class OracleBroker : IDisposable
             {
                 Fail(work, "not-run", "the question could not be prepared: " + ex.Message, Millis(began));
             }
+            if (slot.Run.HasWorker && slot.Run.Current is { } current && (slot.Session != current.SessionId || slot.ProcessId != current.ProcessId))
+            {
+                lock (_gate)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    while (slot.Starts.Count > 0 && now - slot.Starts.Peek() > _options.RestartWindow)
+                    {
+                        slot.Starts.Dequeue();
+                    }
+                    slot.Starts.Enqueue(now);
+                    string? prior = slot.Session;
+                    slot.Session = current.SessionId;
+                    slot.ProcessId = current.ProcessId;
+                    slot.LastHealth = now;
+                    _log.Wait(new WaitLine(DateTimeOffset.UtcNow, "worker-down", 0)
+                    {
+                        Worker = prior,
+                        Detail = $"idle worker replaced before {work.Item.Token} (now {current.SessionId} pid {current.ProcessId})",
+                    });
+                }
+                _options.Log?.Invoke($"{slot.Name} replaced: {current.SessionId} pid {current.ProcessId}");
+            }
             if (result is not null)
             {
                 if (result.Manifest is { } manifest)

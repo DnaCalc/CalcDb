@@ -43,10 +43,16 @@ internal static partial class Program
             Launch = sessionId => new OwnedWorker.PooledConnection(worker, poolDir, sessionId, dialogs),
             Prepare = token => store.PrepareAttempt(token, tooling, book),
             RunOwned = token => RunAttempt(store, token, options, repo),
-            // A capture with a prehistory is kept apart from the cards' folders, as reuse keeps it (OR-REUSE);
-            // tier-2 captures (Session is null) and fresh-worker captures (Position == 0, Prehistory empty) retain into the card's folder.
-            Retain = attemptId => RetainAttempt(store, attemptId, "broker capture: record", evidenceDir, artifactsDir,
-                BrokerRetentionPath(evidenceDir, attemptId, EvidenceJson.Read<Capture>(Path.Combine(store.AttemptDirectory(attemptId), "capture.json")))),
+            // A capture with a prehistory (or any pooled/or-reuse session) is kept apart from the cards' folders (OR-REUSE);
+            // tier-2 captures (Session is null) and --isolation fresh-worker zero-prehistory captures retain into the card's folder.
+            Retain = attemptId =>
+            {
+                string attemptDir = store.AttemptDirectory(attemptId);
+                Capture cap = EvidenceJson.Read<Capture>(Path.Combine(attemptDir, "capture.json"));
+                string? isolation = EvidenceJson.Read<Question>(Path.Combine(attemptDir, "question.json")).Isolation;
+                return RetainAttempt(store, attemptId, "broker capture: record", evidenceDir, artifactsDir,
+                    BrokerRetentionPath(evidenceDir, attemptId, cap, isolation));
+            },
         };
         using var broker = new OracleBroker(store, brokerOptions, host);
         using var endpoint = new BrokerEndpoint(broker, pipe);
@@ -66,15 +72,18 @@ internal static partial class Program
     }
 
     /// <summary>
-    /// Retention target for a broker capture (BUG-CRB-127): only captures that ran with a non-empty prehistory
-    /// (<c>Position &gt; 0</c> or <c>Prehistory.Count &gt; 0</c>) are routed into <c>evidence/r-oracle-1/or-reuse/</c>;
-    /// tier-2 owned captures (<c>Session is null</c>) and zero-prehistory <c>--isolation fresh-worker</c> captures
-    /// return null so <see cref="RetainAttempt"/> retains them into the card's own folder.
+    /// Retention target for a broker capture (BUG-CRB-127): tier-2 owned captures (<c>Session is null</c>) and
+    /// <c>--isolation fresh-worker</c> zero-prehistory captures (<c>Position == 0</c>, empty <c>Prehistory</c>) return
+    /// null so <see cref="RetainAttempt"/> retains them into the card's own folder; pooled and <c>--purpose or-reuse</c>
+    /// captures (including position 0 of a pooled/reuse run) are routed into <c>evidence/r-oracle-1/or-reuse/</c>.
     /// </summary>
-    internal static string? BrokerRetentionPath(string evidenceDir, string attemptId, Capture capture) =>
-        capture.Session is { } s && (s.Position > 0 || s.Prehistory.Count > 0)
-            ? Path.Combine(evidenceDir, "r-oracle-1", "or-reuse", attemptId + ".json")
-            : null;
+    internal static string? BrokerRetentionPath(string evidenceDir, string attemptId, Capture capture, string? isolation = null) =>
+        capture.Session is null
+        || (string.Equals(isolation, "fresh-worker", StringComparison.Ordinal)
+            && capture.Session.Position == 0
+            && capture.Session.Prehistory.Count == 0)
+            ? null
+            : Path.Combine(evidenceDir, "r-oracle-1", "or-reuse", attemptId + ".json");
 
     /// <summary>Ask the broker to shut down and wait until its pipe is gone (its workers retired).</summary>
     private static int StopBroker(string pipe)

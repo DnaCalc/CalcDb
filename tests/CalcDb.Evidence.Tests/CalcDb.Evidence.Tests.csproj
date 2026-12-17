@@ -18,5 +18,9 @@
     <ProjectReference Include="..\..\src\CalcDb.Evidence\CalcDb.Evidence.csproj" />
     <ProjectReference Include="..\..\src\CalcDb.Oracle.Runner\CalcDb.Oracle.Runner.csproj" />
     <ProjectReference Include="..\..\src\CalcDb.Format\CalcDb.Format.csproj" />
+    <ProjectReference Include="..\..\src\CalcDb.Evidence.Index\CalcDb.Evidence.Index.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" GlobalPropertiesToRemove="TargetFramework;RuntimeIdentifier;PlatformTarget" Condition="'$(OS)' == 'Windows_NT'" />
   </ItemGroup>
+  <Target Name="RestoreEvidenceIndexForBuildOnlyReference" BeforeTargets="ResolveProjectReferences" Condition="'$(OS)' == 'Windows_NT' And '$(DesignTimeBuild)' != 'true' And !Exists('..\..\src\CalcDb.Evidence.Index\obj\project.assets.json')">
+    <MSBuild Projects="..\..\src\CalcDb.Evidence.Index\CalcDb.Evidence.Index.csproj" Targets="Restore" RemoveProperties="TargetFramework;RuntimeIdentifier;PlatformTarget" />
+  </Target>
 </Project>

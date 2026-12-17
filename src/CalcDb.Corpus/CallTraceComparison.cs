@@ -2209,19 +2209,26 @@ public static class CallTraceComparison
             }
         }
 
-        // 2. Sibling iteration implicit release in the same Enumerate (when this iteration explicitly released early).
+        // 2. Direct sibling iteration implicit release in the same Enumerate (when this iteration explicitly released early).
+        //    Require strictly ASCII digits between enumBase ("7[") and "].release" so nested loops ("7[0].0[0].release") never match.
         int openBracket = itemPrefix.LastIndexOf('[');
         if (openBracket > 0)
         {
             string enumBase = itemPrefix[..(openBracket + 1)];
+            const string releaseTail = "].release";
             for (int j = nextIndex + 1; j < events.Length; j++)
             {
                 string p = events[j].ProgramPath;
                 if (p.StartsWith(enumBase, StringComparison.Ordinal)
-                    && events[j] is ReleaseEvent { Implicit: true, Target: var rt }
-                    && p.EndsWith("].release", StringComparison.Ordinal))
+                    && p.EndsWith(releaseTail, StringComparison.Ordinal)
+                    && p.Length > enumBase.Length + releaseTail.Length
+                    && events[j] is ReleaseEvent { Implicit: true, Target: var rt })
                 {
-                    return rt;
+                    ReadOnlySpan<char> indexSpan = p.AsSpan(enumBase.Length, p.Length - enumBase.Length - releaseTail.Length);
+                    if (indexSpan.IndexOfAnyExceptInRange('0', '9') < 0)
+                    {
+                        return rt;
+                    }
                 }
             }
         }

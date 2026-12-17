@@ -19,6 +19,7 @@ internal static class CompareStops
     internal const string UnresolvedStop = "(unresolved)";
     internal const string AttemptMissingStop = "(attempt-missing)";
     internal const string ProvenanceStop = "(provenance)";
+    internal const string ParticipantStop = "(participant)";
     internal const string AceErrorStop = "(ace-error)";
     internal const string ValueDiffStop = "(value-diff)";
     internal const string FileDiffStop = "(file-diff)";
@@ -354,6 +355,10 @@ internal static class CompareStops
         if (parsed.Kind == "provenance")
         {
             return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, ProvenanceStop, null);
+        }
+        if (parsed.Kind == "participant")
+        {
+            return new QuestionStop(entry.Folder, entry.CaseId, entry.Status, ParticipantStop, null, entry.First);
         }
 
         string? attemptId = FindCandidateAttempt(store, run, entry.CaseId, jobsByPrefix);

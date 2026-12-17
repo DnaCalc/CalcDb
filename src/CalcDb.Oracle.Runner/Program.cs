@@ -233,7 +233,10 @@ internal static partial class Program
             .Where(r => r.Manifest.QuestionKey == key
                 && r.Manifest.IsComplete
                 && r.Capture is { } c
-                && (c.Session is null || (c.Session.Position == 0 && c.Session.Prehistory.Count == 0)))
+                && (c.Session is null
+                    || (string.Equals(r.Question.Isolation, "fresh-worker", StringComparison.Ordinal)
+                        && c.Session.Position == 0
+                        && c.Session.Prehistory.Count == 0)))
             .OrderBy(r => r.Manifest.SealedUtc)
             .LastOrDefault();
     }
@@ -302,7 +305,14 @@ internal static partial class Program
         }
 
         const int maxMergedDifferences = 16;
+        bool isStructural = rule == Corpus.CallTraceComparison.StructuralRule;
         Corpus.ComparisonStatus status = primary.Status;
+        bool anyHardMismatch = primary.Status == Corpus.ComparisonStatus.Mismatched
+            && (!isStructural
+                || primary.Differences.Count == 0
+                || primary.DifferencesTruncated
+                || primary.Differences.Any(d => !Corpus.CallTraceComparison.IsValidStandaloneFileDifference(d)));
+        bool anyUnresolved = primary.Status == Corpus.ComparisonStatus.Unresolved;
         var differences = new List<Corpus.Difference>(primary.Differences);
         var notes = new List<string>(primary.Notes);
         bool truncated = primary.DifferencesTruncated;
@@ -340,17 +350,19 @@ internal static partial class Program
         foreach (string peerName in peerNames)
         {
             Capture? oraclePeer = null;
-            bool hasOraclePeer = oraclePeers is not null && oraclePeers.TryGetValue(peerName, out oraclePeer);
+            bool hasOraclePeer = oraclePeers is not null && oraclePeers.TryGetValue(peerName, out oraclePeer) && oraclePeer is not null;
             bool hasCandidatePeer = candidatePeerFiles.TryGetValue(peerName, out string? candPeerPath);
             if (!hasOraclePeer)
             {
                 status = CombineStatus(status, Corpus.ComparisonStatus.Mismatched);
+                anyHardMismatch = true;
                 AddDifference(new Corpus.Difference($"{peerName}:capture", "(absent)", $"capture.{peerName}.json", "participant"));
                 continue;
             }
             if (!hasCandidatePeer)
             {
                 status = CombineStatus(status, Corpus.ComparisonStatus.Mismatched);
+                anyHardMismatch = true;
                 AddDifference(new Corpus.Difference($"{peerName}:capture", $"capture.{peerName}.json", "(missing)", "participant"));
                 continue;
             }
@@ -365,6 +377,18 @@ internal static partial class Program
                 oracleFiles: oracleFiles,
                 candidateFiles: candidateFiles);
             status = CombineStatus(status, peerVerdict.Status);
+            if (peerVerdict.Status == Corpus.ComparisonStatus.Unresolved)
+            {
+                anyUnresolved = true;
+            }
+            else if (peerVerdict.Status == Corpus.ComparisonStatus.Mismatched
+                && (!isStructural
+                    || peerVerdict.Differences.Count == 0
+                    || peerVerdict.DifferencesTruncated
+                    || peerVerdict.Differences.Any(d => !Corpus.CallTraceComparison.IsValidStandaloneFileDifference(d))))
+            {
+                anyHardMismatch = true;
+            }
             if (peerVerdict.DifferencesTruncated)
             {
                 truncated = true;
@@ -376,6 +400,18 @@ internal static partial class Program
             foreach (string note in peerVerdict.Notes)
             {
                 notes.Add($"{peerName}: {note}");
+            }
+        }
+
+        if (isStructural && anyUnresolved && !anyHardMismatch && status == Corpus.ComparisonStatus.Mismatched)
+        {
+            status = Corpus.ComparisonStatus.Unresolved;
+            int unresolvedIdx = differences.FindIndex(Corpus.CallTraceComparison.IsUnresolvedStructuralDifference);
+            if (unresolvedIdx > 0)
+            {
+                Corpus.Difference unresolvedDiff = differences[unresolvedIdx];
+                differences.RemoveAt(unresolvedIdx);
+                differences.Insert(0, unresolvedDiff);
             }
         }
 
