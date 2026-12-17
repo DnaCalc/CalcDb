@@ -229,7 +229,7 @@ public static partial class NativeImageComparison
                     Actual: ct.Entry.Name));
             }
 
-            CompareTableSchema(ot, ct, d, oraclePageToName, candidatePageToName, addFinding);
+            CompareTableSchema(ot, ct, d, oracle.Profile!.IsAce && candidate.Profile!.IsAce, isCanonicalComplexFlat, oraclePageToName, candidatePageToName, addFinding);
             ComparePropertyBlobs($"table[{ot.Entry.Name}].Properties", ot.Properties, ct.Properties, addFinding);
         }
 
@@ -246,6 +246,8 @@ public static partial class NativeImageComparison
         InspectedTable ot,
         InspectedTable ct,
         FormatDescriptor d,
+        bool isAccdb,
+        bool isCanonicalComplexFlat,
         Dictionary<uint, string> oraclePageToName,
         Dictionary<uint, string> candidatePageToName,
         Action<StructuralFinding> addFinding)
@@ -276,6 +278,17 @@ public static partial class NativeImageComparison
                 Actual: cd.TableType.ToString(CultureInfo.InvariantCulture)));
         }
 
+        if (!isCanonicalComplexFlat && od.AutoNumber != cd.AutoNumber)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaAutoNumberMismatch",
+                $"{tablePath}.AutoNumber",
+                $"AutoNumber counter differs on '{ot.Entry.Name}'.",
+                Expected: od.AutoNumber.ToString(CultureInfo.InvariantCulture),
+                Actual: cd.AutoNumber.ToString(CultureInfo.InvariantCulture)));
+        }
+
         if (od.AutoNumberIncrement != cd.AutoNumberIncrement)
         {
             addFinding(new StructuralFinding(
@@ -285,6 +298,17 @@ public static partial class NativeImageComparison
                 $"AutoNumberIncrement differs on '{ot.Entry.Name}'.",
                 Expected: od.AutoNumberIncrement.ToString(CultureInfo.InvariantCulture),
                 Actual: cd.AutoNumberIncrement.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (isAccdb && !isCanonicalComplexFlat && od.ComplexAutoNumber != cd.ComplexAutoNumber)
+        {
+            addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaComplexAutoNumberMismatch",
+                $"{tablePath}.ComplexAutoNumber",
+                $"ComplexAutoNumber counter differs on '{ot.Entry.Name}'.",
+                Expected: od.ComplexAutoNumber.ToString(CultureInfo.InvariantCulture),
+                Actual: cd.ComplexAutoNumber.ToString(CultureInfo.InvariantCulture)));
         }
 
         if (od.Columns.Count != cd.Columns.Count)
@@ -1385,6 +1409,11 @@ public static partial class NativeImageComparison
             CultureInfo.InvariantCulture,
             $"name={complex.CanonicalizeFlatNameInText(r.Name)};table={complex.CanonicalizeFlatName(r.Table)};foreign={complex.CanonicalizeFlatName(r.ForeignTable)};attrs=0x{r.Attributes:X8};cols=[{string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"))}]");
 
+    private static string CatalogName(string name) => name.ToUpperInvariant();
+
+    private static string PropertyMapLabel(string path, PropertySectionKind kind, string mapName) =>
+        mapName.Length == 0 ? $"{path}.{kind}" : $"{path}.{kind}[{mapName}]";
+
     private static void ComparePropertyBlobs(
         string path,
         PropertyBlob? oracle,
@@ -1395,14 +1424,25 @@ public static partial class NativeImageComparison
         {
             return;
         }
-        var oMaps = ToSafeLookup(oracle?.Maps ?? [], m => (m.Kind, m.MapName));
-        var cMaps = ToSafeLookup(candidate?.Maps ?? [], m => (m.Kind, m.MapName));
+        var oMaps = ToSafeLookup(oracle?.Maps ?? [], m => (m.Kind, MapName: CatalogName(m.MapName)),
+            onDuplicate: dup => addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaDuplicatePropertyMap",
+                $"oracle.{PropertyMapLabel(path, dup.Kind, dup.MapName)}",
+                $"Oracle property blob '{path}' has duplicate property map {dup.Kind} '{dup.MapName}'.")));
+        var cMaps = ToSafeLookup(candidate?.Maps ?? [], m => (m.Kind, MapName: CatalogName(m.MapName)),
+            onDuplicate: dup => addFinding(new StructuralFinding(
+                StructuralView.CatalogAndSchema,
+                "SchemaDuplicatePropertyMap",
+                PropertyMapLabel(path, dup.Kind, dup.MapName),
+                $"Candidate property blob '{path}' has duplicate property map {dup.Kind} '{dup.MapName}'.")));
 
         foreach ((PropertySectionKind Kind, string MapName) key in oMaps.Keys.Union(cMaps.Keys).OrderBy(k => k.Kind).ThenBy(k => k.MapName, StringComparer.Ordinal))
         {
             bool hasO = oMaps.TryGetValue(key, out PropertyMap? om);
             bool hasC = cMaps.TryGetValue(key, out PropertyMap? cm);
-            string mapLabel = key.MapName.Length == 0 ? $"{path}.{key.Kind}" : $"{path}.{key.Kind}[{key.MapName}]";
+            string displayMapName = om?.MapName ?? cm!.MapName;
+            string mapLabel = PropertyMapLabel(path, key.Kind, displayMapName);
             if (!hasO)
             {
                 if (cm!.Properties.Count > 0)
@@ -1411,7 +1451,7 @@ public static partial class NativeImageComparison
                         StructuralView.CatalogAndSchema,
                         "SchemaExtraPropertyMap",
                         mapLabel,
-                        $"Candidate has extra property map {key.Kind} '{key.MapName}' with {cm.Properties.Count} property(ies)."));
+                        $"Candidate has extra property map {key.Kind} '{displayMapName}' with {cm.Properties.Count} property(ies)."));
                 }
                 continue;
             }
@@ -1423,19 +1463,20 @@ public static partial class NativeImageComparison
                         StructuralView.CatalogAndSchema,
                         "SchemaMissingPropertyMap",
                         mapLabel,
-                        $"Candidate is missing property map {key.Kind} '{key.MapName}' with {om.Properties.Count} property(ies)."));
+                        $"Candidate is missing property map {key.Kind} '{displayMapName}' with {om.Properties.Count} property(ies)."));
                 }
                 continue;
             }
 
-            var oProps = ToSafeLookup(om!.Properties, p => p.Name, StringComparer.Ordinal,
-                dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateProperty", $"{mapLabel}.{dup.Name}", $"Oracle property map '{mapLabel}' has duplicate property '{dup.Name}'.")));
-            var cProps = ToSafeLookup(cm!.Properties, p => p.Name, StringComparer.Ordinal,
+            var oProps = ToSafeLookup(om!.Properties, p => CatalogName(p.Name), StringComparer.Ordinal,
+                dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateProperty", $"oracle.{mapLabel}.{dup.Name}", $"Oracle property map '{mapLabel}' has duplicate property '{dup.Name}'.")));
+            var cProps = ToSafeLookup(cm!.Properties, p => CatalogName(p.Name), StringComparer.Ordinal,
                 dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateProperty", $"{mapLabel}.{dup.Name}", $"Candidate property map '{mapLabel}' has duplicate property '{dup.Name}'.")));
-            foreach (string propName in oProps.Keys.Union(cProps.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
+            foreach (string propKey in oProps.Keys.Union(cProps.Keys, StringComparer.Ordinal).Order(StringComparer.Ordinal))
             {
-                bool hasOp = oProps.TryGetValue(propName, out StoredProperty? op);
-                bool hasCp = cProps.TryGetValue(propName, out StoredProperty? cp);
+                bool hasOp = oProps.TryGetValue(propKey, out StoredProperty? op);
+                bool hasCp = cProps.TryGetValue(propKey, out StoredProperty? cp);
+                string propName = op?.Name ?? cp!.Name;
                 string propPath = $"{mapLabel}.{propName}";
                 if (!hasOp)
                 {

@@ -36,6 +36,10 @@ internal static partial class Program
         }
         Corpus.ComparisonRule rule = ResolveComparisonRule(options);
         string setPath = options.Get("set") ?? Path.Combine(repo, "probes", "compare-set.json");
+        if (options.Has("record"))
+        {
+            ValidateRecordBaseline(options, repo, setPath, rule);
+        }
         CompareSet.Definition? definition = File.Exists(setPath) ? EvidenceJson.Read<CompareSet.Definition>(setPath) : null;
         string runsDir = Path.Combine(store.Root, "compare-sets");
         if (options.Get("diff") is { } diffName)
@@ -162,7 +166,7 @@ internal static partial class Program
         Console.WriteLine($"{files.Count} questions{ncSummary} in {clock.Elapsed.TotalSeconds:F0} s, {parallel} at once, timeout {candidateTimeout} s");
 
         string head = Git(repo, "rev-parse --short=10 HEAD").Trim();
-        bool dirty = Git(repo, "status --porcelain --untracked-files=no -- src Directory.Build.props global.json").Trim().Length > 0;
+        bool dirty = Git(repo, CompareSetDirtyStatusArgs).Trim().Length > 0;
         DateTimeOffset at = DateTimeOffset.UtcNow;
         var run = new CompareSet.Run(options.Get("name") ?? $"{at:yyyyMMddTHHmmssZ}-{head}{(dirty ? "-dirty" : "")}", rule.Key,
             moduleSha, head + (dirty ? "+dirty" : ""), at, entries);
@@ -195,6 +199,33 @@ internal static partial class Program
             Console.WriteLine($"recorded as the baseline: {CompareBaseline} (commit it with the change it measures)");
         }
         return 0;
+    }
+
+    /// <summary>Committed-tree dirtiness check for compare-set provenance (matches <see cref="ToolingRevision"/> minus tests).</summary>
+    internal const string CompareSetDirtyStatusArgs = "status --porcelain --untracked-files=no -- src tools Directory.Build.props global.json CalcDb.slnx";
+
+    /// <summary>
+    /// Refuses <c>--record</c> unless the run covers the unfiltered default core set (<c>probes/compare-set.json</c>)
+    /// under <see cref="Corpus.CallTraceComparison.Rule"/> (<c>calls.trace</c>), preventing partial, wide, or structural
+    /// runs from overwriting <see cref="CompareBaseline"/>.
+    /// </summary>
+    internal static void ValidateRecordBaseline(Options options, string repo, string setPath, Corpus.ComparisonRule rule)
+    {
+        if (options.Has("dirs"))
+        {
+            throw new ArgumentException($"--record cannot be used with --dirs: partial runs must not overwrite {CompareBaseline}.");
+        }
+        string defaultSetPath = Path.GetFullPath(Path.Combine(repo, "probes", "compare-set.json"));
+        string resolvedSetPath = Path.GetFullPath(setPath);
+        StringComparison pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!string.Equals(resolvedSetPath, defaultSetPath, pathComparison))
+        {
+            throw new ArgumentException($"--record requires the default core compare set ({defaultSetPath}); got '{setPath}'.");
+        }
+        if (rule != Corpus.CallTraceComparison.Rule)
+        {
+            throw new ArgumentException($"--record requires --rule {Corpus.CallTraceComparison.Rule.RuleId}; cannot overwrite {CompareBaseline} with {rule.Key}.");
+        }
     }
 
     /// <summary>A run by file path, by name in the store, <c>baseline</c> (the working tree's), or <c>git:REV</c>; null if absent.</summary>

@@ -85,7 +85,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(ChangedA2, FileFormat.Ace2007)]
+    [InlineData(Ado1bMain, FileFormat.Ace2007)]
     [InlineData(Ado1bMdb, FileFormat.Jet4)]
     public void Compacted_rebuilt_layout_with_different_physical_allocation_matches_original(string sourceSha, FileFormat targetFormat)
     {
@@ -380,7 +380,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.Equal("calls.trace@14", CallTraceComparison.Rule.Key);
         Assert.Equal("calls.structural@2", CallTraceComparison.StructuralRule.Key);
 
-        byte[] oracleDb = Bytes(ChangedA2);
+        byte[] oracleDb = Bytes(Ado1bMain);
         CompactResult compacted = DatabaseCompactor.Compact(oracleDb, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
         Assert.True(compacted.Succeeded, compacted.Detail);
         byte[] candidateDb = compacted.Image!;
@@ -539,7 +539,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.Equal(CallTraceComparison.StructuralRule.Key, Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural"])).Key);
         Assert.Throws<ArgumentException>(() => Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "unknown.rule"])));
 
-        byte[] source = Bytes(ChangedA2);
+        byte[] source = Bytes(Ado1bMain);
         CompactResult compacted = DatabaseCompactor.Compact(source, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
         Assert.True(compacted.Succeeded);
         byte[] rebuilt = compacted.Image!;
@@ -1001,7 +1001,8 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         WorkerGeneration = 1,
         QuestionKey = "qk1-structural-read-test",
         Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
-            with { AttemptDirectory = @"C:\runs\" + dir },
+            with
+        { AttemptDirectory = @"C:\runs\" + dir },
         Events =
         [
             new InvokeEvent { Seq = 1, ProgramPath = "0", Target = "eng", Member = "OpenDatabase", Flags = 1, Args = [], InvokeHresult = "0x00000000" },
@@ -1070,7 +1071,8 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         WorkerGeneration = 1,
         QuestionKey = "qk1-structural-test",
         Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
-            with { AttemptDirectory = @"C:\runs\" + dir },
+            with
+        { AttemptDirectory = @"C:\runs\" + dir },
         Events =
         [
             new InvokeEvent { Seq = 1, ProgramPath = "0", Target = "eng", Member = "OpenDatabase", Flags = 1, Args = [], InvokeHresult = hresult },
@@ -1402,7 +1404,8 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
             Execution = "ReturnedSuccess",
             CaptureErrors = [],
             Environment = ((EnvironmentReceipt)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(EnvironmentReceipt)))
-                with { AttemptDirectory = @"C:\runs\" + dir },
+                with
+            { AttemptDirectory = @"C:\runs\" + dir },
             Events =
             [
                 new InvokeEvent
@@ -1459,7 +1462,7 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.Throws<ArgumentException>(() => Oracle.Runner.Program.ResolveComparisonRule(Options.Parse(["--rule", "calls.structural@99"])));
 
         // Build two structurally equal images with different byte lengths (compacted + 1 trailing free page) and a page-0 0xE02 counter diff.
-        byte[] oracleDb = Bytes(ChangedA2);
+        byte[] oracleDb = Bytes(Ado1bMain);
         CompactResult compacted = DatabaseCompactor.Compact(
             oracleDb,
             new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));

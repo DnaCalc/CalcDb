@@ -42,7 +42,7 @@ namespace CalcDb.Oracle.Runner;
 /// <c>compare-set --diff A --against B</c> diffs two written runs without running anything (<see cref="CompareSetCommand"/>).</item>
 /// <item><c>compare-stops --name RUN [--store DIR] [--rule calls.trace|calls.structural] [--by-folder] [--detail STOP]</c>: count the refusal or failure behind each
 /// non-matching question's first stop over a finished <c>compare-set</c> run (<see cref="CompareStops"/>).</item>
-/// <item><c>reduce --question FILE [--max-trials N]</c>: find a smaller question with the same defining failure as the
+/// <item><c>reduce --question FILE [--rule calls.trace|calls.structural] [--max-trials N]</c>: find a smaller question with the same defining failure as the
 /// question's latest mismatched CalcDb comparison, every candidate run fresh on ACE and on CalcDb; writes the reduction chain
 /// under <c>reductions/</c> in the store and prints the reduced program (W-01/reduction, II-15 §23).</item>
 /// <item><c>reuse (--files F1,F2 | --dir DIR) [--retain]</c>: ask read-only questions of long-lived workers, fresh and
@@ -103,10 +103,10 @@ internal static partial class Program
                 "fixtures" => FixturesReport(store, repo, options),
                 "prune" => Prune(store, options),
                 "etw-check" => OperatingSystem.IsWindows() ? EtwCheck(store) : throw new InvalidOperationException("The ETW recorder runs only on a Windows oracle host."),
-                "reduce" => ReduceCommand.Run(store, options, evidenceDir, (token, environment, question) =>
+                "reduce" => ReduceCommand.Run(store, options, evidenceDir, (token, environment, question, keepObservedDbFiles) =>
                 {
                     store.SubmitOrQuery(token, question, environment);
-                    return RunAttempt(store, token, options, repo);
+                    return RunAttempt(store, token, options, repo, keepObservedDbFiles: keepObservedDbFiles);
                 }),
                 _ => Usage(args[0]),
             };
@@ -465,10 +465,14 @@ internal static partial class Program
         AttemptSetup setup = SetupFor(environment, repo, options);
         var ledger = new Corpus.ComparisonLedger();
         int complete = 0, incomplete = 0;
+        IReadOnlyDictionary<(string CandidateCapture, string OracleCapture, string Rule), Corpus.ComparisonRecord>? recordedVerdicts =
+            compare && candidate && !options.Has("rerun") && !ShouldKeepCandidateFiles(options, rule)
+                ? LoadRecordedVerdicts(store.Root)
+                : null;
         IEnumerable<BatchRun> runs = parallel == 1
-            ? files.Select(file => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, EvidenceJson.Read<Question>(file), compare, rule))
+            ? files.Select(file => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, EvidenceJson.Read<Question>(file), compare, rule, recordedVerdicts))
             : BatchLanes.Run([.. files.Select(EvidenceJson.Read<Question>)], q => TokenOf(q, environment), parallel,
-                q => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, q, compare, rule));
+                q => RunBatchQuestion(store, options, repo, evidenceDir, environment, setup, q, compare, rule, recordedVerdicts));
         foreach (BatchRun run in runs)
         {
             (Question question, CaptureManifest manifest, string failed, _, _, _) = run;
@@ -525,7 +529,17 @@ internal static partial class Program
     /// the retained oracle answer. It writes only its own job, attempt and the store's content cache, never the console
     /// or the store's ledgers, so batch lanes may run it for several questions at once.
     /// </summary>
-    internal static BatchRun RunBatchQuestion(JobStore store, Options options, string repo, string evidenceDir, string environment, AttemptSetup setup, Question question, bool compare, Corpus.ComparisonRule rule)
+    internal static BatchRun RunBatchQuestion(
+        JobStore store,
+        Options options,
+        string repo,
+        string evidenceDir,
+        string environment,
+        AttemptSetup setup,
+        Question question,
+        bool compare,
+        Corpus.ComparisonRule rule,
+        IReadOnlyDictionary<(string CandidateCapture, string OracleCapture, string Rule), Corpus.ComparisonRecord>? recordedVerdicts = null)
     {
         string token = TokenOf(question, environment);
         (JobRecord job, _) = store.SubmitOrQuery(token, question, environment);
@@ -545,7 +559,11 @@ internal static partial class Program
         // A candidate attempt answers for the module it ran: a different deployed build is a new attempt, and
         // --rerun asks for a new one anyway (after a worker change, which the module hash does not name).
         // If an earlier candidate run already pruned its working files (w-store-prune), or lacks mid-session
-        // observed-db-snapshot artifacts needed by calls.structural@2, re-run so bytes are captured cleanly.
+        // observed-db-snapshot artifacts needed by calls.structural@2, re-run so bytes are captured cleanly —
+        // unless files are not required on disk and an identical (attempt, oracle, rule) comparison is already recorded.
+        Corpus.ComparisonRecord? cachedVerdict = null;
+        Capture? cachedOracle = null;
+        IReadOnlyDictionary<string, Capture>? cachedOracleParticipants = null;
         if (setup.Implementation is { } implementation && existing is not null)
         {
             if (options.Has("rerun")
@@ -557,10 +575,26 @@ internal static partial class Program
             else if (compare || rule == Corpus.CallTraceComparison.StructuralRule)
             {
                 var retained = new ArtifactStore(Path.Combine(evidenceDir, "artifacts"), Path.Combine(store.Root, "cas"));
-                if ((compare && NeedsRerunBecausePruned(store, retained, existing))
-                    || (rule == Corpus.CallTraceComparison.StructuralRule && NeedsRerunForMissingObservedDbSnapshots(store, retained, existing)))
+                bool keepFiles = ShouldKeepCandidateFiles(options, rule);
+                bool pruned = compare && NeedsRerunBecausePruned(store, retained, existing);
+                bool missingObserved = rule == Corpus.CallTraceComparison.StructuralRule && NeedsRerunForMissingObservedDbSnapshots(store, retained, existing);
+                if (missingObserved)
                 {
                     existing = null;
+                }
+                else if (pruned)
+                {
+                    if (!keepFiles && existing.IsComplete && OracleRecord(evidenceDir, question) is { } oracleRecord
+                        && TryGetReusableRecordedVerdict(store.Root, recordedVerdicts, existing.AttemptId, oracleRecord.Manifest.AttemptId, rule.Key) is { } recorded)
+                    {
+                        cachedVerdict = recorded;
+                        cachedOracle = oracleRecord.Capture;
+                        cachedOracleParticipants = oracleRecord.ParticipantCaptures;
+                    }
+                    else
+                    {
+                        existing = null;
+                    }
                 }
             }
         }
@@ -591,6 +625,10 @@ internal static partial class Program
             }
             return new BatchRun(question, manifest, string.Join(" ", failures), null, null);
         }
+        if (cachedVerdict is not null)
+        {
+            return new BatchRun(question, manifest, string.Join(" ", failures), cachedVerdict, cachedOracle, cachedOracleParticipants);
+        }
         (Corpus.ComparisonRecord verdict, Capture? oracle, IReadOnlyDictionary<string, Capture>? oracleParticipants) = CompareWithOracle(store, manifest, question, evidenceDir, rule);
         if (pruneCandidate)
         {
@@ -599,18 +637,137 @@ internal static partial class Program
         return new BatchRun(question, manifest, string.Join(" ", failures), verdict, oracle, oracleParticipants);
     }
 
+    internal static Dictionary<(string CandidateCapture, string OracleCapture, string Rule), Corpus.ComparisonRecord> LoadRecordedVerdicts(string storeRoot)
+    {
+        var map = new Dictionary<(string CandidateCapture, string OracleCapture, string Rule), Corpus.ComparisonRecord>();
+        string ledger = Path.Combine(storeRoot, "comparisons.jsonl");
+        if (!File.Exists(ledger))
+        {
+            return map;
+        }
+        using var stream = new FileStream(ledger, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(stream);
+        while (reader.ReadLine() is { } line)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+            Corpus.ComparisonRecord record = EvidenceJson.Deserialize<Corpus.ComparisonRecord>(line);
+            if (IsReusableRecordedStatus(record.Status))
+            {
+                map[(record.CandidateCapture, record.OracleCapture, record.Rule)] = record;
+            }
+        }
+        return map;
+    }
+
+    internal static Corpus.ComparisonRecord? TryGetReusableRecordedVerdict(
+        string storeRoot,
+        IReadOnlyDictionary<(string CandidateCapture, string OracleCapture, string Rule), Corpus.ComparisonRecord>? recordedVerdicts,
+        string candidateAttemptId,
+        string oracleAttemptId,
+        string ruleKey)
+    {
+        var key = (candidateAttemptId, oracleAttemptId, ruleKey);
+        if (recordedVerdicts is not null)
+        {
+            return recordedVerdicts.TryGetValue(key, out Corpus.ComparisonRecord? found) && IsReusableRecordedStatus(found.Status) ? found : null;
+        }
+        return LoadRecordedVerdicts(storeRoot).TryGetValue(key, out Corpus.ComparisonRecord? loaded) ? loaded : null;
+    }
+
+    private static bool IsReusableRecordedStatus(Corpus.ComparisonStatus status) =>
+        status is Corpus.ComparisonStatus.Matched
+            or Corpus.ComparisonStatus.Mismatched
+            or Corpus.ComparisonStatus.AcceptedDifference
+            or Corpus.ComparisonStatus.Unresolved;
+
     /// <summary>
-    /// Register an output file as an immutable named fixture (name = file name without extension). A name is
-    /// bound once: a different later output under the same name is reported, never substituted.
+    /// Extract and validate the clean base file name for <c>freeze --name</c> across single-colon (<c>output:&lt;file&gt;</c>),
+    /// multi-colon (<c>snapshot:&lt;label&gt;:&lt;file&gt;</c>, <c>lockfile:&lt;label&gt;:&lt;file&gt;</c>, <c>&lt;peer&gt;:output:&lt;file&gt;</c>),
+    /// and <c>changed-input:&lt;role&gt;</c> (resolving the original <see cref="Question.Inputs"/> file name).
     /// </summary>
+    internal static string ExtractFreezeFileName(JobStore store, CaptureManifest manifest, ArtifactRef output)
+    {
+        string role = output.Role;
+        string candidate;
+        if (TryExtractChangedInputRole(role, out string inputRole))
+        {
+            Question? question = TryLoadManifestQuestion(store, manifest);
+            FixtureInput? matched = question?.Inputs.FirstOrDefault(i => string.Equals(i.Role, inputRole, StringComparison.Ordinal));
+            candidate = matched?.FileName ?? inputRole;
+        }
+        else
+        {
+            int lastColon = role.LastIndexOf(':');
+            candidate = lastColon >= 0 ? role[(lastColon + 1)..] : role;
+        }
+        ValidateFreezeFileName(candidate, role);
+        return candidate;
+    }
+
+    private static bool TryExtractChangedInputRole(string role, out string inputRole)
+    {
+        const string prefix = "changed-input:";
+        if (role.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            inputRole = role[prefix.Length..];
+            return true;
+        }
+        const string peerMarker = ":changed-input:";
+        int idx = role.IndexOf(peerMarker, StringComparison.Ordinal);
+        if (idx > 0)
+        {
+            inputRole = role[(idx + peerMarker.Length)..];
+            return true;
+        }
+        inputRole = "";
+        return false;
+    }
+
+    private static Question? TryLoadManifestQuestion(JobStore store, CaptureManifest manifest)
+    {
+        string attemptQuestion = Path.Combine(store.AttemptDirectory(manifest.AttemptId), "question.json");
+        if (File.Exists(attemptQuestion))
+        {
+            return EvidenceJson.Read<Question>(attemptQuestion);
+        }
+        try
+        {
+            return store.GetQuestion(manifest.QuestionKey);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    private static void ValidateFreezeFileName(string fileName, string role)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)
+            || fileName is "." or ".."
+            || fileName.Contains(':')
+            || fileName.Contains('/')
+            || fileName.Contains('\\')
+            || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            throw new ArgumentException($"Artifact role '{role}' does not yield a valid fixture file name ('{fileName}').", nameof(role));
+        }
+    }
+
     /// <summary>
     /// Register <paramref name="output"/> as the named fixture <paramref name="name"/> (default: its file name) in
     /// <c>probes/fixtures.json</c> and keep its bytes in <c>evidence/artifacts</c>; a name already bound is never rebound.
     /// </summary>
-    private static void FreezeNamed(JobStore store, string repo, CaptureManifest manifest, ArtifactRef output, string? name = null)
+    internal static void FreezeNamed(JobStore store, string repo, CaptureManifest manifest, ArtifactRef output, string? name = null)
     {
-        string fileName = output.Role[(output.Role.IndexOf(':') + 1)..];
+        string fileName = ExtractFreezeFileName(store, manifest, output);
         name ??= Path.GetFileNameWithoutExtension(fileName);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            throw new ArgumentException($"Artifact role '{output.Role}' yields file name '{fileName}' with an empty fixture name.", nameof(output));
+        }
         string registryPath = Path.Combine(repo, "probes", "fixtures.json");
         var registry = File.Exists(registryPath)
             ? new SortedDictionary<string, FixtureInput>(EvidenceJson.Read<Dictionary<string, FixtureInput>>(registryPath), StringComparer.Ordinal)

@@ -2672,12 +2672,13 @@ public static class CallTraceComparison
         var held = new Dictionary<string, int>(StringComparer.Ordinal);
         var bindings = new Dictionary<string, string>(StringComparer.Ordinal);
         int lifetimes = 0;
-        foreach (JsonNode node in events)
+        for (int idx = 0; idx < events.Length; idx++)
         {
-            if (node is not JsonObject o)
+            if (events[idx] is not JsonObject o)
             {
                 continue;
             }
+            string? eventKind = o["event"] is JsonValue ev && ev.TryGetValue(out string? ek) ? ek : null;
             var withinEvent = new Dictionary<string, string>(StringComparer.Ordinal);
             string? boundLabel = null;
             void Relabel(JsonNode? n)
@@ -2716,10 +2717,20 @@ public static class CallTraceComparison
                 }
             }
             // A release ends the binding's hold before anything else of the event is read.
-            if (o["target"] is JsonValue t && t.TryGetValue(out string? target) && o["member"] is null && o["newEnumHresult"] is null && bindings.Remove(target, out string? released))
+            // Match strictly on "event": "release" so InterfacesEvent, TypeEvent, ConnectionEvent, etc. never unbind.
+            if (eventKind == "release" && o["target"] is JsonValue t && t.TryGetValue(out string? target) && bindings.Remove(target, out string? released))
             {
                 held[released] = Math.Max(0, held.GetValueOrDefault(released) - 1);
             }
+
+            string? enumBindName = null;
+            string? enumRawIdentity = null;
+            if (eventKind == "enum" && TryGetEnumNextItemRawIdentity(o, out string? rawEnumItem))
+            {
+                enumBindName = ResolveEnumBindName(events, idx, o);
+                enumRawIdentity = rawEnumItem;
+            }
+
             Relabel(o["result"] ?? o["object"]);
             foreach (KeyValuePair<string, JsonNode?> p in o.ToArray())
             {
@@ -2728,7 +2739,17 @@ public static class CallTraceComparison
                     Relabel(p.Value);
                 }
             }
-            if (o["bind"] is JsonValue b && b.TryGetValue(out string? name) && (o["result"] ?? o["object"]) is JsonObject value && value["identity"] is not null)
+
+            if (enumBindName is not null && enumRawIdentity is not null)
+            {
+                if (bindings.Remove(enumBindName, out string? previous))
+                {
+                    held[previous] = Math.Max(0, held.GetValueOrDefault(previous) - 1);
+                }
+                bindings[enumBindName] = enumRawIdentity;
+                held[enumRawIdentity] = held.GetValueOrDefault(enumRawIdentity) + 1;
+            }
+            else if (eventKind != "enum" && o["bind"] is JsonValue b && b.TryGetValue(out string? name) && (o["result"] ?? o["object"]) is JsonObject value && value["identity"] is not null)
             {
                 string raw = boundLabel!;
                 if (bindings.Remove(name, out string? previous))
@@ -2740,6 +2761,59 @@ public static class CallTraceComparison
             }
         }
         return events;
+    }
+
+    private static bool TryGetEnumNextItemRawIdentity(JsonObject o, out string? rawIdentity)
+    {
+        rawIdentity = null;
+        if (o["steps"] is not JsonArray { Count: 1 } steps
+            || steps[0] is not JsonObject step
+            || step["op"] is not JsonValue opVal || !opVal.TryGetValue(out string? op) || op != "Next"
+            || step["hresult"] is not JsonValue hrVal || !hrVal.TryGetValue(out string? hr) || hr != EvidenceSlim.SOk
+            || step["fetched"] is not JsonValue fetchedVal || !fetchedVal.TryGetValue(out int fetched) || fetched <= 0
+            || step["item"] is not JsonObject item
+            || item["identity"] is not JsonValue idVal || !idVal.TryGetValue(out string? raw) || string.IsNullOrEmpty(raw))
+        {
+            return false;
+        }
+        rawIdentity = raw;
+        return true;
+    }
+
+    private static string? ResolveEnumBindName(JsonNode[] events, int enumIndex, JsonObject enumObj)
+    {
+        if (enumObj["bind"] is JsonValue b && b.TryGetValue(out string? explicitBind) && !string.IsNullOrEmpty(explicitBind))
+        {
+            return explicitBind;
+        }
+        // Retained EnumEvent JSON carries no "bind" property; RunComOps.DoEnumerate emits an implicit ReleaseEvent
+        // at "<itemPath>release" matching "<itemPath>next" whose "target" is en.Bind.
+        if (enumObj["programPath"] is not JsonValue pathVal || !pathVal.TryGetValue(out string? path)
+            || !path.EndsWith(".next", StringComparison.Ordinal))
+        {
+            return null;
+        }
+        string itemPrefix = path[..^"next".Length];
+        string expectedReleasePath = itemPrefix + "release";
+        for (int j = enumIndex + 1; j < events.Length; j++)
+        {
+            if (events[j] is not JsonObject next)
+            {
+                continue;
+            }
+            string? nextPath = next["programPath"] is JsonValue np && np.TryGetValue(out string? nps) ? nps : null;
+            if (nextPath is null || !nextPath.StartsWith(itemPrefix, StringComparison.Ordinal))
+            {
+                break;
+            }
+            if (nextPath == expectedReleasePath
+                && next["event"] is JsonValue ev && ev.TryGetValue(out string? ek) && ek == "release"
+                && next["target"] is JsonValue tv && tv.TryGetValue(out string? target) && !string.IsNullOrEmpty(target))
+            {
+                return target;
+            }
+        }
+        return null;
     }
 
     private static bool ContainsDirectory(string s, string backslash, string forward) =>

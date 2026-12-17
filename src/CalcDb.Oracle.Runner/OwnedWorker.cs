@@ -127,6 +127,7 @@ internal static partial class OwnedWorker
             void Sample()
             {
                 ClaimChildren(attemptDir, attempt, job, claimed, pids);
+                RefreshRunActivePids(pids, started.Where(s => s.Process is not null).Select(s => s.Process!.ProcessId), claimed.Keys, job.ProcessIds());
                 (List<string> user, List<string> priv) = PrivateDesktop.WindowsOf(pids, desktop);
                 Collect(user, onUser);
                 Collect(priv, onPrivate);
@@ -164,6 +165,9 @@ internal static partial class OwnedWorker
             }
             EndClaimed(claimed, Sample);
 
+            var attributedPids = started.Where(s => s.Process is not null).Select(s => s.Process!.ProcessId)
+                .Concat(claimed.Keys)
+                .ToHashSet();
             var reports = new List<OwnerReport>();
             foreach (Started s in started)
             {
@@ -175,9 +179,18 @@ internal static partial class OwnedWorker
                 PrivateDesktop.Launched process = s.Process;
                 bool exited = !timedOut.Contains(s.Participant);
                 List<Claimed> mine = [.. claimed.Values.Where(c => c.Child.Participant == s.Participant)];
-                // A claimed server's windows are reported with the participant that claimed it.
-                string[] Windows(Dictionary<int, SortedSet<string>> seen) =>
-                    [.. new[] { process.ProcessId }.Concat(mine.Select(c => c.Child.ProcessId)).SelectMany(pid => seen.TryGetValue(pid, out var w) ? w : []).Order(StringComparer.Ordinal)];
+                // A claimed server's windows are reported with the participant that claimed it;
+                // windows/dialogs of any unclaimed child processes inside the job are attributed to participant "a".
+                bool includeUnattributed = s.Participant == "a";
+                string[] Windows(Dictionary<int, SortedSet<string>> seen)
+                {
+                    IEnumerable<int> ownerPids = new[] { process.ProcessId }.Concat(mine.Select(c => c.Child.ProcessId));
+                    if (includeUnattributed)
+                    {
+                        ownerPids = ownerPids.Concat(seen.Keys.Where(pid => !attributedPids.Contains(pid)));
+                    }
+                    return [.. ownerPids.Distinct().SelectMany(pid => seen.TryGetValue(pid, out var w) ? w : []).Order(StringComparer.Ordinal)];
+                }
                 reports.Add(new OwnerReport
                 {
                     Participant = s.Participant,
@@ -194,7 +207,9 @@ internal static partial class OwnedWorker
                     WindowsOnPrivateDesktop = Windows(onPrivate),
                     ClaimedChildren = mine.Count == 0 ? null : [.. mine.Select(c => c.Describe())],
                     OwnerInput = s.Participant == "a" && input.Count > 0 ? [.. input] : null,
-                    Dialogs = dialogs.Where(d => d.ProcessId == process.ProcessId || mine.Any(c => c.Child.ProcessId == d.ProcessId)) is var own && own.Any() ? [.. own] : null,
+                    Dialogs = dialogs.Where(d => d.ProcessId == process.ProcessId
+                        || mine.Any(c => c.Child.ProcessId == d.ProcessId)
+                        || (includeUnattributed && !attributedPids.Contains(d.ProcessId))) is var own && own.Any() ? [.. own] : null,
                 });
             }
             completed = true;
@@ -283,6 +298,32 @@ internal static partial class OwnedWorker
             {
                 dialogs.Add(Failed("the dialog helper did not start: " + ex.Message));
             }
+        }
+    }
+
+    /// <summary>
+    /// Refreshes the active watched PID set for <see cref="Run"/> by unioning worker PIDs, claimed server PIDs,
+    /// and all live processes currently inside the kill-on-close <see cref="JobObject"/> (matching
+    /// <see cref="PooledConnection.RefreshActivePids"/>).
+    /// </summary>
+    internal static void RefreshRunActivePids(
+        HashSet<int> pids,
+        IEnumerable<int> workerProcessIds,
+        IEnumerable<int> claimedProcessIds,
+        IEnumerable<int> jobProcessIds)
+    {
+        pids.Clear();
+        foreach (int pid in workerProcessIds)
+        {
+            _ = pids.Add(pid);
+        }
+        foreach (int pid in claimedProcessIds)
+        {
+            _ = pids.Add(pid);
+        }
+        foreach (int pid in jobProcessIds)
+        {
+            _ = pids.Add(pid);
         }
     }
 
