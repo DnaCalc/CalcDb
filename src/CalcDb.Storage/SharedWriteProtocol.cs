@@ -582,7 +582,7 @@ public sealed class SharedLockRequestCoordinator
                         lateGrantReceived: false,
                         failureDetail: pendingRefusal ?? "Network supervisor refused pending request registration.",
                         nativeError: null,
-                        nativeFailureOutcome: NativeRangeOutcome.Failed,
+                        nativeFailureOutcome: null,
                         networkSupervisor: networkSupervisor);
                 }
 
@@ -605,7 +605,7 @@ public sealed class SharedLockRequestCoordinator
                         lateGrantReceived: false,
                         failureDetail: acqFault.Detail ?? $"Network fault at Acquisition ({acqFault.Disposition}).",
                         nativeError: acqFault.NativeError,
-                        nativeFailureOutcome: NativeRangeOutcome.Failed,
+                        nativeFailureOutcome: null,
                         networkSupervisor: networkSupervisor);
                 }
             }
@@ -650,11 +650,11 @@ public sealed class SharedLockRequestCoordinator
                                 request.SecondaryReleaseOutcome = SecondaryReleaseOutcome.ReleaseUncertain;
                                 request.FailureDetail = notifyFault.Detail ?? "Durable-open interruption during GrantNotification; grants retained.";
                                 request.NativeError = notifyFault.NativeError;
-                                request.NativeFailureOutcome = NativeRangeOutcome.Failed;
+                                request.NativeFailureOutcome = null;
                                 request.CompletionGeneration++;
                                 _activeRequests.Remove(request.RequestId);
                             }
-                            return new LockRequestResult(false, request, held, request.FailureDetail, DaoError: null, NativeError: notifyFault.NativeError, NativeFailureOutcome: NativeRangeOutcome.Failed);
+                            return new LockRequestResult(false, request, held, request.FailureDetail, DaoError: null, NativeError: notifyFault.NativeError, NativeFailureOutcome: null);
                         }
 
                         return SettleCancelledOrFailedWithGrants(
@@ -668,7 +668,7 @@ public sealed class SharedLockRequestCoordinator
                             lateGrantReceived: true,
                             failureDetail: notifyFault.Detail ?? $"Network fault during GrantNotification ({notifyFault.Disposition}).",
                             nativeError: notifyFault.NativeError,
-                            nativeFailureOutcome: NativeRangeOutcome.Failed,
+                            nativeFailureOutcome: null,
                             networkSupervisor: networkSupervisor);
                     }
 
@@ -691,7 +691,7 @@ public sealed class SharedLockRequestCoordinator
                             lateGrantReceived: true,
                             failureDetail: grantRegRefusal ?? "Network supervisor refused grant registration after acquisition.",
                             nativeError: null,
-                            nativeFailureOutcome: NativeRangeOutcome.Failed,
+                            nativeFailureOutcome: null,
                             networkSupervisor: networkSupervisor);
                     }
                 }

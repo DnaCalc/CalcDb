@@ -21,6 +21,19 @@ public sealed class Wave131StorageSafetyTests
         public void Wait(LockerId waiter, LockConflict conflict, TimeSpan delay) { }
     }
 
+    private sealed class AbortingNativeAdapter(int nativeError) : INativeRangeAdapter
+    {
+        public NativeRangeAcquireResult Acquire(NativeRangeRequest request, string? canonicalAliasGroup = null, CancellationToken cancellation = default)
+        {
+            request.Outcome = NativeRangeOutcome.Aborted;
+            request.FailureError = nativeError;
+            request.FailureDetail = $"Aborted in native lock wait (error={nativeError}).";
+            return new NativeRangeAcquireResult(false, null, NativeRangeOutcome.Aborted, FailureDetail: request.FailureDetail, NativeError: nativeError);
+        }
+
+        public NativeRangeReleaseResult Release(NativeGrant grant) => new(true, NativeGrantReleaseState.Released);
+    }
+
     private static NativeRangeRequest MakeRangeRequest(ulong requestId, ulong offset = 0x400000UL) =>
         new()
         {
@@ -72,7 +85,7 @@ public sealed class Wave131StorageSafetyTests
         Assert.Equal(6, resInvalidHandle.Request.NativeError);
         Assert.Equal(NativeRangeOutcome.Failed, resInvalidHandle.NativeFailureOutcome);
 
-        // 3. Cancellation -> NativeFailureOutcome=Aborted, DaoError=null.
+        // 3a. Pre-native cancellation -> CancelledBeforeGrant, NativeFailureOutcome=null, DaoError=null.
         adapter.FailAcquireWhen = null;
         using var cts = new CancellationTokenSource();
         cts.Cancel();
@@ -85,9 +98,27 @@ public sealed class Wave131StorageSafetyTests
         Assert.False(resCancelled.Succeeded);
         Assert.Null(resCancelled.DaoError);
         Assert.Null(resCancelled.Request.DaoError);
+        Assert.Null(resCancelled.NativeFailureOutcome);
         Assert.Equal(LockRequestPrimaryOutcome.CancelledBeforeGrant, resCancelled.Request.PrimaryOutcome);
 
-        // 4. Network supervisor GrantNotification durable-open fault keeps Win32 NativeError out of DaoError.
+        // 3b. In-flight adapter Aborted (Win32 ERROR_OPERATION_ABORTED = 995) -> NativeFailureOutcome=Aborted, NativeError=995, DaoError=null.
+        var abortingAdapter = new AbortingNativeAdapter(nativeError: 995);
+        LockRequest reqAborted = coordinator.ReserveRequest(
+            LockerA, "ws-A", 1, 1, "PageMode", ["Page(9)"], [], [MakeRangeRequest(30, 0x400009UL)], 1, LockWaitPolicy.NoWait);
+
+        LockRequestResult resAborted = coordinator.AcquireResources(
+            reqAborted, localLocks, LockLifetime.Transaction, new ImmediateScheduler(), abortingAdapter);
+
+        Assert.False(resAborted.Succeeded);
+        Assert.Null(resAborted.DaoError);
+        Assert.Null(resAborted.Request.DaoError);
+        Assert.Equal(995, resAborted.NativeError);
+        Assert.Equal(995, resAborted.Request.NativeError);
+        Assert.Equal(NativeRangeOutcome.Aborted, resAborted.NativeFailureOutcome);
+        Assert.Equal(NativeRangeOutcome.Aborted, resAborted.Request.NativeFailureOutcome);
+        Assert.Equal(LockRequestPrimaryOutcome.CancelledBeforeGrant, resAborted.Request.PrimaryOutcome);
+
+        // 4. Network supervisor GrantNotification durable-open fault keeps Win32 NativeError out of DaoError and leaves NativeFailureOutcome=null.
         var fileId = new FileIdentity("VOL-131", "FILE-131", "Test");
         var injector = new DelegateNetworkSessionFaultInjector((b, _, _, _) =>
             b == NetworkFaultBoundary.GrantNotification
@@ -105,7 +136,7 @@ public sealed class Wave131StorageSafetyTests
         Assert.Null(resNetFault.Request.DaoError);
         Assert.Equal(59, resNetFault.NativeError);
         Assert.Equal(59, resNetFault.Request.NativeError);
-        Assert.Equal(NativeRangeOutcome.Failed, resNetFault.NativeFailureOutcome);
+        Assert.Null(resNetFault.NativeFailureOutcome);
         Assert.Equal(LockRequestPrimaryOutcome.PlanUnresolved, resNetFault.Request.PrimaryOutcome);
         Assert.True(coordinator.RetryRetainedReleases(resNetFault.Request, resNetFault.Grants!, adapter));
 

@@ -1197,11 +1197,12 @@ public static class SharedWriteCoordinator
                     result.FailureDetail ?? "External native lock acquisition was cancelled.");
             }
             bool isContention = result.Request.PrimaryOutcome is LockRequestPrimaryOutcome.LocalConflict or LockRequestPrimaryOutcome.ExternalWaitExhausted
-                || result.NativeError == 33
-                || (result.NativeError is null
+                || (result.Request.PrimaryOutcome == LockRequestPrimaryOutcome.PlanFailed
                     && result.NativeFailureOutcome == NativeRangeOutcome.Failed
-                    && result.FailureDetail is not null
-                    && result.FailureDetail.Contains("conflicts with", StringComparison.OrdinalIgnoreCase));
+                    && (result.NativeError == 33
+                        || (result.NativeError is null
+                            && result.FailureDetail is not null
+                            && result.FailureDetail.Contains("conflicts with", StringComparison.OrdinalIgnoreCase))));
             if (isContention)
             {
                 // Map external native lock contention (Win32 ERROR_LOCK_VIOLATION=33 or portable range conflict) to DAO 3260 (PageMode) or 3218 (RowMode) (r-q71-rlock4).

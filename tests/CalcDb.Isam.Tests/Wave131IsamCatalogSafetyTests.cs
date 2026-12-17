@@ -309,6 +309,43 @@ public sealed class Wave131IsamCatalogSafetyTests
         PrepareProgramResult budgetExceeded = SharedWriteCoordinator.PreparePublicationProgram(budgetReq);
         Assert.Equal(PrepareProgramStatus.Failure, budgetExceeded.Status);
         Assert.Equal(LockBudgetPolicy.MaxLocksPerFileDaoError, budgetExceeded.Error?.Number);
+
+        // 6. Gate 4 regression: NetworkSessionSupervisor GrantNotification durable-open fault (PlanUnresolved)
+        // MUST NOT be misclassified as lock contention even if NativeError==33 or Detail mentions "conflicts with".
+        var netAdapter = new PortableNativeRangeAdapter();
+        var netFileId = new FileIdentity("VOL-W131", "FILE-W131", "Test");
+        var netInjector = new DelegateNetworkSessionFaultInjector((b, _, _, _) =>
+            b == NetworkFaultBoundary.GrantNotification
+                ? new NetworkFaultInjectionDecision(true, b, NetworkChannelDisposition.DurableOpenPreservedEvidenceSuspended, NativeError: 33, Detail: "Durable open suspended; conflicts with server state")
+                : NetworkFaultInjectionDecision.Pass(b));
+        var netSupervisor = new NetworkSessionSupervisor(netFileId, @"\\srv\share\w131.accdb", file.Incarnation, faultInjector: netInjector);
+        SharedWritePreparationRequest netFaultReq = new()
+        {
+            AttemptSerial = 9,
+            LockerId = LockerA,
+            OwnerIncarnation = 1,
+            Cache = cache,
+            Overlay = overlay,
+            Format = D,
+            Mode = SharedWriteMode.External,
+            LocalLocks = localLocks,
+            PublicationGate = gate,
+            LockBudget = budget,
+            Scheduler = new ImmediateScheduler(),
+            Receipts = receipts,
+            Profile = CreateQualifiedProfile(),
+            NativeAdapter = netAdapter,
+            NetworkSupervisor = netSupervisor,
+            PreflightNativeTargets = [new ExternalResourceTarget(ExternalReferenceKind.DataRootPage, 17, null, null, NativeIntentRole.EditOwner)],
+            AcceptedDeltas = [new AcceptedMutationDelta { RowRoot = new RowId(17, 0), DataPage = 17, PageDeltas = [patch] }],
+        };
+        PrepareProgramResult durableSuspended = SharedWriteCoordinator.PreparePublicationProgram(netFaultReq);
+        Assert.Equal(PrepareProgramStatus.Failure, durableSuspended.Status);
+        Assert.Null(durableSuspended.Error);
+        Assert.Equal(MutationOpen.Publication, durableSuspended.OpenReason);
+        Assert.StartsWith("NotModelled.NativeLockFailure:33", durableSuspended.FailureDetail, StringComparison.Ordinal);
+        Assert.NotNull(durableSuspended.RetainedReleaseObligations);
+        Assert.Single(durableSuspended.RetainedReleaseObligations!);
     }
 
     // -------------------------------------------------------------------------
