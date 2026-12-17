@@ -41,6 +41,7 @@ public sealed class InProcessFileCoordinator
     private long _diskVersion;
     private ulong _diskExtentPages;
     private FileFormat? _format;
+    private DateTime _lastLocalWriteUtc;
 
     internal InProcessFileCoordinator(string fullPath)
     {
@@ -48,6 +49,18 @@ public sealed class InProcessFileCoordinator
     }
 
     public string FullPath { get; }
+
+    /// <summary>The most recent UTC timestamp observed after any in-process session coordinated here wrote to disk.</summary>
+    public DateTime LastLocalWriteUtc
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _lastLocalWriteUtc;
+            }
+        }
+    }
 
     /// <summary>The shared page-lock manager for every in-process <see cref="PageCache"/> opened on this file.</summary>
     public LocalLockManager Locks { get; } = new();
@@ -260,6 +273,20 @@ public sealed class InProcessFileCoordinator
         lock (_gate)
         {
             long version = ++_diskVersion;
+            try
+            {
+                if (FullPath.Length > 0)
+                {
+                    DateTime utc = File.GetLastWriteTimeUtc(FullPath);
+                    if (utc > _lastLocalWriteUtc)
+                    {
+                        _lastLocalWriteUtc = utc;
+                    }
+                }
+            }
+            catch (IOException)
+            {
+            }
             if (extentPages > _diskExtentPages)
             {
                 _diskExtentPages = extentPages;

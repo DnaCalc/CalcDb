@@ -228,7 +228,7 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal("QDraft", TextOf(Get(draft, "Name")));
         Assert.Equal("SELECT ID, V FROM T WHERE ID = 2", TextOf(Get(draft, "SQL")));
         Assert.Equal(0, IntOf(Get(qdfs, "Count")));
-        Assert.Equal(before, File.ReadAllBytes(path));
+        Assert.Equal(before, ReadSharedBytes(path));
 
         // Append writes the query and preserves the exact same QueryDefObject COM wrapper (r-dao-1-err-1/draft-querydef).
         Assert.Null(Method(qdfs, "Append", new DispatchArg(draftPtr)).Failure);
@@ -803,5 +803,13 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         DatabaseObject dbSolo3 = Recover<DatabaseObject>(Method(eng2, "OpenDatabase", pathSolo, false, false));
         Assert.Equal(0, IntOf(Get(Recover<DefinitionCollection>(Get(dbSolo3, "QueryDefs")), "Count")));
         Assert.Null(Method(dbSolo3, "Close").Failure);
+    }
+
+    private static byte[] ReadSharedBytes(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] data = new byte[fs.Length];
+        fs.ReadExactly(data);
+        return data;
     }
 }

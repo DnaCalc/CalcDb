@@ -851,6 +851,8 @@ internal sealed class AdoOpenSession : ISqlSessionHost
             cmd.OnConnectionClosed();
         }
         _boundCommands.Clear();
+        _sql?.Dispose();
+        _sql = null;
         _shared.Core.FileCoordinator?.UnregisterLocker(Transactions.Locker);
         ClearOverlaySchemaCache(forceDisposeAll: true);
         Transactions.Dispose();
@@ -1561,7 +1563,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return pooledFormat == FileFormat.Jet4;
         }
-        if (File.Exists(full) && SessionFile.OpenReader(full, out _) is { } file)
+        if (File.Exists(full) && SessionFile.Open(full, Admission.SharedReadOnly, out _) is { } file)
         {
             try
             {
@@ -2743,7 +2745,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return BuildExclusiveConflictOutcome(dataSource, exclusive, readOnly, persistSecurityInfo, holderKind, holderExclusive, holderReadOnly, conflictFormat);
             }
 
-            if (SessionFile.OpenReader(full, out OpenResult opened) is not { } file)
+            Admission admission = (exclusive, readOnly) switch
+            {
+                (true, false) => Admission.Exclusive,
+                (true, true) => Admission.ReaderOnly,
+                (false, false) => Admission.SharedReadWrite,
+                (false, true) => Admission.SharedReadOnly,
+            };
+            if (SessionFile.Open(full, admission, out OpenResult opened) is not { } file)
             {
                 DisposeValues(initValues);
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open when the file cannot be opened for reading (Win32 {opened.NativeError}, sharing violation {opened.SharingViolation})") };

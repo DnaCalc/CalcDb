@@ -132,6 +132,13 @@ public sealed class ComDatabaseSession : IPublicationTarget
     }
 
     /// <summary>
+    /// Upgrade the backing <see cref="SessionFile"/> from <see cref="Admission.SharedReadOnly"/> to
+    /// <see cref="Admission.SharedReadWrite"/> when a writable binding joins a read-only pooled session.
+    /// </summary>
+    public OpenResult UpgradeFileToSharedReadWrite() =>
+        _file is { } file ? file.UpgradeToSharedReadWrite() : new OpenResult(null, 6, false);
+
+    /// <summary>
     /// Whether this session opened or created the database exclusively (no <c>.laccdb</c>/<c>.ldb</c> lock file),
     /// selecting page-0 commit counter slot <c>[0x0E00, 0x0E02)</c> instead of the shared slot <c>[0x0E02, 0x0E04)</c>
     /// (R-FMT-2; R-CRASH-1 CRASH-ORDER; evidence/r-q41-create-session-counter).
@@ -369,6 +376,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
 
             DateTime knownLocal = file.LastLocalWriteUtc;
+            if (_fileCoordinator is { } coord && coord.LastLocalWriteUtc > knownLocal)
+            {
+                knownLocal = coord.LastLocalWriteUtc;
+            }
             if (diskWriteUtc > knownLocal && diskWriteUtc > _lastObservedDiskWriteUtc)
             {
                 _lastObservedDiskWriteUtc = diskWriteUtc;

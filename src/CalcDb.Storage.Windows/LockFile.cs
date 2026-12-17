@@ -46,6 +46,107 @@ public sealed class LockFile : IDisposable
         System.IO.Path.ChangeExtension(databasePath, databasePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb");
 
     /// <summary>
+    /// Probe the companion lock file for an actively locked slot (<see cref="SlotLockBase"/> + 1..<see cref="MaxSlots"/>)
+    /// and return its recorded user and machine name. Returns false if the lock file is absent, unreadable, or stale
+    /// (no active OS slot lock held) (R-LOCK-1 EX-OPEN: <c>evidence/r-lock-1-2/accdb-dao-shared-ro-then-dao-excl-rw</c>,
+    /// <c>accdb-dao-shared-rw-then-dao-excl-rw</c>, <c>accdb-dao-shared-rw-then-dao-excl-ro</c>).
+    /// </summary>
+    public static bool TryReadActiveSharedHolder(string databasePath, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        string lockPath = PathFor(databasePath);
+        if (!System.IO.File.Exists(lockPath))
+        {
+            return false;
+        }
+        OpenResult opened = WindowsFile.Open(lockPath, Admission.SharedReadOnly);
+        if (opened.File is not { } file)
+        {
+            return false;
+        }
+        using (file)
+        {
+            ulong extent = file.GetExtent();
+            int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+            if (maxReadableSlots <= 0)
+            {
+                return false;
+            }
+            byte[] slotRecord = new byte[RecordBytes];
+            for (int slot = 1; slot <= maxReadableSlots; slot++)
+            {
+                // Shared fail-immediately probe collides with any live session's exclusive slot lock at SlotLockBase + slot.
+                LockReceipt probe = file.Lock(SlotLockBase + (ulong)slot, 1, exclusive: false, failImmediately: true);
+                if (probe.Outcome == LockOutcome.Granted)
+                {
+                    file.Unlock(probe);
+                    continue;
+                }
+                if (probe.Outcome != LockOutcome.Denied)
+                {
+                    continue;
+                }
+                TransferReceipt read = file.ReadAt((ulong)((slot - 1) * RecordBytes), slotRecord);
+                if (read.Status != TransferStatus.Complete || read.ProvenPrefixBytes < RecordBytes)
+                {
+                    continue;
+                }
+                if (slotRecord[0] == 0)
+                {
+                    continue;
+                }
+                int machineEnd = Array.IndexOf(slotRecord, (byte)0, 0, NameBytes);
+                int userEnd = Array.IndexOf(slotRecord, (byte)0, NameBytes, NameBytes);
+                string m = Encoding.Latin1.GetString(slotRecord, 0, machineEnd < 0 ? NameBytes : machineEnd).Trim();
+                string u = Encoding.Latin1.GetString(slotRecord, NameBytes, userEnd < 0 ? NameBytes : userEnd - NameBytes).Trim();
+                if (m.Length > 0 && u.Length > 0)
+                {
+                    machine = m;
+                    user = u;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Delete an orphaned companion <c>.laccdb</c>/<c>.ldb</c> lock file beside <paramref name="databasePath"/>
+    /// only when it exists and no other handle has it open (verified via <see cref="Admission.Exclusive"/>),
+    /// never disturbing a lock file held by a live session or marked read-only
+    /// (R-CRASH-1 CRASH-KILL: <c>evidence/r-crash-1-kill/accdb-kill-addnew-pending-compact-first</c>,
+    /// <c>mdb-kill-addnew-pending-compact-first</c>, <c>accdb-kill-txn-uncommitted-compact-first</c>,
+    /// <c>mdb-kill-txn-uncommitted-compact-first</c>).
+    /// </summary>
+    public static void TryDeleteOrphaned(string databasePath)
+    {
+        string lockPath = PathFor(databasePath);
+        if (!System.IO.File.Exists(lockPath))
+        {
+            return;
+        }
+        OpenResult opened = WindowsFile.Open(lockPath, Admission.Exclusive);
+        if (opened.File is not { } file)
+        {
+            return;
+        }
+        file.Dispose();
+        try
+        {
+            System.IO.File.Delete(lockPath);
+        }
+        catch (IOException)
+        {
+            // Another opener raced between close and delete: keep their lock file.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Read-only lock file or directory ACL: leave in place.
+        }
+    }
+
+    /// <summary>
     /// Join the database's lock file: open or create it, take the first slot whose lock byte is free, and write this
     /// session's record there. Null with the Win32 error when the file cannot be opened or written, or no slot is free.
     /// </summary>

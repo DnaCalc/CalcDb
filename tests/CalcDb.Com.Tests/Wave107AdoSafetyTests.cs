@@ -736,31 +736,41 @@ public sealed unsafe class Wave107AdoSafetyTests : ComManagedTestBase
     }
 
     [Fact]
-    public void BugCrb040_Requery_refuses_splitting_shared_ClientRowBuffer_clones_and_clone_Requery_suppresses_Close_event()
+    public void BugCrb040_Requery_with_shared_ClientRowBuffer_clone_reexecutes_and_clone_Requery_suppresses_Close_event()
     {
         string dbPath = CreateThreeRowDb("bugcrb040-requery-clone.accdb");
         AdoConnectionObject cn = OpenAceConnection(dbPath, mode: 3);
         try
         {
-            // (a) Client batch (3,3,4) with live Clone refuses Requery cleanly by name instead of splitting shared buffer.
+            // (a) r-q2-ado-misc/book-static-exchange (76665fef5d.a1 ops 32, 72-107): client batch (3,3,4) with a
+            // live Clone succeeds on Requery(), detaching from the shared ClientRowBuffer into a fresh buffer while
+            // keeping the Clone's buffer refcounted and safe until its own Close().
             AdoRecordsetObject rs = CreateAdoRecordset();
             Ok(Put(rs, "CursorLocation", 3));
             Ok(Method(rs, "Open", "SELECT ID, V FROM T ORDER BY ID", cn, 3, 4, 1));
             AdoRecordsetObject clone = Recover<AdoRecordsetObject>(Ok(Method(rs, "Clone")));
 
-            CallResult refused = Method(rs, "Requery");
-            Assert.NotNull(refused.Failure);
-            Assert.StartsWith("NotModelled.AdoRequerySharedCloneBuffer", refused.Failure!.Description, StringComparison.Ordinal);
-            // Both rs and clone stay open and coherent after the refusal
-            Assert.Equal(1, Int32Value(Ok(Get(rs, "State"))));
-            Assert.Equal(1, Int32Value(Ok(Get(clone, "State"))));
-            Assert.Equal(3, Int32Value(Ok(Get(rs, "RecordCount"))));
+            Ok(Put(rs, "Bookmark", 2.0));
+            Ok(Method(rs, "Delete"));
+            Ok(Method(rs, "UpdateBatch", 3));
+            Ok(Put(rs, "Bookmark", 3.0));
+            AdoFieldsObject rsFieldsBefore = Recover<AdoFieldsObject>(Ok(Get(rs, "Fields")));
+            AdoFieldObject rsIdBefore = Recover<AdoFieldObject>(Ok(Get(rsFieldsBefore, "Item", "ID")));
+            Assert.Equal(3, Int32Value(Ok(Get(rsIdBefore, "Value"))));
 
-            // Once clone closes, rs.Requery() succeeds normally
-            Ok(Method(clone, "Close"));
             Ok(Method(rs, "Requery"));
             Assert.Equal(1, Int32Value(Ok(Get(rs, "State"))));
-            Assert.Equal(3, Int32Value(Ok(Get(rs, "RecordCount"))));
+            Assert.Equal(1, Int32Value(Ok(Get(clone, "State"))));
+            Assert.Equal(2, Int32Value(Ok(Get(rs, "RecordCount"))));
+            Ok(Put(rs, "Bookmark", 2.0));
+            AdoFieldsObject rsFieldsAfter = Recover<AdoFieldsObject>(Ok(Get(rs, "Fields")));
+            AdoFieldObject rsIdAfter = Recover<AdoFieldObject>(Ok(Get(rsFieldsAfter, "Item", "ID")));
+            Assert.Equal(3, Int32Value(Ok(Get(rsIdAfter, "Value"))));
+
+            // Closing clone releases the old buffer cleanly without affecting rs's new buffer.
+            Ok(Method(clone, "Close"));
+            Assert.Equal(1, Int32Value(Ok(Get(rs, "State"))));
+            Assert.Equal(2, Int32Value(Ok(Get(rs, "RecordCount"))));
             Ok(Method(rs, "Close"));
 
             // (b) Clone of client static (3,3,1) suppresses RecordsetChangeComplete(adRsnClose=9) on Requery (!_isClone).

@@ -231,7 +231,7 @@ public sealed unsafe class Wave47TrackBComTests : IDisposable
 
         // Reopen: TableDef.ComplexAutoNumber is 1 (matching pgh1) and UPDATEs + AppendOnly=False succeed.
         DatabaseObject dh2 = OpenDb(eng, path);
-        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(File.ReadAllBytes(path).AsSpan((th1.Entry.Id * 4096) + 0x1C, 4)));
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(ReadSharedBytes(path).AsSpan((th1.Entry.Id * 4096) + 0x1C, 4)));
         Ok(Method(dh2, "Execute", "UPDATE H SET M = 'v2'", 128));
         Ok(Method(dh2, "Execute", "UPDATE H SET M = 'v3'", 128));
         Ok(Method(dh2, "Execute", "UPDATE H SET M = 'v4'", 128));
@@ -561,5 +561,13 @@ public sealed unsafe class Wave47TrackBComTests : IDisposable
         string text = Bstrs.Chars(v.Pointer).ToString();
         result.ReleaseUntaken();
         return text;
+    }
+
+    private static byte[] ReadSharedBytes(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] data = new byte[fs.Length];
+        fs.ReadExactly(data);
+        return data;
     }
 }

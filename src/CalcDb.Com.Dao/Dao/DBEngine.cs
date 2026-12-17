@@ -11,6 +11,7 @@ using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
 using CalcDb.Values;
+using CalcDb.Storage.Windows;
 
 namespace CalcDb.Com.Dao;
 
@@ -659,7 +660,8 @@ internal sealed unsafe class DBEngineObject : DaoObject
         }
         catch (IOException)
         {
-            if (TryReadAccdbSharedLockHolder(fullSrc, out string? lockUser, out string? lockMachine))
+            if (fullSrc.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
+                && LockFile.TryReadActiveSharedHolder(fullSrc, out string? lockUser, out string? lockMachine))
             {
                 return Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
             }
@@ -797,6 +799,12 @@ internal sealed unsafe class DBEngineObject : DaoObject
             }
             return CallResult.Fail(Failure.NotImplemented($"CompactDatabase write failed: {ex.Message}"));
         }
+
+        // R-CRASH-1 CRASH-KILL: evidence/r-crash-1-kill/accdb-kill-addnew-pending-compact-first,
+        // mdb-kill-addnew-pending-compact-first, accdb-kill-txn-uncommitted-compact-first,
+        // mdb-kill-txn-uncommitted-compact-first (b:34): remove any orphaned .laccdb/.ldb lock file
+        // left behind by a crashed writer once compaction succeeds (never deleting a lock file held live).
+        LockFile.TryDeleteOrphaned(fullSrc);
 
         return CallResult.Nothing;
     }
@@ -1008,48 +1016,6 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return text;
         }
         return arg != 0 && Args.TypeOf(arg) == VarType.Bstr ? "" : null;
-    }
-
-    private static bool TryReadAccdbSharedLockHolder(string fullSrc, out string? user, out string? machine)
-    {
-        user = null;
-        machine = null;
-        if (!fullSrc.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
-        string lockPath = Path.ChangeExtension(fullSrc, ".laccdb");
-        if (!File.Exists(lockPath))
-        {
-            return false;
-        }
-        try
-        {
-            using var fs = new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            byte[] slot = new byte[64];
-            while (fs.Read(slot, 0, 64) == 64)
-            {
-                if (slot[0] == 0)
-                {
-                    continue;
-                }
-                int machineEnd = Array.IndexOf(slot, (byte)0, 0, 32);
-                int userEnd = Array.IndexOf(slot, (byte)0, 32, 32);
-                string m = Encoding.ASCII.GetString(slot, 0, machineEnd < 0 ? 32 : machineEnd).Trim();
-                string u = Encoding.ASCII.GetString(slot, 32, userEnd < 0 ? 32 : userEnd - 32).Trim();
-                if (m.Length > 0 && u.Length > 0)
-                {
-                    machine = m;
-                    user = u;
-                    return true;
-                }
-            }
-            return false;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     /// <summary>
@@ -1274,8 +1240,15 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         .Method("Rollback", (self, args) => Live(self, w => w.Rollback()))
         .Method("Close", (self, args) => Live(self, w => w.Close()));
 
+    private sealed class ClosedTransactionSession(ComDatabaseSession session, PooledFileSession? heldPooled, bool isOwnWriter)
+    {
+        public ComDatabaseSession Session { get; } = session;
+        public PooledFileSession? HeldPooled { get; set; } = heldPooled;
+        public bool IsOwnWriter { get; set; } = isOwnWriter;
+    }
+
     private readonly List<DatabaseObject> _databases = [];
-    private readonly List<ComDatabaseSession> _closedTransactionSessions = [];
+    private readonly List<ClosedTransactionSession> _closedTransactionSessions = [];
     private readonly bool _isDefault;
     private bool _closed;
     private DatabasesObject? _databasesCollection;
@@ -1492,8 +1465,9 @@ internal sealed unsafe class WorkspaceObject : DaoObject
                     d.RefreshAllOverlaysBeforeWrite(Transactions);
                 }
             }
-            foreach (ComDatabaseSession closedSession in _closedTransactionSessions)
+            foreach (ClosedTransactionSession closedEntry in _closedTransactionSessions)
             {
+                ComDatabaseSession closedSession = closedEntry.Session;
                 if (!closedSession.Closed && Transactions.OverlayOf(closedSession.Cache) is not null)
                 {
                     closedSession.RefreshBeforeWrite(allPages: false);
@@ -2234,19 +2208,30 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         return result;
     }
 
-    internal void TrackClosedTransactionSession(ComDatabaseSession session)
+    internal void TrackClosedTransactionSession(ComDatabaseSession session, PooledFileSession? heldPooled = null, bool isOwnWriter = false)
     {
-        if (!_closedTransactionSessions.Contains(session))
+        for (int i = 0; i < _closedTransactionSessions.Count; i++)
         {
-            _closedTransactionSessions.Add(session);
+            ClosedTransactionSession existing = _closedTransactionSessions[i];
+            if (ReferenceEquals(existing.Session, session))
+            {
+                if (heldPooled is not null && existing.HeldPooled is null)
+                {
+                    existing.HeldPooled = heldPooled;
+                    existing.IsOwnWriter = isOwnWriter;
+                }
+                return;
+            }
         }
+        _closedTransactionSessions.Add(new ClosedTransactionSession(session, heldPooled, isOwnWriter));
     }
 
     private void SettleClosedTransactionSessions()
     {
         for (int i = _closedTransactionSessions.Count - 1; i >= 0; i--)
         {
-            ComDatabaseSession session = _closedTransactionSessions[i];
+            ClosedTransactionSession entry = _closedTransactionSessions[i];
+            ComDatabaseSession session = entry.Session;
             if (session.Closed)
             {
                 _closedTransactionSessions.RemoveAt(i);
@@ -2258,7 +2243,15 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             }
             _closedTransactionSessions.RemoveAt(i);
             bool stillHeld = _databases.Any(d => !d.Closed && d.HoldsSessionCache(session.Cache));
-            if (!stillHeld)
+            if (entry.HeldPooled is { } heldPooled)
+            {
+                if (!stillHeld)
+                {
+                    session.NotifyTransactionSettled(Transactions.Locker);
+                }
+                DatabaseObject.ReleaseDeferredPooledSession(heldPooled, entry.IsOwnWriter, Transactions, stillHeld);
+            }
+            else if (!stillHeld)
             {
                 session.NotifyTransactionSettled(Transactions.Locker);
                 session.FileCoordinator?.UnregisterLocker(Transactions.Locker);

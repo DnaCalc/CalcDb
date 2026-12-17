@@ -22,6 +22,9 @@ public enum Admission
     /// <summary>Reader-only sharing: read access, FILE_SHARE_READ alone, which denies a writer while it is held.</summary>
     ReaderOnly,
 
+    /// <summary>Shared read-only (R-LOCK-1 EX-OPEN, R-LOCK-2 RO-PAIR/RO-ACTUAL): read access with FILE_SHARE_READ | FILE_SHARE_WRITE, admitting concurrent readers and shared writers while denying exclusive opens.</summary>
+    SharedReadOnly,
+
     /// <summary>Read/write with read and write sharing: only for later shared-writing work and byte-range lock tests.</summary>
     SharedReadWrite,
 }
@@ -161,6 +164,7 @@ public sealed unsafe class WindowsFile : IPositionedFile
             Admission.Exclusive => (Kernel32.GenericRead | Kernel32.GenericWrite, 0u),
             Admission.SingleWriterShareRead => (Kernel32.GenericRead | Kernel32.GenericWrite, Kernel32.FileShareRead),
             Admission.ReaderOnly => (Kernel32.GenericRead, Kernel32.FileShareRead),
+            Admission.SharedReadOnly => (Kernel32.GenericRead, Kernel32.FileShareRead | Kernel32.FileShareWrite),
             _ => (Kernel32.GenericRead | Kernel32.GenericWrite, Kernel32.FileShareRead | Kernel32.FileShareWrite),
         };
         SafeFileHandle handle = Kernel32.CreateFile(path, access, share, 0, disposition, Kernel32.FileAttributeNormal | Kernel32.FileFlagOverlapped, 0);

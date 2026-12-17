@@ -86,7 +86,7 @@ public sealed class SessionFile : IPositionedFile
             {
                 lock (_ioGate)
                 {
-                    return _handle is { Admission: Admission.Exclusive or Admission.SingleWriterShareRead };
+                    return _handle is { Admission: Admission.Exclusive or Admission.SingleWriterShareRead or Admission.SharedReadWrite };
                 }
             }
         }
@@ -169,6 +169,44 @@ public sealed class SessionFile : IPositionedFile
             return opened.File is { } file ? new SharedBacking(full, file, registered: false) : null;
         }
 
+        public static SharedBacking? OpenDedicated(string path, Admission admission, out OpenResult opened)
+        {
+            string full = Path.GetFullPath(path);
+            opened = WindowsFile.Open(full, admission);
+            return opened.File is { } file ? new SharedBacking(full, file, registered: false) : null;
+        }
+
+        public OpenResult UpgradeToSharedReadWrite()
+        {
+            lock (_ioGate)
+            {
+                if (_poisoned || _handle is null)
+                {
+                    return new OpenResult(null, _poisonNativeError ?? ErrorInvalidHandle, false);
+                }
+                if (_handle.Admission is Admission.Exclusive or Admission.SharedReadWrite)
+                {
+                    return new OpenResult(_handle, null, false);
+                }
+                // SharedReadOnly (GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE) admits opening a SharedReadWrite
+                // handle alongside it with zero gap, failing Win32 5 on a read-only file or Win32 32 if an external
+                // reader excludes write sharing.
+                OpenResult upgraded = OpenHandle(_fullPath, Admission.SharedReadWrite);
+                if (upgraded.File is not { } file)
+                {
+                    return upgraded;
+                }
+                if (!MatchesIdentity(file.Identity))
+                {
+                    file.Dispose();
+                    return new OpenResult(null, ErrorInvalidHandle, false);
+                }
+                _handle.Dispose();
+                _handle = file;
+                return upgraded;
+            }
+        }
+
         private int _writerLeases;
 
         public string? TakeWriterLease(PageCache cache, IReadOnlyCollection<ulong> pages, ref bool holderHasLease, IFormatPageCipher? cipher = null)
@@ -202,7 +240,7 @@ public sealed class SessionFile : IPositionedFile
                 {
                     return "the session's file handle is no longer valid after a previous reopen failure";
                 }
-                if (_handle.Admission is Admission.Exclusive or Admission.SingleWriterShareRead)
+                if (_handle.Admission is Admission.Exclusive or Admission.SingleWriterShareRead or Admission.SharedReadWrite)
                 {
                     if (!holderHasLease)
                     {
@@ -211,20 +249,24 @@ public sealed class SessionFile : IPositionedFile
                     }
                     return null;
                 }
+                Admission previousAdmission = _handle.Admission;
+                Admission targetAdmission = previousAdmission == Admission.SharedReadOnly
+                    ? Admission.SharedReadWrite
+                    : Admission.SingleWriterShareRead;
                 _handle.Dispose();
                 _handle = null;
-                OpenResult writer = OpenHandle(_fullPath, Admission.SingleWriterShareRead);
+                OpenResult writer = OpenHandle(_fullPath, targetAdmission);
                 if (writer.File is not { } file)
                 {
                     string why = writer.SharingViolation
                         ? "another open of the file excludes the writer lease (II-09 §3 Step 1: read/write access, FILE_SHARE_READ)"
                         : $"the file cannot be opened for writing (Win32 {writer.NativeError})";
-                    return RestoreUnderLock(why);
+                    return RestoreUnderLock(why, previousAdmission);
                 }
                 if (!MatchesIdentity(file.Identity))
                 {
                     file.Dispose();
-                    return RestoreUnderLock("the path names another file object than the session's");
+                    return RestoreUnderLock("the path names another file object than the session's", previousAdmission);
                 }
                 _handle = file;
                 byte[] onDisk = new byte[cache.PageSize];
@@ -250,7 +292,7 @@ public sealed class SessionFile : IPositionedFile
                     {
                         _handle.Dispose();
                         _handle = null;
-                        return RestoreUnderLock($"page {page} changed in the file while the session held no lease");
+                        return RestoreUnderLock($"page {page} changed in the file while the session held no lease", previousAdmission);
                     }
                 }
                 if (!holderHasLease)
@@ -262,9 +304,9 @@ public sealed class SessionFile : IPositionedFile
             }
         }
 
-        private string RestoreUnderLock(string why)
+        private string RestoreUnderLock(string why, Admission restoreAdmission)
         {
-            OpenResult reader = OpenHandle(_fullPath, Admission.ReaderOnly);
+            OpenResult reader = OpenHandle(_fullPath, restoreAdmission);
             if (reader.File is { } file)
             {
                 if (MatchesIdentity(file.Identity))
@@ -417,6 +459,21 @@ public sealed class SessionFile : IPositionedFile
     /// <summary>Open or join the session's reader handle, or the Win32 failure.</summary>
     public static SessionFile? OpenReader(string path, out OpenResult opened) =>
         SharedBacking.OpenOrJoinReader(path, out opened) is { } backing ? new SessionFile(backing) : null;
+
+    /// <summary>
+    /// Open a dedicated OS handle under exact ACE <paramref name="admission"/> flags (R-LOCK-1 EX-OPEN, R-LOCK-2
+    /// RO-PAIR/RO-PERM/RO-ACTUAL): Exclusive RW (<see cref="Admission.Exclusive"/>), Exclusive RO
+    /// (<see cref="Admission.ReaderOnly"/>), Shared RW (<see cref="Admission.SharedReadWrite"/>), or Shared RO
+    /// (<see cref="Admission.SharedReadOnly"/>).
+    /// </summary>
+    public static SessionFile? Open(string path, Admission admission, out OpenResult opened) =>
+        SharedBacking.OpenDedicated(path, admission, out opened) is { } backing ? new SessionFile(backing) : null;
+
+    /// <summary>
+    /// Upgrade a <see cref="Admission.SharedReadOnly"/> session handle to <see cref="Admission.SharedReadWrite"/>
+    /// when a writable in-process DAO binding joins a read-only pooled session (R-LOCK-2 RO-INPROC).
+    /// </summary>
+    public OpenResult UpgradeToSharedReadWrite() => _backing.UpgradeToSharedReadWrite();
 
     /// <summary>Atomically create a new database file under exclusive admission (R-LOCK-1 EX-CREATE, II-09 §3, W-07/new-database-image, r-oracle-1/create-fixture-t1).</summary>
     public static SessionFile? CreateNewExclusive(string path, out OpenResult opened) =>

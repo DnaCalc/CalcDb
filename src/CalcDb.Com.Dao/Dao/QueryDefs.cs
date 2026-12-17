@@ -1774,6 +1774,17 @@ internal sealed unsafe class ParameterObject : DaoObject
                 return Fail(3271, DaoErrors.InvalidPropertyValue);
             }
             uint byteLen = DaoLongValueChunks.BstrByteLength(incoming.Pointer);
+            if (_parameter.DaoType == 10 && byteLen > 0 && (byteLen & 1) != 0)
+            {
+                // r-def-expr-sql/str-parameter-compare-and-length (4eef9022d1.a1 #178-#181: 3-byte 410042 -> "A", LenB=2),
+                // r-fix-wire-ado/param-select-text-fresh (#167-#173: 1-byte 41 -> "", #183-#189: 3-byte 410042 -> "A",
+                // #199-#205: 3-byte fffefd -> "\uFEFF"): DAO Text (DaoType 10) truncates odd-byte BSTRs to whole UTF-16
+                // code units (byteLen & ~1) on assignment; 1-byte odd BSTR stores empty VT_BSTR "", not VT_NULL.
+                NativeVariant truncated = MakeOwnedBstrVariant(new string(Bstrs.Chars(incoming.Pointer)));
+                return _query.TrySetParameterValue(_boundIndex, truncated, unusableTextValue: false)
+                    ? CallResult.Nothing
+                    : Fail(3420, DaoErrors.ObjectInvalid);
+            }
             if (_parameter.DaoType == 12 && byteLen > 0 && IsUnusableTextBstr(incoming.Pointer, byteLen))
             {
                 // r-fix-wire-ado/param-select-text-fresh #279-315: LongText (DaoType 12) lone UTF-16 surrogates (0xD800/0xDC00)

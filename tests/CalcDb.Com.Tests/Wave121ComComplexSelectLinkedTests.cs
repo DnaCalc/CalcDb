@@ -256,8 +256,11 @@ public sealed unsafe class Wave121ComComplexSelectLinkedTests : IDisposable
         return values;
     }
 
-    private static string Sha256Hex(string path) =>
-        Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+    private static string Sha256Hex(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        return Convert.ToHexString(SHA256.HashData(fs));
+    }
 
     // -------------------------------------------------------------------------
     // 1. BUG-CRB-090 — Parent-staged ComplexChildRecordsetObject mutations

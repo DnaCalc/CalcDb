@@ -4817,13 +4817,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return NotImplemented("Recordset.Requery on a non-ACE connection (not recorded)");
         }
-        if (_rows is ClientBatchRowSource reqCb && reqCb.Buffer.HasSharedClones)
-        {
-            // BUG-CRB-040: prevent Requery from silently splitting live Clone() buffers sharing a ClientRowBuffer.
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoRequerySharedCloneBuffer",
-                "Recordset.Requery on a client cursor while another Clone shares its ClientRowBuffer is not recorded"));
-        }
+        // r-q2-ado-misc/book-static-exchange (76665fef5d.a1 ops 32, 92-107): Requery on a client cursor sharing a
+        // ClientRowBuffer with a live Clone detaches this cursor from the shared buffer (_rows.Dispose() decrements
+        // ClientRowBuffer's refcount, keeping the Clone's buffer alive until its own Close) and re-executes into a
+        // fresh ClientRowBuffer so Bookmark positions reflect the requeried rowset.
 
         AdoOpenSession session = _activeConnection.OpenSession!;
         string origSource = _openedOriginalSource;

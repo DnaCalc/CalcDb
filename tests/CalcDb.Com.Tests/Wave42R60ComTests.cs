@@ -227,7 +227,7 @@ public sealed unsafe class Wave42R60ComTests : IDisposable
         Assert.Null(Method(qdfs, "Refresh").Failure);
         Assert.Equal(2, IntOf(Get(qdfs, "Count")));
         Assert.Equal("SELECT ID\r\nFROM T;\r\n", TextOf(Get(As<DispatchObject>(Get(qdfs, "Item", "QTxn")), "SQL")));
-        Assert.Equal(beforeTxn, File.ReadAllBytes(path));
+        Assert.Equal(beforeTxn, ReadSharedBytes(path));
 
         // Nested BeginTrans (Depth > 1) stays cleanly refused as NotImplemented.
         Assert.Null(Method(engine, "BeginTrans").Failure);
@@ -414,5 +414,13 @@ public sealed unsafe class Wave42R60ComTests : IDisposable
         Assert.Equal("> 0", TextOf(Get(roQty, "ValidationRule")));
         Assert.Equal("Qty must be positive", TextOf(Get(roQty, "ValidationText")));
         Assert.Null(Method(ro, "Close").Failure);
+    }
+
+    private static byte[] ReadSharedBytes(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] data = new byte[fs.Length];
+        fs.ReadExactly(data);
+        return data;
     }
 }

@@ -846,11 +846,37 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return OpenDatabaseExclusiveConflictFailure(workspace, name, exclusive, holderKind, holderExclusive);
         }
-        if (SessionFile.OpenReader(full, out OpenResult opened) is not { } file)
+        Admission admission = (exclusive, readOnly) switch
         {
+            (true, false) => Admission.Exclusive,
+            (true, true) => Admission.ReaderOnly,
+            (false, false) => Admission.SharedReadWrite,
+            (false, true) => Admission.SharedReadOnly,
+        };
+        if (SessionFile.Open(full, admission, out OpenResult opened) is not { } file)
+        {
+            if (opened.NativeError == 5)
+            {
+                // R-LOCK-1 EX-PERM, R-LOCK-2 RO-PERM: evidence/r-lock-perm/accdb-db-readonly-all-modes #5/#35,
+                // mdb-db-readonly-all-modes #5/#35, accdb-readonly-db-two-readers b:18, mdb-readonly-db-two-readers b:18,
+                // accdb-db-and-lockfile-readonly #7, mdb-db-and-lockfile-readonly #7:
+                // Win32 ERROR_ACCESS_DENIED (5) on a read-only database opened writable fails DAO 3051 without IErrorInfo.
+                return workspace.Fail(3051, DaoErrors.CannotOpenOrWriteFile(name));
+            }
             if (opened.SharingViolation)
             {
-                // r-err-1b/lock-native-sharenone-open #7; r-lock-1-2/{accdb,mdb}-native-rw-share0-then-dao-{shared,excl}-{ro,rw} #3:
+                if (exclusive
+                    && full.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
+                    && LockFile.TryReadActiveSharedHolder(full, out string? lockUser, out string? lockMachine))
+                {
+                    // R-LOCK-1 EX-OPEN: evidence/r-lock-1-2/accdb-dao-shared-ro-then-dao-excl-rw,
+                    // accdb-dao-shared-rw-then-dao-excl-rw, accdb-dao-shared-rw-then-dao-excl-ro:
+                    // exclusive open of an ACCDB held shared via .laccdb fails DAO 3704 from DAO.Workspace without IErrorInfo.
+                    return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
+                }
+                // R-LOCK-1 EX-OPEN: r-err-1b/lock-native-sharenone-open #7; r-lock-1-2/*-dao-*-then-dao-*,
+                // *-native-r-shareread-then-dao-*-rw, *-native-rw-share0-then-dao-*;
+                // r-q-cat-txn-lock/ex-life-child-and-transaction-owner:
                 // Win32 ERROR_SHARING_VIOLATION (32) fails DAO 3045 from DAO.Workspace without IErrorInfo.
                 return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
             }
@@ -902,6 +928,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 encryptedFile.Dispose();
                 file.Dispose();
                 FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
+                if (lockError == 5)
+                {
+                    // R-LOCK-1 EX-PERM, R-LOCK-2 RO-PERM: evidence/r-lock-perm/accdb-readonly-lockfile-all-modes,
+                    // mdb-readonly-lockfile-all-modes, accdb-db-and-lockfile-readonly, mdb-db-and-lockfile-readonly:
+                    // read-only .laccdb/.ldb fails 3050 ("Could not lock file.") on shared RO (#22) and 3051 naming
+                    // the lock file on shared RW (#7), both from DAO.Workspace without IErrorInfo.
+                    return readOnly
+                        ? workspace.Fail(3050, DaoErrors.CouldNotLockFile)
+                        : workspace.Fail(3051, DaoErrors.CannotOpenOrWriteFile(LockFile.PathFor(name)));
+                }
                 return CallResult.Fail(Failure.NotImplemented($"OpenDatabase when the lock file cannot be joined (Win32 {lockError}; folder and lock-file permissions are T-LOCK-11)"));
             }
         }
@@ -981,12 +1017,29 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (!readOnly && session.ReadOnly)
         {
+            OpenResult upgrade = session.UpgradeFileToSharedReadWrite();
+            if (!upgrade.Succeeded)
+            {
+                if (upgrade.NativeError == 5)
+                {
+                    return workspace.Fail(3051, DaoErrors.CannotOpenOrWriteFile(name));
+                }
+                if (upgrade.SharingViolation)
+                {
+                    return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+                }
+                return CallResult.Fail(Failure.NotImplemented($"OpenDatabase read/write beside a read-only binding when the file cannot be upgraded to read/write (Win32 {upgrade.NativeError})"));
+            }
             LockFile? writerSlot = null;
             if (!session.Exclusive)
             {
                 writerSlot = LockFile.Join(full, Environment.MachineName, workspace.UserName, out int? lockError);
                 if (writerSlot is null)
                 {
+                    if (lockError == 5)
+                    {
+                        return workspace.Fail(3051, DaoErrors.CannotOpenOrWriteFile(LockFile.PathFor(name)));
+                    }
                     return CallResult.Fail(Failure.NotImplemented($"OpenDatabase read/write beside a read-only binding when the lock file cannot be joined (Win32 {lockError}; T-LOCK-11)"));
                 }
             }
@@ -2552,6 +2605,15 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             if (!ReadOnly && joinedSession.ReadOnly)
             {
+                OpenResult upgrade = joinedSession.UpgradeFileToSharedReadWrite();
+                if (!upgrade.Succeeded)
+                {
+                    error = upgrade.SharingViolation ? LinkedTargetError.FileInUse : LinkedTargetError.ReadFailure;
+                    failure = upgrade.SharingViolation
+                        ? DaoErrors.FileAlreadyInUse(fullPath)
+                        : $"linked database '{fullPath}' could not be upgraded to read/write (Win32 {upgrade.NativeError})";
+                    return null;
+                }
                 LockFile? writerSlot = null;
                 if (!joinedSession.Exclusive)
                 {
@@ -2589,7 +2651,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             failure = DaoErrors.FileAlreadyInUse(fullPath);
             return null;
         }
-        if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
+        if (SessionFile.Open(fullPath, ReadOnly ? Admission.SharedReadOnly : Admission.SharedReadWrite, out OpenResult opened) is not { } file)
         {
             error = opened.PathNotFound ? LinkedTargetError.FileNotFound : LinkedTargetError.ReadFailure;
             failure = $"linked database '{fullPath}' could not be opened (Win32 {opened.NativeError})";
@@ -3053,7 +3115,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             detail = DaoErrors.FileAlreadyInUse(fullPath);
             return false;
         }
-        if (SessionFile.OpenReader(fullPath, out OpenResult opened) is not { } file)
+        if (SessionFile.Open(fullPath, Admission.SharedReadOnly, out OpenResult opened) is not { } file)
         {
             error = opened.PathNotFound ? LinkedTargetError.FileNotFound : LinkedTargetError.ReadFailure;
             detail = $"cannot open linked database '{fullPath}' for reading (Win32 {opened.NativeError})";
@@ -6360,6 +6422,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         _recordsets.Clear();
         ClearOverlaySchemaCache(forceDisposeAll: true);
+        _sql?.Dispose();
+        _sql = null;
         _readOnlyFirstView?.Dispose();
         _readOnlyFirstView = null;
         (PooledFileSession Pooled, bool IsOwnWriter)[] linked = [.. _linkedSessions.Values];
@@ -6414,6 +6478,25 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         ComDatabaseSession session = pooled.Session;
         CallResult closing = CallResult.Nothing;
+        bool sameWorkspaceStillOpen = Engine.Sessions.Any(d =>
+            !ReferenceEquals(d, this) && !d.Closed && d.HoldsSessionCache(session.Cache, _workspace));
+        bool stillParticipating = !sameWorkspaceStillOpen
+            && _workspace.Transactions.Depth > 0
+            && (_workspace.Transactions.HasParticipant(session.Cache)
+                || _workspace.Transactions.HasPendingRollbackGuard(session.Cache));
+        if (stillParticipating)
+        {
+            // R-LOCK-1 EX-LIFE: evidence/r-q-cat-txn-lock/ex-life-child-and-transaction-owner (a5..a7),
+            // evidence/r-txn-1/exhaust-locks-close: an active Workspace transaction keeps the session's OS handle
+            // and lock file alive after Database.Close / Release until CommitTrans, Rollback, or Workspace close.
+            _workspace.Transactions.EndLazyBurst(session.Cache);
+            _workspace.TrackClosedTransactionSession(session, pooled, isOwnWriter);
+            if (recordCountersOnLast)
+            {
+                _openOnThread?.Remove(this);
+            }
+            return CallResult.Nothing;
+        }
         bool lastHolder = FileSessionPool.Release(pooled, isOwnWriter);
         if (lastHolder)
         {
@@ -6423,34 +6506,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
         else
         {
             _workspace.Transactions.EndLazyBurst(session.Cache);
-            bool sameWorkspaceStillOpen = Engine.Sessions.Any(d =>
-                !ReferenceEquals(d, this) && d.HoldsSessionCache(session.Cache, _workspace));
             if (!sameWorkspaceStillOpen)
             {
                 (MutationOpen defOpen, string? defDetail) = _workspace.Transactions.FlushDeferredCatalogCommitIfAny(session.Cache);
-                bool stillParticipating = _workspace.Transactions.HasParticipant(session.Cache)
-                    || _workspace.Transactions.HasPendingRollbackGuard(session.Cache);
                 if (defOpen != MutationOpen.None)
                 {
                     closing = EditPublication.Open(defOpen, "Database.Close could not write its closing commit: " + defDetail);
-                    if (stillParticipating)
-                    {
-                        _workspace.TrackClosedTransactionSession(session);
-                    }
-                    else
-                    {
-                        session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
-                    }
-                }
-                else if (!stillParticipating)
-                {
-                    _workspace.Transactions.TransferCloseObligationsTo(session.Cache, pooled.DeferredObligations);
-                    session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
                 }
                 else
                 {
-                    _workspace.TrackClosedTransactionSession(session);
+                    _workspace.Transactions.TransferCloseObligationsTo(session.Cache, pooled.DeferredObligations);
                 }
+                session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
             }
         }
         bool removedFromThread = recordCountersOnLast && _openOnThread?.Remove(this) == true;
@@ -6490,7 +6557,37 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// remaining deferred catalog commits, and consolidates all close-commit obligations across closed Workspaces into a
     /// single closing commit (<c>evidence/r-q52-ddl-make-domain/mh-twows-both-close-commit-accdb</c>, <c>-mdb</c>).
     /// </summary>
-    private CallResult CloseCommitSession(PooledFileSession pooled)
+    /// <summary>
+    /// Release a <see cref="PooledFileSession"/> whose lifetime was extended past <see cref="DatabaseObject"/> close
+    /// because its <see cref="WorkspaceObject"/> still owned an active transaction on <see cref="ComDatabaseSession.Cache"/>
+    /// (R-LOCK-1 EX-LIFE: <c>evidence/r-q-cat-txn-lock/ex-life-child-and-transaction-owner</c> a5..a7;
+    /// <c>evidence/r-txn-1/exhaust-locks-close</c>).
+    /// </summary>
+    internal static void ReleaseDeferredPooledSession(PooledFileSession pooled, bool isOwnWriter, TransactionCoordinator coordinator, bool stillHeldInWorkspace = false)
+    {
+        ComDatabaseSession session = pooled.Session;
+        bool lastHolder = FileSessionPool.Release(pooled, isOwnWriter);
+        if (lastHolder)
+        {
+            session.RefreshBeforeWrite(allPages: false);
+            _ = CloseCommitSession(pooled, coordinator);
+            session.FileCoordinator?.UnregisterLocker(coordinator.Locker);
+            session.DisposeFile();
+            session.DisposeLockFile();
+            session.DisposeEditContexts();
+        }
+        else if (!stillHeldInWorkspace)
+        {
+            coordinator.EndLazyBurst(session.Cache);
+            _ = coordinator.FlushDeferredCatalogCommitIfAny(session.Cache);
+            coordinator.TransferCloseObligationsTo(session.Cache, pooled.DeferredObligations);
+            session.FileCoordinator?.UnregisterLocker(coordinator.Locker);
+        }
+    }
+
+    private CallResult CloseCommitSession(PooledFileSession pooled) => CloseCommitSession(pooled, _workspace.Transactions);
+
+    private static CallResult CloseCommitSession(PooledFileSession pooled, TransactionCoordinator fallbackCoordinator)
     {
         ComDatabaseSession session = pooled.Session;
         List<TransactionCoordinator>? owing = null;
@@ -6506,7 +6603,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Nothing;
         }
-        TransactionCoordinator primary = owing is { Count: > 0 } ? owing[0] : _workspace.Transactions;
+        TransactionCoordinator primary = owing is { Count: > 0 } ? owing[0] : fallbackCoordinator;
         primary.AdoptCloseObligations(session.Cache, pooled.DeferredObligations);
         if (owing is { Count: > 1 })
         {

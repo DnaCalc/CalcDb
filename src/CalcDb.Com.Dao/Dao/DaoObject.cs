@@ -122,6 +122,13 @@ internal static class DaoErrors
     public static string AlreadyOpenedByUser(string user, string machine) =>
         $"You attempted to open a database that is already opened by user '{user}' on machine '{machine}'. Try again when the database is available.";
 
+    /// <summary>3050 (R-LOCK-1 EX-PERM, R-LOCK-2 RO-PERM: evidence/r-lock-perm/accdb-readonly-lockfile-all-modes, mdb-readonly-lockfile-all-modes, accdb-db-and-lockfile-readonly, mdb-db-and-lockfile-readonly #22).</summary>
+    public const string CouldNotLockFile = "Could not lock file.";
+
+    /// <summary>3051 (R-LOCK-1 EX-PERM, R-LOCK-2 RO-PERM: evidence/r-lock-perm/accdb-db-readonly-all-modes, mdb-db-readonly-all-modes, accdb-readonly-db-two-readers, mdb-readonly-db-two-readers, accdb-readonly-lockfile-all-modes, mdb-readonly-lockfile-all-modes, accdb-db-and-lockfile-readonly, mdb-db-and-lockfile-readonly).</summary>
+    public static string CannotOpenOrWriteFile(string path) =>
+        $"The Microsoft Access database engine cannot open or write to the file '{path}'. It is already opened exclusively by another user, or you need permission to view and write its data.";
+
     /// <summary>3246 (r-cat-1/create-accdb-in-transaction).</summary>
     public const string NotSupportedInTransactions = "Operation not supported in transactions.";
 

@@ -437,9 +437,11 @@ public sealed unsafe class Wave104ComSafetyAndParamsTests : ComManagedTestBase
         Ok(Method(exclTargetCn, "Close"));
 
         // Once exclusive holder closes, LinkedTargetSession.Open, DAO, and ADO linked reads succeed (transient FileInUse was not cached).
-        using LinkedTargetSession? directOk = LinkedTargetSession.Open(targetPath, out LinkedTargetError okErr, out _);
-        Assert.NotNull(directOk);
-        Assert.Equal(LinkedTargetError.None, okErr);
+        using (LinkedTargetSession? directOk = LinkedTargetSession.Open(targetPath, out LinkedTargetError okErr, out _))
+        {
+            Assert.NotNull(directOk);
+            Assert.Equal(LinkedTargetError.None, okErr);
+        }
 
         CalcDb.Com.Ado.RecordsetObject adoRsAfter = CreateAdoRecordset();
         Ok(Method(adoRsAfter, "Open", "SELECT ID, V FROM LK", adoHost, 0, 1, 1));

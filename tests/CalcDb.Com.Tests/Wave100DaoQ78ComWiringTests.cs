@@ -126,7 +126,7 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
         DispatchObject errs1After = Recover<DispatchObject>(Ok(Get(eng, "Errors")));
         Assert.Equal((short)1, Int16Value(Ok(Get(errs1After, "Count"))));
         Assert.Equal(3024, Int32Value(Ok(Get(Item(errs1After, 0), "Number"))));
-        Assert.Equal(Sha256Hex(p0), Sha256Hex(File.ReadAllBytes(s1Path)));
+        Assert.Equal(Sha256Hex(p0), Sha256Hex(ReadSharedBytes(s1Path)));
 
         Failure cancelAfterNoOp = Fail(Method(cs1, "CancelUpdate"));
         Assert.Equal(3020, cancelAfterNoOp.Number);
@@ -165,7 +165,7 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
         Ok(Method(rs2, "CancelUpdate"));
         Assert.Equal(3420, Fail(Method(cs2, "Close")).Number);
         Ok(Method(rs2, "Close"));
-        Assert.Equal(Sha256Hex(p2), Sha256Hex(File.ReadAllBytes(s23Path)));
+        Assert.Equal(Sha256Hex(p2), Sha256Hex(ReadSharedBytes(s23Path)));
         Ok(Method(db2, "Close"));
         Assert.Equal(Sha256Hex(expectedP5), Sha256Hex(File.ReadAllBytes(s23Path)));
 
@@ -218,7 +218,7 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
         Ok(Put(lkp, "Attributes", 0));
         Assert.Equal(DbAttachedTable, Int32Value(Ok(Get(lkp, "Attributes"))));
         Assert.Equal(connectBefore, TextValue(Ok(Get(lkp, "Connect"))));
-        Assert.Equal(Sha256Hex(p2), Sha256Hex(File.ReadAllBytes(dbPath)));
+        Assert.Equal(Sha256Hex(p2), Sha256Hex(ReadSharedBytes(dbPath)));
 
         // Refused neighbours: Attributes = 1 on LKP or Attributes = 0 on LK (no saved password) stay honestly refused;
         // plain LK (Connect == null, Flags == 0x00200000) still exposes Attributes == 0x40000000 without dbAttachSavePWD.
@@ -545,5 +545,13 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
         short value = unchecked((short)v.Int64);
         result.ReleaseUntaken();
         return value;
+    }
+
+    private static byte[] ReadSharedBytes(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        byte[] data = new byte[fs.Length];
+        fs.ReadExactly(data);
+        return data;
     }
 }
