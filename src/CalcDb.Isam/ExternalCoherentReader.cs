@@ -80,7 +80,11 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
             NativeIntentRole.ReadTopology,
             SourcePage: sourcePage,
             SourceSlot: sourceSlot,
-            LinkEncoding: ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage);
+            LinkEncoding: ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage,
+            LongValueExpectation: new ExternalLongValueExpectation(
+                IsChain: plan.Form == LongValueForm.Chain,
+                ExpectedLength: plan.Length,
+                ExpectedStamp: plan.OpaqueWord));
         return true;
     }
 
@@ -391,21 +395,29 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
             return Fail($"LVAL page {target.PageNumber} slot {slot} is marked deleted.");
         }
 
-        if (!isContinuation && _expectedLongValue is { Form: LongValueForm.Chain } chainPlan)
+        ExternalLongValueExpectation? expectation = target.LongValueExpectation
+            ?? (_expectedLongValue is { } fallback
+                ? new ExternalLongValueExpectation(
+                    IsChain: fallback.Form == LongValueForm.Chain,
+                    ExpectedLength: fallback.Length,
+                    ExpectedStamp: fallback.OpaqueWord)
+                : null);
+
+        if (!isContinuation && expectation is { IsChain: true } chainPlan)
         {
             uint pageStamp = (uint)_format.DataPage.Stamp.Read(pageBytes);
-            if (chainPlan.OpaqueWord != 0 && pageStamp != chainPlan.OpaqueWord)
+            if (chainPlan.ExpectedStamp != 0 && pageStamp != chainPlan.ExpectedStamp)
             {
-                return Fail($"LVAL root page {target.PageNumber} stamp 0x{pageStamp:X8} does not match expected chain stamp 0x{chainPlan.OpaqueWord:X8}.");
+                return Fail($"LVAL root page {target.PageNumber} stamp 0x{pageStamp:X8} does not match expected chain stamp 0x{chainPlan.ExpectedStamp:X8}.");
             }
         }
 
-        bool expectChainLink = isContinuation || _expectedLongValue is { Form: LongValueForm.Chain };
+        bool expectChainLink = isContinuation || expectation is { IsChain: true };
         if (!expectChainLink)
         {
-            if (_expectedLongValue is { Form: LongValueForm.SingleRow } single && s.Length < single.Length)
+            if (expectation is { IsChain: false } single && s.Length < single.ExpectedLength)
             {
-                return Fail($"Single-row LVAL slot {slot} on page {target.PageNumber} length {s.Length} is shorter than expected {single.Length}.");
+                return Fail($"Single-row LVAL slot {slot} on page {target.PageNumber} length {s.Length} is shorter than expected {single.ExpectedLength}.");
             }
             return Valid(BuildLink(target));
         }
@@ -442,7 +454,8 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
             RequiredRole: NativeIntentRole.ReadTopology,
             SourcePage: target.PageNumber,
             SourceSlot: slot,
-            LinkEncoding: ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage);
+            LinkEncoding: ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage,
+            LongValueExpectation: expectation);
         return new ExternalValidationOutcome(true, DiscoveredReferences: [continuation], VerifiedLinks: BuildLinkList(target));
     }
 

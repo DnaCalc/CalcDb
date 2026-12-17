@@ -73,7 +73,8 @@ public static class ConservativeRepairer
                 TargetFormat: audit.Format!.Value,
                 TargetSortOrder: audit.SortOrder,
                 TargetCodePage: audit.CodePage == 0 ? NewDatabaseRequest.WesternCodePage : audit.CodePage,
-                CreationDateBits: deterministicCreationBits);
+                CreationDateBits: deterministicCreationBits,
+                ResolveRelativeLinks: false);
             CompactResult cleanCompact = DatabaseCompactor.Compact(sourceImage.ToArray(), cleanReq, d);
             if (cleanCompact.Succeeded && cleanCompact.Image is not null)
             {
@@ -443,7 +444,8 @@ public static class ConservativeRepairer
             retainedRels,
             audit.ComplexColsDef,
             retainedComplexCols,
-            retainedTables);
+            retainedTables,
+            resolveRelativeLinks: false);
 
         if (!buildResult.Succeeded || buildResult.Image is null)
         {
