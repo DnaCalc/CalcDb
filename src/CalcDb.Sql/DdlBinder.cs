@@ -1066,6 +1066,10 @@ public static class DdlBinder
         {
             return Fail(compiled.Failure!, out failure);
         }
+        if (stmt.Parameters.Count == 0 && compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter))
+        {
+            return Fail(BindOpen("NotModelled.DdlCreateProcedureInlineParameters", $"CREATE PROCEDURE '{stmt.ProcedureName}' with an inline PARAMETERS clause inside the body is not recorded (r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-* declares parameters in the procedure header)"), out failure);
+        }
         if (compiled.Family is not (QueryFamily.Select or QueryFamily.Update))
         {
             return Fail(BindOpen("NotModelled.DdlCreateProcedureBody", $"CREATE PROCEDURE '{stmt.ProcedureName}' with body family {compiled.Family} is not recorded (r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-* records SELECT and UPDATE)"), out failure);

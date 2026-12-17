@@ -5390,12 +5390,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ? CallResult.Fail(Failure.NotModelled(f.NotModelled!, f.Message))
                 : CallResult.Fail(Failure.Dao(f.Number, "DAO.QueryDef", f.Message));
         }
-        if (Profile.Format == FileFormat.Jet4
-            && compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter && r.Flag is 19 or 20))
+        if (compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter && r.Flag is 19 or 20))
         {
             return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.QueryDefParameterTypeMdb",
-                "QueryDef.SQL put with PARAMETERS BigInt (19) or DateTime2 (20) on Jet 4 MDB (only ACCDB is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
+                "NotModelled.QueryDefSqlPutParameterType",
+                "QueryDef.SQL put with PARAMETERS BigInt (19) or DateTime2 (20) (only ACCDB CreateQueryDef is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {

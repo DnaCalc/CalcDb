@@ -194,6 +194,14 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
                 "CreateQueryDef",
                 "QDtSel",
                 "PARAMETERS p DateTime2; SELECT ID, D, p AS pv FROM TDt WHERE D = p ORDER BY ID;")));
+            QueryDefObject qAccdbPlain = Recover<QueryDefObject>(Ok(Method(accdb, "CreateQueryDef", "QPlainAccdb", "SELECT ID FROM TBi;")));
+            AssertNotModelled(
+                Put(qAccdbPlain, "SQL", "PARAMETERS p BigInt; SELECT ID FROM TBi WHERE B = p;"),
+                "NotModelled.QueryDefSqlPutParameterType");
+            AssertNotModelled(
+                Put(qAccdbPlain, "SQL", "PARAMETERS p DateTime2; SELECT ID FROM TDt WHERE D = p;"),
+                "NotModelled.QueryDefSqlPutParameterType");
+            Ok(Method(qAccdbPlain, "Close"));
             Ok(Method(qBi, "Close"));
             Ok(Method(qDt, "Close"));
         }
@@ -202,7 +210,8 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
             Ok(Method(accdb, "Close"));
         }
 
-        // MDB: PARAMETERS BigInt / DateTime2 stays refused by name on both CreateQueryDef and QueryDef.SQL put.
+        // MDB: PARAMETERS BigInt / DateTime2 stays refused by name on CreateQueryDef (NotModelled.QueryDefParameterTypeMdb)
+        // and QueryDef.SQL put (NotModelled.QueryDefSqlPutParameterType).
         string mdbPath = CreateSampleDatabase(".mdb", DbVersion40);
         DatabaseObject mdb = OpenDaoPath(mdbPath, exclusive: false, readOnly: false, engine: eng);
         try
@@ -217,10 +226,10 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
             QueryDefObject qPlain = Recover<QueryDefObject>(Ok(Method(mdb, "CreateQueryDef", "QPlain", "SELECT ID FROM Parent;")));
             AssertNotModelled(
                 Put(qPlain, "SQL", "PARAMETERS p BigInt; SELECT ID FROM Parent WHERE ID = p;"),
-                "NotModelled.QueryDefParameterTypeMdb");
+                "NotModelled.QueryDefSqlPutParameterType");
             AssertNotModelled(
                 Put(qPlain, "SQL", "PARAMETERS p DateTime2; SELECT ID FROM Parent WHERE ID = p;"),
-                "NotModelled.QueryDefParameterTypeMdb");
+                "NotModelled.QueryDefSqlPutParameterType");
             Ok(Method(qPlain, "Close"));
         }
         finally
@@ -260,7 +269,15 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
                 }
             }
 
-            // ODBC connects cleanly beside live DAO SharedReadWrite and reads rows.
+            // OLE DB Mode=DB_MODE_SHARE_EXCLUSIVE (12) MUST still fail beside live DAO SharedReadWrite (Gate 4 F2a).
+            int oleDbExclModeHr = TryInitializeOleDb(path, out nint exclModeDso, mode: OleDbConstants.DB_MODE_SHARE_EXCLUSIVE);
+            if (exclModeDso != 0)
+            {
+                ComRelease(exclModeDso);
+            }
+            Assert.NotEqual(HResults.S_OK, oleDbExclModeHr);
+
+            // ODBC connects cleanly beside live DAO SharedReadWrite, reads rows, and refuses uncoordinated writes (Gate 4 F2b).
             Assert.Equal(SQL_SUCCESS, TryConnectOdbc(path, out nint hEnv, out nint hDbc));
             try
             {
@@ -283,6 +300,21 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
                 {
                     OdbcApi.SQLFreeHandle(SQL_HANDLE_STMT, hStmt);
                 }
+
+                nint hWriteStmt = 0;
+                Assert.Equal(SQL_SUCCESS, OdbcApi.SQLAllocHandle(SQL_HANDLE_STMT, hDbc, &hWriteStmt));
+                try
+                {
+                    const string insertSql = "INSERT INTO Parent (ID, Name, Amount) VALUES (99, 'OdbcBlocked', 1)";
+                    fixed (char* pSql = insertSql)
+                    {
+                        Assert.Equal(SQL_ERROR, OdbcApi.SQLExecDirectW(hWriteStmt, (ushort*)pSql, insertSql.Length));
+                    }
+                }
+                finally
+                {
+                    OdbcApi.SQLFreeHandle(SQL_HANDLE_STMT, hWriteStmt);
+                }
             }
             finally
             {
@@ -294,7 +326,7 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
             Ok(Method(daoRw, "Close"));
         }
 
-        // 2. Live DAO Exclusive handle (FILE_SHARE_NONE) still blocks both OLE DB and ODBC.
+        // 2. Live DAO Exclusive+ReadWrite handle (FILE_SHARE_NONE) blocks both OLE DB and ODBC.
         DatabaseObject daoExcl = OpenDaoPath(path, exclusive: true, readOnly: false, engine: eng);
         try
         {
@@ -312,6 +344,26 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
         finally
         {
             Ok(Method(daoExcl, "Close"));
+        }
+
+        // 3. Live DAO Exclusive+ReadOnly handle (Admission.ReaderOnly) blocks writable OLE DB and writable ODBC via FileSessionPool (Gate 4 F2c).
+        DatabaseObject daoExclRo = OpenDaoPath(path, exclusive: true, readOnly: true, engine: eng);
+        try
+        {
+            int oleDbWrHr = TryInitializeOleDb(path, out nint wrDso, mode: OleDbConstants.DB_MODE_READWRITE);
+            if (wrDso != 0)
+            {
+                ComRelease(wrDso);
+            }
+            Assert.NotEqual(HResults.S_OK, oleDbWrHr);
+
+            short odbcWrRc = TryConnectOdbc(path, out nint wrEnv, out nint wrDbc);
+            DisconnectAndFreeOdbc(wrEnv, wrDbc);
+            Assert.Equal(SQL_ERROR, odbcWrRc);
+        }
+        finally
+        {
+            Ok(Method(daoExclRo, "Close"));
         }
     }
 
@@ -373,7 +425,7 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
         return BitConverter.ToUInt32(header, 0x62);
     }
 
-    private static int TryInitializeOleDb(string dbPath, out nint dataSourceOut)
+    private static int TryInitializeOleDb(string dbPath, out nint dataSourceOut, int? mode = null)
     {
         dataSourceOut = 0;
         Guid clsid = OleDbDataSourceObject.OwnClsid;
@@ -409,20 +461,30 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
             }
             try
             {
-                DbProp[] propArr =
-                [
+                var propList = new List<DbProp>
+                {
                     new()
                     {
                         PropertyId = OleDbPropIds.InitDataSource,
                         Options = OleDbConstants.DBPROPOPTIONS_REQUIRED,
                         Value = OleDbVariantHelper.FromBstr(dbPath),
                     },
-                ];
+                };
+                if (mode is { } m)
+                {
+                    propList.Add(new DbProp
+                    {
+                        PropertyId = OleDbPropIds.InitMode,
+                        Options = OleDbConstants.DBPROPOPTIONS_REQUIRED,
+                        Value = OleDbVariantHelper.FromI4(m),
+                    });
+                }
+                DbProp[] propArr = [.. propList];
                 try
                 {
                     fixed (DbProp* pProps = propArr)
                     {
-                        var set = new DbPropSet { Properties = pProps, PropertyCount = 1, PropertySetGuid = OleDbPropSetGuids.DbInit };
+                        var set = new DbPropSet { Properties = pProps, PropertyCount = (uint)propArr.Length, PropertySetGuid = OleDbPropSetGuids.DbInit };
                         delegate* unmanaged[Stdcall]<nint, uint, DbPropSet*, int> setProps =
                             *(delegate* unmanaged[Stdcall]<nint, uint, DbPropSet*, int>*)((*(nint*)props) + 5 * sizeof(nint));
                         hr = setProps(props, 1, &set);
@@ -436,7 +498,10 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
                 {
                     fixed (DbProp* pProps = propArr)
                     {
-                        OleDbTaskMem.ClearVariant(&pProps[0].Value);
+                        for (int i = 0; i < propArr.Length; i++)
+                        {
+                            OleDbTaskMem.ClearVariant(&pProps[i].Value);
+                        }
                     }
                 }
             }

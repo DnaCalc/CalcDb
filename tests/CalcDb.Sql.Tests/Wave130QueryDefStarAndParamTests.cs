@@ -162,6 +162,14 @@ public sealed class Wave130QueryDefStarAndParamTests
     [InlineData("PARAMETERS pName Text(20); SELECT * FROM T WHERE Name = pName;", "NotModelled.QueryDefStarWithClauses")]
     [InlineData("PARAMETERS p BigInt; SELECT * FROM T WHERE B = p;", "NotModelled.QueryDefStarWithClauses")]
     [InlineData("PARAMETERS p DateTime2; SELECT * FROM T WHERE D = p;", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("PARAMETERS p1 Long, p2 Long; SELECT * FROM T WHERE ID = p1 OR ID = p2;", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("PARAMETERS pD Double; SELECT * FROM T WHERE V = pD;", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("PARAMETERS pDt DateTime; SELECT * FROM T WHERE D = pDt;", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("PARAMETERS pB Bit; SELECT * FROM T WHERE F = pB;", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("PARAMETERS p BigInt; UPDATE T SET B = p WHERE ID = 1;", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS p DateTime2; UPDATE T SET D = p WHERE ID = 1;", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS p BigInt; DELETE FROM T WHERE B = p;", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS p DateTime2; DELETE FROM T WHERE D = p;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pVal Value; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pS Single; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pG Guid; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
@@ -173,6 +181,42 @@ public sealed class Wave130QueryDefStarAndParamTests
         Assert.False(compiled.Succeeded);
         Assert.NotNull(compiled.Failure);
         Assert.Equal(expectedNotModelled, compiled.Failure!.NotModelled);
+    }
+
+    [Theory]
+    [InlineData("PARAMETERS pId Long; SELECT * FROM T WHERE ID = pId;", "NotModelled.QueryDefStarWithClauses")]
+    [InlineData("PARAMETERS p BigInt; SELECT ID FROM T WHERE B = p;", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS p DateTime2; SELECT ID FROM T WHERE D = p;", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS pid Long, pv BigInt; INSERT INTO T (ID, B) VALUES (pid, pv);", "NotModelled.QueryDefParameterType")]
+    [InlineData("PARAMETERS pid Long, pv DateTime2; INSERT INTO T (ID, D) VALUES (pid, pv);", "NotModelled.QueryDefParameterType")]
+    public void Ado_ddl_start_flag_refuses_dao_only_star_params_and_bigint_datetime2_params(string sql, string expectedNotModelled)
+    {
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql, isAdoDdl: true);
+        Assert.False(compiled.Succeeded);
+        Assert.NotNull(compiled.Failure);
+        Assert.Equal(expectedNotModelled, compiled.Failure!.NotModelled);
+    }
+
+    [Fact]
+    public void Create_procedure_inline_parameters_in_body_is_refused_by_name()
+    {
+        byte[] emptyAccdb = ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(
+            "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8");
+        using var db = new WritableSqlFixture(emptyAccdb);
+        DdlStatement? stmt = DdlParser.Parse(
+            "CREATE PROCEDURE PInline AS PARAMETERS p Long; SELECT ID FROM T WHERE ID = p;",
+            out SqlFailure? parseFailure,
+            allowAdoCheck: true);
+        Assert.NotNull(stmt);
+        Assert.Null(parseFailure);
+        BoundDdl? bound = DdlBinder.Bind(
+            stmt!,
+            db,
+            out SqlFailure? failure,
+            route: SchemaRoute.Ado);
+        Assert.Null(bound);
+        Assert.NotNull(failure);
+        Assert.Equal("NotModelled.DdlCreateProcedureInlineParameters", failure!.NotModelled);
     }
 
     private static void VerifyAgainstRecordQuery(byte[] aceImage, string queryName, string sql, short[] expectedParamFlags)
