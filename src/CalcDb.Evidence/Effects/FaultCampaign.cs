@@ -105,9 +105,16 @@ public sealed record FaultPlan
         }
 
         FaultTarget[] nextPrerequisites = [.. PrerequisiteFaults, NextTarget];
-        ScheduleConstraint[] combinedConstraints = observedConstraints.Count > 0
-            ? [.. observedConstraints]
-            : [.. ScheduleConstraints];
+        var mergedConstraints = new SortedDictionary<int, ScheduleConstraint>();
+        foreach (ScheduleConstraint c in ScheduleConstraints)
+        {
+            mergedConstraints[c.StepIndex] = c;
+        }
+        foreach (ScheduleConstraint c in observedConstraints)
+        {
+            mergedConstraints[c.StepIndex] = c;
+        }
+        ScheduleConstraint[] combinedConstraints = [.. mergedConstraints.Values];
         var nextTarget = new FaultTarget(nextSite, nextMode);
         return new FaultPlan
         {
@@ -421,6 +428,8 @@ public static class FaultCampaign
         }
 
         FaultTrialResult healthy = runFreshWithPlan(FaultPlan.Healthy);
+        ConservationVerdict? healthyConservation = healthy.Conservation?.Check();
+        CommitSurvivalVerdict? healthySurvival = healthy.Survival?.Evaluate();
 
         Dictionary<string, InventorySiteEntry> inventory = new(StringComparer.Ordinal);
         HashSet<string> seenContextKeys = new(StringComparer.Ordinal);
@@ -446,6 +455,21 @@ public static class FaultCampaign
         List<FaultPlanExecution> divergent = [];
         List<FaultPlanExecution> evidenceFailed = [];
         bool hitTrialLimit = false;
+
+        bool healthyVerdictFailed = healthyConservation is { Passed: false } || healthySurvival is { Passes: false };
+        if (healthy.Status != FaultTrialStatus.ReachedAndExecuted || healthyVerdictFailed)
+        {
+            var healthyExec = new FaultPlanExecution(FaultPlan.Healthy, healthy, healthyConservation, healthySurvival);
+            if (healthy.Status == FaultTrialStatus.TargetUnreachableInReplay)
+            {
+                unreachable.Add(healthyExec);
+            }
+            else if (healthy.Status == FaultTrialStatus.Divergent)
+            {
+                divergent.Add(healthyExec);
+            }
+            evidenceFailed.Add(healthyExec);
+        }
 
         while (todo.Count > 0)
         {
@@ -473,6 +497,7 @@ public static class FaultCampaign
                 }
             }
 
+            bool verdictFailed = conservation is { Passed: false } || survival is { Passes: false };
             if (result.Status == FaultTrialStatus.TargetUnreachableInReplay)
             {
                 unreachable.Add(exec);
@@ -481,7 +506,7 @@ public static class FaultCampaign
             {
                 divergent.Add(exec);
             }
-            else if (result.Status == FaultTrialStatus.EvidenceFailed)
+            if (result.Status == FaultTrialStatus.EvidenceFailed || verdictFailed)
             {
                 evidenceFailed.Add(exec);
             }
@@ -545,6 +570,20 @@ public static class FaultCampaign
         FaultCampaignLimits limits,
         out string? reason)
     {
+        // If any active prerequisite or the prior fault is already Continuing on the exact (SiteId, Occurrence),
+        // both Continuing and Once extensions on that target are already covered (not a policy exclusion).
+        if ((prior.Mode == FaultMode.Continuing
+                && string.Equals(prior.Site.SiteId, nextSite.SiteId, StringComparison.Ordinal)
+                && prior.Site.Occurrence == nextSite.Occurrence)
+            || current.PrerequisiteFaults.Any(t =>
+                t.Mode == FaultMode.Continuing
+                && string.Equals(t.Site.SiteId, nextSite.SiteId, StringComparison.Ordinal)
+                && t.Site.Occurrence == nextSite.Occurrence))
+        {
+            reason = null;
+            return false;
+        }
+
         if (current.FaultDepth + 1 > limits.MaxFaultDepth)
         {
             reason = $"Fault depth {current.FaultDepth + 1} exceeds MaxFaultDepth {limits.MaxFaultDepth}.";
@@ -572,16 +611,6 @@ public static class FaultCampaign
         if (sameSiteCount >= limits.MaxRepeatedSiteOccurrences)
         {
             reason = $"Repeated site '{nextSite.SiteId}' reached MaxRepeatedSiteOccurrences ({limits.MaxRepeatedSiteOccurrences}).";
-            return false;
-        }
-
-        // If the prior fault was already Continuing in the same class and same site, only extend to distinct targets.
-        if (prior.Mode == FaultMode.Continuing
-            && nextMode == FaultMode.Continuing
-            && string.Equals(prior.Site.SiteId, nextSite.SiteId, StringComparison.Ordinal)
-            && prior.Site.Occurrence == nextSite.Occurrence)
-        {
-            reason = null;
             return false;
         }
 

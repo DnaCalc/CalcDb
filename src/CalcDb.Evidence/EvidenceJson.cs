@@ -154,25 +154,7 @@ public static class EvidenceJson
     }
 
     /// <summary>Write via a temporary file and an atomic rename, so readers never see a partial record.</summary>
-    public static void WriteAtomic<T>(string path, T value)
-    {
-        string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
-        File.WriteAllText(temp, Serialize(value));
-        for (int attempt = 1; ; attempt++)
-        {
-            try
-            {
-                File.Move(temp, path, overwrite: true);
-                return;
-            }
-            catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < 20)
-            {
-                // A reader outside our code (antivirus, the search indexer, an editor) can hold the target open without
-                // delete sharing for a moment; our own readers share delete (Read). Retry for up to about 2 s.
-                Thread.Sleep(100);
-            }
-        }
-    }
+    public static void WriteAtomic<T>(string path, T value) => WriteAtomicText(path, Serialize(value));
 
     /// <summary>Create a record that must not exist yet. Returns false if it already exists.</summary>
     public static bool TryCreateNew<T>(string path, T value) => TryCreateNewText(path, Serialize(value));
@@ -200,6 +182,44 @@ public static class EvidenceJson
         {
             File.Delete(temp);
             return false;
+        }
+    }
+
+    /// <summary>Write text via a temporary file and an atomic rename, so readers never see a partial file.</summary>
+    internal static void WriteAtomicText(string path, string text)
+    {
+        string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
+        try
+        {
+            File.WriteAllText(temp, text);
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    File.Move(temp, path, overwrite: true);
+                    return;
+                }
+                catch (Exception e) when ((e is IOException or UnauthorizedAccessException) && attempt < 20)
+                {
+                    // A reader outside our code (antivirus, the search indexer, an editor) can hold the target open without
+                    // delete sharing for a moment; our own readers share delete (Read). Retry for up to about 2 s.
+                    Thread.Sleep(100);
+                }
+            }
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(temp))
+                {
+                    File.Delete(temp);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+            throw;
         }
     }
 }

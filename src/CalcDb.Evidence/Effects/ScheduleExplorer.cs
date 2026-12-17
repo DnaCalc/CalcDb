@@ -373,6 +373,16 @@ public static class ScheduleExplorer
                 };
             }
 
+            bool ownershipFailed = !result.OwnershipPassed || (result.OwnershipViolations is { Count: > 0 });
+            if (ownershipFailed)
+            {
+                evidenceFailed = true;
+                evidenceFailureReason = result.OwnershipViolations is { Count: > 0 }
+                    ? $"Trial {trialRecord.TrialIndex} ownership check failed: {string.Join("; ", result.OwnershipViolations)}"
+                    : $"Trial {trialRecord.TrialIndex} reported OwnershipPassed == false.";
+                break;
+            }
+
             // Admit alternatives from recorded enabled branch points.
             foreach (EnabledBranchPoint branch in result.RecordedEnabledChoices)
             {

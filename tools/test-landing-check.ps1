@@ -8,9 +8,17 @@ $tokens = $null; $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw "Parse errors in $scriptPath`: $($parseErrors -join '; ')" }
 
-$loaded = @('Get-BranchWorktree', 'Test-WriterSlot', 'Remove-SlotOracleRuns', 'Cleanup-BranchSlot', 'Invoke-LandMerge', 'Read-CompareResult', 'Invoke-FinishLanding')
+$loaded = @('Get-BranchWorktree', 'Test-WriterSlot', 'Remove-SlotOracleRuns', 'Cleanup-BranchSlot', 'Invoke-LandMerge', 'Read-CompareResult', 'Invoke-FinishLanding', 'Get-PostPublishStepPlan')
 foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
     if ($fn.Name -in $loaded) { Invoke-Expression $fn.Extent.Text }
+}
+
+$indicatorsPath = Join-Path $PSScriptRoot "process-indicators.ps1"
+$indTokens = $null; $indErrors = $null
+$indAst = [System.Management.Automation.Language.Parser]::ParseFile($indicatorsPath, [ref]$indTokens, [ref]$indErrors)
+if ($indErrors.Count -gt 0) { throw "Parse errors in $indicatorsPath`: $($indErrors -join '; ')" }
+foreach ($fn in $indAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($fn.Name -eq 'ConvertFrom-UtcTimestamp') { Invoke-Expression $fn.Extent.Text }
 }
 
 $passed = 0; $failed = 0
@@ -341,6 +349,32 @@ try {
     $fin17 = Invoke-FinishLanding $repo 'alta/pushfail' 'pushfail' 'pushfail-1' $land17.Landed $tsv17 0 (Make-CompareLines 473 1360 474 1360)
     $slotBranch17 = (Git-Ok $slot @('symbolic-ref', '--short', 'HEAD')).Trim()
     Assert ($fin17.ExitCode -eq 1 -and $fin17.Message -match 'push failed; cleanup skipped' -and $slotBranch17 -eq 'alta/pushfail') "T17: -Finish push failure skips cleanup and keeps slot on branch"
+
+    # T18: Get-PostPublishStepPlan skips tests, -Questions, and -Snapshot when NativeAOT publish fails (BUG-CRB-109 item 3)
+    $planFail = Get-PostPublishStepPlan -PublishFailed $true -Tests @('Com', 'Evidence') -Questions @('probes/r-q1') -Snapshot $true
+    Assert ((-not $planFail.RunTests) -and (-not $planFail.RunQuestions) -and (-not $planFail.RunSnapshot)) "T18a: publish failure skips tests, -Questions, and -Snapshot"
+    $planOk = Get-PostPublishStepPlan -PublishFailed $false -Tests @('Com') -Questions @('probes/r-q1') -Snapshot $true
+    Assert ($planOk.RunTests -and $planOk.RunQuestions -and $planOk.RunSnapshot) "T18b: publish success permits tests, -Questions, and -Snapshot"
+    $planEmpty = Get-PostPublishStepPlan -PublishFailed $false -Tests @() -Questions @() -Snapshot $false
+    Assert ((-not $planEmpty.RunTests) -and (-not $planEmpty.RunQuestions) -and (-not $planEmpty.RunSnapshot)) "T18c: empty tests/questions without snapshot skips optional steps"
+
+    # T19: landing-runs.tsv ledger write occurs AFTER Invoke-LandMerge updates $failed, and also in -Filter / early-exit paths (BUG-CRB-109 item 3)
+    $lcSource = Get-Content $scriptPath -Raw
+    $landMergeIdx = $lcSource.IndexOf('$landRes = Invoke-LandMerge', [StringComparison]::Ordinal)
+    $landFailIdx = $lcSource.IndexOf('if (-not $landRes.Ok) { $failed++; Add-PhaseFailure "land" }', [StringComparison]::Ordinal)
+    $postLandLedgerIdx = $lcSource.IndexOf('Write-LandingRunLedger $landed $failed $Tests', [StringComparison]::Ordinal)
+    $filterLedgerIdx = $lcSource.IndexOf('Write-LandingRunLedger $candidate $failed $Tests', [StringComparison]::Ordinal)
+    $conflictLedgerIdx = $lcSource.IndexOf('Write-LandingRunLedger "$Branch+conflict" 1 @()', [StringComparison]::Ordinal)
+    Assert ($landMergeIdx -gt 0 -and $landFailIdx -gt $landMergeIdx -and $postLandLedgerIdx -gt $landFailIdx) "T19a: main Write-LandingRunLedger runs after Invoke-LandMerge updates `$failed"
+    Assert ($filterLedgerIdx -gt 0 -and $conflictLedgerIdx -gt 0) "T19b: Write-LandingRunLedger also runs on early-exit paths (merge conflict, build fail, -Filter)"
+
+    # T20: process-indicators.ps1 parses landing-runs.tsv UTC timestamps with AssumeUniversal|AdjustToUniversal (BUG-CRB-082 item 2)
+    $parsedUtc = ConvertFrom-UtcTimestamp "2026-12-17T18:30:00"
+    Assert ($parsedUtc.Kind -eq [DateTimeKind]::Utc -and $parsedUtc.Year -eq 2026 -and $parsedUtc.Month -eq 12 -and $parsedUtc.Day -eq 17 -and $parsedUtc.Hour -eq 18 -and $parsedUtc.Minute -eq 30) "T20a: ConvertFrom-UtcTimestamp parses ISO-8601 string as UTC without local offset shift"
+    $sinceUtc = ([DateTime]::SpecifyKind([DateTime]::new(2026, 12, 17, 18, 0, 0), [DateTimeKind]::Utc))
+    $beforeUtc = ConvertFrom-UtcTimestamp "2026-12-17T17:59:59"
+    $afterUtc = ConvertFrom-UtcTimestamp "2026-12-17T18:00:00"
+    Assert (($beforeUtc -lt $sinceUtc) -and ($afterUtc -ge $sinceUtc)) "T20b: UTC boundary comparison matches exact UTC instant"
 } finally {
     if (Test-Path $root) { Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue }
 }

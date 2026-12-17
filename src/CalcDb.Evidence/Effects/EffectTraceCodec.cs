@@ -184,7 +184,7 @@ public static class EffectTraceCodec
     public static int AlignedRecordLength(int payloadBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(payloadBytes);
-        return checked((int)Align8(checked((uint)(PrefixSize + payloadBytes))));
+        return checked((int)(((long)PrefixSize + payloadBytes + 7L) & ~7L));
     }
 
     public static int EncodeRecord(
@@ -782,14 +782,15 @@ public sealed class EffectTraceBuffer
             throw new InvalidOperationException("Cannot append ordinary records after Terminal record has been written.");
         }
 
-        int aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-        if (aligned > _ordinaryLimit - _written)
+        long alignedLong = AlignedRecordLength64(payload.Length);
+        if ((long)_written + alignedLong > _ordinaryLimit)
         {
             Overflow = true;
             DroppedEvents++;
             return false;
         }
 
+        int aligned = (int)alignedLong;
         EffectTraceCodec.EncodeRecord(
             _buffer.AsSpan(_written, aligned),
             eventKind,
@@ -816,7 +817,7 @@ public sealed class EffectTraceBuffer
     public bool TryReserveDiagnosticBytes(int byteCount, out string? evidenceFailure)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(byteCount);
-        if (byteCount > _diagnosticBudgetBytes - _diagnosticBytesUsed)
+        if ((long)_diagnosticBytesUsed + byteCount > _diagnosticBudgetBytes)
         {
             DiagnosticBudgetExhausted = true;
             DiagnosticFailureReason = $"Diagnostic capture budget exhausted ({_diagnosticBytesUsed} + {byteCount} > {_diagnosticBudgetBytes}).";
@@ -844,25 +845,26 @@ public sealed class EffectTraceBuffer
 
         var summary = new TerminalTraceSummary(EmittedEvents, DroppedEvents, Overflow, unresolvedOwnerIds, statusNote);
         byte[] payload = EffectTraceCodec.EncodeTerminalPayload(summary);
-        int aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-        if (aligned > _buffer.Length - _written)
+        long alignedLong = AlignedRecordLength64(payload.Length);
+        if ((long)_written + alignedLong > _buffer.Length)
         {
             // Fall back to compact status note so reserved terminal space is guaranteed to record Overflow/Dropped counts.
             summary = new TerminalTraceSummary(EmittedEvents, DroppedEvents, Overflow, unresolvedOwnerIds, "overflow-terminal");
             payload = EffectTraceCodec.EncodeTerminalPayload(summary);
-            aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-            if (aligned > _buffer.Length - _written)
+            alignedLong = AlignedRecordLength64(payload.Length);
+            if ((long)_written + alignedLong > _buffer.Length)
             {
                 summary = new TerminalTraceSummary(EmittedEvents, DroppedEvents, Overflow, [], "truncated-terminal");
                 payload = EffectTraceCodec.EncodeTerminalPayload(summary);
-                aligned = EffectTraceCodec.AlignedRecordLength(payload.Length);
-                if (aligned > _buffer.Length - _written)
+                alignedLong = AlignedRecordLength64(payload.Length);
+                if ((long)_written + alignedLong > _buffer.Length)
                 {
                     return false;
                 }
             }
         }
 
+        int aligned = (int)alignedLong;
         EffectTraceOptions flags = Overflow ? EffectTraceOptions.Overflow : EffectTraceOptions.None;
         if (DiagnosticBudgetExhausted)
         {
@@ -892,6 +894,12 @@ public sealed class EffectTraceBuffer
     public ReadOnlySpan<byte> WrittenSpan => _buffer.AsSpan(0, _written);
 
     public byte[] ToArray() => _buffer.AsSpan(0, _written).ToArray();
+
+    private static long AlignedRecordLength64(int payloadBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(payloadBytes);
+        return ((long)EffectTraceCodec.PrefixSize + payloadBytes + 7L) & ~7L;
+    }
 }
 
 /// <summary>Trace manifest metadata required before replay (II-15 §18).</summary>

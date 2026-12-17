@@ -32,7 +32,7 @@ public sealed class BrokerClient : IDisposable
         var stream = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         try
         {
-            stream.Connect((int)timeout.TotalMilliseconds);
+            stream.Connect(timeout);
         }
         catch
         {
@@ -40,15 +40,22 @@ public sealed class BrokerClient : IDisposable
             throw;
         }
         var client = new BrokerClient(stream);
-        client.Send(FrameType.Hello, new HelloBody(OracleFrames.Protocol, clientName));
-        HelloBody hello = client.Expect(FrameType.Hello, timeout).Parse<HelloBody>();
-        if (hello.Protocol != OracleFrames.Protocol)
+        try
+        {
+            client.Send(FrameType.Hello, new HelloBody(OracleFrames.Protocol, clientName));
+            HelloBody hello = client.Expect(FrameType.Hello, timeout).Parse<HelloBody>();
+            if (hello.Protocol != OracleFrames.Protocol)
+            {
+                throw new OracleProtocolException($"the broker speaks {hello.Protocol}, not {OracleFrames.Protocol}");
+            }
+            client.BrokerProcessId = hello.ProcessId ?? 0;
+            return client;
+        }
+        catch
         {
             client.Dispose();
-            throw new OracleProtocolException($"the broker speaks {hello.Protocol}, not {OracleFrames.Protocol}");
+            throw;
         }
-        client.BrokerProcessId = hello.ProcessId ?? 0;
-        return client;
     }
 
     public void Send<T>(FrameType type, T body) => OracleFrames.Write(_stream, type, body);
@@ -122,9 +129,17 @@ public sealed class BrokerClient : IDisposable
             {
                 return null;
             }
+            if (chunk.Total < 0)
+            {
+                throw new OracleProtocolException($"get of {sha256}: negative total length {chunk.Total}");
+            }
+            if (total >= 0 && chunk.Total != total)
+            {
+                throw new OracleProtocolException($"get of {sha256}: total length changed from {total} to {chunk.Total}");
+            }
             total = chunk.Total;
             byte[] data = Convert.FromBase64String(chunk.Data);
-            if (chunk.Offset != buffer.Length || (data.Length == 0 && buffer.Length < total))
+            if (chunk.Offset != buffer.Length || buffer.Length + data.Length > total || (data.Length == 0 && buffer.Length < total))
             {
                 throw new OracleProtocolException($"get of {sha256}: chunk at {chunk.Offset} of {total}, expected {buffer.Length}");
             }
@@ -144,7 +159,7 @@ public sealed class BrokerClient : IDisposable
                 OracleFrames.Write(_stream, FrameType.Done, new SeqBody(0));
             }
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             // Already gone.
         }

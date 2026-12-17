@@ -161,7 +161,8 @@ public sealed partial class JobStore
     /// <summary>
     /// Reserve a new attempt: its directory, a fresh verified copy of every input and its identity, before
     /// any worker can execute (II-15 §3). Refuses while the previous attempt is still running, so two
-    /// owners never operate on the same inputs.
+    /// owners never operate on the same inputs. Stages into a temporary directory and removes uncommitted
+    /// staging/attempt state on any failure before <see cref="JobState.Prepared"/> is committed.
     /// </summary>
     public AttemptRecord PrepareAttempt(string token, string toolingRevision, string bookRevision, ImplementationSelection? implementation = null)
     {
@@ -174,44 +175,84 @@ public sealed partial class JobStore
         int generation = job.Attempts.Count + 1;
         string attemptId = $"{token}.a{generation}";
         string dir = AttemptDirectory(attemptId);
-        Directory.CreateDirectory(dir);
-        foreach (string sub in (string[])["inputs", "work", "artifacts", "receipts", "sync"])
+        string stagingDir = Path.Combine(AttemptsDir, $".staging-{attemptId}-{Guid.NewGuid():N}");
+        bool moved = false;
+        try
         {
-            Directory.CreateDirectory(Path.Combine(dir, sub));
-        }
-
-        foreach (FixtureInput input in question.Inputs)
-        {
-            string source = FindContent(input.Sha256) ?? throw new FileNotFoundException($"Input '{input.Role}' content {input.Sha256} is not in the store or any content source.");
-            string copy = Path.Combine(dir, "inputs", input.FileName);
-            ArtifactStore.CopyShared(source, copy);
-            string actual = Hashing.Sha256File(copy);
-            if (actual != input.Sha256 || new FileInfo(copy).Length != input.Length)
+            Directory.CreateDirectory(stagingDir);
+            foreach (string sub in (string[])["inputs", "work", "artifacts", "receipts", "sync"])
             {
-                throw new IOException($"Input copy '{input.FileName}' does not match {input.Sha256}.");
+                Directory.CreateDirectory(Path.Combine(stagingDir, sub));
             }
-        }
 
-        var attempt = new AttemptRecord
-        {
-            AttemptId = attemptId,
-            Token = token,
-            QuestionKey = job.QuestionKey,
-            WorkerGeneration = generation,
-            ToolingRevision = toolingRevision,
-            BookRevision = bookRevision,
-            PreparedUtc = DateTimeOffset.UtcNow,
-            Implementation = implementation,
-            RunnerProcessId = CurrentProcess.ProcessId,
-            RunnerStartedUtc = CurrentProcess.StartedUtc,
-        };
-        if (!EvidenceJson.TryCreateNew(Path.Combine(dir, "attempt.json"), attempt))
-        {
-            throw new InvalidOperationException($"Attempt {attemptId} already exists.");
+            foreach (FixtureInput input in question.Inputs)
+            {
+                string source = FindContent(input.Sha256) ?? throw new FileNotFoundException($"Input '{input.Role}' content {input.Sha256} is not in the store or any content source.");
+                string copy = Path.Combine(stagingDir, "inputs", input.FileName);
+                ArtifactStore.CopyShared(source, copy);
+                string actual = Hashing.Sha256File(copy);
+                if (actual != input.Sha256 || new FileInfo(copy).Length != input.Length)
+                {
+                    throw new IOException($"Input copy '{input.FileName}' does not match {input.Sha256}.");
+                }
+            }
+
+            var attempt = new AttemptRecord
+            {
+                AttemptId = attemptId,
+                Token = token,
+                QuestionKey = job.QuestionKey,
+                WorkerGeneration = generation,
+                ToolingRevision = toolingRevision,
+                BookRevision = bookRevision,
+                PreparedUtc = DateTimeOffset.UtcNow,
+                Implementation = implementation,
+                RunnerProcessId = CurrentProcess.ProcessId,
+                RunnerStartedUtc = CurrentProcess.StartedUtc,
+            };
+            if (!EvidenceJson.TryCreateNew(Path.Combine(stagingDir, "attempt.json"), attempt))
+            {
+                throw new InvalidOperationException($"Attempt {attemptId} already exists.");
+            }
+            EvidenceJson.WriteAtomic(Path.Combine(stagingDir, "question.json"), question);
+
+            if (Directory.Exists(dir))
+            {
+                // An attempt directory not yet recorded in job.Attempts is an orphan from an interrupted PrepareAttempt.
+                // Refuse to erase it if any execution receipts, capture, or manifest exist; otherwise clear the partial orphan.
+                if (HasExecutionEvidence(dir))
+                {
+                    throw new InvalidOperationException($"Attempt {attemptId} already exists with execution evidence.");
+                }
+                Directory.Delete(dir, recursive: true);
+            }
+
+            MoveDirectoryWithRetry(stagingDir, dir);
+            moved = true;
+            UpdateJob(job with { State = JobState.Prepared, Attempts = [.. job.Attempts, attemptId] });
+            return attempt;
         }
-        EvidenceJson.WriteAtomic(Path.Combine(dir, "question.json"), question);
-        UpdateJob(job with { State = JobState.Prepared, Attempts = [.. job.Attempts, attemptId] });
-        return attempt;
+        catch
+        {
+            try
+            {
+                if (moved && Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                else if (Directory.Exists(stagingDir))
+                {
+                    Directory.Delete(stagingDir, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+            throw;
+        }
     }
 
     private static readonly (int ProcessId, DateTimeOffset StartedUtc) CurrentProcess = ReadCurrentProcess();
@@ -273,4 +314,56 @@ public sealed partial class JobStore
 
     [GeneratedRegex(@"\Aqk1-[0-9a-f]{64}\z")]
     private static partial Regex QuestionKeyPattern();
+
+    /// <summary>
+    /// Pre-validate that <paramref name="token"/> does not already belong to a conflicting question or environment
+    /// without creating any new files on disk.
+    /// </summary>
+    internal void CheckConflict(string token, string questionKey, string requestedEnvironment)
+    {
+        RequireToken(token);
+        string jobPath = JobPath(token);
+        if (!File.Exists(jobPath))
+        {
+            return;
+        }
+        JobRecord existing = EvidenceJson.Read<JobRecord>(jobPath);
+        if (existing.QuestionKey != questionKey)
+        {
+            throw new JobConflictException($"Token '{token}' was admitted for question {existing.QuestionKey}; this request is {questionKey}.");
+        }
+        if (existing.RequestedEnvironment != requestedEnvironment)
+        {
+            throw new JobConflictException($"Token '{token}' was admitted for environment '{existing.RequestedEnvironment}', not '{requestedEnvironment}'.");
+        }
+    }
+
+    private static void MoveDirectoryWithRetry(string sourceDir, string destDir)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(sourceDir, destDir);
+                return;
+            }
+            catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && attempt < 20 && Directory.Exists(sourceDir) && !Directory.Exists(destDir))
+            {
+                // On Windows, antivirus or the search indexer can briefly hold a handle inside the newly populated
+                // staging directory, causing MoveDirectory to fail with ERROR_ACCESS_DENIED. Retry for up to ~2 s.
+                Thread.Sleep(100);
+            }
+        }
+    }
+
+    private static bool HasExecutionEvidence(string attemptDir)
+    {
+        if (File.Exists(Path.Combine(attemptDir, "manifest.json"))
+            || File.Exists(Path.Combine(attemptDir, "capture.json")))
+        {
+            return true;
+        }
+        string receiptsDir = Path.Combine(attemptDir, "receipts");
+        return Directory.Exists(receiptsDir) && Directory.EnumerateFileSystemEntries(receiptsDir).Any();
+    }
 }

@@ -1,4 +1,4 @@
-# Process indicators for the reflection table at an organizer handover (The Plan §4, docs/work/process-log.md). It reads
+﻿# Process indicators for the reflection table at an organizer handover (The Plan §4, docs/work/process-log.md). It reads
 # git, the register, the landing-run ledger that tools/landing-check.ps1 writes and the compare baselines, and prints a
 # Markdown table with each indicator's trigger line. The session indicators (organizer calls per landing, reviewer
 # findings, children stopped for a record, merge minutes) come from `alta session report` and are filled in by hand.
@@ -35,9 +35,14 @@ $all = $lines.engine + $lines.tests + $lines.tooling + $lines.process + $lines.b
 $share = if ($all) { ($lines.engine + $lines.tests) / $all } else { 0 }
 $commits = @(git -C $repo log --since="$Since" --format=%h).Count
 
+function ConvertFrom-UtcTimestamp([string] $Value) {
+    [DateTime]::Parse($Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal)
+}
+
 # Landing checks: the first run of each name decides the first-pass rate; filtered runs are iterations, not landings.
 $ledger = Join-Path $env:LOCALAPPDATA "CalcDb\landing-runs.tsv"
-$runs = if (Test-Path $ledger) { @(Import-Csv $ledger -Delimiter "`t" | Where-Object { [DateTime] $_.utc -ge ([DateTime] $Since).ToUniversalTime() -and $_.filtered -eq 'False' }) } else { @() }
+$sinceUtc = ([DateTime] $Since).ToUniversalTime()
+$runs = if (Test-Path $ledger) { @(Import-Csv $ledger -Delimiter "`t" | Where-Object { (ConvertFrom-UtcTimestamp $_.utc) -ge $sinceUtc -and $_.filtered -eq 'False' }) } else { @() }
 # A landing is a run in the check worktree (mode branch or files); a child's -InPlace self-checks are its own
 # iterations and are counted apart (2026-11-25: their reruns had pulled the landing rate below its line).
 $landingRuns = @($runs | Where-Object mode -ne 'inplace')

@@ -196,6 +196,13 @@ public sealed class BrokerEndpoint : IDisposable
                             return;
                     }
                 }
+                catch (JobConflictException ex)
+                {
+                    if (!Volatile.Read(ref _disposed))
+                    {
+                        sink.Send(FrameType.Error, new ErrorBody("conflict", ex.Message));
+                    }
+                }
                 catch (Exception ex) when (ex is OracleProtocolException or FormatException or EvidenceFormatException)
                 {
                     if (!Volatile.Read(ref _disposed))
