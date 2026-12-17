@@ -295,12 +295,73 @@ public static class PushdownEquivalenceChecker
         "CVar",
         "CDec",
         "Format",
+        "Format$",
         "FormatNumber",
         "FormatCurrency",
         "FormatPercent",
         "FormatDateTime",
         "Val",
         "Str",
+        "Str$",
+    };
+
+    private static readonly HashSet<string> TextProducingFunctionNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CStr",
+        "UCase",
+        "UCase$",
+        "LCase",
+        "LCase$",
+        "Left",
+        "Left$",
+        "Right",
+        "Right$",
+        "Mid",
+        "Mid$",
+        "Chr",
+        "Chr$",
+        "ChrW",
+        "ChrW$",
+        "Str",
+        "Str$",
+        "Format",
+        "Format$",
+        "FormatNumber",
+        "FormatCurrency",
+        "FormatPercent",
+        "FormatDateTime",
+        "Space",
+        "Space$",
+        "String",
+        "String$",
+        "Trim",
+        "Trim$",
+        "LTrim",
+        "LTrim$",
+        "RTrim",
+        "RTrim$",
+    };
+
+    private static readonly HashSet<string> DomainCheckedFunctionNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Left",
+        "Left$",
+        "Right",
+        "Right$",
+        "Mid",
+        "Mid$",
+        "Chr",
+        "Chr$",
+        "ChrW",
+        "ChrW$",
+        "DateSerial",
+        "TimeSerial",
+        "Round",
+        "Abs",
+        "Space",
+        "Space$",
+        "String",
+        "String$",
     };
 
     private static readonly HashSet<string> HostOrDomainFunctionNames = new(StringComparer.OrdinalIgnoreCase)
@@ -332,12 +393,31 @@ public static class PushdownEquivalenceChecker
         "Sgn",
         "Round",
         "UCase",
+        "UCase$",
         "LCase",
+        "LCase$",
         "Left",
+        "Left$",
         "Right",
+        "Right$",
         "Mid",
+        "Mid$",
         "Chr",
+        "Chr$",
+        "ChrW",
+        "ChrW$",
         "DateSerial",
+        "TimeSerial",
+        "Space",
+        "Space$",
+        "String",
+        "String$",
+        "Trim",
+        "Trim$",
+        "LTrim",
+        "LTrim$",
+        "RTrim",
+        "RTrim$",
         "IsError",
     };
 
@@ -489,8 +569,11 @@ public static class PushdownEquivalenceChecker
                 && demand.HavingSyntax is null;
             bool hasTextColumn = hasNoClauseSyntax
                 || (demand.ProjectedSyntaxes?.Any(p => p.Kind == SyntaxKind.Star || InvolvesTextOperand(p, binding.Schema)) ?? false)
+                || (demand.ProjectedBounds?.Any(BoundExpressionInvolvesText) ?? false)
                 || (demand.GroupBySyntaxes?.Any(g => InvolvesTextOperand(g, binding.Schema)) ?? false)
-                || (demand.HavingSyntax is not null && InvolvesTextOperand(demand.HavingSyntax, binding.Schema));
+                || (demand.GroupByBounds?.Any(BoundExpressionInvolvesText) ?? false)
+                || (demand.HavingSyntax is not null && InvolvesTextOperand(demand.HavingSyntax, binding.Schema))
+                || (demand.HavingBound is not null && BoundExpressionInvolvesText(demand.HavingBound));
             if (hasTextColumn && !IsTextCollationCompatible(demand.SqlContext, caps.Filter))
             {
                 AddUnique(discriminators, PushdownDiscriminator.CollationMismatch);
@@ -1282,12 +1365,40 @@ public static class PushdownEquivalenceChecker
                 }
                 break;
 
-            case SyntaxKind.In or SyntaxKind.Between:
-                if (InvolvesTextOperand(node.Left, binding.Schema) && !IsTextCollationCompatible(context, filterCap))
+            case SyntaxKind.In:
+                if (!filterCap.SupportedComparisons.Contains(ScalarOperation.Equal))
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                    reasons.Add("IN predicate requires '=' comparison operator, which is not supported by source filter capability (II-14 §17).");
+                    localResiduals.Add("LocalComparison:In");
+                }
+                if ((InvolvesTextOperand(node.Left, binding.Schema)
+                        || InvolvesTextOperand(node.Right, binding.Schema)
+                        || node.Items.Any(item => InvolvesTextOperand(item, binding.Schema)))
+                    && !IsTextCollationCompatible(context, filterCap))
                 {
                     AddUnique(discriminators, PushdownDiscriminator.CollationMismatch);
-                    reasons.Add($"Text {node.Kind} predicate cannot be delegated due to collation mismatch (F-170(a)).");
-                    localResiduals.Add($"LocalText{node.Kind}");
+                    reasons.Add("Text In predicate cannot be delegated due to collation mismatch (II-14 §17, F-170(a), T-PLAT-32).");
+                    localResiduals.Add("LocalTextIn");
+                }
+                break;
+
+            case SyntaxKind.Between:
+                if (!filterCap.SupportedComparisons.Contains(ScalarOperation.GreaterOrEqual)
+                    || !filterCap.SupportedComparisons.Contains(ScalarOperation.LessOrEqual))
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                    reasons.Add("BETWEEN predicate requires '>=' and '<=' comparison operators, which are not supported by source filter capability (II-14 §17).");
+                    localResiduals.Add("LocalComparison:Between");
+                }
+                if ((InvolvesTextOperand(node.Left, binding.Schema)
+                        || InvolvesTextOperand(node.Right, binding.Schema)
+                        || node.Items.Any(item => InvolvesTextOperand(item, binding.Schema)))
+                    && !IsTextCollationCompatible(context, filterCap))
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.CollationMismatch);
+                    reasons.Add("Text Between predicate cannot be delegated due to collation mismatch (II-14 §17, F-170(a), T-PLAT-32).");
+                    localResiduals.Add("LocalTextBetween");
                 }
                 break;
 
@@ -1398,9 +1509,18 @@ public static class PushdownEquivalenceChecker
                         reasons.Add($"ORDER BY conversion '{convName}' cannot be delegated: source locale/precision for LCID {demand.SqlContext.Lcid} is not qualified (F-170(d)).");
                         localResiduals.Add($"LocalSortConversion:{convName}");
                     }
+                    if (ContainsPotentiallyErroringEvaluation(key.Syntax) && !binding.Capabilities.Filter.PreservesShortCircuitAndErrorOrder)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.ExpressionDemandAndErrorOrder);
+                        reasons.Add($"ORDER BY key '{key.Label}' contains potentially-erroring expression and source does not guarantee Access short-circuit/error demand order (II-14 §17, F-170(b), T-PLAT-32).");
+                        localResiduals.Add($"LocalSortErrorOrder:{key.Label}");
+                    }
                     InspectExpressionSyntaxForEquivalence(key.Syntax, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
                 }
-                bool needsCollationCheck = key.Syntax is null || InvolvesTextOperand(key.Syntax, binding.Schema);
+                bool needsCollationCheck = key.Syntax is null
+                    || InvolvesTextOperand(key.Syntax, binding.Schema)
+                    || BoundExpressionInvolvesText(key.Bound)
+                    || IsPositionalTextOrderKey(key, demand, binding.Schema);
                 if (needsCollationCheck)
                 {
                     string expectedCollation = demand.SqlContext.SortOrderIdentity ?? "1033/1";
@@ -1444,6 +1564,55 @@ public static class PushdownEquivalenceChecker
             && string.Equals(filter.ComparisonCollationIdentity, expected, StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool BoundExpressionInvolvesText(BoundExpression? bound)
+    {
+        if (bound is null)
+        {
+            return false;
+        }
+        foreach (ColumnBinding cb in bound.Fields)
+        {
+            if (cb.Column.TypeCode is NativeTypes.Text or NativeTypes.Memo
+                || cb.Column.CalculatedResultType is NativeTypes.Text or NativeTypes.Memo)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsPositionalTextOrderKey(OrderKeyDemand key, DemandDescriptor demand, SourceSchema schema)
+    {
+        if (key.Syntax is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } lit)
+        {
+            return false;
+        }
+        int ordinal = (VarType)lit.Value.Vt switch
+        {
+            VarType.UI1 => (byte)lit.Value.Int64,
+            VarType.I2 => (short)lit.Value.Int64,
+            VarType.I4 => (int)lit.Value.Int64,
+            VarType.I8 when lit.Value.Int64 is >= 1 and <= int.MaxValue => (int)lit.Value.Int64,
+            _ => -1,
+        };
+        if (ordinal < 1)
+        {
+            return false;
+        }
+        int idx = ordinal - 1;
+        if (demand.ProjectedSyntaxes is not null && idx < demand.ProjectedSyntaxes.Count
+            && (demand.ProjectedSyntaxes[idx].Kind == SyntaxKind.Star || InvolvesTextOperand(demand.ProjectedSyntaxes[idx], schema)))
+        {
+            return true;
+        }
+        if (demand.ProjectedBounds is not null && idx < demand.ProjectedBounds.Count
+            && BoundExpressionInvolvesText(demand.ProjectedBounds[idx]))
+        {
+            return true;
+        }
+        return false;
+    }
+
     private static bool InvolvesTextOperand(SyntaxNode? node, SourceSchema schema)
     {
         if (node is null)
@@ -1451,6 +1620,10 @@ public static class PushdownEquivalenceChecker
             return false;
         }
         if (node.Kind == SyntaxKind.Literal && node.Literal == LiteralKind.Text)
+        {
+            return true;
+        }
+        if (node.Kind == SyntaxKind.Binary && node.Operation == ScalarOperation.Concatenate)
         {
             return true;
         }
@@ -1462,13 +1635,7 @@ public static class PushdownEquivalenceChecker
                 return col.LocalNativeType is NativeTypes.Text or NativeTypes.Memo || VarTypes.Base(col.VarType) == VarType.Bstr;
             }
         }
-        if (node.Kind == SyntaxKind.Call && node.Text is { } fn &&
-            (fn.Equals("CStr", StringComparison.OrdinalIgnoreCase)
-             || fn.Equals("UCase", StringComparison.OrdinalIgnoreCase)
-             || fn.Equals("LCase", StringComparison.OrdinalIgnoreCase)
-             || fn.Equals("Left", StringComparison.OrdinalIgnoreCase)
-             || fn.Equals("Right", StringComparison.OrdinalIgnoreCase)
-             || fn.Equals("Mid", StringComparison.OrdinalIgnoreCase)))
+        if (node.Kind == SyntaxKind.Call && node.Text is { } fn && TextProducingFunctionNames.Contains(fn))
         {
             return true;
         }
@@ -1486,17 +1653,52 @@ public static class PushdownEquivalenceChecker
 
     private static bool ContainsPotentiallyErroringEvaluation(SyntaxNode node)
     {
-        if (node.Kind == SyntaxKind.Binary && node.Operation is ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power)
+        // II-14 §17 / F-170(b) / T-PLAT-32: division/modulo/power, checked arithmetic (+, -, *, unary -) over
+        // non-constant operands, conversions, and domain-checked built-ins (Left, Right, Mid, Chr, ChrW,
+        // DateSerial, TimeSerial, Round, Abs, Space, String, plus $-suffixed variants) can raise observable
+        // errors whose demand order cannot change unless PreservesShortCircuitAndErrorOrder is proven.
+        if (node.Kind == SyntaxKind.Binary)
+        {
+            if (node.Operation is ScalarOperation.Divide or ScalarOperation.IntegerDivide or ScalarOperation.Modulo or ScalarOperation.Power)
+            {
+                return true;
+            }
+            if (node.Operation is ScalarOperation.Add or ScalarOperation.Subtract or ScalarOperation.Multiply
+                && (HasNonConstantOperand(node.Left) || HasNonConstantOperand(node.Right)))
+            {
+                return true;
+            }
+        }
+        if (node.Kind == SyntaxKind.Unary
+            && node.Operation == ScalarOperation.Negate
+            && HasNonConstantOperand(node.Left))
         {
             return true;
         }
-        if (node.Kind == SyntaxKind.Call && node.Text is { } fn && ConversionFunctionNames.Contains(fn))
+        if (node.Kind == SyntaxKind.Call
+            && node.Text is { } fn
+            && (ConversionFunctionNames.Contains(fn) || DomainCheckedFunctionNames.Contains(fn)))
         {
             return true;
         }
         return (node.Left is not null && ContainsPotentiallyErroringEvaluation(node.Left))
             || (node.Right is not null && ContainsPotentiallyErroringEvaluation(node.Right))
             || node.Items.Any(ContainsPotentiallyErroringEvaluation);
+    }
+
+    private static bool HasNonConstantOperand(SyntaxNode? node)
+    {
+        if (node is null)
+        {
+            return false;
+        }
+        return node.Kind switch
+        {
+            SyntaxKind.Literal => false,
+            SyntaxKind.Unary => HasNonConstantOperand(node.Left),
+            SyntaxKind.Binary => HasNonConstantOperand(node.Left) || HasNonConstantOperand(node.Right),
+            _ => true,
+        };
     }
 
     private static bool ContainsTextOrTypeConversion(SyntaxNode node, out string functionName)

@@ -36,7 +36,8 @@ public sealed class Wave118CorpusRunnerVerdictSafetyTests : IDisposable
     private const string CatEmptySha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
     private const string Ado1bMdbSha = "4a447e7517e51e0ed2b734fd8a20d32ab22e83f427667a4f0e8fb2ff0b544bf7";
     private const string LinkedFixtureSha = "71871f1208eafe91bc87a34e249585fe670567ff3718d44f829471df00e2e70e";
-    private const string EncryptedMdbSha = "20f88681b4ca4259276d3c1ca6dfece582a0ec48b44f81b5fff3bb98b2c293cf";
+    // Password-protected Agile-encrypted ACCDB (r-enc-link/create-enc-accdb-pwd): encrypted pages resolve as Unresolved without a supplied password.
+    private const string EncryptedMdbSha = "a600315c68381483bc92930fd03bec53617bea16c059f904e3132f298815b610";
     private const string ModuleSha = "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333";
 
     private readonly string _root = Path.Combine(Path.GetTempPath(), "calcdb-w118-" + Guid.NewGuid().ToString("N"));

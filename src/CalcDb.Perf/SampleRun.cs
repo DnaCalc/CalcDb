@@ -286,21 +286,9 @@ internal static unsafe class SampleRun
         return id;
     }
 
-    /// <summary>Invoke a method that returns an object; BSTR arguments are freed after the call.</summary>
-    private static nint InvokeObject(nint target, string member, Variant[] args, ushort flags = Native.DispatchMethod)
-    {
-        Variant r = default;
-        int hr = Native.Invoke(target, Id(target, member), flags, args, &r);
-        foreach (Variant a in args)
-        {
-            if (a.Vt == Native.VtBstr)
-            {
-                Native.SysFreeString(a.Pointer);
-            }
-        }
-        Check(hr, member);
-        return r.Pointer;
-    }
+    /// <summary>Invoke a method that returns an object; BSTR arguments are unconditionally freed even when GetIDsOfNames or Invoke throws (BUG-CRB-022).</summary>
+    internal static nint InvokeObject(nint target, string member, Variant[] args, ushort flags = Native.DispatchMethod) =>
+        InvokeObjectCore(target, member, args, flags, Id, InvokeNative, Native.SysFreeString);
 
     private static nint InvokePropertyObject(nint target, string member)
     {
@@ -324,6 +312,47 @@ internal static unsafe class SampleRun
         Variant r = default;
         Check(Native.Invoke(target, Id(target, member), Native.DispatchMethod, [], &r), member);
         _ = Native.VariantClear(&r);
+    }
+
+    internal static nint InvokeObjectCore(
+        nint target,
+        string member,
+        Variant[] args,
+        ushort flags,
+        Func<nint, string, int> resolveId,
+        DispatchInvoke invoke,
+        Action<nint> freeBstr)
+    {
+        Variant r = default;
+        int hr;
+        try
+        {
+            hr = invoke(target, resolveId(target, member), flags, args, out r);
+        }
+        finally
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i].Vt == Native.VtBstr && args[i].Pointer != 0)
+                {
+                    freeBstr(args[i].Pointer);
+                    args[i].Pointer = 0;
+                }
+            }
+        }
+        Check(hr, member);
+        return r.Pointer;
+    }
+
+    internal delegate int DispatchInvoke(nint target, int id, ushort flags, Variant[] args, out Variant result);
+
+    private static int InvokeNative(nint target, int id, ushort flags, Variant[] args, out Variant result)
+    {
+        result = default;
+        fixed (Variant* pResult = &result)
+        {
+            return Native.Invoke(target, id, flags, args, pResult);
+        }
     }
 }
 
