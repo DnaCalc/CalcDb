@@ -1678,10 +1678,23 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             removedPhysical.Add(physical.Number);
         }
 
+        if (allocator.ZeroGapPages.Count > 0)
+        {
+            foreach (uint gapPage in allocator.ZeroGapPages)
+            {
+                edits.Add(new PageEdit(gapPage, new WholePage(new byte[_d.PageSize]), PageRole.Data));
+                AddUnique(footprint, new LockResource(gapPage, LockPurpose.DataPage));
+            }
+        }
+        IReadOnlyList<uint> allocatedGlobalMapPages = allocator.AllocatedCount > 0 ? [.. allocator.AllocatedPages] : [];
+        ulong baseExtentPages = allocator.AllocatedCount > 0 ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0;
+
         if (deferTableDefCounts)
         {
             return new CompiledChange(new PhysicalChange(_cache, edits, footprint)
             {
+                AllocatedGlobalMapPages = allocatedGlobalMapPages,
+                BaseExtentPages = baseExtentPages,
                 DeferredEntryDecrements = [.. removedPhysical],
                 ReleasedAtClose = releasedAtClose,
             }, null);
@@ -1700,6 +1713,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         AddUnique(footprint, new LockResource(_table.FirstPage, LockPurpose.TableDef));
         return new CompiledChange(new PhysicalChange(_cache, edits, footprint)
         {
+            AllocatedGlobalMapPages = allocatedGlobalMapPages,
+            BaseExtentPages = baseExtentPages,
             ReleasedAtClose = releasedAtClose,
         }, null);
     }
@@ -2844,6 +2859,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             if (maxPage - rebased < (uint)bitCapacity)
             {
                 byte[] rebasedDecl = MapDeclaration.EncodeInline(rebased, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(members), _d, decl.InlineBitmap.Length);
+                if (!DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, rebasedDecl, _d, out failure))
+                {
+                    return false;
+                }
                 edits.Add(new PageEdit(map.Page, new DataPageReplaceRowDelta(map.Row, rebasedDecl, _d), PageRole.Map));
                 failure = null;
                 return true;
@@ -2853,7 +2872,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 failure = $"promoting map {map} to reference form requires a page allocator";
                 return false;
             }
-            return TryPromoteObjectMapToReference(map, members, seen, edits, allocator, out failure);
+            return TryPromoteObjectMapToReference(map, mapBytes, members, seen, edits, allocator, out failure);
         }
 
         long perBitmap = (long)(_d.PageSize - _d.Map.BitmapPageBodyOffset) * 8;
@@ -2889,6 +2908,18 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             failure = $"extending reference map {map} requires a page allocator";
             return false;
         }
+        int pointerCount = Math.Max(Math.Max(17, decl.BitmapPages.Count), block + 1);
+        byte[] refDecl = new byte[_d.Map.ReferencePointersOffset + (pointerCount * _d.Map.ReferencePointerBytes)];
+        _d.Map.Type.Write(refDecl, 1);
+        for (int b = 0; b < decl.BitmapPages.Count; b++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(_d.Map.ReferencePointersOffset + (b * 4), 4), decl.BitmapPages[b]);
+        }
+        // Dry-run replacement on map.Page before allocating a bitmap page or emitting a growing DataPageReplaceRowDelta.
+        if (!DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, refDecl, _d, out failure))
+        {
+            return false;
+        }
         if (!AllocatePageList(allocator, seen, edits, out uint newBmpPage, out failure))
         {
             return false;
@@ -2899,13 +2930,6 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         newBmpBytes[bmpOffset] |= bmpMask;
         edits.Add(new PageEdit(newBmpPage, new WholePage(newBmpBytes), PageRole.Map));
 
-        int pointerCount = Math.Max(Math.Max(17, decl.BitmapPages.Count), block + 1);
-        byte[] refDecl = new byte[_d.Map.ReferencePointersOffset + (pointerCount * _d.Map.ReferencePointerBytes)];
-        _d.Map.Type.Write(refDecl, 1);
-        for (int b = 0; b < decl.BitmapPages.Count; b++)
-        {
-            BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(_d.Map.ReferencePointersOffset + (b * 4), 4), decl.BitmapPages[b]);
-        }
         BinaryPrimitives.WriteUInt32LittleEndian(refDecl.AsSpan(_d.Map.ReferencePointersOffset + (block * 4), 4), newBmpPage);
         edits.Add(new PageEdit(map.Page, new DataPageReplaceRowDelta(map.Row, refDecl, _d), PageRole.Map));
         failure = null;
@@ -2914,6 +2938,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
 
     private bool TryPromoteObjectMapToReference(
         RowLocator map,
+        byte[] mapBytes,
         IReadOnlyList<uint> members,
         PrivateOverlay? seen,
         List<PageEdit> edits,
@@ -2945,6 +2970,11 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         int pointerCount = Math.Max(17, maxBlock + 1);
         byte[] refDecl = new byte[m.ReferencePointersOffset + (pointerCount * m.ReferencePointerBytes)];
         m.Type.Write(refDecl, 1);
+        // Dry-run replacement on map.Page before allocating bitmap pages or emitting a growing DataPageReplaceRowDelta.
+        if (!DataPages.TryReplaceRow(mapBytes.ToArray(), map.Row, refDecl, _d, out failure))
+        {
+            return false;
+        }
         foreach ((int block, byte[] bmpBytes) in byBlock)
         {
             if (!AllocatePageList(allocator, seen, edits, out uint bmpPage, out failure))

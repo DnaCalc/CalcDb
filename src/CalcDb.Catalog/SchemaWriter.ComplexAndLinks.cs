@@ -728,17 +728,28 @@ public sealed partial class SchemaWriter
             vhFlatTable = vf;
         }
 
+        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps, EffectiveOverlay(workspace)) is { } lvFail)
+        {
+            return lvFail;
+        }
+        bool alreadyAppendOnly =
+            HasAppendOnlyEnabled(baseMaps, memoName)
+            || (vhTypeTable is not null && vhTypeTable.Columns.Any(c => string.Equals(c.Name, memoName, StringComparison.OrdinalIgnoreCase)))
+            || (vhFlatTable is not null && vhFlatTable.Columns.Any(c => string.Equals(c.Name, memoName, StringComparison.OrdinalIgnoreCase)));
+        if (alreadyAppendOnly)
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"NotModelled.RepeatAppendOnlyTrue: setting Field.AppendOnly = True on '{entry.Name}.{memoName}' which already has AppendOnly enabled is not recorded"),
+                default,
+                _pageCount);
+        }
+
         if (table.RowCount > 0 && (existingVhRow is not null || isNewMemoColumn || table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex)))
         {
             return new SchemaOutcome(
                 new SchemaRefusal(null, $"setting Field.AppendOnly on populated table '{entry.Name}' with existing Complex/VersionHistory column or new Memo column is not recorded"),
                 default,
                 _pageCount);
-        }
-
-        if (TryLoadEditableTableLvProp(entry, out List<string> baseNames, out List<PropertyMap> baseMaps, EffectiveOverlay(workspace)) is { } lvFail)
-        {
-            return lvFail;
         }
 
         int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
@@ -1351,7 +1362,10 @@ public sealed partial class SchemaWriter
         {
             return work.NotWritten();
         }
-        byte[] tIdxMap = MapDeclaration.EncodeInline(0, [tLeafPage], _d);
+        if (!TryEncodeRebasedInlineMap([tLeafPage], out byte[] tIdxMap, out string? idxMapFail))
+        {
+            return NotWritten($"{entry.Name} complex index map encode failed: {idxMapFail}");
+        }
         if (!DataPages.TryAppendRow(tMapDry, tIdxMap, _d, out byte tIdxSlot, out string? mapFail))
         {
             return NotWritten($"{entry.Name} map page append failed: {mapFail}");
@@ -1466,7 +1480,10 @@ public sealed partial class SchemaWriter
             {
                 return work.NotWritten();
             }
-            byte[] tVhIdxMap = MapDeclaration.EncodeInline(0, [tVhLeaf], _d);
+            if (!TryEncodeRebasedInlineMap([tVhLeaf], out byte[] tVhIdxMap, out string? vhMapFail))
+            {
+                return NotWritten($"{entry.Name} VersionHistory index map encode failed: {vhMapFail}");
+            }
             if (!DataPages.TryAppendRow(tMapDry, tVhIdxMap, _d, out byte tVhSlot, out string? slotFail))
             {
                 return NotWritten($"{entry.Name} VersionHistory map append failed: {slotFail}");
@@ -1833,7 +1850,11 @@ public sealed partial class SchemaWriter
         byte[] tdefBytes = new byte[_d.PageSize];
         TableDefEncoder.Encode(tdefBytes, flatSpec, _d);
         byte[] mapBytes = new byte[_d.PageSize];
-        MapPages.Initialize(mapBytes, mapRows, _d);
+        if (!TryInitializeMapPage(mapBytes, mapRows, out string? mapInitFail))
+        {
+            work.Fail($"{flatTableName} map page initialization failed: {mapInitFail}");
+            return false;
+        }
 
         if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdefBytes), PageRole.Catalog))
             || !work.Apply(new PageEdit(mapPage, new WholePage(mapBytes), PageRole.Map))
@@ -1966,7 +1987,11 @@ public sealed partial class SchemaWriter
         byte[] tdefBytes = new byte[_d.PageSize];
         TableDefEncoder.Encode(tdefBytes, spec, _d);
         byte[] mapBytes = new byte[_d.PageSize];
-        MapPages.Initialize(mapBytes, [[], [], [], [], [leaf0], [leaf1]], _d);
+        if (!TryInitializeMapPage(mapBytes, [[], [], [], [], [leaf0], [leaf1]], out string? mapInitFail))
+        {
+            work.Fail($"{vhFlatName} map page initialization failed: {mapInitFail}");
+            return false;
+        }
 
         if (!work.Apply(new PageEdit(tdefPage, new WholePage(tdefBytes), PageRole.Catalog))
             || !work.Apply(new PageEdit(mapPage, new WholePage(mapBytes), PageRole.Map))
@@ -2152,6 +2177,31 @@ public sealed partial class SchemaWriter
         byte[] newTdefBytes = EncodeTableDefPreservingTail(updatedSpec, priorPage);
         return work.Apply(new PageEdit(tdefPage, new WholePage(newTdefBytes), PageRole.Catalog))
             && work.SetDateUpdate(this, entry, dateUpdateBits, allocator.ExtentPages, updatedFlags);
+    }
+
+    private static bool HasAppendOnlyEnabled(List<PropertyMap> maps, string memoName)
+    {
+        foreach (PropertyMap m in maps)
+        {
+            if (m.Kind == PropertySectionKind.ColumnValues
+                && string.Equals(m.MapName, memoName, StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (StoredProperty p in m.Properties)
+                {
+                    if (string.Equals(p.Name, "AppendOnly", StringComparison.Ordinal))
+                    {
+                        foreach (byte b in p.Payload)
+                        {
+                            if (b != 0)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static void UpdateAppendOnlyPropertyMaps(List<string> names, List<PropertyMap> maps, string memoName, bool appendOnlyFirst)

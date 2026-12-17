@@ -493,8 +493,16 @@ public sealed partial class SchemaWriterTests
             SchemaOutcome dropCxCol = s.Writer().AlterDropColumn(s.Workspace, new AlterDropColumnRequest(longHost, vhColName, SchemaRoute.Sql), 0x40E6A2B93C4A6224UL);
             Assert.False(dropCxCol.Succeeded);
 
-            // Case-insensitive AppendOnly re-set does not duplicate ColumnValues sections in LvProp.
-            Assert.True(s.Writer().SetFieldAppendOnly(s.Workspace, longHost, "notes", appendOnly: true, 0x40E6A2B93C4A6224UL).Succeeded);
+            // Repeated AppendOnly = True on an already-AppendOnly column is unrecorded and must refuse cleanly
+            // without duplicating columns in VersionHistory backing tables (BUG-REV-022 item 1), while a
+            // case-insensitive clear (False) updates LvProp in place without duplicating ColumnValues sections.
+            SchemaOutcome repeatAo = s.Writer().SetFieldAppendOnly(s.Workspace, longHost, "notes", appendOnly: true, 0x40E6A2B93C4A6224UL);
+            Assert.False(repeatAo.Succeeded);
+            Assert.Contains("NotModelled.RepeatAppendOnlyTrue", repeatAo.Refused?.NotWritten ?? "", StringComparison.Ordinal);
+            Assert.Equal(4, OpenTableDef(s, vhFlat.Name).Columns.Count);
+
+            SchemaOutcome clearAo = s.Writer().SetFieldAppendOnly(s.Workspace, longHost, "notes", appendOnly: false, 0x40E6A2B93C4A6224UL);
+            Assert.True(clearAo.Succeeded, clearAo.Refused?.NotWritten ?? clearAo.Accepted.Detail);
             s.SyncExtent();
             CatalogSnapshot catAfter = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
             PropertyBlob blob = PropertyBlob.Read(catAfter.LocalTables(D).Single(e => e.Name == longHost).Properties!, out _)!;

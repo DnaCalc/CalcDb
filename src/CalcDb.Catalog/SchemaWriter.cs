@@ -12041,7 +12041,10 @@ public sealed partial class SchemaWriter
             .. leaves.Select(l => new[] { l }),
             .. Enumerable.Repeat<uint[]>([], spec.LvalColumnMaps.Count * 2),
         ];
-        MapPages.Initialize(map, mapRows, _d);
+        if (!TryInitializeMapPage(map, mapRows, out string? mapInitFail))
+        {
+            return NotWritten($"{request.Name} map page initialization failed: {mapInitFail}");
+        }
         for (int i = 0; i < tdefPageCount; i++)
         {
             if (!work.Apply(new PageEdit(tdefPageNumbers[i], new WholePage(tdefPages[i]), PageRole.Catalog)))
@@ -15264,6 +15267,26 @@ public sealed partial class SchemaWriter
             work.Fail($"{childTableName}'s TableDef with FOREIGN KEY '{fk.Name}' needs {childEncodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
             return false;
         }
+        TableDefSpec? parentSpecAfterFk = null;
+        if (!prepared.IsSelfRef)
+        {
+            parentSpecAfterFk = WithParentRelationshipIndex(
+                prepared.ParentSpec!,
+                parentRelIndexName,
+                parentRelLogicalNumber,
+                (uint)prepared.ParentTargetLogical!.PhysicalNumber,
+                childFkLogicalNumber,
+                childTdefPage,
+                updateAction,
+                deleteAction);
+            int parentEncodedLen = EncodedTableDefLength(parentSpecAfterFk);
+            if (parentEncodedLen > maxSinglePage)
+            {
+                string parentName = prepared.ParentEntry?.Name ?? $"TableDef page {prepared.ParentTable!.FirstPage}";
+                work.Fail($"{parentName}'s TableDef with FOREIGN KEY '{fk.Name}' needs {parentEncodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
+                return false;
+            }
+        }
 
         byte[] childTdefBytes = existingChildEntryForDateUpdate is not null && PinCopy(childTdefPage) is { } priorChildPage
             ? EncodeTableDefPreservingTail(childSpecAfterFk, priorChildPage)
@@ -15291,17 +15314,8 @@ public sealed partial class SchemaWriter
             return false;
         }
 
-        if (!prepared.IsSelfRef)
+        if (parentSpecAfterFk is not null)
         {
-            TableDefSpec parentSpecAfterFk = WithParentRelationshipIndex(
-                prepared.ParentSpec!,
-                parentRelIndexName,
-                parentRelLogicalNumber,
-                (uint)prepared.ParentTargetLogical!.PhysicalNumber,
-                childFkLogicalNumber,
-                childTdefPage,
-                updateAction,
-                deleteAction);
             byte[] parentTdefBytes = PinCopy(prepared.ParentTable!.FirstPage) is { } priorParentPage
                 ? EncodeTableDefPreservingTail(parentSpecAfterFk, priorParentPage)
                 : EncodeTableDefPreservingTail(parentSpecAfterFk, ReadOnlySpan<byte>.Empty);
@@ -15775,6 +15789,58 @@ public sealed partial class SchemaWriter
         }
         work.Fail($"{indexName}: multi-leaf index produced no root page");
         return false;
+    }
+
+    private bool TryEncodeRebasedInlineMap(ReadOnlySpan<uint> pages, out byte[] encoded, out string? failure)
+    {
+        if (pages.IsEmpty)
+        {
+            encoded = MapDeclaration.EncodeInline(0, [], _d);
+            failure = null;
+            return true;
+        }
+        uint minPage = pages[0];
+        uint maxPage = pages[0];
+        for (int i = 1; i < pages.Length; i++)
+        {
+            uint pg = pages[i];
+            if (pg < minPage)
+            {
+                minPage = pg;
+            }
+            if (pg > maxPage)
+            {
+                maxPage = pg;
+            }
+        }
+        uint basePage = maxPage < InlineMapPageLimit ? 0u : (minPage & ~7u);
+        if (maxPage - basePage >= InlineMapPageLimit)
+        {
+            encoded = [];
+            failure = $"inline usage map span [{minPage}..{maxPage}] exceeds {InlineMapPageLimit} pages";
+            return false;
+        }
+        encoded = MapDeclaration.EncodeInline(basePage, pages, _d);
+        failure = null;
+        return true;
+    }
+
+    private bool TryInitializeMapPage(Span<byte> page, IReadOnlyList<uint[]> slotPages, out string? failure)
+    {
+        DataPages.Initialize(page, owner: 0, _d);
+        for (int i = 0; i < slotPages.Count; i++)
+        {
+            if (!TryEncodeRebasedInlineMap(slotPages[i], out byte[] decl, out failure))
+            {
+                return false;
+            }
+            if (!DataPages.TryAppendRow(page, decl, _d, out _, out failure))
+            {
+                return false;
+            }
+        }
+        failure = null;
+        return true;
     }
 
     private bool ApplyOwnedMapDeclaration(Work work, PageAllocator allocator, uint mapPage, byte mapSlot, List<uint> ownedPages)
