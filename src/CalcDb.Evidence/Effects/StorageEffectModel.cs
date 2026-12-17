@@ -357,100 +357,105 @@ public sealed class StorageEffectModel
         switch (rule.Kind)
         {
             case WriteTransferOutcomeKind.CompleteDurable:
-            {
-                EnsureVisibleLength(offset + (ulong)len);
-                EnsureStableLength(offset + (ulong)len);
-                data.CopyTo(_visibleBytes.AsSpan(checked((int)offset), len));
-                data.CopyTo(_stableBytes.AsSpan(checked((int)offset), len));
-                Extent = Math.Max(Extent, offset + (ulong)len);
-                reportedCount = (ulong)len;
-                provenPrefix = (ulong)len;
-                completedCleanly = true;
-                _observedModelChangedRanges.Add(attempted);
-                RecordModelPersistence(rule.ModelRuleName, [attempted]);
-                break;
-            }
+                {
+                    StageGapZeroFillIfNeeded(requestId, offset, durable: true);
+                    EnsureVisibleLength(offset + (ulong)len);
+                    EnsureStableLength(offset + (ulong)len);
+                    data.CopyTo(_visibleBytes.AsSpan(checked((int)offset), len));
+                    data.CopyTo(_stableBytes.AsSpan(checked((int)offset), len));
+                    Extent = Math.Max(Extent, offset + (ulong)len);
+                    reportedCount = (ulong)len;
+                    provenPrefix = (ulong)len;
+                    completedCleanly = true;
+                    _observedModelChangedRanges.Add(attempted);
+                    RecordModelPersistence(rule.ModelRuleName, [attempted]);
+                    break;
+                }
             case WriteTransferOutcomeKind.CompleteUnflushed:
-            {
-                EnsureVisibleLength(offset + (ulong)len);
-                data.CopyTo(_visibleBytes.AsSpan(checked((int)offset), len));
-                Extent = Math.Max(Extent, offset + (ulong)len);
-                _pendingCached.Add(new PendingCachedEffect(requestId, offset, (ulong)len, data.ToArray()));
-                reportedCount = (ulong)len;
-                provenPrefix = (ulong)len;
-                completedCleanly = true;
-                _observedModelChangedRanges.Add(attempted);
-                break;
-            }
+                {
+                    StageGapZeroFillIfNeeded(requestId, offset, durable: false);
+                    EnsureVisibleLength(offset + (ulong)len);
+                    data.CopyTo(_visibleBytes.AsSpan(checked((int)offset), len));
+                    Extent = Math.Max(Extent, offset + (ulong)len);
+                    _pendingCached.Add(new PendingCachedEffect(requestId, offset, (ulong)len, data.ToArray()));
+                    reportedCount = (ulong)len;
+                    provenPrefix = (ulong)len;
+                    completedCleanly = true;
+                    _observedModelChangedRanges.Add(attempted);
+                    break;
+                }
             case WriteTransferOutcomeKind.QualifiedContiguousPrefix:
-            {
-                int count = Math.Min(rule.Count, len);
-                if (count > 0)
                 {
-                    EnsureVisibleLength(offset + (ulong)count);
-                    data[..count].CopyTo(_visibleBytes.AsSpan(checked((int)offset), count));
-                    Extent = Math.Max(Extent, offset + (ulong)count);
-                    _pendingCached.Add(new PendingCachedEffect(requestId, offset, (ulong)count, data[..count].ToArray()));
-                    _observedModelChangedRanges.Add(new ModelByteRange(offset, offset + (ulong)count));
-                }
-                reportedCount = (ulong)count;
-                provenPrefix = (ulong)count;
-                completedCleanly = true; // short prefix proven; suffix untouched and safe to continue
-                break;
-            }
-            case WriteTransferOutcomeKind.UnqualifiedRawCount:
-            {
-                int count = Math.Min(rule.Count, len);
-                if (count > 0)
-                {
-                    // Model effect: raw count does not prove contiguous prefix; bytes within attempted range may change.
-                    EnsureVisibleLength(offset + (ulong)count);
-                    data[..count].CopyTo(_visibleBytes.AsSpan(checked((int)offset), count));
-                    Extent = Math.Max(Extent, offset + (ulong)count);
-                    _pendingCached.Add(new PendingCachedEffect(requestId, offset, (ulong)count, data[..count].ToArray()));
-                }
-                reportedCount = (ulong)count;
-                provenPrefix = 0; // Unqualified raw count CANNOT prove a prefix or unchanged suffix!
-                possibleEffect = attempted;
-                completedCleanly = false;
-                _uncertainRanges.Add(attempted);
-                break;
-            }
-            case WriteTransferOutcomeKind.NonContiguousSectors:
-            {
-                ulong changedBytes = 0;
-                foreach (ModelByteRange rel in rule.RelativeRanges)
-                {
-                    if (rel.End <= rel.Start || rel.End > (ulong)len)
+                    int count = Math.Min(rule.Count, len);
+                    if (count > 0)
                     {
-                        throw new InvalidOperationException($"Non-contiguous range {rel} exceeds request length {len}.");
+                        StageGapZeroFillIfNeeded(requestId, offset, durable: false);
+                        EnsureVisibleLength(offset + (ulong)count);
+                        data[..count].CopyTo(_visibleBytes.AsSpan(checked((int)offset), count));
+                        Extent = Math.Max(Extent, offset + (ulong)count);
+                        _pendingCached.Add(new PendingCachedEffect(requestId, offset, (ulong)count, data[..count].ToArray()));
+                        _observedModelChangedRanges.Add(new ModelByteRange(offset, offset + (ulong)count));
                     }
-                    ulong absStart = offset + rel.Start;
-                    ulong absEnd = offset + rel.End;
-                    int segLen = checked((int)rel.Length);
-                    EnsureVisibleLength(absEnd);
-                    data.Slice(checked((int)rel.Start), segLen).CopyTo(_visibleBytes.AsSpan(checked((int)absStart), segLen));
-                    Extent = Math.Max(Extent, absEnd);
-                    _pendingCached.Add(new PendingCachedEffect(requestId, absStart, rel.Length, data.Slice(checked((int)rel.Start), segLen).ToArray()));
-                    _observedModelChangedRanges.Add(new ModelByteRange(absStart, absEnd));
-                    changedBytes += rel.Length;
+                    reportedCount = (ulong)count;
+                    provenPrefix = (ulong)count;
+                    completedCleanly = true; // short prefix proven; suffix untouched and safe to continue
+                    break;
                 }
-                reportedCount = changedBytes;
-                provenPrefix = 0; // Non-contiguous sectors prove NO contiguous prefix!
-                possibleEffect = attempted;
-                completedCleanly = false;
-                _uncertainRanges.Add(attempted);
-                break;
-            }
+            case WriteTransferOutcomeKind.UnqualifiedRawCount:
+                {
+                    int count = Math.Min(rule.Count, len);
+                    if (count > 0)
+                    {
+                        // Model effect: raw count does not prove contiguous prefix; bytes within attempted range may change.
+                        StageGapZeroFillIfNeeded(requestId, offset, durable: false);
+                        EnsureVisibleLength(offset + (ulong)count);
+                        data[..count].CopyTo(_visibleBytes.AsSpan(checked((int)offset), count));
+                        Extent = Math.Max(Extent, offset + (ulong)count);
+                        _pendingCached.Add(new PendingCachedEffect(requestId, offset, (ulong)count, data[..count].ToArray()));
+                    }
+                    reportedCount = (ulong)count;
+                    provenPrefix = 0; // Unqualified raw count CANNOT prove a prefix or unchanged suffix!
+                    possibleEffect = attempted;
+                    completedCleanly = false;
+                    _uncertainRanges.Add(attempted);
+                    break;
+                }
+            case WriteTransferOutcomeKind.NonContiguousSectors:
+                {
+                    ulong changedBytes = 0;
+                    foreach (ModelByteRange rel in rule.RelativeRanges)
+                    {
+                        if (rel.End <= rel.Start || rel.End > (ulong)len)
+                        {
+                            throw new InvalidOperationException($"Non-contiguous range {rel} exceeds request length {len}.");
+                        }
+                        ulong absStart = offset + rel.Start;
+                        ulong absEnd = offset + rel.End;
+                        int segLen = checked((int)rel.Length);
+                        StageGapZeroFillIfNeeded(requestId, absStart, durable: false);
+                        EnsureVisibleLength(absEnd);
+                        data.Slice(checked((int)rel.Start), segLen).CopyTo(_visibleBytes.AsSpan(checked((int)absStart), segLen));
+                        Extent = Math.Max(Extent, absEnd);
+                        _pendingCached.Add(new PendingCachedEffect(requestId, absStart, rel.Length, data.Slice(checked((int)rel.Start), segLen).ToArray()));
+                        _observedModelChangedRanges.Add(new ModelByteRange(absStart, absEnd));
+                        changedBytes += rel.Length;
+                    }
+                    reportedCount = changedBytes;
+                    provenPrefix = 0; // Non-contiguous sectors prove NO contiguous prefix!
+                    possibleEffect = attempted;
+                    completedCleanly = false;
+                    _uncertainRanges.Add(attempted);
+                    break;
+                }
             case WriteTransferOutcomeKind.DefiniteFailure:
             default:
-            {
-                reportedCount = null;
-                provenPrefix = 0;
-                possibleEffect = null;
-                completedCleanly = false;
-                break;
-            }
+                {
+                    reportedCount = null;
+                    provenPrefix = 0;
+                    possibleEffect = null;
+                    completedCleanly = false;
+                    break;
+                }
         }
 
         _submitted.Add(new SubmittedStorageRequest(
@@ -731,5 +736,27 @@ public sealed class StorageEffectModel
             ++_virtualTick,
             EffectPayloadKind.DecisionWitness,
             payload);
+    }
+
+    private void StageGapZeroFillIfNeeded(ulong requestId, ulong writeStart, bool durable)
+    {
+        if (writeStart <= Extent || Extent >= (ulong)_stableBytes.Length)
+        {
+            return;
+        }
+        ulong gapEnd = Math.Min(writeStart, (ulong)_stableBytes.Length);
+        ulong gapLen = gapEnd - Extent;
+        if (gapLen == 0)
+        {
+            return;
+        }
+        if (durable)
+        {
+            _stableBytes.AsSpan(checked((int)Extent), checked((int)gapLen)).Clear();
+        }
+        else
+        {
+            _pendingCached.Add(new PendingCachedEffect(requestId, Extent, gapLen, new byte[checked((int)gapLen)]));
+        }
     }
 }

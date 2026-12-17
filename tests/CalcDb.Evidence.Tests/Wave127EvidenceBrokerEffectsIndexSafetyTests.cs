@@ -357,6 +357,12 @@ public sealed class Wave127EvidenceBrokerEffectsIndexSafetyTests : IDisposable
         Assert.NotNull(afterCorruptMarker);
         Assert.Equal("refused", afterCorruptMarker!.Code);
 
+        // Missing dir/last after a hard crash between writing s2.json (Last=true) and dir/last still refuses new seqs.
+        File.Delete(lastPath);
+        ErrorBody? afterDeletedMarker = broker.Submit(new ClientSubmitBody("closed-id", 6, Last: false, [new SubmitItem { Question = MakeQuestion("seq-6") }]), new CollectingSink());
+        Assert.NotNull(afterDeletedMarker);
+        Assert.Equal("refused", afterDeletedMarker!.Code);
+
         // 3. Admit seq 3 (Last = false) first -> closing with seq 2 (Last = true) < highest admitted seq 3 is refused.
         var sink3 = new CollectingSink();
         Assert.Null(broker.Submit(new ClientSubmitBody("mono-id", 3, Last: false, [new SubmitItem { Question = MakeQuestion("m-3") }]), sink3));
@@ -527,13 +533,13 @@ public sealed class Wave127EvidenceBrokerEffectsIndexSafetyTests : IDisposable
         Assert.Equal("tok-prep.a1", prepared.AttemptId);
         Assert.Equal(JobState.Prepared, store.GetJob("tok-prep").State);
 
-        // An orphan with execution evidence (receipts/started.json) must NEVER be silently deleted.
+        // An orphan with execution evidence (primary or peer receipt like receipts/started.b.json) must NEVER be deleted.
         store.SubmitOrQuery("tok-started", q, PooledAdmission.NativeEnvironment);
         string startedOrphan = store.AttemptDirectory("tok-started.a1");
         Directory.CreateDirectory(Path.Combine(startedOrphan, "receipts"));
-        File.WriteAllText(Path.Combine(startedOrphan, "receipts", "started.json"), "{}");
+        File.WriteAllText(Path.Combine(startedOrphan, "receipts", "started.b.json"), "{}");
         Assert.Throws<InvalidOperationException>(() => store.PrepareAttempt("tok-started", "rev", "book"));
-        Assert.True(File.Exists(Path.Combine(startedOrphan, "receipts", "started.json")));
+        Assert.True(File.Exists(Path.Combine(startedOrphan, "receipts", "started.b.json")));
     }
 
     [Fact]
@@ -712,6 +718,16 @@ public sealed class Wave127EvidenceBrokerEffectsIndexSafetyTests : IDisposable
         Assert.True(model3.Flush().Succeeded);
         model3.SimulatePowerLoss();
         Assert.Equal(new byte[] { 0x11, 0x22, 0x00, 0x00 }, model3.SnapshotStableBytes());
+
+        // Case 3b (W127-F1): Durable bytes -> unflushed shrink -> sparse WriteAt beyond Extent -> Flush -> SimulatePowerLoss
+        // must zero-fill the gap [2..3) instead of resurrecting truncated byte 0x33.
+        var model3b = new StorageEffectModel([0x11, 0x22, 0x33, 0x44]);
+        Assert.True(model3b.SetExtent(2).Succeeded);
+        Assert.True(model3b.WriteAt(3, [0x99]).CompletedCleanly);
+        Assert.True(model3b.Flush().Succeeded);
+        model3b.SimulatePowerLoss();
+        Assert.Equal(new byte[] { 0x11, 0x22, 0x00, 0x99 }, model3b.SnapshotStableBytes());
+        Assert.Equal(new byte[] { 0x11, 0x22, 0x00, 0x99 }, model3b.SnapshotVisibleBytes());
 
         // Case 4: Failed Flush and failed SetExtent also emit Fault trace records.
         var faultTrace = new EffectTraceBuffer(4096, 256);

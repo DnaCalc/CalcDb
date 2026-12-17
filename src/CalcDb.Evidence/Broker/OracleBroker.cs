@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 
@@ -135,7 +134,7 @@ public sealed partial class OracleBroker : IDisposable
     private readonly Dictionary<(string Key, string BaseEnv), string> _cache = [];
     private readonly Dictionary<string, CurrentEnvironment> _currentEnv = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _captures = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Lock> _uploadLocks = new(StringComparer.Ordinal);
+    private readonly Lock[] _uploadLocks = [.. Enumerable.Range(0, 64).Select(_ => new Lock())];
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
     private bool _stopping;
     private bool _stopped;
@@ -339,6 +338,21 @@ public sealed partial class OracleBroker : IDisposable
                 return parsed;
             }
             return ScanLastFromRecords(dir);
+        }
+        // Recover from a hard crash between writing s<highest>.json (Last == true) and dir/last.
+        if (HighestAdmittedSeq(dir) is { } highest)
+        {
+            string highestPath = Path.Combine(dir, $"s{highest}.json");
+            try
+            {
+                if (File.Exists(highestPath) && EvidenceJson.Read<BrokerRequestRecord>(highestPath).Last)
+                {
+                    return highest;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException)
+            {
+            }
         }
         return null;
     }
@@ -794,7 +808,7 @@ public sealed partial class OracleBroker : IDisposable
             throw new OracleProtocolException("put needs a lower-case SHA-256 and non-negative offset and total");
         }
         byte[] data = Convert.FromBase64String(put.Data);
-        Lock uploadLock = _uploadLocks.GetOrAdd(put.Sha256, static _ => new Lock());
+        Lock uploadLock = _uploadLocks[(uint)StringComparer.Ordinal.GetHashCode(put.Sha256) % (uint)_uploadLocks.Length];
         lock (uploadLock)
         {
             if (_store.FindContent(put.Sha256) is not null)
@@ -1108,72 +1122,86 @@ public sealed partial class OracleBroker : IDisposable
                     return;
                 }
             }
-            QueueWait(work, slot.Session);
-            long began = Stopwatch.GetTimestamp();
-            PooledResult? result = null;
+            bool started = false;
             try
             {
-                result = slot.Run.AskOne(work.Item.Token);
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                Fail(work, "not-run", "the question could not be prepared: " + ex.Message, Millis(began));
-            }
-            if (slot.Run.HasWorker && slot.Run.Current is { } current && (slot.Session != current.SessionId || slot.ProcessId != current.ProcessId))
-            {
-                lock (_gate)
+                QueueWait(work, slot.Session);
+                long began = Stopwatch.GetTimestamp();
+                PooledResult? result = null;
+                started = true;
+                try
                 {
-                    DateTime now = DateTime.UtcNow;
-                    while (slot.Starts.Count > 0 && now - slot.Starts.Peek() > _options.RestartWindow)
-                    {
-                        slot.Starts.Dequeue();
-                    }
-                    slot.Starts.Enqueue(now);
-                    string? prior = slot.Session;
-                    slot.Session = current.SessionId;
-                    slot.ProcessId = current.ProcessId;
-                    slot.LastHealth = now;
-                    _log.Wait(new WaitLine(DateTimeOffset.UtcNow, "worker-down", 0)
-                    {
-                        Worker = prior,
-                        Detail = $"idle worker replaced before {work.Item.Token} (now {current.SessionId} pid {current.ProcessId})",
-                    });
+                    result = slot.Run.AskOne(work.Item.Token);
                 }
-                _options.Log?.Invoke($"{slot.Name} replaced: {current.SessionId} pid {current.ProcessId}");
-            }
-            if (result is not null)
-            {
-                if (result.Manifest is { } manifest)
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
-                    try
+                    Fail(work, "not-run", "the question could not be prepared: " + ex.Message, Millis(began));
+                }
+                if (slot.Run.HasWorker && slot.Run.Current is { } current && (slot.Session != current.SessionId || slot.ProcessId != current.ProcessId))
+                {
+                    lock (_gate)
                     {
-                        Finish(work, manifest, batchId, Millis(began));
-                    }
-                    catch (Exception ex) when (ex is not OutOfMemoryException)
-                    {
-                        if (!IsAnswered(work))
+                        DateTime now = DateTime.UtcNow;
+                        while (slot.Starts.Count > 0 && now - slot.Starts.Peek() > _options.RestartWindow)
                         {
-                            Fail(work, "not-run", "the answer could not be finalized: " + ex.Message, Millis(began));
+                            slot.Starts.Dequeue();
+                        }
+                        slot.Starts.Enqueue(now);
+                        string? prior = slot.Session;
+                        slot.Session = current.SessionId;
+                        slot.ProcessId = current.ProcessId;
+                        slot.LastHealth = now;
+                        _log.Wait(new WaitLine(DateTimeOffset.UtcNow, "worker-down", 0)
+                        {
+                            Worker = prior,
+                            Detail = $"idle worker replaced before {work.Item.Token} (now {current.SessionId} pid {current.ProcessId})",
+                        });
+                    }
+                    _options.Log?.Invoke($"{slot.Name} replaced: {current.SessionId} pid {current.ProcessId}");
+                }
+                if (result is not null)
+                {
+                    if (result.Manifest is { } manifest)
+                    {
+                        try
+                        {
+                            Finish(work, manifest, batchId, Millis(began));
+                        }
+                        catch (Exception ex) when (ex is not OutOfMemoryException)
+                        {
+                            if (!IsAnswered(work))
+                            {
+                                Fail(work, "not-run", "the answer could not be finalized: " + ex.Message, Millis(began));
+                            }
                         }
                     }
+                    else
+                    {
+                        Fail(work, slot.Run.HasWorker ? "refused" : "not-run", result.Refusal ?? (slot.Run.HasWorker ? "refused by the worker admission" : "worker did not start"), Millis(began));
+                    }
                 }
-                else
+                if (!slot.Run.HasWorker)
                 {
-                    Fail(work, slot.Run.HasWorker ? "refused" : "not-run", result.Refusal ?? (slot.Run.HasWorker ? "refused by the worker admission" : "worker did not start"), Millis(began));
+                    lock (_gate)
+                    {
+                        _pooled.PushFront(batch.Skip(i + 1));
+                        string how = result?.Manifest is { } m
+                            ? $"{m.Execution}{(m.Problems.Count > 0 ? ": " + m.Problems[0] : "")}"
+                            : result?.Refusal ?? "no answer";
+                        MarkDown(slot, $"worker lost on {work.Item.Token} ({how})");
+                        Monitor.PulseAll(_gate);
+                    }
+                    return;
                 }
             }
-            if (!slot.Run.HasWorker)
+            catch
             {
                 lock (_gate)
                 {
-                    _pooled.PushFront(batch.Skip(i + 1));
-                    string how = result?.Manifest is { } m
-                        ? $"{m.Execution}{(m.Problems.Count > 0 ? ": " + m.Problems[0] : "")}"
-                        : result?.Refusal ?? "no answer";
-                    MarkDown(slot, $"worker lost on {work.Item.Token} ({how})");
+                    _pooled.PushFront(batch.Skip(started ? i + 1 : i));
                     Monitor.PulseAll(_gate);
                 }
-                return;
+                throw;
             }
         }
         lock (_gate)
@@ -1204,51 +1232,66 @@ public sealed partial class OracleBroker : IDisposable
     /// <summary>Tier 2 and fresh-worker questions, one at a time: each is one fresh process.</summary>
     private void SoloLoop()
     {
-        while (true)
+        try
         {
-            WorkItem? work;
-            lock (_gate)
+            while (true)
             {
-                if (_stopping)
+                WorkItem? work;
+                lock (_gate)
                 {
-                    return;
-                }
-                work = _solo.Take(1)?[0];
-                if (work is null)
-                {
-                    Monitor.Wait(_gate);
-                    continue;
-                }
-            }
-            QueueWait(work, null);
-            long began = Stopwatch.GetTimestamp();
-            try
-            {
-                if (work.Item.Route == "fresh-worker")
-                {
-                    var run = new PooledRun(_store, _host.Launch, _host.Prepare, _options.QuestionTimeout) { RunId = $"{_options.Name}.f{Interlocked.Increment(ref _freshWorkers)}" };
-                    PooledResult r = run.Ask([work.Item.Token], freshEach: true)[0];
-                    if (r.Manifest is { } m)
+                    if (_stopping)
                     {
-                        Finish(work, m, null, Millis(began));
+                        return;
+                    }
+                    work = _solo.Take(1)?[0];
+                    if (work is null)
+                    {
+                        Monitor.Wait(_gate);
+                        continue;
+                    }
+                }
+                long began = Stopwatch.GetTimestamp();
+                try
+                {
+                    QueueWait(work, null);
+                    began = Stopwatch.GetTimestamp();
+                    if (work.Item.Route == "fresh-worker")
+                    {
+                        var run = new PooledRun(_store, _host.Launch, _host.Prepare, _options.QuestionTimeout) { RunId = $"{_options.Name}.f{Interlocked.Increment(ref _freshWorkers)}" };
+                        PooledResult r = run.Ask([work.Item.Token], freshEach: true)[0];
+                        if (r.Manifest is { } m)
+                        {
+                            Finish(work, m, null, Millis(began));
+                        }
+                        else
+                        {
+                            Fail(work, run.WorkersStarted > 0 ? "not-run" : "refused", r.Refusal ?? "refused", Millis(began));
+                        }
                     }
                     else
                     {
-                        Fail(work, run.WorkersStarted > 0 ? "not-run" : "refused", r.Refusal ?? "refused", Millis(began));
+                        Finish(work, _host.RunOwned(work.Item.Token), null, Millis(began));
                     }
                 }
-                else
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
-                    Finish(work, _host.RunOwned(work.Item.Token), null, Millis(began));
+                    try
+                    {
+                        if (!IsAnswered(work))
+                        {
+                            Fail(work, "tier2-failed", ex.Message, Millis(began));
+                        }
+                    }
+                    catch (Exception failEx) when (failEx is not OutOfMemoryException)
+                    {
+                        _options.Log?.Invoke($"tier2 failed to record failure for {work.Item.Token}: {failEx.Message}");
+                    }
                 }
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                if (!IsAnswered(work))
-                {
-                    Fail(work, "tier2-failed", ex.Message, Millis(began));
-                }
-            }
+        }
+        catch (Exception ex)
+        {
+            _options.Log?.Invoke($"tier2 thread faulted: {ex.Message}");
         }
     }
 

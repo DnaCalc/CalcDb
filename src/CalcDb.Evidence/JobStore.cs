@@ -219,9 +219,8 @@ public sealed partial class JobStore
             if (Directory.Exists(dir))
             {
                 // An attempt directory not yet recorded in job.Attempts is an orphan from an interrupted PrepareAttempt.
-                // Refuse to erase it if execution receipts or a manifest exist; otherwise clear the partial orphan.
-                if (File.Exists(Path.Combine(dir, "receipts", "started.json"))
-                    || File.Exists(Path.Combine(dir, "manifest.json")))
+                // Refuse to erase it if any execution receipts, capture, or manifest exist; otherwise clear the partial orphan.
+                if (HasExecutionEvidence(dir))
                 {
                     throw new InvalidOperationException($"Attempt {attemptId} already exists with execution evidence.");
                 }
@@ -355,5 +354,16 @@ public sealed partial class JobStore
                 Thread.Sleep(100);
             }
         }
+    }
+
+    private static bool HasExecutionEvidence(string attemptDir)
+    {
+        if (File.Exists(Path.Combine(attemptDir, "manifest.json"))
+            || File.Exists(Path.Combine(attemptDir, "capture.json")))
+        {
+            return true;
+        }
+        string receiptsDir = Path.Combine(attemptDir, "receipts");
+        return Directory.Exists(receiptsDir) && Directory.EnumerateFileSystemEntries(receiptsDir).Any();
     }
 }
