@@ -800,8 +800,11 @@ public sealed partial class PageCache
                 lock (_latch)
                 {
                     CompleteLoad(token, load, retainedOnly: false, asLease, out pin, out lease);
-                    failure = token.Failure;
-                    detail = token.FailureDetail;
+                    // A leader that cancelled itself receives Cancelled even if the source honored unwanted and
+                    // failed the load, while non-cancelled waiters still observe token.Failure (II-03 §4.1, T-PAGER-05).
+                    bool leaderWanted = token.LeaderWants;
+                    failure = !leaderWanted ? PinFailureKind.Cancelled : token.Failure;
+                    detail = !leaderWanted ? null : token.FailureDetail;
                     done = token.Done;
                     if (token.CanPool && _loadTokenPool.Count < MaxPoolSize)
                     {

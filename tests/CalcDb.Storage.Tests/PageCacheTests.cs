@@ -444,4 +444,62 @@ public sealed class PageCacheTests
         overlay.Dispose();
         Conservation.Settled(cache);
     }
+
+    [Fact]
+    public async Task Cancelled_leader_whose_source_honors_unwanted_and_fails_load_receives_Cancelled_while_non_cancelled_waiter_receives_LoadFailed()
+    {
+        // II-03 §4.1, T-PAGER-05 (BUG-REV-004): Part 1 - solo leader cancels and source honors unwanted by failing the load.
+        var soloSource = new ControlledSource { Gate = new ManualResetEventSlim(false) };
+        soloSource.Fails = image => image.Page.PageNumber == 11 && soloSource.SawUnwanted;
+        var soloCache = new PageCache(soloSource, 1, PageSize, frameCount: 1);
+        using var soloCts = new CancellationTokenSource();
+
+        PinResult soloResult = default;
+        Task soloLeader = Task.Run(() => soloResult = soloCache.Pin(11, cancellation: soloCts.Token));
+        Assert.True(soloSource.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        soloCts.Cancel();
+        Assert.True(SpinWait.SpinUntil(() => soloSource.SawUnwanted, TimeSpan.FromSeconds(5)));
+        soloSource.Gate.Set();
+        await soloLeader.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(soloResult.Succeeded);
+        Assert.Equal(PinFailureKind.Cancelled, soloResult.Failure);
+        Assert.Null(soloResult.Detail);
+        Assert.False(soloCache.IsResident(soloCache.CurrentImage(11)));
+        // Frame was cleanly released and can be reused.
+        PinResult afterCancel = soloCache.Pin(12);
+        Assert.True(afterCancel.Succeeded, $"{afterCancel.Failure} {afterCancel.Detail}");
+        afterCancel.Pin!.Dispose();
+        Conservation.Settled(soloCache);
+
+        // Part 2 - leader cancels while a non-cancelled waiter shares the load and the source genuinely fails:
+        // leader receives Cancelled, while the non-cancelled waiter still receives LoadFailed with failure detail.
+        var sharedSource = new ControlledSource
+        {
+            Gate = new ManualResetEventSlim(false),
+            Fails = _ => true,
+        };
+        var sharedCache = new PageCache(sharedSource, 1, PageSize, frameCount: 2);
+        using var leaderCts = new CancellationTokenSource();
+
+        PinResult leaderResult = default;
+        PinResult waiterResult = default;
+        Task leaderTask = Task.Run(() => leaderResult = sharedCache.Pin(13, cancellation: leaderCts.Token));
+        Assert.True(sharedSource.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        Task waiterTask = Task.Run(() => waiterResult = sharedCache.Pin(13));
+        Assert.True(SpinWait.SpinUntil(() => sharedCache.Counters.CoalescedWaits == 1, TimeSpan.FromSeconds(5)));
+
+        leaderCts.Cancel();
+        sharedSource.Gate.Set();
+        await Task.WhenAll(leaderTask, waiterTask).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(sharedSource.SawUnwanted);
+        Assert.False(leaderResult.Succeeded);
+        Assert.Equal(PinFailureKind.Cancelled, leaderResult.Failure);
+        Assert.False(waiterResult.Succeeded);
+        Assert.Equal(PinFailureKind.LoadFailed, waiterResult.Failure);
+        Assert.Contains("controlled failure", waiterResult.Detail, StringComparison.Ordinal);
+        Conservation.Settled(sharedCache);
+    }
 }

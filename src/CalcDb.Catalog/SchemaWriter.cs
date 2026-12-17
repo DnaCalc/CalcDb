@@ -7201,10 +7201,11 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameTable on {(isJet4Mdb ? "Jet 4 MDB" : "complex/calculated")} table '{entry.Name}' with MSysRelationships rows is not recorded"), default, _pageCount);
         }
 
+        ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileRenameObjectRow(p, entry, request.NewName, relTable, relUpdates, dateUpdateBits, priorDeferred, absorbedCloseEdits),
+            p => CompileRenameObjectRow(p, entry, request.NewName, relTable, relUpdates, dateUpdateBits, out extent, priorDeferred, absorbedCloseEdits),
             allowPendingDeferredKind: priorDeferred?.Kind);
         if (Published(accepted))
         {
@@ -7221,7 +7222,7 @@ public sealed partial class SchemaWriter
                 }
             }
         }
-        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
+        return new SchemaOutcome(null, accepted, Published(accepted) ? extent : _pageCount, PublishedAny: Published(accepted));
     }
 
     /// <summary>
@@ -7265,11 +7266,12 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameQueryDef '{entry.Name}' -> '{request.NewName}' to an existing/same catalog name is not recorded"), default, _pageCount);
         }
 
+        ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileRenameObjectRow(p, entry, request.NewName, relTable: null, relUpdates: [], dateUpdateBits));
-        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted));
+            p => CompileRenameObjectRow(p, entry, request.NewName, relTable: null, relUpdates: [], dateUpdateBits, out extent));
+        return new SchemaOutcome(null, accepted, Published(accepted) ? extent : _pageCount, PublishedAny: Published(accepted));
     }
 
     private CompiledChange CompileRenameObjectRow(
@@ -7279,9 +7281,11 @@ public sealed partial class SchemaWriter
         TableDefinition? relTable,
         IReadOnlyList<(RowId Root, bool RenameObj, bool RenameRefObj)> relUpdates,
         ulong dateUpdateBits,
+        out ulong extent,
         DeferredCatalogCommit? absorbedDeferred = null,
         IReadOnlyList<PageEdit>? absorbedCloseEdits = null)
     {
+        extent = _pageCount;
         var work = new Work(p);
         if (absorbedDeferred is not null)
         {
@@ -7330,12 +7334,13 @@ public sealed partial class SchemaWriter
                     {
                         values[szRefObjOrd] = new NativeValue(NativeKind.Text) { Text = newName };
                     }
-                }))
+                }, extent: PageAllocator.ExtentOf(_cache, _pageCount, p.Overlay)))
                 {
                     return work.NotWritten();
                 }
             }
         }
+        extent = PageAllocator.ExtentOf(_cache, _pageCount, p.Overlay);
         return work.Change(_cache);
     }
 
@@ -12503,15 +12508,23 @@ public sealed partial class SchemaWriter
             return NotWritten(acesFailure);
         }
         List<uint> freedPages = [tdefPage, mapPage];
-        if (!work.Delete(this, _catalog.ObjectTable, objectRow, currentExtent, catalogDelete: catalogDelete, releasedAtClose: catalogDelete ? freedPages : null))
+        List<uint> deleteReleased = [];
+        if (!work.Delete(this, _catalog.ObjectTable, objectRow, currentExtent, catalogDelete: catalogDelete, releasedAtClose: deleteReleased))
         {
             return work.NotWritten();
         }
         foreach (RowId aceRow in aceRows)
         {
-            if (!work.Delete(this, aces, aceRow, currentExtent, catalogDelete: catalogDelete))
+            if (!work.Delete(this, aces, aceRow, currentExtent, catalogDelete: catalogDelete, releasedAtClose: deleteReleased))
             {
                 return work.NotWritten();
+            }
+        }
+        foreach (uint pg in deleteReleased)
+        {
+            if (!freedPages.Contains(pg))
+            {
+                freedPages.Add(pg);
             }
         }
         var allocator = new PageAllocator(_cache, _d, currentExtent);
@@ -16780,9 +16793,14 @@ public sealed partial class SchemaWriter
             {
                 foreach (SystemRow ace in aceRows.Where(r => r[0].Kind == NativeKind.Long && r[0].Integer == plan.Entry.Id))
                 {
-                    if (!work.Delete(this, aces, ace.Root))
+                    List<uint> aceReleased = [];
+                    if (!work.Delete(this, aces, ace.Root, releasedAtClose: aceReleased))
                     {
                         return work.NotWritten();
+                    }
+                    foreach (uint pg in aceReleased)
+                    {
+                        AddReleasedPage(pg);
                     }
                 }
             }
@@ -18090,6 +18108,13 @@ public sealed partial class SchemaWriter
     {
         private readonly List<PageEdit> _edits = [];
         private readonly List<LockResource> _footprint = [];
+        private readonly List<uint> _releasedAtClose = [];
+        private readonly List<uint> _reservedExtentPages = [];
+        private readonly List<uint> _consumedReservedPages = [];
+        private readonly List<uint> _releasedFromPendingClose = [];
+        private readonly List<uint> _allocatedGlobalMapPages = [];
+        private bool _hasReservedExtent;
+        private ulong _baseExtentPages;
         private string? _failure;
 
         public PrivateOverlay Overlay => participant.Overlay;
@@ -18276,19 +18301,26 @@ public sealed partial class SchemaWriter
             bool replacesPendingRetiredChain = false,
             IReadOnlyList<uint>? nextPendingRetiredChainPages = null,
             IReadOnlyList<uint>? allocatedGlobalMapPages = null,
-            ulong baseExtentPages = 0) =>
-            new(new PhysicalChange(cache, _edits, _footprint)
+            ulong baseExtentPages = 0)
+        {
+            ulong mergedBaseExtent = baseExtentPages;
+            if (_baseExtentPages > 0 && (mergedBaseExtent == 0 || _baseExtentPages < mergedBaseExtent))
             {
-                AllocatedGlobalMapPages = allocatedGlobalMapPages ?? [],
-                BaseExtentPages = baseExtentPages,
-                ReleasedAtClose = releasedAtClose ?? [],
-                HasReservedExtent = hasReservedExtent,
-                ReservedExtentPages = reservedExtentPages ?? [],
-                ConsumedReservedPages = consumedReservedPages ?? [],
-                ReleasedFromPendingClose = releasedFromPendingClose ?? [],
+                mergedBaseExtent = _baseExtentPages;
+            }
+            return new(new PhysicalChange(cache, _edits, _footprint)
+            {
+                AllocatedGlobalMapPages = MergePages(allocatedGlobalMapPages, _allocatedGlobalMapPages),
+                BaseExtentPages = mergedBaseExtent,
+                ReleasedAtClose = MergePages(releasedAtClose, _releasedAtClose),
+                HasReservedExtent = hasReservedExtent || _hasReservedExtent,
+                ReservedExtentPages = MergePages(reservedExtentPages, _reservedExtentPages),
+                ConsumedReservedPages = MergePages(consumedReservedPages, _consumedReservedPages),
+                ReleasedFromPendingClose = MergePages(releasedFromPendingClose, _releasedFromPendingClose),
                 ReplacesPendingRetiredChain = replacesPendingRetiredChain,
                 NextPendingRetiredChainPages = nextPendingRetiredChainPages ?? [],
             }, null);
+        }
 
         private bool Take(CompiledChange compiled, string what)
         {
@@ -18311,7 +18343,46 @@ public sealed partial class SchemaWriter
             {
                 Lock(r);
             }
+            AppendUnique(_releasedAtClose, change.ReleasedAtClose);
+            if (change.HasReservedExtent)
+            {
+                _hasReservedExtent = true;
+            }
+            AppendUnique(_reservedExtentPages, change.ReservedExtentPages);
+            AppendUnique(_consumedReservedPages, change.ConsumedReservedPages);
+            AppendUnique(_releasedFromPendingClose, change.ReleasedFromPendingClose);
+            AppendUnique(_allocatedGlobalMapPages, change.AllocatedGlobalMapPages);
+            if (change.BaseExtentPages > 0 && (_baseExtentPages == 0 || change.BaseExtentPages < _baseExtentPages))
+            {
+                _baseExtentPages = change.BaseExtentPages;
+            }
             return true;
+        }
+
+        private static void AppendUnique(List<uint> target, IReadOnlyList<uint> source)
+        {
+            foreach (uint page in source)
+            {
+                if (!target.Contains(page))
+                {
+                    target.Add(page);
+                }
+            }
+        }
+
+        private static IReadOnlyList<uint> MergePages(IReadOnlyList<uint>? explicitPages, List<uint> accumulated)
+        {
+            if (accumulated.Count == 0)
+            {
+                return explicitPages ?? [];
+            }
+            if (explicitPages is null || explicitPages.Count == 0)
+            {
+                return [.. accumulated];
+            }
+            List<uint> merged = [.. explicitPages];
+            AppendUnique(merged, accumulated);
+            return merged;
         }
 
         private void Lock(LockResource r)

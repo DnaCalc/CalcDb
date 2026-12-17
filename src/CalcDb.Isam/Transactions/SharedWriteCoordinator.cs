@@ -192,6 +192,12 @@ public sealed class SharedWritePreparationRequest
     /// bytes when <see cref="IPageCodec.Transforms"/> is false.
     /// </summary>
     public IPageCodec? PageCodec { get; init; }
+
+    /// <summary>Effective external lock granularity for mapping native lock contention to DAO 3260 (PageMode) or 3218 (RowMode) (R-LOCK-4).</summary>
+    public ExternalLockGranularity LockGranularity { get; init; } = ExternalLockGranularity.PageMode;
+
+    /// <summary>Optional cancellation token propagated into external native lock acquisition (II-09 §28, F-78).</summary>
+    public CancellationToken Cancellation { get; init; }
 }
 
 /// <summary>Sealed participant publication program ready for one-shot execution or crash-cut export (II-09 §24, T-LOCK-48).</summary>
@@ -520,13 +526,14 @@ public static class SharedWriteCoordinator
                         SemanticReceiptsPreserved: true);
                 }
 
-                (bool rolesOk, HeldGrantSet? acquiredSet, PrepareProgramStatus roleFailStatus, int? roleError, string? roleDetail) =
+                (bool rolesOk, HeldGrantSet? acquiredSet, PrepareProgramStatus roleFailStatus, int? roleError, MutationOpen roleOpenReason, string? roleDetail) =
                     AcquireExternalRoles(request, scheduler);
                 if (!rolesOk)
                 {
                     return new PrepareProgramResult(
                         roleFailStatus,
                         Error: roleError is int code ? new MutationError(code, MutationErrorSource.Database) : null,
+                        OpenReason: roleOpenReason,
                         FailureDetail: roleDetail,
                         TransactionGrantsRetained: true,
                         SemanticReceiptsPreserved: true,
@@ -1119,7 +1126,7 @@ public static class SharedWriteCoordinator
     private static bool HasLocalClaim(LocalLockManager locks, LockerId locker, LockResource resource) =>
         locks.Holding(resource.Page) is { } held && held.Holder == locker;
 
-    private static (bool Ok, HeldGrantSet? Grants, PrepareProgramStatus FailStatus, int? ErrorCode, string? Detail) AcquireExternalRoles(
+    private static (bool Ok, HeldGrantSet? Grants, PrepareProgramStatus FailStatus, int? ErrorCode, MutationOpen OpenReason, string? Detail) AcquireExternalRoles(
         SharedWritePreparationRequest request,
         ILockScheduler scheduler)
     {
@@ -1132,7 +1139,7 @@ public static class SharedWriteCoordinator
         {
             if (!profile.TryResolveRecipe(target.RequiredRole, out NativeResourceRecipe? recipe) || recipe is null || !recipe.IsQualified)
             {
-                return (false, null, PrepareProgramStatus.Unqualified, null,
+                return (false, null, PrepareProgramStatus.Unqualified, null, MutationOpen.None,
                     $"NotModelled.UnqualifiedRole: no qualified recipe for {target.RequiredRole}.");
             }
             (ulong offset, ulong length) = recipe.OffsetAndLengthRule(target);
@@ -1173,15 +1180,43 @@ public static class SharedWriteCoordinator
             budgetPolicy: request.LockBudget,
             existingHeldLocalLocks: request.ExistingHeldTransactionLocks,
             tracker: request.MeasurementTracker,
-            networkSupervisor: request.NetworkSupervisor);
+            networkSupervisor: request.NetworkSupervisor,
+            cancellation: request.Cancellation);
 
         if (!result.Succeeded)
         {
-            // Map Win32 ERROR_LOCK_VIOLATION (33) from native LockFileEx to DAO 3260 (r-q71-rlock4).
-            int daoError = result.DaoError is null or 33 ? 3260 : result.DaoError.Value;
-            return (false, result.Grants, PrepareProgramStatus.Failure, daoError, result.FailureDetail);
+            // Keep Jet/DAO error codes (e.g. 3035 MaxLocksPerFile) strictly separate from Win32 NativeError codes (II-09 §28, F-78, R-LOCK-4).
+            if (result.DaoError is int daoError)
+            {
+                return (false, result.Grants, PrepareProgramStatus.Failure, daoError, MutationOpen.None, result.FailureDetail);
+            }
+            if (result.NativeFailureOutcome == NativeRangeOutcome.Aborted
+                || result.Request.PrimaryOutcome is LockRequestPrimaryOutcome.CancelledBeforeGrant or LockRequestPrimaryOutcome.CancelledWithLateGrant)
+            {
+                return (false, result.Grants, PrepareProgramStatus.Failure, null, MutationOpen.Publication,
+                    result.FailureDetail ?? "External native lock acquisition was cancelled.");
+            }
+            bool isContention = result.Request.PrimaryOutcome is LockRequestPrimaryOutcome.LocalConflict or LockRequestPrimaryOutcome.ExternalWaitExhausted
+                || (result.Request.PrimaryOutcome == LockRequestPrimaryOutcome.PlanFailed
+                    && result.NativeFailureOutcome == NativeRangeOutcome.Failed
+                    && (result.NativeError == 33
+                        || (result.NativeError is null
+                            && result.FailureDetail is not null
+                            && result.FailureDetail.Contains("conflicts with", StringComparison.OrdinalIgnoreCase))));
+            if (isContention)
+            {
+                // Map external native lock contention (Win32 ERROR_LOCK_VIOLATION=33 or portable range conflict) to DAO 3260 (PageMode) or 3218 (RowMode) (r-q71-rlock4).
+                bool isRowMode = request.LockGranularity == ExternalLockGranularity.RowMode
+                    || string.Equals(profile.EffectiveObservedSetting, "RowMode", StringComparison.OrdinalIgnoreCase);
+                return (false, result.Grants, PrepareProgramStatus.Failure, isRowMode ? 3218 : 3260, MutationOpen.None, result.FailureDetail);
+            }
+            // Non-contention native/OS/network failures (e.g. ERROR_INVALID_HANDLE=6, SMB errors) never leak raw Win32 codes as DAO error numbers.
+            string refusalDetail = result.NativeError is int win32Error
+                ? $"NotModelled.NativeLockFailure:{win32Error}: {result.FailureDetail ?? "Native range lock acquisition failed."}"
+                : $"NotModelled.NativeLockFailure: {result.FailureDetail ?? "Native range lock acquisition failed."}";
+            return (false, result.Grants, PrepareProgramStatus.Failure, null, MutationOpen.Publication, refusalDetail);
         }
-        return (true, result.Grants, PrepareProgramStatus.Prepared, null, null);
+        return (true, result.Grants, PrepareProgramStatus.Prepared, null, MutationOpen.None, null);
     }
 
     private static bool TryLoadFreshCommittedPages(
