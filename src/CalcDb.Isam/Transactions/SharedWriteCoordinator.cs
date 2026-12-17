@@ -750,17 +750,43 @@ public static class SharedWriteCoordinator
                             if (found is not { } pos)
                             {
                                 IndexPosition? last = nav.Last();
-                                if (last is null)
+                                if (nav.LastFailure is { } lastFail)
                                 {
                                     request.PublicationGate.Release(gateLease);
                                     IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
                                     return new PrepareProgramResult(
                                         PrepareProgramStatus.Failure,
                                         OpenReason: MutationOpen.Conflict,
-                                        FailureDetail: $"Fresh leaf page could not be resolved for physical index {idxDelta.PhysicalIndex.Number}.",
+                                        FailureDetail: $"Index tree traversal failed on physical index {idxDelta.PhysicalIndex.Number}: {lastFail.Predicate}",
                                         RetainedReleaseObligations: retained);
                                 }
-                                resolvedLeafPage = last.Value.Leaf;
+                                if (last is null)
+                                {
+                                    // Empty index (e.g. first insert or all rows deleted by another locker): resolve the
+                                    // root/target empty leaf cleanly instead of failing with a false conflict (II-05 §3.1).
+                                    if (!TryResolveEmptyIndexLeaf(
+                                            workingSource,
+                                            request.Format,
+                                            idxDelta.PhysicalIndex,
+                                            idxDelta.TableDefPage,
+                                            idxDelta.NewKeyBytes,
+                                            out uint emptyLeafPage,
+                                            out string? emptyLeafFailure))
+                                    {
+                                        request.PublicationGate.Release(gateLease);
+                                        IReadOnlyList<NativeGrant>? retained = ReleaseNativeGrantsIfOwned(nativeGrants, request.NativeAdapter, request.LockerId);
+                                        return new PrepareProgramResult(
+                                            PrepareProgramStatus.Failure,
+                                            OpenReason: MutationOpen.Conflict,
+                                            FailureDetail: emptyLeafFailure ?? $"Fresh leaf page could not be resolved for physical index {idxDelta.PhysicalIndex.Number}.",
+                                            RetainedReleaseObligations: retained);
+                                    }
+                                    resolvedLeafPage = emptyLeafPage;
+                                }
+                                else
+                                {
+                                    resolvedLeafPage = last.Value.Leaf;
+                                }
                             }
                             else
                             {
@@ -1437,6 +1463,90 @@ public static class SharedWriteCoordinator
 
         daoError = null;
         return ok;
+    }
+
+    private static bool TryResolveEmptyIndexLeaf(
+        PageSource workingSource,
+        FormatDescriptor format,
+        PhysicalIndex physicalIndex,
+        uint tableDefPage,
+        byte[] newKeyBytes,
+        out uint emptyLeafPage,
+        out string? failure)
+    {
+        emptyLeafPage = 0;
+        failure = null;
+        uint page = physicalIndex.RootPage;
+        if (page == 0)
+        {
+            failure = $"Physical index {physicalIndex.Number} has root page 0.";
+            return false;
+        }
+        KeyBound bound = KeyBound.Low(newKeyBytes);
+        var seen = new HashSet<uint>();
+        const int maxDepth = 64;
+        for (int depth = 0; depth < maxDepth; depth++)
+        {
+            if (!seen.Add(page))
+            {
+                failure = $"Empty index {physicalIndex.Number} descent revisits page {page}.";
+                return false;
+            }
+            IndexPage? decoded;
+            string? decodeFail;
+            if (workingSource.TryGetWorkingPage(page, out byte[]? workingBytes))
+            {
+                decoded = IndexPages.Decode(workingBytes!, format, out decodeFail);
+            }
+            else
+            {
+                using PinLeaseResult pin = workingSource.Cache.PinLease(page);
+                if (!pin.Succeeded)
+                {
+                    failure = $"Empty index {physicalIndex.Number} page {page} could not be pinned.";
+                    return false;
+                }
+                decoded = IndexPages.Decode(pin.Bytes, format, out decodeFail);
+            }
+            if (decoded is not { } p)
+            {
+                failure = $"Empty index {physicalIndex.Number} page {page}: {decodeFail}";
+                return false;
+            }
+            if (p.Owner != tableDefPage)
+            {
+                failure = $"Empty index {physicalIndex.Number} page {page} is owned by TableDef {p.Owner}, not {tableDefPage}.";
+                return false;
+            }
+            if (p.IsLeaf)
+            {
+                if (p.Count != 0)
+                {
+                    failure = $"Index {physicalIndex.Number} leaf {page} unexpectedly has {p.Count} entries during empty-index resolution.";
+                    return false;
+                }
+                emptyLeafPage = page;
+                return true;
+            }
+            uint? child = null;
+            for (int i = 0; i < p.Count; i++)
+            {
+                if (bound.Admits(p.Entry(i).Key))
+                {
+                    child = p.Entry(i).ChildPage;
+                    break;
+                }
+            }
+            child ??= p.TailChild != 0 ? p.TailChild : p.Count > 0 ? p.Entry(p.Count - 1).ChildPage : null;
+            if (child is not uint next || next == 0)
+            {
+                failure = $"Empty index {physicalIndex.Number} interior page {page} has no child.";
+                return false;
+            }
+            page = next;
+        }
+        failure = $"Empty index {physicalIndex.Number} descent exceeded {maxDepth} levels.";
+        return false;
     }
 
     private static int HighestProfileRank(NativeSharingProfile? profile, IReadOnlyList<ExternalResourceTarget> targets)

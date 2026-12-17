@@ -386,7 +386,11 @@ public static class DamageClassifier
                 if (!obj.Name.StartsWith("MSysComplex", StringComparison.Ordinal)) continue;
 
                 TableDefinition? cdef = TryDecodeTableDef(sourceImage, (uint)obj.Id, pageCount, d, out string? cFail);
-                if (cdef is null || (obj.Id == 18 && obj.Name == "MSysComplexColumns" && !HasRequiredUniqueColumns(cdef, out _)))
+                string? cColFail = null;
+                if (cdef is null
+                    || (obj.Id == 18
+                        && obj.Name == "MSysComplexColumns"
+                        && !HasRequiredUniqueColumns(cdef, out cColFail, "ComplexID", "ComplexTypeObjectID", "ConceptualTableID", "FlatTableID", "ColumnName")))
                 {
                     entries.Add(new SalvageEntry(
                         StartOffset: (long)obj.Id * d.PageSize,
@@ -398,7 +402,7 @@ public static class DamageClassifier
                         OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                         RecoveryAction: "RecordDamagedComplexSystemTable",
                         DestinationAssociation: null,
-                        DefectEvidence: $"Complex system table '{obj.Name}' (page {obj.Id}) decode failed: {cFail}."));
+                        DefectEvidence: $"Complex system table '{obj.Name}' (page {obj.Id}) decode failed: {cFail ?? cColFail}."));
                     continue;
                 }
                 if (AuditCoreSystemTable(
@@ -2383,15 +2387,16 @@ public static class DamageClassifier
         }
         lvalForm = plan.Form;
 
-        if (plan.Length > policy.MaxTotalSalvageBytes)
+        if (plan.Length > totalSalvageBudget)
         {
-            failure = $"declared LVAL length {plan.Length} exceeds policy MaxTotalSalvageBytes ({policy.MaxTotalSalvageBytes})";
+            failure = $"declared LVAL length {plan.Length} exceeds remaining salvage budget ({totalSalvageBudget} of MaxTotalSalvageBytes {policy.MaxTotalSalvageBytes})";
             return false;
         }
 
         if (plan.Form == LongValueForm.Inline)
         {
             fullPayload = fieldSlice.Slice(plan.InlineStart, (int)plan.Length).ToArray();
+            totalSalvageBudget -= fullPayload.Length;
             return true;
         }
 
@@ -2430,6 +2435,7 @@ public static class DamageClassifier
                 return false;
             }
             fullPayload = row.ToArray();
+            totalSalvageBudget -= fullPayload.Length;
             return true;
         }
 
@@ -2493,9 +2499,9 @@ public static class DamageClassifier
                 fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
                 return false;
             }
-            if (accumulated.Count + payload.Length > policy.MaxTotalSalvageBytes)
+            if ((long)accumulated.Count + payload.Length > totalSalvageBudget)
             {
-                failure = $"LVAL chain exceeded MaxTotalSalvageBytes ({policy.MaxTotalSalvageBytes})";
+                failure = $"LVAL chain exceeded remaining salvage budget ({totalSalvageBudget} of MaxTotalSalvageBytes {policy.MaxTotalSalvageBytes})";
                 fragmentBytes = FinalizeFragment(accumulated, ref totalSalvageBudget);
                 return false;
             }
@@ -2504,6 +2510,7 @@ public static class DamageClassifier
             if (accumulated.Count == plan.Length)
             {
                 fullPayload = [.. accumulated];
+                totalSalvageBudget -= fullPayload.Length;
                 return true;
             }
             if (payload.Length == 0)

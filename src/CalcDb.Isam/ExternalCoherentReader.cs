@@ -336,38 +336,52 @@ public sealed class IsamExternalReferenceValidator : IExternalReferenceValidator
         {
             return Fail($"Data page {target.PageNumber} slot {slot}: {slotFailure}");
         }
-        if (s.Deleted)
+        if (allowOverflowDiscovery)
         {
-            return Fail($"Data page {target.PageNumber} slot {slot} is marked deleted.");
-        }
-        if (!s.Overflow)
-        {
-            return Valid(BuildLink(target));
-        }
-        if (!allowOverflowDiscovery)
-        {
-            return Fail($"Relocated data body at page {target.PageNumber} slot {slot} unexpectedly carries another overflow bit.");
-        }
-        if (s.Length < 4)
-        {
-            return Fail($"Overflow pointer at page {target.PageNumber} slot {slot} has only {s.Length} bytes.");
+            if (s.Deleted)
+            {
+                return Fail($"Data page {target.PageNumber} slot {slot} is marked deleted.");
+            }
+            if (!s.Overflow)
+            {
+                return Valid(BuildLink(target));
+            }
+            if (s.Length < 4)
+            {
+                return Fail($"Overflow pointer at page {target.PageNumber} slot {slot} has only {s.Length} bytes.");
+            }
+
+            (uint bodyPage, byte bodySlot) = ExternalAddressCodec.DecodeRowLocator(pageBytes.Slice(s.Start, 4));
+            if (bodyPage == 0 || !IsPageInBounds(bodyPage, context.MaximumPageNumber))
+            {
+                return Fail($"Overflow pointer from page {target.PageNumber} slot {slot} points out of bounds to page {bodyPage}.");
+            }
+            var next = new ExternalResourceTarget(
+                ExternalReferenceKind.RootToRelocatedBody,
+                bodyPage,
+                bodySlot,
+                ExpectedOwnerPage: expectedOwner,
+                RequiredRole: NativeIntentRole.ReadTopology,
+                SourcePage: target.PageNumber,
+                SourceSlot: slot,
+                LinkEncoding: ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage);
+            return new ExternalValidationOutcome(true, DiscoveredReferences: [next], VerifiedLinks: BuildLinkList(target));
         }
 
-        (uint bodyPage, byte bodySlot) = ExternalAddressCodec.DecodeRowLocator(pageBytes.Slice(s.Start, 4));
-        if (bodyPage == 0 || !IsPageInBounds(bodyPage, context.MaximumPageNumber))
+        // II-04 §8: a relocated overflow body slot carries DeletedFlag (0x8000) with Overflow == false and Length > 0
+        // (DataPages.MarkOverflowTarget, RowResolver.Resolve). Truly deleted slots carry 0xC000 (Deleted && Overflow,
+        // Length == 0).
+        if (s.Overflow)
         {
-            return Fail($"Overflow pointer from page {target.PageNumber} slot {slot} points out of bounds to page {bodyPage}.");
+            return Fail(s.Deleted
+                ? $"Relocated data body at page {target.PageNumber} slot {slot} is marked deleted (0xC000)."
+                : $"Relocated data body at page {target.PageNumber} slot {slot} unexpectedly carries another overflow bit.");
         }
-        var next = new ExternalResourceTarget(
-            ExternalReferenceKind.RootToRelocatedBody,
-            bodyPage,
-            bodySlot,
-            ExpectedOwnerPage: expectedOwner,
-            RequiredRole: NativeIntentRole.ReadTopology,
-            SourcePage: target.PageNumber,
-            SourceSlot: slot,
-            LinkEncoding: ExternalAddressEncoding.OverflowOrLvRowLocatorSlotThenPage);
-        return new ExternalValidationOutcome(true, DiscoveredReferences: [next], VerifiedLinks: BuildLinkList(target));
+        if (s.Length == 0)
+        {
+            return Fail($"Relocated data body at page {target.PageNumber} slot {slot} has zero length.");
+        }
+        return Valid(BuildLink(target));
     }
 
     private ExternalValidationOutcome ValidateLongValuePage(
