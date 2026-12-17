@@ -416,7 +416,7 @@ public static class UsageMaps
                 return false;
             }
             long perBitmap = (long)(d.PageSize - m.BitmapPageBodyOffset) * 8;
-            var seenBitmaps = new VisitedSet<uint>(stackalloc uint[16]);
+            var seenBitmaps = new VisitedSet<uint>(stackalloc uint[16], int.MaxValue);
             for (int off = m.ReferencePointersOffset; off + m.ReferencePointerBytes <= declaration.Length; off += m.ReferencePointerBytes)
             {
                 uint ptr = (uint)(declaration[off] | (declaration[off + 1] << 8) | (declaration[off + 2] << 16) | (declaration[off + 3] << 24));

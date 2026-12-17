@@ -171,7 +171,7 @@ public sealed class IndexNavigator
         {
             return null;
         }
-        return at.Ordinal >= -1 && at.Ordinal + 1 < p.Count ? At(at.Leaf, at.Ordinal + 1, p) : NextFrom(at.Leaf, p);
+        return at.Ordinal >= -1 && at.Ordinal < p.Count - 1 ? At(at.Leaf, at.Ordinal + 1, p) : NextFrom(at.Leaf, p);
     }
 
     /// <summary>The entry that now sits at <paramref name="deleted"/>'s ordinal (or on the next leaf) after that entry was removed.</summary>
@@ -204,8 +204,8 @@ public sealed class IndexNavigator
         {
             return null;
         }
-        int prev = Math.Min(at.Ordinal, p.Count) - 1;
-        return prev >= 0 ? At(at.Leaf, prev, p) : PreviousFrom(at.Leaf, p);
+        int ordinal = Math.Min(at.Ordinal, p.Count);
+        return ordinal > 0 ? At(at.Leaf, ordinal - 1, p) : PreviousFrom(at.Leaf, p);
     }
 
     /// <summary>The entry before a lower-bound result (the last entry when the bound is past the end), or null.</summary>
@@ -340,7 +340,7 @@ public sealed class IndexNavigator
                 Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
                 return false;
             }
-            if (Page(leaf) is not { } p)
+            if (Leaf(leaf) is not { } p)
             {
                 return false;
             }
@@ -374,7 +374,7 @@ public sealed class IndexNavigator
                 Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
                 return false;
             }
-            if (Page(leaf) is not { } p)
+            if (Leaf(leaf) is not { } p)
             {
                 return false;
             }
@@ -422,7 +422,7 @@ public sealed class IndexNavigator
             {
                 return Fail($"index {Index.Number}: leaf peer cycle at page {leaf}", leaf);
             }
-            if (Page(leaf) is not { } p)
+            if (Leaf(leaf) is not { } p)
             {
                 return null;
             }
@@ -486,7 +486,7 @@ public sealed class IndexNavigator
             {
                 return Fail($"index {Index.Number}: leaf peer cycle at page {next}", next);
             }
-            if (Page(next) is not { } q)
+            if (Leaf(next) is not { } q)
             {
                 return null;
             }
@@ -509,7 +509,7 @@ public sealed class IndexNavigator
             {
                 return Fail($"index {Index.Number}: leaf peer cycle at page {previous}", previous);
             }
-            if (Page(previous) is not { } q)
+            if (Leaf(previous) is not { } q)
             {
                 return null;
             }
@@ -536,6 +536,7 @@ public sealed class IndexNavigator
     /// </summary>
     public IndexPosition? Revalidate(IndexPosition at)
     {
+        LastFailure = null;
         if (Leaf(at.Leaf) is { } p && at.Ordinal >= 0 && at.Ordinal < p.Count)
         {
             IndexEntryView e = p.Entry(at.Ordinal);

@@ -2560,9 +2560,12 @@ public static class DatabaseCompactor
 
     private static byte[] EncodeNormalizedLinkedPayload(string text, bool wasCompressed)
     {
+        // MSysObjects.Database and Connect are uncompressed Memos (ExtendedFlags=0x00): compressed FF FE is only valid
+        // for Inline LVALs (<= 64 bytes); SingleRow/Chain LVALs must store verbatim UTF-16LE (R-FMT-2 feff-*).
         if (wasCompressed
             && TextCodec.TryEncode(text, TextCompressionPolicy.CompressIfShorter, out byte[]? encoded, out _)
-            && encoded is not null)
+            && encoded is not null
+            && encoded.Length <= LongValuePlan.InlinePayloadMax)
         {
             return encoded;
         }

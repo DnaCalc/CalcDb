@@ -321,6 +321,19 @@ public sealed class Wave115IsamCatalogSafetyTests
             Assert.Null(anchor);
         }
 
+        // Extreme ordinals int.MaxValue / int.MinValue never wrap around in Next / Previous,
+        // and Revalidate clears any prior LastFailure.
+        Assert.Null(nav.Next(first with { Ordinal = int.MaxValue }));
+        Assert.Null(nav.LastFailure);
+        Assert.Null(nav.Previous(first with { Ordinal = int.MinValue }));
+        Assert.Null(nav.LastFailure);
+
+        // Trigger a LastFailure via invalid page, then verify Revalidate clears it on a fast-path hit.
+        Assert.Null(nav.KeyBytes(first with { Leaf = 0 }));
+        Assert.NotNull(nav.LastFailure);
+        Assert.Equal(first, nav.Revalidate(first));
+        Assert.Null(nav.LastFailure);
+
         // AtLeafFraction guards non-finite values and clamps large finite doubles >= 2^31 to last non-empty entry.
         Assert.Null(nav.AtLeafFraction(double.NaN));
         Assert.Null(nav.AtLeafFraction(double.PositiveInfinity));
@@ -402,6 +415,50 @@ public sealed class Wave115IsamCatalogSafetyTests
         Assert.NotNull(cycFail);
         Assert.False(UsageMaps.ContainsPage(src, D, new RowLocator(2, cycleSlot), 5, out _, out TraversalFailure? cycContainsFail));
         Assert.NotNull(cycContainsFail);
+    }
+
+    [Fact]
+    public void BUG_CRB_054_UsageMaps_ContainsPage_handles_more_than_16_indirect_bitmap_pages()
+    {
+        // Gate 4 Blocking #1 regression: VisitedSet in ContainsPage must spill past stackalloc[16]
+        // (2 GiB Jet 4 / ACCDB databases need 17 indirect bitmap pages).
+        const int bitmapCount = 17;
+        int totalPages = 3 + bitmapCount; // page 0 placeholder, page 2 map container, pages 3..19 valid bitmaps
+        byte[] image = new byte[totalPages * D.PageSize];
+        uint[] ptrs = new uint[bitmapCount];
+        long perBitmap = (long)(D.PageSize - D.Map.BitmapPageBodyOffset) * 8;
+        uint targetPage = (uint)((16 * perBitmap) + 7); // page in the 17th bitmap block (block index 16)
+
+        for (int i = 0; i < bitmapCount; i++)
+        {
+            uint bmpPage = (uint)(3 + i);
+            ptrs[i] = bmpPage;
+            Span<byte> bmp = image.AsSpan((int)bmpPage * D.PageSize, D.PageSize);
+            bmp[0] = 0x05;
+            bmp[1] = 0x01;
+            if (i == 16)
+            {
+                bmp[D.Map.BitmapPageBodyOffset + (7 / 8)] = (byte)(1 << (7 % 8));
+            }
+        }
+
+        byte[] decl = new byte[1 + (bitmapCount * 4)];
+        decl[0] = 1;
+        for (int i = 0; i < bitmapCount; i++)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(decl.AsSpan(1 + (i * 4), 4), ptrs[i]);
+        }
+        Span<byte> mapPage = image.AsSpan(2 * D.PageSize, D.PageSize);
+        DataPages.Initialize(mapPage, owner: 0, D);
+        Assert.True(DataPages.TryAppendRow(mapPage, decl, D, out byte slot, out _));
+
+        using var mem = new MemoryDatabaseFile(image, D.PageSize);
+        var cache = new PageCache(mem, mem.Incarnation, D.PageSize, 32);
+        var src = new PageSource(cache);
+
+        Assert.True(UsageMaps.ContainsPage(src, D, new RowLocator(2, slot), targetPage, out uint bmpUsed, out TraversalFailure? fail), fail?.Predicate);
+        Assert.Null(fail);
+        Assert.Equal(19u, bmpUsed);
     }
 
     [Fact]
@@ -798,6 +855,9 @@ public sealed class Wave115IsamCatalogSafetyTests
         Assert.NotNull(salvaged.DestinationImage);
         Assert.Empty(Inspector.Inspect(salvaged.DestinationImage!, D).Problems);
 
+        // Salvage emits a single BrokenCatalogLink manifest entry for the pre-existing dangling FK_Ghost (no duplicate!).
+        Assert.Single(salvaged.Manifest.Entries, e => e.DamageClass == DamageClass.BrokenCatalogLink && e.ObjectName == "FK_Ghost");
+
         // Salvaged image must audit completely clean with zero dangling catalog rows.
         DamageAuditReport postAudit = DamageClassifier.Audit(salvaged.DestinationImage!, RepairPolicy.Default, D);
         Assert.False(postAudit.HasAnyDamage, string.Join("; ", postAudit.Entries.Select(e => $"{e.DamageClass}:{e.DefectEvidence}")));
@@ -907,6 +967,98 @@ public sealed class Wave115IsamCatalogSafetyTests
         CatalogSnapshot dstCat = CatalogBootstrap.Open(dstCache, D, dstMem.PageCount, out _, readProperties: false)!;
         Assert.DoesNotContain(dstCat.Entries, e => CatalogObjectClassifier.IsHiddenComplexFlatTableName(e.Name));
         Assert.DoesNotContain(dstCat.Entries, e => e.Name == "T");
+    }
+
+    [Fact]
+    public void BUG_CRB_069_VersionHistory_dynamic_complex_type_table_is_suppressed_atomically_on_missing_catalog_or_damaged_type_table()
+    {
+        // Gate 4 Major #4 regression: dynamic MSysComplexTypeVH_* tables must be suppressed atomically alongside
+        // conceptual table and f_*_VersionHistory_* flat table when either page 18 or MSysComplexTypeVH_* is damaged.
+        byte[] histImg = LoadFrozenFixture("r-fix-cat-txn-cx-history-accdb");
+        CatalogEntry vhTypeEntry;
+        using (var mem = new MemoryDatabaseFile(histImg, D.PageSize))
+        {
+            var cache = new PageCache(mem, mem.Incarnation, D.PageSize, 64);
+            CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, mem.PageCount, out _, readProperties: false)!;
+            vhTypeEntry = cat.Entries.Single(e => e.Name.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal));
+        }
+
+        // Case 1: Page 18 (MSysComplexColumns) corrupted -> conceptual table, f_*_VersionHistory_*, AND MSysComplexTypeVH_* all suppressed.
+        byte[] badPage18 = (byte[])histImg.Clone();
+        badPage18[18 * D.PageSize] = 0xFF;
+        ConservativeRepairResult salvaged1 = ConservativeRepairer.Salvage(badPage18, RepairPolicy.Default, D);
+        Assert.Equal(RepairStatus.SalvagedWithManifest, salvaged1.Manifest.Status);
+        Assert.NotNull(salvaged1.DestinationImage);
+        Assert.Empty(Inspector.Inspect(salvaged1.DestinationImage!, D).Problems);
+        using (var dst1 = new MemoryDatabaseFile(salvaged1.DestinationImage!, D.PageSize))
+        {
+            var c1 = new PageCache(dst1, dst1.Incarnation, D.PageSize, 64);
+            CatalogSnapshot cat1 = CatalogBootstrap.Open(c1, D, dst1.PageCount, out _, readProperties: false)!;
+            Assert.DoesNotContain(cat1.Entries, e => e.Name.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal));
+            Assert.DoesNotContain(cat1.Entries, e => CatalogObjectClassifier.IsHiddenComplexFlatTableName(e.Name));
+        }
+
+        // Case 2: MSysComplexTypeVH_* TDEF corrupted -> conceptual table, f_*_VersionHistory_*, MSysComplexTypeVH_*, and MSysComplexColumns row all suppressed.
+        byte[] badVhType = (byte[])histImg.Clone();
+        badVhType[vhTypeEntry.Id * D.PageSize] = 0xFF;
+        ConservativeRepairResult salvaged2 = ConservativeRepairer.Salvage(badVhType, RepairPolicy.Default, D);
+        Assert.Equal(RepairStatus.SalvagedWithManifest, salvaged2.Manifest.Status);
+        Assert.NotNull(salvaged2.DestinationImage);
+        Assert.Empty(Inspector.Inspect(salvaged2.DestinationImage!, D).Problems);
+        DamageAuditReport postAudit2 = DamageClassifier.Audit(salvaged2.DestinationImage!, RepairPolicy.Default, D);
+        Assert.False(postAudit2.HasAnyDamage, string.Join("; ", postAudit2.Entries.Select(e => $"{e.DamageClass}:{e.DefectEvidence}")));
+        using (var dst2 = new MemoryDatabaseFile(salvaged2.DestinationImage!, D.PageSize))
+        {
+            var c2 = new PageCache(dst2, dst2.Incarnation, D.PageSize, 64);
+            CatalogSnapshot cat2 = CatalogBootstrap.Open(c2, D, dst2.PageCount, out _, readProperties: false)!;
+            Assert.DoesNotContain(cat2.Entries, e => e.Name.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal));
+            Assert.DoesNotContain(cat2.Entries, e => CatalogObjectClassifier.IsHiddenComplexFlatTableName(e.Name));
+            Assert.Empty(SystemTables.Read(c2, D, cat2, dst2.PageCount, "MSysComplexColumns", [("ComplexID", NativeTypes.Long)], out _)!);
+        }
+    }
+
+    [Fact]
+    public void BUG_CRB_069_NormalizeLinkedConnectPayload_spilling_past_inline_limit_writes_uncompressed_UTF16LE_readable_by_CatalogBootstrap()
+    {
+        // Gate 4 Major #2 regression: an inline-compressed relative Connect path that expands past 64 bytes
+        // becomes a SingleRow LVAL on uncompressed MSysObjects.Connect (ExtendedFlags=0x00), so it must encode
+        // verbatim UTF-16LE rather than compressed FF FE bytes so CatalogBootstrap.Open decodes it cleanly.
+        string longWorkDir = Path.Combine(Path.GetTempPath(), "calcdb-w115-very-long-working-directory-exceeding-inline-64b-limit");
+        string expectedFull = Path.GetFullPath(Path.Combine(longWorkDir, @"sub\back.accdb"));
+
+        byte[] baseDb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp), D);
+        Assert.True(TextCodec.TryEncode(@"DATABASE=sub\back.accdb", TextCompressionPolicy.CompressIfShorter, out byte[]? compPayload, out _));
+        Assert.True(compPayload!.Length <= LongValuePlan.InlinePayloadMax);
+        byte[] inlineComp = LongValuePlan.EncodeInline(compPayload);
+
+        byte[] withLink = AppendSystemRow(baseDb, tdefPage: 2, def =>
+            BuildEncodedRow(def, new Dictionary<string, EncodedField>
+            {
+                ["Id"] = EncodedField.OfBytes(EncodeInt32LE(0x0030_0001)),
+                ["ParentId"] = EncodedField.OfBytes(EncodeInt32LE(0x0F00_0001)),
+                ["Name"] = EncodedField.OfBytes(Encoding.Unicode.GetBytes("LnkLong")),
+                ["Type"] = EncodedField.OfBytes([0x06, 0x00]),
+                ["DateCreate"] = EncodedField.OfBytes(new byte[8]),
+                ["DateUpdate"] = EncodedField.OfBytes(new byte[8]),
+                ["Flags"] = EncodedField.OfBytes(EncodeInt32LE(0)),
+                ["Connect"] = EncodedField.OfBytes(inlineComp),
+                ["ForeignName"] = EncodedField.OfBytes(Encoding.Unicode.GetBytes("Remote")),
+            }));
+
+        CompactResult compacted = DatabaseCompactor.Compact(
+            withLink,
+            new CompactRequest(FileFormat.Ace2007, WorkingDirectory: longWorkDir),
+            D);
+        Assert.True(compacted.Succeeded, $"{compacted.FailureKind} {compacted.Detail}");
+        Assert.Empty(Inspector.Inspect(compacted.Image!, D).Problems);
+
+        using var dstMem = new MemoryDatabaseFile(compacted.Image!, D.PageSize);
+        var dstCache = new PageCache(dstMem, dstMem.Incarnation, D.PageSize, 64);
+        CatalogSnapshot? dstCat = CatalogBootstrap.Open(dstCache, D, dstMem.PageCount, out CatalogFailure? catFail, readProperties: false);
+        Assert.Null(catFail);
+        Assert.NotNull(dstCat);
+        CatalogEntry lnk = dstCat!.Entries.Single(e => e.Name == "LnkLong");
+        Assert.Equal($"DATABASE={expectedFull}", lnk.Connect);
     }
 
     [Fact]

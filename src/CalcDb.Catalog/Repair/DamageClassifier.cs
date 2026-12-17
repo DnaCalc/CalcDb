@@ -2990,18 +2990,21 @@ public static class DamageClassifier
             }
         }
 
-        // 4. MSysComplexColumns.(ConceptualTableID, FlatTableID) must reference local tables present in MSysObjects.
+        // 4. MSysComplexColumns.(ConceptualTableID, FlatTableID, ComplexTypeObjectID) must reference local tables present in MSysObjects.
         if (complexColsDef is not null && srcComplexCols.Count > 0)
         {
             ColumnDescriptor? colConc = complexColsDef.Columns.SingleOrDefault(c => c.Name == "ConceptualTableID");
             ColumnDescriptor? colFlat = complexColsDef.Columns.SingleOrDefault(c => c.Name == "FlatTableID");
+            ColumnDescriptor? colType = complexColsDef.Columns.SingleOrDefault(c => c.Name == "ComplexTypeObjectID");
             if (colConc is not null && colFlat is not null)
             {
                 foreach (DatabaseCompactor.SourceRawRow cc in srcComplexCols)
                 {
                     int cId = DatabaseCompactor.ReadInt32(cc, colConc);
                     int fId = DatabaseCompactor.ReadInt32(cc, colFlat);
-                    if (!allSourceLocalTableIds.Contains(cId) || !allSourceLocalTableIds.Contains(fId))
+                    int tId = colType is not null ? DatabaseCompactor.ReadInt32(cc, colType) : 0;
+                    bool typeMissing = colType is not null && !allSourceLocalTableIds.Contains(tId);
+                    if (!allSourceLocalTableIds.Contains(cId) || !allSourceLocalTableIds.Contains(fId) || typeMissing)
                     {
                         entries.Add(new SalvageEntry(
                             StartOffset: 18L * d.PageSize,
@@ -3013,7 +3016,7 @@ public static class DamageClassifier
                             OutcomeKind: SalvageOutcomeKind.EvidencedLoss,
                             RecoveryAction: "ReportOrphanedComplexColumnCatalogLink",
                             DestinationAssociation: null,
-                            DefectEvidence: $"MSysComplexColumns references ConceptualTableID={cId} / FlatTableID={fId} not present as local tables in MSysObjects."));
+                            DefectEvidence: $"MSysComplexColumns references ConceptualTableID={cId} / FlatTableID={fId} / ComplexTypeObjectID={tId} not present as local tables in MSysObjects."));
                     }
                 }
             }
