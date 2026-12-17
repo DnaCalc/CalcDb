@@ -225,13 +225,13 @@ public sealed class FileObserverTests : IDisposable
         Assert.Equal(Hashing.Sha256Hex(dbBytes), artifacts.Artifacts[0].Sha256);
         Assert.Equal(Hashing.Sha256Hex(lockBytes), artifacts.Artifacts[1].Sha256);
 
-        // Reusing a label for an existing lock file still surfaces IOException 0x80070050 (artifact already exists).
+        // Reusing a label for an unchanged lock file deduplicates cleanly without surfacing ERROR_FILE_EXISTS.
         FilesEvent dup = observer.Observe(seq: 2, path: "13", label: "a-open");
         Assert.Equal(2, dup.Files.Count);
         Assert.Null(dup.Files[0].Error);
-        Assert.NotNull(dup.Files[1].Error);
-        Assert.Contains("IOException", dup.Files[1].Error, StringComparison.Ordinal);
-        Assert.Contains("0x80070050", dup.Files[1].Error, StringComparison.Ordinal);
+        Assert.Null(dup.Files[1].Error);
+        Assert.Equal("lockfile:a-open:db.laccdb", dup.Files[1].ArtifactRole);
+        Assert.Equal(2, artifacts.Artifacts.Count);
     }
 
     [Fact]

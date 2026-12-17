@@ -133,8 +133,7 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
 
     public HandleEvent Open(int seq, string path, NativeOpen open)
     {
-        string relative = Resolve(open.File);
-        string full = Path.Combine(attemptDir, relative);
+        (string relative, string full) = Resolve(open.File);
         SafeFileHandle handle = CreateFileW(full, open.Access, open.Share, 0, open.Disposition, 0x80 /* FILE_ATTRIBUTE_NORMAL */, 0);
         int error = Marshal.GetLastPInvokeError();
         if (handle.IsInvalid)
@@ -182,6 +181,41 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
         {
             return new HandleEvent { Seq = seq, ProgramPath = path, Op = "lock-scan", Handle = scan.Handle, Success = false, Win32Error = -1, AtUtc = DateTimeOffset.UtcNow };
         }
+        if (scan.Length < 0 || scan.Start < 0 || scan.Start > long.MaxValue - scan.Length)
+        {
+            return new HandleEvent
+            {
+                Seq = seq,
+                ProgramPath = path,
+                Op = "lock-scan",
+                Handle = scan.Handle,
+                RelativePath = h.Relative,
+                Offset = scan.Start,
+                Success = false,
+                Win32Error = 87 /* ERROR_INVALID_PARAMETER */,
+                LockedRanges = [],
+                Probes = 0,
+                ScanIncomplete = false,
+                AtUtc = DateTimeOffset.UtcNow,
+            };
+        }
+        if (scan.Length == 0)
+        {
+            return new HandleEvent
+            {
+                Seq = seq,
+                ProgramPath = path,
+                Op = "lock-scan",
+                Handle = scan.Handle,
+                RelativePath = h.Relative,
+                Offset = scan.Start,
+                Success = true,
+                LockedRanges = [],
+                Probes = 0,
+                ScanIncomplete = false,
+                AtUtc = DateTimeOffset.UtcNow,
+            };
+        }
         var locked = new List<(long Start, long Length)>();
         int probes = 0;
         bool incomplete = false;
@@ -210,7 +244,7 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
                 otherError = error;
                 break;
             }
-            if (length == 1)
+            if (length <= 1)
             {
                 if (locked.Count > 0 && locked[^1].Start + locked[^1].Length == start)
                 {
@@ -228,8 +262,18 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
         }
         return new HandleEvent
         {
-            Seq = seq, ProgramPath = path, Op = "lock-scan", Handle = scan.Handle, RelativePath = h.Relative, Offset = scan.Start, Success = otherError == 0, Win32Error = otherError == 0 ? null : otherError,
-            LockedRanges = [.. locked.Select(r => $"0x{r.Start:X}+{r.Length.ToString(CultureInfo.InvariantCulture)}")], Probes = probes, ScanIncomplete = incomplete, AtUtc = DateTimeOffset.UtcNow,
+            Seq = seq,
+            ProgramPath = path,
+            Op = "lock-scan",
+            Handle = scan.Handle,
+            RelativePath = h.Relative,
+            Offset = scan.Start,
+            Success = otherError == 0,
+            Win32Error = otherError == 0 ? null : otherError,
+            LockedRanges = [.. locked.Select(r => $"0x{r.Start:X}+{r.Length.ToString(CultureInfo.InvariantCulture)}")],
+            Probes = probes,
+            ScanIncomplete = incomplete,
+            AtUtc = DateTimeOffset.UtcNow,
         };
     }
 
@@ -253,8 +297,7 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
 
     public HandleEvent SetReadOnly(int seq, string path, SetReadOnly op)
     {
-        string relative = Resolve(op.File);
-        string full = Path.Combine(attemptDir, relative);
+        (string relative, string full) = Resolve(op.File);
         try
         {
             FileAttributes attributes = File.GetAttributes(full);
@@ -269,8 +312,7 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
 
     public HandleEvent WriteBytes(int seq, string path, WriteFileBytes op)
     {
-        string relative = Resolve(op.File);
-        string full = Path.Combine(attemptDir, relative);
+        (string relative, string full) = Resolve(op.File);
         byte[] bytes = Convert.FromHexString(op.Hex);
         try
         {
@@ -292,20 +334,62 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
         }
     }
 
-    private string Resolve(string reference)
+    /// <summary>
+    /// Resolves <c>work:&lt;name&gt;</c>, <c>input:&lt;role&gt;</c>, or <c>lock:&lt;role&gt;</c> and enforces strict
+    /// path containment within <paramref name="attemptDir"/> and its target subdirectory (blocking rooted paths and
+    /// <c>..</c> traversal escapes).
+    /// </summary>
+    internal (string Relative, string FullPath) Resolve(string reference)
     {
         string[] parts = reference.Split(':', 2);
-        if (parts[0] == "work")
+        if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[1]))
         {
-            return "work/" + parts[1];
+            throw new InvalidOperationException($"Invalid native file reference '{reference}'.");
         }
-        FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
-        if (parts[0] == "input")
+        string subdir;
+        string leaf;
+        switch (parts[0])
         {
-            return "inputs/" + input.FileName;
+            case "work":
+                subdir = "work";
+                leaf = parts[1];
+                break;
+            case "input":
+                {
+                    FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
+                    subdir = "inputs";
+                    leaf = input.FileName;
+                    break;
+                }
+            case "lock":
+                {
+                    FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
+                    string lockExtension = input.FileName.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb";
+                    subdir = "inputs";
+                    leaf = Path.GetFileNameWithoutExtension(input.FileName) + lockExtension;
+                    break;
+                }
+            default:
+                throw new InvalidOperationException($"Unknown native file reference kind '{parts[0]}' in '{reference}'.");
         }
-        string lockExtension = input.FileName.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb";
-        return "inputs/" + Path.GetFileNameWithoutExtension(input.FileName) + lockExtension;
+        if (string.IsNullOrWhiteSpace(leaf) || Path.IsPathRooted(leaf))
+        {
+            throw new InvalidOperationException($"Native file reference '{reference}' resolves to an invalid or rooted path.");
+        }
+        string trimmedAttempt = Path.TrimEndingDirectorySeparator(Path.GetFullPath(attemptDir));
+        string attemptRoot = Path.EndsInDirectorySeparator(trimmedAttempt) ? trimmedAttempt : trimmedAttempt + Path.DirectorySeparatorChar;
+        string trimmedSubdir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(attemptRoot, subdir)));
+        string subdirRoot = Path.EndsInDirectorySeparator(trimmedSubdir) ? trimmedSubdir : trimmedSubdir + Path.DirectorySeparatorChar;
+        string full = Path.GetFullPath(Path.Combine(subdirRoot, leaf));
+        if (!full.StartsWith(attemptRoot, StringComparison.OrdinalIgnoreCase)
+            || !full.StartsWith(subdirRoot, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(full, subdirRoot, StringComparison.OrdinalIgnoreCase)
+            || Path.EndsInDirectorySeparator(full))
+        {
+            throw new InvalidOperationException($"Native file reference '{reference}' escapes attempt directory '{subdir}/'.");
+        }
+        string relative = Path.GetRelativePath(attemptRoot, full).Replace('\\', '/');
+        return (relative, full);
     }
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]

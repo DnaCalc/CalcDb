@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using CalcDb.Evidence;
 using Microsoft.Office.Interop.Access.Dao;
+using System.Runtime.InteropServices;
 
 namespace CalcDb.Evidence.Index;
 
@@ -68,9 +69,9 @@ internal static class Program
         }
     }
 
-    private sealed record Column(string Name, string Ddl);
+    internal sealed record Column(string Name, string Ddl);
 
-    private sealed record Table(string Name, IReadOnlyList<Column> Columns, IReadOnlyList<string> Key, List<object?[]> Rows);
+    internal sealed record Table(string Name, IReadOnlyList<Column> Columns, IReadOnlyList<string> Key, List<object?[]> Rows);
 
     /// <summary>
     /// The index reads only what it stores. These types project the evidence schema (EvidenceRecord, Capture and its
@@ -160,28 +161,30 @@ internal static class Program
     }
 
     /// <summary>The whole transformation from retained JSON to index rows, in one place.</summary>
-    private static IReadOnlyList<Table> Derive(string evidenceDir, string repo)
+    internal static IReadOnlyList<Table> Derive(string evidenceDir, string repo)
     {
+        // Unbounded text columns (ids, paths, sources, tokens, roles, labels, versions) use LONGTEXT so long
+        // retained values never fail DAO error 3163 ("The field is too small to accept the amount of data").
         var records = new Table("Records",
-            [new("RecordId", "TEXT(255)"), new("Probe", "TEXT(255)"), new("BookRefs", "LONGTEXT"), new("Description", "LONGTEXT"),
-             new("QuestionKey", "TEXT(80)"), new("Token", "TEXT(120)"), new("Execution", "TEXT(40)"), new("CaptureState", "TEXT(40)"),
-             new("Problems", "LONGTEXT"), new("CallerSurface", "TEXT(120)"), new("ToolingRevision", "TEXT(80)"), new("BookRevision", "TEXT(255)"),
-             new("RecordPath", "TEXT(255)"), new("RecordSha256", "TEXT(64)")],
+            [new("RecordId", "LONGTEXT"), new("Probe", "LONGTEXT"), new("BookRefs", "LONGTEXT"), new("Description", "LONGTEXT"),
+             new("QuestionKey", "TEXT(80)"), new("Token", "LONGTEXT"), new("Execution", "TEXT(40)"), new("CaptureState", "TEXT(40)"),
+             new("Problems", "LONGTEXT"), new("CallerSurface", "LONGTEXT"), new("ToolingRevision", "LONGTEXT"), new("BookRevision", "LONGTEXT"),
+             new("RecordPath", "LONGTEXT"), new("RecordSha256", "TEXT(64)")],
             ["RecordId"], []);
         var errors = new Table("ErrorChannels",
-            [new("RecordId", "TEXT(255)"), new("Seq", "LONG"), new("Channel", "TEXT(40)"), new("Code", "TEXT(12)"),
-             new("Source", "TEXT(255)"), new("Description", "LONGTEXT"), new("HelpContext", "LONG")],
+            [new("RecordId", "LONGTEXT"), new("Seq", "LONG"), new("Channel", "TEXT(40)"), new("Code", "TEXT(16)"),
+             new("Source", "LONGTEXT"), new("Description", "LONGTEXT"), new("HelpContext", "LONG")],
             ["RecordId", "Seq", "Channel"], []);
         // A module observation names its module set; each distinct set is stored once (most records load the same set).
         var observations = new Table("ModuleObservations",
-            [new("RecordId", "TEXT(255)"), new("Seq", "LONG"), new("Label", "TEXT(80)"), new("ObservationComplete", "YESNO"), new("ModuleSet", "TEXT(32)")],
+            [new("RecordId", "LONGTEXT"), new("Seq", "LONG"), new("Label", "LONGTEXT"), new("ObservationComplete", "YESNO"), new("ModuleSet", "TEXT(32)")],
             ["RecordId", "Seq"], []);
         var moduleSets = new Table("ModuleSets",
-            [new("ModuleSet", "TEXT(32)"), new("Path", "TEXT(255)"), new("FileVersion", "TEXT(80)"), new("Sha256", "TEXT(64)")],
+            [new("ModuleSet", "TEXT(32)"), new("Path", "LONGTEXT"), new("FileVersion", "LONGTEXT"), new("Sha256", "TEXT(64)")],
             ["ModuleSet", "Path"], []);
         var knownSets = new HashSet<string>(StringComparer.Ordinal);
         var artifacts = new Table("Artifacts",
-            [new("RecordId", "TEXT(255)"), new("Role", "TEXT(255)"), new("Kind", "TEXT(80)"), new("Sha256", "TEXT(64)"), new("ByteLength", "DOUBLE")],
+            [new("RecordId", "LONGTEXT"), new("Role", "LONGTEXT"), new("Kind", "LONGTEXT"), new("Sha256", "TEXT(64)"), new("ByteLength", "DOUBLE")],
             ["RecordId", "Role"], []);
 
         string[] files = Directory.Exists(evidenceDir)
@@ -192,20 +195,25 @@ internal static class Program
         Parallel.For(0, files.Length, i =>
         {
             byte[] bytes = File.ReadAllBytes(files[i]);
-            parsed[i] = (JsonSerializer.Deserialize<IndexedRecord>(bytes, Projection)!, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+            IndexedRecord? record = JsonSerializer.Deserialize<IndexedRecord>(bytes, Projection);
+            if (record is null)
+            {
+                throw new EvidenceFormatException($"Evidence record '{files[i]}' deserialized to null.");
+            }
+            parsed[i] = (record, Convert.ToHexStringLower(SHA256.HashData(bytes)));
         });
         for (int f = 0; f < files.Length; f++)
         {
             string file = files[f];
             IndexedRecord record = parsed[f].Record;
-            string id = record.RecordId;
-            records.Rows.Add([id, record.Probe, string.Join(" ", record.BookRefs), record.Description, record.QuestionKey, record.Token,
-                record.Manifest.Execution, record.Manifest.Capture, string.Join("\n", record.Manifest.Problems), record.Question.CallerSurface,
-                record.Capture?.Environment.ToolingRevision, record.Capture?.Environment.BookRevision,
+            string id = record.RecordId ?? "";
+            records.Rows.Add([id, record.Probe ?? "", string.Join(" ", record.BookRefs ?? []), record.Description ?? "", record.QuestionKey ?? "", record.Token ?? "",
+                record.Manifest?.Execution ?? "", record.Manifest?.Capture ?? "", string.Join("\n", record.Manifest?.Problems ?? []), record.Question?.CallerSurface ?? "",
+                record.Capture?.Environment?.ToolingRevision, record.Capture?.Environment?.BookRevision,
                 Path.GetRelativePath(repo, file).Replace('\\', '/'), parsed[f].Sha256]);
-            foreach (IndexedArtifact a in record.Artifacts)
+            foreach (IndexedArtifact a in record.Artifacts ?? [])
             {
-                artifacts.Rows.Add([id, a.Role, a.Kind, a.Sha256, (double)a.Length]);
+                artifacts.Rows.Add([id, a.Role ?? "", a.Kind ?? "", a.Sha256 ?? "", (double)a.Length]);
             }
             foreach (IndexedEvent e in record.Capture?.Events ?? [])
             {
@@ -214,105 +222,204 @@ internal static class Program
                     case "invoke":
                         if (e.ExcepInfo is { } x)
                         {
-                            errors.Rows.Add([id, e.Seq, "excepinfo", x.Scode, x.Source?.Text, x.Description?.Text, (int)x.HelpContext!.Value]);
+                            errors.Rows.Add([id, e.Seq, "excepinfo", x.Scode, x.Source?.Text, x.Description?.Text, x.HelpContext is { } xhc ? unchecked((int)xhc) : null]);
                         }
                         if (e.ErrorInfo is { Present: true } ei)
                         {
-                            errors.Rows.Add([id, e.Seq, "errorInfo", ei.GetErrorInfoHresult, ei.Source?.Text, ei.Description?.Text, ei.HelpContext is { } hc ? (int)hc : null]);
+                            errors.Rows.Add([id, e.Seq, "errorInfo", ei.GetErrorInfoHresult, ei.Source?.Text, ei.Description?.Text, ei.HelpContext is { } hc ? unchecked((int)hc) : null]);
                         }
                         break;
                     case "modules" when !e.Deliberate:
-                    {
-                        IndexedEvent m = e;
-                        string set = Hashing.Sha256Hex(Encoding.UTF8.GetBytes(string.Join("\n", m.Identities!.Select(mi => $"{mi.Path}|{mi.FileVersionNumber}|{mi.Sha256}"))))[..32];
-                        observations.Rows.Add([id, e.Seq, m.Label, m.Complete, set]);
-                        if (knownSets.Add(set))
                         {
-                            foreach (IndexedModule mi in m.Identities!)
+                            IndexedEvent m = e;
+                            IReadOnlyList<IndexedModule> identities = m.Identities ?? [];
+                            string set = Hashing.Sha256Hex(Encoding.UTF8.GetBytes(string.Join("\n", identities.Select(mi => $"{mi.Path}|{mi.FileVersionNumber}|{mi.Sha256}"))))[..32];
+                            observations.Rows.Add([id, e.Seq, m.Label, m.Complete, set]);
+                            if (knownSets.Add(set))
                             {
-                                moduleSets.Rows.Add([set, mi.Path, mi.FileVersionNumber, mi.Sha256]);
+                                foreach (IndexedModule mi in identities)
+                                {
+                                    moduleSets.Rows.Add([set, mi.Path, mi.FileVersionNumber, mi.Sha256]);
+                                }
                             }
+                            break;
                         }
-                        break;
-                    }
                 }
             }
         }
         return [records, errors, observations, moduleSets, artifacts];
     }
 
+    private static void ReleaseCom(object? com)
+    {
+        if (com is not null && Marshal.IsComObject(com))
+        {
+            _ = Marshal.FinalReleaseComObject(com);
+        }
+    }
+
     private static void Build(string path, IReadOnlyList<Table> tables)
     {
+        path = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         if (File.Exists(path))
         {
             File.Delete(path);
         }
         var engine = new DBEngine();
-        // One transaction per table instead of an implicit one per Update; the lock limit must admit a whole table.
-        engine.SetOption((int)SetOptionEnum.dbMaxLocksPerFile, 2_000_000_000);
-        Workspace ws = engine.Workspaces[0];
-        Database db = engine.CreateDatabase(path, LangGeneral, DatabaseTypeEnum.dbVersion120);
+        Workspace? ws = null;
+        Database? db = null;
         try
         {
+            // One transaction per table instead of an implicit one per Update; the lock limit must admit a whole table.
+            engine.SetOption((int)SetOptionEnum.dbMaxLocksPerFile, 2_000_000_000);
+            ws = engine.Workspaces[0];
+            db = engine.CreateDatabase(path, LangGeneral, DatabaseTypeEnum.dbVersion120);
             foreach (Table t in tables)
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 db.Execute($"CREATE TABLE [{t.Name}] ({string.Join(", ", t.Columns.Select(c => $"[{c.Name}] {c.Ddl}"))})");
-                ws.BeginTrans();
-                Recordset rs = db.OpenRecordset(t.Name, RecordsetTypeEnum.dbOpenTable, RecordsetOptionEnum.dbAppendOnly);
-                // Field objects are fetched once; each row is then AddNew, one Value put per column, Update.
-                Field[] fields = [.. t.Columns.Select(c => rs.Fields[c.Name])];
-                foreach (object?[] row in t.Rows)
+                bool inTrans = false;
+                Recordset? rs = null;
+                Field[]? fields = null;
+                try
                 {
-                    rs.AddNew();
-                    for (int i = 0; i < fields.Length; i++)
+                    ws.BeginTrans();
+                    inTrans = true;
+                    rs = db.OpenRecordset(t.Name, RecordsetTypeEnum.dbOpenTable, RecordsetOptionEnum.dbAppendOnly);
+                    // Field objects are fetched once; each row is then AddNew, one Value put per column, Update.
+                    fields = [.. t.Columns.Select(c => rs.Fields[c.Name])];
+                    foreach (object?[] row in t.Rows)
                     {
-                        fields[i].Value = row[i] ?? DBNull.Value;
+                        rs.AddNew();
+                        for (int i = 0; i < fields.Length; i++)
+                        {
+                            fields[i].Value = row[i] ?? DBNull.Value;
+                        }
+                        rs.Update();
                     }
-                    rs.Update();
+                    foreach (Field field in fields)
+                    {
+                        ReleaseCom(field);
+                    }
+                    fields = null;
+                    rs.Close();
+                    ReleaseCom(rs);
+                    rs = null;
+                    ws.CommitTrans();
+                    inTrans = false;
                 }
-                rs.Close();
-                ws.CommitTrans();
+                finally
+                {
+                    if (fields is not null)
+                    {
+                        foreach (Field field in fields)
+                        {
+                            ReleaseCom(field);
+                        }
+                    }
+                    if (rs is not null)
+                    {
+                        try
+                        {
+                            rs.Close();
+                        }
+                        catch (COMException)
+                        {
+                        }
+                        ReleaseCom(rs);
+                    }
+                    if (inTrans)
+                    {
+                        try
+                        {
+                            ws.Rollback();
+                        }
+                        catch (COMException)
+                        {
+                        }
+                    }
+                }
                 Console.WriteLine($"{t.Name}: {t.Rows.Count} rows ({clock.Elapsed.TotalSeconds:F1} s)");
             }
         }
         finally
         {
-            db.Close();
+            if (db is not null)
+            {
+                try
+                {
+                    db.Close();
+                }
+                catch (COMException)
+                {
+                }
+                ReleaseCom(db);
+            }
+            if (ws is not null)
+            {
+                try
+                {
+                    ws.Close();
+                }
+                catch (COMException)
+                {
+                }
+                ReleaseCom(ws);
+            }
+            ReleaseCom(engine);
         }
         Console.WriteLine(path);
     }
 
     private static int Verify(string path, IReadOnlyList<Table> tables)
     {
-        Database db = new DBEngine().OpenDatabase(path, false, true);
+        var engine = new DBEngine();
+        Database? db = null;
         int mismatches = 0;
         try
         {
+            db = engine.OpenDatabase(path, false, true);
             foreach (Table t in tables)
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 List<string> expected = t.Rows.Select(r => Canonical(r)).Order(StringComparer.Ordinal).ToList();
                 var actual = new List<string>(t.Rows.Count);
                 string list = string.Join(", ", t.Columns.Select(c => $"[{c.Name}]"));
-                Recordset rs = db.OpenRecordset($"SELECT {list} FROM [{t.Name}]", RecordsetTypeEnum.dbOpenForwardOnly);
-                // GetRows returns a chunk as one SAFEARRAY [column, row]: one call per chunk instead of three per cell.
-                while (!rs.EOF)
+                Recordset? rs = null;
+                try
                 {
-                    var chunk = (object[,])rs.GetRows(50_000);
-                    for (int r = 0; r < chunk.GetLength(1); r++)
+                    rs = db.OpenRecordset($"SELECT {list} FROM [{t.Name}]", RecordsetTypeEnum.dbOpenForwardOnly);
+                    // GetRows returns a chunk as one SAFEARRAY [column, row]: one call per chunk instead of three per cell.
+                    while (!rs.EOF)
                     {
-                        var row = new object?[t.Columns.Count];
-                        for (int i = 0; i < t.Columns.Count; i++)
+                        var chunk = (object[,])rs.GetRows(50_000);
+                        for (int r = 0; r < chunk.GetLength(1); r++)
                         {
-                            object value = chunk[i, r];
-                            row[i] = value is DBNull ? null : value;
+                            var row = new object?[t.Columns.Count];
+                            for (int i = 0; i < t.Columns.Count; i++)
+                            {
+                                object value = chunk[i, r];
+                                row[i] = value is DBNull ? null : value;
+                            }
+                            actual.Add(Canonical(row));
                         }
-                        actual.Add(Canonical(row));
                     }
                 }
-                rs.Close();
+                finally
+                {
+                    if (rs is not null)
+                    {
+                        try
+                        {
+                            rs.Close();
+                        }
+                        catch (COMException)
+                        {
+                        }
+                        ReleaseCom(rs);
+                    }
+                }
                 actual.Sort(StringComparer.Ordinal);
                 bool same = expected.SequenceEqual(actual, StringComparer.Ordinal);
                 Console.WriteLine($"{t.Name}: {actual.Count} rows in index, {expected.Count} derived from JSON: {(same ? "identical" : "DIFFERENT")} ({clock.Elapsed.TotalSeconds:F1} s)");
@@ -336,40 +443,81 @@ internal static class Program
         }
         finally
         {
-            db.Close();
+            if (db is not null)
+            {
+                try
+                {
+                    db.Close();
+                }
+                catch (COMException)
+                {
+                }
+                ReleaseCom(db);
+            }
+            ReleaseCom(engine);
         }
         return mismatches == 0 ? 0 : 1;
     }
 
     private static void Query(string path, string sql)
     {
-        Database db = new DBEngine().OpenDatabase(path, false, true);
+        var engine = new DBEngine();
+        Database? db = null;
         try
         {
-            Recordset rs = db.OpenRecordset(sql, RecordsetTypeEnum.dbOpenSnapshot);
-            int count = rs.Fields.Count;
-            var header = new List<string>();
-            for (int i = 0; i < count; i++)
+            db = engine.OpenDatabase(path, false, true);
+            Recordset? rs = null;
+            try
             {
-                header.Add(rs.Fields[i].Name);
-            }
-            Console.WriteLine(string.Join(" | ", header));
-            while (!rs.EOF)
-            {
-                var cells = new List<string>();
+                rs = db.OpenRecordset(sql, RecordsetTypeEnum.dbOpenSnapshot);
+                int count = rs.Fields.Count;
+                var header = new List<string>();
                 for (int i = 0; i < count; i++)
                 {
-                    object v = rs.Fields[i].Value;
-                    cells.Add(v is DBNull ? "Null" : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "");
+                    header.Add(rs.Fields[i].Name);
                 }
-                Console.WriteLine(string.Join(" | ", cells));
-                rs.MoveNext();
+                Console.WriteLine(string.Join(" | ", header));
+                while (!rs.EOF)
+                {
+                    var cells = new List<string>();
+                    for (int i = 0; i < count; i++)
+                    {
+                        object v = rs.Fields[i].Value;
+                        cells.Add(v is DBNull ? "Null" : Convert.ToString(v, CultureInfo.InvariantCulture) ?? "");
+                    }
+                    Console.WriteLine(string.Join(" | ", cells));
+                    rs.MoveNext();
+                }
             }
-            rs.Close();
+            finally
+            {
+                if (rs is not null)
+                {
+                    try
+                    {
+                        rs.Close();
+                    }
+                    catch (COMException)
+                    {
+                    }
+                    ReleaseCom(rs);
+                }
+            }
         }
         finally
         {
-            db.Close();
+            if (db is not null)
+            {
+                try
+                {
+                    db.Close();
+                }
+                catch (COMException)
+                {
+                }
+                ReleaseCom(db);
+            }
+            ReleaseCom(engine);
         }
     }
 

@@ -11,6 +11,8 @@ namespace CalcDb.Oracle.Worker;
 internal sealed unsafe class Dispatch
 {
     private const int DispEException = unchecked((int)0x80020009);
+    internal const long MaxCapturedArrayElements = 20_000;
+    private readonly Lock _identityLock = new();
     private readonly Dictionary<nint, string> _identities = [];
     private int _nextLabel;
     private readonly int _lcid;
@@ -133,8 +135,55 @@ internal sealed unsafe class Dispatch
         Invoke(dispatch, dispId, flags, args, recipe, [], []);
 
     /// <summary>
+    /// Builds the COM Automation <c>DISPPARAMS</c> arrays (<c>rgvarg</c> and <c>rgdispidNamedArgs</c>) from source-order
+    /// positional arguments and named arguments (OR-WIRE, R-ERR-1). For <c>DISPATCH_PROPERTYPUT</c> (4) and
+    /// <c>DISPATCH_PROPERTYPUTREF</c> (8) with at least one positional argument, the property value (last source
+    /// argument) is placed at <c>rgvarg[0]</c> and paired with <c>DISPID_PROPERTYPUT</c> (-3) at
+    /// <c>rgdispidNamedArgs[0]</c>, followed by any caller-supplied named arguments and the remaining positional
+    /// arguments reversed.
+    /// </summary>
+    internal static (Variant[] RgVarg, int[] RgDispIdNamedArgs) BuildDispParams(ushort flags, Variant[] args, Variant[] named, int[] namedIds)
+    {
+        if (named.Length != namedIds.Length)
+        {
+            throw new ArgumentException("Named argument values and DISPIDs must have the same length.", nameof(namedIds));
+        }
+        bool isPut = (flags & (4 | 8)) != 0 && args.Length > 0;
+        var reversed = new Variant[named.Length + args.Length];
+        if (isPut)
+        {
+            reversed[0] = args[^1];
+            for (int i = 0; i < named.Length; i++)
+            {
+                reversed[1 + i] = named[i];
+            }
+            for (int i = 0; i < args.Length - 1; i++)
+            {
+                reversed[1 + named.Length + i] = args[args.Length - 2 - i];
+            }
+            var effectiveNamedIds = new int[1 + namedIds.Length];
+            effectiveNamedIds[0] = -3; // DISPID_PROPERTYPUT
+            if (namedIds.Length > 0)
+            {
+                Array.Copy(namedIds, 0, effectiveNamedIds, 1, namedIds.Length);
+            }
+            return (reversed, effectiveNamedIds);
+        }
+        for (int i = 0; i < named.Length; i++)
+        {
+            reversed[i] = named[i];
+        }
+        for (int i = 0; i < args.Length; i++)
+        {
+            reversed[named.Length + i] = args[args.Length - 1 - i];
+        }
+        return (reversed, namedIds);
+    }
+
+    /// <summary>
     /// Invoke with named arguments: <c>rgvarg</c> holds the named values first, in the order of
-    /// <paramref name="namedIds"/>, then the positional ones reversed, as IDispatch requires.
+    /// <paramref name="namedIds"/> (with <c>DISPID_PROPERTYPUT</c> at index 0 for property puts), then the remaining
+    /// positional ones reversed, as IDispatch requires.
     /// </summary>
     public Outcome Invoke(nint dispatch, int dispId, ushort flags, Variant[] args, IReadOnlyList<string> recipe, Variant[] named, int[] namedIds)
     {
@@ -145,34 +194,22 @@ internal sealed unsafe class Dispatch
             order.Add("clearErrorInfoBefore");
         }
 
-        var reversed = new Variant[named.Length + args.Length];
-        for (int i = 0; i < named.Length; i++)
-        {
-            reversed[i] = named[i];
-        }
-        for (int i = 0; i < args.Length; i++)
-        {
-            reversed[named.Length + i] = args[args.Length - 1 - i];
-        }
+        (Variant[] reversed, int[] effectiveNamedIds) = BuildDispParams(flags, args, named, namedIds);
 
         Variant result = default;
         ExcepInfo excep = default;
         uint argErr = 0;
         int hr;
         var fn = (delegate* unmanaged[Stdcall]<nint, int, Guid*, int, ushort, DispParams*, Variant*, ExcepInfo*, uint*, int>)(*(nint**)dispatch)[6];
-        // A property put passes its value (the last source argument, first after reversal) as the named
-        // argument DISPID_PROPERTYPUT.
-        int putId = -3;
-        bool isPut = (flags & (4 | 8)) != 0 && args.Length > 0 && named.Length == 0;
         fixed (Variant* pArgs = reversed)
-        fixed (int* pNamed = namedIds)
+        fixed (int* pNamed = effectiveNamedIds)
         {
             var dp = new DispParams
             {
                 Args = reversed.Length == 0 ? null : pArgs,
-                NamedArgs = isPut ? &putId : named.Length > 0 ? pNamed : null,
+                NamedArgs = effectiveNamedIds.Length == 0 ? null : pNamed,
                 ArgCount = (uint)reversed.Length,
-                NamedArgCount = isPut ? 1u : (uint)named.Length,
+                NamedArgCount = (uint)effectiveNamedIds.Length,
             };
             Guid iidNull = Guid.Empty;
             hr = fn(dispatch, dispId, &iidNull, _lcid, flags, &dp, &result, &excep, &argErr);
@@ -276,7 +313,10 @@ internal sealed unsafe class Dispatch
         uint count = Native.Release(unknown);
         if (count == 0 && canonical != 0)
         {
-            _identities.Remove(canonical);
+            lock (_identityLock)
+            {
+                _identities.Remove(canonical);
+            }
         }
         return count;
     }
@@ -292,12 +332,15 @@ internal sealed unsafe class Dispatch
             return "unknown-identity";
         }
         Native.Release(canonical);
-        if (!_identities.TryGetValue(canonical, out string? label))
+        lock (_identityLock)
         {
-            label = "u" + (++_nextLabel).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            _identities[canonical] = label;
+            if (!_identities.TryGetValue(canonical, out string? label))
+            {
+                label = "u" + (++_nextLabel).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                _identities[canonical] = label;
+            }
+            return label;
         }
-        return label;
     }
 
     private CapturedValue CaptureObject(int vt, nint ptr)
@@ -354,22 +397,49 @@ internal sealed unsafe class Dispatch
             return new CapturedValue { Vt = vt, VtName = CapturedValue.NameOf(vt), Display = "null SAFEARRAY" };
         }
         uint dims = Native.SafeArrayGetDim(psa);
-        var bounds = new List<ArrayBound>();
+        if (dims == 0)
+        {
+            return CapturedValue.Refused(vt, "SAFEARRAY has 0 dimensions.");
+        }
+        var bounds = new List<ArrayBound>((int)Math.Min(dims, 64));
         for (uint d = 1; d <= dims; d++)
         {
-            Native.SafeArrayGetLBound(psa, d, out int lb);
-            Native.SafeArrayGetUBound(psa, d, out int ub);
+            int lbHr = Native.SafeArrayGetLBound(psa, d, out int lb);
+            int ubHr = Native.SafeArrayGetUBound(psa, d, out int ub);
+            if (lbHr < 0 || ubHr < 0)
+            {
+                return CapturedValue.Refused(vt, $"SAFEARRAY bounds query failed on dimension {d} (lBound={Native.Hr(lbHr)}, uBound={Native.Hr(ubHr)}).");
+            }
             bounds.Add(new ArrayBound(lb, (long)ub - lb + 1));
         }
-        Native.SafeArrayGetVartype(psa, out ushort elementVt);
+        int vtHr = Native.SafeArrayGetVartype(psa, out ushort elementVt);
+        if (vtHr < 0)
+        {
+            elementVt = (ushort)(vt & ~(0x2000 | 0x4000));
+        }
         if (elementVt == 17 && dims == 1)
         {
             long count = bounds[0].Count;
+            if (count < 0 || count > int.MaxValue / 2)
+            {
+                return CapturedValue.Refused(vt, $"SAFEARRAY of VT_UI1 has invalid byte count {count}.") with
+                {
+                    Array = new ArrayValue(elementVt, bounds),
+                };
+            }
             if (Native.SafeArrayAccessData(psa, out nint data) >= 0)
             {
-                string hex = Convert.ToHexStringLower(new ReadOnlySpan<byte>((void*)data, checked((int)count)));
-                _ = Native.SafeArrayUnaccessData(psa);
-                return new CapturedValue { Vt = vt, VtName = CapturedValue.NameOf(vt), Array = new ArrayValue(elementVt, bounds) { Bytes = hex } };
+                try
+                {
+                    string hex = count == 0
+                        ? ""
+                        : Convert.ToHexStringLower(new ReadOnlySpan<byte>((void*)data, (int)count));
+                    return new CapturedValue { Vt = vt, VtName = CapturedValue.NameOf(vt), Array = new ArrayValue(elementVt, bounds) { Bytes = hex } };
+                }
+                finally
+                {
+                    _ = Native.SafeArrayUnaccessData(psa);
+                }
             }
         }
         return CaptureElements(vt, psa, elementVt, bounds);
@@ -378,16 +448,70 @@ internal sealed unsafe class Dispatch
     private static readonly HashSet<int> ScalarElementTypes = [2, 3, 4, 5, 6, 7, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23];
 
     /// <summary>
+    /// Validates every dimension's bound (<c>Count &gt;= 0</c>) and computes the total element count without signed
+    /// integer overflow (II-15 §5, OR-OBS). Refuses zero dimensions, negative counts, products overflowing
+    /// <see cref="int"/>/<see cref="long"/>, or counts exceeding <paramref name="maxElements"/>.
+    /// </summary>
+    internal static bool TryComputeElementCount(IReadOnlyList<ArrayBound> bounds, long maxElements, out long total, out string? refusalReason)
+    {
+        total = 0;
+        if (bounds.Count == 0)
+        {
+            refusalReason = "SAFEARRAY has 0 dimensions.";
+            return false;
+        }
+        foreach (ArrayBound b in bounds)
+        {
+            if (b.Count < 0)
+            {
+                refusalReason = $"SAFEARRAY has negative bound count {b.Count} (lowerBound {b.LowerBound}).";
+                return false;
+            }
+        }
+        Int128 product = 1;
+        bool exceeded = false;
+        foreach (ArrayBound b in bounds)
+        {
+            if (b.Count == 0)
+            {
+                total = 0;
+                refusalReason = null;
+                return true;
+            }
+            if (!exceeded)
+            {
+                product *= b.Count;
+                if (product > maxElements || product > int.MaxValue)
+                {
+                    exceeded = true;
+                }
+            }
+        }
+        if (exceeded)
+        {
+            total = product > long.MaxValue ? long.MaxValue : (long)product;
+            refusalReason = $"SAFEARRAY element count exceeds maximum {maxElements}.";
+            return false;
+        }
+        total = (long)product;
+        refusalReason = null;
+        return true;
+    }
+
+    /// <summary>
     /// Element-wise capture of a SAFEARRAY of VARIANT, BSTR or a scalar type, in any number of dimensions, the
     /// first dimension varying fastest. SafeArrayGetElement returns a copy, which is captured and then freed.
-    /// At most 20,000 elements; a larger array is a named refusal that keeps its bounds.
+    /// At most 20,000 elements; invalid bounds or a larger array is a named refusal that keeps its bounds.
     /// </summary>
-    private CapturedValue CaptureElements(int vt, nint psa, ushort elementVt, List<ArrayBound> bounds)
+    internal CapturedValue CaptureElements(int vt, nint psa, ushort elementVt, List<ArrayBound> bounds)
     {
-        long total = bounds.Aggregate(1L, (n, b) => n * b.Count);
-        if (!(elementVt == 12 || elementVt == 8 || ScalarElementTypes.Contains(elementVt)) || total > 20000 || bounds.Count == 0)
+        if (!TryComputeElementCount(bounds, MaxCapturedArrayElements, out long total, out string? boundError)
+            || !(elementVt == 12 || elementVt == 8 || ScalarElementTypes.Contains(elementVt)))
         {
-            return CapturedValue.Refused(vt, $"SAFEARRAY of VARTYPE {elementVt} with {bounds.Count} dimension(s) and {total} element(s) is not captured element-wise.") with
+            string reason = boundError is not null
+                ? $"SAFEARRAY of VARTYPE {elementVt} with {bounds.Count} dimension(s) is not captured element-wise: {boundError}"
+                : $"SAFEARRAY of VARTYPE {elementVt} with {bounds.Count} dimension(s) and {total} element(s) is not captured element-wise.";
+            return CapturedValue.Refused(vt, reason) with
             {
                 Array = new ArrayValue(elementVt, bounds),
             };
@@ -395,53 +519,53 @@ internal sealed unsafe class Dispatch
         var elements = new List<CapturedValue>((int)total);
         int dims = bounds.Count;
         int[] index = bounds.Select(b => b.LowerBound).ToArray();
-        int* rg = stackalloc int[dims];
         byte* buffer = stackalloc byte[16];
-        for (long n = 0; n < total; n++)
+        fixed (int* rg = index)
         {
-            // Observed (GetRows smoke test): SafeArrayGetElement takes indices in the order of SafeArrayGetLBound's
-            // dimension numbers, dimension 1 first.
-            for (int d = 0; d < dims; d++)
+            for (long n = 0; n < total; n++)
             {
-                rg[d] = index[d];
-            }
-            Variant element = default;
-            int hr;
-            if (elementVt == 12)
-            {
-                hr = Native.SafeArrayGetElement(psa, rg, &element);
-                elements.Add(hr < 0 ? CapturedValue.Refused(0, "SafeArrayGetElement " + Native.Hr(hr)) : CaptureValue(&element));
-                if (hr >= 0)
+                // Observed (GetRows smoke test): SafeArrayGetElement takes indices in the order of SafeArrayGetLBound's
+                // dimension numbers, dimension 1 first.
+                Variant element = default;
+                int hr;
+                if (elementVt == 12)
                 {
-                    _ = Native.VariantClear(&element);
-                }
-            }
-            else
-            {
-                new Span<byte>(buffer, 16).Clear();
-                hr = Native.SafeArrayGetElement(psa, rg, buffer);
-                if (hr < 0)
-                {
-                    elements.Add(CapturedValue.Refused(elementVt, "SafeArrayGetElement " + Native.Hr(hr)));
+                    hr = Native.SafeArrayGetElement(psa, rg, &element);
+                    elements.Add(hr < 0 ? CapturedValue.Refused(0, "SafeArrayGetElement " + Native.Hr(hr)) : CaptureValue(&element));
+                    if (hr >= 0)
+                    {
+                        _ = Native.VariantClear(&element);
+                    }
                 }
                 else
                 {
-                    element.Vt = elementVt;
-                    element.I8 = *(long*)buffer;
-                    elements.Add(CaptureValue(&element));
-                    if (elementVt == 8)
+                    new Span<byte>(buffer, 16).Clear();
+                    hr = Native.SafeArrayGetElement(psa, rg, buffer);
+                    if (hr < 0)
                     {
-                        Native.SysFreeString(element.Ptr);
+                        elements.Add(CapturedValue.Refused(elementVt, "SafeArrayGetElement " + Native.Hr(hr)));
+                    }
+                    else
+                    {
+                        element.Vt = elementVt;
+                        element.I8 = *(long*)buffer;
+                        elements.Add(CaptureValue(&element));
+                        if (elementVt == 8)
+                        {
+                            Native.SysFreeString(element.Ptr);
+                        }
                     }
                 }
-            }
-            for (int d = 0; d < dims; d++)
-            {
-                if (++index[d] < bounds[d].LowerBound + bounds[d].Count)
+                for (int d = 0; d < dims; d++)
                 {
-                    break;
+                    long nextOffset = (long)index[d] - bounds[d].LowerBound + 1;
+                    if (nextOffset < bounds[d].Count)
+                    {
+                        index[d] = (int)(bounds[d].LowerBound + nextOffset);
+                        break;
+                    }
+                    index[d] = bounds[d].LowerBound;
                 }
-                index[d] = bounds[d].LowerBound;
             }
         }
         return new CapturedValue { Vt = vt, VtName = CapturedValue.NameOf(vt), Array = new ArrayValue(elementVt, bounds) { Elements = elements, ElementOrder = "dim1-fastest" } };

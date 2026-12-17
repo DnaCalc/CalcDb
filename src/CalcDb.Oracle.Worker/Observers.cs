@@ -159,13 +159,15 @@ internal sealed class FileObserver(string attemptDir, ArtifactWriter artifacts, 
             {
                 role = $"lockfile:{label}:{fileName}";
                 stream.Position = 0;
-                artifacts.Add(stream, role, "lock-file");
+                ArtifactRef added = artifacts.Add(stream, role, "lock-file");
+                role = added.Role[artifacts.Prefix.Length..];
             }
             else if (keep)
             {
                 role = $"snapshot:{label}:{fileName}";
                 stream.Position = 0;
-                artifacts.Add(stream, role, "file-snapshot");
+                ArtifactRef added = artifacts.Add(stream, role, "file-snapshot");
+                role = added.Role[artifacts.Prefix.Length..];
             }
             else if (keepObservedDbFiles
                 && (fileName.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase)
@@ -252,21 +254,115 @@ internal sealed class FileObserver(string attemptDir, ArtifactWriter artifacts, 
 internal sealed class ArtifactWriter(string attemptDir, string prefix = "")
 {
     private readonly List<ArtifactRef> _artifacts = [];
+    private readonly HashSet<string> _usedRoles = new(StringComparer.Ordinal);
+
+    public string Prefix => prefix;
 
     public IReadOnlyList<ArtifactRef> Artifacts => _artifacts;
 
     public ArtifactRef Add(Stream source, string role, string kind)
     {
-        string name = prefix + string.Concat(role.Select(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_' ? c : '_'));
-        role = prefix + role;
-        string relative = "artifacts/" + name;
-        string target = Path.Combine(attemptDir, "artifacts", name);
-        using (var destination = new FileStream(target, FileMode.CreateNew, FileAccess.Write))
+        string baseRole = prefix + role;
+        bool roleAlreadySeen = _usedRoles.Contains(baseRole);
+        Stream readStream = source;
+        MemoryStream? buffered = null;
+        string? precomputedSha = null;
+        long precomputedLength = 0;
+        try
         {
-            source.CopyTo(destination);
+            if (roleAlreadySeen)
+            {
+                if (source.CanSeek)
+                {
+                    long startPos = source.Position;
+                    precomputedLength = source.Length - startPos;
+                    precomputedSha = Convert.ToHexStringLower(SHA256.HashData(source));
+                    source.Position = startPos;
+                }
+                else
+                {
+                    buffered = new MemoryStream();
+                    source.CopyTo(buffered);
+                    buffered.Position = 0;
+                    precomputedLength = buffered.Length;
+                    precomputedSha = Convert.ToHexStringLower(SHA256.HashData(buffered));
+                    buffered.Position = 0;
+                    readStream = buffered;
+                }
+
+                // Deduplicate cleanly when the same (baseRole, kind, length, sha256) is observed repeatedly
+                // (for example ObserveFiles inside LoopUntil or ForEachItem without file mutation).
+                for (int i = 0; i < _artifacts.Count; i++)
+                {
+                    ArtifactRef existing = _artifacts[i];
+                    if (existing.Kind == kind
+                        && existing.Length == precomputedLength
+                        && existing.Sha256 == precomputedSha
+                        && IsSameOrDisambiguatedRole(existing.Role, baseRole))
+                    {
+                        return existing;
+                    }
+                }
+            }
+
+            string effectiveRole = baseRole;
+            if (roleAlreadySeen)
+            {
+                int suffix = 2;
+                while (_usedRoles.Contains($"{baseRole}#{suffix.ToString(CultureInfo.InvariantCulture)}"))
+                {
+                    suffix++;
+                }
+                effectiveRole = $"{baseRole}#{suffix.ToString(CultureInfo.InvariantCulture)}";
+            }
+
+            string sanitized = string.Concat(role.Select(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_' ? c : '_'));
+            string baseName = prefix + (sanitized.Length == 0 ? "artifact" : sanitized);
+            string ext = Path.GetExtension(baseName);
+            string stem = ext.Length > 0 ? baseName[..^ext.Length] : baseName;
+            string artifactsDir = Path.Combine(attemptDir, "artifacts");
+
+            string name = baseName;
+            string target = Path.Combine(artifactsDir, name);
+            FileStream destination;
+            for (int attempt = 2; ; attempt++)
+            {
+                try
+                {
+                    destination = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
+                    break;
+                }
+                catch (IOException) when (File.Exists(target))
+                {
+                    name = $"{stem}__{attempt.ToString(CultureInfo.InvariantCulture)}{ext}";
+                    target = Path.Combine(artifactsDir, name);
+                }
+            }
+            using (destination)
+            {
+                readStream.CopyTo(destination);
+            }
+
+            string relative = "artifacts/" + name;
+            // Hash the written target unless bytes came from our immutable memory buffer, so a concurrent peer
+            // mutation on a shared FileStream can never cause ArtifactRef to disagree with the stored file.
+            long length = buffered is not null ? precomputedLength : new FileInfo(target).Length;
+            string sha = buffered is not null ? precomputedSha! : Hashing.Sha256File(target);
+            var artifact = new ArtifactRef(effectiveRole, kind, relative, length, sha);
+            _usedRoles.Add(effectiveRole);
+            _artifacts.Add(artifact);
+            return artifact;
         }
-        var artifact = new ArtifactRef(role, kind, relative, new FileInfo(target).Length, Hashing.Sha256File(target));
-        _artifacts.Add(artifact);
-        return artifact;
+        finally
+        {
+            buffered?.Dispose();
+        }
     }
+
+    private static bool IsSameOrDisambiguatedRole(string existingRole, string baseRole) =>
+        existingRole == baseRole
+        || (existingRole.Length > baseRole.Length + 1
+            && existingRole.StartsWith(baseRole, StringComparison.Ordinal)
+            && existingRole[baseRole.Length] == '#'
+            && int.TryParse(existingRole.AsSpan(baseRole.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out _));
 }

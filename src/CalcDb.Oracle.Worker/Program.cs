@@ -81,16 +81,27 @@ internal static class Program
 /// <summary>Interprets one operation program and collects its events.</summary>
 internal sealed unsafe partial class Run : IDisposable
 {
+    private sealed class ApartmentScope
+    {
+        public Dictionary<string, nint> Bound { get; } = new(StringComparer.Ordinal);
+
+        public List<string> BindOrder { get; } = [];
+
+        public Dictionary<string, (nint Point, uint Cookie, NativeObjects.Sink Sink)> Connections { get; } = new(StringComparer.Ordinal);
+    }
+
     private readonly string _attemptDir;
     private readonly AttemptRecord _attempt;
     private readonly Question _question;
     private readonly Dispatch _dispatch;
     private readonly ArtifactWriter _artifacts;
     private readonly FileObserver _files;
+    private readonly Lock _eventLock = new();
     private readonly List<CaptureEvent> _events = [];
     private readonly List<string> _captureErrors = [];
-    private readonly Dictionary<string, nint> _bound = new(StringComparer.Ordinal);
-    private readonly List<string> _bindOrder = [];
+    private readonly ApartmentScope _rootScope = new();
+    private ApartmentScope _scope;
+    private int _residualFromSubThreads;
     private readonly string _participant;
     private readonly NativeFiles _native;
     private readonly StreamWriter _trace;
@@ -101,6 +112,7 @@ internal sealed unsafe partial class Run : IDisposable
     /// <param name="session">The long-lived worker session and prehistory the capture records (OR-REUSE); null for a one-attempt process.</param>
     public Run(string attemptDir, AttemptRecord attempt, Question question, string participant, WorkerSession? session = null)
     {
+        _scope = _rootScope;
         _session = session;
         _attemptDir = attemptDir;
         _attempt = attempt;
@@ -119,12 +131,71 @@ internal sealed unsafe partial class Run : IDisposable
     }
 
     private void Trace(string path, string what) =>
-        _trace.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { seq = _seq + 1, path, call = what, utc = DateTimeOffset.UtcNow }));
+        _trace.WriteLine(System.Text.Json.JsonSerializer.Serialize(new { seq = Volatile.Read(ref _seq) + 1, path, call = what, utc = DateTimeOffset.UtcNow }));
+
+    private int NextSeq()
+    {
+        lock (_eventLock)
+        {
+            return ++_seq;
+        }
+    }
+
+    private void RecordEvent(CaptureEvent ev)
+    {
+        lock (_eventLock)
+        {
+            _events.Add(ev);
+        }
+    }
+
+    private void RecordEvent(Func<int, CaptureEvent> create)
+    {
+        lock (_eventLock)
+        {
+            _events.Add(create(++_seq));
+        }
+    }
+
+    private void RecordCaptureError(string error)
+    {
+        lock (_eventLock)
+        {
+            _captureErrors.Add(error);
+        }
+    }
+
+    private bool HasModulesEvent()
+    {
+        lock (_eventLock)
+        {
+            return _events.OfType<ModulesEvent>().Any();
+        }
+    }
+
+    internal List<CaptureEvent> SnapshotEvents()
+    {
+        lock (_eventLock)
+        {
+            return [.. _events];
+        }
+    }
+
+    internal List<string> SnapshotCaptureErrors()
+    {
+        lock (_eventLock)
+        {
+            return [.. _captureErrors];
+        }
+    }
 
     public void Dispose() => _trace.Dispose();
 
-    /// <summary>Objects still bound after the program ended; the reset of a long-lived worker requires none (<see cref="WorkerReset"/>).</summary>
-    public int BoundCount => _bound.Count;
+    /// <summary>
+    /// Objects and connection points still bound after the program ended; the reset of a long-lived worker
+    /// requires none (<see cref="WorkerReset"/>).
+    /// </summary>
+    public int BoundCount => _rootScope.Bound.Count + _rootScope.Connections.Count + _residualFromSubThreads;
 
     private IReadOnlyList<Operation> MyProgram =>
         _participant == "a" ? _question.Program : _question.Peers.Single(pt => pt.Name == _participant).Program;
@@ -147,10 +218,10 @@ internal sealed unsafe partial class Run : IDisposable
                 QuestionKey = _attempt.QuestionKey,
                 Participant = _participant,
                 Environment = environment,
-                Events = _events,
+                Events = SnapshotEvents(),
                 Artifacts = _artifacts.Artifacts,
                 Execution = Evidence.Execution.Aborted,
-                CaptureErrors = _captureErrors,
+                CaptureErrors = SnapshotCaptureErrors(),
                 Session = _session,
             };
         }
@@ -167,33 +238,45 @@ internal sealed unsafe partial class Run : IDisposable
                 // A participant this one suspended never stays suspended past its program.
                 ResumeAllSuspended();
             }
-            ReleaseAll();
+            UnadviseAll();
+            ReleaseAll("end");
             execution = _anyFailure ? Evidence.Execution.ReturnedFailure : Evidence.Execution.ReturnedSuccess;
         }
         catch (Exception ex)
         {
-            _captureErrors.Add("Worker aborted the program: " + ex);
+            RecordCaptureError("Worker aborted the program: " + ex);
             execution = Evidence.Execution.Aborted;
             try
             {
-                ReleaseAll();
+                UnadviseAll();
+            }
+            catch (Exception unadviseEx)
+            {
+                RecordCaptureError("Unadvise after abort failed: " + unadviseEx.Message);
+            }
+            try
+            {
+                ReleaseAll("end");
             }
             catch (Exception releaseEx)
             {
-                _captureErrors.Add("Release after abort failed: " + releaseEx.Message);
+                RecordCaptureError("Release after abort failed: " + releaseEx.Message);
             }
         }
 
-        _native.CloseAll(_events, ref _seq);
+        lock (_eventLock)
+        {
+            _native.CloseAll(_events, ref _seq);
+        }
         _trace.Dispose();
-        if (!_events.OfType<ModulesEvent>().Any() || _attempt.Implementation is not null)
+        if (!HasModulesEvent() || _attempt.Implementation is not null)
         {
             // OR-IDENT: every capture identifies the loaded modules at least once, after all lazy loads. A candidate
             // run always ends with one, so the comparison's provenance check sees an engine module loaded after the
             // question's own observations (an ADODB route reaching ACE's OLE DB provider, W-08/native-read).
-            _events.Add(ModuleObserver.Observe(++_seq, "end", "end-implicit"));
+            RecordEvent(ModuleObserver.Observe(NextSeq(), "end", "end-implicit"));
         }
-        _events.Add(ModuleObserver.ObserveTruncated(++_seq, "end"));
+        RecordEvent(ModuleObserver.ObserveTruncated(NextSeq(), "end"));
         if (_participant == "a")
         {
             // Final files are kept once, by the main participant; its program awaits the others before it ends.
@@ -207,10 +290,10 @@ internal sealed unsafe partial class Run : IDisposable
             QuestionKey = _attempt.QuestionKey,
             Participant = _participant,
             Environment = environment,
-            Events = _events,
+            Events = SnapshotEvents(),
             Artifacts = _artifacts.Artifacts,
             Execution = execution,
-            CaptureErrors = _captureErrors,
+            CaptureErrors = SnapshotCaptureErrors(),
             Session = _session,
         };
     }
@@ -220,7 +303,7 @@ internal sealed unsafe partial class Run : IDisposable
         for (int i = 0; i < program.Count; i++)
         {
             string path = prefix + i.ToString(CultureInfo.InvariantCulture);
-            _currentPath = path;
+            Volatile.Write(ref _currentPath, path);
             switch (program[i])
             {
                 case Enumerate enumerate:
@@ -239,10 +322,10 @@ internal sealed unsafe partial class Run : IDisposable
                     DoUnadvise(unadvise, path);
                     break;
                 case SuspendParticipant suspend:
-                    _events.Add(DoSuspend(suspend, path));
+                    RecordEvent(DoSuspend(suspend, path));
                     break;
                 case ResumeParticipant resume:
-                    _events.Add(DoResume(resume.Name, path));
+                    RecordEvent(DoResume(resume.Name, path));
                     break;
                 case ClaimProcess claim:
                     DoClaim(claim, path);
@@ -263,47 +346,47 @@ internal sealed unsafe partial class Run : IDisposable
                     DoRelease(release.Target, path, isImplicit: false);
                     break;
                 case ObserveFiles files:
-                    _events.Add(_files.Observe(++_seq, path, files.Label, files.Keep, files.PageSize));
+                    RecordEvent(_files.Observe(NextSeq(), path, files.Label, files.Keep, files.PageSize));
                     break;
                 case DescribeType describe:
-                    if (_bound.TryGetValue(describe.Target, out nint described))
+                    if (_scope.Bound.TryGetValue(describe.Target, out nint described))
                     {
-                        _events.Add(new TypeDescriber(_dispatch, _question.InvokeLcid).Describe(++_seq, path, describe.Target, described, describe.WholeLibrary));
+                        RecordEvent(new TypeDescriber(_dispatch, _question.InvokeLcid).Describe(NextSeq(), path, describe.Target, described, describe.WholeLibrary));
                     }
                     else
                     {
-                        _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Target '{describe.Target}' is not bound." });
+                        RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Target '{describe.Target}' is not bound." });
                     }
                     break;
                 case ObserveModules modules:
-                    _events.Add(ModuleObserver.Observe(++_seq, path, modules.Label));
+                    RecordEvent(ModuleObserver.Observe(NextSeq(), path, modules.Label));
                     break;
                 case Signal signal:
-                    _events.Add(Sync.DoSignal(_attemptDir, ++_seq, path, signal.Name));
+                    RecordEvent(Sync.DoSignal(_attemptDir, NextSeq(), path, signal.Name));
                     break;
                 case Await wait:
-                    _events.Add(Sync.DoAwait(_attemptDir, ++_seq, path, wait.Name, wait.TimeoutMs));
+                    RecordEvent(Sync.DoAwait(_attemptDir, NextSeq(), path, wait.Name, wait.TimeoutMs));
                     break;
                 case NativeOpen open:
-                    _events.Add(_native.Open(++_seq, path, open));
+                    RecordEvent(_native.Open(NextSeq(), path, open));
                     break;
                 case NativeRead read:
-                    _events.Add(_native.Read(++_seq, path, read));
+                    RecordEvent(_native.Read(NextSeq(), path, read));
                     break;
                 case NativeClose close:
-                    _events.Add(_native.Close(++_seq, path, close.Handle));
+                    RecordEvent(_native.Close(NextSeq(), path, close.Handle));
                     break;
                 case NativeLockScan scan:
-                    _events.Add(_native.LockScan(++_seq, path, scan));
+                    RecordEvent(_native.LockScan(NextSeq(), path, scan));
                     break;
                 case SetReadOnly ro:
-                    _events.Add(_native.SetReadOnly(++_seq, path, ro));
+                    RecordEvent(_native.SetReadOnly(NextSeq(), path, ro));
                     break;
                 case WriteFileBytes wf:
-                    _events.Add(_native.WriteBytes(++_seq, path, wf));
+                    RecordEvent(_native.WriteBytes(NextSeq(), path, wf));
                     break;
                 case KillParticipant kill:
-                    _events.Add(DoKill(kill, path));
+                    RecordEvent(DoKill(kill, path));
                     break;
                 case QueryInterfaces qi:
                     DoQueryInterfaces(qi, path);
@@ -312,11 +395,11 @@ internal sealed unsafe partial class Run : IDisposable
                     DoOnThread(onThread, path);
                     break;
                 case Pause pause:
-                    _events.Add(Sync.DoPause(++_seq, path, pause.Ms));
+                    RecordEvent(Sync.DoPause(NextSeq(), path, pause.Ms));
                     break;
                 case SetThreadLocale locale:
                     int set = Native.SetThreadLocale(locale.Lcid);
-                    _events.Add(new SyncEvent { Seq = ++_seq, ProgramPath = path, Kind = "setThreadLocale", Name = string.Create(CultureInfo.InvariantCulture, $"{locale.Lcid} result={set} now={Native.GetThreadLocale()}"), AtUtc = DateTimeOffset.UtcNow });
+                    RecordEvent(seq => new SyncEvent { Seq = seq, ProgramPath = path, Kind = "setThreadLocale", Name = string.Create(CultureInfo.InvariantCulture, $"{locale.Lcid} result={set} now={Native.GetThreadLocale()}"), AtUtc = DateTimeOffset.UtcNow });
                     break;
                 case TerminateSelf terminate:
                     TerminateNow(path, terminate.ExitCode);
@@ -333,12 +416,12 @@ internal sealed unsafe partial class Run : IDisposable
     /// </summary>
     private void TerminateNow(string path, int exitCode)
     {
-        if (!_events.OfType<ModulesEvent>().Any())
+        if (!HasModulesEvent())
         {
-            _events.Add(ModuleObserver.Observe(++_seq, path, "before-terminate"));
+            RecordEvent(ModuleObserver.Observe(NextSeq(), path, "before-terminate"));
         }
-        _events.Add(ModuleObserver.ObserveTruncated(++_seq, path));
-        _events.Add(new SyncEvent { Seq = ++_seq, ProgramPath = path, Kind = "terminate", Name = "exit code " + exitCode.ToString(CultureInfo.InvariantCulture), AtUtc = DateTimeOffset.UtcNow });
+        RecordEvent(ModuleObserver.ObserveTruncated(NextSeq(), path));
+        RecordEvent(seq => new SyncEvent { Seq = seq, ProgramPath = path, Kind = "terminate", Name = "exit code " + exitCode.ToString(CultureInfo.InvariantCulture), AtUtc = DateTimeOffset.UtcNow });
         var capture = new Capture
         {
             AttemptId = _attempt.AttemptId,
@@ -346,10 +429,10 @@ internal sealed unsafe partial class Run : IDisposable
             QuestionKey = _attempt.QuestionKey,
             Participant = _participant,
             Environment = _environment!,
-            Events = _events,
+            Events = SnapshotEvents(),
             Artifacts = _artifacts.Artifacts,
             Execution = Evidence.Execution.Terminated,
-            CaptureErrors = _captureErrors,
+            CaptureErrors = SnapshotCaptureErrors(),
             Session = _session,
         };
         Trace(path, "TerminateProcess");
@@ -379,14 +462,14 @@ internal sealed unsafe partial class Run : IDisposable
                 outcome = $"TerminateProcess({process.Id}) {(terminated ? "succeeded" : "failed")}; exit observed with code 0x{process.ExitCode:X}";
             }
         }
-        return new SyncEvent { Seq = ++_seq, ProgramPath = path, Kind = "kill", Name = $"{kill.Name} after {kill.DelayMs} ms: {outcome}", AtUtc = DateTimeOffset.UtcNow };
+        return new SyncEvent { Seq = NextSeq(), ProgramPath = path, Kind = "kill", Name = $"{kill.Name} after {kill.DelayMs} ms: {outcome}", AtUtc = DateTimeOffset.UtcNow };
     }
 
     private void DoQueryInterfaces(QueryInterfaces qi, string path)
     {
-        if (!_bound.TryGetValue(qi.Target, out nint obj))
+        if (!_scope.Bound.TryGetValue(qi.Target, out nint obj))
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Target '{qi.Target}' is not bound." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Target '{qi.Target}' is not bound." });
             return;
         }
         var results = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -399,15 +482,17 @@ internal sealed unsafe partial class Run : IDisposable
             }
             results[iid] = Native.Hr(hr);
         }
-        _events.Add(new InterfacesEvent { Seq = ++_seq, ProgramPath = path, Target = qi.Target, Results = results });
+        RecordEvent(seq => new InterfacesEvent { Seq = seq, ProgramPath = path, Target = qi.Target, Results = results });
     }
 
     /// <summary>The candidate deployment of this attempt, which the host enters on each thread it starts; null under ACE.</summary>
     private CandidateDeployment? _candidate;
 
     /// <summary>
-    /// Run a block on a new thread of the requested apartment; its own binds are released there. A candidate attempt's
-    /// host enters the new apartment first (<see cref="CandidateDeployment.EnterApartment"/>) and leaves it last.
+    /// Run a block on a new thread of the requested apartment with an apartment-local binding and connection-point
+    /// table so raw COM pointers are never overwritten, invoked, or released across apartments, and every
+    /// apartment-local connection and binding is released before <c>CoUninitialize</c>. A candidate attempt's host
+    /// enters the new apartment first (<see cref="CandidateDeployment.EnterApartment"/>) and leaves it last.
     /// </summary>
     private void DoOnThread(OnThread block, string path)
     {
@@ -416,34 +501,65 @@ internal sealed unsafe partial class Run : IDisposable
         {
             uint coinit = block.Apartment == "mta" ? 0x0u : 0x2u; // COINIT_MULTITHREADED / COINIT_APARTMENTTHREADED
             int hr = Native.CoInitializeEx(0, coinit);
-            CandidateDeployment.ApartmentEntry? entry = hr >= 0 ? _candidate?.EnterApartment(block.Apartment == "mta", _captureErrors) : null;
-            int aptHr = Native.CoGetApartmentType(out int aptType, out int aptQualifier);
-            _events.Add(new ThreadEvent
+            var aptErrors = new List<string>();
+            CandidateDeployment.ApartmentEntry? entry = hr >= 0 ? _candidate?.EnterApartment(block.Apartment == "mta", aptErrors) : null;
+            foreach (string err in aptErrors)
             {
-                Seq = ++_seq, ProgramPath = path, Kind = "start", Requested = block.Apartment, CoInitializeHresult = Native.Hr(hr),
-                ApartmentType = aptHr < 0 ? Native.Hr(aptHr) : $"type {aptType} qualifier {aptQualifier}", ThreadId = (int)Native.GetCurrentThreadId(),
+                RecordCaptureError(err);
+            }
+            int aptHr = Native.CoGetApartmentType(out int aptType, out int aptQualifier);
+            RecordEvent(seq => new ThreadEvent
+            {
+                Seq = seq,
+                ProgramPath = path,
+                Kind = "start",
+                Requested = block.Apartment,
+                CoInitializeHresult = Native.Hr(hr),
+                ApartmentType = aptHr < 0 ? Native.Hr(aptHr) : $"type {aptType} qualifier {aptQualifier}",
+                ThreadId = (int)Native.GetCurrentThreadId(),
             });
-            var before = new HashSet<string>(_bindOrder, StringComparer.Ordinal);
+            var localScope = new ApartmentScope();
+            ApartmentScope previousScope = _scope;
+            string previousPath = Volatile.Read(ref _currentPath);
+            _scope = localScope;
             try
             {
-                RunProgram(block.Body, path + ".");
-            }
-            catch (Exception ex)
-            {
-                failure = ex;
-            }
-            for (int i = _bindOrder.Count - 1; i >= 0; i--)
-            {
-                if (!before.Contains(_bindOrder[i]))
+                try
                 {
-                    DoRelease(_bindOrder[i], path + ".end", isImplicit: true);
+                    RunProgram(block.Body, path + ".");
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+                try
+                {
+                    UnadviseAll();
+                }
+                catch (Exception ex)
+                {
+                    failure ??= ex;
+                }
+                try
+                {
+                    ReleaseAll(path + ".end");
+                }
+                catch (Exception ex)
+                {
+                    failure ??= ex;
                 }
             }
-            _events.Add(new ThreadEvent { Seq = ++_seq, ProgramPath = path, Kind = "end", Requested = block.Apartment, ThreadId = (int)Native.GetCurrentThreadId() });
-            entry?.Dispose();
-            if (hr >= 0)
+            finally
             {
-                Native.CoUninitialize();
+                _residualFromSubThreads += localScope.Bound.Count + localScope.Connections.Count;
+                _scope = previousScope;
+                Volatile.Write(ref _currentPath, previousPath);
+                RecordEvent(seq => new ThreadEvent { Seq = seq, ProgramPath = path, Kind = "end", Requested = block.Apartment, ThreadId = (int)Native.GetCurrentThreadId() });
+                entry?.Dispose();
+                if (hr >= 0)
+                {
+                    Native.CoUninitialize();
+                }
             }
         });
         if (block.Apartment == "sta")
@@ -488,9 +604,9 @@ internal sealed unsafe partial class Run : IDisposable
         {
             _anyFailure = true;
         }
-        _events.Add(new CreateEvent
+        RecordEvent(seq => new CreateEvent
         {
-            Seq = ++_seq,
+            Seq = seq,
             ProgramPath = path,
             ProgId = create.ProgId,
             Clsid = clsidHr >= 0 ? clsid.ToString("B").ToUpperInvariant() : null,
@@ -502,21 +618,47 @@ internal sealed unsafe partial class Run : IDisposable
         });
     }
 
-    /// <returns>The captured result, or null when the call did not happen or failed.</returns>
-    private CapturedValue? DoInvoke(string target, string member, DispatchKind kind, IReadOnlyList<Arg> args, string? bind, string path, IReadOnlyList<NamedArg>? named = null)
+    private string? FindUnboundObjectArg(Arg arg) => arg switch
     {
-        if (!_bound.TryGetValue(target, out nint dispatch))
+        ObjectArg o => _scope.Bound.ContainsKey(o.Name) ? null : o.Name,
+        ByRefArg b => FindUnboundObjectArg(b.Inner),
+        _ => null,
+    };
+
+    private string? FindUnboundObjectArg(IReadOnlyList<Arg> args, IReadOnlyList<NamedArg>? named)
+    {
+        foreach (Arg arg in args)
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Target '{target}' is not bound (an earlier call failed or released it)." });
+            if (FindUnboundObjectArg(arg) is { } missing)
+            {
+                return missing;
+            }
+        }
+        if (named is not null)
+        {
+            foreach (NamedArg n in named)
+            {
+                if (FindUnboundObjectArg(n.Value) is { } missing)
+                {
+                    return missing;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <returns>The captured result, or null when the call did not happen or failed.</returns>
+    internal CapturedValue? DoInvoke(string target, string member, DispatchKind kind, IReadOnlyList<Arg> args, string? bind, string path, IReadOnlyList<NamedArg>? named = null)
+    {
+        if (!_scope.Bound.TryGetValue(target, out nint dispatch))
+        {
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Target '{target}' is not bound (an earlier call failed or released it)." });
             return null;
         }
-        foreach (ObjectArg o in args.OfType<ObjectArg>())
+        if (FindUnboundObjectArg(args, named) is { } missingArg)
         {
-            if (!_bound.ContainsKey(o.Name))
-            {
-                _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Argument object '{o.Name}' is not bound." });
-                return null;
-            }
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Argument object '{missingArg}' is not bound." });
+            return null;
         }
 
         // R-ERR-1 ERR-BIND: with named arguments, one GetIDsOfNames call resolves the member and every name.
@@ -536,11 +678,19 @@ internal sealed unsafe partial class Run : IDisposable
             idHr = _dispatch.GetIdsOfNames(dispatch, member, out dispId);
         }
         var byRefs = new List<ByRefSlot>();
-        Variant[] variants = BuildArgs(args, byRefs, 0);
-        Variant[] namedVariants = named is { Count: > 0 } ? BuildArgs([.. named.Select(n => n.Value)], byRefs, args.Count) : [];
+        var variants = new Variant[args.Count];
+        int builtArgs = 0;
+        int namedCount = named?.Count ?? 0;
+        Variant[] namedVariants = namedCount > 0 ? new Variant[namedCount] : [];
+        int builtNamed = 0;
         var capturedArgs = new List<CapturedValue>();
         try
         {
+            BuildArgs(args, variants, byRefs, 0, ref builtArgs);
+            if (named is { Count: > 0 })
+            {
+                BuildArgs([.. named.Select(n => n.Value)], namedVariants, byRefs, args.Count, ref builtNamed);
+            }
             fixed (Variant* p = variants)
             {
                 for (int i = 0; i < variants.Length; i++)
@@ -558,11 +708,18 @@ internal sealed unsafe partial class Run : IDisposable
             if (idHr < 0)
             {
                 _anyFailure = true;
-                _events.Add(new InvokeEvent
+                RecordEvent(seq => new InvokeEvent
                 {
-                    Seq = ++_seq, ProgramPath = path, Target = target, Member = member, Flags = (int)kind, Args = capturedArgs,
-                    GetIdsOfNamesHresult = Native.Hr(idHr), ObservationOrder = ["getIdsOfNames"],
-                    NamedArgNames = namedNames, NamedDispIds = namedNames is null ? null : namedIds,
+                    Seq = seq,
+                    ProgramPath = path,
+                    Target = target,
+                    Member = member,
+                    Flags = (int)kind,
+                    Args = capturedArgs,
+                    GetIdsOfNamesHresult = Native.Hr(idHr),
+                    ObservationOrder = ["getIdsOfNames"],
+                    NamedArgNames = namedNames,
+                    NamedDispIds = namedNames is null ? null : namedIds,
                 });
                 return null;
             }
@@ -588,9 +745,10 @@ internal sealed unsafe partial class Run : IDisposable
                     _dispatch.ReleaseOwned(outcome.ResultObject);
                 }
             }
-            _events.Add(new InvokeEvent
+            List<ByRefWriteback>? byRefAfter = byRefs.Count == 0 ? null : [.. byRefs.Select(b => new ByRefWriteback(b.Index, CaptureByRefSlot(b)))];
+            RecordEvent(seq => new InvokeEvent
             {
-                Seq = ++_seq,
+                Seq = seq,
                 ProgramPath = path,
                 Target = target,
                 Member = member,
@@ -607,14 +765,14 @@ internal sealed unsafe partial class Run : IDisposable
                 ObservationOrder = outcome.Order,
                 NamedArgNames = namedNames,
                 NamedDispIds = namedNames is null ? null : namedIds,
-                ByRefAfter = byRefs.Count == 0 ? null : [.. byRefs.Select(b => new ByRefWriteback(b.Index, CaptureByRefSlot(b)))],
+                ByRefAfter = byRefAfter,
             });
             return outcome.Hr >= 0 ? result : null;
         }
         finally
         {
-            FreeArgs(variants);
-            FreeArgs(namedVariants);
+            FreeArgs(variants, builtArgs);
+            FreeArgs(namedVariants, builtNamed);
             FreeByRefs(byRefs);
         }
     }
@@ -627,7 +785,7 @@ internal sealed unsafe partial class Run : IDisposable
             CapturedValue? done = DoInvoke(loop.Target, loop.Member, DispatchKind.PropertyGet, [], null, iterationPath + "check");
             if (done is null || done.Vt != 11)
             {
-                _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = iterationPath + "check", Reason = $"Loop condition {loop.Target}.{loop.Member} did not return VT_BOOL; loop ended." });
+                RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = iterationPath + "check", Reason = $"Loop condition {loop.Target}.{loop.Member} did not return VT_BOOL; loop ended." });
                 return;
             }
             if (done.Integer != "0")
@@ -636,7 +794,7 @@ internal sealed unsafe partial class Run : IDisposable
             }
             RunProgram(loop.Body, iterationPath);
         }
-        _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Loop reached its declared maximum of {loop.MaxIterations.ToString(CultureInfo.InvariantCulture)} iterations." });
+        RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Loop reached its declared maximum of {loop.MaxIterations.ToString(CultureInfo.InvariantCulture)} iterations." });
     }
 
     private void DoEach(ForEachItem each, string path)
@@ -644,7 +802,7 @@ internal sealed unsafe partial class Run : IDisposable
         CapturedValue? count = DoInvoke(each.Target, "Count", DispatchKind.PropertyGet, [], null, path + ".count");
         if (count is null || count.Integer is null)
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"{each.Target}.Count did not return an integer." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"{each.Target}.Count did not return an integer." });
             return;
         }
         long n = long.Parse(count.Integer, CultureInfo.InvariantCulture);
@@ -658,56 +816,55 @@ internal sealed unsafe partial class Run : IDisposable
                 continue;
             }
             RunProgram(each.Body, itemPath);
-            if (_bound.ContainsKey(each.Bind))
+            if (_scope.Bound.ContainsKey(each.Bind))
             {
                 DoRelease(each.Bind, itemPath + "release", isImplicit: true);
             }
         }
         if (n > each.MaxItems)
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Collection has {n.ToString(CultureInfo.InvariantCulture)} items; only the declared maximum {each.MaxItems.ToString(CultureInfo.InvariantCulture)} were visited." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Collection has {n.ToString(CultureInfo.InvariantCulture)} items; only the declared maximum {each.MaxItems.ToString(CultureInfo.InvariantCulture)} were visited." });
         }
     }
 
     private void DoRelease(string target, string path, bool isImplicit)
     {
-        if (!_bound.Remove(target, out nint ptr))
+        if (!_scope.Bound.Remove(target, out nint ptr))
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Release of unbound '{target}'." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Release of unbound '{target}'." });
             return;
         }
-        _bindOrder.Remove(target);
+        _scope.BindOrder.Remove(target);
         uint count = _dispatch.ReleaseOwned(ptr);
-        _events.Add(new ReleaseEvent { Seq = ++_seq, ProgramPath = path, Target = target, ReturnedCount = count, Implicit = isImplicit });
+        RecordEvent(seq => new ReleaseEvent { Seq = seq, ProgramPath = path, Target = target, ReturnedCount = count, Implicit = isImplicit });
     }
 
-    private void ReleaseAll()
+    private void ReleaseAll(string path)
     {
-        for (int i = _bindOrder.Count - 1; i >= 0; i--)
+        for (int i = _scope.BindOrder.Count - 1; i >= 0; i--)
         {
-            DoRelease(_bindOrder[i], "end", isImplicit: true);
+            DoRelease(_scope.BindOrder[i], path, isImplicit: true);
         }
     }
 
-    private void Bind(string name, nint ptr)
+    internal void Bind(string name, nint ptr)
     {
-        if (_bound.Remove(name, out nint previous))
+        if (_scope.Bound.Remove(name, out nint previous))
         {
-            _bindOrder.Remove(name);
+            _scope.BindOrder.Remove(name);
             _dispatch.ReleaseOwned(previous);
         }
-        _bound[name] = ptr;
-        _bindOrder.Add(name);
+        _scope.Bound[name] = ptr;
+        _scope.BindOrder.Add(name);
     }
 
-    private Variant[] BuildArgs(IReadOnlyList<Arg> args, List<ByRefSlot> byRefs, int indexBase)
+    internal void BuildArgs(IReadOnlyList<Arg> args, Variant[] destination, List<ByRefSlot> byRefs, int indexBase, ref int builtCount)
     {
-        var variants = new Variant[args.Count];
         for (int i = 0; i < args.Count; i++)
         {
-            variants[i] = BuildOne(args[i], indexBase + i, byRefs);
+            destination[i] = BuildOne(args[i], indexBase + i, byRefs);
+            builtCount = i + 1;
         }
-        return variants;
     }
 
     private Variant BuildOne(Arg arg, int index, List<ByRefSlot> byRefs) =>
@@ -728,25 +885,31 @@ internal sealed unsafe partial class Run : IDisposable
                 NullArg => new Variant { Vt = 1 },
                 BstrBytesArg a => new Variant { Vt = 8, Ptr = AllocBstrBytes(Convert.FromHexString(a.Hex)) },
                 EmptyArg => new Variant { Vt = 0 },
-                ObjectArg a => new Variant { Vt = 9, Ptr = _bound[a.Name] },
+                ObjectArg a => new Variant { Vt = 9, Ptr = _scope.Bound[a.Name] },
                 InputPathArg a => new Variant { Vt = 8, Ptr = AllocBstr(Spell(Path.Combine(_attemptDir, "inputs", _question.Inputs.Single(x => x.Role == a.Role).FileName), a.Spelling)) },
                 OutputPathArg a => new Variant { Vt = 8, Ptr = AllocBstr(Path.Combine(_attemptDir, "work", a.FileName)) },
                 _ => throw new InvalidOperationException($"Unknown argument {arg.GetType().Name}."),
             };
 
-    /// <summary>Only the BSTRs this worker allocated are freed; object arguments stay owned by their binding.</summary>
-    private static void FreeArgs(Variant[] variants)
+    /// <summary>Only the BSTRs and SAFEARRAYs this worker allocated are freed; object arguments stay owned by their binding.</summary>
+    internal static void FreeArgs(Variant[] variants, int count)
     {
-        foreach (Variant v in variants)
+        int limit = Math.Min(count, variants.Length);
+        for (int i = 0; i < limit; i++)
         {
-            if (v.Vt == 8)
-            {
-                Native.SysFreeString(v.Ptr);
-            }
-            else if (v.Vt == (0x2000 | 17))
-            {
-                _ = Native.SafeArrayDestroy(v.Ptr);
-            }
+            FreeOwnedInlineVariant(variants[i]);
+        }
+    }
+
+    private static void FreeOwnedInlineVariant(Variant v)
+    {
+        if (v.Vt == 8 && v.Ptr != 0)
+        {
+            Native.SysFreeString(v.Ptr);
+        }
+        else if ((v.Vt & 0x2000) != 0 && (v.Vt & 0x4000) == 0 && v.Ptr != 0)
+        {
+            _ = Native.SafeArrayDestroy(v.Ptr);
         }
     }
 
@@ -772,12 +935,26 @@ internal sealed unsafe partial class Run : IDisposable
     private static nint AllocBytes(byte[] bytes)
     {
         nint psa = Native.SafeArrayCreateVector(17, 0, (uint)bytes.Length);
-        if (psa == 0 || Native.SafeArrayAccessData(psa, out nint data) < 0)
+        if (psa == 0)
         {
             throw new InvalidOperationException("SAFEARRAY allocation failed.");
         }
-        Marshal.Copy(bytes, 0, data, bytes.Length);
-        _ = Native.SafeArrayUnaccessData(psa);
+        if (Native.SafeArrayAccessData(psa, out nint data) < 0)
+        {
+            _ = Native.SafeArrayDestroy(psa);
+            throw new InvalidOperationException("SAFEARRAY access failed.");
+        }
+        try
+        {
+            if (bytes.Length > 0)
+            {
+                Marshal.Copy(bytes, 0, data, bytes.Length);
+            }
+        }
+        finally
+        {
+            _ = Native.SafeArrayUnaccessData(psa);
+        }
         return psa;
     }
 
@@ -826,7 +1003,7 @@ internal sealed unsafe partial class Run : IDisposable
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _captureErrors.Add("Could not keep final files: " + ex.Message);
+            RecordCaptureError("Could not keep final files: " + ex.Message);
         }
     }
 

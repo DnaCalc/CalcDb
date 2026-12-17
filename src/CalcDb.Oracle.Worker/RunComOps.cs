@@ -13,34 +13,66 @@ namespace CalcDb.Oracle.Worker;
 internal sealed unsafe partial class Run
 {
     private string _currentPath = "";
-    private readonly Dictionary<string, (nint Point, uint Cookie, NativeObjects.Sink Sink)> _connections = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<nint>> _suspended = new(StringComparer.Ordinal);
     private readonly List<NativeObjects.Outer> _outers = [];
 
     /// <summary>A by-reference argument's referenced storage: a VARIANT (untyped) or a 16-byte payload (typed).</summary>
-    private readonly record struct ByRefSlot(int Index, nint Buffer, bool Typed, ushort InnerVt);
+    internal readonly record struct ByRefSlot(int Index, nint Buffer, bool Typed, ushort InnerVt);
 
-    private Variant MakeByRef(ByRefArg b, int index, List<ByRefSlot> byRefs)
+    internal Variant MakeByRef(ByRefArg b, int index, List<ByRefSlot> byRefs)
     {
         Variant inner = BuildOne(b.Inner, index, byRefs);
-        if (!b.Typed)
+        nint buffer = 0;
+        bool addRefd = false;
+        try
         {
-            nint buffer = (nint)NativeMemory.AllocZeroed((nuint)sizeof(Variant));
-            *(Variant*)buffer = inner;
-            byRefs.Add(new ByRefSlot(index, buffer, false, inner.Vt));
-            return new Variant { Vt = 0x4000 | 12, Ptr = buffer };
+            if (!b.Typed)
+            {
+                buffer = (nint)NativeMemory.AllocZeroed((nuint)sizeof(Variant));
+                if ((inner.Vt == 9 || inner.Vt == 13) && inner.Ptr != 0)
+                {
+                    // An [in, out] ByRefSlot owns its COM reference (released on cleanup/writeback); AddRef so it
+                    // never steals the sole reference count owned by _scope.Bound.
+                    _ = Native.AddRef(inner.Ptr);
+                    addRefd = true;
+                }
+                *(Variant*)buffer = inner;
+                byRefs.Add(new ByRefSlot(index, buffer, false, inner.Vt));
+                return new Variant { Vt = 0x4000 | 12, Ptr = buffer };
+            }
+            buffer = (nint)NativeMemory.AllocZeroed(16);
+            if ((inner.Vt == 9 || inner.Vt == 13) && inner.Ptr != 0)
+            {
+                _ = Native.AddRef(inner.Ptr);
+                addRefd = true;
+            }
+            if (inner.Vt == 14)
+            {
+                Buffer.MemoryCopy(&inner, (void*)buffer, 16, 16);
+            }
+            else
+            {
+                *(long*)buffer = inner.I8;
+            }
+            byRefs.Add(new ByRefSlot(index, buffer, true, inner.Vt));
+            return new Variant { Vt = (ushort)(0x4000 | inner.Vt), Ptr = buffer };
         }
-        nint payload = (nint)NativeMemory.AllocZeroed(16);
-        if (inner.Vt == 14)
+        catch
         {
-            Buffer.MemoryCopy(&inner, (void*)payload, 16, 16);
+            if (buffer != 0)
+            {
+                NativeMemory.Free((void*)buffer);
+            }
+            if (addRefd)
+            {
+                _ = _dispatch.ReleaseOwned(inner.Ptr);
+            }
+            else
+            {
+                FreeOwnedInlineVariant(inner);
+            }
+            throw;
         }
-        else
-        {
-            *(long*)payload = inner.I8;
-        }
-        byRefs.Add(new ByRefSlot(index, payload, true, inner.Vt));
-        return new Variant { Vt = (ushort)(0x4000 | inner.Vt), Ptr = payload };
     }
 
     private CapturedValue CaptureByRefSlot(ByRefSlot slot)
@@ -53,21 +85,59 @@ internal sealed unsafe partial class Run
         return _dispatch.CaptureMaybeByRef(&v, out _);
     }
 
-    /// <summary>Frees what the referenced storage holds after the call, including a BSTR the callee may have replaced.</summary>
-    private static void FreeByRefs(List<ByRefSlot> byRefs)
+    /// <summary>Frees what the referenced storage holds after the call, including BSTR, SAFEARRAY, or COM object writebacks.</summary>
+    internal void FreeByRefs(List<ByRefSlot> byRefs)
     {
-        foreach (ByRefSlot slot in byRefs)
+        for (int i = byRefs.Count - 1; i >= 0; i--)
         {
-            if (!slot.Typed)
+            ByRefSlot slot = byRefs[i];
+            try
             {
-                _ = Native.VariantClear((Variant*)slot.Buffer);
+                if (!slot.Typed)
+                {
+                    Variant* v = (Variant*)slot.Buffer;
+                    if ((v->Vt == 9 || v->Vt == 13) && v->Ptr != 0)
+                    {
+                        _ = _dispatch.ReleaseOwned(v->Ptr);
+                        v->Vt = 0;
+                        v->Ptr = 0;
+                    }
+                    else
+                    {
+                        _ = Native.VariantClear(v);
+                    }
+                }
+                else if (slot.InnerVt == 8)
+                {
+                    nint bstr = *(nint*)slot.Buffer;
+                    if (bstr != 0)
+                    {
+                        Native.SysFreeString(bstr);
+                    }
+                }
+                else if ((slot.InnerVt & 0x2000) != 0)
+                {
+                    nint psa = *(nint*)slot.Buffer;
+                    if (psa != 0)
+                    {
+                        _ = Native.SafeArrayDestroy(psa);
+                    }
+                }
+                else if (slot.InnerVt is 9 or 13)
+                {
+                    nint ptr = *(nint*)slot.Buffer;
+                    if (ptr != 0)
+                    {
+                        _ = _dispatch.ReleaseOwned(ptr);
+                    }
+                }
             }
-            else if (slot.InnerVt == 8)
+            finally
             {
-                Native.SysFreeString(*(nint*)slot.Buffer);
+                NativeMemory.Free((void*)slot.Buffer);
             }
-            NativeMemory.Free((void*)slot.Buffer);
         }
+        byRefs.Clear();
     }
 
     // IEnumVARIANT vtable slots: Next 3, Skip 4, Reset 5, Clone 6.
@@ -82,9 +152,9 @@ internal sealed unsafe partial class Run
 
     private void DoEnumerate(Enumerate en, string path)
     {
-        if (!_bound.TryGetValue(en.Target, out nint dispatch))
+        if (!_scope.Bound.TryGetValue(en.Target, out nint dispatch))
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Target '{en.Target}' is not bound." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Target '{en.Target}' is not bound." });
             return;
         }
         Trace(path, $"{en.Target}._NewEnum");
@@ -101,7 +171,7 @@ internal sealed unsafe partial class Run
         {
             _anyFailure = true;
         }
-        _events.Add(new EnumEvent { Seq = ++_seq, ProgramPath = path, Target = en.Target, NewEnumHresult = Native.Hr(outcome.Hr), NewEnumResult = outcome.Result, EnumVariantHresult = qiHr, Steps = [] });
+        RecordEvent(seq => new EnumEvent { Seq = seq, ProgramPath = path, Target = en.Target, NewEnumHresult = Native.Hr(outcome.Hr), NewEnumResult = outcome.Result, EnumVariantHresult = qiHr, Steps = [] });
         if (enumerator == 0)
         {
             return;
@@ -114,9 +184,10 @@ internal sealed unsafe partial class Run
             uint fetched = 0;
             Trace(itemPath + "next", "IEnumVARIANT.Next");
             int hr = EnumNext(enumerator, 1, &v, &fetched);
-            CapturedValue? item = fetched > 0 ? _dispatch.CaptureValue(&v) : null;
-            _events.Add(new EnumEvent { Seq = ++_seq, ProgramPath = itemPath + "next", Target = en.Target, NewEnumHresult = Native.Hr(outcome.Hr), Steps = [new EnumStep("Next", Native.Hr(hr)) { Fetched = fetched, Item = item }] });
-            if (hr != 0 || fetched == 0)
+            uint fetchedCount = fetched;
+            CapturedValue? item = fetchedCount > 0 ? _dispatch.CaptureValue(&v) : null;
+            RecordEvent(seq => new EnumEvent { Seq = seq, ProgramPath = itemPath + "next", Target = en.Target, NewEnumHresult = Native.Hr(outcome.Hr), Steps = [new EnumStep("Next", Native.Hr(hr)) { Fetched = fetchedCount, Item = item }] });
+            if (hr != 0 || fetchedCount == 0)
             {
                 _ = Native.VariantClear(&v);
                 ended = true;
@@ -131,7 +202,7 @@ internal sealed unsafe partial class Run
                 _ = Native.VariantClear(&v);
             }
             RunProgram(en.Body, itemPath);
-            if (_bound.ContainsKey(en.Bind))
+            if (_scope.Bound.ContainsKey(en.Bind))
             {
                 DoRelease(en.Bind, itemPath + "release", isImplicit: true);
             }
@@ -164,7 +235,7 @@ internal sealed unsafe partial class Run
             Native.Release(clone);
         }
         Native.Release(enumerator);
-        _events.Add(new EnumEvent { Seq = ++_seq, ProgramPath = path + ".probe", Target = en.Target, NewEnumHresult = Native.Hr(outcome.Hr), Steps = probe });
+        RecordEvent(seq => new EnumEvent { Seq = seq, ProgramPath = path + ".probe", Target = en.Target, NewEnumHresult = Native.Hr(outcome.Hr), Steps = probe });
     }
 
     // IClassFactory: CreateInstance 3, LockServer 4.
@@ -188,7 +259,7 @@ internal sealed unsafe partial class Run
             if (hr < 0)
             {
                 _anyFailure = true;
-                _events.Add(new ActivationEvent { Seq = ++_seq, ProgramPath = path, Route = a.Route, Class = a.Class, ClsCtx = a.ClsCtx, Iid = a.Iid, Aggregate = a.Aggregate, Steps = steps });
+                RecordEvent(seq => new ActivationEvent { Seq = seq, ProgramPath = path, Route = a.Route, Class = a.Class, ClsCtx = a.ClsCtx, Iid = a.Iid, Aggregate = a.Aggregate, Steps = steps });
                 return;
             }
         }
@@ -245,19 +316,29 @@ internal sealed unsafe partial class Run
         {
             _anyFailure = true;
         }
-        _events.Add(new ActivationEvent
+        RecordEvent(seq => new ActivationEvent
         {
-            Seq = ++_seq, ProgramPath = path, Route = a.Route, Class = a.Class, Clsid = clsid.ToString("B").ToUpperInvariant(), ClsCtx = a.ClsCtx,
-            Iid = a.Iid, Aggregate = a.Aggregate, Steps = steps, OuterQueries = outer?.Queries.ToList(), Object = captured, Bind = bound,
+            Seq = seq,
+            ProgramPath = path,
+            Route = a.Route,
+            Class = a.Class,
+            Clsid = clsid.ToString("B").ToUpperInvariant(),
+            ClsCtx = a.ClsCtx,
+            Iid = a.Iid,
+            Aggregate = a.Aggregate,
+            Steps = steps,
+            OuterQueries = outer?.Queries.ToList(),
+            Object = captured,
+            Bind = bound,
         });
     }
 
     private void DoTypeCreate(TypeCreate t, string path)
     {
         var steps = new List<string>();
-        if (!_bound.TryGetValue(t.Target, out nint dispatch))
+        if (!_scope.Bound.TryGetValue(t.Target, out nint dispatch))
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Target '{t.Target}' is not bound." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Target '{t.Target}' is not bound." });
             return;
         }
         nint typeInfo = 0, typeLib = 0, coclass = 0, obj = 0;
@@ -310,15 +391,15 @@ internal sealed unsafe partial class Run
                 Native.Release(p);
             }
         }
-        _events.Add(new ActivationEvent { Seq = ++_seq, ProgramPath = path, Route = "typecreate", Class = t.Clsid, Clsid = t.Clsid, Iid = t.Iid, Steps = steps, Object = captured, Bind = bound });
+        RecordEvent(seq => new ActivationEvent { Seq = seq, ProgramPath = path, Route = "typecreate", Class = t.Clsid, Clsid = t.Clsid, Iid = t.Iid, Steps = steps, Object = captured, Bind = bound });
     }
 
     private void DoAdvise(Advise a, string path)
     {
         var steps = new List<string>();
-        if (!_bound.TryGetValue(a.Target, out nint obj))
+        if (!_scope.Bound.TryGetValue(a.Target, out nint obj))
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"Target '{a.Target}' is not bound." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"Target '{a.Target}' is not bound." });
             return;
         }
         Guid eventIid = Guid.Parse(a.EventIid);
@@ -335,15 +416,24 @@ internal sealed unsafe partial class Run
         }
         if (hr >= 0 && point != 0)
         {
-            var sink = new NativeObjects.Sink(eventIid, (dispId, flags, parameters) => RecordSinkCall(a.Name, dispId, flags, (DispParams*)parameters));
+            var sink = new NativeObjects.Sink(
+                eventIid,
+                (dispId, flags, parameters) => RecordSinkCall(a.Name, dispId, flags, (DispParams*)parameters),
+                (dispId, ex) => RecordCaptureError($"Sink '{a.Name}' recording failed for dispId {dispId}: {ex}"));
             hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint*, int>)(*(nint**)point)[5])(point, sink.Pointer, &cookie);
             steps.Add("Advise " + Native.Hr(hr));
             if (hr >= 0)
             {
-                _connections[a.Name] = (point, cookie, sink);
+                bool hadExisting = _scope.Connections.Remove(a.Name, out var existing);
+                _scope.Connections[a.Name] = (point, cookie, sink);
+                if (hadExisting)
+                {
+                    CleanupConnection(existing);
+                }
             }
             else
             {
+                sink.Detach();
                 Native.Release(point);
             }
         }
@@ -351,10 +441,14 @@ internal sealed unsafe partial class Run
         {
             _anyFailure = true;
         }
-        _events.Add(new ConnectionEvent { Seq = ++_seq, ProgramPath = path, Op = "advise", Name = a.Name, Target = a.Target, EventIid = a.EventIid, Steps = steps, Cookie = hr >= 0 ? cookie : null });
+        uint? recordedCookie = hr >= 0 ? cookie : null;
+        RecordEvent(seq => new ConnectionEvent { Seq = seq, ProgramPath = path, Op = "advise", Name = a.Name, Target = a.Target, EventIid = a.EventIid, Steps = steps, Cookie = recordedCookie });
     }
 
-    private void RecordSinkCall(string name, int dispId, ushort flags, DispParams* parameters)
+    internal void RecordSinkCall(string name, int dispId, ushort flags, nint parameters) =>
+        RecordSinkCall(name, dispId, flags, (DispParams*)parameters);
+
+    internal void RecordSinkCall(string name, int dispId, ushort flags, DispParams* parameters)
     {
         var args = new List<CapturedValue>();
         var byRef = new List<bool>();
@@ -366,23 +460,78 @@ internal sealed unsafe partial class Run
                 byRef.Add(isByRef);
             }
         }
-        _events.Add(new SinkCallEvent
+        string programPath = Volatile.Read(ref _currentPath);
+        int threadId = (int)Native.GetCurrentThreadId();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        RecordEvent(seq => new SinkCallEvent
         {
-            Seq = ++_seq, ProgramPath = _currentPath, Connection = name, DispId = dispId, Flags = flags, Args = args, ByRef = byRef,
-            ThreadId = (int)Native.GetCurrentThreadId(), AtUtc = DateTimeOffset.UtcNow,
+            Seq = seq,
+            ProgramPath = programPath,
+            Connection = name,
+            DispId = dispId,
+            Flags = flags,
+            Args = args,
+            ByRef = byRef,
+            ThreadId = threadId,
+            AtUtc = now,
         });
     }
 
     private void DoUnadvise(Unadvise u, string path)
     {
-        if (!_connections.Remove(u.Name, out var c))
+        if (!_scope.Connections.Remove(u.Name, out var c))
         {
-            _events.Add(new SkippedEvent { Seq = ++_seq, ProgramPath = path, Reason = $"No connection named '{u.Name}'." });
+            RecordEvent(seq => new SkippedEvent { Seq = seq, ProgramPath = path, Reason = $"No connection named '{u.Name}'." });
             return;
         }
-        int hr = ((delegate* unmanaged[Stdcall]<nint, uint, int>)(*(nint**)c.Point)[6])(c.Point, c.Cookie);
-        Native.Release(c.Point);
-        _events.Add(new ConnectionEvent { Seq = ++_seq, ProgramPath = path, Op = "unadvise", Name = u.Name, Steps = ["Unadvise " + Native.Hr(hr)], Cookie = c.Cookie, CallsRecorded = c.Sink.Calls });
+        int hr;
+        try
+        {
+            hr = ((delegate* unmanaged[Stdcall]<nint, uint, int>)(*(nint**)c.Point)[6])(c.Point, c.Cookie);
+        }
+        finally
+        {
+            c.Sink.Detach();
+            Native.Release(c.Point);
+        }
+        RecordEvent(seq => new ConnectionEvent { Seq = seq, ProgramPath = path, Op = "unadvise", Name = u.Name, Steps = ["Unadvise " + Native.Hr(hr)], Cookie = c.Cookie, CallsRecorded = c.Sink.Calls });
+    }
+
+    private static void CleanupConnection((nint Point, uint Cookie, NativeObjects.Sink Sink) c)
+    {
+        try
+        {
+            _ = ((delegate* unmanaged[Stdcall]<nint, uint, int>)(*(nint**)c.Point)[6])(c.Point, c.Cookie);
+        }
+        finally
+        {
+            c.Sink.Detach();
+            Native.Release(c.Point);
+        }
+    }
+
+    private void UnadviseAll()
+    {
+        Exception? firstError = null;
+        foreach (string name in _scope.Connections.Keys.ToList())
+        {
+            if (!_scope.Connections.Remove(name, out var c))
+            {
+                continue;
+            }
+            try
+            {
+                CleanupConnection(c);
+            }
+            catch (Exception ex)
+            {
+                firstError ??= ex;
+            }
+        }
+        if (firstError is not null)
+        {
+            throw firstError;
+        }
     }
 
     /// <summary>
@@ -463,9 +612,9 @@ internal sealed unsafe partial class Run
                 outcome = "refused: " + ex.GetType().Name + ": " + ex.Message;
             }
         }
-        _events.Add(new ClaimEvent
+        RecordEvent(seq => new ClaimEvent
         {
-            Seq = ++_seq,
+            Seq = seq,
             ProgramPath = path,
             Target = c.Target,
             Member = c.Member,
@@ -529,7 +678,7 @@ internal sealed unsafe partial class Run
                 outcome = $"{count} threads of process {process.Id} suspended{(failed > 0 ? $", {failed} not" : "")}";
             }
         }
-        return new SyncEvent { Seq = ++_seq, ProgramPath = path, Kind = "suspend", Name = $"{s.Name} after {s.DelayMs} ms: {outcome}", AtUtc = DateTimeOffset.UtcNow };
+        return new SyncEvent { Seq = NextSeq(), ProgramPath = path, Kind = "suspend", Name = $"{s.Name} after {s.DelayMs} ms: {outcome}", AtUtc = DateTimeOffset.UtcNow };
     }
 
     private SyncEvent DoResume(string name, string path)
@@ -552,14 +701,14 @@ internal sealed unsafe partial class Run
         {
             outcome = "nothing suspended";
         }
-        return new SyncEvent { Seq = ++_seq, ProgramPath = path, Kind = "resume", Name = $"{name}: {outcome}", AtUtc = DateTimeOffset.UtcNow };
+        return new SyncEvent { Seq = NextSeq(), ProgramPath = path, Kind = "resume", Name = $"{name}: {outcome}", AtUtc = DateTimeOffset.UtcNow };
     }
 
     private void ResumeAllSuspended()
     {
         foreach (string name in _suspended.Keys.ToList())
         {
-            _events.Add(DoResume(name, "end"));
+            RecordEvent(DoResume(name, "end"));
         }
     }
 }
