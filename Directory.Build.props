@@ -24,7 +24,7 @@
       <Output TaskParameter="ConsoleOutput" PropertyName="CalcDbGitHead" />
       <Output TaskParameter="ExitCode" PropertyName="CalcDbGitExit" />
     </Exec>
-    <Exec Condition="'$(CalcDbGitExit)' == '0'" Command="git status --porcelain --untracked-files=normal -- src tools tests Directory.Build.props global.json CalcDb.slnx" WorkingDirectory="$(MSBuildThisFileDirectory)" ConsoleToMSBuild="true" StandardOutputImportance="low" IgnoreExitCode="true">
+    <Exec Condition="'$(CalcDbGitExit)' == '0'" Command="git status --porcelain --untracked-files=normal -- src tests tools/CalcDb.Probes tools/CalcDb.EtwRecorder Directory.Build.props global.json CalcDb.slnx" WorkingDirectory="$(MSBuildThisFileDirectory)" ConsoleToMSBuild="true" StandardOutputImportance="low" IgnoreExitCode="true">
       <Output TaskParameter="ConsoleOutput" PropertyName="CalcDbGitStatus" />
     </Exec>
     <PropertyGroup>

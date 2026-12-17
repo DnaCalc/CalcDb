@@ -15,5 +15,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\CalcDb.Corpus\CalcDb.Corpus.csproj" />
     <ProjectReference Include="..\..\src\CalcDb.Oracle.Runner\CalcDb.Oracle.Runner.csproj" />
+    <ProjectReference Include="..\..\tools\CalcDb.Probes\CalcDb.Probes.csproj" />
+    <ProjectReference Include="..\..\tools\CalcDb.EtwRecorder\CalcDb.EtwRecorder.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" Condition="'$(OS)' == 'Windows_NT'" />
   </ItemGroup>
 </Project>
