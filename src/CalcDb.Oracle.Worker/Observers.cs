@@ -309,15 +309,11 @@ internal sealed class ArtifactWriter(string attemptDir, string prefix = "")
             if (roleAlreadySeen)
             {
                 int suffix = 2;
-                while (!_usedRoles.Add($"{baseRole}#{suffix.ToString(CultureInfo.InvariantCulture)}"))
+                while (_usedRoles.Contains($"{baseRole}#{suffix.ToString(CultureInfo.InvariantCulture)}"))
                 {
                     suffix++;
                 }
                 effectiveRole = $"{baseRole}#{suffix.ToString(CultureInfo.InvariantCulture)}";
-            }
-            else
-            {
-                _usedRoles.Add(baseRole);
             }
 
             string sanitized = string.Concat(role.Select(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_' ? c : '_'));
@@ -348,9 +344,12 @@ internal sealed class ArtifactWriter(string attemptDir, string prefix = "")
             }
 
             string relative = "artifacts/" + name;
-            long length = precomputedSha is not null ? precomputedLength : new FileInfo(target).Length;
-            string sha = precomputedSha ?? Hashing.Sha256File(target);
+            // Hash the written target unless bytes came from our immutable memory buffer, so a concurrent peer
+            // mutation on a shared FileStream can never cause ArtifactRef to disagree with the stored file.
+            long length = buffered is not null ? precomputedLength : new FileInfo(target).Length;
+            string sha = buffered is not null ? precomputedSha! : Hashing.Sha256File(target);
             var artifact = new ArtifactRef(effectiveRole, kind, relative, length, sha);
+            _usedRoles.Add(effectiveRole);
             _artifacts.Add(artifact);
             return artifact;
         }

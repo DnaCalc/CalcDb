@@ -181,24 +181,7 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
         {
             return new HandleEvent { Seq = seq, ProgramPath = path, Op = "lock-scan", Handle = scan.Handle, Success = false, Win32Error = -1, AtUtc = DateTimeOffset.UtcNow };
         }
-        if (scan.Length == 0)
-        {
-            return new HandleEvent
-            {
-                Seq = seq,
-                ProgramPath = path,
-                Op = "lock-scan",
-                Handle = scan.Handle,
-                RelativePath = h.Relative,
-                Offset = scan.Start,
-                Success = true,
-                LockedRanges = [],
-                Probes = 0,
-                ScanIncomplete = false,
-                AtUtc = DateTimeOffset.UtcNow,
-            };
-        }
-        if (scan.Length < 0 || scan.Start < 0)
+        if (scan.Length < 0 || scan.Start < 0 || scan.Start > long.MaxValue - scan.Length)
         {
             return new HandleEvent
             {
@@ -210,6 +193,23 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
                 Offset = scan.Start,
                 Success = false,
                 Win32Error = 87 /* ERROR_INVALID_PARAMETER */,
+                LockedRanges = [],
+                Probes = 0,
+                ScanIncomplete = false,
+                AtUtc = DateTimeOffset.UtcNow,
+            };
+        }
+        if (scan.Length == 0)
+        {
+            return new HandleEvent
+            {
+                Seq = seq,
+                ProgramPath = path,
+                Op = "lock-scan",
+                Handle = scan.Handle,
+                RelativePath = h.Relative,
+                Offset = scan.Start,
+                Success = true,
                 LockedRanges = [],
                 Probes = 0,
                 ScanIncomplete = false,
@@ -355,20 +355,20 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
                 leaf = parts[1];
                 break;
             case "input":
-            {
-                FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
-                subdir = "inputs";
-                leaf = input.FileName;
-                break;
-            }
+                {
+                    FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
+                    subdir = "inputs";
+                    leaf = input.FileName;
+                    break;
+                }
             case "lock":
-            {
-                FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
-                string lockExtension = input.FileName.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb";
-                subdir = "inputs";
-                leaf = Path.GetFileNameWithoutExtension(input.FileName) + lockExtension;
-                break;
-            }
+                {
+                    FixtureInput input = question.Inputs.Single(i => i.Role == parts[1]);
+                    string lockExtension = input.FileName.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb";
+                    subdir = "inputs";
+                    leaf = Path.GetFileNameWithoutExtension(input.FileName) + lockExtension;
+                    break;
+                }
             default:
                 throw new InvalidOperationException($"Unknown native file reference kind '{parts[0]}' in '{reference}'.");
         }
@@ -382,7 +382,9 @@ internal sealed partial class NativeFiles(string attemptDir, Question question)
         string subdirRoot = Path.EndsInDirectorySeparator(trimmedSubdir) ? trimmedSubdir : trimmedSubdir + Path.DirectorySeparatorChar;
         string full = Path.GetFullPath(Path.Combine(subdirRoot, leaf));
         if (!full.StartsWith(attemptRoot, StringComparison.OrdinalIgnoreCase)
-            || !full.StartsWith(subdirRoot, StringComparison.OrdinalIgnoreCase))
+            || !full.StartsWith(subdirRoot, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(full, subdirRoot, StringComparison.OrdinalIgnoreCase)
+            || Path.EndsInDirectorySeparator(full))
         {
             throw new InvalidOperationException($"Native file reference '{reference}' escapes attempt directory '{subdir}/'.");
         }

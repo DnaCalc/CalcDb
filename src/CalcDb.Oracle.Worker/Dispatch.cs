@@ -420,7 +420,7 @@ internal sealed unsafe class Dispatch
         if (elementVt == 17 && dims == 1)
         {
             long count = bounds[0].Count;
-            if (count < 0 || count > int.MaxValue)
+            if (count < 0 || count > int.MaxValue / 2)
             {
                 return CapturedValue.Refused(vt, $"SAFEARRAY of VT_UI1 has invalid byte count {count}.") with
                 {

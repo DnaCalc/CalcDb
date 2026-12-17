@@ -238,44 +238,81 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
         }
 
         Assembly worker = LoadWorkerAssembly();
-        using var com = new FakeComDispatch();
+        Type runType = worker.GetType("CalcDb.Oracle.Worker.Run", throwOnError: true)!;
+        MethodInfo bindMethod = runType.GetMethod("Bind", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+        MethodInfo doAdvise = runType.GetMethod("DoAdvise", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+        MethodInfo executeMethod = runType.GetMethod("Execute", BindingFlags.Instance | BindingFlags.Public)!;
+        PropertyInfo boundCountProp = runType.GetProperty("BoundCount", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
 
-        // Program advises a connection without calling Unadvise, then executes normally.
-        (AttemptRecord attempt, Question question) = MakeTestAttemptAndQuestion(
-            [new Advise("src", TestEventIid.ToString("B"), "ev1")]);
-        using IDisposable run = CreateRun(worker, attempt, question);
+        // 1. Active connection is counted in BoundCount alongside bound objects.
+        using (var activeCom = new FakeComDispatch())
+        {
+            (AttemptRecord att0, Question q0) = MakeTestAttemptAndQuestion([]);
+            using IDisposable run0 = CreateRun(worker, att0, q0);
+            bindMethod.Invoke(run0, ["src", activeCom.Pointer]);
+            doAdvise.Invoke(run0, [new Advise("src", TestEventIid.ToString("B"), "ev0"), "0"]);
+            Assert.Equal(2, (int)boundCountProp.GetValue(run0)!);
+            _ = executeMethod.Invoke(run0, []);
+            Assert.Equal(0, (int)boundCountProp.GetValue(run0)!);
+            Assert.Equal(1, activeCom.UnadviseCount);
+            Assert.Equal(0, activeCom.ConnectionPointRefCount);
+            Assert.Equal(0, activeCom.RefCount);
+        }
 
-        MethodInfo bindMethod = run.GetType().GetMethod("Bind", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
-        MethodInfo doAdvise = run.GetType().GetMethod("DoAdvise", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
-        MethodInfo unadviseAll = run.GetType().GetMethod("UnadviseAll", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
-        PropertyInfo boundCountProp = run.GetType().GetProperty("BoundCount", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+        // 2. Normal Run.Execute() path: program advises without calling Unadvise -> Execute unadvises, detaches sink,
+        //    releases IConnectionPoint and bound object, and returns BoundCount == 0.
+        using (var normalCom = new FakeComDispatch())
+        {
+            (AttemptRecord attempt, Question question) = MakeTestAttemptAndQuestion(
+                [new Advise("src", TestEventIid.ToString("B"), "ev1")]);
+            using IDisposable run = CreateRun(worker, attempt, question);
+            bindMethod.Invoke(run, ["src", normalCom.Pointer]);
 
-        bindMethod.Invoke(run, ["src", com.Pointer]);
-        doAdvise.Invoke(run, [new Advise("src", TestEventIid.ToString("B"), "ev1"), "0"]);
+            var capture = (Capture)executeMethod.Invoke(run, [])!;
 
-        Assert.Equal(1, com.AdviseCount);
-        Assert.Equal(0, com.UnadviseCount);
-        // BoundCount includes both the bound object ("src") and the active connection ("ev1").
-        Assert.Equal(2, (int)boundCountProp.GetValue(run)!);
+            Assert.Equal(Execution.ReturnedSuccess, capture.Execution);
+            Assert.Empty(capture.CaptureErrors);
+            Assert.Equal(1, normalCom.AdviseCount);
+            Assert.Equal(1, normalCom.UnadviseCount);
+            Assert.Equal(0, normalCom.ConnectionPointRefCount);
+            Assert.Equal(0, normalCom.RefCount);
+            Assert.Equal(0, (int)boundCountProp.GetValue(run)!);
+            AssertSinkDetached(normalCom.LastAdvisedSinkPointer);
+        }
 
-        // Extract the Sink instance held in _rootScope.Connections["ev1"] so we can verify Detach().
-        object rootScope = run.GetType().GetField("_rootScope", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(run)!;
-        object connections = rootScope.GetType().GetProperty("Connections")!.GetValue(rootScope)!;
-        object entry = connections.GetType().GetProperty("Item")!.GetValue(connections, ["ev1"])!;
-        object sink = entry.GetType().GetField("Item3")!.GetValue(entry)!;
+        // 3. Abort Run.Execute() path: program advises then throws inside Invoke argument parsing -> catch block still
+        //    unadvises, detaches sink, releases IConnectionPoint and bound object, and leaves BoundCount == 0.
+        using (var abortCom = new FakeComDispatch())
+        {
+            (AttemptRecord attempt, Question question) = MakeTestAttemptAndQuestion(
+            [
+                new Advise("src", TestEventIid.ToString("B"), "ev1"),
+                new Invoke("src", "M", DispatchKind.Method, [new BytesArg("NOT-HEX")]),
+            ]);
+            using IDisposable run = CreateRun(worker, attempt, question);
+            bindMethod.Invoke(run, ["src", abortCom.Pointer]);
 
-        FieldInfo onInvokeField = sink.GetType().GetField("_onInvoke", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        FieldInfo onErrorField = sink.GetType().GetField("_onError", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        Assert.NotNull(onInvokeField.GetValue(sink));
-        Assert.NotNull(onErrorField.GetValue(sink));
+            var capture = (Capture)executeMethod.Invoke(run, [])!;
 
-        // Cleanup unadvises, releases IConnectionPoint, detaches sink delegates, and drops BoundCount.
-        unadviseAll.Invoke(run, []);
-        Assert.Equal(1, com.UnadviseCount);
-        Assert.Equal(0, com.ConnectionPointRefCount);
-        Assert.Null(onInvokeField.GetValue(sink));
-        Assert.Null(onErrorField.GetValue(sink));
-        Assert.Equal(1, (int)boundCountProp.GetValue(run)!); // only "src" remains bound
+            Assert.Equal(Execution.Aborted, capture.Execution);
+            Assert.Contains(capture.CaptureErrors, e => e.Contains("Worker aborted the program", StringComparison.Ordinal));
+            Assert.Equal(1, abortCom.AdviseCount);
+            Assert.Equal(1, abortCom.UnadviseCount);
+            Assert.Equal(0, abortCom.ConnectionPointRefCount);
+            Assert.Equal(0, abortCom.RefCount);
+            Assert.Equal(0, (int)boundCountProp.GetValue(run)!);
+            AssertSinkDetached(abortCom.LastAdvisedSinkPointer);
+        }
+    }
+
+    private static void AssertSinkDetached(nint sinkPointer)
+    {
+        Assert.NotEqual(0, sinkPointer);
+        // NativeObjects layout: [0] = vtable pointer, [1] = GCHandle to NativeObjects.Sink.
+        nint handlePtr = Marshal.ReadIntPtr(sinkPointer, IntPtr.Size);
+        object sink = GCHandle.FromIntPtr(handlePtr).Target!;
+        Assert.Null(sink.GetType().GetField("_onInvoke", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(sink));
+        Assert.Null(sink.GetType().GetField("_onError", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(sink));
     }
 
     // -------------------------------------------------------------------------
@@ -665,6 +702,8 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
             @"work:C:\Windows\win.ini",
             @"work:\rooted.txt",
             "work:.",
+            "work:./",
+            @"work:.\",
             "work:",
             "unknown:foo.txt",
             "no-colon",
@@ -700,10 +739,20 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
             Assert.Equal(87, negScan.Win32Error);
             Assert.Equal(0, negScan.Probes);
             Assert.False(negScan.ScanIncomplete);
+
+            var negStartZeroLen = (HandleEvent)lockScanMethod.Invoke(nativeFiles, [4, "3", new NativeLockScan("h1", Start: -10, Length: 0, MaxProbes: 64)])!;
+            Assert.False(negStartZeroLen.Success);
+            Assert.Equal(87, negStartZeroLen.Win32Error);
+            Assert.Equal(0, negStartZeroLen.Probes);
+
+            var overflowScan = (HandleEvent)lockScanMethod.Invoke(nativeFiles, [5, "4", new NativeLockScan("h1", Start: long.MaxValue - 4, Length: 16, MaxProbes: 64)])!;
+            Assert.False(overflowScan.Success);
+            Assert.Equal(87, overflowScan.Win32Error);
+            Assert.Equal(0, overflowScan.Probes);
         }
         finally
         {
-            _ = closeMethod.Invoke(nativeFiles, [4, "3", "h1"]);
+            _ = closeMethod.Invoke(nativeFiles, [6, "5", "h1"]);
         }
     }
 
@@ -871,6 +920,8 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
         public int AdviseCount => Volatile.Read(ref _adviseCount);
 
         public int UnadviseCount => Volatile.Read(ref _unadviseCount);
+
+        public nint LastAdvisedSinkPointer { get; private set; }
 
         public ConcurrentBag<int> ReleaseThreadIds { get; } = [];
 
@@ -1066,6 +1117,7 @@ public sealed class Wave113OracleWorkerIndexSafetyTests : IDisposable
 
         private int CpAdvise(nint self, nint pUnkSink, nint pdwCookie)
         {
+            LastAdvisedSinkPointer = pUnkSink;
             Interlocked.Increment(ref _adviseCount);
             uint cookie = _nextCookie++;
             Marshal.WriteInt32(pdwCookie, unchecked((int)cookie));

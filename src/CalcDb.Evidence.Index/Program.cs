@@ -298,6 +298,11 @@ internal static class Program
                         }
                         rs.Update();
                     }
+                    foreach (Field field in fields)
+                    {
+                        ReleaseCom(field);
+                    }
+                    fields = null;
                     rs.Close();
                     ReleaseCom(rs);
                     rs = null;
