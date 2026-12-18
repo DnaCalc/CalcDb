@@ -1932,13 +1932,20 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private static bool IsDirectSelectOrCrosstabSql(ReadOnlySpan<char> trimmed)
     {
         // evidence/r-def-expr-sql/sql-text-framing-forms call 287: ((SELECT 1 AS v FROM One)) opens directly as SELECT SQL.
+        // Only ASCII SQL whitespace is skipped inside leading '('; multi-paren stripping applies to SELECT only (TRANSFORM stays <= 1 '(').
         ReadOnlySpan<char> head = trimmed;
+        int parens = 0;
         while (head.Length > 0 && head[0] == '(')
         {
-            head = head[1..].TrimStart();
+            parens++;
+            head = head[1..];
+            while (head.Length > 0 && head[0] is ' ' or '\t' or '\r' or '\n' or '\v' or '\f')
+            {
+                head = head[1..];
+            }
         }
         if (head.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
-            || head.StartsWith("TRANSFORM", StringComparison.OrdinalIgnoreCase)
+            || (parens <= 1 && head.StartsWith("TRANSFORM", StringComparison.OrdinalIgnoreCase))
             // evidence/r-sql-1/union-binding (#56): "TABLE L UNION SELECT rid, 'r' FROM R"
             || (trimmed.StartsWith("TABLE", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 5 && char.IsWhiteSpace(trimmed[5])))
         {

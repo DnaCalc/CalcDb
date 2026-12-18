@@ -43,9 +43,14 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
             AssertAceFailure(db, sql, 3061, "Too few parameters. Expected 1.");
         }
 
-        // Negative boundaries for foreign parameter markers: multiple markers, supplied values, @@IDENTITY, bare @/:, @p(...).
+        // Negative boundaries for foreign parameter markers: multiple markers, supplied values, UNION, subquery, mixed/declared params, ORDER BY, @@IDENTITY, bare @/:, @p(...).
         AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID = ? AND G = ?", "NotModelled.ParameterMarker");
         AssertNotModelled(db, "SELECT @ID, :ID FROM Dm", "NotModelled.ParameterMarker");
+        AssertNotModelled(db, "SELECT ? FROM One UNION SELECT ? FROM One", "NotModelled.ParameterMarker");
+        AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID IN (SELECT ID FROM Dm WHERE ID = @p)", "NotModelled.ParameterMarker");
+        AssertNotModelled(db, "SELECT ID FROM Dm WHERE ID = @p AND G = [x]", "NotModelled.ParameterMarker");
+        AssertNotModelled(db, "PARAMETERS [@p] Long; SELECT ID FROM Dm WHERE ID = @p", "NotModelled.ParameterMarker");
+        AssertNotModelled(db, "SELECT ID FROM Dm ORDER BY @p", "NotModelled.ParameterMarker");
         AssertNotModelled(db, "SELECT @@IDENTITY FROM One", "NotModelled.ParameterMarker");
         AssertNotModelled(db, "SELECT @ FROM Dm", "NotModelled.ParameterMarker");
         AssertNotModelled(db, "SELECT : FROM Dm", "NotModelled.ParameterMarker");
@@ -63,11 +68,13 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
         // Call 56: SELECT $ID FROM Dm -> 3075 "Syntax error in query expression '$ID'."
         AssertAceFailure(db, "SELECT $ID FROM Dm", 3075, "Syntax error in query expression '$ID'.");
 
-        // Calls 126, 133, 140: bang-qualified and single-bracketed dotted column names vs [Dm].[ID].
+        // Calls 126, 133, 140: bang-qualified and single-bracketed dotted column names vs [Dm].[ID] and refused mixed-bracket bang forms.
         AssertSingleColumnNameAndCount(db, "SELECT [Dm]![ID] FROM Dm", "Dm]![ID", expectedRows: 8);
         AssertSingleColumnNameAndCount(db, "SELECT Dm!ID FROM Dm", "Dm!ID", expectedRows: 8);
         AssertSingleColumnNameAndCount(db, "SELECT [Dm.ID] FROM Dm", "Dm.ID", expectedRows: 8);
         AssertSingleColumnNameAndCount(db, "SELECT [Dm].[ID] FROM Dm", "ID", expectedRows: 8);
+        AssertNotModelled(db, "SELECT [Dm]!ID FROM Dm", "NotModelled.BangColumnName");
+        AssertNotModelled(db, "SELECT Dm![ID] FROM Dm", "NotModelled.BangColumnName");
 
         // Calls 147, 154, 161: whitespace around '.' in qualified name -> 3075 Invalid use of '.', '!', or '()' with final char trimmed.
         AssertAceFailure(db, "SELECT Dm . ID FROM Dm", 3075, "Invalid use of '.', '!', or '()'. in query expression 'Dm . I'.");
@@ -83,6 +90,9 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
         AssertAceFailure(db, "SELECT ID AS [] FROM Dm", 3068, "Not a valid alias name.");
         AssertAceFailure(db, "SELECT ID AS [ ] FROM Dm", 3126, "Invalid bracketing of name ' '.");
         AssertNotModelled(db, "SELECT ID AS [ a] FROM Dm", "NotModelled.AliasName");
+        AssertNotModelled(db, "SELECT ID AS '' FROM Dm", "NotModelled.AliasName");
+        AssertNotModelled(db, "SELECT ID AS 'a''b' FROM Dm", "NotModelled.AliasName");
+        AssertAceFailure(db, "SELECT ID AS a\u00A0b FROM Dm", 3141, SqlParser.SelectSyntaxError);
     }
 
     [Fact]
@@ -155,6 +165,8 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
         AssertRowCount(db, "SELECT T, Count(*) AS c FROM Tx GROUP BY T ORDER BY T", 18);
         AssertRowCount(db, "SELECT M, Count(*) AS c FROM Tx GROUP BY M", 18);
         AssertRowCount(db, "SELECT Min(T) AS a, Max(T) AS b FROM Tx", 1);
+        AssertNotModelled(db, "SELECT Max(T) AS hi FROM Tx WHERE ID IN (14, 15)", "NotModelled.MinMaxSpelling");
+        AssertNotModelled(db, "SELECT Min(T) AS lo FROM Tx WHERE ID IN (32, 33)", "NotModelled.MinMaxSpelling");
         AssertNotModelled(db, "SELECT DISTINCT T FROM Tx ORDER BY T", "NotModelled.RepresentativeSpelling");
         AssertNotModelled(db, "SELECT DISTINCT M FROM Tx", "NotModelled.RepresentativeSpelling");
         AssertNotModelled(db, "SELECT T FROM Tx UNION SELECT T FROM Tx ORDER BY 1", "NotModelled.RepresentativeSpelling");

@@ -722,13 +722,13 @@ public static class SqlParser
             return _p >= s.Length;
         }
 
+        private static bool IsNonAsciiWhiteSpace(char c) => c > 0x7F && char.IsWhiteSpace(c);
+
         private static bool IsWordStart(char c) =>
             char.IsLetter(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
 
         private static bool IsWordPart(char c) =>
-            char.IsLetterOrDigit(c)
-            || c == '_'
-            || (c > 0x7F && (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol || char.IsWhiteSpace(c)));
+            char.IsLetterOrDigit(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
 
         /// <summary>The word at the position (letters, digits, _), without consuming it.</summary>
         private string? PeekWord()
@@ -746,7 +746,17 @@ public static class SqlParser
             return s[_p..q];
         }
 
-        private bool IsWord(string word) => string.Equals(PeekWord(), word, StringComparison.OrdinalIgnoreCase);
+        private bool IsWord(string word)
+        {
+            string? found = PeekWord();
+            if (found is null || !string.Equals(found, word, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            // r-def-expr-sql/sql-text-framing-forms calls 112, 119, 126, 133:
+            // non-ASCII whitespace (\u00A0, \u3000, \u2003) is not a token separator in ACE SQL.
+            return _p + found.Length >= s.Length || !IsNonAsciiWhiteSpace(s[_p + found.Length]);
+        }
 
         private bool TakeWord(string word)
         {
@@ -807,11 +817,11 @@ public static class SqlParser
             return word;
         }
 
-        private SqlFailure? Expression(SelectSyntax statement, out Fragment? fragment)
+        private SqlFailure? Expression(SelectSyntax statement, out Fragment? fragment, bool allowForeignParameterMarkers = false)
         {
             Skip();
             int start = _p;
-            ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, start, ParseSubquery, out int end, allowForeignParameterMarkers: true);
+            ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, start, ParseSubquery, out int end, allowForeignParameterMarkers: allowForeignParameterMarkers);
             if (syntax.Failure is { } f)
             {
                 syntax.Dispose();
@@ -1185,7 +1195,7 @@ public static class SqlParser
                 {
                     if (!TakeWord("OWNERACCESS") || !TakeWord("OPTION"))
                     {
-                        return SqlFailure.Ace(SqlPhase.Parse, 3257, WithClauseSyntaxError);
+                        return Open("NotModelled.SqlSyntax", $"WITH clause at {_p} (ACE's answer not recorded)");
                     }
                     statement.WithOwnerAccess = true;
                 }
@@ -1899,8 +1909,8 @@ public static class SqlParser
             if (!TakeWord("SELECT"))
             {
                 string? word = PeekWord();
-                if (word is not null && word.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
-                    && word.Length > 6 && word[6] > 0x7F && char.IsWhiteSpace(word[6]))
+                if (word is not null && word.Equals("SELECT", StringComparison.OrdinalIgnoreCase)
+                    && _p + 6 < s.Length && IsNonAsciiWhiteSpace(s[_p + 6]))
                 {
                     // r-def-expr-sql/sql-text-framing-forms calls 112, 126, 133 (SELECT\u00A01, SELECT\u30001, SELECT\u2003 1):
                     // non-ASCII whitespace is not a token separator in ACE SQL -> 3129 InvalidStatement.
@@ -1929,7 +1939,7 @@ public static class SqlParser
             }
             do
             {
-                if (Item(statement, allowWith, allowInto) is { } itemFailure)
+                if (Item(statement, allowWith, allowInto, allowForeignParameterMarkers: !allowPivot) is { } itemFailure)
                 {
                     return itemFailure;
                 }
@@ -2019,7 +2029,7 @@ public static class SqlParser
                     // r-def-expr-sql/sql-text-framing-forms call 147: "SELECT 1 AS v FROM ONE WHERE" -> 3145.
                     return SqlFailure.Ace(SqlPhase.Parse, 3145, "Syntax error in WHERE clause.");
                 }
-                if (Clause(statement, out Fragment? where, whereFollowers) is { } f)
+                if (Clause(statement, out Fragment? where, allowForeignParameterMarkers: !allowPivot, whereFollowers) is { } f)
                 {
                     return f;
                 }
@@ -2235,8 +2245,14 @@ public static class SqlParser
                 // r-def-expr-sql/sql-foreign-identifier-quoting calls 224, 231: SELECT ID AS 'x' / AS "x" keep quotes in Field.Name.
                 char q = s[_p];
                 int close = s.IndexOf(q, _p + 1);
-                if (close <= _p + 1 || (close + 1 < s.Length && s[close + 1] == q))
+                if (close < 0)
                 {
+                    return null;
+                }
+                if (close == _p + 1 || (close + 1 < s.Length && s[close + 1] == q))
+                {
+                    // Empty ('' / "") or escaped ('a''b') quoted aliases have no retained ACE record.
+                    aliasFailure = Open("NotModelled.AliasName", $"quoted alias at {_p}: empty or escaped quoted alias is not recorded");
                     return null;
                 }
                 string quoted = s[_p..(close + 1)];
@@ -2274,7 +2290,7 @@ public static class SqlParser
             return word;
         }
 
-        private SqlFailure? Item(SelectSyntax statement, bool allowWith = false, bool allowInto = false)
+        private SqlFailure? Item(SelectSyntax statement, bool allowWith = false, bool allowInto = false, bool allowForeignParameterMarkers = false)
         {
             Skip();
             int offset = _p;
@@ -2301,7 +2317,7 @@ public static class SqlParser
                 return null;
             }
             _p = save;
-            if (Expression(statement, out Fragment? expression) is { } f)
+            if (Expression(statement, out Fragment? expression, allowForeignParameterMarkers: allowForeignParameterMarkers) is { } f)
             {
                 return HasInvalidTopLevelAlias(offset, allowWith)
                     ? SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError)
@@ -2496,11 +2512,14 @@ public static class SqlParser
         }
 
         /// <summary>A clause expression that one of <paramref name="followers"/>, a comma, <c>;</c> or the end must follow.</summary>
-        private SqlFailure? Clause(SelectSyntax statement, out Fragment? fragment, params string[] followers)
+        private SqlFailure? Clause(SelectSyntax statement, out Fragment? fragment, params string[] followers) =>
+            Clause(statement, out fragment, allowForeignParameterMarkers: false, followers);
+
+        private SqlFailure? Clause(SelectSyntax statement, out Fragment? fragment, bool allowForeignParameterMarkers, params string[] followers)
         {
             Skip();
             int start = _p;
-            if (Expression(statement, out fragment) is { } f)
+            if (Expression(statement, out fragment, allowForeignParameterMarkers: allowForeignParameterMarkers) is { } f)
             {
                 return f;
             }

@@ -872,6 +872,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = unionFail;
             return null;
         }
+        if (plan.HasForeignParameterMarker && parameters.Length > 0)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:/?) in a subquery is not recorded");
+            return null;
+        }
         if (!CheckBigIntParameters(plan, out failure))
         {
             return null;
@@ -8455,10 +8460,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// <summary>
         /// Admits the recorded General-collation (1033/0) <c>GROUP BY</c> representative-spelling equivalence families
         /// from <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c> (<c>1b97fd21ef.a1</c> calls 7, 28, 49, 91, 105)
-        /// alongside ASCII casing, trailing spaces, <c>ß</c>/<c>ss</c>, and <c>æ</c>/<c>ae</c>: ignorable NUL/surrogate/U+FFFE
-        /// code units, fullwidth Latin (<c>\uFF21..\uFF5A</c>), <c>\u212B</c>/<c>\u00C5</c>, combining acute (<c>e\u0301</c>/<c>\u00E9</c>),
-        /// and Katakana/Hiragana (<c>\u30A1..\u30FA</c>/<c>\u3041..\u3096</c>). Non-ASCII letter casing (e.g. <c>ä</c>/<c>Ä</c>)
-        /// stays refused as <c>NotModelled.RepresentativeSpelling</c>.
+        /// alongside ASCII casing, trailing spaces, <c>ß</c>/<c>ss</c>, and <c>æ</c>/<c>ae</c>: ignorable NUL, unpaired
+        /// surrogates, <c>\uD834\uDD1E</c>, and <c>\uFFFE</c>, fullwidth Latin (<c>\uFF21..\uFF5A</c>), <c>\u212B</c>/<c>\u00C5</c>,
+        /// combining acute (<c>e\u0301</c>/<c>\u00E9</c>), and Katakana/Hiragana (<c>\u30A1..\u30F6</c>/<c>\u3041..\u3096</c>).
+        /// Non-ASCII letter casing (e.g. <c>ä</c>/<c>Ä</c>) and unrecorded astral surrogate pairs stay refused as
+        /// <c>NotModelled.RepresentativeSpelling</c>.
         /// </summary>
         private static bool EqualsRecordedGeneralGroupBySpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
         {
@@ -8474,8 +8480,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             for (int i = 0; i < s.Length; i++)
             {
                 char ch = s[i];
-                if (ch is '\0' or '\uFFFE' || char.IsSurrogate(ch))
+                if (ch is '\0' or '\uFFFE')
                 {
+                    continue;
+                }
+                if (char.IsSurrogate(ch))
+                {
+                    if (i + 1 < s.Length && char.IsSurrogatePair(ch, s[i + 1]))
+                    {
+                        if (ch == '\uD834' && s[i + 1] == '\uDD1E')
+                        {
+                            // r-def-expr-sql/str-group-distinct-order-union (Tx ID 8): U+1D11E has zero weight under General 1033/0.
+                            i++;
+                            continue;
+                        }
+                        sb.Append(ch);
+                        sb.Append(s[++i]);
+                        continue;
+                    }
+                    // Unpaired lone surrogate (Tx IDs 6, 7, 34): zero weight under General 1033/0.
                     continue;
                 }
                 if (ch >= '\uFF21' && ch <= '\uFF3A')
@@ -8614,32 +8637,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             while (ia < a.Length && ib < b.Length)
             {
                 char ca = a[ia], cb = b[ib];
-                if (allowAeLigature && ca is '\u00DF' or '\u1E9E')
-                {
-                    if (cb is '\u00DF' or '\u1E9E')
-                    {
-                        ia++;
-                        ib++;
-                        continue;
-                    }
-                    if (ib + 1 < b.Length && ToAsciiLower(cb) == 's' && ToAsciiLower(b[ib + 1]) == 's')
-                    {
-                        ia++;
-                        ib += 2;
-                        continue;
-                    }
-                    return false;
-                }
-                if (allowAeLigature && cb is '\u00DF' or '\u1E9E')
-                {
-                    if (ia + 1 < a.Length && ToAsciiLower(ca) == 's' && ToAsciiLower(a[ia + 1]) == 's')
-                    {
-                        ia += 2;
-                        ib++;
-                        continue;
-                    }
-                    return false;
-                }
                 if (allowAeLigature && ca is '\u00E6' or '\u00C6')
                 {
                     if (cb is '\u00E6' or '\u00C6')
@@ -8678,19 +8675,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private static char ToAsciiLower(char c) => (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c | 0x20) : c;
 
-        private static bool IsAllAsciiSpaces(ReadOnlySpan<char> s)
-        {
-            foreach (char ch in s)
-            {
-                if (ch != ' ')
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private static bool IsKana(char c) => (c >= '\u3041' && c <= '\u3096') || (c >= '\u30A1' && c <= '\u30FA');
+        private static bool IsKana(char c) => (c >= '\u3041' && c <= '\u3096') || (c >= '\u30A1' && c <= '\u30F6');
 
         private static bool SameTuple(List<NativeVariant> values, int a, int b, int n)
         {
@@ -9302,6 +9287,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             DecimalSumSquares = acc.DecimalSumSquares,
             Value = acc.Value,
             Seen = acc.Seen,
+            SpellingAmbiguous = acc.SpellingAmbiguous,
         };
 
         private static SqlAggregateAccumulator ToAccumulator(in AggregateState st) => new()
@@ -9315,6 +9301,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             DecimalSumSquares = st.DecimalSumSquares,
             Value = st.Value,
             Seen = st.Seen,
+            SpellingAmbiguous = st.SpellingAmbiguous,
         };
 
         private static bool IsPureCrossTree(SourceNode node) =>
@@ -10468,6 +10455,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             public decimal DecimalSumSquares;
             public NativeVariant Value;
             public bool Seen;
+            public bool SpellingAmbiguous;
         }
 
         private bool Step(AggregateSpec a, ref AggregateState s, HashSet<ColumnDescriptor>? mixedBigIntSumColumns, ref SqlFailure? unprobedMixedBigInt, out SqlFailure? failure)
@@ -10748,6 +10736,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (a.Kind == AggregateKind.Min ? c < 0 : c > 0)
                     {
                         Replace(ref s.Value, v);
+                        s.SpellingAmbiguous = false;
                     }
                     else if (c == 0 && !Same(v, s.Value))
                     {
@@ -10759,6 +10748,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             {
                                 // r-sql-13b/agg-min-max-text (#5, #25, #35): Min over "" followed by " " returns " ".
                                 Replace(ref s.Value, v);
+                                s.SpellingAmbiguous = false;
                                 break;
                             }
                             if (EqualsMinMaxFirstRowSpelling(sv, vv, allowAeLigature: IsGeneralCollation()))
@@ -10771,26 +10761,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             if (IsGeneralCollation() && Collation is not null)
                             {
                                 // r-def-expr-sql/str-group-distinct-order-union call 56 (SELECT Min(T) AS a, Max(T) AS b FROM Tx):
-                                // Min keeps first-seen zero-weight non-space string ("\u0000") across equal empty-weight spellings;
+                                // Min keeps first-seen "\u0000" across equal empty-weight spellings;
                                 // Max keeps first-seen Kana character ("\u30A2") against equal Hiragana ("\u3042").
                                 if (a.Kind == AggregateKind.Min
-                                    && sv.Length > 0
-                                    && !IsAllAsciiSpaces(sv)
+                                    && sv.Length == 1
+                                    && sv[0] == '\0'
                                     && Collation.TryCompare(sv, ReadOnlySpan<char>.Empty, out int svEmptyCmp)
                                     && svEmptyCmp == 0)
                                 {
                                     break;
                                 }
-                                if (sv.Length == 1 && vv.Length == 1 && IsKana(sv[0]) && IsKana(vv[0]))
+                                if (a.Kind == AggregateKind.Max && sv.Length == 1 && vv.Length == 1 && IsKana(sv[0]) && IsKana(vv[0]))
                                 {
                                     break;
                                 }
                             }
                         }
-                        // Unrecorded equal-collation Min/Max spelling differences (Max on ""/" ", " " before "",
-                        // trailing-space differences on non-empty strings, non-ASCII letter case, non-General ß/ss, Memo) stay refused.
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MinMaxSpelling", "Min or Max over values equal in the sort order but spelled differently");
-                        return false;
+                        // Mark an unrecorded equal-collation tie on the running extremum; if no strictly better value
+                        // later replaces it, Finish refuses with NotModelled.MinMaxSpelling (so transient ties like
+                        // "ß"/"ss" before "ア" in r-def-expr-sql/str-group-distinct-order-union call 56 do not force
+                        // premature refusal while unrecorded final extrema stay refused).
+                        s.SpellingAmbiguous = true;
                     }
                     break;
                 case AggregateKind.First when !s.Seen:
@@ -10997,6 +10988,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return new NativeVariant { Vt = (ushort)VarType.R8, Double = result };
                     }
                 case AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when s.Seen:
+                    if (s.SpellingAmbiguous)
+                    {
+                        SelectValues.Clear(ref s.Value);
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MinMaxSpelling", "Min or Max over values equal in the sort order but spelled differently");
+                        return ScalarLiterals.Null;
+                    }
                     NativeVariant v = s.Value;
                     s.Value = default;
                     if (a.Result == VarType.I4 && v.Vt == (ushort)VarType.UI1)

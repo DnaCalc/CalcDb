@@ -1660,6 +1660,10 @@ public sealed class BoundSelect : IDisposable
             }
             arm.Portability = arm.ComputePortability();
         }
+        if (Arms.Any(a => a.HasForeignParameterMarker))
+        {
+            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) in a UNION query is not recorded");
+        }
         int width = Arms[0].ColumnList.Count;
         if (Arms.Any(a => a.ColumnList.Count != width))
         {
@@ -2216,6 +2220,8 @@ public sealed class BoundSelect : IDisposable
 
         public bool TreatAliasesAsParameters { get; set; }
 
+        public bool AllowBangTableQualifier { get; set; }
+
         private HashSet<int>? _foreignParameterMarkerOffsets;
 
         public int ForeignParameterMarkerCount => _foreignParameterMarkerOffsets?.Count ?? 0;
@@ -2435,12 +2441,12 @@ public sealed class BoundSelect : IDisposable
         {
             ambiguous = false;
             int sep = name.LastIndexOf('.');
-            if (sep < 0)
+            if (sep < 0 && AllowBangTableQualifier)
             {
                 int bang = name.IndexOf('!');
                 if (bang > 0 && name.IndexOf('!', bang + 1) < 0)
                 {
-                    // r-def-expr-sql/sql-foreign-identifier-quoting calls 126, 133: [Dm]![ID] and Dm!ID resolve against FROM sources.
+                    // r-def-expr-sql/sql-foreign-identifier-quoting calls 126, 133: [Dm]![ID] and Dm!ID resolve in single-table SELECT list.
                     sep = bang;
                 }
             }
@@ -2472,7 +2478,7 @@ public sealed class BoundSelect : IDisposable
         {
             failure = null;
             int sep = name.LastIndexOf('.');
-            if (sep < 0)
+            if (sep < 0 && AllowBangTableQualifier)
             {
                 int bang = name.IndexOf('!');
                 if (bang > 0 && name.IndexOf('!', bang + 1) < 0)
@@ -2966,12 +2972,21 @@ public sealed class BoundSelect : IDisposable
             {
                 return distinctFailure;
             }
+            if (bound.SourceList.Any(s => s.Subquery?.HasForeignParameterMarker == true)
+                || bound.Subqueries.Any(q => q.Plan.HasForeignParameterMarker))
+            {
+                return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) inside a derived table or subquery is not recorded");
+            }
             if (_scope.ForeignParameterMarkerCount > 1)
             {
                 return Open("NotModelled.ParameterMarker", "multiple foreign parameter markers (@/:/?) in one SELECT (not recorded)");
             }
             if (_scope.ForeignParameterMarkerCount == 1)
             {
+                if (bound.ParameterList.Count > 1 || syntax.Parameters.Count > 0 || outerChain is not null || bound.IsCrosstab)
+                {
+                    return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) combined with other parameters, subqueries, or crosstab is not recorded");
+                }
                 bound.HasForeignParameterMarker = true;
             }
             return null;
@@ -4734,9 +4749,25 @@ public sealed class BoundSelect : IDisposable
                         ? ExpandPriorAliases(rawRoot, priorAliases)
                         : rawRoot;
                 }
-                if (Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true) is { } f)
+                _scope.AllowBangTableQualifier = bound.SourceList.Count == 1
+                    && bound.SourceList[0].Subquery is null
+                    && item.Alias is null
+                    && effectiveRoot is { Kind: SyntaxKind.Name, Text: { } bangCandidate }
+                    && bangCandidate.Contains('!');
+                SqlFailure? programFailure = Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true);
+                _scope.AllowBangTableQualifier = false;
+                if (programFailure is not null)
                 {
-                    return f;
+                    return programFailure;
+                }
+                if (item.Alias is null && program!.BareField is not null)
+                {
+                    string rawBangCheck = item.Expression!.Text(syntax.Source);
+                    if (rawBangCheck.Contains('!') && (rawBangCheck[0] == '[') != (rawBangCheck[^1] == ']'))
+                    {
+                        program.Dispose();
+                        return Open("NotModelled.BangColumnName", $"mixed-bracket bang column reference '{rawBangCheck}' is not recorded");
+                    }
                 }
                 ResultColumn column = Column(item, program!, effectiveRoot);
                 if (program!.BareField is { } field)
