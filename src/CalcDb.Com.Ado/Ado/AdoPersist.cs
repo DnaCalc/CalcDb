@@ -1577,63 +1577,80 @@ internal static unsafe class AdoXmlPersistCodec
     {
         refusal = null;
         string prefix;
-        string? extraAttr = null;
-        string? secondAttr = null;
+        string? attr1 = null;
+        string? attr2 = null;
+        string? attr3 = null;
+        string? attr4 = null;
         bool fixedLength = true;
         switch (col.AdoType)
         {
             case 3: // adInteger
-                prefix = "\t\t\t<s:datatype dt:type='int' dt:maxLength='4'";
-                extraAttr = "rs:precision='10'";
+                prefix = "\t\t\t<s:datatype dt:type='int'";
+                attr1 = "dt:maxLength='4'";
+                attr2 = "rs:precision='10'";
                 break;
             case 2: // adSmallInt
-                prefix = "\t\t\t<s:datatype dt:type='i2' dt:maxLength='2'";
-                extraAttr = "rs:precision='5'";
+                prefix = "\t\t\t<s:datatype dt:type='i2'";
+                attr1 = "dt:maxLength='2'";
+                attr2 = "rs:precision='5'";
                 break;
             case 17: // adUnsignedTinyInt
-                prefix = "\t\t\t<s:datatype dt:type='ui1' dt:maxLength='1'";
-                extraAttr = "rs:precision='3'";
+                prefix = "\t\t\t<s:datatype dt:type='ui1'";
+                attr1 = "dt:maxLength='1'";
+                attr2 = "rs:precision='3'";
                 break;
             case 4: // adSingle
-                prefix = "\t\t\t<s:datatype dt:type='r4' dt:maxLength='4'";
-                extraAttr = "rs:precision='7'";
+                prefix = "\t\t\t<s:datatype dt:type='r4'";
+                attr1 = "dt:maxLength='4'";
+                attr2 = "rs:precision='7'";
                 break;
             case 5: // adDouble
-                prefix = "\t\t\t<s:datatype dt:type='float' dt:maxLength='8'";
-                extraAttr = "rs:precision='15'";
+                prefix = "\t\t\t<s:datatype dt:type='float'";
+                attr1 = "dt:maxLength='8'";
+                attr2 = "rs:precision='15'";
                 break;
             case 6: // adCurrency
-                prefix = "\t\t\t<s:datatype dt:type='number' rs:dbtype='currency' dt:maxLength='8'";
-                extraAttr = "rs:precision='19'";
+                prefix = "\t\t\t<s:datatype dt:type='number'";
+                attr1 = "rs:dbtype='currency'";
+                attr2 = "dt:maxLength='8'";
+                attr3 = "rs:precision='19'";
                 break;
             case 7: // adDate
-                prefix = "\t\t\t<s:datatype dt:type='dateTime' rs:dbtype='variantdate' dt:maxLength='16'";
+                prefix = "\t\t\t<s:datatype dt:type='dateTime'";
+                attr1 = "rs:dbtype='variantdate'";
+                attr2 = "dt:maxLength='16'";
                 break;
             case 11: // adBoolean
-                prefix = "\t\t\t<s:datatype dt:type='boolean' dt:maxLength='2'";
+                prefix = "\t\t\t<s:datatype dt:type='boolean'";
+                attr1 = "dt:maxLength='2'";
                 break;
             case 72: // adGUID
-                prefix = "\t\t\t<s:datatype dt:type='uuid' dt:maxLength='16'";
+                prefix = "\t\t\t<s:datatype dt:type='uuid'";
+                attr1 = "dt:maxLength='16'";
                 break;
             case 131: // adNumeric
-                prefix = "\t\t\t<s:datatype dt:type='number' rs:dbtype='numeric' dt:maxLength='19'";
-                extraAttr = $"rs:scale='{col.NumericScale}'";
-                secondAttr = $"rs:precision='{col.Precision}'";
+                prefix = "\t\t\t<s:datatype dt:type='number'";
+                attr1 = "rs:dbtype='numeric'";
+                attr2 = "dt:maxLength='19'";
+                attr3 = $"rs:scale='{col.NumericScale}'";
+                attr4 = $"rs:precision='{col.Precision}'";
                 break;
             case 202: // adVarWChar
                 sb.Append("\t\t\t<s:datatype dt:type='string' dt:maxLength='").Append(col.DefinedSize).Append("'/>\r\n");
                 return true;
             case 203: // adLongVarWChar
-                prefix = $"\t\t\t<s:datatype dt:type='string' dt:maxLength='{col.DefinedSize}'";
-                extraAttr = "rs:long='true'";
+                prefix = "\t\t\t<s:datatype dt:type='string'";
+                attr1 = $"dt:maxLength='{col.DefinedSize}'";
+                attr2 = "rs:long='true'";
                 fixedLength = false;
                 break;
             case 204: // adVarBinary
                 sb.Append("\t\t\t<s:datatype dt:type='bin.hex' dt:maxLength='").Append(col.DefinedSize).Append("'/>\r\n");
                 return true;
             case 205: // adLongVarBinary
-                prefix = $"\t\t\t<s:datatype dt:type='bin.hex' dt:maxLength='{col.DefinedSize}'";
-                extraAttr = "rs:long='true'";
+                prefix = "\t\t\t<s:datatype dt:type='bin.hex'";
+                attr1 = $"dt:maxLength='{col.DefinedSize}'";
+                attr2 = "rs:long='true'";
                 fixedLength = false;
                 break;
             default:
@@ -1643,13 +1660,21 @@ internal static unsafe class AdoXmlPersistCodec
 
         int lineBytes = prefix.Length * bytesPerChar;
         sb.Append(prefix);
-        if (extraAttr is not null)
+        if (attr1 is not null)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, extraAttr, bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, attr1, bytesPerChar);
         }
-        if (secondAttr is not null)
+        if (attr2 is not null)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, secondAttr, bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, attr2, bytesPerChar);
+        }
+        if (attr3 is not null)
+        {
+            AppendWrappedAttribute(sb, ref lineBytes, attr3, bytesPerChar);
+        }
+        if (attr4 is not null)
+        {
+            AppendWrappedAttribute(sb, ref lineBytes, attr4, bytesPerChar);
         }
         if (fixedLength)
         {

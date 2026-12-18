@@ -53,17 +53,15 @@ internal static class AdoSqlErrors
         AdoObject.IidRowset);
 
     /// <summary>
-    /// Reading a non-ASCII 42-byte DATETIME2 (adDBTimeStamp=135) value written via ADO <c>VT_DATE</c> (raw 16-byte
-    /// <c>DBTIMESTAMP</c> + 26 zero bytes) through ADO <c>Field.Value</c> on ACE OLE DB
-    /// (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c> 312634245f.a2 #210[2..7].1[1].1): fails
-    /// <c>0x80040E39</c> on <c>IID_IRowset</c> with ACE 3049 description and helpContext 5003049.
+    /// Reading a non-ASCII 42-byte DATETIME2 value (written via ADO <c>VT_DATE</c>) through a forward-only server
+    /// ADO <c>Field.Value</c> (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c> 312634245f.a2
+    /// #210[2..7].1[1].1): fails <c>0x80040E39</c> (ACE 3049, helpContext=5003049) on <c>IID_IRowset</c>.
+    /// <c>Connection.Errors</c> (<c>NativeError</c>/<c>SQLState</c>) after <c>0x80040E39</c> is unprobed.
     /// </summary>
-    public static MappedProviderError DateTime2CorruptReadFailure() => Make(
+    public static Failure DateTime2CorruptReadFailure() => AdoObject.AceFailure(
         AdoObject.HResultCorruptDateTime2,
         "Cannot open database ''. It may not be a database that your application recognizes, or the file may be corrupt.",
         5003049,
-        "",
-        0,
         AdoObject.IidRowset);
 
     /// <summary>Empty command text on Recordset.Open (r-ado-1b/rs-open-by-properties #72).</summary>

@@ -793,11 +793,14 @@ internal static unsafe class AdoFieldValues
                             return OwnedVariant.FromDate(oaDate);
                         }
                     }
-                    else if (!isClientCursor)
+                    else
                     {
-                        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7].1[1].1:
-                        // non-ASCII 42-byte DATETIME2 payloads written via ADO VT_DATE fail 0x80040E39 (ACE 3049).
-                        refusal = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+                        // Non-ASCII 42-byte DATETIME2 readback is recorded only on forward-only server SelectRowSource
+                        // (evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb 312634245f.a2 #210[2..7].1[1].1);
+                        // KeysetRowSource, TableRowSource, and client-cursor readback of non-ASCII DATETIME2 are unrecorded.
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoCorruptDateTime2Read",
+                            $"ADO {(isClientCursor ? "client" : "server")} cursor read of non-ASCII DATETIME2 column '{desc.Name}' is not recorded");
                         return null;
                     }
                 }

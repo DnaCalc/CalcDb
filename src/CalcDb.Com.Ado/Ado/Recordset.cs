@@ -845,12 +845,12 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         {
             return false;
         }
-        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7].1[1].1: once a server rowset reads a non-ASCII
-        // 42-byte DATETIME2 cell (written via ADO VT_DATE), that column fails 0x80040E39 (ACE 3049) on that row and
-        // stays poisoned across subsequent rows (including NULL rows).
+        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7].1[1].1: once a forward-only server rowset reads a
+        // non-ASCII 42-byte DATETIME2 cell (written via ADO VT_DATE), that column fails 0x80040E39 (ACE 3049) on
+        // that row and stays poisoned across subsequent rows (including NULL rows).
         if (!isClientCursor && _corruptDateTime2Columns is { } poisoned && poisoned.Contains(ordinal))
         {
-            failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+            failure = AdoSqlErrors.DateTime2CorruptReadFailure();
             return true;
         }
         if ((VarType)sqlVal.Vt is VarType.Null or VarType.Empty)
@@ -867,8 +867,15 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
                 if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
                 {
+                    if (_context.CursorType != 0)
+                    {
+                        failure = Failure.NotModelled(
+                            "NotModelled.AdoCorruptDateTime2Read",
+                            $"ADO server cursor (type={_context.CursorType}) read of non-ASCII DATETIME2 column '{desc.Name}' is not recorded");
+                        return true;
+                    }
                     (_corruptDateTime2Columns ??= []).Add(ordinal);
-                    failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+                    failure = AdoSqlErrors.DateTime2CorruptReadFailure();
                     return true;
                 }
             }
@@ -1036,6 +1043,46 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     {
         _cursor.Dispose();
         _plan.Dispose();
+    }
+
+    internal bool TryReadDateTime2ActualSize(int ordinal, out int actualSize, out Failure? failure)
+    {
+        actualSize = 0;
+        failure = null;
+        if (_corruptDateTime2Columns is { } poisoned && poisoned.Contains(ordinal))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoCorruptDateTime2ActualSize",
+                $"Field.ActualSize on poisoned non-ASCII DATETIME2 column '{_columns[ordinal].Name}' is not recorded");
+            return false;
+        }
+        _session.Sql.ClearLastLinkedError();
+        if (!_cursor.Read(ordinal, out NativeVariant sqlVal, out _))
+        {
+            return false;
+        }
+        if ((VarType)sqlVal.Vt is VarType.Null or VarType.Empty)
+        {
+            actualSize = 0;
+            return true;
+        }
+        if ((VarType)sqlVal.Vt == (VarType.Array | VarType.UI1) && sqlVal.Pointer != 0)
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(sqlVal.Pointer);
+            if (shape.Length == 1 && shape[0].Count == ExtendedDateTimeCodec.PayloadBytes)
+            {
+                ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
+                if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
+                {
+                    failure = Failure.NotModelled(
+                        "NotModelled.AdoCorruptDateTime2ActualSize",
+                        $"Field.ActualSize on non-ASCII DATETIME2 column '{_columns[ordinal].Name}' is not recorded");
+                    return false;
+                }
+            }
+        }
+        actualSize = ExtendedDateTimeCodec.PayloadBytes;
+        return true;
     }
 }
 
@@ -10068,6 +10115,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (!IsEditingNew && !TrySeekView(_position, out Failure? seekFail))
             {
                 return seekFail is not null ? CallResult.Fail(seekFail) : field.Fail(AdoErrors.NoCurrentRecord);
+            }
+            if (!IsClientCursor && desc.AdoType == 135 && _rows is SelectRowSource srsActual)
+            {
+                if (srsActual.TryReadDateTime2ActualSize(ordinal, out int dt2ActualSize, out Failure? dt2SizeFail))
+                {
+                    return Int32(dt2ActualSize);
+                }
+                if (dt2SizeFail is not null)
+                {
+                    return CallResult.Fail(dt2SizeFail);
+                }
             }
             val = _rows.ReadValue(ordinal, IsClientCursor, out readFail);
             if (val is null)

@@ -148,9 +148,10 @@ public sealed unsafe class Wave149AdoDateTime2AndPersistXmlTests : IDisposable
         OkVoid(Method(sx, "Close"));
         OkVoid(Method(rs2, "Close"));
 
-        // 3. r-q68-ready-gate/ado-events-async-and-persist-accdb (6b6ddc9645.a1 q68-xml.xml):
-        // updatable file XML wraps <s:AttributeType> once line length exceeds 128 bytes (for nullable Code right
-        // before rs:basecolumn, and for non-nullable ID right before rs:keycolumn) while keeping <s:datatype> unwrapped.
+        // 3. Updatable client batch cursor file XML wrapping (same > 128-byte rule recorded in
+        // r-q68-ready-gate/ado-events-async-and-persist-accdb 6b6ddc9645.a1 q68-xml.xml):
+        // <s:AttributeType> wraps once line length exceeds 128 bytes (for nullable T.Code right
+        // before rs:basecolumn, and for non-nullable T.ID right before rs:keycolumn) while keeping <s:datatype> unwrapped.
         string updatableXmlPath = Path.Combine(_tempDir, "updatable.xml");
         AdoRecordsetObject rs3 = CreateRecordset();
         OkVoid(Put(rs3, "CursorLocation", AdUseClient));
@@ -313,16 +314,18 @@ public sealed unsafe class Wave149AdoDateTime2AndPersistXmlTests : IDisposable
             AdoFieldObject fD = As<AdoFieldObject>(Get(rfs, "Item", 1));
             Assert.Equal(expectedIds[idx], Int32Val(Get(fId, "Value")));
 
-            CallResult dRead = Get(fD, "Value");
             if (idx == 0)
             {
-                Failure f = Fail(dRead);
+                Assert.Equal(42, Int32Val(Get(fD, "ActualSize")));
+                Failure f = Fail(Get(fD, "Value"));
                 Assert.Equal(unchecked((int)0x80040E21), f.Scode);
                 Assert.Equal(5000000, f.HelpContext);
                 Assert.Equal(AdoObject.IidRowset, f.ErrorInfoIid);
             }
             else if (idx == 1)
             {
+                Assert.Equal(0, Int32Val(Get(fD, "ActualSize")));
+                CallResult dRead = Get(fD, "Value");
                 Assert.Null(dRead.Failure);
                 NativeVariant v = dRead.HasScalar ? dRead.Scalar : *dRead.Value!.Pointer;
                 Assert.Equal(VarType.Null, v.Type);
@@ -331,7 +334,12 @@ public sealed unsafe class Wave149AdoDateTime2AndPersistXmlTests : IDisposable
             }
             else
             {
-                Failure f = Fail(dRead);
+                // Field.ActualSize on a non-ASCII (or poisoned) DATETIME2 cell refuses honestly without mutating state.
+                Failure fSize = Fail(Get(fD, "ActualSize"));
+                Assert.Equal(FailureKind.NotModelled, fSize.Kind);
+                Assert.StartsWith("NotModelled.AdoCorruptDateTime2ActualSize", fSize.Description, StringComparison.Ordinal);
+
+                Failure f = Fail(Get(fD, "Value"));
                 Assert.Equal(unchecked((int)0x80040E39), f.Scode);
                 Assert.Equal(5003049, f.HelpContext);
                 Assert.Equal(AdoObject.IidRowset, f.ErrorInfoIid);
@@ -341,6 +349,17 @@ public sealed unsafe class Wave149AdoDateTime2AndPersistXmlTests : IDisposable
         }
         Assert.True(BoolVal(Get(ars, "EOF")));
         OkVoid(Method(ars, "Close"));
+
+        // Unrecorded KeysetRowSource readback of a non-ASCII DATETIME2 row refuses by name (Gate 4 Major #1).
+        AdoRecordsetObject krs = CreateRecordset();
+        OkVoid(Put(krs, "CursorLocation", AdUseServer));
+        OkVoid(Method(krs, "Open", "SELECT ID, D FROM T WHERE ID = 3", cnr, AdOpenKeyset, AdLockReadOnly, AdCmdText));
+        AdoFieldsObject kfs = As<AdoFieldsObject>(Get(krs, "Fields"));
+        AdoFieldObject kfD = As<AdoFieldObject>(Get(kfs, "Item", "D"));
+        Failure fKeyset = Fail(Get(kfD, "Value"));
+        Assert.Equal(FailureKind.NotModelled, fKeyset.Kind);
+        Assert.StartsWith("NotModelled.AdoCorruptDateTime2Read", fKeyset.Description, StringComparison.Ordinal);
+        OkVoid(Method(krs, "Close"));
         OkVoid(Method(cnr, "Close"));
     }
 
