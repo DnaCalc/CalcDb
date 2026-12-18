@@ -489,8 +489,31 @@ public sealed unsafe class ExpressionSyntax : IDisposable
 
         private static readonly HashSet<string> Keywords = new(StringComparer.OrdinalIgnoreCase)
         {
-            "And", "Or", "Not", "Xor", "Eqv", "Imp", "Mod", "Like", "Is", "Null", "In", "Between", "True", "False",
+            // evidence/r-q82-ready-gate/yes-no-on-off-boolean-literals-accdb (ffb0ab8a4c.a1):
+            // Yes, No, On, and Off are Jet/Access boolean literal keywords alongside True and False;
+            // bracketed [Yes]/[No]/[On]/[Off] and qualified T.Yes/T.On stay TokenKind.Name in LexName.
+            "And", "Or", "Not", "Xor", "Eqv", "Imp", "Mod", "Like", "Is", "Null", "In", "Between", "True", "False", "Yes", "No", "On", "Off",
         };
+
+        private static bool IsBooleanLiteral(string text, out bool value)
+        {
+            if (text.Equals("True", StringComparison.OrdinalIgnoreCase)
+                || text.Equals("Yes", StringComparison.OrdinalIgnoreCase)
+                || text.Equals("On", StringComparison.OrdinalIgnoreCase))
+            {
+                value = true;
+                return true;
+            }
+            if (text.Equals("False", StringComparison.OrdinalIgnoreCase)
+                || text.Equals("No", StringComparison.OrdinalIgnoreCase)
+                || text.Equals("Off", StringComparison.OrdinalIgnoreCase))
+            {
+                value = false;
+                return true;
+            }
+            value = false;
+            return false;
+        }
 
         private int _position = start;
         private int _lastTokenEnd = start;
@@ -1190,8 +1213,8 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                         throw new SyntaxError(ExpressionMessages.DateSyntax);
                     }
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Date, Value = date, Text = t.Text, Offset = t.Start };
-                case TokenKind.Keyword when t.Text.Equals("True", StringComparison.OrdinalIgnoreCase) || t.Text.Equals("False", StringComparison.OrdinalIgnoreCase):
-                    return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Boolean, Value = ScalarLiterals.Boolean(t.Text.Equals("True", StringComparison.OrdinalIgnoreCase)), Text = t.Text, Offset = t.Start };
+                case TokenKind.Keyword when IsBooleanLiteral(t.Text, out bool boolValue):
+                    return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Boolean, Value = ScalarLiterals.Boolean(boolValue), Text = t.Text, Offset = t.Start };
                 case TokenKind.Keyword when t.Text.Equals("Null", StringComparison.OrdinalIgnoreCase):
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null, Text = t.Text, Offset = t.Start };
                 case TokenKind.Name:

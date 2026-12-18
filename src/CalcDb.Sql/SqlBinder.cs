@@ -5301,7 +5301,9 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private static StaticTypeResult StaticLiteral(SyntaxNode node) => node.Literal switch
         {
-            // r-wire/expr-literal-tags (#248/#254/#259/#265 True/False): DAO Field.Type 3, VarType = 2 (VT_I2), Field.Value VT_I2 -1/0.
+            // r-wire/expr-literal-tags (#248/#254/#259/#265 True/False) and
+            // evidence/r-q82-ready-gate/yes-no-on-off-boolean-literals-accdb (ffb0ab8a4c.a1 calls 29, 31, 35, 37 Yes/No/On/Off/True/False):
+            // DAO Field.Type 3 (dbInteger, Size 2), VarType = 2 (VT_I2), Field.Value VT_I2 -1/0.
             LiteralKind.Boolean => new(OperandKind.BooleanLiteral, 3, true),
             LiteralKind.Date => new(OperandKind.Date, 8, true),
             LiteralKind.Text => new(OperandKind.Text, 10, true),
@@ -6241,16 +6243,25 @@ public sealed class BoundSelect : IDisposable
                 // r-expr-1/b-integer-widening: (B - CByte(255)) - CByte(1) is 4 (Long); propagates left's InnerMatchesDao.
                 (OperandKind.Long, OperandKind.CByte) => new(OperandKind.Long, 4, left.InnerMatchesDao),
                 // r-expr-1b/op-precedence: (10 - 3) - 2 is 4 (Long);
-                // r-expr-1b/arith-overflow-promotion (call 32[0].1[0].1: CLng(-2147483648) - CLng(1)): Long - Long is 4 (Long).
-                (OperandKind.Long, OperandKind.LongLiteral)
+                // r-expr-1b/arith-overflow-promotion (call 32[0].1[0].1: CLng(-2147483648) - CLng(1)): Long - Long is 4 (Long);
+                // evidence/r-q82-ready-gate/sql-arith-long-double-sub-and-sum-diff-accdb (1361c6c8ec.a1 rsB call 18[7], 20, rsC call 25[1], 27):
+                // SShort - 1 (Integer - LongLiteral) is 4 (Long, Size 4, VT_I4) and Sum(SShort - 1) is 7 (Double, Size 8, VT_R8).
+                (OperandKind.Integer, OperandKind.LongLiteral)
+                    or (OperandKind.Long, OperandKind.LongLiteral)
                     or (OperandKind.Long, OperandKind.Long) => new(OperandKind.Long, 4, bothInner),
                 // r-q47-bigint-expr-edges/bi-select-arith-dao-ado-accdb, bi-select-arith-overflow-accdb: B - 1 is 16 (BigInt).
                 (OperandKind.BigInt, OperandKind.LongLiteral) => new(OperandKind.BigInt, 16, bothInner),
                 // r-expr-1/b-fixed-point-fidelity: Currency - Currency is 5 (Currency).
                 (OperandKind.Currency, OperandKind.Currency) => new(OperandKind.Currency, 5, bothInner),
-                // r-expr-1/b-floating-fidelity: Double - Double and Single - Double are 7 (Double).
+                // r-expr-1/b-floating-fidelity: Double - Double and Single - Double are 7 (Double);
+                // evidence/r-q82-ready-gate/sql-arith-long-double-sub-and-sum-diff-accdb (1361c6c8ec.a1 rsA calls 9-13, rsB calls 16-20, rsC calls 23-27):
+                // 1 - Discount (LongLiteral - Double), Discount - 1 (Double - LongLiteral), and SSingle - 1 (Single - LongLiteral)
+                // are 7 (Double, Size 8, VT_R8), and Sum(...) over them and over Price/Fee * (1 - Discount) are 7 (Double, Size 8, VT_R8).
                 (OperandKind.Double, OperandKind.Double)
-                    or (OperandKind.Single, OperandKind.Double) => new(OperandKind.Double, 7, bothInner),
+                    or (OperandKind.Single, OperandKind.Double)
+                    or (OperandKind.LongLiteral, OperandKind.Double)
+                    or (OperandKind.Double, OperandKind.LongLiteral)
+                    or (OperandKind.Single, OperandKind.LongLiteral) => new(OperandKind.Double, 7, bothInner),
                 // r-q-expr-sql/dec-scale-compare (a - b: DECIMAL(28,4) - DECIMAL(28,20) -> Double Type 7):
                 (OperandKind.StoredDecimal, OperandKind.StoredDecimal)
                     when left.DecimalPrecision == 28 && right.DecimalPrecision == 28
