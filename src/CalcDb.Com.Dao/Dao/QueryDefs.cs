@@ -1736,6 +1736,20 @@ internal sealed unsafe class ParameterObject : DaoObject
         {
             return AssignMissing();
         }
+        if (_parameter.DaoType == 20 && incoming.Type == VarType.I4)
+        {
+            // evidence/r-q79-ready-gate/querydef-bigint-dt2-sql-readback (121853796c.a1 calls 78-80):
+            // DateTime2 parameter (DaoType 20, colliding with dbDecimal) coerces VT_I4 to VT_DECIMAL on Value put/get
+            // and still behaves as unbound 3061 ("Too few parameters. Expected 1.") at OpenRecordset.
+            NativeVariant src = incoming;
+            if (!OwnedVariant.TryChangeScalar(&src, VarType.Decimal, _owner.Database.Sql.Context.Lcid, out NativeVariant decValue, out _))
+            {
+                return Fail(3421, SqlParameters.ConversionError);
+            }
+            return _query.TrySetParameterValue(_boundIndex, decValue, unusableTextValue: false)
+                ? CallResult.Nothing
+                : Fail(3420, DaoErrors.ObjectInvalid);
+        }
         if (_parameter.DaoType == 10
             && incoming.Type is VarType.I2 or VarType.UI1 or VarType.R4 or VarType.R8 or VarType.Currency or VarType.Bool or VarType.Date)
         {

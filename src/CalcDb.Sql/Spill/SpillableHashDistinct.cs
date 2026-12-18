@@ -198,16 +198,38 @@ public sealed class SpillableHashTable : IDisposable
                     }
                 }
             }
-            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out inserted, out failure);
+            bool unhashableFallback = _spillSorter is null
+                && _tempStore is null
+                && !RelationalHash.TryHashTuple(keyCells, _collation, _hashSeed, out _, _keySpecs);
+            return TryInsertIntoContinuation(
+                keyCells,
+                payloadCells,
+                orderToken,
+                insertionSeq,
+                provenanceHandle,
+                out inserted,
+                out failure,
+                allowInMemorySorter: unhashableFallback);
         }
 
         if (!RelationalHash.TryHashTuple(keyCells, _collation, _hashSeed, out ulong hash, _keySpecs))
         {
-            if (!TransitionToSpillContinuation(freezeResident: false, out failure))
+            // BUG-REV-049 (I-11, II-11 §§20-21, T-SQL-31, T-SQL-60): an unhashable key (e.g. non-General
+            // collation text or null-pointer VT_ARRAY|VT_UI1) transitions to ExternalMergeSort even when
+            // _tempStore is null so bounded-resident execution still succeeds while entries fit in _budget.
+            if (!TransitionToSpillContinuation(freezeResident: false, out failure, allowInMemorySorter: true))
             {
                 return false;
             }
-            return TryInsertIntoContinuation(keyCells, payloadCells, orderToken, insertionSeq, provenanceHandle, out inserted, out failure);
+            return TryInsertIntoContinuation(
+                keyCells,
+                payloadCells,
+                orderToken,
+                insertionSeq,
+                provenanceHandle,
+                out inserted,
+                out failure,
+                allowInMemorySorter: true);
         }
 
         int bucketIdx = (int)(hash & (ulong)(_buckets.Length - 1));
@@ -532,14 +554,14 @@ public sealed class SpillableHashTable : IDisposable
         return true;
     }
 
-    private bool TransitionToSpillContinuation(bool freezeResident, out SqlFailure? failure)
+    private bool TransitionToSpillContinuation(bool freezeResident, out SqlFailure? failure, bool allowInMemorySorter = false)
     {
         failure = null;
         if (_spilledToContinuation)
         {
             return true;
         }
-        if (_tempStore is null)
+        if (_tempStore is null && !allowInMemorySorter)
         {
             failure = SqlFailure.ResourceExceeded(
                 SqlPhase.Open,
@@ -695,13 +717,14 @@ public sealed class SpillableHashTable : IDisposable
         long insertionSeq,
         uint provenanceHandle,
         out bool inserted,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        bool allowInMemorySorter = false)
     {
         inserted = false;
         failure = null;
         if (_spillSorter is null)
         {
-            if (_tempStore is null)
+            if (_tempStore is null && !allowInMemorySorter)
             {
                 failure = SqlFailure.ResourceExceeded(
                     SqlPhase.Open,
