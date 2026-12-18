@@ -8,10 +8,12 @@ persistent check worktree and gave code writers worktrees of their own.
 
 1. **Ready.** No new byte decision lacks a record. Before a writer starts, a prober checks the slice's open questions
    against [qualified.md](qualified.md) and the records and runs the round that closes them, one slice ahead of the
-   writers. When briefing a write or DDL slice against older pre-`r-q34` folders (`r-def-*`, `r-q-*`), verify the target
-   record actually retains kept page bytes (`nativeRead` with `"keep": true`) and check current-checkpoint status rather
-   than a stale wide TSV so writers do not spend turns discovering `"keep": false` or already-fixed probes (Review #15,
-   Entry 104). A writer that still meets a byte no record decides stops and reports (AGENTS.md, Sub-sessions).
+   writers. When briefing a write or DDL slice against older pre-`r-q34` folders (`r-def-*`, `r-q-*`, `r-cplx-*`,
+   `r-enc-*`), verify the target record actually retains kept page bytes by checking `calcdb-oracle show --record <path>
+   --pages` (do **not** grep `"keep": true` on the `.question.json`, because `observeFiles` can set `"keep": true` while
+   retaining zero `nativeRead` page bytes; Review #17, Entry 106) and check current-checkpoint status rather than a stale
+   wide TSV so writers do not spend turns discovering missing pages or already-fixed probes (Review #15, Entry 104). A
+   writer that still meets a byte no record decides stops and reports (AGENTS.md, Sub-sessions).
 2. **Brief.** The projects or files the child owns, its build limits, the book rows, the records it relies on, and
    whether it starts a roscli daemon (a writer that refactors or traces code across projects does; a prober or a
    one-file fix does not: AGENTS.md, C# navigation and edits). Ownership follows where the change lands, not the files
