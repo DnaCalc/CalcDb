@@ -1356,6 +1356,7 @@ public static unsafe class ActionExecutor
         // applies each matched child row in child insertion order (last match wins) and counts all matches.
         bool allowDuplicateTarget = false;
         if (targetSlots.Count == 1
+            && !plan.UpdateDistinctRow
             && failOnError
             && errorSource == ActionErrorSource.Database
             && database.Workspace.Depth == 0
