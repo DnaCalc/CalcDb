@@ -7565,18 +7565,25 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
-    /// Attached DAO <c>QueryDef.Name = newName</c> put on an ACCDB database (W-07 / R-CAT-1;
-    /// <c>evidence/r-q56-dao-ddl-props/rename-qd-bytes-accdb</c>; exclusive session
+    /// Attached DAO <c>QueryDef.Name = newName</c> put on an ACCDB or shared Jet 4 MDB database (W-07 / R-CAT-1;
+    /// <c>evidence/r-q56-dao-ddl-props/rename-qd-bytes-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-put-name-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-put-name-mdb</c>; exclusive ACCDB
     /// <c>evidence/r-def-cat-txn/rb-compact-hidden-attributes</c> call 21): updates the query's <c>MSysObjects</c>
-    /// <c>Name</c> and <c>DateUpdate</c> (which updates page 7 <c>MSysObjects</c> indexes) while leaving dependent
-    /// <c>QueryDef</c> SQL (<c>MSysQueries</c>) untouched. Jet 4 MDB, inside <c>BeginTrans</c>, pending deferred
-    /// catalog/close edits, duplicate/same/invalid names, and non-DAO routes stay refused cleanly with 0 bytes written.
+    /// <c>Name</c> (preserving <c>DateUpdate</c> on DAO rename and updating page 7 <c>MSysObjects</c> indexes) while
+    /// leaving dependent <c>QueryDef</c> SQL (<c>MSysQueries</c>) untouched. Exclusive Jet 4 MDB, inside
+    /// <c>BeginTrans</c>, pending deferred catalog/close edits, duplicate/same/invalid names, and non-DAO routes stay
+    /// refused cleanly with 0 bytes written.
     /// </summary>
     public SchemaOutcome RenameQueryDef(TransactionCoordinator workspace, RenameQueryDefRequest request, ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (isJet4Mdb && workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RenameQueryDef in an exclusive Jet 4 MDB session is not recorded (only shared MDB is recorded in evidence/r-q45-querydef-stream-rollback/qd-put-name-mdb)"), default, _pageCount);
         }
         if (workspace.Depth > 0)
         {
@@ -11519,11 +11526,21 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
-    /// DAO <c>QueryDef.SQL</c> put on a saved query (W-07/saved-definition, stretch 2; qualified.md
-    /// <c>R-CAT-1 CAT-Q r-q39</c>; <c>evidence/r-q39-querydef-bytes/sql-put-accdb</c>, <c>sql-put-mdb</c>,
-    /// <c>sql-put-type-change-accdb</c>): keeps the query's <c>Attribute 0x00</c> and <c>0xFF</c> rows in place,
-    /// deletes its old clause rows in <c>ObjectIdAttribute</c> index order, appends the new clause rows, updates
-    /// <c>MSysObjects.DateUpdate</c> immediately (+1 on page 0), and queues the deferred Close commit (+1 on page 0)
+    /// DAO <c>QueryDef.SQL</c> and <c>QueryDef.Connect</c> put on a saved query (W-07/saved-definition; qualified.md
+    /// <c>R-CAT-1 CAT-Q r-q39</c>, <c>r-q45</c>; <c>evidence/r-q39-querydef-bytes/sql-put-accdb</c>,
+    /// <c>evidence/r-q39-querydef-bytes/sql-put-mdb</c>, <c>evidence/r-q39-querydef-bytes/sql-put-type-change-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-mdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-sql-put-passthrough-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-lval-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-sql-lval-roundtrip-mdb</c>): keeps the query's
+    /// <c>Attribute 0x00</c> and <c>0xFF</c> rows in place, deletes its old clause rows in <c>ObjectIdAttribute</c>
+    /// index order (retiring a dedicated SingleRow LVAL Expression page as <c>0x09</c> for Close), appends the new
+    /// clause rows (allocating a fresh SingleRow LVAL page + 32-page page-1 reservation when introducing an external
+    /// Expression on shared SELECT -&gt; SELECT), updates <c>MSysObjects.DateUpdate</c> immediately (+1 on page 0),
+    /// and queues the deferred Close commit (+1 on page 0, plus +1 when returning released/reserved page-1 bits)
     /// updating <c>MSysQueries</c> TableDef <c>RowCount</c>/<c>UniqueEntryCount</c> and (on a family change)
     /// <c>MSysObjects.Flags</c>.
     /// </summary>
@@ -11532,7 +11549,7 @@ public sealed partial class SchemaWriter
         UpdateQueryDefSqlRequest request,
         ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: true) is { } fileRefusal)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } fileRefusal)
         {
             return new SchemaOutcome(fileRefusal, default, _pageCount);
         }
@@ -11554,9 +11571,26 @@ public sealed partial class SchemaWriter
             ? pf
             : entry.Flags;
         int existingFamilyFlags = currentFlags & 0xF0;
-        if (existingFamilyFlags == (int)QueryFamily.PassThrough || request.Family == QueryFamily.PassThrough)
+        bool fromPassThrough = existingFamilyFlags == (int)QueryFamily.PassThrough;
+        bool toPassThrough = request.Family == QueryFamily.PassThrough;
+        if (fromPassThrough || toPassThrough)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put to or from a pass-through query is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"), default, _pageCount);
+            bool allowedPassThroughTransition =
+                (existingFamilyFlags == (int)QueryFamily.Select && toPassThrough)
+                || (fromPassThrough && toPassThrough)
+                || (fromPassThrough && request.Family == QueryFamily.Select);
+            if (!allowedPassThroughTransition)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DAO QueryDef.SQL/Connect put transitioning flags 0x{existingFamilyFlags:X2} -> {request.Family} with a pass-through query is not recorded (only SELECT <-> PassThrough and PassThrough -> PassThrough are recorded in evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb, qd-sql-put-passthrough-accdb)"), default, _pageCount);
+            }
+            if (workspace.IsExclusiveSession(_cache))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL/Connect put on a pass-through query in an exclusive session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-sql-put-passthrough-accdb)"), default, _pageCount);
+            }
+            if (priorQueryDeferred is not null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL/Connect put on a pass-through query while a QueryDef deferred catalog commit is pending is not recorded (evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb, qd-sql-put-passthrough-accdb)"), default, _pageCount);
+            }
         }
         bool toUnion = request.Family == QueryFamily.Union;
         if (request.Rows.Count < 3
@@ -11569,11 +11603,43 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.QueryDefMvfJoin: DAO QueryDef.SQL put to an MVF JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb"), default, _pageCount);
         }
+        int newExternalLvalCount = 0;
         for (int i = 2; i < request.Rows.Count; i++)
         {
-            if (request.Rows[i].Expression is { } expr && expr.Length * 2 > LongValuePlan.InlinePayloadMax)
+            if (request.Rows[i].Expression is { } expr)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"DAO QueryDef.SQL put with an external LVAL Expression ({expr.Length} UTF-16 units) is not recorded (qualified.md R-CAT-1 CAT-Q r-q39 Open: a SQL put between inline and LVAL Expression)"), default, _pageCount);
+                int byteLen = expr.Length * 2;
+                if (byteLen > LongValuePlan.SingleRowPayloadMax)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"DAO QueryDef.SQL put with a chained (>1 page) LVAL Expression ({byteLen} bytes > {LongValuePlan.SingleRowPayloadMax}) is not recorded (qualified.md R-CAT-1 CAT-Q r-q45 Open)"), default, _pageCount);
+                }
+                if (byteLen > LongValuePlan.InlinePayloadMax)
+                {
+                    newExternalLvalCount++;
+                }
+            }
+        }
+        if (newExternalLvalCount > 1)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"DAO QueryDef.SQL put with {newExternalLvalCount} external LVAL Expression rows is not recorded (only 1 SingleRow LVAL Expression row is recorded in evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb)"), default, _pageCount);
+        }
+        if (newExternalLvalCount > 0)
+        {
+            if (existingFamilyFlags != (int)QueryFamily.Select || request.Family != QueryFamily.Select)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DAO QueryDef.SQL put introducing an external LVAL Expression on non-SELECT transition (0x{existingFamilyFlags:X2} -> {request.Family}) is not recorded (only SELECT -> SELECT is recorded in evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb, qd-sql-lval-to-lval-accdb, qd-sql-lval-roundtrip-mdb)"), default, _pageCount);
+            }
+            if (workspace.IsExclusiveSession(_cache))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put introducing an external LVAL Expression in an exclusive session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb)"), default, _pageCount);
+            }
+            if (priorQueryDeferred is not null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put introducing an external LVAL Expression while a QueryDef deferred catalog commit is pending is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb)"), default, _pageCount);
+            }
+            if (workspace.HasGlobalMapAllocationOrReservation(_cache))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put introducing an external LVAL Expression after prior global-map allocation or extent reservation in the same session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb)"), default, _pageCount);
             }
         }
         if (SystemTable(_d.Catalog.QueryTableName, out string? queriesFailure) is not { } queries)
@@ -11597,11 +11663,13 @@ public sealed partial class SchemaWriter
         int newFlags = (currentFlags & ~0xF0) | ((int)request.Family & 0xF0);
         int deletedClauseCount = 0;
         int insertedClauseCount = request.Rows.Count - 2;
+        bool isExclusive = workspace.IsExclusiveSession(_cache);
+        bool hasGlobalMapAllocOrRes = workspace.HasGlobalMapAllocationOrReservation(_cache);
         ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileUpdateQueryDefSql(p, entry, request, queries, dateUpdateBits, priorQueryDeferred, flagsFixedOffset, currentFlags, newFlags, toUnion, out deletedClauseCount, out extent),
+            p => CompileUpdateQueryDefSql(p, entry, request, queries, dateUpdateBits, priorQueryDeferred, flagsFixedOffset, currentFlags, newFlags, toUnion, newExternalLvalCount, isExclusive, isJet4Mdb, hasGlobalMapAllocOrRes, out deletedClauseCount, out extent),
             allowPendingDeferredKind: DeferredCatalogCommitKind.QueryDef);
         if (!accepted.Accepted)
         {
@@ -11768,6 +11836,10 @@ public sealed partial class SchemaWriter
         int currentFlags,
         int newFlags,
         bool toUnion,
+        int newExternalLvalCount,
+        bool isExclusive,
+        bool isJet4Mdb,
+        bool hasGlobalMapAllocOrRes,
         out int deletedClauseCount,
         out ulong extent)
     {
@@ -11805,6 +11877,7 @@ public sealed partial class SchemaWriter
         }
         int startCount = 0;
         int endCount = 0;
+        int oldExternalLvalCount = 0;
         List<ExistingQueryRow> clauseRows = [];
         foreach (ExistingQueryRow qr in existingRows)
         {
@@ -11826,15 +11899,55 @@ public sealed partial class SchemaWriter
             {
                 return NotWritten($"query '{entry.Name}' has an internal MVF helper query (Attribute 0x0C): updating its SQL is not recorded");
             }
+            if (qr.HasChainExpression)
+            {
+                return NotWritten($"query '{entry.Name}' holds a chained (>1 page) LVAL Expression on row {qr.Root}: replacing it is not recorded (qualified.md R-CAT-1 CAT-Q r-q45 Open)");
+            }
             if (qr.HasExternalExpression)
             {
-                return NotWritten($"query '{entry.Name}' holds an external LVAL Expression on row {qr.Root}: replacing it is not recorded (qualified.md R-CAT-1 CAT-Q r-q39 Open: a SQL put between inline and LVAL Expression)");
+                oldExternalLvalCount++;
             }
             clauseRows.Add(qr);
         }
         if (startCount != 1 || endCount != 1)
         {
             return NotWritten($"query '{entry.Name}' has {startCount} Start (0x00) and {endCount} End (0xFF) rows in MSysQueries: expected exactly 1 of each (r-q39)");
+        }
+        if (oldExternalLvalCount > 1)
+        {
+            return NotWritten($"query '{entry.Name}' holds {oldExternalLvalCount} external LVAL Expression rows: replacing multiple external LVAL Expression rows is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb)");
+        }
+        if (oldExternalLvalCount > 0)
+        {
+            if ((currentFlags & 0xF0) != (int)QueryFamily.Select || request.Family != QueryFamily.Select)
+            {
+                return NotWritten($"query '{entry.Name}' replacing an external LVAL Expression on non-SELECT transition (0x{currentFlags & 0xF0:X2} -> {request.Family}) is not recorded (only SELECT -> SELECT is recorded in evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb, qd-sql-lval-to-lval-accdb, qd-sql-lval-roundtrip-mdb)");
+            }
+            if (isJet4Mdb && newExternalLvalCount > 0)
+            {
+                return NotWritten($"query '{entry.Name}' replacing an external LVAL Expression with another external LVAL Expression on Jet 4 MDB is not recorded (only ACCDB LVAL -> LVAL is recorded in evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-lval-accdb)");
+            }
+            if (isExclusive)
+            {
+                return NotWritten($"query '{entry.Name}' replacing an external LVAL Expression in an exclusive session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb)");
+            }
+            if (priorDeferred is not null)
+            {
+                return NotWritten($"query '{entry.Name}' replacing an external LVAL Expression while a QueryDef deferred catalog commit is pending is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb)");
+            }
+            if (hasGlobalMapAllocOrRes)
+            {
+                return NotWritten($"query '{entry.Name}' replacing an external LVAL Expression after prior global-map allocation or extent reservation in the same session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb)");
+            }
+        }
+
+        var allocator = new PageAllocator(_cache, _d, _pageCount);
+        uint firstFreeBefore = 0;
+        byte[] globalMapBefore = [];
+        bool captureForExtent = newExternalLvalCount > 0;
+        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure))
+        {
+            return NotWritten(captureFailure);
         }
 
         if (!work.SetDateUpdate(this, entry, dateUpdateBits, extent: _pageCount))
@@ -11852,33 +11965,69 @@ public sealed partial class SchemaWriter
         List<uint> releasedAtClose = [];
         foreach (ExistingQueryRow oldClause in clauseRows)
         {
+            int releasedBefore = releasedAtClose.Count;
             if (!work.Delete(this, queries, oldClause.Root, extent: _pageCount, deferTableDefCounts: !toUnion, catalogDelete: true, releasedAtClose: releasedAtClose))
             {
                 return work.NotWritten();
             }
-        }
-        if (releasedAtClose.Count > 0)
-        {
-            return NotWritten($"DAO QueryDef.SQL put on '{entry.Name}' retired {releasedAtClose.Count} MSysQueries page(s): retiring an emptied MSysQueries page on SQL put is not recorded (qualified.md R-CAT-1 CAT-Q r-q39 Open)");
+            int rowRetired = releasedAtClose.Count - releasedBefore;
+            int expectedRowRetired = oldClause.HasExternalExpression ? 1 : 0;
+            if (rowRetired != expectedRowRetired)
+            {
+                return NotWritten(
+                    expectedRowRetired == 0
+                        ? $"DAO QueryDef.SQL put on '{entry.Name}' retired {rowRetired} MSysQueries page(s) while deleting inline clause row {oldClause.Root}: retiring an emptied MSysQueries page on SQL put is not recorded (qualified.md R-CAT-1 CAT-Q r-q39 Open)"
+                        : $"DAO QueryDef.SQL put on '{entry.Name}' retired {rowRetired} LVAL page(s) for external LVAL Expression row {oldClause.Root}: replacing a shared or multi-page LVAL Expression on SQL put is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-lval-to-inline-accdb)");
+            }
         }
         deletedClauseCount = clauseRows.Count;
 
-        var allocator = new PageAllocator(_cache, _d, _pageCount);
         for (int i = 2; i < request.Rows.Count; i++)
         {
+            int allocBefore = allocator.AllocatedCount;
+            bool expectsLvalAlloc = request.Rows[i].Expression is { } rowExpr && rowExpr.Length * 2 > LongValuePlan.InlinePayloadMax;
             NativeValue[] qRow = BuildQueryRowValues(queries, entry.Id, request.Rows[i]);
             if (!work.Insert(this, queries, qRow, out _, extent: allocator.ExtentPages, externalAllocator: allocator, deferTableDefCountUpdate: !toUnion))
             {
                 return work.NotWritten();
             }
-        }
-        if (allocator.AllocatedCount > 0)
-        {
-            return NotWritten($"DAO QueryDef.SQL put on '{entry.Name}' required allocating {allocator.AllocatedCount} page(s): page splits and LVAL Expression allocation on SQL put are not recorded (qualified.md R-CAT-1 CAT-Q r-q39 Open)");
+            int rowAllocated = allocator.AllocatedCount - allocBefore;
+            int expectedRowAllocated = expectsLvalAlloc ? 1 : 0;
+            if (rowAllocated != expectedRowAllocated)
+            {
+                return NotWritten(
+                    expectedRowAllocated == 0
+                        ? $"DAO QueryDef.SQL put on '{entry.Name}' allocated {rowAllocated} page(s) while inserting inline clause row {i}: page splits on SQL put are not recorded (qualified.md R-CAT-1 CAT-Q r-q39 Open)"
+                        : $"DAO QueryDef.SQL put on '{entry.Name}' allocated {rowAllocated} page(s) for external LVAL Expression row {i}: reusing an existing LVAL page or splitting data/index pages on LVAL SQL put is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb, qd-sql-lval-to-lval-accdb)");
+            }
         }
 
-        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
-        return work.Change(_cache);
+        List<uint> reservedExtentPages = [];
+        if (captureForExtent && allocator.AllocatedCount > 0)
+        {
+            if (!CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
+            {
+                return NotWritten($"DAO QueryDef.SQL put on '{entry.Name}' allocated LVAL page(s) outside the 32-page reservation block anchored at {firstFreeBefore}: spilling past the block on LVAL SQL put is not recorded");
+            }
+            List<PageEdit> reserveEdits = [];
+            List<uint> reserved = [];
+            if (!allocator.TryReserveExtent(firstFreeBefore, globalMapBefore, reserveEdits, reserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
+            {
+                work.Fail(reserveFailure!);
+                return work.NotWritten();
+            }
+            foreach (PageEdit edit in reserveEdits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+            reservedExtentPages.AddRange(reserved);
+            releasedAtClose.AddRange(reserved);
+        }
+
+        return BuildCompiledChange(work, p, allocator, releasedAtClose, reservedExtentPages, out extent);
     }
 
     private CompiledChange CompileDeleteQueryDef(

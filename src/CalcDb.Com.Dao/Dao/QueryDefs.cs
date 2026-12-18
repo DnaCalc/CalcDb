@@ -319,7 +319,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         ResetPlan();
     }
 
-    public void ApplySavedSqlUpdate(SavedQuery updated, string verbatimSql)
+    public void ApplySavedSqlUpdate(SavedQuery updated, string? verbatimSql)
     {
         _sessionTypeOverride ??= _query?.Family is { } oldFamily ? (int)oldFamily : null;
         _query = updated;
@@ -582,13 +582,13 @@ internal sealed unsafe class QueryDefObject : DaoObject
 
     private CallResult PutConnect(nint value)
     {
-        if (_mode == QueryDefMode.Saved)
-        {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefConnectPut", "QueryDef.Connect put on a saved QueryDef (not in stretch 1 of W-07/saved-definition)"));
-        }
         if (!TryReadText(value, out string text))
         {
             return Fail(3421, DaoErrors.ConversionError);
+        }
+        if (_mode == QueryDefMode.Saved)
+        {
+            return Database.UpdateQueryDefConnect(this, _query!, text);
         }
         _connect = text;
         ResetPlan();
