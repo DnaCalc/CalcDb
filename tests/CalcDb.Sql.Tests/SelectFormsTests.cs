@@ -157,12 +157,13 @@ public sealed class SelectFormsTests
         Assert.False(f3163!.IsNotModelled);
         Assert.Equal(3163, f3163.Number);
 
-        // Projecting a Memo GROUP BY key over rows with differing spellings stays NotModelled.RepresentativeSpelling.
+        // General-collation GROUP BY on <= 255-unit Memo is now qualified by r-def-expr-sql/str-group-distinct-order-union call 28;
+        // projecting MK over all of MM (which includes > 255-unit rows) reaches NotModelled.GroupByLongValue.
         using (BoundSelect projectedAll = Prepare(db, "SELECT MK FROM MM GROUP BY MK"))
         using (SelectCursor? curAll = SelectCursor.Open(projectedAll, db, ResultKind.Snapshot, out SqlFailure? repFail))
         {
             Assert.Null(curAll);
-            Assert.Equal("NotModelled.RepresentativeSpelling", repFail?.NotModelled);
+            Assert.Equal("NotModelled.GroupByLongValue", repFail?.NotModelled);
         }
 
         // Projecting a Memo GROUP BY key whose value exceeds 255 units stays NotModelled.GroupByLongValue.

@@ -93,6 +93,9 @@ public sealed class SyntaxNode
     /// <summary>True when a name or call head was written with bracket/backtick quoting (<c>[CDec](1)</c>).</summary>
     public bool Bracketed { get; init; }
 
+    /// <summary>True when a SQL expression name was lexed from a foreign parameter marker (<c>@id</c>, <c>:id</c>, or <c>?</c>; <c>r-def-expr-sql/sql-foreign-identifier-quoting</c>).</summary>
+    public bool IsParameterMarker { get; init; }
+
     public byte[]? Bytes { get; init; }
 
     public bool Negated { get; init; }
@@ -295,9 +298,9 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         ParseFragment(source, start, null, out end);
 
     /// <summary>Parse one expression fragment of a larger SQL statement, optionally parsing embedded SQL subqueries.</summary>
-    public static ExpressionSyntax ParseFragment(string source, int start, SubqueryParser? parseSubquery, out int end)
+    public static ExpressionSyntax ParseFragment(string source, int start, SubqueryParser? parseSubquery, out int end, bool allowForeignParameterMarkers = false)
     {
-        var parser = new Parser(source, start, parseSubquery, isFragment: true);
+        var parser = new Parser(source, start, parseSubquery, isFragment: true, allowForeignParameterMarkers: allowForeignParameterMarkers);
         try
         {
             SyntaxNode root = parser.Expression();
@@ -481,10 +484,10 @@ public sealed unsafe class ExpressionSyntax : IDisposable
         Keyword,
     }
 
-    private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false, byte[]? Bytes = null, bool Bracketed = false);
+    private readonly record struct Token(TokenKind Kind, int Start, int Length, string Text, bool Doubled = false, byte[]? Bytes = null, bool Bracketed = false, bool IsParameterMarker = false);
 
     /// <summary>The recursive-descent form of the precedence table; nesting depth is bounded by <see cref="MaxDepth"/>.</summary>
-    private sealed class Parser(string source, int start, SubqueryParser? parseSubquery = null, bool isFragment = false)
+    private sealed class Parser(string source, int start, SubqueryParser? parseSubquery = null, bool isFragment = false, bool allowForeignParameterMarkers = false)
     {
         private const int MaxDepth = 200;
 
@@ -1267,6 +1270,14 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Keyword when t.Text.Equals("Null", StringComparison.OrdinalIgnoreCase):
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Null, Value = ScalarLiterals.Null, Text = t.Text, Offset = t.Start };
                 case TokenKind.Name:
+                    if (t.IsParameterMarker)
+                    {
+                        if (IsSymbol("("))
+                        {
+                            throw new NotModelledSyntax("NotModelled.ParameterMarker", $"'{t.Text}(...)' in an expression (not recorded)");
+                        }
+                        return new SyntaxNode { Kind = SyntaxKind.Name, Text = t.Text, IsParameterMarker = true, Offset = t.Start };
+                    }
                     if (isFragment && prevEnd > _start && !t.Bracketed && t.Text.Equals("AS", StringComparison.OrdinalIgnoreCase))
                     {
                         // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 28, 63 (1& AS v, 1.5& AS v):
@@ -1421,6 +1432,29 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 // r-def-expr-sql/expr-nonjet-function-names calls 553, 560, 567, 574:
                 // @@ROWCOUNT / @@VERSION / @@ERROR / @@SPID -> 3075 "Syntax error (missing operator)".
                 throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
+            }
+            if (isFragment && c == '$')
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting call 56: SELECT $ID FROM Dm -> 3075 "Syntax error in query expression '$ID'."
+                throw new SyntaxError(ExpressionMessages.SyntaxError, fullClauseExcerpt: true);
+            }
+            if (allowForeignParameterMarkers && c == '?' && (_position + 1 >= source.Length || !IsNamePart(source[_position + 1])))
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 63, 70: SELECT ? / WHERE ID = ? -> unresolved parameter (3061).
+                _position++;
+                return new Token(TokenKind.Name, start, 1, "?", IsParameterMarker: true);
+            }
+            if (allowForeignParameterMarkers && c is '@' or ':' && _position + 1 < source.Length && IsNameStart(source[_position + 1])
+                && (start == 0 || !char.IsAsciiDigit(source[start - 1])))
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 77, 84: SELECT @ID / :ID / WHERE ID = @p / :p -> unresolved parameter (3061).
+                // Preserves NotModelled.ParameterMarker for @@IDENTITY, 1@p, bare @/:, and non-SQL Parse(...) routes.
+                _position += 2;
+                while (_position < source.Length && IsNamePart(source[_position]))
+                {
+                    _position++;
+                }
+                return new Token(TokenKind.Name, start, _position - start, source[start.._position], IsParameterMarker: true);
             }
             if (c is '?' or '@' or ':')
             {
