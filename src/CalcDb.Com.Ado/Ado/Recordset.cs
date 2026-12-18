@@ -62,7 +62,9 @@ internal readonly record struct AdoSelectContext(
     AdoSelectRoute Route,
     int CursorLocation,
     int CursorType,
-    int LockType);
+    int LockType,
+    bool IsAdCmdText = false,
+    bool NoRecords = false);
 
 /// <summary>
 /// SQL shape classification for ADO <c>Recordset.RecordCount</c> against retained ACE records
@@ -246,7 +248,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 out providerError,
                 out refusal,
                 prepared: commandPrepared,
-                effectiveSql: effectiveSql);
+                effectiveSql: effectiveSql,
+                isCommandExecute: context.Route == AdoSelectRoute.CommandExecuteSql
+                    && context.CursorLocation == 2
+                    && context.IsAdCmdText
+                    && !context.NoRecords);
             if (providerError is not null || refusal is not null)
             {
                 plan.Dispose();

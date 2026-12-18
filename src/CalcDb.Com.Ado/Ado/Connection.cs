@@ -3683,7 +3683,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
             route,
             loc,
             isClient ? 3 : 0,
-            1);
+            1,
+            IsAdCmdText: cmdType == AdoSqlText.AdCmdText,
+            NoRecords: noRecords);
 
         IAdoRowSource? rowSource = RecordsetObject.OpenRowSource(
             session,

@@ -479,7 +479,7 @@ internal sealed unsafe class CommandObject : AdoObject
                             // r-wire/ado-command-parameters #25-#35, #532: adUnsignedTinyInt (17) parameter holds VT_I2 and wraps modulo 256 to VT_UI1 on Execute (256 -> 0, -1 -> 255).
                             OwnedVariant wrappedByte = OwnedVariant.FromByte(unchecked((byte)(short)p.ValueVariant.Pointer->Int64));
                             (tempParamVariants ??= []).Add(wrappedByte);
-                            boundParams.Add(new AdoCommandParam(wrappedByte));
+                            boundParams.Add(new AdoCommandParam(wrappedByte, p.Type));
                             continue;
                         }
                         if (p.Type == 4 && p.ValueVariant.Type == VarType.R4)
@@ -523,7 +523,7 @@ internal sealed unsafe class CommandObject : AdoObject
                             }
                             OwnedVariant normVar = OwnedVariant.FromDate(normalizedDate);
                             (tempParamVariants ??= []).Add(normVar);
-                            boundParams.Add(new AdoCommandParam(normVar));
+                            boundParams.Add(new AdoCommandParam(normVar, p.Type));
                             continue;
                         }
                         if (p.Type is 204 or 205 && p.ValueVariant.Type == (VarType.Array | VarType.UI1) && p.ValueVariant.Pointer->Pointer != 0)
@@ -544,7 +544,7 @@ internal sealed unsafe class CommandObject : AdoObject
                                 // pads fixed BINARY(N) with N zero bytes (ActionExecutor pads null VT_ARRAY|VT_UI1 pointer).
                                 OwnedVariant emptyBin = OwnedVariant.TakeArray(0, VarType.UI1);
                                 (tempParamVariants ??= []).Add(emptyBin);
-                                boundParams.Add(new AdoCommandParam(emptyBin));
+                                boundParams.Add(new AdoCommandParam(emptyBin, p.Type));
                                 continue;
                             }
                         }
@@ -576,7 +576,7 @@ internal sealed unsafe class CommandObject : AdoObject
                                     "Command.Execute with Parameter.AppendChunk on a non-action or non-? SQL command is not recorded"));
                             }
                         }
-                        boundParams.Add(new AdoCommandParam(p.ValueVariant));
+                        boundParams.Add(new AdoCommandParam(p.ValueVariant, p.Type));
                     }
                 }
                 else if (_lastScalarParam is not null)
@@ -1584,7 +1584,7 @@ internal sealed unsafe class ParameterObject : AdoObject
 }
 
 /// <summary>One positional parameter value bound by <see cref="CommandObject.Execute"/>.</summary>
-internal readonly record struct AdoCommandParam(OwnedVariant Value);
+internal readonly record struct AdoCommandParam(OwnedVariant Value, int? DeclaredAdoType = null);
 
 /// <summary>Shared positional parameter binder for <see cref="CommandObject.Execute"/> SELECT and action paths.</summary>
 internal static unsafe class AdoCommandParameters
@@ -1602,7 +1602,8 @@ internal static unsafe class AdoCommandParameters
         out MappedProviderError? providerError,
         out Failure? refusal,
         bool prepared = false,
-        string? effectiveSql = null)
+        string? effectiveSql = null,
+        bool isCommandExecute = false)
     {
         providerError = null;
         refusal = null;
@@ -1630,7 +1631,43 @@ internal static unsafe class AdoCommandParameters
         for (int i = 0; i < expected.Count; i++)
         {
             CalcDb.Sql.QueryParameter qp = expected[i];
+            string rawParamName = qp.Name is ['[', .., ']'] ? qp.Name[1..^1] : qp.Name;
             NativeVariant incoming = *supplied[i].Value.Pointer;
+            int? declaredAdoType = supplied[i].DeclaredAdoType;
+            if (declaredAdoType == 20 || (VarType)incoming.Vt == VarType.I8)
+            {
+                // evidence/r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb (5400569f97.a2 calls #80-#168):
+                // ad-hoc server-cursor adCmdText Command.Execute (Prepared=False, row-returning, single parameter)
+                // with adBigInt(20) on plain single-table SELECT WHERE <BigIntCol> = ? binds every non-Null VT_I8
+                // value as VT_I8 0 (while Parameter.Value preserves the true VT_I8), and binds VT_NULL as NULL (0 rows).
+                // Unrecorded shapes/routes (declared PARAMETERS, scalar VT_I8, multi-param, non-equality, UNION/GROUP BY/HAVING,
+                // action SQL, Prepared=True, adUseClient, adExecuteNoRecords, adCmdUnknown, Recordset.Open, MDB) refuse by name.
+                byte bigIntColType = 0;
+                bool isRecordedBigInt = !qp.Declared
+                    && !isSavedQuery
+                    && !prepared
+                    && isCommandExecute
+                    && declaredAdoType == 20
+                    && expected.Count == 1
+                    && supplied.Count == 1
+                    && string.Equals(rawParamName, "__ado_p1", StringComparison.Ordinal)
+                    && effectiveSql is not null
+                    && TryFindSimpleEqualityTargetColumn(session, effectiveSql, qp.Name, requirePlainSelect: true, out bigIntColType)
+                    && bigIntColType == CalcDb.Format.NativeTypes.BigInt
+                    && (VarType)incoming.Vt is VarType.I8 or VarType.Null;
+                if (!isRecordedBigInt)
+                {
+                    Release(bound);
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoBigIntParameter",
+                        "Executing an adBigInt (20) or VT_I8 ADO parameter outside ad-hoc server-cursor adCmdText Command.Execute single-parameter SELECT WHERE <BigIntCol> = ? with VT_I8 or VT_NULL is not recorded (evidence/r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb)");
+                    return null;
+                }
+                bound[i] = (VarType)incoming.Vt == VarType.Null
+                    ? new NativeVariant { Vt = (ushort)VarType.Null }
+                    : new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 };
+                continue;
+            }
             if (qp.Declared)
             {
                 exprCtx ??= session.CreateExpressionContext(CalcDb.Values.Scalar.ExpressionUse.Query);
@@ -1668,10 +1705,56 @@ internal static unsafe class AdoCommandParameters
             }
             else
             {
-                if (!isSavedQuery && (VarType)incoming.Vt == VarType.Bstr && effectiveSql is not null
-                    && TryCoerceBstrForLongColumnComparison(session, effectiveSql, qp.Name, in incoming, out NativeVariant coercedLong))
+                if ((VarType)incoming.Vt == VarType.Null && effectiveSql is not null)
                 {
-                    bound[i] = coercedLong;
+                    byte dt2ColType = 0;
+                    bool isPlainDt2Equality = !isSavedQuery
+                        && TryFindSimpleEqualityTargetColumn(session, effectiveSql, qp.Name, requirePlainSelect: true, out dt2ColType)
+                        && dt2ColType == CalcDb.Format.NativeTypes.ExtendedDateTime;
+                    if (isPlainDt2Equality)
+                    {
+                        // evidence/r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb (c6166978f0.a2 calls #156/#159, #236/#239, #296/#299):
+                        // ad-hoc server-cursor adCmdText Command.Execute (Prepared=False, row-returning, single parameter)
+                        // with VT_NULL on adVarWChar(202), adDBTimeStamp(135), or adDate(7) against plain WHERE <DateTime2Col> = ?
+                        // fails 0x80040E07 / 3464 "Data type mismatch in criteria expression.".
+                        if (isCommandExecute
+                            && !prepared
+                            && expected.Count == 1
+                            && supplied.Count == 1
+                            && string.Equals(rawParamName, "__ado_p1", StringComparison.Ordinal)
+                            && declaredAdoType is 202 or 135 or 7)
+                        {
+                            Release(bound);
+                            providerError = AdoSqlErrors.DataTypeMismatchOnCommand();
+                            return null;
+                        }
+                        Release(bound);
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoDateTime2NullParameter",
+                            $"Binding VT_NULL (ADO type {declaredAdoType?.ToString() ?? "unspecified"}) against a DATETIME2 equality predicate on this route/options shape is not recorded (evidence/r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb)");
+                        return null;
+                    }
+                    if (QueryWhereTouchesExtendedDateTime(session, effectiveSql, qp.Name))
+                    {
+                        Release(bound);
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoDateTime2NullParameter",
+                            "Binding VT_NULL against a DATETIME2 WHERE predicate outside single-parameter ad-hoc adCmdText SELECT WHERE <DateTime2Col> = ? is not recorded (evidence/r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb)");
+                        return null;
+                    }
+                }
+
+                byte longColType = 0;
+                if (!isSavedQuery
+                    && effectiveSql is not null
+                    && (VarType)incoming.Vt == VarType.Bstr
+                    && TryFindSimpleEqualityTargetColumn(session, effectiveSql, qp.Name, requirePlainSelect: false, out longColType)
+                    && longColType == CalcDb.Format.NativeTypes.Long
+                    && TryParseIntegerBstr(in incoming, out int parsedLong))
+                {
+                    // r-ado-1b/cmd-execute-args #26, r-ado-1b/param-mutate-after-append #45:
+                    // an ad-hoc SELECT ... FROM <table> WHERE <LongCol> = ? binds an integer VT_BSTR as VT_I4.
+                    bound[i] = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)parsedLong };
                 }
                 else
                 {
@@ -1691,23 +1774,30 @@ internal static unsafe class AdoCommandParameters
     }
 
     /// <summary>
-    /// r-ado-1b/cmd-execute-args #26, r-ado-1b/param-mutate-after-append #45:
-    /// an ad-hoc <c>SELECT ... FROM &lt;table&gt; WHERE &lt;LongCol&gt; = ?</c> binds a numeric <c>VT_BSTR</c>
-    /// (such as <c>"20"</c>) as <c>VT_I4</c> against the target Long column.
+    /// Resolve the native column type when <paramref name="effectiveSql"/> is a single-table <c>SELECT</c> whose
+    /// <c>WHERE</c> clause is a simple equality comparison between one local column and <paramref name="paramName"/>.
+    /// Shared by Long BSTR coercion (<c>r-ado-1b/cmd-execute-args</c> #26), <c>DATETIME2</c> <c>VT_NULL</c> 3464
+    /// rejection (<c>r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb</c> #156/#236/#296), and <c>adBigInt</c> binding
+    /// (<c>r-q47-bigint-expr-edges/bi-params-ado-cmd-accdb</c> #80-#168).
     /// </summary>
-    private static bool TryCoerceBstrForLongColumnComparison(
+    private static bool TryFindSimpleEqualityTargetColumn(
         AdoOpenSession session,
         string effectiveSql,
         string paramName,
-        in NativeVariant incoming,
-        out NativeVariant coerced)
+        bool requirePlainSelect,
+        out byte columnTypeCode)
     {
-        coerced = default;
+        columnTypeCode = 0;
         string paramKey = paramName is ['[', .., ']'] ? paramName[1..^1] : paramName;
         using CalcDb.Sql.SelectSyntax? syntax = CalcDb.Sql.SqlParser.Parse(effectiveSql, out _);
         if (syntax is not { From.Count: 1, Where: { } where }
             || syntax.From[0] is not CalcDb.Sql.NamedSource ts
             || where.Syntax.Root is not { Kind: CalcDb.Expressions.SyntaxKind.Binary, Operation: CalcDb.Values.Scalar.ScalarOperation.Equal, Left: { Kind: CalcDb.Expressions.SyntaxKind.Name } left, Right: { Kind: CalcDb.Expressions.SyntaxKind.Name } right })
+        {
+            return false;
+        }
+        if (requirePlainSelect
+            && (syntax.IsUnion || syntax.IsCrosstab || syntax.GroupBy.Count > 0 || syntax.Having is not null))
         {
             return false;
         }
@@ -1724,28 +1814,15 @@ internal static unsafe class AdoCommandParameters
         {
             return false;
         }
-        bool isLongCol = false;
         foreach (CalcDb.Format.ColumnDescriptor col in table.Columns)
         {
             if (string.Equals(col.Name, colName, StringComparison.OrdinalIgnoreCase))
             {
-                isLongCol = col.TypeCode == CalcDb.Format.NativeTypes.Long;
-                break;
+                columnTypeCode = col.TypeCode;
+                return true;
             }
         }
-        if (!isLongCol)
-        {
-            return false;
-        }
-        // Restrict to integer strings (r-ado-1b/cmd-execute-args #26, param-mutate-after-append #45 test "20");
-        // do not silently banker-round fractional/boolean/currency strings via VariantChangeTypeEx.
-        ReadOnlySpan<char> rawChars = Bstrs.Chars(incoming.Pointer);
-        if (rawChars.IsEmpty || !int.TryParse(rawChars, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedInt))
-        {
-            return false;
-        }
-        coerced = new NativeVariant { Vt = (ushort)VarType.I4, Int64 = (uint)parsedInt };
-        return true;
+        return false;
     }
 
     public static void Release(NativeVariant?[]? values)
@@ -1776,5 +1853,142 @@ internal static unsafe class AdoCommandParameters
         }
         copy = localCopy;
         return true;
+    }
+
+    private static bool TryParseIntegerBstr(in NativeVariant incoming, out int parsedInt)
+    {
+        // Restrict to integer strings (r-ado-1b/cmd-execute-args #26, param-mutate-after-append #45 test "20");
+        // do not silently banker-round fractional/boolean/currency strings via VariantChangeTypeEx.
+        ReadOnlySpan<char> rawChars = Bstrs.Chars(incoming.Pointer);
+        if (rawChars.IsEmpty)
+        {
+            parsedInt = 0;
+            return false;
+        }
+        return int.TryParse(rawChars, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out parsedInt);
+    }
+
+    private static bool QueryWhereTouchesExtendedDateTime(AdoOpenSession session, string effectiveSql, string paramName)
+    {
+        string paramKey = paramName is ['[', .., ']'] ? paramName[1..^1] : paramName;
+        using CalcDb.Sql.SelectSyntax? syntax = CalcDb.Sql.SqlParser.Parse(effectiveSql, out _);
+        if (syntax is null)
+        {
+            return false;
+        }
+        return SelectWhereTouchesExtendedDateTime(session, syntax, paramKey);
+    }
+
+    private static bool SelectWhereTouchesExtendedDateTime(AdoOpenSession session, CalcDb.Sql.SelectSyntax select, string paramKey)
+    {
+        HashSet<string>? dt2Cols = null;
+        foreach (CalcDb.Sql.SourceSyntax source in select.From)
+        {
+            CollectExtendedDateTimeColumns(session, source, ref dt2Cols, paramKey, out bool subqueryMatched);
+            if (subqueryMatched)
+            {
+                return true;
+            }
+        }
+        if (select.Where?.Syntax.Root is { } whereRoot)
+        {
+            bool sawParam = false;
+            bool sawDt2 = false;
+            if (ScanWhereForParamAndDt2(session, whereRoot, paramKey, dt2Cols, ref sawParam, ref sawDt2) || (sawParam && sawDt2))
+            {
+                return true;
+            }
+        }
+        foreach (CalcDb.Sql.UnionArm arm in select.Unions)
+        {
+            if (SelectWhereTouchesExtendedDateTime(session, arm.Select, paramKey))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void CollectExtendedDateTimeColumns(
+        AdoOpenSession session,
+        CalcDb.Sql.SourceSyntax source,
+        ref HashSet<string>? dt2Cols,
+        string paramKey,
+        out bool subqueryMatched)
+    {
+        subqueryMatched = false;
+        switch (source)
+        {
+            case CalcDb.Sql.NamedSource ns:
+                if (session.Sql.Table(ns.Name) is { } table)
+                {
+                    foreach (CalcDb.Format.ColumnDescriptor col in table.Columns)
+                    {
+                        if (col.TypeCode == CalcDb.Format.NativeTypes.ExtendedDateTime)
+                        {
+                            (dt2Cols ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(col.Name);
+                        }
+                    }
+                }
+                break;
+            case CalcDb.Sql.JoinSource js:
+                CollectExtendedDateTimeColumns(session, js.Left, ref dt2Cols, paramKey, out bool leftMatched);
+                if (leftMatched)
+                {
+                    subqueryMatched = true;
+                    return;
+                }
+                CollectExtendedDateTimeColumns(session, js.Right, ref dt2Cols, paramKey, out subqueryMatched);
+                break;
+            case CalcDb.Sql.SubquerySource sq:
+                subqueryMatched = SelectWhereTouchesExtendedDateTime(session, sq.Query, paramKey);
+                break;
+        }
+    }
+
+    private static bool ScanWhereForParamAndDt2(
+        AdoOpenSession session,
+        CalcDb.Expressions.SyntaxNode node,
+        string paramKey,
+        HashSet<string>? dt2Cols,
+        ref bool sawParam,
+        ref bool sawDt2)
+    {
+        if (node.Subquery is CalcDb.Sql.SelectSyntax sub && SelectWhereTouchesExtendedDateTime(session, sub, paramKey))
+        {
+            return true;
+        }
+        if (node.Kind == CalcDb.Expressions.SyntaxKind.Name && node.Text is { Length: > 0 } text)
+        {
+            if (string.Equals(text, paramKey, StringComparison.OrdinalIgnoreCase))
+            {
+                sawParam = true;
+            }
+            if (dt2Cols is not null)
+            {
+                int dot = text.LastIndexOf('.');
+                string bare = dot >= 0 && dot + 1 < text.Length ? text[(dot + 1)..] : text;
+                if (dt2Cols.Contains(bare))
+                {
+                    sawDt2 = true;
+                }
+            }
+        }
+        if (node.Left is { } left && ScanWhereForParamAndDt2(session, left, paramKey, dt2Cols, ref sawParam, ref sawDt2))
+        {
+            return true;
+        }
+        if (node.Right is { } right && ScanWhereForParamAndDt2(session, right, paramKey, dt2Cols, ref sawParam, ref sawDt2))
+        {
+            return true;
+        }
+        foreach (CalcDb.Expressions.SyntaxNode item in node.Items)
+        {
+            if (ScanWhereForParamAndDt2(session, item, paramKey, dt2Cols, ref sawParam, ref sawDt2))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }
