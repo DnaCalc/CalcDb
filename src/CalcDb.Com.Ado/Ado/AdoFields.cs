@@ -784,12 +784,22 @@ internal static unsafe class AdoFieldValues
                 // ACE OLE DB surfaces adBigInt (20) Field.Value as scale-0 VT_DECIMAL.
                 return FromInt64AsDecimal(v.Integer);
             case NativeKind.ExtendedDateTime:
-                if (isClientCursor
-                    && v.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
-                    && ExtendedDateTimeCodec.TryDecode(dt2Bytes, out ExtendedDateTimeValue dt2)
-                    && dt2.TryToOleDate(out double oaDate))
+                if (v.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes)
                 {
-                    return OwnedVariant.FromDate(oaDate);
+                    if (ExtendedDateTimeCodec.TryDecode(dt2Bytes, out ExtendedDateTimeValue dt2))
+                    {
+                        if (isClientCursor && dt2.TryToOleDate(out double oaDate))
+                        {
+                            return OwnedVariant.FromDate(oaDate);
+                        }
+                    }
+                    else if (!isClientCursor)
+                    {
+                        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7].1[1].1:
+                        // non-ASCII 42-byte DATETIME2 payloads written via ADO VT_DATE fail 0x80040E39 (ACE 3049).
+                        refusal = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+                        return null;
+                    }
                 }
                 // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[0].1[1].1, dt2-params-ado-cmd-accdb, dt2-select-aggregates-dao-ado-accdb:
                 // ACE OLE DB fails 0x80040E21 on IID_IRowset when reading any non-Null DATETIME2 value through ADO Field.Value

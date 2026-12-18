@@ -513,8 +513,12 @@ public sealed unsafe class AdoStreamAndPersistTests
                 // Invalid PersistFormat=99 fails 0x800A0BB9 even on existing path.
                 AssertAdoErr(Call(rs, "Save", oDat, 99), unchecked((int)0x800A0BB9), "ADODB.Recordset", 1240641, IidRecordset);
 
-                // Save to new XML path then Save() with omitted destination overwrites it in place.
+                // Save to new XML path (r-fix-wire-ado/persist-save-two-parameter: exact 1430 B SHA-256)
+                // then Save() with omitted destination overwrites it in place.
                 Assert.Null(Call(rs, "Save", newXml, 1).Failure);
+                byte[] newXmlBytes = File.ReadAllBytes(newXml);
+                Assert.Equal(1430, newXmlBytes.Length);
+                Assert.Equal("aaaab82b18dcd4e5009e741a15379e22728e51d6b1e2c9c95d08ef0377b975d4", Convert.ToHexStringLower(SHA256.HashData(newXmlBytes)));
                 Assert.Null(Call(rs, "Save").Failure);
 
                 Assert.Null(Call(rs, "Close").Failure);

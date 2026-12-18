@@ -125,6 +125,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
     private long _lastFetchRecordCount = -1;
     private int _cursorIndex;
     private int _knownCount;
+    private HashSet<int>? _corruptDateTime2Columns;
 
     private SelectRowSource(
         AdoOpenSession session,
@@ -725,11 +726,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
-        if (desc.AdoType == 135 && (VarType)sqlVal.Vt is not (VarType.Null or VarType.Empty))
+        if (TryFailServerDateTime2Read(ordinal, desc, in sqlVal, isClientCursor, out failure))
         {
-            // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[0].1[1].1, dt2-params-ado-cmd-accdb, dt2-select-aggregates-dao-ado-accdb #98:
-            // ACE OLE DB fails 0x80040E21 on IID_IRowset when reading any non-Null DATETIME2 value (base column or MIN/MAX aggregate).
-            failure = AdoSqlErrors.DateTime2ReadFailure().ComFailure;
             return null;
         }
 
@@ -821,9 +819,8 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             failure = mapped?.ComFailure ?? unmodelled;
             return default;
         }
-        if (desc.AdoType == 135 && (VarType)sqlVal.Vt is not (VarType.Null or VarType.Empty))
+        if (TryFailServerDateTime2Read(ordinal, desc, in sqlVal, isClientCursor, out failure))
         {
-            failure = AdoSqlErrors.DateTime2ReadFailure().ComFailure;
             return default;
         }
         if (!desc.IsBaseTableColumn && !desc.IsComplexChildValue && (VarType)sqlVal.Vt == (VarType.Array | VarType.UI1))
@@ -834,6 +831,52 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return default;
         }
         return AdoFieldValues.CallResultFromSqlVariant(sqlVal, desc, isClientCursor, out failure);
+    }
+
+    private bool TryFailServerDateTime2Read(
+        int ordinal,
+        AdoFieldDescriptor desc,
+        in NativeVariant sqlVal,
+        bool isClientCursor,
+        out Failure? failure)
+    {
+        failure = null;
+        if (desc.AdoType != 135)
+        {
+            return false;
+        }
+        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7].1[1].1: once a server rowset reads a non-ASCII
+        // 42-byte DATETIME2 cell (written via ADO VT_DATE), that column fails 0x80040E39 (ACE 3049) on that row and
+        // stays poisoned across subsequent rows (including NULL rows).
+        if (!isClientCursor && _corruptDateTime2Columns is { } poisoned && poisoned.Contains(ordinal))
+        {
+            failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+            return true;
+        }
+        if ((VarType)sqlVal.Vt is VarType.Null or VarType.Empty)
+        {
+            return false;
+        }
+        if (!isClientCursor
+            && (VarType)sqlVal.Vt == (VarType.Array | VarType.UI1)
+            && sqlVal.Pointer != 0)
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(sqlVal.Pointer);
+            if (shape.Length == 1 && shape[0].Count == ExtendedDateTimeCodec.PayloadBytes)
+            {
+                ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
+                if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
+                {
+                    (_corruptDateTime2Columns ??= []).Add(ordinal);
+                    failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+                    return true;
+                }
+            }
+        }
+        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[0].1[1].1, dt2-params-ado-cmd-accdb, dt2-select-aggregates-dao-ado-accdb #98:
+        // ACE OLE DB fails 0x80040E21 on IID_IRowset when reading any non-Null DATETIME2 value (base column or MIN/MAX aggregate).
+        failure = AdoSqlErrors.DateTime2ReadFailure().ComFailure;
+        return true;
     }
 
     internal static OwnedVariant? ReadComplexFieldValue(
@@ -8040,7 +8083,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         else
         {
-            string xmlText = AdoXmlPersistCodec.Encode(snapshot, out Failure? xmlRefusal);
+            string xmlText = AdoXmlPersistCodec.Encode(snapshot, out Failure? xmlRefusal, isUnicodeStream: false);
             if (xmlRefusal is not null)
             {
                 return CallResult.Fail(xmlRefusal);

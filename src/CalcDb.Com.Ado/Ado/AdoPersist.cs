@@ -1242,9 +1242,20 @@ internal static unsafe class AdoXmlPersistCodec
     private const string NsRowset = "urn:schemas-microsoft-com:rowset";
     private const string NsRow = "#RowsetSchema";
 
-    public static string Encode(PersistedRecordsetData data, out Failure? refusal)
+    private const int XmlAttributeWrapBytes = 128;
+
+    /// <summary>
+    /// Encode a persisted Recordset as MS-Persist XML. MS-Persist wraps <c>&lt;s:AttributeType&gt;</c> and
+    /// <c>&lt;s:datatype&gt;</c> attributes with <c>\r\n\t\t\t </c> based on the encoded byte width of the line:
+    /// 2 bytes/char for UTF-16LE <c>ADODB.Stream</c> output (<c>evidence/r-ado-1b/persist-stream-roundtrip</c>, 2922B)
+    /// vs 1 byte/char for single-byte file output (<c>evidence/r-fix-wire-ado/persist-save-two-parameter</c> 1430B,
+    /// <c>evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb</c> 2400B <c>q68-xml.xml</c>, and
+    /// <c>evidence/r-q79-ready-gate/ado-open-persisted-no-adcmdfile</c> 2001B <c>out.xml</c>).
+    /// </summary>
+    public static string Encode(PersistedRecordsetData data, out Failure? refusal, bool isUnicodeStream = true)
     {
         refusal = null;
+        int bytesPerChar = isUnicodeStream ? 2 : 1;
         var sb = new StringBuilder(1536);
         sb.Append("<xml xmlns:s='").Append(NsSchema).Append("'\r\n");
         sb.Append("\txmlns:dt='").Append(NsDataType).Append("'\r\n");
@@ -1277,16 +1288,16 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 return "";
             }
+            int lineStart = sb.Length;
             sb.Append("\t\t<s:AttributeType name='").Append(escapedColName)
               .Append("' rs:number='").Append(i + 1).Append('\'');
+            int lineBytes = (sb.Length - lineStart) * bytesPerChar;
             if (nullable)
             {
-                sb.Append(" rs:nullable='true'\r\n\t\t\t rs:maydefer='true' rs:writeunknown='true'");
+                AppendWrappedAttribute(sb, ref lineBytes, "rs:nullable='true'", bytesPerChar);
             }
-            else
-            {
-                sb.Append(" rs:maydefer='true'\r\n\t\t\t rs:writeunknown='true'");
-            }
+            AppendWrappedAttribute(sb, ref lineBytes, "rs:maydefer='true'", bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, "rs:writeunknown='true'", bytesPerChar);
             if (data.IsUpdatable)
             {
                 if (!string.IsNullOrEmpty(col.BaseTableName))
@@ -1295,7 +1306,7 @@ internal static unsafe class AdoXmlPersistCodec
                     {
                         return "";
                     }
-                    sb.Append(" rs:basetable='").Append(escapedBaseTable).Append('\'');
+                    AppendWrappedAttribute(sb, ref lineBytes, $"rs:basetable='{escapedBaseTable}'", bytesPerChar);
                 }
                 if (!string.IsNullOrEmpty(col.BaseColumnName))
                 {
@@ -1303,16 +1314,16 @@ internal static unsafe class AdoXmlPersistCodec
                     {
                         return "";
                     }
-                    sb.Append(" rs:basecolumn='").Append(escapedBaseCol).Append('\'');
+                    AppendWrappedAttribute(sb, ref lineBytes, $"rs:basecolumn='{escapedBaseCol}'", bytesPerChar);
                 }
                 if (col.IsKeyColumn)
                 {
-                    sb.Append(" rs:keycolumn='true'");
+                    AppendWrappedAttribute(sb, ref lineBytes, "rs:keycolumn='true'", bytesPerChar);
                 }
             }
             sb.Append(">\r\n");
 
-            if (!TryAppendDataTypeElement(sb, col, out refusal))
+            if (!TryAppendDataTypeElement(sb, col, bytesPerChar, out refusal))
             {
                 return "";
             }
@@ -1547,59 +1558,105 @@ internal static unsafe class AdoXmlPersistCodec
         return false;
     }
 
-    private static bool TryAppendDataTypeElement(StringBuilder sb, PersistedColumn col, out Failure? refusal)
+    private static void AppendWrappedAttribute(StringBuilder sb, ref int lineBytes, string attribute, int bytesPerChar)
+    {
+        int addedBytes = (1 + attribute.Length) * bytesPerChar;
+        if (lineBytes + addedBytes > XmlAttributeWrapBytes)
+        {
+            sb.Append("\r\n\t\t\t ").Append(attribute);
+            lineBytes = (4 + attribute.Length) * bytesPerChar;
+        }
+        else
+        {
+            sb.Append(' ').Append(attribute);
+            lineBytes += addedBytes;
+        }
+    }
+
+    private static bool TryAppendDataTypeElement(StringBuilder sb, PersistedColumn col, int bytesPerChar, out Failure? refusal)
     {
         refusal = null;
+        string prefix;
+        string? extraAttr = null;
+        string? secondAttr = null;
+        bool fixedLength = true;
         switch (col.AdoType)
         {
             case 3: // adInteger
-                sb.Append("\t\t\t<s:datatype dt:type='int' dt:maxLength='4' rs:precision='10'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='int' dt:maxLength='4'";
+                extraAttr = "rs:precision='10'";
+                break;
             case 2: // adSmallInt
-                sb.Append("\t\t\t<s:datatype dt:type='i2' dt:maxLength='2' rs:precision='5'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='i2' dt:maxLength='2'";
+                extraAttr = "rs:precision='5'";
+                break;
             case 17: // adUnsignedTinyInt
-                sb.Append("\t\t\t<s:datatype dt:type='ui1' dt:maxLength='1' rs:precision='3'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='ui1' dt:maxLength='1'";
+                extraAttr = "rs:precision='3'";
+                break;
             case 4: // adSingle
-                sb.Append("\t\t\t<s:datatype dt:type='r4' dt:maxLength='4' rs:precision='7'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='r4' dt:maxLength='4'";
+                extraAttr = "rs:precision='7'";
+                break;
             case 5: // adDouble
-                sb.Append("\t\t\t<s:datatype dt:type='float' dt:maxLength='8' rs:precision='15'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='float' dt:maxLength='8'";
+                extraAttr = "rs:precision='15'";
+                break;
             case 6: // adCurrency
-                sb.Append("\t\t\t<s:datatype dt:type='number' rs:dbtype='currency' dt:maxLength='8' rs:precision='19'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='number' rs:dbtype='currency' dt:maxLength='8'";
+                extraAttr = "rs:precision='19'";
+                break;
             case 7: // adDate
-                sb.Append("\t\t\t<s:datatype dt:type='dateTime' rs:dbtype='variantdate' dt:maxLength='16'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='dateTime' rs:dbtype='variantdate' dt:maxLength='16'";
+                break;
             case 11: // adBoolean
-                sb.Append("\t\t\t<s:datatype dt:type='boolean' dt:maxLength='2'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='boolean' dt:maxLength='2'";
+                break;
             case 72: // adGUID
-                sb.Append("\t\t\t<s:datatype dt:type='uuid' dt:maxLength='16'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='uuid' dt:maxLength='16'";
+                break;
             case 131: // adNumeric
-                sb.Append("\t\t\t<s:datatype dt:type='number' rs:dbtype='numeric' dt:maxLength='19' rs:scale='")
-                  .Append(col.NumericScale).Append("' rs:precision='").Append(col.Precision)
-                  .Append("'\r\n\t\t\t rs:fixedlength='true'/>\r\n");
-                return true;
+                prefix = "\t\t\t<s:datatype dt:type='number' rs:dbtype='numeric' dt:maxLength='19'";
+                extraAttr = $"rs:scale='{col.NumericScale}'";
+                secondAttr = $"rs:precision='{col.Precision}'";
+                break;
             case 202: // adVarWChar
                 sb.Append("\t\t\t<s:datatype dt:type='string' dt:maxLength='").Append(col.DefinedSize).Append("'/>\r\n");
                 return true;
             case 203: // adLongVarWChar
-                sb.Append("\t\t\t<s:datatype dt:type='string' dt:maxLength='").Append(col.DefinedSize).Append("' rs:long='true'/>\r\n");
-                return true;
+                prefix = $"\t\t\t<s:datatype dt:type='string' dt:maxLength='{col.DefinedSize}'";
+                extraAttr = "rs:long='true'";
+                fixedLength = false;
+                break;
             case 204: // adVarBinary
                 sb.Append("\t\t\t<s:datatype dt:type='bin.hex' dt:maxLength='").Append(col.DefinedSize).Append("'/>\r\n");
                 return true;
             case 205: // adLongVarBinary
-                sb.Append("\t\t\t<s:datatype dt:type='bin.hex' dt:maxLength='").Append(col.DefinedSize).Append("' rs:long='true'/>\r\n");
-                return true;
+                prefix = $"\t\t\t<s:datatype dt:type='bin.hex' dt:maxLength='{col.DefinedSize}'";
+                extraAttr = "rs:long='true'";
+                fixedLength = false;
+                break;
             default:
                 refusal = Failure.NotModelled("NotModelled.AdoPersistXmlType", $"XML persistence for ADO field type {col.AdoType} ('{col.Name}') is not recorded");
                 return false;
         }
+
+        int lineBytes = prefix.Length * bytesPerChar;
+        sb.Append(prefix);
+        if (extraAttr is not null)
+        {
+            AppendWrappedAttribute(sb, ref lineBytes, extraAttr, bytesPerChar);
+        }
+        if (secondAttr is not null)
+        {
+            AppendWrappedAttribute(sb, ref lineBytes, secondAttr, bytesPerChar);
+        }
+        if (fixedLength)
+        {
+            AppendWrappedAttribute(sb, ref lineBytes, "rs:fixedlength='true'", bytesPerChar);
+        }
+        sb.Append("/>\r\n");
+        return true;
     }
 
     private static bool TryAppendRowElement(StringBuilder sb, PersistedColumn[] columns, OwnedVariant[] values, out Failure? refusal)

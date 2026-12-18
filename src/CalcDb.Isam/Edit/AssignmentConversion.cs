@@ -1,6 +1,7 @@
 using CalcDb.Format;
 using CalcDb.Foundation;
 using CalcDb.Values;
+using System.Buffers.Binary;
 
 namespace CalcDb.Isam.Edit;
 
@@ -36,7 +37,8 @@ public static unsafe class AssignmentConversion
         bool allowEmptyBstrBinaryNull = false,
         bool allowDaoConversions = false,
         bool allowEmptyLongBinary = false,
-        bool allowSqlUpdateDraftDecimal38 = false)
+        bool allowSqlUpdateDraftDecimal38 = false,
+        bool adoOleDbDateTime2Timestamp = false)
     {
         VarType vt = incoming.Type;
         if (vt == VarType.Null)
@@ -140,7 +142,7 @@ public static unsafe class AssignmentConversion
             case NativeTypes.DateTime:
                 return Scalar(incoming, VarType.Date, lcid, allowDaoConversions);
             case NativeTypes.ExtendedDateTime:
-                return ExtendedDateTime(incoming, dt2Mode);
+                return ExtendedDateTime(incoming, dt2Mode, adoOleDbDateTime2Timestamp);
             default:
                 return Open(MutationOpen.ColumnType);
         }
@@ -609,8 +611,28 @@ public static unsafe class AssignmentConversion
         return new ConversionResult(new NativeValue(NativeKind.Guid) { Bytes = parsed.ToByteArray() });
     }
 
-    private static ConversionResult ExtendedDateTime(in NativeVariant incoming, ExtendedDateTimeWriteMode mode)
+    private static ConversionResult ExtendedDateTime(in NativeVariant incoming, ExtendedDateTimeWriteMode mode, bool adoOleDbDateTime2Timestamp = false)
     {
+        // evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb (312634245f.a2 steps 58/98, p46 row ID=3, p47 row ID=13):
+        // ACE OLE DB writes VT_DATE puts on DATETIME2 (adDBTimeStamp=135) as a raw 16-byte DBTIMESTAMP struct
+        // (year, month, day, hour, minute, second as LE uint16 + uint32 fraction=0) followed by 26 zero pad bytes (42 bytes).
+        if (adoOleDbDateTime2Timestamp && incoming.Type == VarType.Date)
+        {
+            if (!ExtendedDateTimeCodec.TryFromOleDate(incoming.Double, out ExtendedDateTimeValue dt2))
+            {
+                return new ConversionResult(default, new MutationError(MutationError.ExtendedDateTimeInvalid, MutationErrorSource.Field));
+            }
+            dt2.ToComponents(out int year, out int month, out int day, out int hour, out int minute, out int second, out _);
+            byte[] raw = new byte[ExtendedDateTimeCodec.PayloadBytes];
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(0, 2), (ushort)year);
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(2, 2), (ushort)month);
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(4, 2), (ushort)day);
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(6, 2), (ushort)hour);
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(8, 2), (ushort)minute);
+            BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(10, 2), (ushort)second);
+            return new ConversionResult(new NativeValue(NativeKind.ExtendedDateTime) { Bytes = raw });
+        }
+
         // evidence/r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb, dt2-update-invalid-accdb,
         // evidence/r-q-fmt-sort/dt2-ticks-accdb: accepts ISO/date/time text and OLE VT_DATE; refuses invalid text,
         // year 0, year >= 10000, empty string, and plain numbers with ExtendedDateTimeInvalid (0x800A000D).

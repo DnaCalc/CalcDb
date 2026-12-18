@@ -193,6 +193,9 @@ internal abstract class AdoObject : DispatchObject
     /// <summary>0x80040E38 (Cursor Engine optimistic concurrency conflict on UpdateBatch; r-q48-ado-batch-edits/conflict-*, r-ado-1b/batch-conflict-*).</summary>
     public const int HResultConcurrencyConflict = unchecked((int)0x80040E38);
 
+    /// <summary>0x80040E39 (ACE 3049 corrupt DATETIME2 read on ADO server cursor; r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #210[2..7]).</summary>
+    public const int HResultCorruptDateTime2 = unchecked((int)0x80040E39);
+
     /// <summary>DB_SEC_E_AUTH_FAILED / 0x80040E4D.</summary>
     public const int HResultAuthFailed = unchecked((int)0x80040E4D);
 

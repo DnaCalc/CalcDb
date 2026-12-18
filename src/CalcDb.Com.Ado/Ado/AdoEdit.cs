@@ -101,6 +101,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             {
                 ConflictSource = MutationErrorSource.Database,
                 LockEdits = lockPessimistic,
+                UseAdoOleDbDateTime2Timestamp = true,
             };
         }
     }
@@ -866,6 +867,23 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 $"Field.Value assignment of {incoming.Type} into column '{col.Name}' (type {col.TypeCode}) is not recorded");
             return false;
         }
+        if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Date)
+        {
+            // evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb records ADO VT_DATE puts on unindexed DATETIME2 columns only.
+            foreach (PhysicalIndex idx in _table.PhysicalIndexes)
+            {
+                foreach (IndexColumn ic in idx.Columns)
+                {
+                    if (ic.PhysicalNumber == col.PhysicalNumber)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoIndexedDateTime2Put",
+                            $"Field.Value assignment of Date into indexed DATETIME2 column '{col.Name}' is not recorded");
+                        return false;
+                    }
+                }
+            }
+        }
 
         bool startedImplicitEdit = false;
         if (_frame.Mode == EditMode.None)
@@ -1119,7 +1137,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             // accepted in-buffer and cancelled via CancelUpdate(); committing it via Update() is refused by name.
             (_pendingDateTime2BstrColumns ??= []).Add(ordinal);
         }
-        else if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Null)
+        else if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type is VarType.Null or VarType.Date)
         {
             _pendingDateTime2BstrColumns?.Remove(ordinal);
         }
@@ -1147,9 +1165,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         NativeTypes.Binary or NativeTypes.Ole => vt is (VarType.Array | VarType.UI1) or VarType.Bstr or VarType.Null,
         NativeTypes.Guid => vt is VarType.Bstr or VarType.Null,
         NativeTypes.Numeric => vt is VarType.Bstr or VarType.R8 or VarType.Currency,
-        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb: VT_NULL + Update, failing BSTR 0x80020005, and OLE-parseable
-        // BSTR + CancelUpdate are modelled; VT_DATE puts (which store ACE's corrupted bytes reading back 0x80040E39) stay refused.
-        NativeTypes.ExtendedDateTime => vt is VarType.Bstr or VarType.Null,
+        // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb (312634245f.a2): VT_NULL + Update, VT_DATE + Update
+        // (storing ACE OLE DB's 42-byte raw DBTIMESTAMP struct), failing BSTR 0x80020005, and OLE-parseable
+        // BSTR + CancelUpdate are modelled.
+        NativeTypes.ExtendedDateTime => vt is VarType.Bstr or VarType.Date or VarType.Null,
         _ => false,
     };
 

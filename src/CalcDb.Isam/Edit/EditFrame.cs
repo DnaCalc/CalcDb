@@ -295,6 +295,13 @@ public sealed class EditFrame : IDisposable
     public MutationErrorSource ConflictSource { get; init; } = MutationErrorSource.Recordset;
 
     /// <summary>
+    /// When true, <see cref="Assign"/> encodes <c>VT_DATE</c> puts into <see cref="NativeTypes.ExtendedDateTime"/> using
+    /// ACE OLE DB's 42-byte raw <c>DBTIMESTAMP</c> layout (16-byte struct + 26 zero bytes) instead of ASCII
+    /// (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c> 312634245f.a2 p46/p47).
+    /// </summary>
+    public bool UseAdoOleDbDateTime2Timestamp { get; init; }
+
+    /// <summary>
     /// True on SELECT dynasets where an open explicit transaction allows Edit/Update on a row already changed earlier
     /// inside that explicit transaction (r-q50/dao-edit-buf-nested-partial).
     /// </summary>
@@ -950,7 +957,16 @@ public sealed class EditFrame : IDisposable
                     $"an explicit AutoNumber value under non-1 increment ({c.Increment}) is not modelled (qualified.md R-CAT-1 CAT-X / R-FMT-2 Open)");
             }
         }
-        ConversionResult converted = AssignmentConversion.Convert(value, column, _table.Lcid, dt2Mode, allowEmptyBstrBinaryNull, allowDaoConversions, allowEmptyLongBinary, allowSqlUpdateDraftDecimal38: _workspace.InStatement);
+        ConversionResult converted = AssignmentConversion.Convert(
+            value,
+            column,
+            _table.Lcid,
+            dt2Mode,
+            allowEmptyBstrBinaryNull,
+            allowDaoConversions,
+            allowEmptyLongBinary,
+            allowSqlUpdateDraftDecimal38: _workspace.InStatement,
+            adoOleDbDateTime2Timestamp: UseAdoOleDbDateTime2Timestamp);
         if (converted.Error is { } error)
         {
             return new EditOutcome(error);
