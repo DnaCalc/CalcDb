@@ -399,6 +399,93 @@ public static class AttachmentBlobCodec
         }
     }
 
+    /// <summary>
+    /// Strictly decodes a <c>compressedFlag == 1</c> attachment <c>FileData</c> blob, requiring valid bounded ZLib
+    /// decompression, exact match with the 4-byte <c>uncompressedLength</c> header, and exact consumption of every
+    /// byte in the ZLib payload with zero trailing bytes (Gate 4 Finding #1; R-COMPLEX-1, II-15 §14).
+    /// </summary>
+    public static bool TryDecodeCompressedExact(ReadOnlySpan<byte> stored, out uint uncompressedLength, out byte[]? data)
+    {
+        uncompressedLength = 0;
+        data = null;
+        if (stored.Length < 8 + 6)
+        {
+            return false;
+        }
+        uint compressedFlag = BinaryPrimitives.ReadUInt32LittleEndian(stored[..4]);
+        if (compressedFlag != 1u)
+        {
+            return false;
+        }
+        uint expectedLength = BinaryPrimitives.ReadUInt32LittleEndian(stored[4..8]);
+        if (expectedLength > MaxDecompressedBytes)
+        {
+            return false;
+        }
+        int maxLen = (int)expectedLength;
+        int initialCapacity = Math.Min(maxLen, 64 * 1024);
+        try
+        {
+            // Feed ZLibStream 1 byte per Read so DeflateStream cannot pre-buffer trailing bytes past the 4-byte
+            // Adler-32 trailer; after Z_STREAM_END, every byte of stored[8..] must have been consumed.
+            using var input = new SingleByteReadStream(stored[8..].ToArray());
+            using var zlib = new ZLibStream(input, CompressionMode.Decompress);
+            using var output = new MemoryStream(initialCapacity);
+            byte[] buffer = new byte[Math.Clamp(initialCapacity, 1, 8192)];
+            int totalRead = 0;
+            while (true)
+            {
+                int remaining = maxLen - totalRead;
+                int toRead = Math.Min(buffer.Length, remaining + 1);
+                int read = zlib.Read(buffer, 0, toRead);
+                if (read == 0)
+                {
+                    break;
+                }
+                if (read > remaining)
+                {
+                    return false;
+                }
+                output.Write(buffer, 0, read);
+                totalRead += read;
+            }
+            if (totalRead != maxLen || input.Position != input.Length)
+            {
+                return false;
+            }
+            uncompressedLength = expectedLength;
+            data = output.ToArray();
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException)
+        {
+            return false;
+        }
+    }
+
+    private sealed class SingleByteReadStream(byte[] bytes) : Stream
+    {
+        private int _pos;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => bytes.Length;
+        public override long Position { get => _pos; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count <= 0 || _pos >= bytes.Length)
+            {
+                return 0;
+            }
+            buffer[offset] = bytes[_pos++];
+            return 1;
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     public static byte[] DecodeForDaoValue(ReadOnlySpan<byte> stored)
     {
         if (!TryDecodeForDaoValue(stored, out byte[]? data, out string? failure))

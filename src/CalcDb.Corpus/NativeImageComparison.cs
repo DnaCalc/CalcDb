@@ -1988,23 +1988,7 @@ public static partial class NativeImageComparison
         {
             return false;
         }
-        uint compressedFlag = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(0, 4));
-        if (compressedFlag != 1u)
-        {
-            return false;
-        }
-        uint declaredLength = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(4, 4));
-        if (!AttachmentBlobCodec.TryDecodeForDaoValue(raw, out byte[]? decoded, out _) || decoded is null)
-        {
-            return false;
-        }
-        if ((uint)decoded.Length != declaredLength)
-        {
-            return false;
-        }
-        uncompressedLength = declaredLength;
-        decompressed = decoded;
-        return true;
+        return AttachmentBlobCodec.TryDecodeCompressedExact(raw, out uncompressedLength, out decompressed);
     }
 
     private static void WriteBytes(MemoryStream stream, byte[]? bytes, Span<byte> buf)

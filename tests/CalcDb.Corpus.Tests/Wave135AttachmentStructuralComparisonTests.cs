@@ -141,6 +141,18 @@ public sealed class Wave135AttachmentStructuralComparisonTests
         NativeImageVerdict craftedVerdict = NativeImageComparison.Compare(baseline, dbCrafted, D);
         Assert.Equal(ComparisonStatus.Mismatched, craftedVerdict.Status);
         Assert.Contains(craftedVerdict.Findings, static f => f.View == StructuralView.LogicalRows);
+
+        // 6. Trailing garbage bytes after a valid ZLib stream (single NUL byte or arbitrary bytes) -> strictly fails
+        //    on both f_*_Docs and parent T (Gate 4 Finding #1).
+        foreach (byte[] trailing in new byte[][] { [0x00], [0xDE, 0xAD], [.. valid5E[8..]] })
+        {
+            byte[] withTrailing = [.. valid5E, .. trailing];
+            byte[] dbTrailing = BuildSingleAttachmentDatabase("note.txt", "txt", withTrailing);
+            NativeImageVerdict trailingVerdict = NativeImageComparison.Compare(baseline, dbTrailing, D);
+            Assert.Equal(ComparisonStatus.Mismatched, trailingVerdict.Status);
+            Assert.Contains(trailingVerdict.Findings, static f => f.View == StructuralView.LogicalRows && f.Path.Contains("_Docs", StringComparison.Ordinal));
+            Assert.Contains(trailingVerdict.Findings, static f => f.View == StructuralView.LogicalRows && f.Path == "table[T].rows");
+        }
     }
 
     [Fact]

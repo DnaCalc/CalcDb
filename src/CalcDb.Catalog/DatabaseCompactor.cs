@@ -1062,14 +1062,15 @@ public static class DatabaseCompactor
                 ushort newFixedOff = 0;
                 if (c.IsFixed && !c.IsMaskBoolean)
                 {
+                    int fixedWidth = NativeTypes.FixedWidth(c.TypeCode) ?? c.Length;
                     newFixedOff = fixedOff;
-                    if ((uint)fixedOff + (uint)c.Length > ushort.MaxValue)
+                    if (fixedWidth < 0 || (uint)fixedOff + (uint)fixedWidth > ushort.MaxValue)
                     {
                         return CompactResult.Fail(
                             CompactFailureKind.Malformed,
                             $"table '{source.Object.Name}' fixed column offset overflows UInt16 at column '{c.Name}'");
                     }
-                    fixedOff = (ushort)(fixedOff + c.Length);
+                    fixedOff = (ushort)(fixedOff + fixedWidth);
                 }
                 colSpecs[i] = new ColumnSpec(
                     c.Name,
