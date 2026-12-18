@@ -77,6 +77,9 @@ public sealed unsafe partial class BoundExpression
             case ExprFunction.Sqr:
             case ExprFunction.Exp:
             case ExprFunction.Log:
+            case ExprFunction.Sin:
+            case ExprFunction.Cos:
+            case ExprFunction.Tan:
             case ExprFunction.Atn:
                 return MathFunction(ref sp, ins, out result);
             case ExprFunction.CVDate:
@@ -1018,10 +1021,12 @@ public sealed unsafe partial class BoundExpression
     }
 
     /// <summary>
-    /// Sqr, Exp, Log, Atn (r-expr-1b/num-sqr-exp-log-trig, r-expr-1b/null-propagation-functions,
-    /// r-err-1b/fn-sqr-negative, r-q3-sql/constant-phase): returns VT_R8. Null fails 3464 for Sqr/Exp/Log (named for Atn).
-    /// Sqr(&lt; 0) fails 5; Exp overflow fails 6; Log(&lt;= 0) fails 5. Sin, Cos and Tan stay refused by name because ACE's
-    /// Cos(-1) and Tan(1) differ by 1 ULP from UCRT/MSVCRT/.NET libm and Sin's range limit between 3.14 and 1E22 is unbisected.
+    /// Sqr, Exp, Log, Sin, Cos, Tan, Atn (r-expr-1b/num-sqr-exp-log-trig, r-expr-1b/null-propagation-functions,
+    /// r-err-1b/fn-sqr-negative, r-q3-sql/constant-phase, r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb,
+    /// r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb): returns VT_R8. Null fails 3464 for Sqr/Exp/Log/Sin/Cos/Tan
+    /// (named for Atn). Sqr(&lt; 0) fails 5; Exp overflow fails 6; Log(&lt;= 0) fails 5. Sin, Cos, and Tan use the bit-exact
+    /// <see cref="TrigKernel"/> (MIT AMD win-libm SSE2 unfused kernel + Payne-Hanek reducer), refuse non-finite inputs by name,
+    /// and fail 5 (<c>Invalid procedure call</c>) for <c>|x| &gt;= 9.223372E18</c> (<c>0x43DFFFFFFDDAD230</c>).
     /// </summary>
     private bool MathFunction(ref int sp, Instruction ins, out ScalarOutcome result)
     {
@@ -1035,6 +1040,7 @@ public sealed unsafe partial class BoundExpression
             if (v.Vt == (ushort)VarType.Null)
             {
                 result = ins.Function is ExprFunction.Sqr or ExprFunction.Exp or ExprFunction.Log
+                    or ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan
                     ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.CDbl))
                     : ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.CDbl));
                 return true;
@@ -1072,6 +1078,29 @@ public sealed unsafe partial class BoundExpression
                         return true;
                     }
                     y = Math.Log(x);
+                    break;
+                case ExprFunction.Sin:
+                case ExprFunction.Cos:
+                case ExprFunction.Tan:
+                    if (!double.IsFinite(x))
+                    {
+                        LastFailure = ExpressionFailure.Open(
+                            ExpressionPhase.Evaluate,
+                            "NotModelled.TrigNonFiniteInput",
+                            $"{ins.Function} of non-finite Double is not recorded");
+                        return false;
+                    }
+                    if (Math.Abs(x) >= TrigKernel.RangeCutoff)
+                    {
+                        result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.CDbl));
+                        return true;
+                    }
+                    y = ins.Function switch
+                    {
+                        ExprFunction.Sin => TrigKernel.Sin(x),
+                        ExprFunction.Cos => TrigKernel.Cos(x),
+                        _ => TrigKernel.Tan(x),
+                    };
                     break;
                 case ExprFunction.Atn:
                     y = Math.Atan(x);
