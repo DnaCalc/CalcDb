@@ -618,7 +618,8 @@ internal sealed record BoundPivotInEntry(
     string? TextValue,
     bool BoolValue,
     double NumValue,
-    double DateOaValue);
+    double DateOaValue,
+    decimal? DecimalValue = null);
 
 internal sealed class BoundCrosstab(
     BoundExpression transform,
@@ -765,20 +766,24 @@ internal static class CrosstabHeading
         if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double num))
         {
             string heading = Sanitize(raw);
+            decimal? decVal = decimal.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal parsedDec)
+                ? parsedDec
+                : null;
             if (pivotDaoType == 1)
             {
-                return new BoundPivotInEntry(heading, PivotInMatchKind.Boolean, raw, num != 0, num, 0);
+                return new BoundPivotInEntry(heading, PivotInMatchKind.Boolean, raw, num != 0, num, 0, decVal);
             }
             if (pivotDaoType is 2 or 3 or 4)
             {
                 double coerced = Math.Round(num, MidpointRounding.ToEven);
-                return new BoundPivotInEntry(heading, PivotInMatchKind.Number, raw, coerced != 0, coerced, 0);
+                decimal? coercedDec = decVal is decimal dv ? Math.Round(dv, MidpointRounding.ToEven) : null;
+                return new BoundPivotInEntry(heading, PivotInMatchKind.Number, raw, coerced != 0, coerced, 0, coercedDec);
             }
             if (pivotDaoType is 5 or 6 or 7 or 19 or 20)
             {
-                return new BoundPivotInEntry(heading, PivotInMatchKind.Number, raw, num != 0, num, 0);
+                return new BoundPivotInEntry(heading, PivotInMatchKind.Number, raw, num != 0, num, 0, decVal);
             }
-            return new BoundPivotInEntry(heading, PivotInMatchKind.NumberOrText, raw, num != 0, num, 0);
+            return new BoundPivotInEntry(heading, PivotInMatchKind.NumberOrText, raw, num != 0, num, 0, decVal);
         }
         return new BoundPivotInEntry(Sanitize(raw), PivotInMatchKind.Text, raw, false, 0, 0);
     }
@@ -7435,7 +7440,7 @@ public sealed class BoundSelect : IDisposable
             return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"GUID field '{colName}' in a subquery") with { Site = node.Offset });
         }
         if (kind is SubqueryKind.In or SubqueryKind.NotIn or SubqueryKind.Any or SubqueryKind.All
-            && subPlan.Columns[0].FieldType == 26)
+            && (subPlan.Columns[0].FieldType == 26 || leftContract.Declared == (VarType.Array | VarType.UI1)))
         {
             string colName = subPlan.Columns[0].Name;
             subPlan.Dispose();
@@ -7443,7 +7448,7 @@ public sealed class BoundSelect : IDisposable
             {
                 ob.Expression.Dispose();
             }
-            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 field '{colName}' in a {kind} subquery") with { Site = node.Offset });
+            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 operand or column '{colName}' in a {kind} subquery") with { Site = node.Offset });
         }
         if (kind == SubqueryKind.Exists && outerBindings.Count > 0 && subPlan.Top is not null)
         {

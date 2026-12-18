@@ -1644,7 +1644,7 @@ public static unsafe class ActionExecutor
             }
 
             bool bigintExpr = assign.Value.Fields.Any(f => f.Column.TypeCode == NativeTypes.BigInt);
-            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowGuidLiteralText: assign.Value.ValueIsGuid, valueIsExtendedDateTime: assign.Value.ValueIsExtendedDateTime))
+            if (!ConvertForColumn(assign.Value.Value, assign.Column, plan.Context, errorSource, out evaluated[i], out SqlFailure? convFail, r8OverflowAs6: bigintExpr, allowExtendedDateTimeBytes: assign.Value.ValueIsExtendedDateTime, allowGuidLiteralText: assign.Value.ValueIsGuid, valueIsExtendedDateTime: assign.Value.ValueIsExtendedDateTime))
             {
                 if (convFail!.IsNotModelled || failOnError)
                 {
