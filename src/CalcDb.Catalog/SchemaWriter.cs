@@ -7275,6 +7275,12 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameQueryDef on '{request.Query}' (missing or system query) is not recorded"), default, _pageCount);
         }
+        if (SystemTable(_d.Catalog.QueryTableName, out _) is { } renameQueries
+            && ReadQueryRowsInIndexOrder(Source, renameQueries, entry.Id, out List<ExistingQueryRow> renameRows, out _)
+            && renameRows.Any(static r => r.Attribute == QueryAttributes.MvfHelperLink))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"RenameQueryDef on '{entry.Name}' with an internal MVF helper query (Attribute 0x0C) is not recorded"), default, _pageCount);
+        }
         if (!IsValidName(request.NewName) || request.NewName.Length > 64)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"RenameQueryDef to invalid or >64-char name '{request.NewName}' is not recorded"), default, _pageCount);
@@ -11014,6 +11020,12 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, queriesFailure), default, _pageCount);
         }
 
+        TryBuildMvfHelperQuery(request, out MvfHelperQueryPlan? mvfHelper, out SchemaRefusal? mvfRefusal);
+        if (mvfRefusal is not null)
+        {
+            return new SchemaOutcome(mvfRefusal, default, _pageCount);
+        }
+
         HashSet<int> usedIds = [.. _catalog.Entries.Select(e => e.Id)];
         int queryId = int.MinValue;
         while (usedIds.Contains(queryId))
@@ -11023,6 +11035,20 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, "no negative Int32 MSysObjects.Id remains available for a new query"), default, _pageCount);
             }
             queryId++;
+        }
+        int helperId = 0;
+        if (mvfHelper is not null)
+        {
+            usedIds.Add(queryId);
+            helperId = queryId == -1 ? int.MinValue : queryId + 1;
+            while (usedIds.Contains(helperId))
+            {
+                if (helperId == -1)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, "no negative Int32 MSysObjects.Id remains available for an MVF helper query"), default, _pageCount);
+                }
+                helperId++;
+            }
         }
 
         bool isAdoDdl = request.IsAdoDdl;
@@ -11065,6 +11091,8 @@ public sealed partial class SchemaWriter
                 p,
                 request,
                 queryId,
+                mvfHelper,
+                helperId,
                 aces,
                 queries,
                 flagsFixedOffset,
@@ -11120,12 +11148,13 @@ public sealed partial class SchemaWriter
 
         if (!isUnion)
         {
+            int totalQueryRows = (mvfHelper?.ParentRowsWithLink.Count ?? request.Rows.Count) + (mvfHelper?.HelperRows.Count ?? 0);
             int[] queryIndexIncrements = queries.PhysicalIndexes.Count > 0
-                ? [.. Enumerable.Repeat(queries.PhysicalIndexes[0].Number, request.Rows.Count)]
+                ? [.. Enumerable.Repeat(queries.PhysicalIndexes[0].Number, totalQueryRows)]
                 : [];
             List<PageEdit> deferredEdits =
             [
-                new PageEdit(queries.FirstPage, new TableDefUniqueCountsDelta(queryIndexIncrements, _d, rowCountDelta: request.Rows.Count), PageRole.Catalog),
+                new PageEdit(queries.FirstPage, new TableDefUniqueCountsDelta(queryIndexIncrements, _d, rowCountDelta: totalQueryRows), PageRole.Catalog),
             ];
             List<LockResource> deferredFootprint =
             [
@@ -11377,7 +11406,7 @@ public sealed partial class SchemaWriter
     }
 
     private CatalogEntry? FindQuery(string name) =>
-        _catalog.Entries.FirstOrDefault(e => e.Type == QueryObjectType && e.ParentId == _catalog.TablesContainer && TablesContainerNamesEqual(e.Name, name));
+        _catalog.Entries.FirstOrDefault(e => e.Type == QueryObjectType && !QueryCatalog.IsInternalMvfHelper(e) && e.ParentId == _catalog.TablesContainer && TablesContainerNamesEqual(e.Name, name));
 
     private CompiledChange CompileUpdateQueryDefSql(
         FileParticipant p,
@@ -11443,6 +11472,10 @@ public sealed partial class SchemaWriter
             {
                 endCount++;
                 continue;
+            }
+            if (qr.Attribute == QueryAttributes.MvfHelperLink)
+            {
+                return NotWritten($"query '{entry.Name}' has an internal MVF helper query (Attribute 0x0C): updating its SQL is not recorded");
             }
             if (qr.HasExternalExpression)
             {
@@ -11560,6 +11593,10 @@ public sealed partial class SchemaWriter
             if (qr.IsOverflow)
             {
                 return NotWritten($"query '{entry.Name}' MSysQueries row {qr.Root} is an overflow row: deleting it is not recorded");
+            }
+            if (qr.Attribute == QueryAttributes.MvfHelperLink)
+            {
+                return NotWritten($"query '{entry.Name}' has an internal MVF helper query (Attribute 0x0C): deleting it is not recorded");
             }
         }
 
@@ -11731,6 +11768,8 @@ public sealed partial class SchemaWriter
         FileParticipant p,
         CreateQueryDefRequest request,
         int queryId,
+        MvfHelperQueryPlan? mvfHelper,
+        int helperId,
         TableDefinition aces,
         TableDefinition queries,
         int flagsFixedOffset,
@@ -11809,7 +11848,8 @@ public sealed partial class SchemaWriter
             }
         }
 
-        foreach (QueryRow qr in request.Rows)
+        IReadOnlyList<QueryRow> parentRows = mvfHelper?.ParentRowsWithLink ?? request.Rows;
+        foreach (QueryRow qr in parentRows)
         {
             NativeValue[] qRow = BuildQueryRowValues(queries, queryId, qr);
             if (!work.Insert(this, queries, qRow, out _, extent: allocator.ExtentPages, externalAllocator: allocator, deferTableDefCountUpdate: !isUnion && !isAdoDdl))
@@ -11844,6 +11884,64 @@ public sealed partial class SchemaWriter
                 {
                     return work.NotWritten();
                 }
+            }
+        }
+
+        if (mvfHelper is not null)
+        {
+            NativeValue[] helperObjRow = new NativeValue[objects.Columns.Count];
+            Array.Fill(helperObjRow, NativeValue.Null);
+            Set(objects, helperObjRow, "Id", Long(helperId));
+            Set(objects, helperObjRow, "ParentId", Long(_catalog.TablesContainer!.Value));
+            Set(objects, helperObjRow, "Name", new NativeValue(NativeKind.Text) { Text = mvfHelper.HelperName });
+            Set(objects, helperObjRow, "Type", new NativeValue(NativeKind.Integer) { Integer = QueryObjectType });
+            Set(objects, helperObjRow, "Flags", Long(QueryCatalog.InternalMvfHelperFlags));
+            Set(objects, helperObjRow, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
+            Set(objects, helperObjRow, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = initialDateUpdateBits });
+            Set(objects, helperObjRow, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
+            Set(objects, helperObjRow, "LvProp", new NativeValue(NativeKind.LongBinary) { Bytes = InitialQueryLvProp });
+            if (!work.Insert(this, objects, helperObjRow, out RowId helperObjectRow, extent: allocator.ExtentPages, externalAllocator: allocator))
+            {
+                return work.NotWritten();
+            }
+
+            foreach ((byte[] sid, int acm) in DefaultAdminSecurity.NewTableAces)
+            {
+                NativeValue[] ace = new NativeValue[aces.Columns.Count];
+                Array.Fill(ace, NativeValue.Null);
+                Set(aces, ace, "ObjectId", Long(helperId));
+                Set(aces, ace, "SID", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(sid, keystream) });
+                Set(aces, ace, "ACM", Long(acm));
+                Set(aces, ace, "FInheritable", new NativeValue(NativeKind.Boolean) { Boolean = false });
+                if (!work.Insert(this, aces, ace, out _, extent: allocator.ExtentPages, externalAllocator: allocator))
+                {
+                    return work.NotWritten();
+                }
+            }
+
+            foreach (QueryRow qr in mvfHelper.HelperRows)
+            {
+                NativeValue[] qRow = BuildQueryRowValues(queries, helperId, qr);
+                if (!work.Insert(this, queries, qRow, out _, extent: allocator.ExtentPages, externalAllocator: allocator, deferTableDefCountUpdate: true))
+                {
+                    return work.NotWritten();
+                }
+            }
+
+            if (!ApplyObjectProperties(
+                work,
+                p.Overlay,
+                allocator,
+                helperObjectRow,
+                FinalQueryLvPropMaps,
+                finalDateUpdateBits,
+                releasedAtClose,
+                useSessionExtentReservation: useSessionExtentReservation,
+                reservedExtentPages: reservedExtentPages,
+                allowSharedLvalPage: true,
+                deferExtentReservation: true))
+            {
+                return work.NotWritten();
             }
         }
 

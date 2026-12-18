@@ -918,6 +918,14 @@ public sealed class BoundSelect : IDisposable
     /// </summary>
     internal bool IsDomainAggregate { get; private set; }
 
+    /// <summary>
+    /// True when this SELECT includes an <c>INNER JOIN</c> whose <c>ON</c> clause joins on an MVF <c>.Value</c>
+    /// column, causing ACE 16's internal <c>QESubquery</c> rewrite (<c>Attr = 0x0E</c>) to return table-qualified
+    /// output field names (<c>Book.Title</c>, <c>Borrow.BRW_ID</c>;
+    /// evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb <c>be9be34e8c.a1</c> calls 131, 135, 143).
+    /// </summary>
+    internal bool HasMvfInnerJoin { get; set; }
+
     internal BoundExpression? Where { get; private set; }
 
     /// <summary>Whether the SELECT groups (GROUP BY or an aggregate): its rows are groups and its columns read slots.</summary>
@@ -2741,6 +2749,8 @@ public sealed class BoundSelect : IDisposable
         private readonly SqlBindContext _bindContext = bindContext ?? new SqlBindContext();
         private SourceScope _scope = null!;
         private SqlFailure? _deferredSystemTableFailure;
+        private bool _bindingJoinOn;
+        private SqlFailure? _mvfJoinBindRefusal;
 
         private static SqlFailure Open(string name, string detail) => SqlFailure.Open(SqlPhase.Bind, name, detail);
 
@@ -3478,7 +3488,7 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private void ClassifyTwoTable()
         {
-            if (bound.SourceList.Count != 2 || bound.Tree is null)
+            if (bound.SourceList.Count != 2 || bound.Tree is null || bound.ComplexExpansionList.Count > 0)
             {
                 return;
             }
@@ -3976,7 +3986,24 @@ public sealed class BoundSelect : IDisposable
                 }
                 return new SqlFailure(SqlPhase.Bind, 3075, $"Between operator without And{SqlFailure.QueryExpression}{join.OnSyntax.Text(syntax.Source)}'.") { ExcerptExact = false };
             }
-            if (Program(join.OnSyntax, _scope, out BoundExpression? program) is { } bindFailure)
+            BoundExpression? program;
+            SqlFailure? bindFailure;
+            _bindingJoinOn = true;
+            _mvfJoinBindRefusal = null;
+            try
+            {
+                bindFailure = Program(join.OnSyntax, _scope, out program);
+            }
+            finally
+            {
+                _bindingJoinOn = false;
+            }
+            if (_mvfJoinBindRefusal is { } mvfRefusal)
+            {
+                program?.Dispose();
+                return mvfRefusal;
+            }
+            if (bindFailure is not null)
             {
                 return bindFailure;
             }
@@ -4006,6 +4033,37 @@ public sealed class BoundSelect : IDisposable
                 return Open("NotModelled.JoinNesting", "an inner join over an outer join that is not its direct operand");
             }
             SyntaxNode on = join.OnSyntax.Syntax.Root!;
+            List<ComplexValueExpansion> mvfRefs = [];
+            foreach (SyntaxNode n in Walk(on))
+            {
+                if (n.Kind == SyntaxKind.Name && n.Text is { } name && TryFindBoundComplexExpansion(name) is { } exp)
+                {
+                    mvfRefs.Add(exp);
+                }
+            }
+            if (mvfRefs.Count > 0)
+            {
+                if (join.Kind == JoinKind.Right)
+                {
+                    return Open("NotModelled.MvfRightJoin", "RIGHT JOIN on an MVF .Value column is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                }
+                if (mvfRefs.Count > 1)
+                {
+                    return Open("NotModelled.MvfToMvfJoin", "JOIN comparing multiple MVF .Value columns in one ON clause is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                }
+                if (on is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal })
+                {
+                    return Open("NotModelled.MvfJoinPredicate", "non-equality or compound JOIN ON predicate on an MVF .Value column is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                }
+                if (join.Kind == JoinKind.Left && !join.Left.Slots.Contains(mvfRefs[0].SourceIndex))
+                {
+                    return Open("NotModelled.MvfLeftJoinRightSide", "LEFT JOIN with an MVF .Value column on the Null-extended right side is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                }
+                if (join.Kind == JoinKind.Inner)
+                {
+                    bound.HasMvfInnerJoin = true;
+                }
+            }
             bool outerParenthesized = IsOuterParenthesized(join.OnSyntax.Text(syntax.Source).Trim());
             var conjuncts = new List<SyntaxNode>();
             Conjuncts(on, conjuncts);
@@ -4164,6 +4222,10 @@ public sealed class BoundSelect : IDisposable
                     return SqlFailure.Ace(SqlPhase.Bind, 3296, "JOIN expression not supported.");
                 }
                 int? slot = _scope.Slot(name);
+                if (slot is null && TryFindBoundComplexExpansion(name) is { } complexExp)
+                {
+                    slot = complexExp.SourceIndex;
+                }
                 if (slot is null)
                 {
                     return Open("NotModelled.OnName", $"'{name}' in an ON clause is no field of the sources (ACE's answer not recorded)");
@@ -4271,9 +4333,89 @@ public sealed class BoundSelect : IDisposable
             return null;
         }
 
-        private ColumnDescriptor? Field(SyntaxNode node) =>
-            node.Kind == SyntaxKind.Name && node.Text is { } name && _scope.Slot(name) is int slot && slot >= 0
-                ? bound.SourceList[slot].Column(name[(name.LastIndexOf('.') + 1)..]) : null;
+        private ColumnDescriptor? Field(SyntaxNode node)
+        {
+            if (node.Kind != SyntaxKind.Name || node.Text is not { } name)
+            {
+                return null;
+            }
+            if (_scope.Slot(name) is int slot && slot >= 0)
+            {
+                return bound.SourceList[slot].Column(name[(name.LastIndexOf('.') + 1)..]);
+            }
+            if (TryFindBoundComplexExpansion(name) is { } exp)
+            {
+                return exp.ValueColumn;
+            }
+            return null;
+        }
+
+        private ComplexValueExpansion? TryFindBoundComplexExpansion(string name)
+        {
+            if (bound.ComplexExpansionList.Count == 0 || !TrySplitThreePartName(name, out string qualifier, out string colName, out string propName))
+            {
+                return null;
+            }
+            foreach (ComplexValueExpansion exp in bound.ComplexExpansionList)
+            {
+                if (string.Equals(bound.SourceList[exp.SourceIndex].ScopeName, qualifier, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(exp.ComplexColumn.Name, colName, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(exp.ValueColumn.Name, propName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return exp;
+                }
+            }
+            return null;
+        }
+
+        private static bool TrySplitThreePartName(string name, out string part1, out string part2, out string part3)
+        {
+            part1 = part2 = part3 = "";
+            int firstDot = -1;
+            int secondDot = -1;
+            bool inBracket = false;
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (c == '[' && !inBracket)
+                {
+                    inBracket = true;
+                }
+                else if (c == ']' && inBracket)
+                {
+                    inBracket = false;
+                }
+                else if (c == '.' && !inBracket)
+                {
+                    if (firstDot < 0)
+                    {
+                        firstDot = i;
+                    }
+                    else if (secondDot < 0)
+                    {
+                        secondDot = i;
+                    }
+                    else
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (inBracket || firstDot <= 0 || secondDot <= firstDot + 1 || secondDot >= name.Length - 1)
+            {
+                return false;
+            }
+            part1 = UnbracketIdent(name[..firstDot]);
+            part2 = UnbracketIdent(name[(firstDot + 1)..secondDot]);
+            part3 = UnbracketIdent(name[(secondDot + 1)..]);
+            return part1.Length > 0 && part2.Length > 0 && part3.Length > 0;
+        }
+
+        private static string UnbracketIdent(string text)
+        {
+            string trimmed = text.Trim();
+            return trimmed.Length >= 2 && trimmed[0] == '[' && trimmed[^1] == ']' ? trimmed[1..^1] : trimmed;
+        }
 
         /// <summary>0 numeric, 1 text, other families by type code.</summary>
         private static int Family(ColumnDescriptor c) => EffectiveType(c) switch
@@ -4644,31 +4786,42 @@ public sealed class BoundSelect : IDisposable
             {
                 return null;
             }
-            if (bound.SourceList.Count != 1 || bound.SourceList[0].Subquery is not null || bound.Tree is not null)
+            SourceSlot? s = null;
+            string? colName = null;
+            string? propName = null;
+            bool isJoinedMvfOn = false;
+            if (bound.SourceList.Count == 1 && bound.SourceList[0].Subquery is null && bound.Tree is null)
+            {
+                s = bound.SourceList[0];
+                int firstDot = name.IndexOf('.');
+                int lastDot = name.LastIndexOf('.');
+                if (firstDot == lastDot && firstDot > 0)
+                {
+                    colName = UnbracketIdent(name[..firstDot]);
+                    propName = UnbracketIdent(name[(firstDot + 1)..]);
+                }
+                else if (TrySplitThreePartName(name, out string qualifier, out string midCol, out string leafProp))
+                {
+                    if (!string.Equals(qualifier, s.ScopeName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return null;
+                    }
+                    colName = midCol;
+                    propName = leafProp;
+                }
+            }
+            else if (_bindingJoinOn && bound.Tree is not null && TrySplitThreePartName(name, out string joinQual, out string joinCol, out string joinProp))
+            {
+                s = bound.SourceList.FirstOrDefault(slot => slot.Subquery is null && string.Equals(joinQual, slot.ScopeName, StringComparison.OrdinalIgnoreCase));
+                colName = joinCol;
+                propName = joinProp;
+                isJoinedMvfOn = true;
+            }
+            else
             {
                 return null;
             }
-            SourceSlot s = bound.SourceList[0];
-            string? colName = null;
-            string? propName = null;
-            int firstDot = name.IndexOf('.');
-            int lastDot = name.LastIndexOf('.');
-            if (firstDot == lastDot && firstDot > 0)
-            {
-                colName = name[..firstDot];
-                propName = name[(firstDot + 1)..];
-            }
-            else if (firstDot > 0 && lastDot > firstDot)
-            {
-                string qualifier = name[..firstDot];
-                if (!string.Equals(qualifier, s.ScopeName, StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
-                colName = name[(firstDot + 1)..lastDot];
-                propName = name[(lastDot + 1)..];
-            }
-            if (string.IsNullOrEmpty(colName) || string.IsNullOrEmpty(propName))
+            if (s is null || string.IsNullOrEmpty(colName) || string.IsNullOrEmpty(propName))
             {
                 return null;
             }
@@ -4678,7 +4831,29 @@ public sealed class BoundSelect : IDisposable
             }
             IReadOnlyList<ComplexColumnInfo>? complexCols = database.ComplexColumns(s.TableName, s.Table, out _);
             ComplexColumnInfo? info = complexCols?.FirstOrDefault(c => string.Equals(c.ColumnName, complexCol.Name, StringComparison.OrdinalIgnoreCase));
-            if (info is null || database.OpenComplexFlatTable(info.FlatTableId, out _) is not { } flatTable)
+            if (info is null)
+            {
+                return null;
+            }
+            if (isJoinedMvfOn)
+            {
+                if (info.ComplexTypeObjectId == ComplexColumnsCatalog.ComplexTypeAttachmentObjectId)
+                {
+                    _mvfJoinBindRefusal = Open("NotModelled.MvfJoinAttachment", $"JOIN ON '{name}' references an Attachment complex column (only MVF .Value joins are recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb)");
+                    return null;
+                }
+                if (info.DaoComplexType is not (>= 102 and <= 109))
+                {
+                    _mvfJoinBindRefusal = Open("NotModelled.MvfJoinType", $"JOIN ON '{name}' references complex column type {info.ComplexTypeObjectId} (only MVF .Value joins are recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb)");
+                    return null;
+                }
+                if (!string.Equals(propName, "Value", StringComparison.OrdinalIgnoreCase))
+                {
+                    _mvfJoinBindRefusal = Open("NotModelled.MvfJoinMember", $"JOIN ON '{name}' references complex member '.{propName}' (only '.Value' is recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb)");
+                    return null;
+                }
+            }
+            if (database.OpenComplexFlatTable(info.FlatTableId, out _) is not { } flatTable)
             {
                 return null;
             }
@@ -4823,7 +4998,12 @@ public sealed class BoundSelect : IDisposable
             }
             else if (program.BareField is { } field)
             {
-                name = field.Column.Name;
+                // evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb (be9be34e8c.a1 calls 131, 135, 139, 143):
+                // INNER JOIN on MVF .Value returns table-qualified field names (Book.Title, Member.MName, Borrow.BRW_ID);
+                // LEFT JOIN on MVF .Value returns unqualified field names (BRW_ID, Title).
+                name = bound.HasMvfInnerJoin
+                    ? bound.SourceList[field.Source].ScopeName + "." + field.Column.Name
+                    : field.Column.Name;
             }
             else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {

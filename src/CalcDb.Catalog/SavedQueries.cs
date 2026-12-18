@@ -25,6 +25,12 @@ public static class QueryAttributes
     public const byte GroupBy = 0x09;
     public const byte Having = 0x0A;
     public const byte OrderBy = 0x0B;
+    /// <summary>Parent QueryDef link to its hidden internal MVF helper query (<c>Flag = 1</c>, <c>Name1 = &lt;QueryName&gt;_&lt;32HEX&gt;</c>; evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb).</summary>
+    public const byte MvfHelperLink = 0x0C;
+    /// <summary>Hidden internal MVF helper query back-link to its parent QueryDef (<c>Flag = 1</c>, <c>Name1 = &lt;ParentQueryName&gt;</c>; evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb).</summary>
+    public const byte MvfParentLink = 0x0D;
+    /// <summary>Hidden internal MVF helper query output display-name row (<c>LvExtra = 1..N</c>, <c>Expression = 'Table.Col'</c>; evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb).</summary>
+    public const byte OutputCaption = 0x0E;
     public const byte End = 0xFF;
 }
 
@@ -145,7 +151,17 @@ public sealed class QueryCatalog
         return new QueryCatalog(updated, Orphans);
     }
 
-    public static QueryCatalog? Read(PageCache cache, FormatDescriptor d, CatalogSnapshot catalog, ulong pageCount, out string? failure, PrivateOverlay? overlay = null)
+    /// <summary>
+    /// <c>MSysObjects.Flags</c> value (<c>0x80020100</c> / <c>-2147352320</c>) written by ACE 16 on hidden internal
+    /// MVF-join helper queries (<c>&lt;QueryName&gt;_&lt;32HEX&gt;</c>), which ACE excludes from <c>Database.QueryDefs</c>
+    /// (evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb <c>be9be34e8c.a1</c> calls 127-128).
+    /// </summary>
+    public const int InternalMvfHelperFlags = unchecked((int)0x80020100);
+
+    /// <summary>True when <paramref name="entry"/> carries ACE's hidden internal MVF helper-query flags (<c>0x80020100</c>).</summary>
+    public static bool IsInternalMvfHelper(CatalogEntry entry) => entry.Flags == InternalMvfHelperFlags;
+
+    public static QueryCatalog? Read(PageCache cache, FormatDescriptor d, CatalogSnapshot catalog, ulong pageCount, out string? failure, PrivateOverlay? overlay = null, bool includeInternalHelpers = false)
     {
         CatalogRules rules = d.Catalog;
         IReadOnlyList<SystemRow>? rows = SystemTables.Read(cache, d, catalog, pageCount, rules.QueryTableName, rules.QueryFields, out failure, overlay);
@@ -167,7 +183,12 @@ public sealed class QueryCatalog
         var queries = new List<SavedQuery>();
         foreach (CatalogEntry e in catalog.Entries.Where(e => e.Type == rules.QueryObjectType))
         {
-            queries.Add(new SavedQuery(e, byObject.Remove(e.Id, out List<QueryRow>? own) ? own : []));
+            List<QueryRow>? own = byObject.Remove(e.Id, out List<QueryRow>? found) ? found : null;
+            if (!includeInternalHelpers && IsInternalMvfHelper(e))
+            {
+                continue;
+            }
+            queries.Add(new SavedQuery(e, own ?? []));
         }
         return new QueryCatalog(queries, [.. byObject.Values.SelectMany(l => l)]);
     }

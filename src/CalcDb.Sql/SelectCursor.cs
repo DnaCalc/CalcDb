@@ -1139,6 +1139,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 joinedDerivedRow[s] = id is { } dr ? (int)((dr.Page << 8) | dr.Row) : -1;
             }
         }
+        derivedRow = row.Tuple;
     }
 
     IRecordCursor? IExpressionRow.Source(int source) => _nullExtended[source] ? null : _readers[source];
@@ -2016,6 +2017,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _slotWidth;
         private int _derivedWidth;
         private int _complexWidth = plan.ComplexExpansionList.Count;
+        private NativeVariant[]? _probeComplex;
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
@@ -2040,7 +2042,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (slot >= BoundSelect.ComplexSlot0)
             {
-                return _complexSlots[(_derivedRow * _complexWidth) + (slot - BoundSelect.ComplexSlot0)];
+                int complexIdx = slot - BoundSelect.ComplexSlot0;
+                return _probeComplex is not null ? _probeComplex[complexIdx] : _complexSlots[(_derivedRow * _complexWidth) + complexIdx];
             }
             if (slot >= BoundSelect.DerivedSlot0)
             {
@@ -3388,6 +3391,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Tree is { } tree)
             {
+                if (plan.ComplexExpansionList.Count > 0)
+                {
+                    return QualifyingJoinedComplex(tree, out failure);
+                }
                 List<RowId?[]>? tuples = plan.TwoTable is { } two
                     ? ProduceTwoTable(two, out failure)
                     : Produce(tree, out failure);
@@ -3677,6 +3684,354 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             return ok;
+        }
+
+        private List<ResultRow>? QualifyingJoinedComplex(SourceNode tree, out SqlFailure? failure)
+        {
+            List<(RowId?[] Rows, NativeVariant[] Complex)>? joined = ProduceWithComplex(tree, out failure);
+            if (joined is null)
+            {
+                return null;
+            }
+            var roots = new List<ResultRow>(joined.Count);
+            int transferred = 0;
+            try
+            {
+                for (int idx = 0; idx < joined.Count; idx++)
+                {
+                    (RowId?[] t, NativeVariant[] c) = joined[idx];
+                    int tupleIdx = _tuples.Count / readers.Length;
+                    var row = new ResultRow(default, -1, roots.Count, tupleIdx);
+                    _tuples.AddRange(t);
+                    _complexSlots.AddRange(c);
+                    transferred = idx + 1;
+                    if (Where(row, out failure) is not bool keep)
+                    {
+                        return null;
+                    }
+                    if (keep)
+                    {
+                        roots.Add(row);
+                    }
+                    else
+                    {
+                        _tuples.RemoveRange(_tuples.Count - readers.Length, readers.Length);
+                        for (int k = 0; k < _complexWidth; k++)
+                        {
+                            int at = _complexSlots.Count - 1;
+                            NativeVariant tmp = _complexSlots[at];
+                            SelectValues.Clear(ref tmp);
+                            _complexSlots.RemoveAt(at);
+                        }
+                    }
+                }
+                return roots;
+            }
+            finally
+            {
+                for (int idx = transferred; idx < joined.Count; idx++)
+                {
+                    ClearTuple(joined[idx].Complex);
+                }
+            }
+        }
+
+        private List<(RowId?[] Rows, NativeVariant[] Complex)>? ProduceWithComplex(SourceNode node, out SqlFailure? failure)
+        {
+            failure = null;
+            int width = readers.Length;
+            switch (node)
+            {
+                case TableNode table:
+                    {
+                        int s = table.Slots[0];
+                        if (plan.Sources[s].Subquery is not null)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MvfJoinSubquery", "MVF .Value JOIN involving a derived subquery source is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                            return null;
+                        }
+                        RowReader reader = readers[s]!;
+                        var sourceExpansions = new List<int>();
+                        for (int i = 0; i < _complexWidth; i++)
+                        {
+                            if (plan.ComplexExpansionList[i].SourceIndex == s)
+                            {
+                                sourceExpansions.Add(i);
+                            }
+                        }
+                        var list = new List<(RowId?[] Rows, NativeVariant[] Complex)>();
+                        for (RowId? root = reader.Scan.Next(null); root is { } r; root = reader.Scan.Next(r))
+                        {
+                            if (sourceExpansions.Count == 0)
+                            {
+                                var t = new RowId?[width];
+                                t[s] = r;
+                                list.Add((t, NullComplexTuple(_complexWidth)));
+                                continue;
+                            }
+                            if (!ExpandSourceComplexRows(s, r, reader, sourceExpansions, width, list, out failure))
+                            {
+                                ClearComplexRowList(list);
+                                return null;
+                            }
+                        }
+                        if (reader.Scan.LastFailure is { } storage)
+                        {
+                            ClearComplexRowList(list);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storage.Predicate);
+                            return null;
+                        }
+                        return list;
+                    }
+                case JoinNode join:
+                    {
+                        List<(RowId?[] Rows, NativeVariant[] Complex)>? left = ProduceWithComplex(join.Left, out failure);
+                        List<(RowId?[] Rows, NativeVariant[] Complex)>? right = left is null ? null : ProduceWithComplex(join.Right, out failure);
+                        if (left is null || right is null)
+                        {
+                            if (left is not null)
+                            {
+                                ClearComplexRowList(left);
+                            }
+                            return null;
+                        }
+                        if ((long)left.Count * right.Count > PairBudget)
+                        {
+                            ClearComplexRowList(left);
+                            ClearComplexRowList(right);
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.JoinSize", $"{left.Count} x {right.Count} candidate pairs: the nested loop is bounded at {PairBudget}");
+                            return null;
+                        }
+                        var list = new List<(RowId?[] Rows, NativeVariant[] Complex)>();
+                        bool[] complexInLeft = new bool[_complexWidth];
+                        for (int c = 0; c < _complexWidth; c++)
+                        {
+                            complexInLeft[c] = join.Left.Slots.Contains(plan.ComplexExpansionList[c].SourceIndex);
+                        }
+                        var probeRows = new RowId?[width];
+                        var probeComplex = new NativeVariant[_complexWidth];
+                        try
+                        {
+                            foreach ((RowId?[] oRows, NativeVariant[] oComplex) in left)
+                            {
+                                int matches = 0;
+                                foreach ((RowId?[] iRows, NativeVariant[] iComplex) in right)
+                                {
+                                    for (int s = 0; s < width; s++)
+                                    {
+                                        probeRows[s] = oRows[s] ?? iRows[s];
+                                    }
+                                    for (int c = 0; c < _complexWidth; c++)
+                                    {
+                                        probeComplex[c] = complexInLeft[c] ? oComplex[c] : iComplex[c];
+                                    }
+                                    StandOn(probeRows);
+                                    _probeComplex = probeComplex;
+                                    RowTest test = join.On!.Test(this);
+                                    if (test == RowTest.Failed)
+                                    {
+                                        ClearComplexRowList(list);
+                                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                                        return null;
+                                    }
+                                    if (test == RowTest.Match)
+                                    {
+                                        matches++;
+                                        list.Add(((RowId?[])probeRows.Clone(), CloneTuple(probeComplex)));
+                                    }
+                                }
+                                if (matches == 0 && join.Kind != JoinKind.Inner)
+                                {
+                                    list.Add(((RowId?[])oRows.Clone(), CloneTuple(oComplex)));
+                                }
+                            }
+                            return list;
+                        }
+                        finally
+                        {
+                            _probeComplex = null;
+                            ClearComplexRowList(left);
+                            ClearComplexRowList(right);
+                        }
+                    }
+                default:
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MvfCrossJoin", "CROSS JOIN combined with an MVF .Value JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                    return null;
+            }
+        }
+
+        private bool ExpandSourceComplexRows(
+            int sourceSlot,
+            RowId parentRow,
+            RowReader parentReader,
+            List<int> sourceExpansions,
+            int totalSources,
+            List<(RowId?[] Rows, NativeVariant[] Complex)> target,
+            out SqlFailure? failure)
+        {
+            failure = null;
+            parentReader.Position(parentRow);
+            var groups = new List<(ComplexValueExpansion First, List<int> Indices)>();
+            var groupByCol = new Dictionary<int, int>();
+            for (int i = 0; i < sourceExpansions.Count; i++)
+            {
+                int expIdx = sourceExpansions[i];
+                ComplexValueExpansion exp = plan.ComplexExpansionList[expIdx];
+                if (!groupByCol.TryGetValue(exp.ComplexColumn.Ordinal, out int gIdx))
+                {
+                    gIdx = groups.Count;
+                    groupByCol[exp.ComplexColumn.Ordinal] = gIdx;
+                    groups.Add((exp, [expIdx]));
+                }
+                else
+                {
+                    groups[gIdx].Indices.Add(expIdx);
+                }
+            }
+
+            var perGroup = new List<NativeVariant[]>[groups.Count];
+            for (int g = 0; g < groups.Count; g++)
+            {
+                ComplexValueExpansion leader = groups[g].First;
+                List<int> indices = groups[g].Indices;
+                var tuples = new List<NativeVariant[]>();
+                FieldResult fkRead = parentReader.Read(leader.ComplexColumn);
+                if (fkRead.Succeeded && fkRead.Value.Kind == NativeKind.Long)
+                {
+                    int fkId = (int)fkRead.Value.Integer;
+                    RowReader? flatReader = database.OpenRows(leader.FlatTable, out string? flatFail);
+                    if (flatReader is null)
+                    {
+                        for (int k = 0; k < g; k++)
+                        {
+                            foreach (NativeVariant[] prior in perGroup[k])
+                            {
+                                ClearTuple(prior);
+                            }
+                        }
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", flatFail ?? "cannot read complex flat table");
+                        return false;
+                    }
+                    flatReader.QueryTextRoundTrip = parentReader.QueryTextRoundTrip;
+                    using (flatReader)
+                    {
+                        var evalRow = new SingleReaderRow(flatReader);
+                        for (RowId? cr = flatReader.Scan.Next(null); cr is { } childRow; cr = flatReader.Scan.Next(childRow))
+                        {
+                            flatReader.Position(childRow);
+                            FieldResult childFk = flatReader.Read(leader.FkColumn);
+                            if (!childFk.Succeeded || childFk.Value.Kind != NativeKind.Long || (int)childFk.Value.Integer != fkId)
+                            {
+                                continue;
+                            }
+                            var tuple = new NativeVariant[indices.Count];
+                            for (int m = 0; m < indices.Count; m++)
+                            {
+                                if (!TryEvaluateExpansionValue(plan.ComplexExpansionList[indices[m]], evalRow, out tuple[m], out failure))
+                                {
+                                    for (int u = 0; u < m; u++)
+                                    {
+                                        SelectValues.Clear(ref tuple[u]);
+                                    }
+                                    foreach (NativeVariant[] prior in tuples)
+                                    {
+                                        ClearTuple(prior);
+                                    }
+                                    for (int k = 0; k < g; k++)
+                                    {
+                                        foreach (NativeVariant[] prior in perGroup[k])
+                                        {
+                                            ClearTuple(prior);
+                                        }
+                                    }
+                                    return false;
+                                }
+                            }
+                            tuples.Add(tuple);
+                        }
+                        if (flatReader.Scan.LastFailure is { } scanFail)
+                        {
+                            foreach (NativeVariant[] prior in tuples)
+                            {
+                                ClearTuple(prior);
+                            }
+                            for (int k = 0; k < g; k++)
+                            {
+                                foreach (NativeVariant[] prior in perGroup[k])
+                                {
+                                    ClearTuple(prior);
+                                }
+                            }
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", scanFail.Predicate);
+                            return false;
+                        }
+                    }
+                }
+                if (tuples.Count == 0)
+                {
+                    tuples.Add(NullComplexTuple(indices.Count));
+                }
+                perGroup[g] = tuples;
+            }
+
+            void Emit(int depth, NativeVariant[] chosen)
+            {
+                if (depth < groups.Count)
+                {
+                    List<int> indices = groups[depth].Indices;
+                    foreach (NativeVariant[] tuple in perGroup[depth])
+                    {
+                        for (int m = 0; m < indices.Count; m++)
+                        {
+                            chosen[indices[m]] = tuple[m];
+                        }
+                        Emit(depth + 1, chosen);
+                    }
+                    return;
+                }
+                var rows = new RowId?[totalSources];
+                rows[sourceSlot] = parentRow;
+                target.Add((rows, CloneTuple(chosen)));
+            }
+
+            Emit(0, NullComplexTuple(_complexWidth));
+            for (int g = 0; g < groups.Count; g++)
+            {
+                foreach (NativeVariant[] tuple in perGroup[g])
+                {
+                    ClearTuple(tuple);
+                }
+            }
+            return true;
+        }
+
+        private static NativeVariant[] NullComplexTuple(int width)
+        {
+            var tuple = new NativeVariant[width];
+            for (int i = 0; i < width; i++)
+            {
+                tuple[i] = new NativeVariant { Vt = (ushort)VarType.Null };
+            }
+            return tuple;
+        }
+
+        private static NativeVariant[] CloneTuple(NativeVariant[] source)
+        {
+            var clone = new NativeVariant[source.Length];
+            for (int i = 0; i < source.Length; i++)
+            {
+                clone[i] = Copy(source[i]);
+            }
+            return clone;
+        }
+
+        private static void ClearComplexRowList(List<(RowId?[] Rows, NativeVariant[] Complex)> list)
+        {
+            foreach ((_, NativeVariant[] complex) in list)
+            {
+                ClearTuple(complex);
+            }
+            list.Clear();
         }
 
         private static void ClearTuple(NativeVariant[] tuple)
