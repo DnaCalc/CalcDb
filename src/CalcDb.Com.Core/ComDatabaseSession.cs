@@ -128,12 +128,14 @@ public sealed class ComDatabaseSession : IPublicationTarget
     public void AdmitWriter(LockFile? writerSlot)
     {
         ReadOnly = false;
+        LockFile? prior = null;
         if (!ReferenceEquals(_writerLockFile, writerSlot))
         {
-            _writerLockFile?.Dispose();
+            prior = _writerLockFile;
             _writerLockFile = writerSlot;
         }
         _fileCoordinator?.UpdateSessionReadOnly(this, readOnly: false);
+        prior?.Dispose();
     }
 
     /// <summary>
