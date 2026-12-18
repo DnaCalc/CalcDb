@@ -310,7 +310,10 @@ public static class AttachmentBlobCodec
         BinaryPrimitives.WriteUInt32LittleEndian(prefix[..4], 1u);
         BinaryPrimitives.WriteUInt32LittleEndian(prefix[4..8], (uint)uncompressed.Length);
         ms.Write(prefix);
-        using (var zlib = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+        // ACE 16 emits ZLib header 0x78 0x5E (FLEVEL=1; evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put
+        // f910b433a2.a1, evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1,
+        // evidence/r-cplx-rebuild/create-cx-attach 43d2bea5ba.a1). ZLibCompressionOptions CompressionLevel 5 emits 0x78 0x5E.
+        using (var zlib = new ZLibStream(ms, new ZLibCompressionOptions { CompressionLevel = 5 }, leaveOpen: true))
         {
             zlib.Write(uncompressed);
         }

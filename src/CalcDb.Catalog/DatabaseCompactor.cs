@@ -1018,32 +1018,134 @@ public static class DatabaseCompactor
                 "NotModelled.CompactCalculatedMemo");
         }
 
-        // Allocate TableDef page and UsageMap page first (exact ACE allocation order).
-        uint tdefPage = AllocatePage(pages, d);
-        uint mapPage = AllocatePage(pages, d);
-
         // Update TypeInfo ONLY on Text and Memo columns; non-Text/Memo columns keep their original source TypeInfo
         // (verified on evidence/r-q51-codecs-props-compact/compact-dstlocale-spanish-accdb page 41:
         //  ID and V keep 0x0409, K becomes 0x040A).
-        ColumnSpec[] colSpecs =
-        [
-            .. srcDef.Columns.Select(c => new ColumnSpec(
-                c.Name,
-                c.TypeCode,
-                (ushort)c.PhysicalNumber,
-                (ushort)c.VariableIndex,
-                (ushort)c.ColumnId,
-                c.TypeCode is NativeTypes.Text or NativeTypes.Memo ? sortTypeInfo : c.TypeInfo,
-                c.Flags,
-                c.ExtendedFlags,
-                (ushort)c.FixedOffset,
-                (ushort)c.Length)),
-        ];
+        // When a table's columns are not in 0..N-1 PhysicalNumber order (for example ACCDB hidden complex flat tables
+        // f_*_Tags, f_*_Att, f_*_VersionHistory_* and VersionHistory host tables), ACE 16 renumbers PhysicalNumber to
+        // match column ordinal order 0..N-1, recomputes VariableIndex (count of preceding variable columns) and
+        // FixedOffset (cumulative bytes of preceding non-Boolean fixed columns) in ordinal order, preserves ColumnId,
+        // and remaps PhysicalIndex column references and LvalColumnMaps accordingly (R-REBUILD-1, R-COMPLEX-1, II-06;
+        // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator c152f0be3f.a1,
+        // evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1,
+        // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1).
+        bool renumberColumns = false;
+        for (int i = 0; i < srcDef.Columns.Count; i++)
+        {
+            if (srcDef.Columns[i].PhysicalNumber != i)
+            {
+                renumberColumns = true;
+                break;
+            }
+        }
 
-        // Identify LVAL columns in the same order as source LongValueMaps (or LVAL-backed columns).
-        ushort[] lvalPhysCols = srcDef.LongValueMaps.Count > 0
-            ? [.. srcDef.LongValueMaps.Select(m => m.PhysicalNumber)]
-            : [.. srcDef.Columns.Where(c => c.UsesLongValueStorage).Select(c => (ushort)c.PhysicalNumber)];
+        ColumnSpec[] colSpecs = new ColumnSpec[srcDef.Columns.Count];
+        Dictionary<int, ushort>? oldPhysToNewPhys = renumberColumns ? new Dictionary<int, ushort>(srcDef.Columns.Count) : null;
+        if (renumberColumns)
+        {
+            ushort varCount = 0;
+            ushort fixedOff = 0;
+            for (int i = 0; i < srcDef.Columns.Count; i++)
+            {
+                ColumnDescriptor c = srcDef.Columns[i];
+                if (!oldPhysToNewPhys!.TryAdd(c.PhysicalNumber, (ushort)i))
+                {
+                    return CompactResult.Fail(
+                        CompactFailureKind.Malformed,
+                        $"table '{source.Object.Name}' has duplicate PhysicalNumber {c.PhysicalNumber}");
+                }
+                ushort newVarIdx = varCount;
+                if (!c.IsFixed)
+                {
+                    varCount++;
+                }
+                ushort newFixedOff = 0;
+                if (c.IsFixed && !c.IsMaskBoolean)
+                {
+                    newFixedOff = fixedOff;
+                    if ((uint)fixedOff + (uint)c.Length > ushort.MaxValue)
+                    {
+                        return CompactResult.Fail(
+                            CompactFailureKind.Malformed,
+                            $"table '{source.Object.Name}' fixed column offset overflows UInt16 at column '{c.Name}'");
+                    }
+                    fixedOff = (ushort)(fixedOff + c.Length);
+                }
+                colSpecs[i] = new ColumnSpec(
+                    c.Name,
+                    c.TypeCode,
+                    (ushort)i,
+                    newVarIdx,
+                    (ushort)c.ColumnId,
+                    c.TypeCode is NativeTypes.Text or NativeTypes.Memo ? sortTypeInfo : c.TypeInfo,
+                    c.Flags,
+                    c.ExtendedFlags,
+                    newFixedOff,
+                    (ushort)c.Length);
+            }
+            if (varCount != srcDef.VariableColumns)
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.Malformed,
+                    $"table '{source.Object.Name}' variable column count {varCount} does not match TableDef VariableColumns={srcDef.VariableColumns}");
+            }
+        }
+        else
+        {
+            for (int i = 0; i < srcDef.Columns.Count; i++)
+            {
+                ColumnDescriptor c = srcDef.Columns[i];
+                colSpecs[i] = new ColumnSpec(
+                    c.Name,
+                    c.TypeCode,
+                    (ushort)c.PhysicalNumber,
+                    (ushort)c.VariableIndex,
+                    (ushort)c.ColumnId,
+                    c.TypeCode is NativeTypes.Text or NativeTypes.Memo ? sortTypeInfo : c.TypeInfo,
+                    c.Flags,
+                    c.ExtendedFlags,
+                    (ushort)c.FixedOffset,
+                    (ushort)c.Length);
+            }
+        }
+
+        // Identify LVAL columns in the same order as source LongValueMaps (or LVAL-backed columns), remapping
+        // PhysicalNumber when columns were renumbered to ordinal order.
+        ushort[] lvalPhysCols;
+        if (srcDef.LongValueMaps.Count > 0)
+        {
+            lvalPhysCols = new ushort[srcDef.LongValueMaps.Count];
+            for (int i = 0; i < srcDef.LongValueMaps.Count; i++)
+            {
+                ushort srcPhys = srcDef.LongValueMaps[i].PhysicalNumber;
+                if (renumberColumns)
+                {
+                    if (!oldPhysToNewPhys!.TryGetValue(srcPhys, out ushort mappedPhys))
+                    {
+                        return CompactResult.Fail(
+                            CompactFailureKind.Malformed,
+                            $"table '{source.Object.Name}' LVAL map references unknown PhysicalNumber {srcPhys}");
+                    }
+                    lvalPhysCols[i] = mappedPhys;
+                }
+                else
+                {
+                    lvalPhysCols[i] = srcPhys;
+                }
+            }
+        }
+        else
+        {
+            var inferredLval = new List<ushort>();
+            for (int i = 0; i < srcDef.Columns.Count; i++)
+            {
+                if (srcDef.Columns[i].UsesLongValueStorage)
+                {
+                    inferredLval.Add(colSpecs[i].PhysicalNumber);
+                }
+            }
+            lvalPhysCols = [.. inferredLval];
+        }
 
         // Reorder logical & physical indexes alphabetically by name (LogicalNumber 0..N-1, PhysicalNumber 0..M-1)
         // matching ACE compact output (r-q51-codecs-props-compact/compact-accdb-to-accdb page 41: IX_K = 0, PK_T = 1).
@@ -1067,6 +1169,34 @@ public static class DatabaseCompactor
             }
         }
 
+        var remappedPhysicalColumns = new IReadOnlyList<IndexColumn>[orderedPhysical.Count];
+        for (int pIdx = 0; pIdx < orderedPhysical.Count; pIdx++)
+        {
+            IReadOnlyList<IndexColumn> srcCols = orderedPhysical[pIdx].Columns;
+            if (!renumberColumns)
+            {
+                remappedPhysicalColumns[pIdx] = srcCols;
+                continue;
+            }
+            var mappedCols = new IndexColumn[srcCols.Count];
+            for (int cIdx = 0; cIdx < srcCols.Count; cIdx++)
+            {
+                IndexColumn ic = srcCols[cIdx];
+                if (!oldPhysToNewPhys!.TryGetValue(ic.PhysicalNumber, out ushort mappedColPhys))
+                {
+                    return CompactResult.Fail(
+                        CompactFailureKind.Malformed,
+                        $"table '{source.Object.Name}' physical index {pIdx} references unknown PhysicalNumber {ic.PhysicalNumber}");
+                }
+                mappedCols[cIdx] = ic with { PhysicalNumber = mappedColPhys };
+            }
+            remappedPhysicalColumns[pIdx] = mappedCols;
+        }
+
+        // Allocate TableDef page and UsageMap page first (exact ACE allocation order).
+        uint tdefPage = AllocatePage(pages, d);
+        uint mapPage = AllocatePage(pages, d);
+
         // Compute usage map slot layout:
         //   Slot 0: data owned
         //   Slot 1: data free
@@ -1083,7 +1213,7 @@ public static class DatabaseCompactor
 
         // Build provisional TableDefinition so RowEncoder uses the exact target column metadata.
         var provisionalPhys = orderedPhysical.Select((p, idx) => new PhysicalIndexSpec(
-            p.Columns,
+            remappedPhysicalColumns[idx],
             new RowLocator(mapPage, (byte)(2 + (lvalPhysCols.Length * 2) + idx)),
             RootPage: 0,
             p.Flags,
@@ -1152,10 +1282,33 @@ public static class DatabaseCompactor
         bool hasAutoValue = false;
         int maxAuto = 0;
 
-        uint currentDataPage = 0;
-        for (int rIdx = 0; rIdx < source.Rows.Count; rIdx++)
+        IReadOnlyList<SourceRawRow> rowsToWrite;
+        if (renumberColumns)
         {
-            SourceRawRow srcRow = source.Rows[rIdx];
+            var remappedRows = new List<SourceRawRow>(source.Rows.Count);
+            foreach (SourceRawRow srcRow in source.Rows)
+            {
+                var remappedFields = new Dictionary<int, SourceFieldData>(srcRow.FieldsByPhysicalNumber.Count);
+                foreach (KeyValuePair<int, SourceFieldData> kv in srcRow.FieldsByPhysicalNumber)
+                {
+                    if (oldPhysToNewPhys!.TryGetValue(kv.Key, out ushort mappedPhys))
+                    {
+                        remappedFields[mappedPhys] = kv.Value;
+                    }
+                }
+                remappedRows.Add(new SourceRawRow(remappedFields));
+            }
+            rowsToWrite = remappedRows;
+        }
+        else
+        {
+            rowsToWrite = source.Rows;
+        }
+
+        uint currentDataPage = 0;
+        for (int rIdx = 0; rIdx < rowsToWrite.Count; rIdx++)
+        {
+            SourceRawRow srcRow = rowsToWrite[rIdx];
             EncodedField[] encoded = EncodeRowFields(targetDef, srcRow, lvalWriters, pages, d);
             if (!RowEncoder.TryEncode(targetDef, encoded, d, out byte[]? rowBytes, out string? rowFail))
             {
@@ -1246,7 +1399,7 @@ public static class DatabaseCompactor
         var indexOwnedPages = new List<uint[]>(orderedPhysical.Count);
         for (int pIdx = 0; pIdx < orderedPhysical.Count; pIdx++)
         {
-            PhysicalIndex phys = orderedPhysical[pIdx];
+            PhysicalIndex phys = targetDef.PhysicalIndexes[pIdx];
             CompactResult? ixFail = BuildPhysicalIndex(
                 targetDef, phys, placedRows, targetSort, pages, tdefPage, d,
                 out uint rootPage, out uint[] owned, out uint entryCount, out uint uniqueCount);
