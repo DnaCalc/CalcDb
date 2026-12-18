@@ -258,7 +258,8 @@ public sealed record AlterModifyColumnRequest(
     string? DefaultValue = null,
     int? CounterSeed = null,
     int? CounterIncrement = null,
-    bool SetRequired = false);
+    bool SetRequired = false,
+    IMutationRuleBinder? RuleBinder = null);
 
 /// <summary>
 /// A typed SQL/ADO <c>ALTER TABLE ... DROP COLUMN ...</c> request (W-07 / R-CAT-1;
@@ -6124,6 +6125,49 @@ public sealed partial class SchemaWriter
         if (ScalarCodecs.IsCalculated(col, _d.Payload) || col.CalculatedResultType is not null)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlCalculatedColumn: ALTER TABLE ALTER COLUMN on calculated column '{col.Name}' is not recorded"), default, _pageCount);
+        }
+        if (table.Columns.Any(c => ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null))
+        {
+            // evidence/r-cplx-rebuild/calc-schema-change (c1a2d8eff3.a1 calls 77..80, 84): shared ACCDB SQL
+            // ALTER TABLE ... ALTER COLUMN B TEXT(10) on a table whose calculated column(s) reference a missing/renamed
+            // field fails DAO 3799 ("Could not find field 'A'.") with 0 bytes written. All other ALTER COLUMN shapes
+            // on tables containing calculated columns (valid calculated expressions, ADO/exclusive routes, NOT NULL,
+            // SET/DROP DEFAULT, COUNTER, indexed/AutoNumber targets) are unrecorded and refuse by name.
+            if (!isJet4Mdb
+                && !workspace.IsExclusiveSession(_cache)
+                && request.Route == SchemaRoute.Sql
+                && request.Kind == AlterColumnKind.ModifyTypeOrSize
+                && !col.IsAutoNumber
+                && !ColumnIsIndexed(table, col)
+                && request.RuleBinder is { } calcBinder)
+            {
+                byte[]? calcRawLvProp = TryReadTableLvPropRaw(entry, EffectiveOverlay(workspace));
+                PropertyBlob? calcBlob = calcRawLvProp is { Length: > 0 } ? PropertyBlob.Read(calcRawLvProp, out _) : null;
+                if (calcBlob is not null)
+                {
+                    foreach (ColumnDescriptor calcCol in table.Columns)
+                    {
+                        if (calcCol.CalculatedResultType is null && !ScalarCodecs.IsCalculated(calcCol, _d.Payload))
+                        {
+                            continue;
+                        }
+                        PropertyMap? calcMap = calcBlob.Map(PropertySectionKind.ColumnValues, calcCol.Name);
+                        StoredProperty? exprProp = calcMap?.Properties.FirstOrDefault(static p => string.Equals(p.Name, "Expression", StringComparison.OrdinalIgnoreCase));
+                        if (exprProp is null)
+                        {
+                            continue;
+                        }
+                        PropertyValue decoded = PropertyBlob.Decode(exprProp);
+                        string? exprText = decoded.Failure is null ? decoded.Text?.TrimEnd('\0') : null;
+                        if (!string.IsNullOrWhiteSpace(exprText)
+                            && calcBinder.FindMissingCalculatedField(table, calcCol, exprText) is { } missingField)
+                        {
+                            return new SchemaOutcome(new SchemaRefusal(3799, null, $"Could not find field '{missingField}'."), default, _pageCount);
+                        }
+                    }
+                }
+            }
+            return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlAlterColumnOnCalculatedTable: ALTER TABLE ALTER COLUMN '{col.Name}' ({request.Kind}) on table '{entry.Name}' with calculated columns is not recorded"), default, _pageCount);
         }
         if (request.Kind == AlterColumnKind.ReseedCounter)
         {
