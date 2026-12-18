@@ -36,3 +36,16 @@ that differ.
 (r-sort-3/create-keys-accdb), not the pinned `IndexData` rule, which drops the final byte; it is written from II-05 §6
 and the native records. Unsupported sort orders are refused (NotModelled.SortOrder), not written with the reference's
 General – Legacy fallback.
+
+## AMD win-libm (MIT License)
+
+Source: <https://github.com/amd/win-libm>, immutable commit `6121d02aef0c775947d5dc655d7fc4ccfe2144ab`
+(`https://github.com/amd/win-libm/tree/6121d02aef0c775947d5dc655d7fc4ccfe2144ab`), adapted via CalcVBA
+`crates/calcvba-lib/src/trig.rs` (MIT). Ported for `W-02/685w` / `R-EXPR-1` / `BUG-SMP-067` to match ACE 16's
+exact SSE2 unfused `Sin`/`Cos`/`Tan` bit patterns (`evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb`,
+`evidence/r-expr-1b/num-sqr-exp-log-trig`, `evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb`).
+
+| File | Upstream provenance | Bytes | SHA-256 | Kind | Used in |
+| --- | --- | ---: | --- | --- | --- |
+| `third_party/amd-win-libm/LICENSE` | `amd/win-libm` commit `6121d02aef0c775947d5dc655d7fc4ccfe2144ab` | 1388 | `bceb3fd1606773992646428ef1e17f894ed1c4b1d3a40712a1a55119823d6ae7` | licence | distributed with `TrigKernel.cs` |
+| `src/CalcDb.Values/TrigKernel.cs` | SSE2 unfused `sin`/`cos` kernels & Payne-Hanek reducer (`6121d02aef0c775947d5dc655d7fc4ccfe2144ab` via CalcVBA `trig.rs`) | 14384 | `27c91a08b24ea916e71e06d50d2c0522dafe9c038b9953bba5c950ff90f9032e` | adapted code | `CalcDb.Values.TrigKernel` (`CalcDb.Expressions`: `Sin`, `Cos`, `Tan`) |
