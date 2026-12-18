@@ -176,9 +176,11 @@ public static class LocaleTextKeys
         {
             // evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-cs.accdb p45):
             // 0x0405 (1029/0) also admits 'ý' (GeneralLegacy 0x76 sec 0x0E) and 'ž' (0x79 0x05).
+            // evidence/r-q85-ready-gate/locale-text-keys-french-spanish-danish-czech-accdb (8f142b2930.a1 pCs q85-loc-cs.accdb p45):
+            // 0x0405 (1029/0) also admits 'ť' (GeneralLegacy 0x6D sec 0x14; "žluť" = 7F 79 05 5E 6F 6D 01 02 02 02 14 00).
             foreach (char c in units)
             {
-                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || c is 'ý' or 'ž'))
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || c is 'ý' or 'ž' or 'ť'))
                 {
                     return false;
                 }

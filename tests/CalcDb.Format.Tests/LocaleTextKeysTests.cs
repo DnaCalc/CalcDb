@@ -406,4 +406,95 @@ public sealed class LocaleTextKeysTests
             Assert.False(LocaleTextKeys.TryEncode(lt, ch, true, buf, out _));
         }
     }
+
+    [Fact]
+    public void French_Spanish_Danish_and_Czech_r_q85_keys_order_and_negative_boundaries_match_ACE_8f14()
+    {
+        // evidence/r-q85-ready-gate/locale-text-keys-french-spanish-danish-czech-accdb/r-q85-ready-gate.locale-text-keys-french-spanish-danish-czech-accdb.8f142b2930.a1.json
+        // (pFr/pEs/pDa/pCs page 45 ix_w B-tree entries, R-SORT-3, SORT-CHECK, W-04/weight-tables-per-sort-order).
+
+        // 1. French 0x040C (1036/0): backward diacritic secondary-weight reversal + œ -> 64 51 expansion.
+        TextSortOrder fr = new(LocaleTextKeys.FrenchId, 0, 0);
+        Assert.Equal([0x7F, 0x4D, 0x64, 0x6D, 0x51, 0x01, 0x00], EncodeLocale(fr, "cote"));
+        Assert.Equal([0x7F, 0x4D, 0x64, 0x6D, 0x51, 0x01, 0x02, 0x02, 0x12, 0x00], EncodeLocale(fr, "côte"));
+        Assert.Equal([0x7F, 0x4D, 0x64, 0x6D, 0x51, 0x01, 0x0E, 0x00], EncodeLocale(fr, "coté"));
+        Assert.Equal([0x7F, 0x4D, 0x64, 0x6D, 0x51, 0x01, 0x0E, 0x02, 0x12, 0x00], EncodeLocale(fr, "côté"));
+        Assert.Equal([0x7F, 0x51, 0x6D, 0x51, 0x01, 0x0E, 0x02, 0x0E, 0x00], EncodeLocale(fr, "été"));
+        Assert.Equal([0x7F, 0x64, 0x51, 0x6F, 0x71, 0x69, 0x51, 0x01, 0x00], EncodeLocale(fr, "œuvre"));
+        AssertStrictOrder(fr, ["cote", "côte", "coté", "côté", "été", "œuvre"]);
+
+        // 2. Spanish 0x040A (1034/0): á secondary, ñ -> 63 04, ch -> 4E 04, ll -> 5F 04.
+        TextSortOrder es = new(LocaleTextKeys.SpanishId, 0, 0);
+        Assert.Equal([0x7F, 0x4A, 0x69, 0x4C, 0x64, 0x5E, 0x01, 0x00], EncodeLocale(es, "arbol"));
+        Assert.Equal([0x7F, 0x4A, 0x69, 0x4C, 0x64, 0x5E, 0x01, 0x0E, 0x00], EncodeLocale(es, "árbol"));
+        Assert.Equal([0x7F, 0x4D, 0x4A, 0x62, 0x64, 0x01, 0x00], EncodeLocale(es, "cano"));
+        Assert.Equal([0x7F, 0x4D, 0x4A, 0x63, 0x04, 0x4A, 0x01, 0x00], EncodeLocale(es, "caña"));
+        Assert.Equal([0x7F, 0x4D, 0x59, 0x51, 0x5E, 0x64, 0x01, 0x00], EncodeLocale(es, "cielo"));
+        Assert.Equal([0x7F, 0x4E, 0x04, 0x59, 0x4D, 0x64, 0x01, 0x00], EncodeLocale(es, "chico"));
+        Assert.Equal([0x7F, 0x5E, 0x6F, 0x62, 0x4A, 0x01, 0x00], EncodeLocale(es, "luna"));
+        Assert.Equal([0x7F, 0x5F, 0x04, 0x4A, 0x71, 0x51, 0x01, 0x00], EncodeLocale(es, "llave"));
+        AssertStrictOrder(es, ["arbol", "árbol", "cano", "caña", "cielo", "chico", "luna", "llave"]);
+
+        // 3. Danish 0x0406 (1030/0): a < z < æ < Æble < ø < å < aa.
+        TextSortOrder da = new(LocaleTextKeys.DanishId, 0, 0);
+        Assert.Equal([0x7F, 0x4A, 0x01, 0x00], EncodeLocale(da, "a"));
+        Assert.Equal([0x7F, 0x78, 0x01, 0x00], EncodeLocale(da, "z"));
+        Assert.Equal([0x7F, 0x79, 0x04, 0x01, 0x00], EncodeLocale(da, "æ"));
+        Assert.Equal([0x7F, 0x79, 0x04, 0x4C, 0x5E, 0x51, 0x01, 0x00], EncodeLocale(da, "Æble"));
+        Assert.Equal([0x7F, 0x79, 0x06, 0x01, 0x00], EncodeLocale(da, "ø"));
+        Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x00], EncodeLocale(da, "å"));
+        Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], EncodeLocale(da, "aa"));
+        AssertStrictOrder(da, ["a", "z", "æ", "Æble", "ø", "å", "aa"]);
+
+        // 4. Czech 0x0405 (1029/0): č -> 4E 03, ch -> 58 03, ř -> 6A 04, ž -> 79 05, ý -> 76 sec 0E, ť -> 6D sec 14.
+        TextSortOrder cs = new(LocaleTextKeys.CzechId, 0, 0);
+        Assert.Equal([0x7F, 0x4D, 0x51, 0x6B, 0x5C, 0x76, 0x01, 0x00], EncodeLocale(cs, "cesky"));
+        Assert.Equal([0x7F, 0x4E, 0x03, 0x51, 0x6B, 0x5C, 0x76, 0x01, 0x02, 0x02, 0x02, 0x02, 0x0E, 0x00], EncodeLocale(cs, "český"));
+        Assert.Equal([0x7F, 0x57, 0x69, 0x64, 0x58, 0x03, 0x01, 0x00], EncodeLocale(cs, "hroch"));
+        Assert.Equal([0x7F, 0x58, 0x03, 0x4A, 0x6D, 0x4A, 0x01, 0x00], EncodeLocale(cs, "chata"));
+        Assert.Equal([0x7F, 0x6A, 0x04, 0x51, 0x5C, 0x4A, 0x01, 0x00], EncodeLocale(cs, "řeka"));
+        Assert.Equal([0x7F, 0x79, 0x05, 0x5E, 0x6F, 0x6D, 0x01, 0x02, 0x02, 0x02, 0x14, 0x00], EncodeLocale(cs, "žluť"));
+        Assert.Equal([0x7F, 0x6D, 0x01, 0x14, 0x00], EncodeLocale(cs, "ť"));
+        Assert.Equal([0x80, 0x92, 0xFE, 0xEB, 0xFF, 0x00], EncodeLocale(cs, "ť", ascending: false));
+        AssertStrictOrder(cs, ["cesky", "český", "hroch", "chata", "řeka", "žluť"]);
+
+        // 5. Negative boundaries: unrecorded characters (incl. uppercase 'Ť', 'Ž', 'Ř', 'Š', 'Ý', 'Ñ', 'Œ') and unsupported
+        //    sort versions/reserved bytes fail closed as NotModelled.SortOrder (TryEncode == false).
+        byte[] buf = new byte[64];
+        foreach (string unrecorded in new[] { "Ť", "Ž", "Ř", "Š", "Ý", "ě", "ď", "ň", "ů", "α", "я", "\u05D0" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(cs, unrecorded, true, buf, out _), $"Czech should refuse unrecorded '{unrecorded}'");
+        }
+        foreach (string unrecorded in new[] { "ÿ", "ù", "î", "ï", "Œ", "ž", "ť", "α", "я", "\u05D0" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(fr, unrecorded, true, buf, out _), $"French should refuse unrecorded '{unrecorded}'");
+        }
+        foreach (string unrecorded in new[] { "Ñ", "í", "ó", "ú", "ž", "ť", "α", "я", "\u05D0" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(es, unrecorded, true, buf, out _), $"Spanish should refuse unrecorded '{unrecorded}'");
+        }
+        foreach (string unrecorded in new[] { "é", "ž", "ť", "œ", "亜", "\u05D0" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(da, unrecorded, true, buf, out _), $"Danish should refuse unrecorded '{unrecorded}'");
+        }
+        foreach (ushort id in new[] { LocaleTextKeys.FrenchId, LocaleTextKeys.SpanishId, LocaleTextKeys.DanishId, LocaleTextKeys.CzechId })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(new TextSortOrder(id, 0, 1), "a", true, buf, out _));
+            Assert.False(LocaleTextKeys.TryEncode(new TextSortOrder(id, 1, 0), "a", true, buf, out _));
+        }
+
+        static void AssertStrictOrder(TextSortOrder order, string[] words)
+        {
+            for (int i = 1; i < words.Length; i++)
+            {
+                byte[] prevAsc = EncodeLocale(order, words[i - 1], ascending: true);
+                byte[] currAsc = EncodeLocale(order, words[i], ascending: true);
+                Assert.True(prevAsc.AsSpan().SequenceCompareTo(currAsc) < 0, $"{order}: expected '{words[i - 1]}' < '{words[i]}'");
+
+                byte[] prevDesc = EncodeLocale(order, words[i - 1], ascending: false);
+                byte[] currDesc = EncodeLocale(order, words[i], ascending: false);
+                Assert.True(prevDesc.AsSpan().SequenceCompareTo(currDesc) > 0, $"{order}: expected desc '{words[i - 1]}' > '{words[i]}'");
+            }
+        }
+    }
 }
