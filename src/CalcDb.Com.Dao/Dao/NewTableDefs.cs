@@ -275,10 +275,11 @@ internal sealed unsafe class NewTableDefObject : DaoObject
             notWritten = $"TableDefs.Append of draft TableDef '{Name}' with table-level ValidationText without ValidationRule is not recorded (r-q49-dt2-draftprops/draft-field-valrule-*, draft-props-full-*)";
             return null;
         }
+        bool targetIsJet4 = _database.Profile.Format == FileFormat.Jet4;
         List<NewField> fields = [];
         foreach (NewFieldObject f in Fields.Members)
         {
-            if (f.ToNewField(forAttachedTable: false, out string? fieldNotWritten, out string? fieldNotModelled) is not { } field)
+            if (f.ToNewField(forAttachedTable: false, out string? fieldNotWritten, out string? fieldNotModelled, targetIsJet4) is not { } field)
             {
                 notWritten = fieldNotWritten;
                 notModelledCode = fieldNotModelled;
@@ -878,7 +879,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return result;
     }
 
-    public NewField? ToNewField(bool forAttachedTable, out string? notWritten, out string? notModelledCode)
+    public NewField? ToNewField(bool forAttachedTable, out string? notWritten, out string? notModelledCode, bool targetIsJet4 = false)
     {
         notWritten = null;
         notModelledCode = null;
@@ -921,11 +922,11 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) is not recorded (Text DAO 3001 is recorded in r-q49-dt2-draftprops/draft-props-errors-*)";
                 return null;
             }
-            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 124, 144, 169, 194, 229, 249, 269, 294):
+            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 seq 124, 144, 169, 194, 229, 249, 269, 294):
             // ACCDB draft dbLong with Attributes = 17 (dbFixedField | dbAutoIncrField) lowers to AutoNumber (NewFieldType.Counter).
             bool allowedDraftAttrs = _attributes == 0
                 || (!IsAttachedDecimal && _attributes == 16 && Type is DbLong or DbGUID or DbText)
-                || (!IsAttachedDecimal && !_isJet4 && _attributes == 17 && Type == DbLong)
+                || (!IsAttachedDecimal && !(_isJet4 || targetIsJet4) && _attributes == 17 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 1 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 2 && Type == DbText);
             if (!allowedDraftAttrs)

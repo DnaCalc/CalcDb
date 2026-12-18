@@ -197,6 +197,30 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
             Assert.Equal(unchecked((int)0x800A0BCD), valFail.Scode);
             Assert.Equal("ADODB.Field", valFail.Source);
         }
+        foreach (int skip in new[] { 0, 1, 2 })
+        {
+            Ok(Method(rs, "MoveFirst"));
+            Ok(Method(rs, "MovePrevious"));
+            Ok(Method(rs, "Find", "K = 10", skip, -1));
+            Assert.True(BoolValue(Ok(Get(rs, "BOF"))));
+            Assert.False(BoolValue(Ok(Get(rs, "EOF"))));
+            Assert.Equal(-2, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
+            Failure valFail = Fail(Get(idField, "Value"));
+            Assert.Equal(unchecked((int)0x800A0BCD), valFail.Scode);
+            Assert.Equal("ADODB.Field", valFail.Source);
+        }
+        foreach (int skip in new[] { 0, 1, 2 })
+        {
+            Ok(Method(rs, "MoveFirst"));
+            Ok(Method(rs, "MovePrevious"));
+            Failure findFail = Fail(Method(rs, "Find", "K = 10", skip, -1, 0));
+            Assert.Equal(unchecked((int)0x800A0BCD), findFail.Scode);
+            Assert.Equal("ADODB.Recordset", findFail.Source);
+            Assert.Equal(-2, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
+            Failure valFail = Fail(Get(idField, "Value"));
+            Assert.Equal(unchecked((int)0x800A0BCD), valFail.Scode);
+            Assert.Equal("ADODB.Field", valFail.Source);
+        }
         foreach ((int skip, int expectedId) in new[] { (0, 4), (1, 4), (2, 3) })
         {
             Ok(Method(rs, "MoveLast"));
@@ -212,6 +236,30 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
             Ok(Method(rs, "MoveLast"));
             Ok(Method(rs, "MoveNext"));
             Failure findFail = Fail(Method(rs, "Find", "K = 10", skip, -1, 0));
+            Assert.Equal(unchecked((int)0x800A0BCD), findFail.Scode);
+            Assert.Equal("ADODB.Recordset", findFail.Source);
+            Assert.Equal(-3, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
+            Failure valFail = Fail(Get(idField, "Value"));
+            Assert.Equal(unchecked((int)0x800A0BCD), valFail.Scode);
+            Assert.Equal("ADODB.Field", valFail.Source);
+        }
+        foreach (int skip in new[] { 0, 1, 2 })
+        {
+            Ok(Method(rs, "MoveLast"));
+            Ok(Method(rs, "MoveNext"));
+            Ok(Method(rs, "Find", "K = 10", skip, 1));
+            Assert.False(BoolValue(Ok(Get(rs, "BOF"))));
+            Assert.True(BoolValue(Ok(Get(rs, "EOF"))));
+            Assert.Equal(-3, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
+            Failure valFail = Fail(Get(idField, "Value"));
+            Assert.Equal(unchecked((int)0x800A0BCD), valFail.Scode);
+            Assert.Equal("ADODB.Field", valFail.Source);
+        }
+        foreach (int skip in new[] { 0, 1, 2 })
+        {
+            Ok(Method(rs, "MoveLast"));
+            Ok(Method(rs, "MoveNext"));
+            Failure findFail = Fail(Method(rs, "Find", "K = 10", skip, 1, 0));
             Assert.Equal(unchecked((int)0x800A0BCD), findFail.Scode);
             Assert.Equal("ADODB.Recordset", findFail.Source);
             Assert.Equal(-3, Int32Value(Ok(Get(rs, "AbsolutePosition"))));
@@ -243,6 +291,21 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
         }
         Ok(Method(rss, "Close"));
         Ok(Method(cn, "Close"));
+
+        // Live CreateQueryDef braced/underscore names + Close/Reopen collation order (5b8e327f08.a1 seq 52-59, 95-121)
+        string liveQdPath = TempPath("w153_q77_q3_liveqd.accdb");
+        DatabaseObject liveDb = CreateDaoDatabase(liveQdPath, DbVersion120);
+        Ok(Method(liveDb, "Execute", "CREATE TABLE Emp (EmpId LONG CONSTRAINT PK_Emp PRIMARY KEY)", DbVersion120));
+        Ok(Method(liveDb, "CreateQueryDef", "M_Qry", "SELECT EmpId FROM Emp"));
+        Ok(Method(liveDb, "CreateQueryDef", "{BraceQry}", "SELECT EmpId FROM Emp"));
+        Ok(Method(liveDb, "CreateQueryDef", "_UnderQry", "SELECT EmpId FROM Emp"));
+        Ok(Method(liveDb, "CreateQueryDef", "A_Qry", "SELECT EmpId FROM Emp"));
+        Ok(Method(liveDb, "Close"));
+
+        DatabaseObject liveReopened = OpenDaoPath(liveQdPath, readOnly: true);
+        DispatchObject liveQds = Recover<DispatchObject>(Ok(Get(liveReopened, "QueryDefs")));
+        Assert.Equal(expectedQueries, ReadIndexedNames(liveQds, 4));
+        Ok(Method(liveReopened, "Close"));
     }
 
     // -------------------------------------------------------------------------
@@ -430,6 +493,18 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
         Failure mdbFail = Fail(Method(mdbTds, "Append", mdbTd));
         Assert.Equal(FailureKind.NotModelled, mdbFail.Kind);
         Assert.StartsWith("NotModelled.DraftFieldAttributesAppend:", mdbFail.Description);
+
+        // Negative boundary 5 (Gate 4 Finding 4): ACCDB-created draft dbLong with Attributes=17 appended to a Jet 4 MDB TableDef stays refused.
+        DatabaseObject accdbSrc = OpenDaoPath(accdbPath, readOnly: false);
+        DispatchObject accdbDraftTd = Recover<DispatchObject>(Ok(Method(accdbSrc, "CreateTableDef", "TSrc")));
+        DispatchObject crossDbField = Recover<DispatchObject>(Ok(Method(accdbDraftTd, "CreateField", "Id", 4)));
+        Ok(Put(crossDbField, "Attributes", 17));
+        DispatchObject mdbCrossTd = Recover<DispatchObject>(Ok(Method(mdb, "CreateTableDef", "TMdbCross17")));
+        Ok(Method(Recover<DispatchObject>(Ok(Get(mdbCrossTd, "Fields"))), "Append", crossDbField));
+        Failure crossDbFail = Fail(Method(mdbTds, "Append", mdbCrossTd));
+        Assert.Equal(FailureKind.NotModelled, crossDbFail.Kind);
+        Assert.StartsWith("NotModelled.DraftFieldAttributesAppend:", crossDbFail.Description);
+        Ok(Method(accdbSrc, "Close"));
         Ok(Method(mdb, "Close"));
     }
 
@@ -495,7 +570,7 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
         DispatchObject afNt = Item(arsf, "C_NText");
         DispatchObject afNu = Item(arsf, "C_Num");
 
-        // Unrecorded adWChar (130) members stay refused by name on Client Static ReadOnly:
+        // Unrecorded adWChar (130) members and operations stay refused by name on Client Static ReadOnly:
         Failure attrFail = Fail(Get(afNc, "Attributes"));
         Assert.Equal(FailureKind.NotModelled, attrFail.Kind);
         Assert.StartsWith("NotModelled.AdoFixedCharAttributes:", attrFail.Description);
@@ -507,6 +582,26 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
         Failure propsFail = Fail(Get(afNc, "Properties"));
         Assert.Equal(FailureKind.NotModelled, propsFail.Kind);
         Assert.StartsWith("NotModelled.AdoFixedCharProperties:", propsFail.Description);
+
+        Failure findFixedFail = Fail(Method(ars, "Find", "C_NChar = 'abc'"));
+        Assert.Equal(FailureKind.NotModelled, findFixedFail.Kind);
+        Assert.StartsWith("NotModelled.AdoFixedCharFind:", findFixedFail.Description);
+
+        Failure filterFixedFail = Fail(Put(ars, "Filter", "C_NChar = 'abc'"));
+        Assert.Equal(FailureKind.NotModelled, filterFixedFail.Kind);
+        Assert.StartsWith("NotModelled.AdoFixedCharFilter:", filterFixedFail.Description);
+
+        Failure sortFixedFail = Fail(Put(ars, "Sort", "C_NChar"));
+        Assert.Equal(FailureKind.NotModelled, sortFixedFail.Kind);
+        Assert.StartsWith("NotModelled.AdoFixedCharSort:", sortFixedFail.Description);
+
+        Failure getRowsFixedFail = Fail(Method(ars, "GetRows", -1));
+        Assert.Equal(FailureKind.NotModelled, getRowsFixedFail.Kind);
+        Assert.StartsWith("NotModelled.AdoFixedCharGetRows:", getRowsFixedFail.Description);
+
+        Failure getStringFixedFail = Fail(Method(ars, "GetString", 2, -1));
+        Assert.Equal(FailureKind.NotModelled, getStringFixedFail.Kind);
+        Assert.StartsWith("NotModelled.AdoFixedCharGetString:", getStringFixedFail.Description);
 
         (int Id, byte Tiny, double DateBits, string NChar, string NVarChar, string NText, decimal Num, byte Scale)[] expectedRows =
         [
@@ -562,6 +657,22 @@ public sealed unsafe class Wave153DaoCrosstabGuardAndR77Tests : ComManagedTestBa
         Failure adoxTypeFail = Fail(Get(adoxNc, "Type"));
         Assert.Equal(FailureKind.NotModelled, adoxTypeFail.Kind);
         Assert.StartsWith("NotModelled.AdoxColumnFixedChar:", adoxTypeFail.Description);
+
+        // Unrecorded OpenSchema(adSchemaColumns) on fixed-length NCHAR stays refused by name (Gate 4 Finding 5).
+        Failure schemaColsFail = Fail(Method(cn, "OpenSchema", 4));
+        Assert.Equal(FailureKind.NotModelled, schemaColsFail.Kind);
+        Assert.StartsWith("NotModelled.AdoOpenSchemaColumnFixedChar:", schemaColsFail.Description);
+
+        // Unrecorded ActualSize on a NULL NCHAR cell stays refused by name (Gate 4 Finding 3).
+        Ok(Method(cn, "Execute", "INSERT INTO AnsiT1 (Id, C_NChar) VALUES (4, NULL)", Missing(), 128));
+        AdoRecordsetObject nullRs = CreateAdoRecordset();
+        Ok(Put(nullRs, "CursorLocation", 3));
+        Ok(Method(nullRs, "Open", "SELECT C_NChar FROM AnsiT1 WHERE Id = 4", cn, 3, 1, 1));
+        DispatchObject nullNc = Item(Recover<DispatchObject>(Ok(Get(nullRs, "Fields"))), 0);
+        Failure nullActualSizeFail = Fail(Get(nullNc, "ActualSize"));
+        Assert.Equal(FailureKind.NotModelled, nullActualSizeFail.Kind);
+        Assert.StartsWith("NotModelled.AdoFixedCharActualSize:", nullActualSizeFail.Description);
+        Ok(Method(nullRs, "Close"));
 
         Ok(Method(cn, "Close"));
 

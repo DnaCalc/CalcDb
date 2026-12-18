@@ -84,6 +84,12 @@ internal static unsafe class AdoBulk
         for (int i = 0; i < colOrdinals!.Length; i++)
         {
             AdoFieldDescriptor colDesc = allCols[colOrdinals[i]];
+            if (colDesc.AdoType == 130)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFixedCharGetRows",
+                    $"Recordset.GetRows over fixed-length NCHAR column '{colDesc.Name}' (adWChar 130) is not recorded"));
+            }
             if (colDesc.IsBaseTableColumn && colDesc.AdoType is 204 or 205)
             {
                 if (rs.IsMdb)
@@ -301,6 +307,15 @@ internal static unsafe class AdoBulk
         int startIndex = rs.CurrentViewPosition;
         int limit = numRows == -1 ? int.MaxValue : numRows;
         int colCount = rs.ColumnDescriptors.Length;
+        for (int c = 0; c < colCount; c++)
+        {
+            if (rs.ColumnDescriptors[c].AdoType == 130)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFixedCharGetString",
+                    $"Recordset.GetString over fixed-length NCHAR column '{rs.ColumnDescriptors[c].Name}' (adWChar 130) is not recorded"));
+            }
+        }
         var sb = new StringBuilder();
         int current = startIndex;
         int count = 0;

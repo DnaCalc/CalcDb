@@ -1123,6 +1123,14 @@ internal static unsafe class AdoFieldValues
     public static bool TryActualSizeOf(OwnedVariant value, AdoFieldDescriptor desc, bool isClientCursor, out int actualSize, out Failure? refusal)
     {
         refusal = null;
+        if (desc.AdoType == 130)
+        {
+            actualSize = 0;
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFixedCharActualSize",
+                $"ADO Field.ActualSize for fixed-length NCHAR column '{desc.Name}' (adWChar 130) is not recorded");
+            return false;
+        }
         VarType vt = value.Type;
         if (vt is VarType.Null or VarType.Empty)
         {
@@ -1147,14 +1155,6 @@ internal static unsafe class AdoFieldValues
             }
             actualSize = shape[0].Count < 0 ? 0 : shape[0].Count;
             return true;
-        }
-        if (desc.AdoType == 130)
-        {
-            actualSize = 0;
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoFixedCharActualSize",
-                $"ADO Field.ActualSize for fixed-length NCHAR column '{desc.Name}' (adWChar 130) is not recorded");
-            return false;
         }
         actualSize = desc.AdoType switch
         {

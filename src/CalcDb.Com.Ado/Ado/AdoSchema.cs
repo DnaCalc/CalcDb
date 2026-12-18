@@ -520,6 +520,13 @@ internal static class AdoSchema
     {
         refusal = null;
         byte typeCode = col.CalculatedResultType ?? col.TypeCode;
+        if (typeCode == NativeTypes.Text && col.IsFixed)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoOpenSchemaColumnFixedChar",
+                $"OpenSchema(adSchemaColumns) for fixed-length NCHAR column '{col.Name}' is not recorded");
+            return null;
+        }
         bool isNullable = typeCode != NativeTypes.Boolean && !col.IsAutoNumber && (!required || isView);
 
         bool isLong = typeCode is NativeTypes.Memo or NativeTypes.Ole;

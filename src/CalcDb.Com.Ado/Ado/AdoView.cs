@@ -90,6 +90,13 @@ internal sealed unsafe class AdoFilterExpression
                     adoError = AdoErrors.ItemNotFound;
                     return null;
                 }
+                if (columns[ordinal].AdoType == 130)
+                {
+                    refusal = Failure.NotModelled(
+                        singleClauseOnly ? "NotModelled.AdoFixedCharFind" : "NotModelled.AdoFixedCharFilter",
+                        $"Recordset.{(singleClauseOnly ? "Find" : "Filter")} on fixed-length NCHAR column '{columns[ordinal].Name}' (adWChar 130) is not recorded");
+                    return null;
+                }
                 branch[p] = pred with { ColumnOrdinal = ordinal };
             }
         }
@@ -1149,6 +1156,13 @@ internal sealed unsafe class AdoSortSpec
             if (adoType == 204)
             {
                 cursorEngineFailure = Failure.NotImplemented("Recordset.Sort on adVarBinary (204) column (not recorded; only Memo 203 and LongBinary 205 are recorded)");
+                return null;
+            }
+            if (adoType == 130)
+            {
+                cursorEngineFailure = Failure.NotModelled(
+                    "NotModelled.AdoFixedCharSort",
+                    $"Recordset.Sort on fixed-length NCHAR column '{columns[ordinal].Name}' (adWChar 130) is not recorded");
                 return null;
             }
             resolved[i] = new AdoSortKey(ordinal, rawKeys[i].Descending);
