@@ -203,7 +203,11 @@ public sealed class Wave139QueryDefUnionDelIdentityTests
     }
 
     [Theory]
-    [InlineData("TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In ('Q1','Q2')", false, "NotModelled.QueryDefPivotIn")]
+    // Uniformly single-quoted non-empty text PIVOT IN is now admitted per evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 QXFixed);
+    // mixed quotes, empty text literal, non-text literals, and ADO DDL stay refused as NotModelled.QueryDefPivotIn.
+    [InlineData("TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In ('Q1', \"Q2\")", false, "NotModelled.QueryDefPivotIn")]
+    [InlineData("TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In ('')", false, "NotModelled.QueryDefPivotIn")]
+    [InlineData("TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In ('Q1','Q2')", true, "NotModelled.QueryDefPivotIn")]
     [InlineData("TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In (1, 2)", false, "NotModelled.QueryDefPivotIn")]
     [InlineData("TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In (\"Q1\",\"Q2\")", true, "NotModelled.QueryDefPivotIn")]
     [InlineData("PARAMETERS [__Subform1].Form!OrderID Value; SELECT OrderID FROM Orders WHERE [__Subform1].Form!OrderID = OrderID", true, "NotModelled.QueryDefDelimitedIdentifier")]

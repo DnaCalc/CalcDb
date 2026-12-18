@@ -1197,24 +1197,44 @@ public static class QueryDefinitionCompiler
         SelectSyntax select = xtab.Select;
         if (xtab.HasPivotIn)
         {
-            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 call 22, page 46 & page 47 slot 3):
-            // DAO CreateQueryDef of TRANSFORM ... PIVOT expr In ("Q1","Q2",...) stores Attribute=9 Flag=1 Expression=pivotExpr
-            // and Attribute=6 Flag=1 Expression=full pivot clause text. Single-quoted/non-text/ADO-DDL PIVOT IN stays refused.
+            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 call 22, page 46 & page 47 slot 3)
+            // and evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 91 QXFixed; sealed fixture r-sql-2-3-sel-accdb.accdb):
+            // DAO CreateQueryDef of TRANSFORM ... PIVOT expr In ("Q1","Q2",...) or PIVOT expr IN ('b', 'a', 'zz')
+            // stores Attribute=9 Flag=1 Expression=pivotExpr and Attribute=6 Flag=1 Expression=full pivot clause text.
+            // Mixed quote styles, empty text literals, non-text literals, PARAMETERS+PIVOT IN, and ADO-DDL stay refused.
             bool admittedPivotIn = startFlag == 0
+                && select.Parameters.Count == 0
                 && !string.IsNullOrWhiteSpace(xtab.PivotClauseText)
                 && xtab.PivotIn is { Count: > 0 } pivotIn
-                && pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
-                    && item.RawText.Length >= 2
-                    && item.RawText[0] == '"'
-                    && item.RawText[^1] == '"');
+                && (pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
+                        && item.UnescapedText is { Length: > 0 }
+                        && item.RawText.Length >= 2
+                        && item.RawText[0] == '"'
+                        && item.RawText[^1] == '"')
+                    || pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
+                        && item.UnescapedText is { Length: > 0 }
+                        && item.RawText.Length >= 2
+                        && item.RawText[0] == '\''
+                        && item.RawText[^1] == '\''));
             if (!admittedPivotIn)
             {
-                return Open("NotModelled.QueryDefPivotIn", "CreateQueryDef of a crosstab with PIVOT ... IN (...) other than DAO double-quoted text literals (only double-quoted text PIVOT ... In (...) is recorded in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb)");
+                return Open("NotModelled.QueryDefPivotIn", "CreateQueryDef of a crosstab with PIVOT ... IN (...) other than DAO uniformly single- or double-quoted non-empty text literals without PARAMETERS (only double-quoted text PIVOT ... In (...) in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb and single-quoted text PIVOT ... IN (...) in evidence/r-sql-2-3/create-sel-accdb are recorded)");
             }
         }
         if (select.Parameters.Count > 0)
         {
-            return Open("NotModelled.QueryDefCrosstabParameters", "CreateQueryDef of a crosstab with PARAMETERS (undecided in r-q39)");
+            // evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 89 QXtab; sealed fixture r-sql-2-3-sel-accdb.accdb):
+            // DAO CreateQueryDef of PARAMETERS pMin Long; TRANSFORM ... PIVOT ... emits Attribute=2 (Flag=4, LvExtra=Null)
+            // immediately before Attribute=1 (Flag=6). Multi-parameter, non-Long, bracketed/form-path, PIVOT IN, and ADO-DDL stay refused.
+            bool admittedCrosstabParam = startFlag == 0
+                && !xtab.HasPivotIn
+                && select.Parameters.Count == 1
+                && select.Parameters[0] is { DaoType: NativeTypes.Long, FieldType: NativeTypes.Long, TextSize: null }
+                && ValidatePlainIdentifier(select.Parameters[0].Name, "parameter name") is null;
+            if (!admittedCrosstabParam)
+            {
+                return Open("NotModelled.QueryDefCrosstabParameters", "CreateQueryDef of a crosstab with PARAMETERS other than a single plain-identifier Long DAO parameter without PIVOT IN (only single Long parameter PARAMETERS ...; TRANSFORM ... is recorded in evidence/r-sql-2-3/create-sel-accdb)");
+            }
         }
         if (select.WithOwnerAccess)
         {
@@ -1237,10 +1257,12 @@ public static class QueryDefinitionCompiler
             return sourceRefusal;
         }
 
-        // r-q39-querydef-bytes/crosstab-accdb & r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QXtUnaliased):
-        // [0x00, 0xFF, 0x01(6), 0x06(0, Name1=alias?, Expr=transform), 0x06(2, Expr=rowHeader)*, 0x07*, 0x05+, 0x08?, 0x09(2, Expr=group), 0x09(1, Expr=pivot), 0x06(1, Expr=pivot)].
+        // r-q39-querydef-bytes/crosstab-accdb, r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QXtUnaliased),
+        // and r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 QXtab, QXFixed):
+        // [0x00, 0xFF, 0x02(Parameter)?, 0x01(6), 0x06(0, Name1=alias?, Expr=transform), 0x06(2, Expr=rowHeader)*, 0x07*, 0x05+, 0x08?, 0x09(2, Expr=group), 0x09(1, Expr=pivot), 0x06(1, Expr=pivotOrInClause)].
         string src = select.Source;
         var b = new RowBuilder(startFlag);
+        EmitParameters(b, select.Parameters);
         b.Add(QueryAttributes.Type, flag: TypeCrosstab);
         b.Add(QueryAttributes.Output, flag: 0, name1: xtab.TransformAlias, expression: xtab.Transform.Text(src));
         foreach (SelectItem item in select.Items)

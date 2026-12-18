@@ -490,7 +490,9 @@ public sealed class QueryDefBytesReplayTests
     // Plain SELECT ... WITH OWNERACCESS OPTION is admitted per r-q-expr-sql/act-owneraccess-routes (#41 ACCDB, #181 MDB);
     // combining WITH OWNERACCESS OPTION with WHERE/clauses stays refused as NotModelled.QueryDefOwnerAccess.
     [InlineData("SELECT ID FROM T WHERE ID = 1 WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
-    [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
+    // Uniformly single- or double-quoted text PIVOT IN (...) is admitted per evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb
+    // and evidence/r-sql-2-3/create-sel-accdb (QXFixed); non-text PIVOT IN remains refused as NotModelled.QueryDefPivotIn.
+    [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN (1, 2)", "NotModelled.QueryDefPivotIn")]
     [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
     // DROP TABLE and ALTER TABLE QueryDefs are now admitted per evidence/r-def-expr-sql/sql-querydef-create-texts
     // (de3cc11c88.a1 Q29, Q30); DROP INDEX / GRANT / REVOKE remain refused as NotModelled.QueryDefDdlStatement.

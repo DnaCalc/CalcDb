@@ -768,6 +768,13 @@ internal static class CrosstabHeading
                 // r-sql-13b/pivot-in-list-forms call 95 (qs10): PIVOT p IN ('') produces heading "<>" and matches Null rows like IN (Null).
                 return new BoundPivotInEntry("<>", PivotInMatchKind.Null, null, false, 0, 0);
             }
+            // evidence/r-sql-2-3/pivot-headings (68d1c68c44.a1 calls 53..58):
+            // PIVOT PN IN (1, '2', 3.0) over a Long (4) pivot column coerces an integer text literal ('2') to Long (2)
+            // while publishing its sanitized text heading ("2"). Non-Long pivot types and non-integer text literals stay Text.
+            if (pivotDaoType == 4 && int.TryParse(inner, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int parsedLong))
+            {
+                return new BoundPivotInEntry(Sanitize(inner, trimTrailing: false), PivotInMatchKind.Number, inner, parsedLong != 0, parsedLong, 0, parsedLong);
+            }
             return new BoundPivotInEntry(Sanitize(inner, trimTrailing: false), PivotInMatchKind.Text, inner, false, 0, 0);
         }
         if (item.Kind == PivotInItemKind.DateLiteral && item.DateValue is double parsedOaDate)
