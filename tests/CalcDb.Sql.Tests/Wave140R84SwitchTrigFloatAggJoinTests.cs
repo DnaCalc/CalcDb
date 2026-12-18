@@ -19,10 +19,8 @@ namespace CalcDb.Sql.Tests;
 /// Wave 140 Track 2 SQL &amp; QueryDef replay tests covering all three <c>r-q84-ready-gate</c> records:
 /// <list type="bullet">
 /// <item><c>BUG-SMP-067</c> (<c>evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb</c>, <c>380a351e88.a1</c>):
-/// <c>Switch</c> with 8/10/12 args, <c>FV</c> / <c>PV</c> / <c>SLN</c> exact <c>VT_R8</c> values,
-/// literal-Null &amp; column-Null DAO 3464, <c>SLN(..., 0)</c> DAO 5 (<c>Invalid procedure call</c>), and honest
-/// <c>NotModelled.Function</c> refusal for <c>Tan</c> pending owner decision on the 1-ULP difference in
-/// <c>evidence/r-expr-1b/num-sqr-exp-log-trig</c> #301 (<c>0x3FF8EB245CBEE3A7</c> vs <c>0x3FF8EB245CBEE3A6</c>).</item>
+/// <c>Switch</c> with 8/10/12 args, <c>Tan</c> / <c>FV</c> / <c>PV</c> / <c>SLN</c> exact <c>VT_R8</c> bit patterns,
+/// literal-Null &amp; column-Null DAO 3464, and <c>SLN(..., 0)</c> DAO 5 (<c>Invalid procedure call</c>).</item>
 /// <item><c>BUG-SMP-064</c> (<c>evidence/r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb</c>, <c>803ab4daf6.a1</c>):
 /// <c>Sum</c>/<c>Avg</c> of <c>DOUBLE</c>/<c>SINGLE</c> (<c>dbDouble</c>, Type 7) and <c>CURRENCY</c> (<c>dbCurrency</c>, Type 5)
 /// over <c>INNER JOIN</c> and <c>LEFT JOIN</c> with 1-col and 2-col <c>GROUP BY</c>, plus <c>NotModelled.FeedOrderJoin</c>
@@ -92,19 +90,51 @@ public sealed class Wave140R84SwitchTrigFloatAggJoinTests
                 ReadRows(cur!));
         }
 
-        // Calls 31, 37, 38: Tan(...) stays honestly refused as NotModelled.Function alongside Sin/Cos
-        // pending owner approval of a 1-ULP IEEE-754 trig accepted difference (evidence/r-expr-1b/num-sqr-exp-log-trig
-        // d02a976b9a.a1 #301: Tan(1) ACE 0x3FF8EB245CBEE3A7 vs .NET/UCRT/MSVCRT 0x3FF8EB245CBEE3A6).
-        foreach (string tanSql in new[]
-        {
+        // Call 31: Tan(0.5), Round(Tan(0.5), 6), Tan(0) -> Type=7 (Expression Size=null -> DAO Size 8) exact VT_R8 bits.
+        using (BoundSelect? plan = BoundSelect.Prepare(
             "SELECT ID, Tan(0.5) AS TRaw, Round(Tan(0.5), 6) AS T1, Tan(0) AS T0 FROM Accounts WHERE ID = 1",
-            "SELECT Tan(Null) AS TN FROM Accounts WHERE ID = 1",
-            "SELECT ID, Tan(Credit) AS TColNull FROM Accounts WHERE ID = 5",
-        })
+            db,
+            out SqlFailure? bindFail))
         {
-            using BoundSelect? tanPlan = BoundSelect.Prepare(tanSql, db, out SqlFailure? tanBind);
-            Assert.Null(tanPlan);
-            Assert.Equal("NotModelled.Function", tanBind?.NotModelled);
+            Assert.Null(bindFail);
+            Assert.Equal([("ID", 4, (int?)4), ("TRaw", 7, (int?)null), ("T1", 7, (int?)null), ("T0", 7, (int?)null)],
+                plan!.Columns.Select(c => (c.Name, c.FieldType, c.Size)).ToArray());
+            using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            cur!.MoveFirst();
+            Assert.False(cur.Eof);
+            Assert.True(cur.Read(0, out NativeVariant vId, out _));
+            Assert.Equal(1, (int)vId.Int64);
+            Assert.True(cur.Read(1, out NativeVariant tRaw, out _));
+            Assert.Equal(0x3FE1_7B4F_5BF3_474AUL, BitConverter.DoubleToUInt64Bits(tRaw.Double));
+            Assert.True(cur.Read(2, out NativeVariant t1, out _));
+            Assert.Equal(BitConverter.DoubleToUInt64Bits(0.546302), BitConverter.DoubleToUInt64Bits(t1.Double));
+            Assert.True(cur.Read(3, out NativeVariant t0, out _));
+            Assert.Equal(0x0000_0000_0000_0000UL, BitConverter.DoubleToUInt64Bits(t0.Double));
+        }
+
+        // Call 37: literal Tan(Null) fails DAO 3464 at OpenRecordset.
+        AssertOpenAce(db, "SELECT Tan(Null) AS TN FROM Accounts WHERE ID = 1", 3464, SqlMessages.DataTypeMismatch);
+
+        // Calls 38..40: column-Null Tan(Credit) opens with Type=7 (Expression Size=null -> DAO Size 8), then fails 3464 at Field.Value read.
+        using (BoundSelect? plan = BoundSelect.Prepare(
+            "SELECT ID, Tan(Credit) AS TColNull FROM Accounts WHERE ID = 5",
+            db,
+            out SqlFailure? bindFail))
+        {
+            Assert.Null(bindFail);
+            Assert.Equal([("ID", 4, (int?)4), ("TColNull", 7, (int?)null)],
+                plan!.Columns.Select(c => (c.Name, c.FieldType, c.Size)).ToArray());
+            using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            cur!.MoveFirst();
+            Assert.False(cur.Eof);
+            Assert.True(cur.Read(0, out NativeVariant vId, out _));
+            Assert.Equal(5, (int)vId.Int64);
+            Assert.False(cur.Read(1, out _, out SqlFailure? readFail));
+            Assert.NotNull(readFail);
+            Assert.False(readFail!.IsNotModelled);
+            Assert.Equal(3464, readFail.Number);
         }
 
         // Call 44: FV(3, 5, zero-rate, raw) -> Type=7 (Expression Size=null -> DAO Size 8) exact values.

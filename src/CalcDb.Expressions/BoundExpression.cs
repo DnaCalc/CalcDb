@@ -3549,6 +3549,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 throw Open("NotModelled.Function", $"host-clock function {node.Text}() in ValidationRule stays NotModelled.Function (not recorded)");
             }
+            if (fn is ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan && (!Query || calculatedColumn))
+            {
+                // evidence/r-expr-1b/num-sqr-exp-log-trig, evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb,
+                // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb: Sin/Cos/Tan are proved in Query only;
+                // Find, ValidationRule, DefaultValue, and CalculatedColumn stay NotModelled.Function.
+                throw Open("NotModelled.Function", $"{node.Text}: only standalone Query expressions are recorded");
+            }
             if (fn == ExprFunction.GenGUID && use != ExpressionUse.DefaultValue)
             {
                 throw Query
@@ -4134,7 +4141,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     or ExprFunction.Asc or ExprFunction.AscW or ExprFunction.LCase or ExprFunction.LCaseDollar or ExprFunction.LenB or ExprFunction.StrReverse:
                     Descriptor(ScalarOperation.CStr, node.Offset, 1, contracts[0], default);
                     break;
-                case ExprFunction.Sqr or ExprFunction.Exp or ExprFunction.Log or ExprFunction.Atn
+                case ExprFunction.Sqr or ExprFunction.Exp or ExprFunction.Log or ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan or ExprFunction.Atn
                     or ExprFunction.Hex or ExprFunction.HexDollar or ExprFunction.Oct or ExprFunction.OctDollar or ExprFunction.IsNumeric:
                     Descriptor(ScalarOperation.CDbl, node.Offset, 1, contracts[0], default);
                     break;

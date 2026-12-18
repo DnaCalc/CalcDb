@@ -333,15 +333,22 @@ public sealed unsafe class Wave82ExprAceParityTests
     }
 
     [Fact]
-    public void Trig_functions_stay_honestly_refused_while_Sqr_Exp_Log_Atn_match_num_sqr_exp_log_trig()
+    public void Trig_functions_and_Atn_match_num_sqr_exp_log_trig_exact_bits()
     {
-        // r-expr-1b/num-sqr-exp-log-trig: Sqr/Exp/Log/Atn match exact IEEE-754 double bits;
-        // Sin/Cos/Tan stay NotModelled.Function due to 1-ULP difference on Tan(1)/Cos(-1) and unbisected range limit.
-        foreach (string trig in new[] { "Sin(0)", "Cos(0)", "Tan(1)" })
+        // evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 calls 87, 95, 99, 107) and
+        // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb (3a5e4a1b37.a1):
+        // Sin/Cos/Tan use the bit-exact TrigKernel in Query and match exact IEEE-754 double bits.
+        foreach ((string exprText, ulong expectedBits) in new[]
         {
-            using BoundExpression? bound = BoundExpression.Compile(trig, new EmptySchema(), QueryContext(), out ExpressionFailure? fail);
-            Assert.Null(bound);
-            Assert.Equal("NotModelled.Function", fail?.NotModelled);
+            ("Sin(0)", 0x0000_0000_0000_0000UL),
+            ("Cos(0)", 0x3FF0_0000_0000_0000UL),
+            ("Tan(1)", 0x3FF8_EB24_5CBE_E3A7UL),
+        })
+        {
+            using BoundExpression bound = Bind(exprText);
+            Assert.True(bound.Evaluate(EmptyRow.Instance), bound.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.R8, bound.Value.Vt);
+            Assert.Equal(expectedBits, BitConverter.DoubleToUInt64Bits(bound.Value.Double));
         }
 
         using BoundExpression atnMax = Bind("Atn(1E308)");

@@ -48,6 +48,9 @@ internal enum ExprFunction : byte
     Sqr,
     Exp,
     Log,
+    Sin,
+    Cos,
+    Tan,
     Atn,
     CVDate,
     LeftDollar,
@@ -232,6 +235,9 @@ public static class FunctionInventory
         Expr("Sqr", ExprFunction.Sqr);
         Expr("Exp", ExprFunction.Exp);
         Expr("Log", ExprFunction.Log);
+        Expr("Sin", ExprFunction.Sin);
+        Expr("Cos", ExprFunction.Cos);
+        Expr("Tan", ExprFunction.Tan);
         Expr("Atn", ExprFunction.Atn);
         Expr("CVDate", ExprFunction.CVDate);
         Expr("Left$", ExprFunction.LeftDollar);

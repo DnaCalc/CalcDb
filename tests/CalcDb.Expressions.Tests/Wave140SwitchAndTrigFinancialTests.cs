@@ -12,10 +12,13 @@ namespace CalcDb.Expressions.Tests;
 /// <list type="bullet">
 /// <item><c>Switch</c> even arity 2..12 (1..6 pairs) in Query, keeping 14..38 and non-Query &gt;6 refused as
 /// <c>NotModelled.SwitchArityLimit</c>, odd arity as 3075, and 40 args as 3075 Expression too complex.</item>
-/// <item><c>Tan(x)</c> stays honestly refused as <c>NotModelled.Function</c> alongside <c>Sin</c>/<c>Cos</c>
-/// pending an explicit owner decision on the 1-ULP IEEE-754 CRT difference in
-/// <c>evidence/r-expr-1b/num-sqr-exp-log-trig</c> #301 (<c>Tan(1)</c>: ACE <c>0x3FF8EB245CBEE3A7</c> vs
-/// .NET/UCRT/MSVCRT <c>0x3FF8EB245CBEE3A6</c>).</item>
+/// <item><c>Sin(x)</c>, <c>Cos(x)</c>, and <c>Tan(x)</c> in Query use the bit-exact MIT AMD <c>win-libm</c>
+/// <see cref="TrigKernel"/> (<c>evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb</c>
+/// <c>3a5e4a1b37.a1</c>, <c>evidence/r-expr-1b/num-sqr-exp-log-trig</c> <c>d02a976b9a.a1</c>,
+/// <c>evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb</c> <c>380a351e88.a1</c>), match ACE 16
+/// bit-for-bit including <c>Tan(1) = 0x3FF8EB245CBEE3A7</c>, enforce the exact 1-ULP range cutoff
+/// <c>|x| &gt;= 9.223372E18</c> (<c>0x43DFFFFFFDDAD230</c>) -&gt; error 5, raise 3464 on <c>Null</c>/'bad', and
+/// keep unprobed non-Query/CalculatedColumn contexts refused as <c>NotModelled.Function</c>.</item>
 /// <item><c>FV</c>, <c>PV</c>, and <c>SLN</c> exact <c>VT_R8</c> values, <c>Null</c> -&gt; 3464,
 /// and <c>SLN(..., 0)</c> -&gt; 5 (<c>Invalid procedure call</c>).</item>
 /// </list>
@@ -89,21 +92,109 @@ public sealed class Wave140SwitchAndTrigFinancialTests
     }
 
     [Fact]
-    public void Tan_stays_honestly_refused_alongside_Sin_and_Cos_pending_1ulp_owner_decision()
+    public void Sin_Cos_Tan_query_bit_exact_range_cutoff_and_negative_boundaries()
     {
-        // evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 #301): Tan(1) is 0x3FF8EB245CBEE3A7 in ACE vs
-        // 0x3FF8EB245CBEE3A6 in IEEE-754 libm (.NET/UCRT/MSVCRT). Keep Tan honestly refused as NotModelled.Function
-        // alongside Sin and Cos across all contexts until an explicit owner-approved 1-ULP rule exists.
-        foreach (string call in new[] { "Tan(0.5)", "Tan(0)", "Tan(1)", "Tan(Null)", "Sin(0.5)", "Cos(0.5)" })
+        // evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb (380a351e88.a1 calls 31..40),
+        // evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 calls 87..159),
+        // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb (3a5e4a1b37.a1 calls 13..76).
+        AssertDoubleRawBits("Sin(0)", 0x0000_0000_0000_0000UL);
+        AssertDoubleRawBits("Cos(0)", 0x3FF0_0000_0000_0000UL);
+        AssertDoubleRawBits("Tan(0)", 0x0000_0000_0000_0000UL);
+        AssertDoubleRawBits("Sin(0.5)", 0x3FDE_AEE8_744B_05F0UL);
+        AssertDoubleRawBits("Cos(0.5)", 0x3FEC_1528_065B_7D50UL);
+        AssertDoubleRawBits("Tan(0.5)", 0x3FE1_7B4F_5BF3_474AUL);
+        AssertDoubleBits("Round(Tan(0.5), 6)", 0.546302);
+        AssertDoubleRawBits("Sin(0.7853981633974483)", 0x3FE6_A09E_667F_3BCCUL);
+        AssertDoubleRawBits("Cos(0.7853981633974483)", 0x3FE6_A09E_667F_3BCDUL);
+        AssertDoubleRawBits("Tan(0.7853981633974483)", 0x3FEF_FFFF_FFFF_FFFFUL);
+        AssertDoubleRawBits("Sin(1)", 0x3FEA_ED54_8F09_0CEEUL);
+        AssertDoubleRawBits("Cos(1)", 0x3FE1_4A28_0FB5_068BUL);
+        AssertDoubleRawBits("Tan(1)", 0x3FF8_EB24_5CBE_E3A7UL);
+        AssertDoubleRawBits("Sin(-1)", 0xBFEA_ED54_8F09_0CEEUL);
+        AssertDoubleRawBits("Cos(-1)", 0x3FE1_4A28_0FB5_068BUL);
+        AssertDoubleRawBits("Tan(-1)", 0xBFF8_EB24_5CBE_E3A7UL);
+        AssertDoubleRawBits("Cos(True)", 0x3FE1_4A28_0FB5_068BUL);
+        AssertDoubleRawBits("Sin('1')", 0x3FEA_ED54_8F09_0CEEUL);
+        AssertDoubleRawBits("Sin(CCur(1))", 0x3FEA_ED54_8F09_0CEEUL);
+        AssertDoubleRawBits("Sin(CSng(1))", 0x3FEA_ED54_8F09_0CEEUL);
+        AssertDoubleRawBits("Sin(1.5707963267948966)", 0x3FF0_0000_0000_0000UL);
+        AssertDoubleRawBits("Cos(1.5707963267948966)", 0x3C91_A626_3314_5C07UL);
+        AssertDoubleRawBits("Tan(1.5707963267948966)", 0x434D_0296_7C31_CDB5UL);
+        AssertDoubleRawBits("Sin(3.141592653589793)", 0x3CA1_A626_3314_5C07UL);
+        AssertDoubleRawBits("Cos(3.141592653589793)", 0xBFF0_0000_0000_0000UL);
+        AssertDoubleRawBits("Tan(3.141592653589793)", 0xBCA1_A626_3314_5C07UL);
+        AssertDoubleRawBits("Sin(500000)", 0x3FC6_C32C_3D5D_59F3UL);
+        AssertDoubleRawBits("Cos(500000)", 0xBFEF_7D6D_81D1_C85DUL);
+        AssertDoubleRawBits("Tan(500000)", 0xBFC7_218E_7465_B38BUL);
+
+        // Exact 1-ULP range boundary (r-q85 calls 43..72): +/-9.223371999999999E18 passes; +/-9.223372E18 fails 5.
+        AssertDoubleRawBits("Sin(9.223371999999999E18)", 0xBFE4_E91C_5272_8338UL);
+        AssertDoubleRawBits("Cos(9.223371999999999E18)", 0x3FE8_390D_D218_7AA7UL);
+        AssertDoubleRawBits("Tan(9.223371999999999E18)", 0xBFEB_9FCF_A312_6521UL);
+        AssertDoubleRawBits("Sin(-9.223371999999999E18)", 0x3FE4_E91C_5272_8338UL);
+        AssertDoubleRawBits("Cos(-9.223371999999999E18)", 0x3FE8_390D_D218_7AA7UL);
+        AssertDoubleRawBits("Tan(-9.223371999999999E18)", 0x3FEB_9FCF_A312_6521UL);
+
+        foreach (string arg in new[]
         {
-            AssertBindOpen(call, "NotModelled.Function", QueryContext);
+            "9.223372E18", "-9.223372E18", "9.2233720368547748E18",
+            "9.2233720368547758E18", "-9.2233720368547758E18",
+            "9.2233721E18", "1E19", "1E22", "1E300",
+        })
+        {
+            AssertEvalAce($"Sin({arg})", 5);
+            AssertEvalAce($"Cos({arg})", 5);
+            AssertEvalAce($"Tan({arg})", 5);
         }
-        AssertBindOpen("Tan(0.5)", "NotModelled.Function", FindContext);
-        AssertBindOpen("Tan(0.5)", "NotModelled.Function", ValidationContext);
-        AssertBindOpen("Tan(0.5)", "NotModelled.Function", DefaultContext);
-        using BoundExpression? calcTan = BoundExpression.CompileCalculated("Tan(0.5)", Schema, ValidationContext, out ExpressionFailure? calcTanFail);
-        Assert.Null(calcTan);
-        Assert.Equal("NotModelled.Function", calcTanFail?.NotModelled);
+
+        // Literal -0.0 parses as VT_I4 0 -> +0.0, while true IEEE -0.0 preserves sign in Sin/Tan (r-q85 call 15).
+        AssertDoubleRawBits("Sin(-0.0)", 0x0000_0000_0000_0000UL);
+        AssertDoubleRawBits("Cos(-0.0)", 0x3FF0_0000_0000_0000UL);
+        AssertDoubleRawBits("Tan(-0.0)", 0x0000_0000_0000_0000UL);
+        var slotSchema = new SingleSlotSchema("X", VarType.R8, StaticType.Value);
+        var negZeroRow = new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.R8, Double = BitConverter.UInt64BitsToDouble(0x8000_0000_0000_0000UL) });
+        AssertDoubleRawBitsWithRow("Sin(X)", slotSchema, negZeroRow, 0x8000_0000_0000_0000UL);
+        AssertDoubleRawBitsWithRow("Cos(X)", slotSchema, negZeroRow, 0x3FF0_0000_0000_0000UL);
+        AssertDoubleRawBitsWithRow("Tan(X)", slotSchema, negZeroRow, 0x8000_0000_0000_0000UL);
+
+        // Null and non-numeric strings -> 3464 (r-q85 calls 73..76, r-q84 calls 37..40).
+        foreach (string call in new[] { "Sin(Null)", "Cos(Null)", "Tan(Null)", "Sin('bad')", "Cos('bad')", "Tan('bad')" })
+        {
+            AssertEvalAce(call, 3464);
+        }
+
+        // Non-finite Double inputs have no retained ACE record -> NotModelled.TrigNonFiniteInput.
+        foreach (double nonFinite in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+        {
+            var nfRow = new SingleSlotRow(new NativeVariant { Vt = (ushort)VarType.R8, Double = nonFinite });
+            foreach (string fn in new[] { "Sin", "Cos", "Tan" })
+            {
+                using BoundExpression expr = Bind($"{fn}(X)", QueryContext, slotSchema);
+                Assert.False(expr.Evaluate(nfRow));
+                Assert.Equal("NotModelled.TrigNonFiniteInput", expr.LastFailure?.NotModelled);
+            }
+        }
+
+        // Wrong arity in Query -> ACE 3075.
+        foreach (string badArity in new[] { "Sin()", "Cos()", "Tan()", "Sin(1, 2)", "Cos(1, 2)", "Tan(1, 2)" })
+        {
+            AssertBindAce(badArity, 3075);
+        }
+
+        // Negative boundary (Entry 101): unprobed contexts (Find, ValidationRule, DefaultValue, CalculatedColumn)
+        // stay refused as NotModelled.Function for Sin, Cos, and Tan.
+        foreach (string call in new[] { "Sin(0.5)", "Cos(0.5)", "Tan(0.5)" })
+        {
+            AssertBindOpen(call, "NotModelled.Function", FindContext);
+            AssertBindOpen(call, "NotModelled.Function", ValidationContext);
+            AssertBindOpen(call, "NotModelled.Function", DefaultContext);
+            using BoundExpression? calcVal = BoundExpression.CompileCalculated(call, Schema, ValidationContext, out ExpressionFailure? calcValFail);
+            Assert.Null(calcVal);
+            Assert.Equal("NotModelled.Function", calcValFail?.NotModelled);
+            using BoundExpression? calcQuery = BoundExpression.CompileCalculated(call, Schema, QueryContext, out ExpressionFailure? calcQueryFail);
+            Assert.Null(calcQuery);
+            Assert.Equal("NotModelled.Function", calcQueryFail?.NotModelled);
+        }
     }
 
     [Fact]
@@ -128,11 +219,11 @@ public sealed class Wave140SwitchAndTrigFinancialTests
         AssertEvalAce("SLN(Null, 100, 9)", 3464);
     }
 
-    private static BoundExpression Bind(string text, ExpressionContext? context = null)
+    private static BoundExpression Bind(string text, ExpressionContext? context = null, ExpressionSchema? schema = null)
     {
         using ExpressionSyntax syntax = ExpressionSyntax.Parse(text);
         Assert.Null(syntax.Failure);
-        BoundExpression? expr = BoundExpression.Bind(syntax, Schema, context ?? QueryContext, out ExpressionFailure? failure);
+        BoundExpression? expr = BoundExpression.Bind(syntax, schema ?? Schema, context ?? QueryContext, out ExpressionFailure? failure);
         Assert.Null(failure);
         Assert.NotNull(expr);
         return expr!;
@@ -159,6 +250,22 @@ public sealed class Wave140SwitchAndTrigFinancialTests
         Assert.True(expr.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
         Assert.Equal((ushort)VarType.R8, expr.Value.Vt);
         Assert.Equal(BitConverter.DoubleToInt64Bits(expected), BitConverter.DoubleToInt64Bits(expr.Value.Double));
+    }
+
+    private static void AssertDoubleRawBits(string text, ulong expectedBits)
+    {
+        using BoundExpression expr = Bind(text);
+        Assert.True(expr.Evaluate(EmptyRow.Instance), expr.LastFailure?.ToString());
+        Assert.Equal((ushort)VarType.R8, expr.Value.Vt);
+        Assert.Equal(expectedBits, BitConverter.DoubleToUInt64Bits(expr.Value.Double));
+    }
+
+    private static void AssertDoubleRawBitsWithRow(string text, ExpressionSchema schema, IExpressionRow row, ulong expectedBits)
+    {
+        using BoundExpression expr = Bind(text, QueryContext, schema);
+        Assert.True(expr.Evaluate(row), expr.LastFailure?.ToString());
+        Assert.Equal((ushort)VarType.R8, expr.Value.Vt);
+        Assert.Equal(expectedBits, BitConverter.DoubleToUInt64Bits(expr.Value.Double));
     }
 
     private static void AssertEvalAce(string text, int expectedError)
@@ -212,5 +319,20 @@ public sealed class Wave140SwitchAndTrigFinancialTests
         public CalcDb.Isam.IRecordCursor? Source(int source) => null;
 
         public NativeVariant Slot(int slot) => default;
+    }
+
+    private sealed class SingleSlotSchema(string name, VarType declared, StaticType type) : ExpressionSchema
+    {
+        public override SlotBinding? Substitute(SyntaxNode node) =>
+            node.Kind == SyntaxKind.Name && node.Text!.Equals(name, StringComparison.OrdinalIgnoreCase)
+                ? new SlotBinding(0, declared, type)
+                : null;
+    }
+
+    private sealed class SingleSlotRow(NativeVariant value) : IExpressionRow
+    {
+        public CalcDb.Isam.IRecordCursor? Source(int source) => null;
+
+        public NativeVariant Slot(int slot) => value;
     }
 }

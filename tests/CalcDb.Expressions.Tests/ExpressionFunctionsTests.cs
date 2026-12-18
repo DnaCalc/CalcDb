@@ -286,6 +286,9 @@ public sealed class ExpressionFunctionsTests
     [InlineData("Sqr(-0.0)", 0.0)]
     [InlineData("Exp(0)", 1.0)]
     [InlineData("Log(1)", 0.0)]
+    [InlineData("Sin(0)", 0.0)]
+    [InlineData("Cos(0)", 1.0)]
+    [InlineData("Tan(0)", 0.0)]
     [InlineData("Atn(0)", 0.0)]
     public void Math_functions_return_double(string text, double expected)
     {
@@ -306,10 +309,19 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Log(-1)", 5);
         AssertEvalAce("Log(Null)", 3464);
         AssertEvalOpen("Atn(Null)", "NotModelled.Scalar.NullArgument");
-        // Sin, Cos, Tan stay refused by name (r-expr-1b/num-sqr-exp-log-trig: 1 ULP difference on Tan(1)/Cos(-1) and unbisected range limit).
-        AssertBindOpen("Sin(0)", "NotModelled.Function");
-        AssertBindOpen("Cos(0)", "NotModelled.Function");
-        AssertBindOpen("Tan(0)", "NotModelled.Function");
+        // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb (3a5e4a1b37.a1 calls 49..76) and
+        // evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 calls 87..159): Sin/Cos/Tan admit Query with bit-exact
+        // TrigKernel, fail 3464 on Null/'bad', fail 5 for |x| >= 9.223372E18, and keep non-Query NotModelled.Function.
+        AssertEvalAce("Sin(Null)", 3464);
+        AssertEvalAce("Cos(Null)", 3464);
+        AssertEvalAce("Tan(Null)", 3464);
+        AssertEvalAce("Sin('bad')", 3464);
+        AssertEvalAce("Sin(1E22)", 5);
+        AssertEvalAce("Cos(1E22)", 5);
+        AssertEvalAce("Tan(1E22)", 5);
+        AssertBindOpen("Sin(0)", "NotModelled.Function", context: FindContext);
+        AssertBindOpen("Cos(0)", "NotModelled.Function", context: FindContext);
+        AssertBindOpen("Tan(0)", "NotModelled.Function", context: FindContext);
     }
 
     [Theory]
