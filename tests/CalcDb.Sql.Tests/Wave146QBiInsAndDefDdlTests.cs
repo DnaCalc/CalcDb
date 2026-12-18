@@ -158,6 +158,41 @@ public sealed class Wave146QBiInsAndDefDdlTests
             ActionOutcome r = ActionExecutor.Execute(mixedType, db, DbFailOnError, [r8, I8(1L)], ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: true);
             Assert.Equal("NotModelled.BigIntParameterExecution", r.Failure?.NotModelled);
         }
+
+        // Single-parameter BigInt (arity != 2)
+        using (BoundAction oneParam = BindAction("PARAMETERS pv BigInt; INSERT INTO T (ID, B) VALUES (8, pv);", db))
+        {
+            ActionOutcome r = ActionExecutor.Execute(oneParam, db, DbFailOnError, [I8(1L)], ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: true);
+            Assert.Equal("NotModelled.BigIntParameterExecution", r.Failure?.NotModelled);
+        }
+
+        // Omitted explicit column list (INSERT INTO T VALUES (pid, pv))
+        using (BoundAction noColList = BindAction("PARAMETERS pid Long, pv BigInt; INSERT INTO T VALUES (pid, pv);", db))
+        {
+            ActionOutcome r = ActionExecutor.Execute(noColList, db, DbFailOnError, [I4(9), I8(1L)], ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: true);
+            Assert.Equal("NotModelled.BigIntParameterExecution", r.Failure?.NotModelled);
+        }
+
+        // WITH OWNERACCESS OPTION
+        using (BoundAction ownerAccess = BindAction("PARAMETERS pid Long, pv BigInt; INSERT INTO T (ID, B) VALUES (pid, pv) WITH OWNERACCESS OPTION;", db))
+        {
+            ActionOutcome r = ActionExecutor.Execute(ownerAccess, db, DbFailOnError, [I4(10), I8(1L)], ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: true);
+            Assert.Equal("NotModelled.BigIntParameterExecution", r.Failure?.NotModelled);
+        }
+
+        // Unused BigInt parameter (useCount == 0)
+        using (BoundAction unusedParam = BindAction("PARAMETERS pid Long, pv BigInt; INSERT INTO T (ID) VALUES (pid);", db))
+        {
+            ActionOutcome r = ActionExecutor.Execute(unusedParam, db, DbFailOnError, [I4(11), I8(1L)], ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: true);
+            Assert.Equal("NotModelled.BigIntParameterExecution", r.Failure?.NotModelled);
+        }
+
+        // Repeated BigInt parameter across non-BIGINT + BIGINT columns
+        using (BoundAction dupUse = BindAction("PARAMETERS pid Long, pv BigInt; INSERT INTO T (ID, B) VALUES (pv, pv);", db))
+        {
+            ActionOutcome r = ActionExecutor.Execute(dupUse, db, DbFailOnError, [I4(12), I8(1L)], ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: true);
+            Assert.Equal("NotModelled.BigIntParameterExecution", r.Failure?.NotModelled);
+        }
     }
 
     [Fact]

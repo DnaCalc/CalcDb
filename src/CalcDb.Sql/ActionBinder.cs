@@ -75,6 +75,9 @@ public sealed class BoundAction : IDisposable
     /// <summary>Destination columns of <c>INSERT INTO</c>, aligned with <see cref="InsertValues"/> or <see cref="SourceSelect"/>.</summary>
     public IReadOnlyList<ColumnDescriptor> InsertColumns => _insertColumns;
 
+    /// <summary>Whether <c>INSERT INTO</c> named an explicit target column list (<c>INSERT INTO T (c1, …)</c>).</summary>
+    internal bool HasExplicitInsertColumns => _syntax.TargetColumns is not null;
+
     /// <summary>Bound value expressions of <c>INSERT INTO … VALUES</c> or a FROM-less <c>INSERT INTO … SELECT</c>.</summary>
     public IReadOnlyList<BoundExpression> InsertValues => _insertValues;
 

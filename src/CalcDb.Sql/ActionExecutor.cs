@@ -721,10 +721,13 @@ public static unsafe class ActionExecutor
             return false;
         }
         if (plan.Kind != ActionKind.InsertValues
+            || plan.WithOwnerAccess
+            || !plan.HasExplicitInsertColumns
             || plan.Subqueries.Count > 0
-            || plan.InsertColumns.Count != plan.InsertValues.Count)
+            || plan.InsertColumns.Count != plan.InsertValues.Count
+            || plan.Parameters.Count != 2)
         {
-            failure = Refuse("only plain single-table INSERT INTO ... VALUES (...) is recorded (evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb)");
+            failure = Refuse("only plain single-table 2-parameter INSERT INTO T (c1, c2) VALUES (...) without WITH OWNERACCESS OPTION is recorded (evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb)");
             return false;
         }
         var zeroOut = new bool[plan.Parameters.Count];
@@ -759,7 +762,7 @@ public static unsafe class ActionExecutor
                 return false;
             }
             int slot = BoundSelect.ParameterSlot0 + i;
-            bool used = false;
+            int useCount = 0;
             for (int v = 0; v < plan.InsertValues.Count; v++)
             {
                 BoundExpression expr = plan.InsertValues[v];
@@ -772,11 +775,11 @@ public static unsafe class ActionExecutor
                     failure = Refuse($"BigInt action parameter '{p.Name}' must bind directly to a BIGINT target column in INSERT VALUES");
                     return false;
                 }
-                used = true;
+                useCount++;
             }
-            if (!used)
+            if (useCount != 1)
             {
-                failure = Refuse($"unused BigInt action parameter '{p.Name}' is not recorded");
+                failure = Refuse($"BigInt action parameter '{p.Name}' used {useCount} times is not recorded (only single direct column binding in bi-params-dao-querydef-accdb)");
                 return false;
             }
             zeroOut[i] = true;

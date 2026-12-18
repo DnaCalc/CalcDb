@@ -1632,7 +1632,10 @@ internal static class ActionRoute
             return denied;
         }
         database.Sql.ClearLastLinkedError();
-        ActionOutcome outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
+        bool allowBigIntAction = allowRecordedDaoBigIntParameters
+            && !database.Sql.IsLinkedTable(plan.TargetName)
+            && !database.Sql.IsLinkedTargetTable(plan.TargetTable);
+        ActionOutcome outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: allowBigIntAction);
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {
             recordsAffected = 0;

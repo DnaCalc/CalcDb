@@ -176,9 +176,10 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
     [Fact]
     public void Replay_bi_params_dao_querydef_accdb_QBiSel_and_QBiRange_matches_20a9cbf2ff()
     {
-        // Replays evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb (20a9cbf2ff.a2 calls 7-183):
+        // Replays evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb (20a9cbf2ff.a2 calls 7-230):
         // QBiSel (6 opens: 0, 2147483647, "2147483648", "9223372036854775807", "-9223372036854775808", Null + 3 overflow/bad 3421 puts),
-        // QBiRange (BETWEEN pLo AND pHi -> empty snapshot with bound metadata).
+        // QBiRange (BETWEEN pLo AND pHi -> empty snapshot with bound metadata),
+        // QBiIns (Execute(128) -> RecordsAffected=1, persists (99, 0) verified on read-only reopen).
         string path = Path.Combine(_dir, "bi-params-dao.accdb");
         DBEngineObject eng = CreateEngine();
         DatabaseObject created = Recover<DatabaseObject>(Method(eng, "CreateDatabase", path, DbLangGeneral, DbVersion120));

@@ -60,6 +60,8 @@ public sealed unsafe class Wave146DaoQBiInsAndDefDdlTests : IDisposable
         return ComObject.Recover<DBEngineObject>(engine);
     }
 
+    private readonly record struct DispatchArg(nint Ptr);
+
     private nint Arg(object? value)
     {
         var v = (NativeVariant*)NativeMemory.AllocZeroed((nuint)sizeof(NativeVariant));
@@ -70,9 +72,18 @@ public sealed unsafe class Wave146DaoQBiInsAndDefDdlTests : IDisposable
             case bool b: v->Vt = (ushort)VarType.Bool; v->Int64 = b ? 0xFFFF : 0; break;
             case string text: v->Vt = (ushort)VarType.Bstr; v->Pointer = Marshal.StringToBSTR(text); break;
             case DBNull: v->Vt = (ushort)VarType.Null; break;
+            case DispatchArg arg: v->Vt = (ushort)VarType.Dispatch; v->Pointer = arg.Ptr; break;
         }
         _cells.Add((nint)v);
         return (nint)v;
+    }
+
+    private (T Obj, nint Ptr) Take<T>(CallResult result) where T : ComObject
+    {
+        Assert.True(result.Failure is null, result.Failure?.Description);
+        nint p = result.OwnsScalar ? result.Scalar.Pointer : result.Value!.Pointer->Pointer;
+        _held.Add(p);
+        return (ComObject.Recover<T>(p), p);
     }
 
     private CallResult Get(DispatchObject target, string member, params object?[] args) =>
@@ -258,6 +269,33 @@ public sealed unsafe class Wave146DaoQBiInsAndDefDdlTests : IDisposable
         finally
         {
             Assert.Null(Method(dbExcl, "Close").Failure);
+        }
+
+        // 8. Linked target table stays refused by name (Gate 4 Finding #1).
+        string fePath = Path.Combine(_dir, "qbiins-fe.accdb");
+        DatabaseObject feCreated = Recover<DatabaseObject>(Method(eng, "CreateDatabase", fePath, DbLangGeneral, DbVersion120));
+        Assert.Null(Method(feCreated, "Close").Failure);
+
+        DatabaseObject fe = Recover<DatabaseObject>(Method(eng, "OpenDatabase", fePath, false, false));
+        try
+        {
+            (NewTableDefObject linkTd, nint linkPtr) = Take<NewTableDefObject>(Method(fe, "CreateTableDef", "TLk"));
+            Assert.Null(Put(linkTd, "Connect", $";DATABASE={path}").Failure);
+            Assert.Null(Put(linkTd, "SourceTableName", "T").Failure);
+            DefinitionCollection feTdfs = Recover<DefinitionCollection>(Get(fe, "TableDefs"));
+            Assert.Null(Method(feTdfs, "Append", new DispatchArg(linkPtr)).Failure);
+
+            QueryDefObject qLink = Recover<QueryDefObject>(Method(fe, "CreateQueryDef", "QBiInsLink", "PARAMETERS pid Long, pv BigInt; INSERT INTO TLk (ID, B) VALUES (pid, pv);"));
+            DefinitionCollection lprs = Recover<DefinitionCollection>(Get(qLink, "Parameters"));
+            Assert.Null(Put(Recover<ParameterObject>(Get(lprs, "Item", "pid")), "Value", 104).Failure);
+            Assert.Null(Put(Recover<ParameterObject>(Get(lprs, "Item", "pv")), "Value", "9223372036854775806").Failure);
+            Failure? linkFail = Method(qLink, "Execute", DbFailOnError).Failure;
+            Assert.Equal(FailureKind.NotModelled, linkFail?.Kind);
+            Assert.StartsWith("NotModelled.BigIntParameterExecution", linkFail?.Description);
+        }
+        finally
+        {
+            Assert.Null(Method(fe, "Close").Failure);
         }
     }
 }
