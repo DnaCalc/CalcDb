@@ -124,7 +124,7 @@ public sealed unsafe class Wave50TrackAComTests : IDisposable
             Assert.Equal(VarType.Date, luType);
 
             Ok(Method(tds, "Refresh"));
-            TableDefObject persisted = Object<TableDefObject>(tds, "Item", "T");
+            DispatchObject persisted = Object<DispatchObject>(tds, "Item", "T");
             Assert.Equal((VarType.Date, dcBits), Scalar(Get(persisted, "DateCreated")));
             Assert.Equal((VarType.Date, luBits), Scalar(Get(persisted, "LastUpdated")));
         }

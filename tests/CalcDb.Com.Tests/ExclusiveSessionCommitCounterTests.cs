@@ -491,7 +491,7 @@ public sealed unsafe class ExclusiveSessionCommitCounterTests : IDisposable
 
         now = TimeSpan.FromMilliseconds(1500);
         DefinitionCollection tds2 = Recover<DefinitionCollection>(Ok(Get(db2, "TableDefs")));
-        TableDefObject td2 = Recover<TableDefObject>(Ok(Call(tds2, "Item", InvokeKind.PropertyGet, "TD2")));
+        DispatchObject td2 = Recover<DispatchObject>(Ok(Call(tds2, "Item", InvokeKind.PropertyGet, "TD2")));
         nint fV = HoldDispatch(Ok(Method(td2, "CreateField", "V", 4)));
         DefinitionCollection fields2 = Recover<DefinitionCollection>(Ok(Get(td2, "Fields")));
         Ok(MethodWithDispatch(fields2, "Append", fV));

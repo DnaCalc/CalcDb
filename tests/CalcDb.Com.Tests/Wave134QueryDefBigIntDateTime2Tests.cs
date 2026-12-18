@@ -14,8 +14,8 @@ namespace CalcDb.Com.Tests;
 /// (<c>121853796c.a1</c>; <c>R-CAT-1</c>, <c>R-SQL-3</c>): saved <c>PARAMETERS p BigInt</c> and
 /// <c>PARAMETERS p DateTime2</c> QueryDef <c>SQL</c> readback after close/reopen, <c>Parameter.Type</c> (<c>19</c>/<c>20</c>),
 /// <c>Parameter.Value</c> put/get (including <c>VT_I4 -> VT_DECIMAL</c> on <c>DateTime2</c> followed by <c>3061</c> at
-/// <c>OpenRecordset</c>), and explicit <c>NotModelled.BigIntParameterExecution</c> refusal documenting ACE 16's broken
-/// zero-evaluation quirk on <c>BigInt</c> parameter execution.
+/// <c>OpenRecordset</c>), and ACE 16's zero-evaluation contract on saved <c>BigInt</c> snapshot execution (<c>QBi</c> /
+/// <c>QBiProj</c> calls 45–64).
 /// </summary>
 public sealed unsafe class Wave134QueryDefBigIntDateTime2Tests : IDisposable
 {
@@ -124,6 +124,16 @@ public sealed unsafe class Wave134QueryDefBigIntDateTime2Tests : IDisposable
         return value;
     }
 
+    private static bool BoolOf(CallResult result)
+    {
+        Assert.True(result.Failure is null, result.Failure?.Description);
+        NativeVariant v = result.HasScalar ? result.Scalar : *result.Value!.Pointer;
+        Assert.Equal((ushort)VarType.Bool, v.Vt);
+        bool value = (short)v.Int64 != 0;
+        result.ReleaseUntaken();
+        return value;
+    }
+
     private static string TextOf(CallResult result)
     {
         Assert.True(result.Failure is null, result.Failure?.Description);
@@ -182,26 +192,45 @@ public sealed unsafe class Wave134QueryDefBigIntDateTime2Tests : IDisposable
             Assert.Equal("p", TextOf(Get(pb0, "Name")));
             Assert.Equal(19, IntOf(Get(pb0, "Type")));
 
-            // Calls 43-44 & 49-50: BSTR "5000000000" and VT_I4 42 coerce cleanly to VT_I8.
+            // Calls 43-47: BSTR "5000000000" coerces to VT_I8 5000000000; OpenRecordset(4) evaluates p as VT_I8 0 -> EOF=-1.
             Assert.Null(Put(pb0, "Value", "5000000000").Failure);
             Assert.Equal(5000000000L, LongOf(Get(pb0, "Value")));
-            // Calls 45, 51, 62: ACE 16 evaluates BigInt parameters as 0 during execution; CalcDb refuses explicitly.
-            Failure? qbiExecFail = Method(qbi, "OpenRecordset", DbOpenSnapshot).Failure;
-            Assert.Equal(FailureKind.NotModelled, qbiExecFail?.Kind);
-            Assert.StartsWith("NotModelled.BigIntParameterExecution", qbiExecFail?.Description);
+            SelectRecordsetObject rsb1 = Recover<SelectRecordsetObject>(Method(qbi, "OpenRecordset", DbOpenSnapshot));
+            Assert.True(BoolOf(Get(rsb1, "EOF")));
+            Assert.Null(Method(rsb1, "Close").Failure);
 
+            // Calls 49-53: VT_I4 42 coerces to VT_I8 42; OpenRecordset(4) evaluates p as VT_I8 0 -> EOF=-1.
             Assert.Null(Put(pb0, "Value", 42).Failure);
             Assert.Equal(42L, LongOf(Get(pb0, "Value")));
-            Assert.StartsWith("NotModelled.BigIntParameterExecution", Method(qbi, "OpenRecordset", DbOpenSnapshot).Failure?.Description);
+            SelectRecordsetObject rsb2 = Recover<SelectRecordsetObject>(Method(qbi, "OpenRecordset", DbOpenSnapshot));
+            Assert.True(BoolOf(Get(rsb2, "EOF")));
+            Assert.Null(Method(rsb2, "Close").Failure);
 
-            // Calls 58-62: Saved QBiProj.
+            // Calls 58-64: Saved QBiProj opens 2 rows with pv = VT_I8 0 (Type 16, Size 8).
             QueryDefObject qbipr = Recover<QueryDefObject>(Get(qds, "Item", "QBiProj"));
             DefinitionCollection qprp = Recover<DefinitionCollection>(Get(qbipr, "Parameters"));
             ParameterObject ppr0 = Recover<ParameterObject>(Get(qprp, "Item", 0));
             Assert.Equal(19, IntOf(Get(ppr0, "Type")));
             Assert.Null(Put(ppr0, "Value", "5000000000").Failure);
             Assert.Equal(5000000000L, LongOf(Get(ppr0, "Value")));
-            Assert.StartsWith("NotModelled.BigIntParameterExecution", Method(qbipr, "OpenRecordset", DbOpenSnapshot).Failure?.Description);
+            SelectRecordsetObject rspr = Recover<SelectRecordsetObject>(Method(qbipr, "OpenRecordset", DbOpenSnapshot));
+            SelectFieldsObject rsprf = Recover<SelectFieldsObject>(Get(rspr, "Fields"));
+            Assert.Equal(3, IntOf(Get(rsprf, "Count")));
+            Assert.False(BoolOf(Get(rspr, "EOF")));
+            Assert.Equal(1, IntOf(Get(Recover<SelectFieldObject>(Get(rsprf, "Item", 0)), "Value")));
+            Assert.Equal(5000000000L, LongOf(Get(Recover<SelectFieldObject>(Get(rsprf, "Item", 1)), "Value")));
+            SelectFieldObject pv0 = Recover<SelectFieldObject>(Get(rsprf, "Item", 2));
+            Assert.Equal(16, IntOf(Get(pv0, "Type")));
+            Assert.Equal(8, IntOf(Get(pv0, "Size")));
+            Assert.Equal(0L, LongOf(Get(pv0, "Value")));
+            Assert.Null(Method(rspr, "MoveNext").Failure);
+            Assert.False(BoolOf(Get(rspr, "EOF")));
+            Assert.Equal(2, IntOf(Get(Recover<SelectFieldObject>(Get(rsprf, "Item", 0)), "Value")));
+            Assert.Equal(42L, LongOf(Get(Recover<SelectFieldObject>(Get(rsprf, "Item", 1)), "Value")));
+            Assert.Equal(0L, LongOf(Get(Recover<SelectFieldObject>(Get(rsprf, "Item", 2)), "Value")));
+            Assert.Null(Method(rspr, "MoveNext").Failure);
+            Assert.True(BoolOf(Get(rspr, "EOF")));
+            Assert.Null(Method(rspr, "Close").Failure);
 
             // Calls 69-80: Saved QDt (PARAMETERS p DateTime2;).
             QueryDefObject qdt = Recover<QueryDefObject>(Get(qds, "Item", "QDt"));

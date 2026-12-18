@@ -7771,6 +7771,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                         _ => CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.UnionType", $"Field.Attributes of a union column of DAO type {type} ({Column.Name}: not recorded)")),
                     };
                 }
+            case ColumnOrigin.Parameter when Recordset.Cursor.FieldType(_ordinal, out _) == 16 && Recordset.RecordsetType == 4:
+                // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb (20a9cbf2ff.a2 calls 55[2].3, 71[2].3,
+                // 87[2].3, 103[2].3, 119[2].3, 135[2].3): projected BigInt parameter (Field.Type=16) on Snapshot has Attributes = 2.
+                return Int32(2);
             default:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.FieldAttributes.ColumnOrigin", $"Field.Attributes of a {Column.Origin} column ({Column.Name}: not recorded)"));
         }

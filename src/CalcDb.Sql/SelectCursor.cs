@@ -421,8 +421,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// does not reach it (qualified.md R-EXPR-1 EXPR-BIND: a recordset opened earlier keeps its own values). A parameter
     /// without a value fails 3061 (qualified.md R-SQL-1 SQL-B).
     /// </summary>
-    public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, out SqlFailure? failure, bool derived = false) =>
-        OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived);
+    public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, out SqlFailure? failure, bool derived = false, bool allowRecordedDaoBigIntParameters = false) =>
+        OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
 
     public static SelectCursor? Open(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, CancellationToken cancellationToken, out SqlFailure? failure, bool derived = false) =>
         OpenCore(plan, database, kind, parameters, observableColumns: null, out failure, derived, queryTextRoundTrip: true, cancellationToken: cancellationToken);
@@ -487,7 +487,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (plan.Parameters[i].DaoType == 19)
             {
                 // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, bi-params-ado-cmd-accdb:
-                // ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0 during query execution; refuse execution explicitly.
+                // ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0 during query execution; refuse unrecorded shapes explicitly.
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.BigIntParameterExecution", $"executing a SELECT with bound BigInt parameter '{plan.Parameters[i].Name}' (ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0)");
                 return false;
             }
@@ -496,7 +496,230 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         return true;
     }
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Admits the three sealed ACE 16 saved-DAO snapshot SELECT shapes with declared <c>BigInt</c> (<c>DaoType == 19</c>)
+    /// parameters and refuses every unrecorded neighbouring route, cursor type, predicate, projection, or parameter value
+    /// by name (<c>NotModelled.BigIntParameterExecution</c>):
+    /// <list type="bullet">
+    ///   <item>Projection-only single BigInt param (<c>QBiProj</c>, <c>evidence/r-q79-ready-gate/querydef-bigint-dt2-sql-readback</c> <c>121853796c.a1</c> #62): non-Null <c>VT_I8</c> evaluates as <c>VT_I8 0</c>.</item>
+    ///   <item>Single-table <c>WHERE &lt;BigIntCol&gt; = p</c> (<c>QBi</c> <c>121853796c.a1</c> #45/#51, <c>QBiSel</c> <c>evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb</c> <c>20a9cbf2ff.a2</c> #49..#137): non-Null <c>VT_I8</c> evaluates as <c>VT_I8 0</c> (preserving <c>VarType(p) = 20</c>, <c>TypeName(p) = "LongLong"</c>), <c>VT_NULL</c> stays <c>VT_NULL</c> (0 rows).</item>
+    ///   <item>Single-table <c>WHERE &lt;BigIntCol&gt; BETWEEN pLo AND pHi</c> (<c>QBiRange</c> <c>20a9cbf2ff.a2</c> #169): recorded bounds <c>(2147483647, 9223372036854775807)</c> open empty (<c>EOF = -1</c>) with bound column metadata.</item>
+    /// </list>
+    /// </summary>
+    private static bool TryBindRecordedBigIntParameters(
+        BoundSelect plan,
+        ResultKind kind,
+        bool derived,
+        bool isDerivedTable,
+        bool allowRecordedDaoBigIntParameters,
+        IReadOnlyList<NativeVariant?>? parameters,
+        out NativeVariant[]? overriddenValues,
+        out bool forceEmptyRows,
+        out SqlFailure? failure)
+    {
+        overriddenValues = null;
+        forceEmptyRows = false;
+        failure = null;
+        int firstBigInt = -1;
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            if (plan.Parameters[i].DaoType == 19)
+            {
+                firstBigInt = i;
+                break;
+            }
+        }
+        if (firstBigInt < 0)
+        {
+            return true;
+        }
+        SqlFailure Refuse(string detail) =>
+            SqlFailure.Open(SqlPhase.Open, "NotModelled.BigIntParameterExecution", $"executing a SELECT with bound BigInt parameter '{plan.Parameters[firstBigInt].Name}': {detail}");
+
+        if (!allowRecordedDaoBigIntParameters || kind != ResultKind.Snapshot || derived || isDerivedTable)
+        {
+            failure = Refuse("only saved ACCDB DAO QueryDef.OpenRecordset(dbOpenSnapshot, 0) is recorded (r-q79-ready-gate/querydef-bigint-dt2-sql-readback, r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb)");
+            return false;
+        }
+        if (plan.IsUnion
+            || plan.IsCrosstab
+            || plan.Sources.Count != 1
+            || plan.Sources[0].Subquery is not null
+            || plan.Sources[0].Table is null
+            || plan.Predicate != SelectPredicate.All
+            || plan.Top is not null
+            || plan.Grouped
+            || plan.Keys.Count > 0
+            || plan.Aggregates.Count > 0
+            || plan.Having is not null
+            || plan.Subqueries.Count > 0
+            || plan.ComplexExpansions.Count > 0
+            || plan.WithOwnerAccess)
+        {
+            failure = Refuse("only plain single-table SELECT is recorded");
+            return false;
+        }
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            if (!plan.Parameters[i].Declared || plan.Parameters[i].DaoType != 19)
+            {
+                failure = Refuse("mixed BigInt and non-BigInt or undeclared parameters on SELECT are not recorded");
+                return false;
+            }
+        }
+        int paramEnd = BoundSelect.ParameterSlot0 + plan.Parameters.Count;
+        for (int i = 0; i < plan.Order.Count; i++)
+        {
+            if (plan.Order[i].Program.UsesSlotInRange(BoundSelect.ParameterSlot0, paramEnd))
+            {
+                failure = Refuse("ORDER BY referencing a BigInt parameter is not recorded");
+                return false;
+            }
+        }
+
+        SourceSlot source = plan.Sources[0];
+        if (plan.Parameters.Count == 1)
+        {
+            QueryParameter p0 = plan.Parameters[0];
+            NativeVariant raw0 = parameters![0]!.Value;
+            if (plan.Where is null)
+            {
+                // QBiProj (121853796c.a1 #62): non-Null VT_I8, base columns + bare parameter projection.
+                if (raw0.Vt != (ushort)VarType.I8)
+                {
+                    failure = Refuse($"WHERE-less BigInt parameter with variant type {(VarType)raw0.Vt} is not recorded");
+                    return false;
+                }
+                bool projectsParam = false;
+                for (int i = 0; i < plan.Columns.Count; i++)
+                {
+                    ResultColumn col = plan.Columns[i];
+                    if (col.Origin == ColumnOrigin.Parameter && col.Program.BareSlot == BoundSelect.ParameterSlot0)
+                    {
+                        projectsParam = true;
+                        continue;
+                    }
+                    if (col.Origin != ColumnOrigin.BaseColumn)
+                    {
+                        failure = Refuse($"projection column '{col.Name}' on WHERE-less BigInt SELECT is not recorded");
+                        return false;
+                    }
+                }
+                if (!projectsParam)
+                {
+                    failure = Refuse("WHERE-less BigInt SELECT that does not project the BigInt parameter is not recorded");
+                    return false;
+                }
+                overriddenValues = [new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 }];
+                return true;
+            }
+
+            // QBi (121853796c.a1 #45/#51) & QBiSel (20a9cbf2ff.a2 #49..#137):
+            // WHERE <BigIntCol> = p; base columns + bare p + VarType(p) + TypeName(p); VT_I8 -> 0, VT_NULL -> Null.
+            if (plan.Syntax.Where?.Syntax.Root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Equal, Left: { } eqLeft, Right: { } eqRight }
+                || !IsBigIntSourceColumn(source, eqLeft)
+                || !IsParameterName(eqRight, p0))
+            {
+                failure = Refuse("only simple single-predicate WHERE <BigIntCol> = <param> is recorded for a single BigInt parameter");
+                return false;
+            }
+            for (int i = 0; i < plan.Columns.Count; i++)
+            {
+                ResultColumn col = plan.Columns[i];
+                bool ok = col.Origin == ColumnOrigin.BaseColumn
+                    || (col.Origin == ColumnOrigin.Parameter && col.Program.BareSlot == BoundSelect.ParameterSlot0)
+                    || (col.Origin == ColumnOrigin.Expression && IsVarTypeOrTypeNameOfParam(col.Root, p0));
+                if (!ok)
+                {
+                    failure = Refuse($"projection column '{col.Name}' on BigInt equality SELECT is not recorded");
+                    return false;
+                }
+            }
+            if (raw0.Vt == (ushort)VarType.I8)
+            {
+                overriddenValues = [new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 }];
+                return true;
+            }
+            if (raw0.Vt == (ushort)VarType.Null)
+            {
+                overriddenValues = [ScalarLiterals.Null];
+                return true;
+            }
+            failure = Refuse($"BigInt parameter with variant type {(VarType)raw0.Vt} is not recorded");
+            return false;
+        }
+
+        if (plan.Parameters.Count == 2 && plan.Where is not null)
+        {
+            // QBiRange (20a9cbf2ff.a2 #169): WHERE <BigIntCol> BETWEEN pLo AND pHi with 0 < pLo <= pHi -> empty snapshot.
+            QueryParameter pLo = plan.Parameters[0];
+            QueryParameter pHi = plan.Parameters[1];
+            if (plan.Syntax.Where?.Syntax.Root is not { Kind: SyntaxKind.Between, Negated: false, Left: { } bwLeft, Items.Count: 2 } bw
+                || !IsBigIntSourceColumn(source, bwLeft)
+                || !IsParameterName(bw.Items[0], pLo)
+                || !IsParameterName(bw.Items[1], pHi))
+            {
+                failure = Refuse("only WHERE <BigIntCol> BETWEEN <pLo> AND <pHi> is recorded for two BigInt parameters");
+                return false;
+            }
+            for (int i = 0; i < plan.Columns.Count; i++)
+            {
+                if (plan.Columns[i].Origin != ColumnOrigin.BaseColumn)
+                {
+                    failure = Refuse($"non-base projection column '{plan.Columns[i].Name}' on BigInt BETWEEN SELECT is not recorded");
+                    return false;
+                }
+            }
+            NativeVariant rawLo = parameters![0]!.Value;
+            NativeVariant rawHi = parameters![1]!.Value;
+            if (rawLo.Vt != (ushort)VarType.I8 || rawHi.Vt != (ushort)VarType.I8 || rawLo.Int64 != int.MaxValue || rawHi.Int64 != long.MaxValue)
+            {
+                failure = Refuse($"BigInt BETWEEN parameter bounds ({(VarType)rawLo.Vt}:{rawLo.Int64}, {(VarType)rawHi.Vt}:{rawHi.Int64}) outside recorded (2147483647, 9223372036854775807) are not recorded");
+                return false;
+            }
+            overriddenValues =
+            [
+                new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 },
+                new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 },
+            ];
+            forceEmptyRows = true;
+            return true;
+        }
+
+        failure = Refuse($"SELECT with {plan.Parameters.Count} BigInt parameters is not recorded");
+        return false;
+    }
+
+    private static bool IsBigIntSourceColumn(SourceSlot source, SyntaxNode node)
+    {
+        if (node.Kind != SyntaxKind.Name || node.Text is not { Length: > 0 } text)
+        {
+            return false;
+        }
+        string colName = text;
+        int dot = text.LastIndexOf('.');
+        if (dot >= 0)
+        {
+            string qualifier = text[..dot];
+            if (!string.Equals(qualifier, source.TableName, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(qualifier, source.ScopeName, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            colName = text[(dot + 1)..];
+        }
+        return source.Column(colName) is { TypeCode: NativeTypes.BigInt };
+    }
+
+    private static bool IsParameterName(SyntaxNode node, QueryParameter parameter) =>
+        node.Kind == SyntaxKind.Name && node.Text is { Length: > 0 } text && parameter.Is(text);
+
+    private static bool IsVarTypeOrTypeNameOfParam(SyntaxNode? root, QueryParameter parameter) =>
+        root is { Kind: SyntaxKind.Call, Bracketed: false, RawText: null, Text: { Length: > 0 } fn, Items.Count: 1 }
+        && (fn.Equals("VarType", StringComparison.OrdinalIgnoreCase) || fn.Equals("TypeName", StringComparison.OrdinalIgnoreCase))
+        && IsParameterName(root.Items[0], parameter);
+
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, CancellationToken cancellationToken = default)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
@@ -554,14 +777,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = unionFail;
             return null;
         }
-        if (!CheckBigIntParameters(plan, out failure))
+        if (!TryBindRecordedBigIntParameters(plan, kind, derived, isDerivedTable, allowRecordedDaoBigIntParameters, parameters, out NativeVariant[]? bigIntValues, out bool forceEmptyRows, out failure))
         {
             return null;
         }
-        var values = new NativeVariant[plan.Parameters.Count];
-        for (int i = 0; i < values.Length; i++)
+        NativeVariant[] values;
+        if (bigIntValues is not null)
         {
-            values[i] = SelectValues.Copy(parameters![i]!.Value);
+            values = bigIntValues;
+        }
+        else
+        {
+            values = new NativeVariant[plan.Parameters.Count];
+            for (int i = 0; i < values.Length; i++)
+            {
+                values[i] = SelectValues.Copy(parameters![i]!.Value);
+            }
         }
         var readers = new RowReader?[plan.Sources.Count];
         for (int s = 0; s < readers.Length; s++)
@@ -597,7 +828,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 HashOperatorId = executionOptions.HashOperatorId,
             }
             : executionOptions;
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, cancellationToken);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -1984,6 +2215,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         SqlExecutionOptions? executionOptions = null,
         bool elideOrderBy = false,
         bool isDerivedTable = false,
+        bool forceEmptyRows = false,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
@@ -2411,7 +2643,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             bool hasOrder = !elideOrderBy && plan.Order.Count > 0;
-            bool streams = !plan.IsUnion
+            bool streams = !forceEmptyRows
+                && !plan.IsUnion
                 && !hasSubquery
                 && plan.Sources.Count > 0
                 && plan.Subqueries.Count == 0
@@ -2428,7 +2661,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             Ambiguity? ambiguity = null;
             if (!streams)
             {
-                rows = plan.IsUnion ? Union(out failure) : plan.IsCrosstab ? CrosstabMaterialize(out failure) : Materialize(out failure);
+                rows = forceEmptyRows ? [] : plan.IsUnion ? Union(out failure) : plan.IsCrosstab ? CrosstabMaterialize(out failure) : Materialize(out failure);
                 if (rows is null)
                 {
                     return null;

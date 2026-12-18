@@ -274,7 +274,7 @@ public sealed unsafe class Wave87ComDaoDraftPropsAndTailsTests : IDisposable
         Ok(Method(tds, "Append", t2));
 
         // Attached TableDef.Fields.Append with explicit OrdinalPosition remains unrecorded and refused by name.
-        TableDefObject attachedAttr = Recover<TableDefObject>(Ok(Get(tds, "Item", "TAttr")));
+        DispatchObject attachedAttr = Recover<DispatchObject>(Ok(Get(tds, "Item", "TAttr")));
         DefinitionCollection attachedAttrFields = Recover<DefinitionCollection>(Ok(Get(attachedAttr, "Fields")));
         NewFieldObject attachedOrdField = Recover<NewFieldObject>(Ok(Method(attachedAttr, "CreateField", "Extra", 4)));
         Ok(Put(attachedOrdField, "OrdinalPosition", (short)0));

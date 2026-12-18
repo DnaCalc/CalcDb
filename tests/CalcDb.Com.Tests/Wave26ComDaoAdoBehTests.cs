@@ -219,7 +219,7 @@ public sealed unsafe class Wave26ComDaoAdoBehTests : IDisposable
         Assert.NotEqual(0L, tdDc.Int64);
 
         Ok(Method(tds, "Refresh"));
-        TableDefObject listed = Recover<TableDefObject>(Ok(Get(tds, "Item", "DatedT")));
+        DispatchObject listed = Recover<DispatchObject>(Ok(Get(tds, "Item", "DatedT")));
         NativeVariant t2Dc = GetDateScalar(Ok(Get(listed, "DateCreated")));
         NativeVariant t2Lu = GetDateScalar(Ok(Get(listed, "LastUpdated")));
         Assert.Equal(tdDc.Int64, t2Dc.Int64);
