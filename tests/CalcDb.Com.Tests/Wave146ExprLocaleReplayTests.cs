@@ -15,8 +15,8 @@ namespace CalcDb.Com.Tests;
 /// <list type="bullet">
 ///   <item><c>evidence/r-expr-locale/invoke-1033</c> (<c>3507a7cb0a.a1</c>) and sibling locale variants: initially-empty dynaset <c>AddNew</c>/<c>Update</c> followed by <c>FindFirst</c> (calls 120..143) and locale-invariant SQL expression evaluation (calls 153..198).</item>
 ///   <item><c>evidence/r-def-expr-sql/expr-literals-date-forms</c> (<c>0073d8d417.a1</c>): date literal grammar and 3075 date syntax excerpts.</item>
-///   <item><c>evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix</c> (<c>98e6ab0910.a1</c>): numeric suffix, radix, exponent, and decimal/double literal grammar and 3075 excerpts.</item>
-///   <item><c>evidence/r-def-expr-sql/expr-operator-spellings</c> (<c>85badf76f9.a1</c>): operator spellings, chaining, trailing-comma <c>IN</c>, and 3075 excerpts.</item>
+///   <item><c>evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix</c> (<c>4cbddc6477.a1</c>): numeric suffix, radix, exponent, and decimal/double literal grammar and 3075 excerpts.</item>
+///   <item><c>evidence/r-def-expr-sql/expr-operator-spellings</c> (<c>85baddffce.a1</c>): operator spellings, chaining, trailing-comma <c>IN</c>, and 3075 excerpts.</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output) : ComManagedTestBase
@@ -148,6 +148,11 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
         Assert.Equal("1.5", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(rx4, "Fields"))), 0), "Value"))));
         Ok(Method(rx4, "Close"));
 
+        // Call 177: SELECT CStr(#2020-03-04 13:30#) uses user-default short date format (host-locale dependent; "2020/03/04 13:30:00" on en-ZA).
+        DispatchObject rxDateStr = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT CStr(#2020-03-04 13:30#) FROM L WHERE ID = 1", DbOpenSnapshot)));
+        Assert.Contains("13:30:00", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(rxDateStr, "Fields"))), 0), "Value"))));
+        Ok(Method(rxDateStr, "Close"));
+
         AssertDaoFailure(Method(db, "OpenRecordset", "SELECT CBool('Wahr') FROM L WHERE ID = 1", DbOpenSnapshot), 3464, "DAO.Database", "Data type mismatch in criteria expression.", expectedErrorInfo: false);
 
         // Call 185..186: SELECT '1,5' + 0 opens S_OK, Field.Value fails 3464 with IErrorInfo.
@@ -195,16 +200,22 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
             if (expectedFail)
             {
                 int expectedNum = ParseScodeNumber(openCall.ExcepInfo?.Scode);
+                string expectedSource = openCall.ExcepInfo?.Source?.Text ?? "";
                 string expectedDesc = openCall.ExcepInfo?.Description?.Text ?? "";
+                bool expectedErrorInfo = openCall.ErrorInfo?.Present == true;
                 if (actual.Failure is null)
                 {
                     mismatches.Add($"[{openCall.ProgramPath}] {sql}: expected fail {expectedNum} \"{expectedDesc}\", got S_OK");
                     actual.ReleaseUntaken();
                     continue;
                 }
-                if (actual.Failure.Kind != FailureKind.Dao || actual.Failure.Number != expectedNum || actual.Failure.Description != expectedDesc)
+                if (actual.Failure.Kind != FailureKind.Dao
+                    || actual.Failure.Number != expectedNum
+                    || actual.Failure.Source != expectedSource
+                    || actual.Failure.Description != expectedDesc
+                    || actual.Failure.PublishesErrorInfo != expectedErrorInfo)
                 {
-                    mismatches.Add($"[{openCall.ProgramPath}] {sql}: expected DAO {expectedNum} \"{expectedDesc}\", got {actual.Failure.Kind} {actual.Failure.Number} \"{actual.Failure.Description}\"");
+                    mismatches.Add($"[{openCall.ProgramPath}] {sql}: expected DAO {expectedNum} {expectedSource} (ei={expectedErrorInfo}) \"{expectedDesc}\", got {actual.Failure.Kind} {actual.Failure.Number} {actual.Failure.Source} (ei={actual.Failure.PublishesErrorInfo}) \"{actual.Failure.Description}\"");
                 }
                 continue;
             }
@@ -242,7 +253,33 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
                     {
                         break;
                     }
-                    if (ce.Member == "Value" && ce.Flags == 2)
+                    if (ce.Member == "Name" && ce.Flags == 2 && ce.Result?.Text is { } expectedName)
+                    {
+                        DispatchObject field = Item(flds, fieldIdx);
+                        string actualName = TextValue(Ok(Get(field, "Name")));
+                        if (actualName != expectedName)
+                        {
+                            mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx}: expected Name \"{expectedName}\", got \"{actualName}\"");
+                        }
+                    }
+                    else if (ce.Member == "Type" && ce.Flags == 2 && short.TryParse(ce.Result?.Integer, CultureInfo.InvariantCulture, out short expectedType))
+                    {
+                        DispatchObject field = Item(flds, fieldIdx);
+                        CallResult typeRes = Get(field, "Type");
+                        if (typeRes.Failure is not null)
+                        {
+                            mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx}: expected Type {expectedType}, got {typeRes.Failure.Kind} {typeRes.Failure.Number} \"{typeRes.Failure.Description}\"");
+                        }
+                        else
+                        {
+                            short actualType = Int16Value(typeRes);
+                            if (actualType != expectedType)
+                            {
+                                mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx}: expected Type {expectedType}, got {actualType}");
+                            }
+                        }
+                    }
+                    else if (ce.Member == "Value" && ce.Flags == 2)
                     {
                         DispatchObject field = Item(flds, fieldIdx++);
                         CallResult valRes = Get(field, "Value");
@@ -250,10 +287,17 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
                         if (expValFail)
                         {
                             int expNum = ParseScodeNumber(ce.ExcepInfo?.Scode);
+                            string expSource = ce.ExcepInfo?.Source?.Text ?? "";
                             string expDesc = ce.ExcepInfo?.Description?.Text ?? "";
-                            if (valRes.Failure is null || valRes.Failure.Number != expNum || valRes.Failure.Description != expDesc)
+                            bool expValEi = ce.ErrorInfo?.Present == true;
+                            if (valRes.Failure is null
+                                || valRes.Failure.Kind != FailureKind.Dao
+                                || valRes.Failure.Number != expNum
+                                || valRes.Failure.Source != expSource
+                                || valRes.Failure.Description != expDesc
+                                || valRes.Failure.PublishesErrorInfo != expValEi)
                             {
-                                mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx - 1}: expected Value fail {expNum} \"{expDesc}\", got {valRes.Failure?.Kind} {valRes.Failure?.Number} \"{valRes.Failure?.Description}\"");
+                                mismatches.Add($"[{ce.ProgramPath}] {sql} col {fieldIdx - 1}: expected Value fail DAO {expNum} {expSource} (ei={expValEi}) \"{expDesc}\", got {valRes.Failure?.Kind} {valRes.Failure?.Number} {valRes.Failure?.Source} (ei={valRes.Failure?.PublishesErrorInfo}) \"{valRes.Failure?.Description}\"");
                             }
                         }
                         else if (valRes.Failure is not null)
@@ -327,9 +371,6 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
             && raw.Hi32 == expected.Hi32
             && lo64 == expected.Lo64;
     }
-
-    private static uint ParseHexUInt(string hex) =>
-        uint.Parse(hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? hex[2..] : hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
 
     private static bool ByteArrayMatches(nint psa, ArrayValue? expected)
     {
@@ -432,5 +473,20 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
         Assert.Equal(1, Int32Value(Ok(Get(Item(flds, "ID"), "Value"))));
 
         Ok(Method(rs, "Close"));
+    }
+
+    [Fact]
+    public void Gate4_hash_suffix_before_later_date_literal_does_not_corrupt_excerpt_in_select_or_update()
+    {
+        // Gate 4 Major #1: '&HFF#' followed by a later date literal with no intervening ',' or ';'
+        // must stop at AS / FROM / comma rather than jumping across clauses to the later '#'.
+        string path = CopyFixture(DefExprSqlMainFixture, ".accdb");
+        DatabaseObject db = OpenDaoPath(path, readOnly: false);
+
+        CallResult sel = Method(db, "OpenRecordset", "SELECT &HFF# AS v FROM One WHERE ID = #2024-03-05#", DbOpenSnapshot);
+        AssertDaoFailure(sel, 3075, "DAO.Database", "Syntax error (missing operator) in query expression '&HFF#'.", expectedErrorInfo: false);
+
+        CallResult upd = Method(db, "Execute", "UPDATE One SET ID = &HFF#, ID = #2024-03-05#", 128);
+        AssertDaoFailure(upd, 3075, "DAO.Database", "Syntax error (missing operator) in query expression '&HFF#'.", expectedErrorInfo: false);
     }
 }

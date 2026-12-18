@@ -1003,7 +1003,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     }
                     Release(ref stack[sp - 1]);
                     sp--;
-                    booleanTag = r.Succeeded && r.Value.Vt == (ushort)VarType.I2;
+                    // EvalLikeCollationPrefix returns VT_BOOL directly, so VarType/TypeName already report 11/"Boolean".
                     break;
                 case Op.In:
                     r = In(ref sp, ins);

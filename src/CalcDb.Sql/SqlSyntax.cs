@@ -819,18 +819,6 @@ public static class SqlParser
                     (int spanEnd, bool hasTrailingClause) = ScanUnparenthesizedExistsEnd(start);
                     return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error{SqlFailure.QueryExpression}{s[start..spanEnd].TrimEnd()}'.") { ExcerptExact = !hasTrailingClause };
                 }
-                if (!f.IsNotModelled
-                    && f.Message == ExpressionMessages.MissingOperator
-                    && f.Site > start
-                    && f.Site < s.Length
-                    && s[f.Site - 1] == '&'
-                    && s[f.Site] is 'H' or 'h')
-                {
-                    // r-wire/expr-literal-tags calls 279, 286, 290, 297, 301, 308: &H... hex literals fail 3075
-                    // quoting the full expression span ('&H7FFFFFFF', 'TypeName(&H7FFFFFFF)', '&H80000000&').
-                    int spanEnd = ScanClauseExpressionEnd(start);
-                    return SqlFailure.Of(f with { Site = spanEnd, ExactExcerpt = true }, SqlPhase.Parse, s, start, spanEnd);
-                }
                 if (f.Message == ExpressionMessages.CommaSyntax || f.FullClauseExcerpt)
                 {
                     int spanEnd = ScanClauseExpressionEnd(start);
@@ -868,12 +856,11 @@ public static class SqlParser
                 if (c == '#')
                 {
                     // r-def-expr-sql/expr-literals-numeric-suffix-radix call 238 (&HFF# AS v, VarType(&HFF#)):
-                    // only treat '#' as a quoted date literal when a closing '#' appears before ',' or ';'.
-                    int closeHash = s.IndexOf('#', p + 1);
-                    int nextDelim = s.IndexOfAny([',', ';'], p + 1);
-                    if (closeHash >= 0 && (nextDelim < 0 || closeHash < nextDelim))
+                    // skip a '#' span only when it is a well-bounded date literal (not a suffix after a word/digit
+                    // and not crossing ',', ';', ')', or a SQL clause keyword before its closing '#').
+                    if (TrySkipClosedDateLiteral(s, start, p, out int afterDate))
                     {
-                        p = closeHash + 1;
+                        p = afterDate;
                         continue;
                     }
                     p++;
@@ -2633,5 +2620,63 @@ public static class SqlParser
             }
             return (p, hasTrailingClause);
         }
+    }
+
+    /// <summary>
+    /// Shared date-literal span check for clause-end scanners (<see cref="Parser.ScanClauseExpressionEnd"/> and
+    /// <see cref="ActionParser"/>): returns <see langword="true"/> only when <c>'#'</c> at <paramref name="openHash"/>
+    /// does not immediately follow an identifier/digit suffix (such as <c>&amp;HFF#</c> or <c>1#</c>) and has a closing
+    /// <c>'#'</c> with no intervening <c>','</c>, <c>';'</c>, <c>')'</c>, or standalone SQL clause keyword.
+    /// </summary>
+    internal static bool TrySkipClosedDateLiteral(string s, int exprStart, int openHash, out int afterClose)
+    {
+        afterClose = openHash;
+        if (openHash > exprStart && (char.IsLetterOrDigit(s[openHash - 1]) || s[openHash - 1] == '_'))
+        {
+            return false;
+        }
+        int closeHash = s.IndexOf('#', openHash + 1);
+        if (closeHash < 0)
+        {
+            return false;
+        }
+        int p = openHash + 1;
+        while (p < closeHash)
+        {
+            char ch = s[p];
+            if (ch is ',' or ';' or ')')
+            {
+                return false;
+            }
+            if (char.IsLetter(ch) && (p == openHash + 1 || (!char.IsLetterOrDigit(s[p - 1]) && s[p - 1] is not ('_' or '.' or '!'))))
+            {
+                int wEnd = p;
+                while (wEnd < closeHash && (char.IsLetterOrDigit(s[wEnd]) || s[wEnd] == '_'))
+                {
+                    wEnd++;
+                }
+                ReadOnlySpan<char> word = s.AsSpan(p, wEnd - p);
+                if (word.Equals("AS", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("FROM", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("WHERE", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("HAVING", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("ORDER", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("UNION", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("INTO", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("WITH", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("PIVOT", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("SET", StringComparison.OrdinalIgnoreCase)
+                    || word.Equals("VALUES", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                p = wEnd;
+                continue;
+            }
+            p++;
+        }
+        afterClose = closeHash + 1;
+        return true;
     }
 }

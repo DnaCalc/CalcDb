@@ -5365,6 +5365,10 @@ public sealed class BoundSelect : IDisposable
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.I4 => new(OperandKind.LongLiteral, 4, true, node.Value.Int64),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.R8 => new(OperandKind.Double, 7, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.Decimal => new(OperandKind.DecimalLiteral, 20, true),
+            // evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix (4cbddc6477.a1 calls 288[0].1[0].1, 295[0].1[0].1):
+            // 0xFF and 0x10 byte literals report DAO Field.Type 9 (dbBinary) with Field.Value VT_ARRAY|VT_UI1.
+            // OperandKind stays Unknown so unrecorded compound expressions over byte literals remain NotModelled.ExpressionFieldType.
+            LiteralKind.Bytes => new(OperandKind.Unknown, 9, true),
             _ => StaticTypeResult.Unknown,
         };
 
@@ -5986,6 +5990,9 @@ public sealed class BoundSelect : IDisposable
                 OperandKind.CByte => new(OperandKind.Integer, 3, op.InnerMatchesDao),
                 // r-expr-1b/arith-overflow-promotion (#176/#182): -CInt(-32768) is 3 (Integer).
                 OperandKind.Integer => new(OperandKind.Integer, 3, op.InnerMatchesDao),
+                // r-def-expr-sql/expr-literals-numeric-suffix-radix (4cbddc6477.a1 calls 336[0].1[0].1, 350[0].1[0].1, 357[0].1[0].1):
+                // --5, - -5, -(-5) are 4 (Long) when the negated literal value fits Int32.
+                OperandKind.LongLiteral when op.LiteralLong is long litVal && FitsInt32(-litVal) => new(OperandKind.LongLiteral, 4, op.InnerMatchesDao, -litVal),
                 // r-expr-1b/op-precedence: -(7 \ 2) is 4 (Long); r-expr-1b/arith-overflow-promotion (#200/#206): -CLng(-2147483648) is 4 (Long).
                 OperandKind.Long => new(OperandKind.Long, 4, op.InnerMatchesDao),
                 // r-q47-bigint-expr-edges/bi-select-arith-overflow-accdb: -B is 16 (BigInt, Size 8, Attr 2).

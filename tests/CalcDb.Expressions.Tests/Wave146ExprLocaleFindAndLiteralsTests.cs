@@ -12,8 +12,8 @@ namespace CalcDb.Expressions.Tests;
 /// (<c>R-EXPR-1</c>, <c>W-06/restricted-scalar</c>) grounded in sealed ACE 16 records:
 /// <list type="bullet">
 ///   <item><c>evidence/r-def-expr-sql/expr-literals-date-forms</c> (<c>0073d8d417.a1</c>).</item>
-///   <item><c>evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix</c> (<c>98e6ab0910.a1</c>).</item>
-///   <item><c>evidence/r-def-expr-sql/expr-operator-spellings</c> (<c>85badf76f9.a1</c>).</item>
+///   <item><c>evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix</c> (<c>4cbddc6477.a1</c>).</item>
+///   <item><c>evidence/r-def-expr-sql/expr-operator-spellings</c> (<c>85baddffce.a1</c>).</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
@@ -147,13 +147,22 @@ public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
     [Fact]
     public void In_list_admits_trailing_comma_and_refuses_empty_list()
     {
-        // evidence/r-def-expr-sql/expr-operator-spellings calls 602 (1 In () -> 3075) and 609 (1 In (1,) -> -1).
-        using BoundExpression? ok = BoundExpression.Compile("1 In (1,)", new EmptySchema(), QueryContext, out ExpressionFailure? fOk);
+        // evidence/r-def-expr-sql/expr-operator-spellings (85baddffce.a1 calls 602, 609):
+        // SQL query expressions accept a single-item trailing comma (1 In (1,) -> -1) and refuse empty In ().
+        // Non-fragment contexts keep trailing comma refused so unrecorded Find/validation/default rules are not widened.
+        using ExpressionSyntax okSyntax = ExpressionSyntax.ParseFragment("1 In (1,) AS v", 0, out _);
+        Assert.Null(okSyntax.Failure);
+        using BoundExpression? ok = BoundExpression.Bind(okSyntax, new EmptySchema(), QueryContext, out ExpressionFailure? fOk);
         Assert.Null(fOk);
         Assert.NotNull(ok);
         Assert.True(ok!.Evaluate(new EmptyRow()));
         Assert.Equal(VarType.I2, (VarType)ok.Value.Vt);
         Assert.Equal((short)-1, unchecked((short)ok.Value.Int64));
+
+        using BoundExpression? nonFragment = BoundExpression.Compile("1 In (1,)", new EmptySchema(), QueryContext, out ExpressionFailure? fNonFrag);
+        Assert.Null(nonFragment);
+        Assert.NotNull(fNonFrag);
+        Assert.Equal(3077, fNonFrag!.Number);
 
         using ExpressionSyntax emptyIn = ExpressionSyntax.ParseFragment("1 In () AS v", 0, out _);
         Assert.NotNull(emptyIn.Failure);
@@ -212,5 +221,35 @@ public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
         using BoundExpression? tnNotLike = BoundExpression.Compile("TypeName(Not 'a' Like 'b')", new EmptySchema(), QueryContext, out _);
         Assert.True(tnNotLike!.Evaluate(new EmptyRow()));
         Assert.Equal("Integer", Bstrs.Chars(tnNotLike.Value.Pointer).ToString());
+    }
+
+    [Fact]
+    public void Gate4_negative_boundaries_for_unterminated_hash_non_sql_at_and_multi_item_in_trailing_comma()
+    {
+        // Gate 4 Major #2: unterminated '#' before a later SELECT comma does NOT claim ExactExcerpt=true.
+        using ExpressionSyntax unclosed = ExpressionSyntax.ParseFragment("#2024-03-05 AS a, 1 AS b", 0, out _);
+        Assert.NotNull(unclosed.Failure);
+        Assert.Equal(ExpressionMessages.DateSyntax, unclosed.Failure!.Message);
+        Assert.False(unclosed.Failure.ExactExcerpt);
+
+        // Gate 4 Major #2: unclosed '#' followed by a later valid date literal does NOT cut at the column separator comma.
+        using ExpressionSyntax crossCol = ExpressionSyntax.ParseFragment("#2024-03-05 AS a, #2024-03-06# AS b", 0, out _);
+        Assert.NotNull(crossCol.Failure);
+        Assert.Equal(ExpressionMessages.DateSyntax, crossCol.Failure!.Message);
+        Assert.NotEqual("#2024-03-05 AS a", "#2024-03-05 AS a, #2024-03-06# AS b"[..Math.Min(crossCol.Failure.Site, "#2024-03-05 AS a, #2024-03-06# AS b".Length)]);
+
+        // Gate 4 Minor #6: non-SQL routes (Parse, e.g. Find/ValidationRule) keep 1@ as NotModelled.ParameterMarker
+        // and refuse multi-item trailing-comma IN lists.
+        using ExpressionSyntax nonSqlAt = ExpressionSyntax.Parse("1@");
+        Assert.NotNull(nonSqlAt.Failure);
+        Assert.Equal("NotModelled.ParameterMarker", nonSqlAt.Failure!.NotModelled);
+
+        using ExpressionSyntax multiIn = ExpressionSyntax.ParseFragment("1 In (1, 2,) AS v", 0, out _);
+        Assert.NotNull(multiIn.Failure);
+        Assert.Equal(ExpressionMessages.ExtraParenthesis, multiIn.Failure!.Message);
+
+        using ExpressionSyntax findTrailingIn = ExpressionSyntax.Parse("1 In (1,)");
+        Assert.NotNull(findTrailingIn.Failure);
+        Assert.Equal(ExpressionMessages.ExtraParenthesis, findTrailingIn.Failure!.Message);
     }
 }

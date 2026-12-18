@@ -243,6 +243,15 @@ public sealed class W14ExprStopsTests
             Assert.True(syn.Failure.FullClauseExcerpt, leadingAmp);
         }
 
+        // Negative boundary (Gate 4 Major #3): unrecorded primary symbols (',', '!', '.') do not claim FullClauseExcerpt.
+        foreach (string unrecorded in new[] { ", 1", "1 + , 2", "!1" })
+        {
+            using ExpressionSyntax syn = ExpressionSyntax.ParseFragment(unrecorded, 0, out _);
+            Assert.NotNull(syn.Failure);
+            Assert.Equal(3077, syn.Failure!.Number);
+            Assert.False(syn.Failure.FullClauseExcerpt, unrecorded);
+        }
+
         // Neighbour: binary '&' string concatenation with a right-hand identifier starting with H still parses as Concatenate.
         using ExpressionSyntax concat = ExpressionSyntax.Parse("'x'&H1");
         Assert.Null(concat.Failure);

@@ -1074,9 +1074,10 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             while (IsSymbol(","))
             {
                 Next();
-                if (IsSymbol(")"))
+                if (isFragment && items.Count == 1 && IsSymbol(")"))
                 {
                     // r-def-expr-sql/expr-operator-spellings call 609: SELECT 1 In (1,) -> VT_I2 -1.
+                    // Kept strictly scoped to single-item SQL IN lists; multi-item trailing commas and non-SQL routes stay refused.
                     break;
                 }
                 items.Add(Expression());
@@ -1278,12 +1279,13 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 case TokenKind.Symbol when t.Text == ")":
                     // r-sql-13b/agg-distinct-forms #65 (Count(DISTINCT *)), r-q25-nz-3141/alias-precedence-forms #5/#14/#17/#26 ((1 + )).
                     throw new SyntaxError(ExpressionMessages.ExtraParenthesis, exactExcerpt: true, fullClauseExcerpt: true);
-                case TokenKind.Symbol:
+                case TokenKind.Symbol when t.Text is "&" or "=" or "<" or ">" or "<=" or ">=" or "<>" or "/" or "*":
                     // r-wire/expr-literal-tags calls 279, 286, 290, 297, 301, 308 (&H...),
                     // r-def-expr-sql/expr-operator-spellings calls 21, 28, 35, 42, 56, 63, 105, 259, 280
                     // (1 ^= 2, 1 >< 2, 1 =< 2, 1 => 2, 1 == 1, 1 <=> 1, 1 && 1, 5 // 3, 5 ** 2), and
-                    // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 238, 259, 266, 273, 280 (&HFF#, &O..., &B...):
-                    // an unexpected operator symbol in primary position quotes the full clause expression.
+                    // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 238, 245, 252, 259, 266, 273, 280 (&HFF#, &H, &HG, &O..., &B...):
+                    // recorded unexpected operator symbols in primary position quote the full clause expression.
+                    // Unrecorded primary symbols (e.g. ',', '!', '.', '\', '^') fall through without claiming FullClauseExcerpt.
                     throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
                 default:
                     throw new SyntaxError(ExpressionMessages.MissingOperator);
@@ -1340,18 +1342,17 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             if (c == '#')
             {
                 int close = source.IndexOf('#', start + 1);
-                int comma = close >= 0
-                    ? source.IndexOf(',', start + 1, close - (start + 1))
-                    : source.IndexOf(',', start + 1);
-                if (comma >= 0)
-                {
-                    // r-def-expr-sql/expr-literals-date-forms call 105: SELECT #March 5, 2024# ->
-                    // 3075 "Syntax error in date in query expression '#March 5'."
-                    throw new SyntaxError(ExpressionMessages.DateSyntax, site: comma, exactExcerpt: true);
-                }
                 if (close < 0)
                 {
                     throw new SyntaxError(ExpressionMessages.DateSyntax);
+                }
+                int comma = source.IndexOf(',', start + 1, close - (start + 1));
+                if (comma >= 0 && !ContainsClauseKeyword(start + 1, comma))
+                {
+                    // r-def-expr-sql/expr-literals-date-forms call 105: SELECT #March 5, 2024# ->
+                    // 3075 "Syntax error in date in query expression '#March 5'."
+                    // Only applies to closed #...# spans whose prefix before ',' contains no SQL clause keyword.
+                    throw new SyntaxError(ExpressionMessages.DateSyntax, site: comma, exactExcerpt: true);
                 }
                 _position = close + 1;
                 return new Token(TokenKind.Date, start, _position - start, source[(start + 1)..close]);
@@ -1533,11 +1534,11 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                     // 3075 "Syntax error in date in query expression '1#'." / "'1.5#'."
                     throw new SyntaxError(ExpressionMessages.DateSyntax, site: _position + 1, exactExcerpt: true);
                 }
-                if (trailing == '@' && (_position + 1 >= source.Length || (!IsNamePart(source[_position + 1]) && source[_position + 1] != '@')))
+                if (isFragment && trailing == '@' && (_position + 1 >= source.Length || (!IsNamePart(source[_position + 1]) && source[_position + 1] != '@')))
                 {
                     // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 21, 42: 1@, 1.5@ ->
                     // 3075 "Syntax error (missing operator) in query expression '1@'." / "'1.5@'."
-                    // Preserves NotModelled.ParameterMarker for standalone @param, 1@param, and @@IDENTITY.
+                    // Scoped to SQL fragments so validation-rule and Find routes preserve NotModelled.ParameterMarker.
                     throw new SyntaxError(ExpressionMessages.MissingOperator, fullClauseExcerpt: true);
                 }
                 if (trailing == '_')
@@ -1683,6 +1684,40 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             string text = name.ToString();
             TokenKind kind = !bracketed && !text.Contains('.') && Keywords.Contains(text) ? TokenKind.Keyword : TokenKind.Name;
             return new Token(kind, start, _position - start, text, Bracketed: bracketed);
+        }
+
+        private bool ContainsClauseKeyword(int from, int to)
+        {
+            int p = from;
+            while (p < to)
+            {
+                if (char.IsLetter(source[p]) && (p == from || (!IsNamePart(source[p - 1]) && source[p - 1] is not ('.' or '!'))))
+                {
+                    int wEnd = p;
+                    while (wEnd < to && IsNamePart(source[wEnd]))
+                    {
+                        wEnd++;
+                    }
+                    ReadOnlySpan<char> word = source.AsSpan(p, wEnd - p);
+                    if (word.Equals("AS", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("FROM", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("WHERE", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("HAVING", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("ORDER", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("UNION", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("INTO", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("WITH", StringComparison.OrdinalIgnoreCase)
+                        || word.Equals("PIVOT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                    p = wEnd;
+                    continue;
+                }
+                p++;
+            }
+            return false;
         }
     }
 }
