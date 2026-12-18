@@ -202,9 +202,8 @@ public sealed class Wave146QBiInsAndDefDdlTests
 
         // 1. evidence/r-def-expr-sql/ddl-drop-and-missing-objects (523ec80d33.a1)
         Assert.True(ActionExecutor.Execute("CREATE TABLE Dp1 (A LONG CONSTRAINT PK_Dp1 PRIMARY KEY)", db, DbFailOnError).Succeeded);
-        // Call 12: CREATE TABLE with FK and no PK has no kept-page record -> refused by name.
-        Assert.Equal("NotModelled.DdlForeignKey",
-            ActionExecutor.Execute("CREATE TABLE Dp2 (B LONG, CONSTRAINT FK_Dp2 FOREIGN KEY (B) REFERENCES Dp1 (A))", db, DbFailOnError).Failure?.NotModelled);
+        // Call 12: CREATE TABLE with named FK and no PK (recorded in r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb p1).
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Dp2 (B LONG, CONSTRAINT FK_Dp2 FOREIGN KEY (B) REFERENCES Dp1 (A))", db, DbFailOnError).Succeeded);
         // Decided syntax/error rules: 3376, 3295, 3755, 3381.
         Assert.Equal(3376, ActionExecutor.Execute("DROP TABLE Nope", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3295, ActionExecutor.Execute("DROP TABLE IF EXISTS Nope", db, DbFailOnError).Failure?.Number);
@@ -212,7 +211,7 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.Equal(3295, ActionExecutor.Execute("DROP PROCEDURE Nope", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3755, ActionExecutor.Execute("ALTER TABLE Dp1 DROP CONSTRAINT Nope", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3381, ActionExecutor.Execute("ALTER TABLE Dp1 DROP COLUMN Nope", db, DbFailOnError).Failure?.Number);
-        // Call 87: multi-table DROP TABLE has no kept-page record -> refused by name.
+        // Multi-table DROP TABLE with a missing table (partial rollback unrecorded) stays refused by name.
         Assert.Equal("NotModelled.DdlMultiDropTable",
             ActionExecutor.Execute("DROP TABLE Dp1, Nope", db, DbFailOnError).Failure?.NotModelled);
 
@@ -221,14 +220,11 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.Equal(3292, ActionExecutor.Execute("CREATE TABLE Cs8 (A COUNTER(1.5, 1), B LONG)", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3292, ActionExecutor.Execute("CREATE TABLE Cs10 (A IDENTITY(7, 3), B LONG)", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3090, ActionExecutor.Execute("CREATE TABLE Cs11 (A COUNTER(1, 1), C COUNTER(1, 1), B LONG)", db, DbFailOnError).Failure?.Number);
-        // Single-arg COUNTER(1) has no kept-page record -> refused by name.
-        Assert.Equal("NotModelled.DdlCounterSingleArg",
-            ActionExecutor.Execute("CREATE TABLE Cs9 (A COUNTER(1), B LONG)", db, DbFailOnError).Failure?.NotModelled);
-        // Call 36: explicit AutoNumber under non-1 increment has no kept-page record -> refused by name.
+        // Single-arg COUNTER(1) and explicit AutoNumber under non-1 increment (recorded in r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb p1-p3).
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Cs9 (A COUNTER(1), B LONG)", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cs1 (A COUNTER(100, 5), B LONG)", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (1)", db, DbFailOnError).Succeeded);
-        Assert.Equal("NotModelled.Edit.AutoNumberIncrement",
-            ActionExecutor.Execute("INSERT INTO Cs1 (A, B) VALUES (50, 3)", db, DbFailOnError).Failure?.NotModelled);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (A, B) VALUES (50, 3)", db, DbFailOnError).Succeeded);
 
         // 3. evidence/r-def-expr-sql/ddl-column-clauses (daabe1a05f.a1)
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc0 (A LONG NOT NULL)", db, DbFailOnError).Succeeded);
@@ -240,7 +236,7 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc6 (A LONG PRIMARY KEY)", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc7 (A LONG, B LONG, CONSTRAINT PK_Cc7 PRIMARY KEY (A, B))", db, DbFailOnError).Succeeded);
         Assert.Equal(3289, ActionExecutor.Execute("CREATE TABLE Cc8 (A LONG, B LONG, CONSTRAINT PK_Cc8 PRIMARY KEY (A DESC, B ASC))", db, DbFailOnError).Failure?.Number);
-        // Call 52, 57, 62: unnamed UNIQUE without PK -> refused by name.
+        // Call 52 (Cc9): 2-column unnamed UNIQUE without PK stays refused by name (r-q86 records 1-column only).
         Assert.Equal("NotModelled.DdlUniqueConstraint",
             ActionExecutor.Execute("CREATE TABLE Cc9 (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal(3283, ActionExecutor.Execute("CREATE TABLE Cc12 (A LONG PRIMARY KEY, B LONG PRIMARY KEY)", db, DbFailOnError).Failure?.Number);
@@ -271,11 +267,10 @@ public sealed class Wave146QBiInsAndDefDdlTests
         string name65 = new('T', 65);
         Assert.True(ActionExecutor.Execute($"CREATE TABLE {name64} (A LONG)", db, DbFailOnError).Succeeded);
         Assert.Equal(3125, ActionExecutor.Execute($"CREATE TABLE {name65} (A LONG)", db, DbFailOnError).Failure?.Number);
-        // Call 37: named UNIQUE without PK -> refused by name.
+        // Call 37: named single-column Long UNIQUE without PK (recorded in r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb p3).
         string k64 = new('K', 64);
         string k65 = new('K', 65);
-        Assert.Equal("NotModelled.DdlUniqueConstraint",
-            ActionExecutor.Execute($"CREATE TABLE Nl3 (A LONG, CONSTRAINT {k64} UNIQUE (A))", db, DbFailOnError).Failure?.NotModelled);
+        Assert.True(ActionExecutor.Execute($"CREATE TABLE Nl3 (A LONG, CONSTRAINT {k64} UNIQUE (A))", db, DbFailOnError).Succeeded);
         Assert.Equal(3125,
             ActionExecutor.Execute($"CREATE TABLE Nl4 (A LONG, CONSTRAINT {k65} UNIQUE (A))", db, DbFailOnError).Failure?.Number);
         // 255 columns succeeds; 256 fails 3190.

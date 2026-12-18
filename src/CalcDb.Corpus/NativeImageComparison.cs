@@ -346,14 +346,14 @@ public static partial class NativeImageComparison
             }
         }
 
-        // Compare logical indexes by canonical Name (physical/logical index ordinals, random hex unnamed-PK names,
-        // and random 32-hex complex column index names may differ across ACE and CalcDb).
-        var oIndexes = ToSafeLookup(od.LogicalIndexes, l => CanonicalIndexName(od, l), StringComparer.OrdinalIgnoreCase,
-            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"oracle.{tablePath}.index[{dup.Name}]", $"Oracle table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
-        var cIndexes = ToSafeLookup(cd.LogicalIndexes, l => CanonicalIndexName(cd, l), StringComparer.OrdinalIgnoreCase,
-            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"{tablePath}.index[{dup.Name}]", $"Candidate table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
+        // Compare logical indexes by canonical Name (physical/logical index ordinals, random hex unnamed-PK/UNIQUE/FK
+        // names, and random 32-hex complex column index names may differ across ACE and CalcDb).
         var oColsByPhys = ToSafeLookup(od.Columns, c => c.PhysicalNumber, c => c.Name);
         var cColsByPhys = ToSafeLookup(cd.Columns, c => c.PhysicalNumber, c => c.Name);
+        var oIndexes = ToSafeLookup(od.LogicalIndexes, l => CanonicalIndexName(od, l, oColsByPhys, oraclePageToName), StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"oracle.{tablePath}.index[{dup.Name}]", $"Oracle table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
+        var cIndexes = ToSafeLookup(cd.LogicalIndexes, l => CanonicalIndexName(cd, l, cColsByPhys, candidatePageToName), StringComparer.OrdinalIgnoreCase,
+            dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"{tablePath}.index[{dup.Name}]", $"Candidate table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
 
         foreach (string ixName in oIndexes.Keys.Union(cIndexes.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
         {
@@ -421,14 +421,35 @@ public static partial class NativeImageComparison
         bool required = p?.Required(d.IndexDescriptor) ?? false;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"name={CanonicalIndexName(table, l)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
+            $"name={CanonicalIndexName(table, l, colsByPhys, pageToTableName)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
     }
 
-    private static string CanonicalIndexName(TableDefinition table, LogicalIndex index)
+    private static string CanonicalIndexName(
+        TableDefinition table,
+        LogicalIndex index,
+        Dictionary<int, string> colsByPhys,
+        Dictionary<uint, string> pageToTableName)
     {
         if (IsGeneratedUnnamedPrimaryKeyName(index.Name))
         {
-            return "(unnamed-primary-key)";
+            if (index.IndexType == 1)
+            {
+                return "(unnamed-primary-key)";
+            }
+            PhysicalIndex? p = table.PhysicalOf(index);
+            string cols = p is null
+                ? "(none)"
+                : string.Join(",", p.Columns.Select(c => colsByPhys.GetValueOrDefault(c.PhysicalNumber, $"#{c.PhysicalNumber}")));
+            return $"(unnamed-index:{cols})";
+        }
+        if (index.IndexType == 2 && IsGeneratedUnnamedForeignKeyName(index.Name))
+        {
+            string relTable = index.RelatedTable == 0 ? "-" : pageToTableName.GetValueOrDefault(index.RelatedTable, $"page:{index.RelatedTable}");
+            PhysicalIndex? p = table.PhysicalOf(index);
+            string cols = p is null
+                ? "(none)"
+                : string.Join(",", p.Columns.Select(c => colsByPhys.GetValueOrDefault(c.PhysicalNumber, $"#{c.PhysicalNumber}")));
+            return $"(unnamed-foreign-key:{relTable}:{cols})";
         }
         if (TryGetComplexIndexColumnName(table, index, out string? columnName))
         {
@@ -869,6 +890,41 @@ public static partial class NativeImageComparison
         return true;
     }
 
+    /// <summary>
+    /// Generated unnamed FOREIGN KEY logical index / <c>MSysRelationships</c> name:
+    /// <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>
+    /// (<c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c> <c>fe54e1aabd.a1</c> <c>FkAnon</c>).
+    /// </summary>
+    internal static bool IsGeneratedUnnamedForeignKeyName(string name)
+    {
+        if (name.Length != 22 || !name.StartsWith("Rel_", StringComparison.Ordinal) || name[12] != '_' || name[17] != '_')
+        {
+            return false;
+        }
+        for (int i = 4; i < 22; i++)
+        {
+            if (i == 12 || i == 17)
+            {
+                continue;
+            }
+            if (!Uri.IsHexDigit(name[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static string CanonicalRelationshipName(Relationship r, ComplexCatalogMap complex)
+    {
+        if (IsGeneratedUnnamedForeignKeyName(r.Name))
+        {
+            string cols = string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"));
+            return $"(unnamed-relation:{complex.CanonicalizeFlatName(r.Table)}<-{complex.CanonicalizeFlatName(r.ForeignTable)}:[{cols}])";
+        }
+        return complex.CanonicalizeFlatNameInText(r.Name);
+    }
+
     private sealed class MvfHelperQueryMap
     {
         public Dictionary<int, string> CanonicalNamesById { get; } = [];
@@ -1149,9 +1205,9 @@ public static partial class NativeImageComparison
         ComplexCatalogMap candidateComplex,
         Action<StructuralFinding> addFinding)
     {
-        var oByName = ToSafeLookup(oracle, r => oracleComplex.CanonicalizeFlatNameInText(r.Name), StringComparer.OrdinalIgnoreCase,
+        var oByName = ToSafeLookup(oracle, r => CanonicalRelationshipName(r, oracleComplex), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateRelation", $"oracle.relation[{dup.Name}]", $"Oracle contains duplicate relationship '{dup.Name}'.")));
-        var cByName = ToSafeLookup(candidate, r => candidateComplex.CanonicalizeFlatNameInText(r.Name), StringComparer.OrdinalIgnoreCase,
+        var cByName = ToSafeLookup(candidate, r => CanonicalRelationshipName(r, candidateComplex), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateRelation", $"relation[{dup.Name}]", $"Candidate contains duplicate relationship '{dup.Name}'.")));
 
         foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
@@ -1454,6 +1510,15 @@ public static partial class NativeImageComparison
         const int DatabasesContainerId = 0x0F000002;
         const int RootContainerId = 0x0F000000;
 
+        var generatedRelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (Relationship rel in report.Relationships)
+        {
+            if (IsGeneratedUnnamedForeignKeyName(rel.Name))
+            {
+                generatedRelNames.TryAdd(rel.Name, CanonicalRelationshipName(rel, complex));
+            }
+        }
+
         var rawRows = new List<(int Id, int ParentId, string RawName, string CanonicalName, short Type, NativeValue OwnerValue, byte[]? UnmaskedOwner2)>(objects.Rows.Count);
         var idToName = new Dictionary<int, string>(objects.Rows.Count);
         foreach (InspectedRow row in objects.Rows)
@@ -1473,7 +1538,9 @@ public static partial class NativeImageComparison
                 ? flat
                 : type == 5 && helpers.CanonicalNamesById.TryGetValue(id, out string? helperName)
                     ? helperName
-                    : rawName;
+                    : type == 8 && generatedRelNames.TryGetValue(rawName, out string? canonicalRel)
+                        ? canonicalRel
+                        : rawName;
             NativeValue ownerVal = row.Values[ownerIdx];
             byte[]? unmasked2 = ownerVal.Kind != NativeKind.Null
                 && ownerVal.Bytes is { Length: 2 } ob
@@ -1672,7 +1739,7 @@ public static partial class NativeImageComparison
     private static string RelationSignature(Relationship r, ComplexCatalogMap complex) =>
         string.Create(
             CultureInfo.InvariantCulture,
-            $"name={complex.CanonicalizeFlatNameInText(r.Name)};table={complex.CanonicalizeFlatName(r.Table)};foreign={complex.CanonicalizeFlatName(r.ForeignTable)};attrs=0x{r.Attributes:X8};cols=[{string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"))}]");
+            $"name={CanonicalRelationshipName(r, complex)};table={complex.CanonicalizeFlatName(r.Table)};foreign={complex.CanonicalizeFlatName(r.ForeignTable)};attrs=0x{r.Attributes:X8};cols=[{string.Join(",", r.Columns.Select(c => $"{c.Ordinal}:{c.Referenced}<-{c.Foreign}"))}]");
 
     private static string CatalogName(string name) => name.ToUpperInvariant();
 

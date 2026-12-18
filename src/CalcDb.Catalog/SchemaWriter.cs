@@ -115,7 +115,8 @@ public sealed record NewForeignKey(
     bool OnDeleteCascade = false,
     bool OnUpdateCascade = false,
     bool Unique = false,
-    bool DontEnforce = false);
+    bool DontEnforce = false,
+    bool IsGeneratedName = false);
 
 /// <summary>A named SQL CHECK constraint attached during ADO <c>CREATE TABLE</c> (r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*).</summary>
 public sealed record NewCheckConstraint(string Name, string ColumnName, string Expression);
@@ -453,6 +454,17 @@ public sealed partial class SchemaWriter
     {
         string hex = Guid.NewGuid().ToString("N").ToUpperInvariant();
         return $"Index_{hex[..8]}_{hex[8..12]}_{hex[12..16]}";
+    }
+
+    /// <summary>
+    /// Generate ACE's unnamed <c>FOREIGN KEY</c> logical index and <c>MSysRelationships</c> name
+    /// (<c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>;
+    /// <c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c> <c>fe54e1aabd.a1</c> <c>FkAnon</c>).
+    /// </summary>
+    public static string GenerateUnnamedForeignKeyName()
+    {
+        string hex = Guid.NewGuid().ToString("N").ToUpperInvariant();
+        return $"Rel_{hex[..8]}_{hex[8..12]}_{hex[12..16]}";
     }
 
     /// <summary>
@@ -1248,7 +1260,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 (FCMin*Ver LvProp) with NOT NULL column LvProp is not recorded");
             }
-            if (request.AllIndexes.Count > 1 || request.ForeignKey is not null)
+            if (request.AllIndexes.Count > 1 || (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey) || request.ForeignKey is not null)
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 with UNIQUE or FOREIGN KEY constraints is not recorded (r-q44-ddl-alter-types/ext-* and r-q36-publication-bytes/create-nullfix-ext-accdb record optional PRIMARY KEY only)");
             }
@@ -1282,141 +1294,176 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, "CREATE TABLE with indexes other than one SQL/ADO PRIMARY KEY (optionally followed by one named UNIQUE constraint) is not recorded (r-q11 create-primary-key, r-q34-ddl-sweep)");
             }
             NewIndex pk = request.AllIndexes[0];
-            bool isRecorded3ColSqlPk = !isJet4Mdb
+            bool isRecordedStandaloneSqlUnique = !isJet4Mdb
+                && !exclusiveSession
                 && request.Route == SchemaRoute.Sql
-                && pk.PrimaryKey
-                && !pk.Unique
+                && request.AllIndexes.Count == 1
+                && request.ForeignKey is null
+                && request.CheckConstraint is null
+                && firstLvalIdx < 0
+                && requiredFields.Count == 0
+                && !pk.PrimaryKey
+                && pk.Unique
                 && !pk.DisallowNull
                 && !pk.IgnoreNull
-                && !pk.IsGeneratedName
-                && pk.Fields.Count == 3
-                && (pk.Descending is null || pk.Descending.All(d => !d));
-            if (!pk.PrimaryKey || (pk.Unique && request.Route != SchemaRoute.Dao) || pk.DisallowNull || pk.IgnoreNull
-                || (pk.Fields.Count is < 1 or > 2 && !isRecorded3ColSqlPk) || (pk.Descending is not null && pk.Descending.Any(d => d)))
+                && pk.Fields.Count == 1
+                && (pk.Descending is null || !pk.Descending[0]);
+            if (isRecordedStandaloneSqlUnique)
             {
-                return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns or a named 3-column ACCDB SQL PRIMARY KEY on (Long, Short, Text) columns (r-q11, r-q34, r-q61 NP3, r-q82 1eef0c664e.a1)");
-            }
-            if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)))
-            {
-                return new SchemaRefusal(null, "CREATE TABLE combining a multi-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao and evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb record standalone composite PRIMARY KEYs)");
-            }
-            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count is 2 or 3 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql), route: request.Route) is { } pkRefused)
-            {
-                return pkRefused;
-            }
-            int lastIndexedIdx = -1;
-            int firstPkIdx = -1;
-            foreach (string pkField in pk.Fields)
-            {
-                if (!TryMatchFieldName(pkField, fieldNames, out int pkIdx, out string? pkUndecided) || pkIdx < 0)
+                // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (fe54e1aabd.a1 p2 UqAnon, p3 UqNamed):
+                // shared ACCDB SQL CREATE TABLE with a single ascending Long UNIQUE constraint (named or unnamed) and no PRIMARY KEY.
+                if (IndexRefusal(pk, fieldTypes, allowText: false, route: request.Route) is { } uqAloneRefused)
                 {
-                    return new SchemaRefusal(null, pkUndecided ?? $"index {pk.Name} names field {pkField}, which the table does not have once");
+                    return uqAloneRefused;
                 }
-                if (request.Fields[pkIdx].Expression is not null)
+                if (!TryMatchFieldName(pk.Fields[0], fieldNames, out int uqAloneIdx, out string? uqAloneUndecided) || uqAloneIdx < 0)
                 {
-                    return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on calculated column '{request.Fields[pkIdx].Name}' is not recorded");
+                    return new SchemaRefusal(null, uqAloneUndecided ?? $"index {pk.Name} names field {pk.Fields[0]}, which the table does not have once");
                 }
-                if (pk.Fields.Count == 3 && request.Fields[pkIdx].Type == NewFieldType.Counter)
+                NewField uqAloneField = request.Fields[uqAloneIdx];
+                if (uqAloneField.Expression is not null || uqAloneField.Type != NewFieldType.Long || uqAloneField.Required || uqAloneField.UnicodeCompression)
                 {
-                    return new SchemaRefusal(null, $"3-column PRIMARY KEY index {pk.Name} containing Counter column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb records Long/Short/Text columns)");
-                }
-                if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid)
-                {
-                    if (isJet4Mdb)
-                    {
-                        return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' in a Jet 4 MDB is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb record ACCDB only)");
-                    }
-                    if (request.Fields[pkIdx].Type == NewFieldType.Guid && pk.IsGeneratedName)
-                    {
-                        return new SchemaRefusal(null, $"unnamed PRIMARY KEY on GUID column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb 032a4b69bb.a1 call 11 records named GUID PRIMARY KEY)");
-                    }
-                    if (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || requiredFields.Count > 0)
-                    {
-                        return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' combined with UNIQUE, FOREIGN KEY, NOT NULL, or Memo/Ole columns is not recorded");
-                    }
-                }
-                if (request.Fields[pkIdx].Required
-                    && request.Route != SchemaRoute.Ado
-                    && !(request.Route == SchemaRoute.Sql && pk.Fields.Count == 1 && request.Fields[pkIdx].Type == NewFieldType.Long))
-                {
-                    return new SchemaRefusal(null, $"NOT NULL on primary key column {request.Fields[pkIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb records single-column SQL LONG PK)");
-                }
-                if (request.Fields[pkIdx].UnicodeCompression)
-                {
-                    return new SchemaRefusal(null, $"WITH COMPRESSION on PRIMARY KEY column {request.Fields[pkIdx].Name} is not recorded");
-                }
-                if (firstPkIdx < 0)
-                {
-                    firstPkIdx = pkIdx;
-                }
-                if (pkIdx > lastIndexedIdx)
-                {
-                    lastIndexedIdx = pkIdx;
+                    return new SchemaRefusal(null, $"standalone UNIQUE index {pk.Name} on {uqAloneField.Type} column '{uqAloneField.Name}' with Required={uqAloneField.Required} is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb records nullable single-column Long UNIQUE)");
                 }
             }
-            if (request.AllIndexes.Count == 2)
+            else
             {
-                NewIndex uq = request.AllIndexes[1];
-                if (uq.PrimaryKey || !uq.Unique || uq.DisallowNull || uq.IgnoreNull
-                    || uq.Fields.Count is < 1 or > 2
-                    || (uq.Descending is not null && uq.Descending.Any(d => d)))
+                bool isRecorded3ColSqlPk = !isJet4Mdb
+                    && request.Route == SchemaRoute.Sql
+                    && pk.PrimaryKey
+                    && !pk.Unique
+                    && !pk.DisallowNull
+                    && !pk.IgnoreNull
+                    && !pk.IsGeneratedName
+                    && pk.Fields.Count == 3
+                    && (pk.Descending is null || pk.Descending.All(d => !d));
+                if (!pk.PrimaryKey || (pk.Unique && request.Route != SchemaRoute.Dao) || pk.DisallowNull || pk.IgnoreNull
+                    || (pk.Fields.Count is < 1 or > 2 && !isRecorded3ColSqlPk) || (pk.Descending is not null && pk.Descending.Any(d => d)))
                 {
-                    return new SchemaRefusal(null, "CREATE TABLE with a second index other than one named ascending UNIQUE constraint on 1-2 Long/Text columns after PRIMARY KEY is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
+                    return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns or a named 3-column ACCDB SQL PRIMARY KEY on (Long, Short, Text) columns (r-q11, r-q34, r-q61 NP3, r-q82 1eef0c664e.a1)");
                 }
-                if (IndexRefusal(uq, fieldTypes, allowText: true) is { } uqRefused)
+                if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)))
                 {
-                    return uqRefused;
+                    return new SchemaRefusal(null, "CREATE TABLE combining a multi-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao and evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb record standalone composite PRIMARY KEYs)");
                 }
-                foreach (string uqField in uq.Fields)
+                if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count is 2 or 3 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql), route: request.Route) is { } pkRefused)
                 {
-                    if (!TryMatchFieldName(uqField, fieldNames, out int uqIdx, out string? uqUndecided) || uqIdx < 0)
+                    return pkRefused;
+                }
+                int lastIndexedIdx = -1;
+                int firstPkIdx = -1;
+                foreach (string pkField in pk.Fields)
+                {
+                    if (!TryMatchFieldName(pkField, fieldNames, out int pkIdx, out string? pkUndecided) || pkIdx < 0)
                     {
-                        return new SchemaRefusal(null, uqUndecided ?? $"index {uq.Name} names field {uqField}, which the table does not have once");
+                        return new SchemaRefusal(null, pkUndecided ?? $"index {pk.Name} names field {pkField}, which the table does not have once");
                     }
-                    if (uqIdx <= firstPkIdx)
+                    if (request.Fields[pkIdx].Expression is not null)
                     {
-                        return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on column '{request.Fields[uqIdx].Name}' declared at or before PRIMARY KEY '{request.Fields[firstPkIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
+                        return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on calculated column '{request.Fields[pkIdx].Name}' is not recorded");
                     }
-                    if (request.Fields[uqIdx].Expression is not null)
+                    if (pk.Fields.Count == 3 && request.Fields[pkIdx].Type == NewFieldType.Counter)
                     {
-                        return new SchemaRefusal(null, $"UNIQUE index {uq.Name} on calculated column '{request.Fields[uqIdx].Name}' is not recorded");
+                        return new SchemaRefusal(null, $"3-column PRIMARY KEY index {pk.Name} containing Counter column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb records Long/Short/Text columns)");
                     }
-                    if (request.Fields[uqIdx].Required && request.Route != SchemaRoute.Ado)
+                    if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid)
                     {
-                        return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
+                        if (isJet4Mdb)
+                        {
+                            return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' in a Jet 4 MDB is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb record ACCDB only)");
+                        }
+                        if (request.Fields[pkIdx].Type == NewFieldType.Guid && pk.IsGeneratedName)
+                        {
+                            return new SchemaRefusal(null, $"unnamed PRIMARY KEY on GUID column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb 032a4b69bb.a1 call 11 records named GUID PRIMARY KEY)");
+                        }
+                        if (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || requiredFields.Count > 0)
+                        {
+                            return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' combined with UNIQUE, FOREIGN KEY, NOT NULL, or Memo/Ole columns is not recorded");
+                        }
                     }
-                    if (request.Fields[uqIdx].UnicodeCompression)
+                    if (request.Fields[pkIdx].Required
+                        && request.Route != SchemaRoute.Ado
+                        && !(request.Route == SchemaRoute.Sql && pk.Fields.Count == 1 && request.Fields[pkIdx].Type == NewFieldType.Long))
                     {
-                        return new SchemaRefusal(null, $"WITH COMPRESSION on UNIQUE column {request.Fields[uqIdx].Name} is not recorded (evidence/r-q36-publication-bytes/create-feff-*)");
+                        return new SchemaRefusal(null, $"NOT NULL on primary key column {request.Fields[pkIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO; r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb records single-column SQL LONG PK)");
                     }
-                    if (uqIdx > lastIndexedIdx)
+                    if (request.Fields[pkIdx].UnicodeCompression)
                     {
-                        lastIndexedIdx = uqIdx;
+                        return new SchemaRefusal(null, $"WITH COMPRESSION on PRIMARY KEY column {request.Fields[pkIdx].Name} is not recorded");
+                    }
+                    if (firstPkIdx < 0)
+                    {
+                        firstPkIdx = pkIdx;
+                    }
+                    if (pkIdx > lastIndexedIdx)
+                    {
+                        lastIndexedIdx = pkIdx;
                     }
                 }
-                if (firstLvalIdx >= 0 && uq.Fields.Count > 1)
+                if (request.AllIndexes.Count == 2)
                 {
-                    return new SchemaRefusal(null, "CREATE TABLE with a multi-column UNIQUE constraint alongside Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/lval-pk-uq-alltypes-* records a single-column inline UNIQUE)");
+                    NewIndex uq = request.AllIndexes[1];
+                    if (uq.PrimaryKey || !uq.Unique || uq.DisallowNull || uq.IgnoreNull
+                        || uq.Fields.Count is < 1 or > 2
+                        || (uq.Descending is not null && uq.Descending.Any(d => d)))
+                    {
+                        return new SchemaRefusal(null, "CREATE TABLE with a second index other than one named ascending UNIQUE constraint on 1-2 Long/Text columns after PRIMARY KEY is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
+                    }
+                    if (IndexRefusal(uq, fieldTypes, allowText: true) is { } uqRefused)
+                    {
+                        return uqRefused;
+                    }
+                    foreach (string uqField in uq.Fields)
+                    {
+                        if (!TryMatchFieldName(uqField, fieldNames, out int uqIdx, out string? uqUndecided) || uqIdx < 0)
+                        {
+                            return new SchemaRefusal(null, uqUndecided ?? $"index {uq.Name} names field {uqField}, which the table does not have once");
+                        }
+                        if (uqIdx <= firstPkIdx)
+                        {
+                            return new SchemaRefusal(null, $"CREATE TABLE UNIQUE index {uq.Name} on column '{request.Fields[uqIdx].Name}' declared at or before PRIMARY KEY '{request.Fields[firstPkIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
+                        }
+                        if (request.Fields[uqIdx].Expression is not null)
+                        {
+                            return new SchemaRefusal(null, $"UNIQUE index {uq.Name} on calculated column '{request.Fields[uqIdx].Name}' is not recorded");
+                        }
+                        if (request.Fields[uqIdx].Required && request.Route != SchemaRoute.Ado)
+                        {
+                            return new SchemaRefusal(null, $"NOT NULL on UNIQUE column {request.Fields[uqIdx].Name} on {request.Route} route is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-* records ADO only)");
+                        }
+                        if (request.Fields[uqIdx].UnicodeCompression)
+                        {
+                            return new SchemaRefusal(null, $"WITH COMPRESSION on UNIQUE column {request.Fields[uqIdx].Name} is not recorded (evidence/r-q36-publication-bytes/create-feff-*)");
+                        }
+                        if (uqIdx > lastIndexedIdx)
+                        {
+                            lastIndexedIdx = uqIdx;
+                        }
+                    }
+                    if (firstLvalIdx >= 0 && uq.Fields.Count > 1)
+                    {
+                        return new SchemaRefusal(null, "CREATE TABLE with a multi-column UNIQUE constraint alongside Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/lval-pk-uq-alltypes-* records a single-column inline UNIQUE)");
+                    }
+                    if (!SupportsLogicalIndexNameSortOrder())
+                    {
+                        return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
+                    }
+                    switch (FieldNameComparison.ConstraintNameLookupClashOf(pk.Name, uq.Name, _sortOrder, out string? idxNameUndecided))
+                    {
+                        case FieldNameClash.Duplicate:
+                            return new SchemaRefusal(null, $"CREATE TABLE index {uq.Name} clashes with index {pk.Name}: duplicate constraint names in CREATE TABLE are not recorded");
+                        case FieldNameClash.Undecided:
+                            return new SchemaRefusal(null, idxNameUndecided);
+                    }
+                    if (!CanCompareLogicalIndexName(pk.Name) || !CanCompareLogicalIndexName(uq.Name))
+                    {
+                        return new SchemaRefusal(null, $"CREATE TABLE indexes '{pk.Name}', '{uq.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+                    }
                 }
-                if (!SupportsLogicalIndexNameSortOrder())
+                if (firstLvalIdx >= 0 && firstLvalIdx <= lastIndexedIdx)
                 {
-                    return new SchemaRefusal(null, $"CREATE TABLE with multiple indexes under sort order {_sortOrder}: logical index name sort order is recorded only for General (1033/0, 1033/1) and supported LocaleTextKeys sort orders (FMT1-INDEX-ENUM)");
+                    return new SchemaRefusal(null, "CREATE TABLE with a Memo/Ole column declared before an indexed column is not recorded (evidence/r-q34-ddl-sweep/lval-pk-memo-accdb-dao and lval-pk-uq-alltypes-accdb-dao declare every LVAL column after every indexed column)");
                 }
-                switch (FieldNameComparison.ConstraintNameLookupClashOf(pk.Name, uq.Name, _sortOrder, out string? idxNameUndecided))
-                {
-                    case FieldNameClash.Duplicate:
-                        return new SchemaRefusal(null, $"CREATE TABLE index {uq.Name} clashes with index {pk.Name}: duplicate constraint names in CREATE TABLE are not recorded");
-                    case FieldNameClash.Undecided:
-                        return new SchemaRefusal(null, idxNameUndecided);
-                }
-                if (!CanCompareLogicalIndexName(pk.Name) || !CanCompareLogicalIndexName(uq.Name))
-                {
-                    return new SchemaRefusal(null, $"CREATE TABLE indexes '{pk.Name}', '{uq.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
-                }
-            }
-            if (firstLvalIdx >= 0 && firstLvalIdx <= lastIndexedIdx)
-            {
-                return new SchemaRefusal(null, "CREATE TABLE with a Memo/Ole column declared before an indexed column is not recorded (evidence/r-q34-ddl-sweep/lval-pk-memo-accdb-dao and lval-pk-uq-alltypes-accdb-dao declare every LVAL column after every indexed column)");
             }
         }
         if (request.ForeignKey is { } fk)
@@ -1444,9 +1491,25 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"CREATE TABLE with FOREIGN KEY on {request.Route} route is not recorded (evidence/r-q34-ddl-sweep/fk-*)");
             }
-            if (request.AllIndexes.Count != 1 && !(request.Route == SchemaRoute.Ado && request.AllIndexes.Count == 2))
+            bool isRecordedNoPkFk = !isJet4Mdb
+                && !exclusiveSession
+                && request.Route == SchemaRoute.Sql
+                && request.AllIndexes.Count == 0
+                && fk.Fields.Count == 1
+                && !fk.OnDeleteCascade
+                && !fk.OnUpdateCascade
+                && !fk.Unique
+                && !fk.DontEnforce
+                && !CatalogRelationshipContext.NamesEqual(request.Name, fk.ReferencedTable)
+                && firstLvalIdx < 0
+                && requiredFields.Count == 0;
+            if (fk.IsGeneratedName && !isRecordedNoPkFk)
             {
-                return new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or PRIMARY KEY + UNIQUE on ADO: evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*)");
+                return new SchemaRefusal(null, $"unnamed FOREIGN KEY '{fk.Name}' outside shared ACCDB SQL CREATE TABLE without PRIMARY KEY is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)");
+            }
+            if (request.AllIndexes.Count != 1 && !(request.Route == SchemaRoute.Ado && request.AllIndexes.Count == 2) && !isRecordedNoPkFk)
+            {
+                return new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or PRIMARY KEY + UNIQUE on ADO, or shared ACCDB SQL 1-col Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)");
             }
             if (lvalCount > 0 && request.AllIndexes.Count > 1)
             {
@@ -2918,6 +2981,10 @@ public sealed partial class SchemaWriter
         if (preparedFk is not null && workspace.Depth > 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY inside BeginTrans is not recorded (evidence/r-q34-ddl-sweep/fk-* run outside BeginTrans)"), default, _pageCount);
+        }
+        if (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Unique && workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CREATE TABLE with UNIQUE constraint without PRIMARY KEY inside BeginTrans is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)"), default, _pageCount);
         }
         if (request.CheckConstraint is not null && workspace.Depth > 0)
         {
@@ -9473,6 +9540,163 @@ public sealed partial class SchemaWriter
     /// writes its closing commit). The catalog tables' row counts go down and their DistinctCount words stay (pages 2 and
     /// 3). The extent does not shrink.
     /// </summary>
+    /// <summary>
+    /// Pre-flight check for multi-table SQL <c>DROP TABLE T1, T2</c>
+    /// (<c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c> <c>fe54e1aabd.a1</c> <c>p6</c>,
+    /// <c>evidence/r-def-expr-sql/ddl-drop-and-missing-objects</c> call 87): verifies upfront before any table is dropped
+    /// that the database is a shared autocommit ACCDB and every target is a distinct existing local non-complex user
+    /// table outside relationships.
+    /// </summary>
+    public SchemaRefusal? CheckMultiDropTable(TransactionCoordinator workspace, IReadOnlyList<DropTableRequest> requests)
+    {
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
+        {
+            return file;
+        }
+        if (isJet4Mdb)
+        {
+            return new SchemaRefusal(null, "multi-table DROP TABLE on Jet 4 MDB is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb records ACCDB)");
+        }
+        if (workspace.Depth > 0)
+        {
+            return new SchemaRefusal(null, "multi-table DROP TABLE inside BeginTrans is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)");
+        }
+        if (workspace.IsExclusiveSession(_cache))
+        {
+            return new SchemaRefusal(null, "multi-table DROP TABLE on an exclusive session is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)");
+        }
+        if (HasPendingCatalogCloseEdits(workspace))
+        {
+            return new SchemaRefusal(null, "multi-table DROP TABLE while deferred catalog Close edits are pending is not recorded");
+        }
+        if (requests.Count != 2)
+        {
+            return new SchemaRefusal(null, $"multi-table DROP TABLE with {requests.Count} table(s) is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb p6 and evidence/r-def-expr-sql/ddl-drop-and-missing-objects call 87 record 2 tables)");
+        }
+        IReadOnlyList<Relationship>? existingRels = RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out _, _overlay);
+        if (existingRels is null)
+        {
+            return new SchemaRefusal(null, "multi-table DROP TABLE: MSysRelationships could not be read");
+        }
+        IReadOnlyList<SystemRow>? complexColRows = SystemTables.Read(
+            _cache,
+            _d,
+            _catalog,
+            _pageCount,
+            "MSysComplexColumns",
+            [("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long)],
+            out string? ccMultiFail,
+            _overlay);
+        if (complexColRows is null && ccMultiFail is not null)
+        {
+            return new SchemaRefusal(null, $"multi-table DROP TABLE: MSysComplexColumns could not be read: {ccMultiFail}");
+        }
+        List<string> seen = new(requests.Count);
+        foreach (DropTableRequest req in requests)
+        {
+            if (req.Route != SchemaRoute.Sql)
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on {req.Route} route is not recorded");
+            }
+            if (FindTable(req.Table) is not { } entry)
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE: table '{req.Table}' does not exist");
+            }
+            if (entry.Type == AttachedTableObjectType || CatalogObjectClassifier.IsHiddenComplexTableEntry(entry))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on linked or hidden complex table '{entry.Name}' is not recorded");
+            }
+            if (seen.Any(s => CatalogRelationshipContext.NamesEqual(s, entry.Name)))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE repeats table '{entry.Name}'");
+            }
+            seen.Add(entry.Name);
+            if (complexColRows is not null && complexColRows.Any(r =>
+                (r[0].Kind == NativeKind.Long && r[0].Integer == entry.Id)
+                || (r[1].Kind == NativeKind.Long && r[1].Integer == entry.Id)))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on complex/backing table '{entry.Name}' in MSysComplexColumns is not recorded");
+            }
+            if (Table(entry, out string? tblFail) is not { } table)
+            {
+                return new SchemaRefusal(null, tblFail ?? $"multi-table DROP TABLE: table '{entry.Name}' could not be read");
+            }
+            if (table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on complex table '{entry.Name}' is not recorded");
+            }
+            if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on table '{entry.Name}' with relationship index in TableDef is not recorded");
+            }
+            foreach (Relationship rel in existingRels)
+            {
+                if (CatalogRelationshipContext.NamesEqual(rel.Table, entry.Name)
+                    || CatalogRelationshipContext.NamesEqual(rel.ForeignTable, entry.Name))
+                {
+                    return new SchemaRefusal(null, $"multi-table DROP TABLE on table '{entry.Name}' participating in relationship '{rel.Name}' is not recorded");
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Atomically drop multiple unrelated local user tables in one SQL <c>DROP TABLE T1, T2</c> statement
+    /// (<c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c> <c>fe54e1aabd.a1</c> <c>p6</c>:
+    /// page 0 commit counter rises by +1 live + +1 at Close = +2 total, matching ACE).
+    /// </summary>
+    public SchemaOutcome DropTables(TransactionCoordinator workspace, IReadOnlyList<DropTableRequest> requests)
+    {
+        if (CheckMultiDropTable(workspace, requests) is { } refused)
+        {
+            return new SchemaOutcome(refused, default, _pageCount);
+        }
+        List<(CatalogEntry Entry, TableDefinition Table)> targets = new(requests.Count);
+        foreach (DropTableRequest req in requests)
+        {
+            CatalogEntry entry = FindTable(req.Table)!;
+            if (Table(entry, out string? failure) is not { } table)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, failure), default, _pageCount);
+            }
+            if (!TryReadTableLvProp(entry, out LongValuePlan? lvPlan, out _, out List<PropertyMap> dropLvMaps, out SchemaRefusal? lvRefusal, overlay: null))
+            {
+                return new SchemaOutcome(lvRefusal, default, _pageCount);
+            }
+            if (lvPlan is not (null or { Form: LongValueForm.Inline or LongValueForm.SingleRow })
+                || dropLvMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"multi-table DROP TABLE of '{entry.Name}' with external LvProp or non-ColumnValues sections is not recorded"), default, _pageCount);
+            }
+            targets.Add((entry, table));
+        }
+        if (CheckConstraintCatalog.Read(_cache, _d, _catalog, _pageCount, out string? checkReadFail, overlay: null) is not { } checkEntries)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, checkReadFail ?? "MSysObjects CHECK constraint catalog could not be read"), default, _pageCount);
+        }
+        foreach (CheckConstraintCatalogEntry checkEntry in checkEntries)
+        {
+            foreach ((CatalogEntry entry, _) in targets)
+            {
+                if (!string.IsNullOrEmpty(checkEntry.TableName)
+                    && FieldNameLookupClashOf(checkEntry.TableName, entry.Name, _sortOrder, out _) == FieldNameClash.Duplicate)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"multi-table DROP TABLE of '{entry.Name}' with CHECK constraint '{checkEntry.Name}' is not recorded"), default, _pageCount);
+                }
+            }
+        }
+        if (TryFlushPendingQueryDef(workspace, out bool flushedPriorDeferred, out SchemaOutcome? qdFlushFail))
+        {
+            return qdFlushFail!.Value;
+        }
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileDropTables(p, targets));
+        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted) || flushedPriorDeferred);
+    }
+
     public SchemaOutcome DropTable(TransactionCoordinator workspace, DropTableRequest request)
     {
         if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
@@ -17432,6 +17656,108 @@ public sealed partial class SchemaWriter
 
         plan = new ChildRelationDropPlan(relationshipsTable, relObjRows, relAceRows, relCatRows, updatedParents);
         return true;
+    }
+
+    private CompiledChange CompileDropTables(
+        FileParticipant p,
+        IReadOnlyList<(CatalogEntry Entry, TableDefinition Table)> targets)
+    {
+        var work = new Work(p);
+        List<DropTableTargetPlan> plans = new(targets.Count);
+        foreach ((CatalogEntry entry, TableDefinition table) in targets)
+        {
+            if (!TryPrepareSingleTableDropPlan(entry, table, inSameTxn: false, clearIndexMapBits: false, deleteAces: true, out DropTableTargetPlan? plan, out string? planFail))
+            {
+                return NotWritten(planFail!);
+            }
+            plans.Add(plan!);
+        }
+
+        if (SystemTable("MSysACEs", out string? acesFailure) is not { } aces)
+        {
+            return NotWritten(acesFailure);
+        }
+        IReadOnlyList<SystemRow>? aceRows = SystemTables.Read(_cache, _d, _catalog, _pageCount, "MSysACEs", [("ObjectId", NativeTypes.Long)], out string? readFailure, _overlay);
+        if (aceRows is null)
+        {
+            return NotWritten("MSysACEs: " + readFailure);
+        }
+
+        List<uint> releasedPages = [];
+        HashSet<uint> releasedSet = [];
+        void AddReleasedPage(uint pg)
+        {
+            if (releasedSet.Add(pg))
+            {
+                releasedPages.Add(pg);
+            }
+        }
+        foreach (DropTableTargetPlan plan in plans)
+        {
+            foreach (uint pg in plan.OwnedPages)
+            {
+                AddReleasedPage(pg);
+            }
+        }
+
+        foreach (DropTableTargetPlan plan in plans)
+        {
+            List<uint> objReleased = [];
+            if (!work.Delete(this, _catalog.ObjectTable, plan.Entry.Root, catalogDelete: true, releasedAtClose: objReleased))
+            {
+                return work.NotWritten();
+            }
+            foreach (uint pg in objReleased)
+            {
+                AddReleasedPage(pg);
+            }
+            foreach (SystemRow ace in aceRows.Where(r => r[0].Kind == NativeKind.Long && r[0].Integer == plan.Entry.Id))
+            {
+                List<uint> aceReleased = [];
+                if (!work.Delete(this, aces, ace.Root, releasedAtClose: aceReleased))
+                {
+                    return work.NotWritten();
+                }
+                foreach (uint pg in aceReleased)
+                {
+                    AddReleasedPage(pg);
+                }
+            }
+        }
+
+        var allocator = new PageAllocator(_cache, _d, _pageCount);
+        foreach (uint freed in releasedPages)
+        {
+            if (!allocator.CanFree(p.Overlay, freed, out string? freeFailure))
+            {
+                return NotWritten(freeFailure);
+            }
+        }
+
+        foreach (DropTableTargetPlan plan in plans)
+        {
+            foreach (byte slot in plan.SecondaryOwnedSlots)
+            {
+                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                {
+                    return work.NotWritten();
+                }
+            }
+            foreach (byte slot in plan.SecondaryFreeSlots)
+            {
+                if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+                {
+                    return work.NotWritten();
+                }
+            }
+            if (!work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(plan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(plan.Table.FirstPage, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
+        }
+        return work.Change(_cache, releasedPages);
     }
 
     private CompiledChange CompileDropTable(

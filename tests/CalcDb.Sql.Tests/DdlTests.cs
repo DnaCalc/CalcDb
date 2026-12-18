@@ -277,27 +277,29 @@ public sealed class DdlTests
 
         using var db = new WritableSqlFixture(EmptyAccdbSha);
 
-        // r-q23-counter-step/sql-100-5-ins1, sql-100-5-ins2; r-def-expr-sql/ddl-counter-seed-increment Cs1:
-        // COUNTER(100, 5) issues 100, 105; explicit value under non-1 increment refuses by name without consuming counter.
+        // r-q23-counter-step/sql-100-5-ins1, sql-100-5-ins2; r-def-expr-sql/ddl-counter-seed-increment Cs1;
+        // r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb CInc:
+        // COUNTER(100, 5) issues 100, 105; explicit 50 reseeds to 50 and next implicit issues 55.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cs1 (A COUNTER(100, 5), B LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (1)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (2)", db).Succeeded);
-        ActionOutcome explicitInc5 = ActionExecutor.Execute("INSERT INTO Cs1 (A, B) VALUES (50, 3)", db);
-        Assert.False(explicitInc5.Succeeded);
-        Assert.Equal("NotModelled.Edit.AutoNumberIncrement", explicitInc5.Failure?.NotModelled);
-        Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (4)", db).Succeeded);
-        Assert.Equal([100L, 105L, 110L], ReadColumnA(db, "Cs1"));
+        ActionOutcome explicitInc5 = ActionExecutor.Execute("INSERT INTO Cs1 (A, B) VALUES (50, 3)", db, options: 128);
+        Assert.True(explicitInc5.Succeeded, explicitInc5.Failure?.ToString());
+        Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (4)", db, options: 128).Succeeded);
+        Assert.Equal([100L, 105L, 50L, 55L], ReadColumnA(db, "Cs1"));
 
-        // r-q23-counter-step/sql-10-neg2-ins1, sql-10-neg2-ins2: negative increment steps down through 0 into negative.
+        // r-q23-counter-step/sql-10-neg2-ins1, sql-10-neg2-ins2; r-def-expr-sql/ddl-counter-seed-increment Cs5;
+        // r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb CNeg: negative increment steps down through 0 into negative,
+        // and explicit 50 reseeds to 50 so next implicit issues 48.
         Assert.True(ActionExecutor.Execute("CREATE TABLE CsNeg (A COUNTER(10, -2), B LONG)", db).Succeeded);
         for (int b = 1; b <= 7; b++)
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO CsNeg (B) VALUES ({b})", db).Succeeded);
         }
-        ActionOutcome explicitNeg = ActionExecutor.Execute("INSERT INTO CsNeg (A, B) VALUES (50, 8)", db);
-        Assert.False(explicitNeg.Succeeded);
-        Assert.Equal("NotModelled.Edit.AutoNumberIncrement", explicitNeg.Failure?.NotModelled);
-        Assert.Equal([10L, 8L, 6L, 4L, 2L, 0L, -2L], ReadColumnA(db, "CsNeg"));
+        ActionOutcome explicitNeg = ActionExecutor.Execute("INSERT INTO CsNeg (A, B) VALUES (50, 8)", db, options: 128);
+        Assert.True(explicitNeg.Succeeded, explicitNeg.Failure?.ToString());
+        Assert.True(ActionExecutor.Execute("INSERT INTO CsNeg (B) VALUES (9)", db, options: 128).Succeeded);
+        Assert.Equal([10L, 8L, 6L, 4L, 2L, 0L, -2L, 50L, 48L], ReadColumnA(db, "CsNeg"));
 
         // Negative initial TDEF 0x14 with unit increment (Cs3 COUNTER(0, 1) -> -1, 1) and positive increment (Cs6 COUNTER(-5, 2) -> -7, 2).
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cs3 (A COUNTER(0, 1), B LONG)", db).Succeeded);
@@ -312,13 +314,14 @@ public sealed class DdlTests
         Assert.True(ActionExecutor.Execute("INSERT INTO Cs6 (B) VALUES (2)", db).Succeeded);
         Assert.Equal([-5L, -3L], ReadColumnA(db, "Cs6"));
 
-        // Overflow past int.MaxValue and underflow below int.MinValue refuse by name (qualified.md Open).
+        // Positive Int32 overflow under unit increment wraps unchecked in two's complement
+        // (evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb COvf p4, r-def-expr-sql/ddl-counter-seed-increment Cs7);
+        // negative underflow below int.MinValue remains refused by name.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cs7 (A COUNTER(2147483647, 1), B LONG)", db).Succeeded);
-        Assert.True(ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (1)", db).Succeeded);
-        ActionOutcome ovfInsert = ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (2)", db);
-        Assert.False(ovfInsert.Succeeded);
-        Assert.Equal("NotModelled.Edit.AutoNumberOverflow", ovfInsert.Failure?.NotModelled);
-        Assert.Equal([2147483647L], ReadColumnA(db, "Cs7"));
+        Assert.True(ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (1)", db, options: 128).Succeeded);
+        ActionOutcome ovfInsert = ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (2)", db, options: 128);
+        Assert.True(ovfInsert.Succeeded, ovfInsert.Failure?.ToString());
+        Assert.Equal([2147483647L, -2147483648L], ReadColumnA(db, "Cs7"));
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE CsMin (A COUNTER(-2147483647, -2), B LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO CsMin (B) VALUES (1)", db).Succeeded);
@@ -717,12 +720,14 @@ public sealed class DdlTests
         AssertNotModelled(db, "CREATE TABLE B0 (b BINARY(0))", "NotModelled.DdlBinarySize");
         AssertNotModelled(db, "CREATE TABLE B511 (b BINARY(511))", "NotModelled.DdlBinarySize");
         AssertNotModelled(db, "CREATE TABLE Vb0 (b VARBINARY(0))", "NotModelled.DdlBinarySize");
-        AssertNotModelled(db, "CREATE TABLE Cs1 (a COUNTER(1))", "NotModelled.DdlCounterSingleArg");
+        // evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb (p1): single-arg COUNTER(seed) succeeds on ACCDB SQL.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Cs1 (a COUNTER(1))", db).Succeeded);
         // evidence/r-q44-ddl-alter-types/ext-bigint-create-accdb-dao, ext-largeint-create-accdb-dao:
         // BIGINT succeeds on ACCDB; LARGEINT refuses 3292 without writing.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Bi (x BIGINT)", db).Succeeded);
         AssertAceError(db, "CREATE TABLE BadLargeInt (x LARGEINT)", 3292);
-        AssertNotModelled(db, "CREATE TABLE Un (a LONG UNIQUE)", "NotModelled.DdlUniqueConstraint");
+        // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p2): single-col Long UNIQUE without PK succeeds on ACCDB SQL.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Un (a LONG UNIQUE)", db).Succeeded);
         // 1-2 col Long/Text inline/table-level UNIQUE after inline PK is now recorded (evidence/r-q34-ddl-sweep/uq-*);
         // keep 3-col UNIQUE, non-(Long/Text) UNIQUE, UNIQUE before PK, table-level PK + UNIQUE, and LVAL + table-level UNIQUE refused.
         AssertNotModelled(db, "CREATE TABLE Uq3 (id LONG CONSTRAINT PK_Uq3 PRIMARY KEY, a LONG, b LONG, c LONG, CONSTRAINT UX_Uq3 UNIQUE (a, b, c))", "NotModelled.DdlUniqueConstraint");
@@ -775,7 +780,8 @@ public sealed class DdlTests
         }
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE P (a LONG CONSTRAINT PK_P PRIMARY KEY)", db).Succeeded);
-        AssertNotModelled(db, "CREATE TABLE Fk (a LONG REFERENCES P (a))", "NotModelled.DdlForeignKey");
+        // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p4): unnamed single-col Long FK without PK succeeds on ACCDB SQL.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Fk (a LONG REFERENCES P (a))", db).Succeeded);
         // Lesser narrowings: SQL FK type mismatch and >32 CREATE TABLE constraints refuse by name.
         AssertNotModelled(db, "CREATE TABLE FkType (a TEXT(10) REFERENCES P (a))", "NotModelled.DdlForeignKeyTypeMismatch");
         string uq33 = string.Join(", ", Enumerable.Range(1, 33).Select(i => $"c{i:D2} LONG UNIQUE"));
@@ -1312,7 +1318,7 @@ public sealed class DdlTests
         AssertNotModelled(db, "CREATE TABLE Ck (n LONG, CONSTRAINT CK_N CHECK (n > 0))", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
         AssertNotModelled(db, "CREATE TABLE Ck (n LONG CONSTRAINT CK_N CHECK (n > 0))", "NotModelled.DdlCreateTableCheck", ActionErrorSource.Ado);
         AssertNotModelled(db, "CREATE TABLE Ck (n LONG, CHECK (n > 0))", "NotModelled.DdlCreateTableCheck", ActionErrorSource.Ado);
-        AssertNotModelled(db, "CREATE TABLE Fk (n LONG, CONSTRAINT FK_N FOREIGN KEY (n) REFERENCES T (id))", "NotModelled.DdlForeignKey");
+        AssertNotModelled(db, "CREATE TABLE Fk (id LONG PRIMARY KEY, n LONG REFERENCES T (id))", "NotModelled.DdlForeignKey");
         Assert.Equal(before, db.Image.Snapshot());
 
         // Finding 4c: WITH IGNORE NULL on a populated table whose indexed column is NULL in every row (0 entries) refuses without writing.

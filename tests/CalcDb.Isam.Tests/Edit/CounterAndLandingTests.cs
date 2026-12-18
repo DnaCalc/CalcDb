@@ -647,6 +647,28 @@ public sealed class CounterAndLandingTests
         Assert.Null(tUnf);
         Assert.Equal(MutationOpen.AutoNumberOverflow, openUnf);
         Assert.Equal(int.MinValue + 1, cMin.Last);
+
+        // Positive unit-increment wrap when opted in (evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb COvf p4):
+        // 2147483647 -> -2147483648 -> -2147483647; non-unit Observe/Reseed(allowNonUnit: true) track CInc/CNeg.
+        Assert.True(cMax.TryIssue(out GeneratedTicket? tWrap1, out MutationOpen openWrap1, out _, allowPositiveUnitWrap: true));
+        Assert.Equal(MutationOpen.None, openWrap1);
+        Assert.Equal(int.MinValue, tWrap1!.Value);
+        Assert.True(cMax.TryIssue(out GeneratedTicket? tWrap2, out MutationOpen openWrap2, out _, allowPositiveUnitWrap: true));
+        Assert.Equal(MutationOpen.None, openWrap2);
+        Assert.Equal(int.MinValue + 1, tWrap2!.Value);
+
+        var cIncObs = new AutoNumberCounter(100, 5);
+        cIncObs.Observe(150);
+        Assert.Equal(150, cIncObs.Last);
+        Assert.Equal(155, cIncObs.Issue().Value);
+        cIncObs.Reseed(50, allowNonUnit: true);
+        Assert.Equal(50, cIncObs.Last);
+        Assert.Equal(55, cIncObs.Issue().Value);
+
+        var cNegObs = new AutoNumberCounter(1, -1);
+        cNegObs.Observe(-10);
+        Assert.Equal(-10, cNegObs.Last);
+        Assert.Equal(-11, cNegObs.Issue().Value);
     }
 
     [Fact]

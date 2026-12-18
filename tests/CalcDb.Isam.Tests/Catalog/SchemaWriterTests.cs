@@ -567,7 +567,10 @@ public sealed partial class SchemaWriterTests
 
         // LVAL + inline PK is now recorded (evidence/r-q34-ddl-sweep/lval-pk-memo-accdb-dao); keep unrecorded inline
         // constraint, NOT NULL, and map-capacity boundaries refused by name.
-        Assert.NotNull(w.Check(new("T", [Long("a")], SchemaRoute.Sql, [new("UX_T", ["a"], PrimaryKey: false, Unique: true)]))?.NotWritten);
+        // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p3 UqNamed):
+        // single-column SQL Long UNIQUE without PK is admitted; 2-column UNIQUE without PK stays refused by name.
+        Assert.Null(w.Check(new("T", [Long("a")], SchemaRoute.Sql, [new("UX_T", ["a"], PrimaryKey: false, Unique: true)])));
+        Assert.NotNull(w.Check(new("T", [Long("a"), Long("b")], SchemaRoute.Sql, [new("UX_T2", ["a", "b"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         // 1-2 col Long/Text UNIQUE after PK is now recorded (evidence/r-q34-ddl-sweep/uq-*); keep 3-col, non-(Long/Text), and LVAL+2-col UNIQUE refused.
         Assert.NotNull(w.Check(new("T", [Long("id"), Long("a"), Long("b"), Long("c")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_3", ["a", "b", "c"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Long("id"), new("d", NewFieldType.Double)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_D", ["d"], PrimaryKey: false, Unique: true)]))?.NotWritten);
@@ -2300,11 +2303,18 @@ public sealed partial class SchemaWriterTests
                 new("T", new NewForeignKey("FK_UQ", ["K"], "P", ["U"]), SchemaRoute.Sql),
                 2, 2);
             Assert.False(nonPkTarget.Succeeded);
-            SchemaOutcome noPkChild = session.Writer().CreateTable(
+            // evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb (p1 Dp2):
+            // 1-col ACCDB SQL FK without PK is now admitted; ADO 0-PK child FK and 2-col 0-PK child FK stay refused without writing.
+            SchemaOutcome noPkChildAdo = session.Writer().CreateTable(
                 session.Workspace,
-                new("NoPk", [Long("K")], SchemaRoute.Sql, ForeignKey: new NewForeignKey("FK_NP", ["K"], "P", ["ID"])),
+                new("NoPkAdo", [Long("K")], SchemaRoute.Ado, ForeignKey: new NewForeignKey("FK_NP_ADO", ["K"], "P", ["ID"])),
                 2, 2);
-            Assert.False(noPkChild.Succeeded);
+            Assert.False(noPkChildAdo.Succeeded);
+            SchemaOutcome noPkChild2Col = session.Writer().CreateTable(
+                session.Workspace,
+                new("NoPk2", [Long("K1"), Long("K2")], SchemaRoute.Sql, ForeignKey: new NewForeignKey("FK_NP2", ["K1", "K2"], "P", ["ID", "U"])),
+                2, 2);
+            Assert.False(noPkChild2Col.Succeeded);
             SchemaOutcome dupChildIdx = session.Writer().AddForeignKey(
                 session.Workspace,
                 new("T", new NewForeignKey("PK_T", ["K"], "P", ["ID"]), SchemaRoute.Sql),

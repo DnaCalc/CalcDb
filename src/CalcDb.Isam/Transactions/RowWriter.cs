@@ -548,7 +548,7 @@ public sealed class TableDefCountsDelta(int rowCountDelta, uint? autoNumberFloor
                 return false;
             }
             int increment = unchecked((int)(uint)d.TableDef.AutoNumberIncrement.Read(firstPage));
-            if (increment != 1)
+            if (increment == 0 || (increment != 1 && rowCountDelta <= 0))
             {
                 failure = $"AutoNumber reseed under non-1 increment ({increment}) is not recorded";
                 return false;
