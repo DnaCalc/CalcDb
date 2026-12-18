@@ -683,6 +683,8 @@ public sealed unsafe partial class BoundExpression
                 VarType.Date => 7,
                 VarType.Bstr => 8,
                 VarType.Decimal => 14,
+                // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 287, 294: VarType(0xFF) = 8, VarType(0x10) = 8.
+                VarType.Array | VarType.UI1 when slot.ByteLiteralTag => 8,
                 _ => -1,
             };
             if (tag < 0)
@@ -733,6 +735,8 @@ public sealed unsafe partial class BoundExpression
                 VarType.Date => "Date",
                 VarType.Bstr => "String",
                 VarType.Decimal => "Decimal",
+                // r-def-expr-sql/expr-literals-numeric-suffix-radix calls 287, 294: TypeName(0xFF) = "String", TypeName(0x10) = "String".
+                VarType.Array | VarType.UI1 when slot.ByteLiteralTag => "String",
                 _ => default,
             };
             if (name.IsEmpty)

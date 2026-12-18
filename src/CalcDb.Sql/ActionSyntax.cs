@@ -441,7 +441,17 @@ public static class ActionParser
                     stop++;
                     continue;
                 }
-                if (c is '\'' or '"' or '[' or '`' or '#')
+                if (c == '#')
+                {
+                    if (SqlParser.TrySkipClosedDateLiteral(s, scanStart, stop, out int afterDate))
+                    {
+                        stop = afterDate;
+                        continue;
+                    }
+                    stop++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`')
                 {
                     quote = c;
                     stop++;
