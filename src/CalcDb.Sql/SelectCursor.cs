@@ -1414,6 +1414,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 result = ScalarLiterals.Null;
                 return true;
             }
+            if (leftOperand.Vt == (ushort)(VarType.Array | VarType.UI1))
+            {
+                failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"byte-array or DATETIME2 left operand in {sub.Kind} subquery") with { Site = sub.Site };
+                return false;
+            }
             ScalarDescriptor desc = ScalarDescriptor.Binary(sub.Comparison, sub.Site, sub.LeftContract, sub.RightContract);
             bool sawNull = false;
             while (!child.Eof)
@@ -1426,6 +1431,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 if (elem.Vt == (ushort)VarType.Null)
                 {
                     sawNull = true;
+                }
+                else if (elem.Vt == (ushort)(VarType.Array | VarType.UI1))
+                {
+                    failure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.FieldType", $"byte-array or DATETIME2 value in {sub.Kind} subquery") with { Site = sub.Site };
+                    return false;
                 }
                 else
                 {
@@ -8885,7 +8895,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     int bucketIndex;
                     if (xtab.PivotIn is { } fixedEntries)
                     {
-                        bucketIndex = MatchFixedPivotBucket(pivotVal, fixedEntries, fixedTextVariants!, Collation, out failure);
+                        bool isDt2Pivot = xtab.PivotDaoType == 26 || xtab.Pivot.ValueIsExtendedDateTime;
+                        bucketIndex = MatchFixedPivotBucket(pivotVal, fixedEntries, fixedTextVariants!, Collation, isDt2Pivot, out failure);
                         if (failure is not null)
                         {
                             return null;
@@ -8956,7 +8967,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
 
-                bool emptyFixedCollision = xtab.PivotIn is { Count: > 1 } fixedPivotList && HasDuplicateNumericFixedPivot(fixedPivotList);
+                bool emptyFixedCollision = xtab.PivotIn is { Count: > 1 } fixedPivotList && HasDuplicateNumericFixedPivot(fixedPivotList, xtab.PivotDaoType);
                 List<ResultRow> rows;
                 if (emptyFixedCollision)
                 {
@@ -9134,16 +9145,26 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private static bool HasDuplicateNumericFixedPivot(IReadOnlyList<BoundPivotInEntry> entries)
+        private static bool HasDuplicateNumericFixedPivot(IReadOnlyList<BoundPivotInEntry> entries, int? pivotDaoType)
         {
-            var seen = new HashSet<double>();
+            bool useFloatEquality = pivotDaoType is 6 or 7;
+            var seenDec = new HashSet<decimal>();
+            var seenDouble = new HashSet<double>();
             foreach (BoundPivotInEntry entry in entries)
             {
-                if (entry.Kind is PivotInMatchKind.Number or PivotInMatchKind.NumberOrText
-                    && entry.NumValue is double d
-                    && !seen.Add(d))
+                if (entry.Kind is PivotInMatchKind.Number or PivotInMatchKind.NumberOrText)
                 {
-                    return true;
+                    if (!useFloatEquality && entry.DecimalValue is decimal dv)
+                    {
+                        if (!seenDec.Add(dv))
+                        {
+                            return true;
+                        }
+                    }
+                    else if (!seenDouble.Add(entry.NumValue))
+                    {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -9239,15 +9260,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private static int MatchFixedPivotBucket(
+        private static unsafe int MatchFixedPivotBucket(
             in NativeVariant pivotVal,
             IReadOnlyList<BoundPivotInEntry> entries,
             NativeVariant[] textVariants,
             TextCollation? collation,
+            bool isExtendedDateTimePivot,
             out SqlFailure? failure)
         {
             failure = null;
             bool isNull = pivotVal.Vt is (ushort)VarType.Null or (ushort)VarType.Empty;
+            bool hasDecodedDt2 = false;
+            ExtendedDateTimeValue decodedDt2 = default;
+            if (!isNull && isExtendedDateTimePivot && pivotVal.Vt == (ushort)(VarType.Array | VarType.UI1) && pivotVal.Pointer != 0)
+            {
+                (int Lower, int Count)[] shape = SafeArrays.Shape(pivotVal.Pointer);
+                if (shape.Length == 1 && shape[0].Count == ExtendedDateTimeCodec.PayloadBytes)
+                {
+                    byte* ptr = (byte*)SafeArrays.ElementPointer(pivotVal.Pointer, shape[0].Lower);
+                    hasDecodedDt2 = ExtendedDateTimeCodec.TryDecode(new ReadOnlySpan<byte>(ptr, ExtendedDateTimeCodec.PayloadBytes), out decodedDt2);
+                }
+            }
             for (int i = 0; i < entries.Count; i++)
             {
                 BoundPivotInEntry e = entries[i];
@@ -9267,6 +9300,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return i;
                             }
                         }
+                        else if (pivotVal.Vt == (ushort)VarType.Decimal)
+                        {
+                            if ((OwnedVariant.ReadDecimal(pivotVal).ToDecimal() != 0m) == e.BoolValue)
+                            {
+                                return i;
+                            }
+                        }
                         else if (RelationalOrder.Number(pivotVal, out double bd) && (bd != 0) == e.BoolValue)
                         {
                             return i;
@@ -9277,9 +9317,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             return i;
                         }
+                        if (hasDecodedDt2
+                            && ExtendedDateTimeCodec.TryFromOleDate(e.DateOaValue, out ExtendedDateTimeValue targetDt)
+                            && decodedDt2.CompareTo(targetDt) == 0)
+                        {
+                            return i;
+                        }
                         break;
                     case PivotInMatchKind.Number when !isNull:
-                        if (RelationalOrder.Number(pivotVal, out double nd) && nd == e.NumValue)
+                        if (MatchesFixedNumericPivot(pivotVal, e))
                         {
                             return i;
                         }
@@ -9300,7 +9346,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return i;
                             }
                         }
-                        else if (RelationalOrder.Number(pivotVal, out double ntd) && ntd == e.NumValue)
+                        else if (MatchesFixedNumericPivot(pivotVal, e))
                         {
                             return i;
                         }
@@ -9308,6 +9354,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             return -1;
+        }
+
+        private static bool MatchesFixedNumericPivot(in NativeVariant pivotVal, BoundPivotInEntry entry)
+        {
+            if (pivotVal.Vt == (ushort)VarType.Decimal)
+            {
+                decimal pv = OwnedVariant.ReadDecimal(pivotVal).ToDecimal();
+                return entry.DecimalValue is decimal dv ? pv == dv : (double)pv == entry.NumValue;
+            }
+            if (pivotVal.Vt == (ushort)VarType.I8 && entry.DecimalValue is decimal dvI8)
+            {
+                return (decimal)pivotVal.Int64 == dvI8;
+            }
+            return RelationalOrder.Number(pivotVal, out double nd) && nd == entry.NumValue;
         }
 
         /// <summary>

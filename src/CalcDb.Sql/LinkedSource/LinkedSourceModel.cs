@@ -1535,6 +1535,7 @@ public sealed class SourceBinding : IDisposable
         {
             return;
         }
+        CredentialLease?.Dispose();
     }
 }
 
@@ -1626,15 +1627,18 @@ public static class LinkedSourceBinder
             return new BindLinkedSourceOutcome(false, attempt, null, request.ExistingBinding, latchFailure);
         }
 
-        // Validate basic Connect syntax before calling provider (r-enc-link/relink-bad-targets: 'garbage' or empty -> 3170).
+        // Validate basic Connect syntax before calling provider (r-enc-link/relink-bad-targets: 'garbage',
+        // unknown ISAM prefix even with ';DATABASE=...', or empty -> 3170).
         ParsedConnectString parsed = request.Definition.ParsedConnect;
+        bool hasKnownPrefix = string.Equals(parsed.DatabaseTypePrefix, "ODBC", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(parsed.DatabaseTypePrefix, "MS Access", StringComparison.OrdinalIgnoreCase);
+        bool hasUnknownPrefix = parsed.DatabaseTypePrefix is not null && !hasKnownPrefix;
         bool hasKnownTargetOption = parsed.HasDatabaseOption
             || parsed.TryGetOption("DSN", out _)
             || parsed.TryGetOption("DRIVER", out _);
         if (string.IsNullOrWhiteSpace(request.Definition.RawConnect)
-            || (!hasKnownTargetOption
-                && !string.Equals(parsed.DatabaseTypePrefix, "ODBC", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(parsed.DatabaseTypePrefix, "MS Access", StringComparison.OrdinalIgnoreCase)))
+            || hasUnknownPrefix
+            || (!hasKnownTargetOption && !hasKnownPrefix))
         {
             var isamFailure = SqlFailure.Ace(SqlPhase.Open, 3170, "Could not find installable ISAM.");
             attempt.MarkFailedBeforeEffects(isamFailure, explicitNoEffectRejection: true);

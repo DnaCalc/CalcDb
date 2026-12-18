@@ -345,6 +345,11 @@ public static class DdlBinder
                     {
                         return Fail(BindAce(3283, SqlMessages.PrimaryKeyAlreadyExists), out failure);
                     }
+                    if (col.DataType.Kind == DdlTypeKind.LongBinary)
+                    {
+                        // evidence/r-def-expr-sql/ddl-index-forms, evidence/r-q-cursor-dao/index-nonindexable-types -> 3409.
+                        return Fail(BindAce(3409, SqlMessages.InvalidIndexOrRelationField(col.Name)), out failure);
+                    }
                     hasPrimaryKey = true;
                     pkIsInline = true;
                     primaryKeys.Add((cc.Name, [col.Name]));
@@ -352,12 +357,22 @@ public static class DdlBinder
                 }
                 else if (cc.Kind == DdlConstraintKind.Unique)
                 {
+                    if (col.DataType.Kind == DdlTypeKind.LongBinary)
+                    {
+                        // evidence/r-def-expr-sql/ddl-index-forms, evidence/r-q-cursor-dao/index-nonindexable-types -> 3409.
+                        return Fail(BindAce(3409, SqlMessages.InvalidIndexOrRelationField(col.Name)), out failure);
+                    }
                     uniqueConstraints.Add((cc.Name, [col.Name]));
                     uniqueIsInline.Add(true);
                     totalIndexes++;
                 }
                 else if (cc.Kind == DdlConstraintKind.ForeignKey)
                 {
+                    if (col.DataType.Kind == DdlTypeKind.LongBinary)
+                    {
+                        // evidence/r-def-expr-sql/ddl-index-forms, evidence/r-q-cursor-dao/index-nonindexable-types -> 3409.
+                        return Fail(BindAce(3409, SqlMessages.InvalidIndexOrRelationField(col.Name)), out failure);
+                    }
                     deferredInlineFks.Add((col, cc));
                     foreignKeys.Add((cc.Name, [col.Name], cc.RefTable!, cc.RefColumns, cc.OnDeleteCascade, cc.OnUpdateCascade));
                     totalIndexes++;
@@ -839,6 +854,22 @@ public static class DdlBinder
                     case FieldNameClash.Undecided:
                         return Fail(BindOpen("NotModelled.DdlFieldNamePair", fkClashUndecided!), out failure);
                 }
+                if (!existingIdx.PrimaryKey)
+                {
+                    foreach (string fkCol in fkBoundCols)
+                    {
+                        foreach (string idxCol in existingIdx.Fields)
+                        {
+                            switch (FieldNameComparison.FieldNameLookupClashOf(fkCol, idxCol, sortOrder, out string? overlapUndecided))
+                            {
+                                case FieldNameClash.Duplicate:
+                                    return Fail(BindOpen("NotModelled.DdlForeignKey", $"CREATE TABLE 1-to-1 FOREIGN KEY '{fkName}' overlapping UNIQUE constraint '{existingIdx.Name}' on '{fkCol}' is not recorded"), out failure);
+                                case FieldNameClash.Undecided:
+                                    return Fail(BindOpen("NotModelled.DdlFieldNamePair", overlapUndecided!), out failure);
+                            }
+                        }
+                    }
+                }
             }
             List<string>? refBoundCols;
             if (isSelfRef)
@@ -947,7 +978,14 @@ public static class DdlBinder
                 failure = BindOpen("NotModelled.DdlCheckUnknownColumn", $"CHECK constraint references unknown column '{single.ColumnName}'");
                 return false;
             }
-            columnName = columns[idx].Name;
+            DdlColumnDef checkCol = columns[idx];
+            if ((single.LiteralKind == CheckLiteralKind.Long && checkCol.DataType.Kind != DdlTypeKind.Long)
+                || (single.LiteralKind == CheckLiteralKind.Text && checkCol.DataType.Kind != DdlTypeKind.Text))
+            {
+                failure = BindOpen("NotModelled.DdlCheckExpression", $"CHECK constraint in CREATE TABLE compares {checkCol.Name} ({checkCol.DataType.Kind}) against {single.LiteralKind} literal");
+                return false;
+            }
+            columnName = checkCol.Name;
             return true;
         }
         // r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb: "Score >= 0 AND Score <= 100"
@@ -1905,10 +1943,28 @@ public static class DdlBinder
                             {
                                 return BindAce(3283, SqlMessages.PrimaryKeyAlreadyExists);
                             }
+                            if (col.DataType.Kind == DdlTypeKind.LongBinary)
+                            {
+                                // evidence/r-def-expr-sql/ddl-index-forms, evidence/r-q-cursor-dao/index-nonindexable-types -> 3409.
+                                return BindAce(3409, SqlMessages.InvalidIndexOrRelationField(col.Name));
+                            }
                             hasPk = true;
+                        }
+                        else if (cc.Kind == DdlConstraintKind.Unique)
+                        {
+                            if (col.DataType.Kind == DdlTypeKind.LongBinary)
+                            {
+                                // evidence/r-def-expr-sql/ddl-index-forms, evidence/r-q-cursor-dao/index-nonindexable-types -> 3409.
+                                return BindAce(3409, SqlMessages.InvalidIndexOrRelationField(col.Name));
+                            }
                         }
                         else if (cc.Kind == DdlConstraintKind.ForeignKey)
                         {
+                            if (col.DataType.Kind == DdlTypeKind.LongBinary)
+                            {
+                                // evidence/r-def-expr-sql/ddl-index-forms, evidence/r-q-cursor-dao/index-nonindexable-types -> 3409.
+                                return BindAce(3409, SqlMessages.InvalidIndexOrRelationField(col.Name));
+                            }
                             if (ValidateForeignKey(database, sortOrder, null, addedCols, null, null, [col.Name], cc.RefTable!, cc.RefColumns, table) is { } fkErr)
                             {
                                 return fkErr;

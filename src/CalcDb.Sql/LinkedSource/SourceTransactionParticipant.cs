@@ -271,6 +271,10 @@ public sealed class MultiParticipantOutcomeLedger
     public void MarkSubmitted(string participantId, long acceptedOperationId, long provisionalRowsAffected = 0)
     {
         ParticipantEntry entry = Require(participantId);
+        if (entry.Outcome == SourceParticipantOutcome.Unresolved)
+        {
+            throw new InvalidOperationException($"Participant '{participantId}' is Unresolved and cannot be resubmitted before explicit observation settles it (T-PLAT-34).");
+        }
         entry.AcceptedOperationId = acceptedOperationId;
         entry.ObservedRowsAffected = provisionalRowsAffected;
         entry.Outcome = SourceParticipantOutcome.SubmittedWithAcceptedIdentity;
@@ -281,6 +285,10 @@ public sealed class MultiParticipantOutcomeLedger
     public void RecordCommitSuccess(string participantId, long rowsAffected = 0, string? note = null)
     {
         ParticipantEntry entry = Require(participantId);
+        if (entry.Outcome == SourceParticipantOutcome.Unresolved)
+        {
+            throw new InvalidOperationException($"Participant '{participantId}' is Unresolved; settle it via TrySettleUnresolvedFromObservation instead of overwriting its outcome (T-PLAT-34).");
+        }
         entry.ObservedRowsAffected = rowsAffected;
         entry.Outcome = SourceParticipantOutcome.Succeeded;
         entry.RolledBackConfirmed = false;
@@ -294,6 +302,10 @@ public sealed class MultiParticipantOutcomeLedger
         long observedRowsAffected = 0)
     {
         ParticipantEntry entry = Require(participantId);
+        if (entry.Outcome == SourceParticipantOutcome.Unresolved)
+        {
+            throw new InvalidOperationException($"Participant '{participantId}' is Unresolved; settle it via TrySettleUnresolvedFromObservation instead of overwriting its outcome (T-PLAT-34).");
+        }
         entry.FailureNumber = failureNumber;
         entry.FailureDetail = failureDetail;
         entry.ObservedRowsAffected = observedRowsAffected;
@@ -328,6 +340,14 @@ public sealed class MultiParticipantOutcomeLedger
     {
         ParticipantEntry entry = Require(participantId);
         entry.IsDisconnected = true;
+        if (entry.Outcome == SourceParticipantOutcome.Unresolved)
+        {
+            if (string.IsNullOrEmpty(entry.FailureDetail))
+            {
+                entry.FailureDetail = detail;
+            }
+            return;
+        }
         entry.FailureDetail = detail;
         if (entry.Outcome == SourceParticipantOutcome.SubmittedWithAcceptedIdentity)
         {

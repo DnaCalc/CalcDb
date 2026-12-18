@@ -545,6 +545,12 @@ public static class PushdownEquivalenceChecker
                     reasons.Add("Projected expression contains non-delegable host or domain function (F-170(e)).");
                     localResiduals.Add("LocalHostProjection");
                 }
+                if (projBound.UsesSubqueries)
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                    reasons.Add("Projected expression contains an embedded subquery and is not delegated to a single-table source scan.");
+                    localResiduals.Add("LocalProjectionSubquery");
+                }
             }
         }
 
@@ -621,6 +627,12 @@ public static class PushdownEquivalenceChecker
                         reasons.Add("GROUP BY expression invokes a host or domain function and must remain local (F-170(e)).");
                         localResiduals.Add("LocalGroupByHost");
                     }
+                    if (groupBound.UsesSubqueries)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                        reasons.Add("GROUP BY expression contains an embedded subquery and is not delegated to a single-table source scan.");
+                        localResiduals.Add("LocalGroupBySubquery");
+                    }
                     foreach (ColumnBinding cb in groupBound.Fields)
                     {
                         if (!caps.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
@@ -643,6 +655,12 @@ public static class PushdownEquivalenceChecker
                         reasons.Add("Aggregate argument invokes a host or domain function and must remain local (F-170(e)).");
                         localResiduals.Add("LocalAggregateArgHost");
                     }
+                    if (aggArg.UsesSubqueries)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                        reasons.Add("Aggregate argument contains an embedded subquery and is not delegated to a single-table source scan.");
+                        localResiduals.Add("LocalAggregateArgSubquery");
+                    }
                     foreach (ColumnBinding cb in aggArg.Fields)
                     {
                         if (!caps.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
@@ -662,6 +680,12 @@ public static class PushdownEquivalenceChecker
                     AddUnique(discriminators, PushdownDiscriminator.HostFunctionNonDelegable);
                     reasons.Add("HAVING expression invokes a host or domain function and must remain local (F-170(e)).");
                     localResiduals.Add("LocalHavingHost");
+                }
+                if (havingBound.UsesSubqueries)
+                {
+                    AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                    reasons.Add("HAVING expression contains an embedded subquery and is not delegated to a single-table source scan.");
+                    localResiduals.Add("LocalHavingSubquery");
                 }
                 foreach (ColumnBinding cb in havingBound.Fields)
                 {
@@ -949,6 +973,12 @@ public static class PushdownEquivalenceChecker
                 AddUnique(discriminators, PushdownDiscriminator.HostFunctionNonDelegable);
                 reasons.Add("Bound filter invokes a host or domain function and must remain local (F-170(e)).");
                 localResiduals.Add("LocalHostFilter");
+            }
+            if (bound.UsesSubqueries)
+            {
+                AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                reasons.Add("Bound filter contains an embedded subquery and is not delegated to a single-table source scan.");
+                localResiduals.Add("LocalFilterSubquery");
             }
 
             foreach (ColumnBinding cb in bound.Fields)
@@ -1497,6 +1527,18 @@ public static class PushdownEquivalenceChecker
                         reasons.Add($"ORDER BY key '{key.Label}' invokes a host or domain function and must stay local (F-170(e)).");
                         localResiduals.Add($"LocalSortHost:{key.Label}");
                     }
+                    if (kb.UsesSubqueries)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                        reasons.Add($"ORDER BY key '{key.Label}' contains an embedded subquery and is not delegated to a single-table source scan (II-14 §17).");
+                        localResiduals.Add($"LocalSortSubquery:{key.Label}");
+                    }
+                    if (key.Syntax is null && kb.BareField is null && !binding.Capabilities.Projection.SupportsExpressionProjection)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                        reasons.Add($"Source does not support expression projection; evaluate computed ORDER BY key '{key.Label}' locally (II-14 §17).");
+                        localResiduals.Add($"LocalSortExpression:{key.Label}");
+                    }
                     foreach (ColumnBinding cb in kb.Fields)
                     {
                         if (!binding.Capabilities.Filter.SupportedNativeTypes.Contains(cb.Column.TypeCode))
@@ -1511,6 +1553,16 @@ public static class PushdownEquivalenceChecker
                 {
                     SyntaxNode? positionalSyntax = TryResolvePositionalOrderSyntax(key, demand);
                     SyntaxNode effectiveOrderSyntax = positionalSyntax ?? key.Syntax;
+                    bool isDirectColumnOrder = effectiveOrderSyntax.Kind == SyntaxKind.Name
+                        || (positionalSyntax is null
+                            && key.Syntax is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number }
+                            && key.Bound?.BareField is not null);
+                    if (!binding.Capabilities.Projection.SupportsExpressionProjection && !isDirectColumnOrder)
+                    {
+                        AddUnique(discriminators, PushdownDiscriminator.UnsupportedSourceCapability);
+                        reasons.Add($"Source does not support expression projection; evaluate computed ORDER BY key '{key.Label}' locally (II-14 §17).");
+                        localResiduals.Add($"LocalSortExpression:{key.Label}");
+                    }
                     if (ContainsTextOrTypeConversion(effectiveOrderSyntax, out string convName)
                         && (!binding.Capabilities.Projection.PreservesConversionPrecision
                             || !binding.Capabilities.Projection.QualifiedConversionLcids.Contains(demand.SqlContext.Lcid)))
@@ -1525,7 +1577,7 @@ public static class PushdownEquivalenceChecker
                         reasons.Add($"ORDER BY key '{key.Label}' contains potentially-erroring expression and source does not guarantee Access short-circuit/error demand order (II-14 §17, F-170(b), T-PLAT-32).");
                         localResiduals.Add($"LocalSortErrorOrder:{key.Label}");
                     }
-                    InspectExpressionSyntaxForEquivalence(key.Syntax, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
+                    InspectExpressionSyntaxForEquivalence(effectiveOrderSyntax, demand.SqlContext, binding, discriminators, reasons, localResiduals, isFilterClause: false);
                 }
                 bool needsCollationCheck = key.Syntax is null
                     || InvolvesTextOperand(key.Syntax, binding.Schema)

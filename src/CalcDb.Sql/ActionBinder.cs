@@ -578,7 +578,9 @@ public sealed class BoundAction : IDisposable
                 // r-sql-2-3/act-upd-assign: UPDATE T SET V = 1, V = 2 -> 3063 Duplicate output destination 'V'.
                 return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(a.Column));
             }
-            if (BindExpression(a.Value, scope, out BoundExpression? rhs) is { } rf)
+            bool allowBareBinary = col.TypeCode is NativeTypes.Binary or NativeTypes.Ole;
+            bool allowBareGuid = col.TypeCode == NativeTypes.Guid;
+            if (BindExpression(a.Value, scope, out BoundExpression? rhs, allowBareBinary, allowBareGuid) is { } rf)
             {
                 return rf;
             }
@@ -714,7 +716,9 @@ public sealed class BoundAction : IDisposable
             {
                 return SqlFailure.Ace(SqlPhase.Bind, 3063, SqlMessages.DuplicateDestination(a.Column));
             }
-            if (BindExpression(a.Value, scope, out BoundExpression? rhs) is { } rf)
+            bool allowBareBinary = col.TypeCode is NativeTypes.Binary or NativeTypes.Ole;
+            bool allowBareGuid = col.TypeCode == NativeTypes.Guid;
+            if (BindExpression(a.Value, scope, out BoundExpression? rhs, allowBareBinary, allowBareGuid) is { } rf)
             {
                 return rf;
             }
@@ -864,9 +868,9 @@ public sealed class BoundAction : IDisposable
         return null;
     }
 
-    private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound, bool allowBareBinary = false)
+    private SqlFailure? BindExpression(Fragment fragment, BoundSelect.SourceScope scope, out BoundExpression? bound, bool allowBareBinary = false, bool allowBareGuid = false)
     {
-        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBareBinary);
+        bound = BoundExpression.Bind(fragment.Syntax.Root!, scope, Context, HostContext, out ExpressionFailure? f, allowBareBinary: allowBareBinary, allowBareGuid: allowBareGuid);
         if (f is not null)
         {
             bound?.Dispose();
