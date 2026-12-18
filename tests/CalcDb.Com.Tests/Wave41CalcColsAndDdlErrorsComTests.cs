@@ -376,7 +376,8 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Assert.Null(selfFail.Failure.HelpFile);
         Assert.Equal(-1, selfFail.Failure.HelpContext);
 
-        // Chained calculated columns succeed (evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
+        // Acyclic backward-referenced chained calculated columns share the chained expression admission rule recorded on
+        // attached TableDef.Fields.Append (evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
         // 0ed0144840.a1 calls 15, 19), while a 3859 failure with a calculated prefix stays cleanly NotImplemented.
         DispatchObject tdChain = Recover<DispatchObject>(Ok(Method(dbDep, "CreateTableDef", "DepChain")));
         DispatchObject chFields = Recover<DispatchObject>(Ok(Get(tdChain, "Fields")));

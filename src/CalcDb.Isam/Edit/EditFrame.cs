@@ -785,6 +785,7 @@ public sealed class EditFrame : IDisposable
     private bool TryEvaluateLiveChainedCalculated(MutationSemantics semantics, int targetOrdinal, out NativeValue value)
     {
         NativeValue[] temp = new NativeValue[_cells.Length];
+        bool[] evaluated = new bool[_cells.Length];
         _computedCalculated = temp;
         try
         {
@@ -793,12 +794,33 @@ public sealed class EditFrame : IDisposable
             {
                 int ord = order[k];
                 ColumnSemantics step = semantics.Columns[ord];
-                if (step.CalculatedStatus == CalculatedBindStatus.Admitted
+                bool depsReady = step.CalculatedStatus == CalculatedBindStatus.Admitted
                     && step.Calculated is not null
+                    && step.Column.CalculatedResultType is not null;
+                if (depsReady)
+                {
+                    IReadOnlyList<int> refs = step.Calculated!.ReferencedColumnOrdinals;
+                    for (int r = 0; r < refs.Count; r++)
+                    {
+                        int depOrd = refs[r];
+                        if ((uint)depOrd < (uint)semantics.Columns.Count)
+                        {
+                            ColumnSemantics dep = semantics.Columns[depOrd];
+                            if ((dep.CalculatedExpressionText is not null || dep.Column.CalculatedResultType is not null)
+                                && !evaluated[depOrd])
+                            {
+                                depsReady = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (depsReady
                     && step.Column.CalculatedResultType is byte stepResultType
                     && TryEvaluateSingleCalculated(step, stepResultType, out NativeValue stepValue))
                 {
                     temp[ord] = stepValue;
+                    evaluated[ord] = true;
                     if (ord == targetOrdinal)
                     {
                         value = stepValue;

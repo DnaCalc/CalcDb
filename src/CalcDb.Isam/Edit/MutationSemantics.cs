@@ -447,6 +447,48 @@ public sealed class MutationSemantics : IDisposable
             }
         }
 
+        for (int k = 0; k < emittedCount; k++)
+        {
+            int v = order[k];
+            ColumnSemantics col = columns[v];
+            if (col.CalculatedStatus != CalculatedBindStatus.Admitted || col.Calculated is not { } expr)
+            {
+                continue;
+            }
+            bool upstreamInvalid = false;
+            string? upstreamNotModelled = null;
+            IReadOnlyList<int> refs = expr.ReferencedColumnOrdinals;
+            for (int r = 0; r < refs.Count; r++)
+            {
+                int u = refs[r];
+                if ((uint)u >= (uint)columns.Length || !isCalc[u])
+                {
+                    continue;
+                }
+                ColumnSemantics dep = columns[u];
+                if (dep.CalculatedStatus is CalculatedBindStatus.InvalidExpression or CalculatedBindStatus.Disallowed or CalculatedBindStatus.SyntaxError)
+                {
+                    upstreamInvalid = true;
+                    break;
+                }
+                if (dep.CalculatedStatus == CalculatedBindStatus.NotModelled || dep.Calculated is null)
+                {
+                    upstreamNotModelled ??= dep.CalculatedStatusDetail
+                        ?? $"calculated column '{dep.Column.Name}' cannot be evaluated";
+                }
+            }
+            if (upstreamInvalid)
+            {
+                expr.Dispose();
+                columns[v] = WithCalculatedFailure(col, CalculatedBindStatus.InvalidExpression, "This calculated column contains an invalid expression.");
+            }
+            else if (upstreamNotModelled is not null)
+            {
+                expr.Dispose();
+                columns[v] = WithCalculatedFailure(col, CalculatedBindStatus.NotModelled, upstreamNotModelled);
+            }
+        }
+
         if (emittedCount < calcCount)
         {
             for (int i = 0; i < columns.Length; i++)
@@ -457,27 +499,29 @@ public sealed class MutationSemantics : IDisposable
                 }
                 ColumnSemantics cyclic = columns[i];
                 cyclic.Calculated?.Dispose();
-                columns[i] = new ColumnSemantics
-                {
-                    Column = cyclic.Column,
-                    QualifiedName = cyclic.QualifiedName,
-                    Required = cyclic.Required,
-                    AppendOnly = cyclic.AppendOnly,
-                    AllowZeroLength = cyclic.AllowZeroLength,
-                    DefaultText = cyclic.DefaultText,
-                    Default = cyclic.Default,
-                    DefaultNotAdmitted = cyclic.DefaultNotAdmitted,
-                    Rule = cyclic.Rule,
-                    CalculatedExpressionText = cyclic.CalculatedExpressionText,
-                    Calculated = null,
-                    CalculatedStatus = CalculatedBindStatus.InvalidExpression,
-                    CalculatedStatusDetail = "This calculated column contains an invalid expression.",
-                };
+                columns[i] = WithCalculatedFailure(cyclic, CalculatedBindStatus.InvalidExpression, "This calculated column contains an invalid expression.");
                 order[emittedCount++] = i;
             }
         }
         return order;
     }
+
+    private static ColumnSemantics WithCalculatedFailure(ColumnSemantics source, CalculatedBindStatus status, string detail) => new()
+    {
+        Column = source.Column,
+        QualifiedName = source.QualifiedName,
+        Required = source.Required,
+        AppendOnly = source.AppendOnly,
+        AllowZeroLength = source.AllowZeroLength,
+        DefaultText = source.DefaultText,
+        Default = source.Default,
+        DefaultNotAdmitted = source.DefaultNotAdmitted,
+        Rule = source.Rule,
+        CalculatedExpressionText = source.CalculatedExpressionText,
+        Calculated = null,
+        CalculatedStatus = status,
+        CalculatedStatusDetail = detail,
+    };
 
     private static (BoundCheckConstraint[] Constraints, string? NotAdmitted, bool OrderDisagrees) CompileCheckConstraints(
         string tableName,

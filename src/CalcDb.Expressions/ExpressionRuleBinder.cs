@@ -328,9 +328,12 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
     /// <summary>
     /// Table-column scope for calculated columns (evidence/r-q59-ready-gate/calc-field-expression-accdb,
     /// evidence/r-q-fmt-sort/calc-dependency-accdb, evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
-    /// 0ed0144840.a1): admits ordinary and other calculated columns of the same table by unqualified name; refuses
-    /// self-references, table-qualified names, and unresolved names with 3859 at admission time (mapped to 3866/3867 by
-    /// attached-field DDL) or 3883 when loading an already-stored table.
+    /// 0ed0144840.a1): admits ordinary columns and other calculated columns of the same table by unqualified name;
+    /// refuses self-references, table-qualified names, and unresolved names with 3859 at admission time (mapped to
+    /// 3866/3867 by attached-field DDL) or 3883 when loading an already-stored table. At admission time, forward
+    /// references to a later-ordinal calculated column (only possible in draft <c>CreateTableDef</c>) are refused as
+    /// <c>NotModelled.ForwardCalculatedColumnReference</c> so draft <c>TableDefs.Append</c> cannot admit a circular
+    /// calculated-column graph without catalog-level cycle validation.
     /// </summary>
     private sealed class CalculatedColumnSchema(TableDefinition table, ColumnDescriptor target, bool admissionOnly)
         : ExpressionSchema(table)
@@ -356,6 +359,16 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 failure = admissionOnly
                     ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Calculated column '{col.Name}' cannot be referenced in a calculated column.")
                     : ExpressionFailure.Ace(ExpressionPhase.Bind, 3883, "This calculated column contains an invalid expression.");
+                return null;
+            }
+            bool isCalculated = col.CalculatedResultType is not null
+                || (col.ExtendedFlags & 0xC0) != 0;
+            if (admissionOnly && isCalculated && col.Ordinal > target.Ordinal)
+            {
+                failure = ExpressionFailure.Open(
+                    ExpressionPhase.Bind,
+                    "NotModelled.ForwardCalculatedColumnReference",
+                    $"forward reference from calculated column '{target.Name}' to later calculated column '{col.Name}' is not recorded");
                 return null;
             }
             failure = null;

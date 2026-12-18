@@ -236,6 +236,18 @@ public sealed unsafe class Wave137ComChainedCalcAndZeroLenOleTests : ComManagedT
         Ok(Method(rsEdit, "MoveFirst"));
         Assert.Equal("Summary: Hopper, Rear Admiral Grace=Hopper, Rear Admiral Grace", TextValue(Ok(Get(Item(fsEdit, "Summary"), "Value"))));
         Ok(Method(rsEdit, "Close"));
+
+        // Dropping FirstName breaks LastFirst and propagates InvalidExpression to AllNames and Summary:
+        // SELECT ID, Summary fails DAO 3883 while SELECT ID, LastName still succeeds.
+        Ok(Method(db, "Execute", "ALTER TABLE People DROP COLUMN FirstName", 128));
+        Failure brokenSummary = Fail(Method(db, "OpenRecordset", "SELECT ID, Summary FROM People ORDER BY ID", DbOpenSnapshot));
+        Assert.Equal(FailureKind.Dao, brokenSummary.Kind);
+        Assert.Equal(3883, brokenSummary.Number);
+        Assert.Equal("This calculated column contains an invalid expression.", brokenSummary.Description);
+
+        DispatchObject okBase = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT ID, LastName FROM People ORDER BY ID", DbOpenSnapshot)));
+        Assert.Equal("Hopper", TextValue(Ok(Get(Item(Recover<DispatchObject>(Ok(Get(okBase, "Fields"))), "LastName"), "Value"))));
+        Ok(Method(okBase, "Close"));
         Ok(Method(db, "Close"));
     }
 
