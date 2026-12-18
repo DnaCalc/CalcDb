@@ -2535,7 +2535,7 @@ public sealed class EditFrame : IDisposable
                     MutationOpen.ColumnType,
                     $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' participating in a relationship is not recorded (BUG-CRB-038)");
             }
-            if (_workspace.Depth > 0)
+            if (_workspace.InExplicitTransaction || (_workspace.Depth > 0 && !_workspace.InAutocommitFailOnErrorStatementLevel))
             {
                 return new UpdateOutcome(
                     null,
@@ -2769,12 +2769,39 @@ public sealed class EditFrame : IDisposable
         {
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
         }
-        if (HasComplexOrAppendOnlyBacking(s))
+        if (s.HasAppendOnlyColumns)
         {
             return new UpdateOutcome(
                 null,
                 MutationOpen.ColumnType,
-                $"NotModelled.Edit.ComplexRowDelete: deleting rows from table '{s.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
+                $"NotModelled.Edit.ComplexRowDelete: deleting rows from table '{s.TableName}' with AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
+        }
+        bool hasComplexColumns = HasComplexColumns(s);
+        if (hasComplexColumns)
+        {
+            // R-COMPLEX-1, R-SQL-2 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1 call 79):
+            // unfiltered autocommit SQL DELETE FROM T on an ACCDB table whose complex columns are all ShortText MVF
+            // (ComplexTypeObjectID 37) without relationships runs ACE's page-release fast-path (CompileRelease) on the
+            // parent table and leaves f_*_Tags rows untouched. Relationships, transactions, non-statement calls,
+            // Attachment (39), AppendOnly VersionHistory, and unprobed MVF scalar types stay refused by name.
+            if (!_workspace.InStatement || _workspace.Depth > 0)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: unfiltered DeleteEveryRow on complex table '{s.TableName}' outside an autocommit SQL statement (inStatement={_workspace.InStatement}, depth={_workspace.Depth}) is not recorded (BUG-CRB-038)");
+            }
+            if (_table.HasRelationships || _table.Relationships is not null)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: unfiltered DeleteEveryRow on complex table '{s.TableName}' participating in a relationship is not recorded (BUG-CRB-038)");
+            }
+            if (TryValidateComplexDeleteEveryRow(s) is { } complexRefusal)
+            {
+                return complexRefusal;
+            }
         }
         if (_workspace.HasAcceptedChanges(s))
         {
@@ -2800,7 +2827,7 @@ public sealed class EditFrame : IDisposable
         {
             return new UpdateOutcome(null, MutationOpen.Publication, "no physical compiler for this table");
         }
-        CompiledChange physical = writer.CompileRelease(s, out rows, _workspace.OverlayOf(writer.File));
+        CompiledChange physical = writer.CompileRelease(s, out rows, _workspace.OverlayOf(writer.File), allowComplexParentRelease: hasComplexColumns);
         if (physical.Change is not { } compiled)
         {
             rows = 0;
@@ -3934,6 +3961,116 @@ public sealed class EditFrame : IDisposable
     /// cascaded child row atomically (and rolls back or commits together inside an explicit BeginTrans:
     /// <c>r-def-cat-txn/txn-cascade-delete-rollback-and-commit</c>).
     /// </summary>
+    /// <summary>
+    /// Validates that unfiltered SQL <c>DELETE FROM T</c> (<see cref="DeleteEveryRow"/>) targets only an ACCDB table
+    /// whose complex columns all resolve in <c>MSysComplexColumns</c> (page 18) to <c>ComplexTypeObjectID == 37</c>
+    /// (<c>MSysComplexType_ShortText</c>, <c>dbComplexText</c> 109), matching ACE 16's recorded unfiltered fast-path
+    /// in <c>evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb</c> (<c>d1d4396056.a1</c> call 79).
+    /// Attachment (39), AppendOnly VersionHistory, and unprobed MVF scalar types remain refused by name.
+    /// </summary>
+    private UpdateOutcome? TryValidateComplexDeleteEveryRow(MutationSemantics s)
+    {
+        if (_table.Footprints is not { } fp
+            || _table.Writer is not { } writer
+            || !writer.IsVerifiedAccdb(_workspace.OverlayOf(writer.File)))
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: unfiltered DeleteEveryRow on complex table '{s.TableName}' requires an ACCDB file with a physical compiler (BUG-CRB-038)");
+        }
+
+        PrivateOverlay? overlay = _workspace.OverlayOf(fp.File);
+        var source = new PageSource(fp.File, overlay);
+        FormatDescriptor d = fp.Format;
+        ulong extent = PageAllocator.ExtentOf(fp.File, fp.PageCount, overlay);
+
+        ReadOnlyMemory<byte>? ReadPage(uint page)
+        {
+            using PagePin? pin = source.Pin(page).Pin;
+            return pin is null ? null : pin.Bytes.ToArray();
+        }
+
+        TableDefSegmentView? ccView = TableDefSegmentView.Open(18u, ReadPage, d, 64, out string? ccViewFail);
+        TableDefinition? ccDef = ccView is null ? null : TableDefDecoder.Decode(ccView, 18u, d, out ccViewFail);
+        if (ccDef is null)
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: MSysComplexColumns (page 18) could not be read for '{s.TableName}': {ccViewFail} (BUG-CRB-038)");
+        }
+        ColumnDescriptor? conceptualCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "ConceptualTableID", StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? colNameCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "ColumnName", StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? flatIdCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "FlatTableID", StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? typeObjCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "ComplexTypeObjectID", StringComparison.OrdinalIgnoreCase));
+        if (conceptualCol is null || colNameCol is null || flatIdCol is null || typeObjCol is null)
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: MSysComplexColumns (page 18) is missing required column metadata for '{s.TableName}' (BUG-CRB-038)");
+        }
+
+        var validatedColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (TableCursor? ccCursor = TableCursor.Open(source, d, ccDef, extent, 0, out TraversalFailure? ccOpenFail))
+        {
+            if (ccCursor is null)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: MSysComplexColumns scan failed for '{s.TableName}': {ccOpenFail?.Predicate} (BUG-CRB-038)");
+            }
+            for (MoveOutcome move = ccCursor.MoveFirst(); move == MoveOutcome.Moved; move = ccCursor.MoveNext())
+            {
+                FieldResult concRead = ccCursor.Read(conceptualCol);
+                if (!concRead.Succeeded || concRead.Value.Kind != NativeKind.Long || (int)concRead.Value.Integer != (int)s.Table.FirstPage)
+                {
+                    continue;
+                }
+                FieldResult typeRead = ccCursor.Read(typeObjCol);
+                int typeObjId = typeRead.Succeeded && typeRead.Value.Kind == NativeKind.Long ? (int)typeRead.Value.Integer : 0;
+                if (typeObjId != 37)
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: unfiltered DeleteEveryRow on table '{s.TableName}' with complex backing type {typeObjId} is not recorded (only ShortText MVF type 37 is recorded in evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb; BUG-CRB-038)");
+                }
+                FieldResult nameRead = ccCursor.Read(colNameCol);
+                FieldResult flatRead = ccCursor.Read(flatIdCol);
+                if (!nameRead.Succeeded || nameRead.Value.Kind != NativeKind.Text || string.IsNullOrEmpty(nameRead.Value.Text)
+                    || !flatRead.Succeeded || flatRead.Value.Kind != NativeKind.Long || flatRead.Value.Integer <= 0)
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: malformed MSysComplexColumns entry for '{s.TableName}' (BUG-CRB-038)");
+                }
+                if (!validatedColumns.Add(nameRead.Value.Text))
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: duplicate MSysComplexColumns entry for '{s.TableName}.{nameRead.Value.Text}' (BUG-CRB-038)");
+                }
+            }
+        }
+
+        foreach (ColumnDescriptor col in s.Table.Columns)
+        {
+            if (col.TypeCode == NativeTypes.Complex && !validatedColumns.Contains(col.Name))
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: complex column '{s.TableName}.{col.Name}' has no MSysComplexColumns backing table entry (BUG-CRB-038)");
+            }
+        }
+        return null;
+    }
+
     private UpdateOutcome? TryPlanComplexBackingDeletes(
         MutationSemantics s,
         out List<ComplexBackingDeleteTarget>? targets)
@@ -4297,12 +4434,20 @@ public sealed class EditFrame : IDisposable
             }
             if (targetCtx.Semantics.HasCheckConstraints)
             {
-                UnlockFootprint(footprint, held);
-                footprint = [];
-                return new UpdateOutcome(
-                    null,
-                    MutationOpen.Rule,
-                    $"CHECK constraint {DescribeCheckConstraints(targetCtx.Semantics)} on {targetCtx.Semantics.TableName}: cascading write onto a table with a CHECK constraint is not recorded");
+                // R-CAT-1, W-07/ddl-full-coverage (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb,
+                // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb calls 123 & 129):
+                // autocommit (Depth == 0) SQL UPDATE/DELETE cascade onto a child table with a CHECK constraint is admitted
+                // for Delete and for Modify when every CHECK constraint is bound and admits the cascaded row;
+                // transactions (Depth > 0) and cascade-triggered CHECK violations stay refused by name.
+                string? cascadeCheckRefusal = _workspace.Depth > 0
+                    ? $"CHECK constraint {DescribeCheckConstraints(targetCtx.Semantics)} on {targetCtx.Semantics.TableName}: cascading write onto a table with a CHECK constraint inside a transaction (depth {_workspace.Depth}) is not recorded"
+                    : ValidateCascadeCheckConstraints(cascades[i], targetCtx.Semantics);
+                if (cascadeCheckRefusal is not null)
+                {
+                    UnlockFootprint(footprint, held);
+                    footprint = [];
+                    return new UpdateOutcome(null, MutationOpen.Rule, cascadeCheckRefusal);
+                }
             }
             if (cascades[i].Kind == RowChangeKind.Modify && HasCalculatedColumns(targetCtx.Semantics))
             {
@@ -4511,6 +4656,69 @@ public sealed class EditFrame : IDisposable
     /// The candidate row a rule reads (II-10 §21: "Cross-field rules see the qualified proposed-row version"): the buffer's
     /// cells, with at most one provisional candidate in place during a ValidateOnSet check. It never moves.
     /// </summary>
+    private static string? ValidateCascadeCheckConstraints(CascadeStep step, MutationSemantics sem)
+    {
+        if (sem.CheckConstraintsNotAdmitted is { } blobReason)
+        {
+            return blobReason;
+        }
+        if (step.Kind == RowChangeKind.Delete)
+        {
+            return null;
+        }
+        if (step.Kind != RowChangeKind.Modify || step.NewValues is null)
+        {
+            return $"CHECK constraint {DescribeCheckConstraints(sem)} on {sem.TableName}: cascading {step.Kind} onto a table with a CHECK constraint is not recorded";
+        }
+        using var targetRow = new CascadeTargetRow(sem.Table, step.NewValues);
+        foreach (BoundCheckConstraint c in sem.CheckConstraints)
+        {
+            if (c.Rule is null || c.Column is null)
+            {
+                return $"CHECK constraint '{c.Name}' on {sem.TableName} ({c.Expression}): {c.NotAdmitted}";
+            }
+            RuleResult res = c.Rule.Evaluate(targetRow);
+            if (res.Verdict != RuleVerdict.Admit)
+            {
+                return $"CHECK constraint '{c.Name}' on {sem.TableName}: cascading UPDATE that violates or fails a CHECK constraint ({res.Verdict}) is not recorded";
+            }
+        }
+        return null;
+    }
+
+    private sealed class CascadeTargetRow(TableDefinition table, NativeValue[] values) : IRecordCursor
+    {
+        public TableDefinition Table => table;
+        public bool Bof => false;
+        public bool Eof => false;
+        public bool NoMatch => false;
+        public long RecordCount => 1;
+        public MoveOutcome MoveFirst() => MoveOutcome.NotSupported;
+        public MoveOutcome MoveLast() => MoveOutcome.NotSupported;
+        public MoveOutcome MoveNext() => MoveOutcome.NotSupported;
+        public MoveOutcome MovePrevious() => MoveOutcome.NotSupported;
+        public MoveOutcome Move(long rows) => MoveOutcome.NotSupported;
+        public byte[]? GetBookmark(out CursorFailure? failure)
+        {
+            failure = CursorFailure.NotObserved;
+            return null;
+        }
+        public CursorFailure? SetBookmark(ReadOnlySpan<byte> bookmark) => CursorFailure.NotObserved;
+        public FieldResult Read(ColumnDescriptor column) => new(values[column.Ordinal], null);
+        public TextFieldRead ReadText(ColumnDescriptor column)
+        {
+            NativeValue v = values[column.Ordinal];
+            if (v.Kind != NativeKind.Text || v.Text is not { } text)
+            {
+                return new TextFieldRead(new FieldResult(v, null));
+            }
+            return new TextFieldRead(MemoryMarshal.AsBytes(text.AsSpan()), new TextShape(text.Length, false, null));
+        }
+        public void Dispose()
+        {
+        }
+    }
+
     private sealed class CandidateRow(EditFrame frame) : IRecordCursor
     {
         private int _provisional = -1;

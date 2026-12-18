@@ -1779,10 +1779,40 @@ public sealed unsafe class AdoExecuteAndRecordsetTests
         Assert.Null(mapped3001.Value.ErrorEntry.SqlState);
         Assert.Null(mapped3001.Value.ErrorEntry.NativeError);
 
-        // Non-CREATE TABLE 3001 and non-Connection.Execute 3001 stay refused by name.
-        Assert.Null(CalcDb.Com.Ado.AdoSqlErrors.TryMap(f3001, isSavedQuery: false, out Failure? unmAlter, sql: "ALTER TABLE T ADD COLUMN B BIGINT", isConnectionExecuteAction: true));
-        Assert.Equal(FailureKind.NotModelled, unmAlter?.Kind);
-        Assert.Contains("NotModelled.AdoProviderError", unmAlter!.Description);
+        // r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb #50, #55:
+        // ad-hoc Connection.Execute ALTER TABLE ADD COLUMN BIGINT/DATETIME2 failing 3001 at Execute on Jet 4 MDB
+        // maps to 0x80004005, 5003001, IID_ICommand; SQLState/NativeError stay null.
+        foreach (string alterSql in new[] { "ALTER TABLE T ADD COLUMN B BIGINT", "ALTER TABLE T ADD COLUMN D DATETIME2" })
+        {
+            CalcDb.Com.Ado.MappedProviderError? mappedAlter = CalcDb.Com.Ado.AdoSqlErrors.TryMap(
+                f3001,
+                isSavedQuery: false,
+                out Failure? unmAlterOk,
+                sql: alterSql,
+                isConnectionExecuteAction: true);
+            Assert.NotNull(mappedAlter);
+            Assert.Null(unmAlterOk);
+            Assert.Equal(unchecked((int)0x80004005), mappedAlter!.Value.ComFailure.Scode);
+            Assert.Equal(5003001, mappedAlter.Value.ComFailure.HelpContext);
+            Assert.Equal(IidCommand, mappedAlter.Value.ComFailure.ErrorInfoIid);
+            Assert.Null(mappedAlter.Value.ErrorEntry.SqlState);
+            Assert.Null(mappedAlter.Value.ErrorEntry.NativeError);
+        }
+
+        // Unrecorded 3001 ALTER shapes (bind-phase, multi-column, non-BIGINT/DATETIME2) and non-Connection.Execute 3001 stay refused by name.
+        var f3001Bind = new CalcDb.Sql.SqlFailure(CalcDb.Sql.SqlPhase.Bind, 3001, "Invalid argument.");
+        Assert.Null(CalcDb.Com.Ado.AdoSqlErrors.TryMap(f3001Bind, isSavedQuery: false, out Failure? unmAlterBind, sql: "ALTER TABLE T ADD COLUMN B BIGINT", isConnectionExecuteAction: true));
+        Assert.Equal(FailureKind.NotModelled, unmAlterBind?.Kind);
+        Assert.Contains("NotModelled.AdoProviderError", unmAlterBind!.Description);
+        Assert.Null(CalcDb.Com.Ado.AdoSqlErrors.TryMap(f3001, isSavedQuery: false, out Failure? unmAlterMulti, sql: "ALTER TABLE T ADD COLUMN A COUNTER(1, 0), B BIGINT", isConnectionExecuteAction: true));
+        Assert.Equal(FailureKind.NotModelled, unmAlterMulti?.Kind);
+        Assert.Contains("NotModelled.AdoProviderError", unmAlterMulti!.Description);
+        Assert.Null(CalcDb.Com.Ado.AdoSqlErrors.TryMap(f3001, isSavedQuery: false, out Failure? unmAlterCol, sql: "ALTER TABLE T ALTER COLUMN B BIGINT", isConnectionExecuteAction: true));
+        Assert.Equal(FailureKind.NotModelled, unmAlterCol?.Kind);
+        Assert.Contains("NotModelled.AdoProviderError", unmAlterCol!.Description);
+        Assert.Null(CalcDb.Com.Ado.AdoSqlErrors.TryMap(f3001, isSavedQuery: false, out Failure? unmAlterCmd, sql: "ALTER TABLE T ADD COLUMN B BIGINT", isConnectionExecuteAction: false));
+        Assert.Equal(FailureKind.NotModelled, unmAlterCmd?.Kind);
+        Assert.Contains("NotModelled.AdoProviderError", unmAlterCmd!.Description);
         Assert.Null(CalcDb.Com.Ado.AdoSqlErrors.TryMap(f3001, isSavedQuery: false, out Failure? unmCmd, sql: "CREATE TABLE T (ID INTEGER, B BIGINT)", isConnectionExecuteAction: false));
         Assert.Equal(FailureKind.NotModelled, unmCmd?.Kind);
         Assert.Contains("NotModelled.AdoProviderError", unmCmd!.Description);

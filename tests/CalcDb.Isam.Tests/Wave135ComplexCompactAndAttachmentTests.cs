@@ -80,9 +80,8 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
     public void CompactDatabase_renumbers_f_table_columns_and_matches_d1d4396056_structurally()
     {
         // evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb (d1d4396056.a1):
-        // All 6 tables (3 emptied parent tables + 3 f_*_Tags flat tables) must match ACE 16's compacted output,
-        // with zero schema findings (note: ACE 16 itself leaves 3 orphan f_* rows after unfiltered DELETE FROM TAllDel,
-        // which NativeImageComparison flags symmetrically on both sides).
+        // All 6 tables (3 emptied parent tables + 3 f_*_Tags flat tables, including the 3 orphan f_* rows ACE 16
+        // leaves after unfiltered DELETE FROM TAllDel) must match ACE 16's compacted output with 0 findings.
         (byte[] srcBytes, byte[] aceDstBytes) = LoadTwoImageReads(
             @"evidence\r-q80-ready-gate\compact-complex-all-deleted-rows-accdb\r-q80-ready-gate.compact-complex-all-deleted-rows-accdb.d1d4396056.a1.json");
 
@@ -95,11 +94,8 @@ public sealed class Wave135ComplexCompactAndAttachmentTests
         Assert.NotNull(result.Image);
 
         NativeImageVerdict verdict = NativeImageComparison.Compare(aceDstBytes, result.Image!, D);
-        // Zero CatalogAndSchema, BTree, or Allocation findings; only symmetric ComplexOrphanFlatRow from ACE's own unfiltered DELETE.
-        Assert.DoesNotContain(verdict.Findings, static f => f.View != StructuralView.LogicalRows);
-        Assert.DoesNotContain(verdict.Findings, static f => f.Code != "ComplexOrphanFlatRow");
-        Assert.Equal(3, verdict.Findings.Count(static f => f.Code == "ComplexOrphanFlatRow" && f.Path.StartsWith("oracle.", StringComparison.Ordinal)));
-        Assert.Equal(3, verdict.Findings.Count(static f => f.Code == "ComplexOrphanFlatRow" && !f.Path.StartsWith("oracle.", StringComparison.Ordinal)));
+        Assert.Equal(ComparisonStatus.Matched, verdict.Status);
+        Assert.Empty(verdict.Findings);
 
         InspectedTable[] flatTables = [.. verdict.CandidateReport!.UserTables.Where(static t => t.Entry.Name.StartsWith("f_", StringComparison.Ordinal))];
         Assert.Equal(3, flatTables.Length);

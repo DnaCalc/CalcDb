@@ -1761,10 +1761,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// session's Close (<see cref="PhysicalChange.ReleasedAtClose"/>). <paramref name="rows"/> is the number of rows removed.
     /// Single-page, single-leaf-root, non-LVAL tables take the exact byte-identical <c>retire-delete-au1</c> path.
     /// </summary>
-    public CompiledChange CompileRelease(MutationSemantics semantics, out int rows, PrivateOverlay? seen = null)
+    public CompiledChange CompileRelease(MutationSemantics semantics, out int rows, PrivateOverlay? seen = null, bool allowComplexParentRelease = false)
     {
         rows = 0;
-        if (HasComplexOrAppendOnlyBacking(semantics, _table))
+        if (semantics.HasAppendOnlyColumns || (!allowComplexParentRelease && HasComplexOrAppendOnlyBacking(semantics, _table)))
         {
             return NotWritten($"NotModelled.Edit.ComplexRowDelete: releasing pages of table '{semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
         }

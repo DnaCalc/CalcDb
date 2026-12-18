@@ -665,14 +665,20 @@ internal static class AdoSqlErrors
             // r-oledb-odbc/error-record-channels #122-132, r-q2-expr-sql/act-ado-failure-lane #65,
             // r-q30-sql-check/ord-req-before-check #28-39 (Required field violation on Connection.Execute only)
             3314 when !isSavedQuery && isConnectionExecuteAction => Make(AdoObject.HResultFail, failure.Message, 5003000, "3314", -541331061, AdoObject.IidCommand),
-            // r-q44-ddl-alter-types/ext-bigint-mdb-ado #14, ext-datetime2-mdb-ado #14:
-            // ad-hoc Connection.Execute CREATE TABLE with an unsupported Jet 4 MDB column type (BIGINT/DATETIME2)
-            // fails 0x80004005 (E_FAIL), helpContext 5003001, IID_ICommand; SQLState/NativeError were not observed.
-            // Other routes and non-CREATE TABLE 3001 shapes have no ADO record and refuse by name.
-            3001 when !isSavedQuery && isConnectionExecuteAction && sql is not null && IsCreateTableSql(sql) =>
+            // r-q44-ddl-alter-types/ext-bigint-mdb-ado #14, ext-datetime2-mdb-ado #14,
+            // r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb #50, #55:
+            // ad-hoc Connection.Execute CREATE TABLE or single-column plain ALTER TABLE ADD COLUMN with an unsupported
+            // Jet 4 MDB column type (BIGINT/DATETIME2) failing 3001 at Execute fails 0x80004005 (E_FAIL),
+            // helpContext 5003001, IID_ICommand; SQLState/NativeError were not observed.
+            // Other routes, phases, formats, and 3001 shapes have no ADO record and refuse by name.
+            3001 when !isSavedQuery && isConnectionExecuteAction && sql is not null
+                && (IsCreateTableSql(sql)
+                    || (failure.Phase == SqlPhase.Execute
+                        && (session is null || session.Profile.Format == CalcDb.Format.FileFormat.Jet4)
+                        && IsAlterAddUnsupportedMdbTypeSql(sql))) =>
                 Make(AdoObject.HResultFail, failure.Message, 5003001, null, null, AdoObject.IidCommand),
             3001 => FailUnmodelledDetail(
-                "ADO OLE DB error detail for ACE error 3001 on this route or statement is not recorded (only ad-hoc Connection.Execute CREATE TABLE is recorded in r-q44-ddl-alter-types/ext-bigint-mdb-ado and ext-datetime2-mdb-ado)",
+                "ADO OLE DB error detail for ACE error 3001 on this route or statement is not recorded (only ad-hoc Connection.Execute CREATE TABLE and ALTER TABLE ADD COLUMN BIGINT/DATETIME2 are recorded in r-q44-ddl-alter-types/ext-bigint-mdb-ado, ext-datetime2-mdb-ado, and r-q57-ready-gate/ddl-alter-add-dec28-sql-mdb)",
                 out unmodelled),
             // r-q-wire/dec-ddl-precision-limits #23, #28, #48: ad-hoc Connection.Execute CREATE TABLE with
             // out-of-range DECIMAL precision (0, 29, 38) fails 0x80004005 (E_FAIL), helpContext 5003700,
@@ -842,6 +848,17 @@ internal static class AdoSqlErrors
         new(
             AdoObject.AceFailure(scode, description, helpContext, iid),
             new AdoErrorEntry(scode, AdoObject.AceEngineSource, description, "", helpContext, sqlState, nativeError));
+
+    private static bool IsAlterAddUnsupportedMdbTypeSql(string sql) =>
+        DdlParser.Parse(sql, out _, allowAdoCheck: true) is AlterTableStatement { Action: AddColumnsAlterAction { Columns.Count: 1 } add }
+        && add.Columns[0] is
+        {
+            DataType.Kind: DdlTypeKind.BigInt or DdlTypeKind.DateTime2,
+            Nullability: DdlNullability.Unspecified,
+            DefaultExpression: null,
+            WithCompression: false,
+            Constraints.Count: 0,
+        };
 
     private static bool IsCreateTableSql(string sql)
     {

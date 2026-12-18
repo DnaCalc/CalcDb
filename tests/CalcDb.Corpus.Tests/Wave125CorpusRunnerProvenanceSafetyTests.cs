@@ -504,6 +504,43 @@ public sealed class Wave125CorpusRunnerProvenanceSafetyTests : IDisposable
         byte[] cxTypes = LoadArtifactBySha("8c339477e43749d38aab9cac9837171ce904fc5fbeb485e98944154edfa13053");
         NativeImageVerdict cxTypesSelf = NativeImageComparison.Compare(cxTypes, cxTypes, D);
         Assert.Equal(ComparisonStatus.Matched, cxTypesSelf.Status);
+
+        // 5. Wave 145 Track 2 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1):
+        //    ACE 16's unfiltered DELETE FROM TAllDel leaves 3 orphan rows in f_*_TAllDel_Tags before and after
+        //    CompactDatabase. Symmetric matching orphans produce 0 findings, while oracle-only or mismatched orphans
+        //    (different ComplexID or payload) still fail ComplexOrphanFlatRow.
+        string q80Path = Path.Combine(
+            FindRepoRoot(),
+            "evidence",
+            "r-q80-ready-gate",
+            "compact-complex-all-deleted-rows-accdb",
+            "r-q80-ready-gate.compact-complex-all-deleted-rows-accdb.d1d4396056.a1.json");
+        EvidenceRecord q80Rec = EvidenceJson.Read<EvidenceRecord>(q80Path);
+        HandleEvent[] q80Reads = [.. q80Rec.Capture!.Events.OfType<HandleEvent>().Where(static e => e.Op == "read" && e.Bytes is { Length: > 0 })];
+        Assert.Equal(2, q80Reads.Length);
+        byte[] aceBeforeCompact = Convert.FromHexString(q80Reads[0].Bytes!);
+        byte[] aceAfterCompact = Convert.FromHexString(q80Reads[1].Bytes!);
+
+        NativeImageVerdict selfBefore = NativeImageComparison.Compare(aceBeforeCompact, aceBeforeCompact, D);
+        Assert.True(selfBefore.Status == ComparisonStatus.Matched && selfBefore.Findings.Count == 0,
+            string.Join("; ", selfBefore.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        NativeImageVerdict selfAfter = NativeImageComparison.Compare(aceAfterCompact, aceAfterCompact, D);
+        Assert.True(selfAfter.Status == ComparisonStatus.Matched && selfAfter.Findings.Count == 0,
+            string.Join("; ", selfAfter.Findings.Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+
+        // Oracle-only orphan (oracle has orphan 999, candidate does not) MUST still fail ComplexOrphanFlatRow!
+        NativeImageVerdict oracleOnlyOrphan = NativeImageComparison.Compare(withOrphan, baseline, D);
+        Assert.Equal(ComparisonStatus.Mismatched, oracleOnlyOrphan.Status);
+        Assert.Contains(oracleOnlyOrphan.Findings, f => f.View == StructuralView.LogicalRows && f.Code == "ComplexOrphanFlatRow");
+
+        // Mismatched orphan payload (both have orphan ComplexID=999, different payload) MUST fail ComplexOrphanFlatRow!
+        byte[] withDifferentOrphan = BuildComplexDataCopy(
+            parentRows: [(1, 2), (2, 1)],
+            flatRows: [(2, 101, "alpha"), (2, 102, "beta"), (1, 103, "gamma"), (999, 104, "other-orphan")],
+            Guid.Parse("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
+        NativeImageVerdict mismatchedOrphan = NativeImageComparison.Compare(withOrphan, withDifferentOrphan, D);
+        Assert.Equal(ComparisonStatus.Mismatched, mismatchedOrphan.Status);
+        Assert.Contains(mismatchedOrphan.Findings, f => f.View == StructuralView.LogicalRows && f.Code == "ComplexOrphanFlatRow");
     }
 
     private static void InsertRow(MemorySession s, string tableName, Dictionary<string, NativeValue> byName)

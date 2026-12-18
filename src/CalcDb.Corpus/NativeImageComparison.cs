@@ -1811,10 +1811,9 @@ public static partial class NativeImageComparison
                 && candidateComplex.BindingsByFlatId.TryGetValue(ct.Entry.Id, out ComplexTableBinding? cFlat)
                 && oFlat.FlatPayloadColIndices.SequenceEqual(cFlat.FlatPayloadColIndices))
             {
-                // Verify referential integrity / orphan-free flat rows on both sides, then compare payload columns only
+                // Verify referential integrity / symmetric orphan flat rows on both sides, then compare payload columns only
                 // so internal ComplexID and flat-table surrogate PK numbering differences never cause false mismatches.
-                CheckComplexFlatOrphans(oFlat, isOracle: true, addFinding);
-                CheckComplexFlatOrphans(cFlat, isOracle: false, addFinding);
+                CheckComplexFlatOrphans(oFlat, cFlat, digest, addFinding);
                 left = BuildSortedFlatPayloadRowKeys(ot.Rows, oFlat.FlatPayloadColIndices, oFlat.AttachmentFileDataColIndex, digest);
                 right = BuildSortedFlatPayloadRowKeys(ct.Rows, cFlat.FlatPayloadColIndices, cFlat.AttachmentFileDataColIndex, digest);
             }
@@ -1885,7 +1884,75 @@ public static partial class NativeImageComparison
         return list;
     }
 
-    private static void CheckComplexFlatOrphans(ComplexTableBinding binding, bool isOracle, Action<StructuralFinding> addFinding)
+    private static void CheckComplexFlatOrphans(
+        ComplexTableBinding oracleBinding,
+        ComplexTableBinding candidateBinding,
+        RowDigest digest,
+        Action<StructuralFinding> addFinding)
+    {
+        List<OrphanFlatRow> oracleOrphans = CollectComplexFlatOrphans(oracleBinding, digest);
+        List<OrphanFlatRow> candidateOrphans = CollectComplexFlatOrphans(candidateBinding, digest);
+        if (oracleOrphans.Count == 0 && candidateOrphans.Count == 0)
+        {
+            return;
+        }
+
+        // R-COMPLEX-1 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1):
+        // ACE 16's unfiltered DELETE FROM T fast-path legitimately leaves orphan rows in f_*_Tags (preserved across
+        // CompactDatabase). Match orphan flat rows symmetrically by exact (ComplexID, canonical payload): only
+        // candidate-only orphans or oracle-only/mismatched orphans fail ComplexOrphanFlatRow.
+        oracleOrphans.Sort(CompareOrphanFlatRows);
+        candidateOrphans.Sort(CompareOrphanFlatRows);
+
+        int oi = 0;
+        int ci = 0;
+        while (oi < oracleOrphans.Count || ci < candidateOrphans.Count)
+        {
+            int cmp = oi >= oracleOrphans.Count
+                ? 1
+                : ci >= candidateOrphans.Count
+                    ? -1
+                    : CompareOrphanFlatRows(oracleOrphans[oi], candidateOrphans[ci]);
+            if (cmp == 0)
+            {
+                oi++;
+                ci++;
+                continue;
+            }
+            if (cmp < 0)
+            {
+                OrphanFlatRow o = oracleOrphans[oi++];
+                addFinding(new StructuralFinding(
+                    StructuralView.LogicalRows,
+                    "ComplexOrphanFlatRow",
+                    $"oracle.table[{oracleBinding.FlatTable.Entry.Name}].rows",
+                    $"Oracle complex flat table '{oracleBinding.FlatTable.Entry.Name}' has orphan row at {o.Row.Root} with ComplexID={o.IdVal} not matched by candidate '{candidateBinding.FlatTable.Entry.Name}'.",
+                    Expected: $"orphan ComplexID={o.IdVal} at {o.Row.Root}",
+                    Actual: "missing matching orphan flat row in candidate"));
+            }
+            else
+            {
+                OrphanFlatRow c = candidateOrphans[ci++];
+                addFinding(new StructuralFinding(
+                    StructuralView.LogicalRows,
+                    "ComplexOrphanFlatRow",
+                    $"table[{candidateBinding.FlatTable.Entry.Name}].rows",
+                    $"Complex flat table '{candidateBinding.FlatTable.Entry.Name}' has orphan row at {c.Row.Root} with ComplexID={c.IdVal} not referenced by '{candidateBinding.ParentTable.Entry.Name}.{candidateBinding.ColumnName}'.",
+                    Expected: "referenced ComplexID",
+                    Actual: $"orphan ComplexID={c.IdVal} at {c.Row.Root}"));
+            }
+        }
+    }
+
+    private readonly record struct OrphanFlatRow(
+        bool HasLongId,
+        long ComplexId,
+        NativeValue IdVal,
+        ulong Digest,
+        byte[] PayloadBytes,
+        InspectedRow Row);
+
+    private static List<OrphanFlatRow> CollectComplexFlatOrphans(ComplexTableBinding binding, RowDigest digest)
     {
         var referencedIds = new HashSet<long>();
         foreach (InspectedRow parentRow in binding.ParentTable.Rows)
@@ -1896,21 +1963,50 @@ public static partial class NativeImageComparison
                 referencedIds.Add(v.Integer);
             }
         }
-        string prefix = isOracle ? "oracle." : "";
+        var orphans = new List<OrphanFlatRow>();
         foreach (InspectedRow flatRow in binding.FlatTable.Rows)
         {
             NativeValue idVal = flatRow.Values[binding.FlatIdColIndex];
             if (idVal.Kind != NativeKind.Long || !referencedIds.Contains(idVal.Integer))
             {
-                addFinding(new StructuralFinding(
-                    StructuralView.LogicalRows,
-                    "ComplexOrphanFlatRow",
-                    $"{prefix}table[{binding.FlatTable.Entry.Name}].rows",
-                    $"Complex flat table '{binding.FlatTable.Entry.Name}' has orphan row at {flatRow.Root} with ComplexID={idVal} not referenced by '{binding.ParentTable.Entry.Name}.{binding.ColumnName}'.",
-                    Expected: isOracle ? "(orphan in oracle)" : "referenced ComplexID",
-                    Actual: isOracle ? $"ComplexID={idVal}" : $"orphan ComplexID={idVal} at {flatRow.Root}"));
+                byte[] payload = EncodeProjectedRow(flatRow.Values, binding.FlatPayloadColIndices, binding.AttachmentFileDataColIndex);
+                orphans.Add(new OrphanFlatRow(
+                    idVal.Kind == NativeKind.Long,
+                    idVal.Kind == NativeKind.Long ? idVal.Integer : 0L,
+                    idVal,
+                    digest(payload),
+                    payload,
+                    flatRow));
             }
         }
+        return orphans;
+    }
+
+    private static int CompareOrphanFlatRows(OrphanFlatRow x, OrphanFlatRow y)
+    {
+        int c = x.HasLongId.CompareTo(y.HasLongId);
+        if (c != 0)
+        {
+            return c;
+        }
+        if (x.HasLongId)
+        {
+            c = x.ComplexId.CompareTo(y.ComplexId);
+            if (c != 0)
+            {
+                return c;
+            }
+        }
+        else
+        {
+            c = EncodeCanonicalRow([x.IdVal]).AsSpan().SequenceCompareTo(EncodeCanonicalRow([y.IdVal]));
+            if (c != 0)
+            {
+                return c;
+            }
+        }
+        c = x.Digest.CompareTo(y.Digest);
+        return c != 0 ? c : x.PayloadBytes.AsSpan().SequenceCompareTo(y.PayloadBytes);
     }
 
     private static byte[] EncodeProjectedRow(NativeValue[] values, int[] indices, int attachmentFileDataColIndex = -1)

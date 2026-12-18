@@ -1657,12 +1657,26 @@ public sealed partial class SchemaWriter
             bool allowSingleSqlPkLvProp = request.Route == SchemaRoute.Sql
                 && request.ForeignKey is null
                 && (request.AllIndexes.Count == 0 || (request.AllIndexes.Count == 1 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1));
+            // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, ddl-multi-constraint-table-mdb (after-parent):
+            // shared ADO CREATE TABLE with 1-col PK + 1-col UNIQUE and NOT NULL columns (no DEFAULT/FK/CHECK/LVAL/BIGINT/DATETIME2)
+            // allocates PK leaf, writes MSysObjects.LvProp (spilling LvProp LVAL when > 64B), then attaches UNIQUE leaf.
+            // Refuse unrecorded ADO PK + UNIQUE + NOT NULL neighbours here (before CheckLvPropSteps) so inline LvProp cannot bypass them.
+            bool allowAdoPkUniqueNotNullLvProp = IsRecordedAdoPkUniqueNotNullShape(request, exclusiveSession);
+            if (request.Route == SchemaRoute.Ado
+                && !useMultiSteps
+                && request.ForeignKey is null
+                && request.AllIndexes.Count == 2
+                && requiredFields.Count > 0
+                && !allowAdoPkUniqueNotNullLvProp)
+            {
+                return new SchemaRefusal(null, "ADO CREATE TABLE combining PRIMARY KEY, UNIQUE, and NOT NULL outside a shared 1-col PK + 1-col UNIQUE scalar table is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb)");
+            }
             List<DaoPropertyStep> sqlSteps = request.IsAdox
                 ? BuildAdoxPropertySteps(request.Fields)
                 : useMultiSteps
                     ? BuildSqlAdoPropertySteps(request.Fields, checkConstraint: request.CheckConstraint)
                     : BuildSinglePropertySteps(requiredFields, SqlFieldRequired);
-            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps || allowSingleSqlPkLvProp, sessionReserved: sessionReserved) is { } sqlLvRefusal)
+            if (CheckLvPropSteps(request, sqlSteps, allowMultiLvalWrite: useMultiSteps || sqlSteps.Count > 1, allowWithIndexesAndSharedLval: useMultiSteps || allowSingleSqlPkLvProp || allowAdoPkUniqueNotNullLvProp, sessionReserved: sessionReserved) is { } sqlLvRefusal)
             {
                 return sqlLvRefusal;
             }
@@ -1694,6 +1708,19 @@ public sealed partial class SchemaWriter
         }
         return null;
     }
+
+    private static bool IsRecordedAdoPkUniqueNotNullShape(CreateTableRequest request, bool exclusiveSession) =>
+        request.Route == SchemaRoute.Ado
+        && !exclusiveSession
+        && !request.IsAdox
+        && request.ForeignKey is null
+        && request.CheckConstraint is null
+        && !request.Fields.Any(static f => f.DefaultValue is not null)
+        && request.Fields.Any(static f => f.Required)
+        && request.AllIndexes.Count == 2
+        && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1
+        && !request.AllIndexes[1].PrimaryKey && request.AllIndexes[1].Unique && request.AllIndexes[1].Fields.Count == 1
+        && !request.Fields.Any(static f => f.Type is NewFieldType.Memo or NewFieldType.Ole or NewFieldType.BigInt or NewFieldType.DateTime2);
 
     private static byte CalculatedStorageTypeCode(NewFieldType type) => type switch
     {
@@ -2900,6 +2927,10 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append with draft indexes inside BeginTrans is not recorded (4nfc)"), default, _pageCount);
         }
+        if (IsRecordedAdoPkUniqueNotNullShape(request, exclusiveSession) && workspace.Depth > 0)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "ADO CREATE TABLE with PRIMARY KEY, UNIQUE, and NOT NULL inside BeginTrans is not recorded (evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb)"), default, _pageCount);
+        }
         if (request.Route == SchemaRoute.Dao && workspace.HasDeferredDeleteCounts(_cache))
         {
             return new SchemaOutcome(
@@ -3200,10 +3231,11 @@ public sealed partial class SchemaWriter
             && !hasDefault
             && request.CheckConstraint is null
             && (request.AllIndexes.Count == 0 || (request.AllIndexes.Count == 1 && request.AllIndexes[0].PrimaryKey && request.AllIndexes[0].Fields.Count == 1));
+        bool allowAdoPkUniqueNotNullSharedLval = workspace.Depth == 0 && IsRecordedAdoPkUniqueNotNullShape(request, exclusiveSession);
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
+            p => CompileCreateTable(p, compileRequest, preparedFk, dateCreateBits, dateUpdateBits, initialLvProp: null, firstDaoStep: request.Route == SchemaRoute.Dao && daoSteps.Count > 0 ? daoSteps[0] : null, out tdefPage, out _, out objectRow, out _, out extent, absorbedDeferred, sessionReserved, useSessionExtentReservation, deferCatalogCounts: deferCatalogCounts, allowNonContiguousReserved: !isAdox && workspace.AllowNonContiguousReserved(_cache) && (allowSharedRollbackExtent || (!request.IsMakeTable && !exclusiveSession && (workspace.Depth == 0 ? request.Route is SchemaRoute.Sql or SchemaRoute.Ado : request.Route == SchemaRoute.Dao))), allowSharedLvalPage: request.Route == SchemaRoute.Dao || exclusiveSession || isAdox || allowSqlSinglePkSharedLval || allowAdoPkUniqueNotNullSharedLval, deferAcesCounts: deferAcesCounts, reusableExtentSession: !isAdox && workspace.Depth == 0 && !exclusiveSession && workspace.HasReusableExtentSession(_cache), allowPastExtentGap: !exclusiveSession),
             allowPendingDeferredKind: absorbedDeferred?.Kind,
             baseExtentPages: _pageCount);
         if (!accepted.Accepted)
@@ -12612,7 +12644,12 @@ public sealed partial class SchemaWriter
         // ACE allocates PK leaf, then attaches FK (allocating MSysRelationships data page + FK leaf, logical 1), then
         // allocates and appends the trailing UNIQUE index (logical 2, map slot 4).
         bool fkBeforeTrailingUnique = preparedFk is not null && request.Route == SchemaRoute.Ado && request.AllIndexes.Count == 2;
-        int initialIndexCount = fkBeforeTrailingUnique ? 1 : request.AllIndexes.Count;
+        // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-accdb (43e345d671.a1 after-parent p42..46),
+        // evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-mdb (9aca92bcb7.a1 after-parent p19..23):
+        // ADO CREATE TABLE with PK + UNIQUE and NOT NULL (no FK/DEFAULT/CHECK) allocates PK leaf (p44/p21),
+        // writes MSysObjects.LvProp (allocating LVAL page p45/p22), then attaches the trailing UNIQUE leaf (p46/p23).
+        bool deferTrailingUniqueAfterLvProp = IsRecordedAdoPkUniqueNotNullShape(request, exclusiveSession: false);
+        int initialIndexCount = (fkBeforeTrailingUnique || deferTrailingUniqueAfterLvProp) ? 1 : request.AllIndexes.Count;
         List<uint> leaves = [];
         for (int i = 0; i < initialIndexCount; i++)
         {
@@ -12808,6 +12845,30 @@ public sealed partial class SchemaWriter
                 {
                     return work.NotWritten();
                 }
+            }
+        }
+        if (deferTrailingUniqueAfterLvProp)
+        {
+            NewIndex trailingIndex = request.AllIndexes[1];
+            byte trailingMapSlot = (byte)(2 + initialIndexCount + (spec.LvalColumnMaps.Count * 2));
+            if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved, allowFreeInsideExtent: allowInteriorReserved) is not { } trailingLeaf)
+            {
+                return work.NotWritten();
+            }
+            TableDefSpec specWithTrailing = WithIndex(spec, trailingIndex, new RowLocator(mapPage, trailingMapSlot), trailingLeaf);
+            int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+            int encodedLen = EncodedTableDefLength(specWithTrailing);
+            if (encodedLen > maxSinglePage)
+            {
+                work.Fail($"{request.Name}'s TableDef with UNIQUE '{trailingIndex.Name}' needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)");
+                return work.NotWritten();
+            }
+            byte[] updatedTdefBytes = EncodeTableDefPreservingTail(specWithTrailing, ReadOnlySpan<byte>.Empty);
+            if (!ApplyOwnedMapDeclaration(work, allocator, mapPage, trailingMapSlot, [trailingLeaf])
+                || !work.Apply(new PageEdit(trailingLeaf, new WholePage(EmptyLeaf(tdefPage)), PageRole.Index))
+                || !work.Apply(new PageEdit(tdefPage, new WholePage(updatedTdefBytes), PageRole.Catalog)))
+            {
+                return work.NotWritten();
             }
         }
         if (preparedFk is not null)

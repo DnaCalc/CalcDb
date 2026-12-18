@@ -805,6 +805,10 @@ public sealed class BoundAction : IDisposable
             UpdateTargetSlot = matchedSlot!.Index;
             TargetTable = matchedSlot.Table;
             TargetName = matchedSlot.TableName;
+            if (TargetTable.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.ComplexJoinedDelete", $"joined DELETE targeting complex table '{TargetName}' is not recorded");
+            }
             if (_syntax.Where is { } joinedWhere)
             {
                 var scope = new BoundSelect.SourceScope(
