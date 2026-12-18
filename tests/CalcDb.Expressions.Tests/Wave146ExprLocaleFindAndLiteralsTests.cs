@@ -1,0 +1,216 @@
+using CalcDb.Format;
+using CalcDb.Foundation;
+using CalcDb.Isam;
+using CalcDb.Values;
+using CalcDb.Values.Scalar;
+using CalcDb.Values.Windows;
+
+namespace CalcDb.Expressions.Tests;
+
+/// <summary>
+/// Wave 146 Track 2 expression parser, literal, operator, and <c>VarType</c>/<c>TypeName</c> tests
+/// (<c>R-EXPR-1</c>, <c>W-06/restricted-scalar</c>) grounded in sealed ACE 16 records:
+/// <list type="bullet">
+///   <item><c>evidence/r-def-expr-sql/expr-literals-date-forms</c> (<c>0073d8d417.a1</c>).</item>
+///   <item><c>evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix</c> (<c>98e6ab0910.a1</c>).</item>
+///   <item><c>evidence/r-def-expr-sql/expr-operator-spellings</c> (<c>85badf76f9.a1</c>).</item>
+/// </list>
+/// </summary>
+public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
+{
+    private static readonly ExpressionContext QueryContext = new(
+        1033,
+        TextCompareMode.Database,
+        DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+        ExpressionUse.Query,
+        OperatingSystem.IsWindows() ? WindowsTextCollation.For(1033) : null);
+
+    private sealed class EmptySchema : ExpressionSchema;
+
+    private sealed class EmptyRow : IExpressionRow
+    {
+        public IRecordCursor? Source(int source) => null;
+        public NativeVariant Slot(int slot) => default;
+    }
+
+    private sealed class SingleSlotSchema(string name, VarType declared) : ExpressionSchema
+    {
+        public override SlotBinding? Substitute(SyntaxNode node) =>
+            node.Kind == SyntaxKind.Name && name.Equals(node.Text, StringComparison.OrdinalIgnoreCase)
+                ? new SlotBinding(0, declared, StaticType.Value, OperandOrigin.Field)
+                : null;
+    }
+
+    private sealed class SingleSlotRow(NativeVariant value) : IExpressionRow
+    {
+        public IRecordCursor? Source(int source) => null;
+        public NativeVariant Slot(int slot) => slot == 0 ? value : default;
+    }
+
+    [Theory]
+    [InlineData("#2024-03-05 25:00# AS v", "#2024-03-05 25:00")]
+    [InlineData("#2024-02-30# AS v", "#2024-02-30")]
+    [InlineData("#2023-02-29# AS v", "#2023-02-29")]
+    [InlineData("#24:00# AS v", "#24:00")]
+    [InlineData("#March 5, 2024# AS v", "#March 5")]
+    [InlineData("#Tuesday# AS v", "#Tuesday")]
+    [InlineData("#9999-12-31 23:59:59.999# AS v", "#9999-12-31 23:59:59.999")]
+    [InlineData("#10000-01-01# AS v", "#10000-01-01")]
+    [InlineData("#2024-03-05T10:00# AS v", "#2024-03-05T10:00")]
+    [InlineData("#2024-03-05 10:00:00.5# AS v", "#2024-03-05 10:00:00.5")]
+    [InlineData("## AS v", "#")]
+    [InlineData("#abc# AS v", "#abc")]
+    [InlineData("#1# AS v", "#1")]
+    [InlineData("#2024# AS v", "#2024")]
+    public void Invalid_date_literals_set_exact_excerpt_before_closing_hash_or_comma(string sqlExpr, string expectedPrefix)
+    {
+        // evidence/r-def-expr-sql/expr-literals-date-forms calls 7, 14, 21, 63, 105, 119, 175, 182, 196, 203, 224, 231, 238, 245.
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(sqlExpr, 0, out _);
+        Assert.NotNull(syntax.Failure);
+        Assert.False(syntax.Failure!.IsNotModelled);
+        Assert.Equal(3077, syntax.Failure.Number);
+        Assert.Equal(ExpressionMessages.DateSyntax, syntax.Failure.Message);
+        Assert.True(syntax.Failure.ExactExcerpt);
+        Assert.Equal(expectedPrefix, sqlExpr[..syntax.Failure.Site]);
+    }
+
+    [Theory]
+    [InlineData("1# AS v", ExpressionMessages.DateSyntax, "1#", true, false)]
+    [InlineData("1.5# AS v", ExpressionMessages.DateSyntax, "1.5#", true, false)]
+    [InlineData("1@ AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1.5@ AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1& AS v", ExpressionMessages.MissingOperator, "1&", true, false)]
+    [InlineData("1.5& AS v", ExpressionMessages.MissingOperator, "1.5&", true, false)]
+    [InlineData("1% AS v", ExpressionMessages.SyntaxError, null, false, true)]
+    [InlineData("1.5% AS v", ExpressionMessages.SyntaxError, null, false, true)]
+    [InlineData("5 % 3 AS v", ExpressionMessages.SyntaxError, null, false, true)]
+    [InlineData("1_000 AS v", ExpressionMessages.SyntaxError, null, false, true)]
+    [InlineData("1E AS v", ExpressionMessages.NumberSyntax, "1", true, false)]
+    [InlineData("1E+ AS v", ExpressionMessages.NumberSyntax, "1E", true, false)]
+    [InlineData("1 ^= 2 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1 >< 2 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1 =< 2 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1 => 2 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1 == 1 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1 <=> 1 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("1 && 1 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("5 // 3 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("5 ** 2 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("&O17 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    [InlineData("&B101 AS v", ExpressionMessages.MissingOperator, null, false, true)]
+    public void Numeric_suffixes_incomplete_exponents_and_bad_operators_report_recorded_errors(
+        string sqlExpr,
+        string expectedMessage,
+        string? expectedPrefix,
+        bool expectedExact,
+        bool expectedFullClause)
+    {
+        // evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix & expr-operator-spellings.
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(sqlExpr, 0, out _);
+        Assert.NotNull(syntax.Failure);
+        Assert.False(syntax.Failure!.IsNotModelled);
+        Assert.Equal(3077, syntax.Failure.Number);
+        Assert.Equal(expectedMessage, syntax.Failure.Message);
+        Assert.Equal(expectedFullClause, syntax.Failure.FullClauseExcerpt);
+        if (expectedPrefix is not null)
+        {
+            Assert.Equal(expectedExact, syntax.Failure.ExactExcerpt);
+            Assert.Equal(expectedPrefix, sqlExpr[..syntax.Failure.Site]);
+        }
+    }
+
+    [Theory]
+    [InlineData("@p")]
+    [InlineData("@@IDENTITY")]
+    [InlineData("1@p")]
+    public void Parameter_marker_at_sign_neighbours_stay_not_modelled(string expr)
+    {
+        // Negative boundary: preserve NotModelled.ParameterMarker for @p / @@IDENTITY / 1@p.
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(expr, 0, out _);
+        Assert.NotNull(syntax.Failure);
+        Assert.Equal("NotModelled.ParameterMarker", syntax.Failure!.NotModelled);
+    }
+
+    [Theory]
+    [InlineData("1.2.3")]
+    [InlineData("1.2.2")]
+    [InlineData("1..2")]
+    public void Multi_dot_numeric_literals_stay_refused_by_name(string expr)
+    {
+        // Negative boundary: r-def-expr-sql/expr-literals-numeric-suffix-radix call 140 (1.2.3 -> VT_I2 0)
+        // has no discriminating probe for other dotted spellings; refuse by name.
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(expr, 0, out _);
+        Assert.NotNull(syntax.Failure);
+        Assert.Equal("NotModelled.MultiDotNumericLiteral", syntax.Failure!.NotModelled);
+    }
+
+    [Fact]
+    public void In_list_admits_trailing_comma_and_refuses_empty_list()
+    {
+        // evidence/r-def-expr-sql/expr-operator-spellings calls 602 (1 In () -> 3075) and 609 (1 In (1,) -> -1).
+        using BoundExpression? ok = BoundExpression.Compile("1 In (1,)", new EmptySchema(), QueryContext, out ExpressionFailure? fOk);
+        Assert.Null(fOk);
+        Assert.NotNull(ok);
+        Assert.True(ok!.Evaluate(new EmptyRow()));
+        Assert.Equal(VarType.I2, (VarType)ok.Value.Vt);
+        Assert.Equal((short)-1, unchecked((short)ok.Value.Int64));
+
+        using ExpressionSyntax emptyIn = ExpressionSyntax.ParseFragment("1 In () AS v", 0, out _);
+        Assert.NotNull(emptyIn.Failure);
+        Assert.Equal(ExpressionMessages.MissingOperator, emptyIn.Failure!.Message);
+        Assert.Equal("1 In (", "1 In () AS v"[..emptyIn.Failure.Site]);
+    }
+
+    [Fact]
+    public void Hex_byte_literal_reports_vartype_8_and_typename_string_while_non_literal_byte_array_stays_refused()
+    {
+        // evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix calls 287 (0xFF) and 294 (0x10).
+        using BoundExpression? vtLit = BoundExpression.Compile("VarType(0xFF)", new EmptySchema(), QueryContext, out ExpressionFailure? f1);
+        Assert.Null(f1);
+        Assert.True(vtLit!.Evaluate(new EmptyRow()));
+        Assert.Equal(8, unchecked((int)vtLit.Value.Int64));
+
+        using BoundExpression? tnLit = BoundExpression.Compile("TypeName(0x10)", new EmptySchema(), QueryContext, out ExpressionFailure? f2);
+        Assert.Null(f2);
+        Assert.True(tnLit!.Evaluate(new EmptyRow()));
+        Assert.Equal("String", Bstrs.Chars(tnLit.Value.Pointer).ToString());
+
+        // Negative boundary: a non-literal VT_ARRAY|VT_UI1 value (e.g. from a Variant slot / StrConv) stays NotModelled.
+        nint psa = SafeArrays.Create(VarType.UI1, (0, 1));
+        *(byte*)SafeArrays.ElementPointer(psa, 0) = 0xFF;
+        using OwnedVariant nonLiteralBytes = OwnedVariant.TakeArray(psa, VarType.UI1);
+        var binSchema = new SingleSlotSchema("BinCol", VarType.Empty);
+        var binRow = new SingleSlotRow(*nonLiteralBytes.Pointer);
+
+        using BoundExpression? vtBin = BoundExpression.Compile("VarType(BinCol)", binSchema, QueryContext, out ExpressionFailure? f3);
+        Assert.Null(f3);
+        Assert.False(vtBin!.Evaluate(binRow));
+        Assert.Equal("NotModelled.VarTypeTag", vtBin.LastFailure!.NotModelled);
+
+        using BoundExpression? tnBin = BoundExpression.Compile("TypeName(BinCol)", binSchema, QueryContext, out ExpressionFailure? f4);
+        Assert.Null(f4);
+        Assert.False(tnBin!.Evaluate(binRow));
+        Assert.Equal("NotModelled.TypeNameTag", tnBin.LastFailure!.NotModelled);
+    }
+
+    [Fact]
+    public void Chained_like_reports_boolean_vartype_and_typename_while_not_like_reports_integer()
+    {
+        // evidence/r-def-expr-sql/expr-operator-spellings calls 210 ('a' Not Like 'b'), 217 (Not 'a' Like 'b'), 224 ('a' Like 'a' Like 'a').
+        using BoundExpression? vtLike = BoundExpression.Compile("VarType('a' Like 'a' Like 'a')", new EmptySchema(), QueryContext, out _);
+        Assert.True(vtLike!.Evaluate(new EmptyRow()));
+        Assert.Equal(11, unchecked((int)vtLike.Value.Int64));
+
+        using BoundExpression? tnLike = BoundExpression.Compile("TypeName('a' Like 'a' Like 'a')", new EmptySchema(), QueryContext, out _);
+        Assert.True(tnLike!.Evaluate(new EmptyRow()));
+        Assert.Equal("Boolean", Bstrs.Chars(tnLike.Value.Pointer).ToString());
+
+        using BoundExpression? vtNotLike = BoundExpression.Compile("VarType('a' Not Like 'b')", new EmptySchema(), QueryContext, out _);
+        Assert.True(vtNotLike!.Evaluate(new EmptyRow()));
+        Assert.Equal(2, unchecked((int)vtNotLike.Value.Int64));
+
+        using BoundExpression? tnNotLike = BoundExpression.Compile("TypeName(Not 'a' Like 'b')", new EmptySchema(), QueryContext, out _);
+        Assert.True(tnNotLike!.Evaluate(new EmptyRow()));
+        Assert.Equal("Integer", Bstrs.Chars(tnNotLike.Value.Pointer).ToString());
+    }
+}

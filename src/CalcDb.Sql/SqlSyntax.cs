@@ -865,7 +865,21 @@ public static class SqlParser
                     p++;
                     continue;
                 }
-                if (c is '\'' or '"' or '[' or '`' or '#')
+                if (c == '#')
+                {
+                    // r-def-expr-sql/expr-literals-numeric-suffix-radix call 238 (&HFF# AS v, VarType(&HFF#)):
+                    // only treat '#' as a quoted date literal when a closing '#' appears before ',' or ';'.
+                    int closeHash = s.IndexOf('#', p + 1);
+                    int nextDelim = s.IndexOfAny([',', ';'], p + 1);
+                    if (closeHash >= 0 && (nextDelim < 0 || closeHash < nextDelim))
+                    {
+                        p = closeHash + 1;
+                        continue;
+                    }
+                    p++;
+                    continue;
+                }
+                if (c is '\'' or '"' or '[' or '`')
                 {
                     quote = c;
                     p++;

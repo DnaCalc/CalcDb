@@ -232,13 +232,15 @@ public sealed class W14ExprStopsTests
             Assert.True(syn.Failure.FullClauseExcerpt, expr);
         }
 
-        // Refused neighbours (M3): malformed non-hex tokens (&H1G, &H1_bad) do not match VBA hex literal.
-        foreach (string malformed in new[] { "&H1G", "&H1_bad", "&H" })
+        // evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix calls 245 (&H), 252 (&HG), 259 (&O17), 280 (&B101):
+        // leading '&' (unexpected operator symbol in primary position) also quotes the full clause expression.
+        foreach (string leadingAmp in new[] { "&H", "&HG", "&O17", "&B101" })
         {
-            using ExpressionSyntax syn = ExpressionSyntax.ParseFragment(malformed, 0, out _);
+            using ExpressionSyntax syn = ExpressionSyntax.ParseFragment(leadingAmp, 0, out _);
             Assert.NotNull(syn.Failure);
             Assert.Equal(3077, syn.Failure!.Number);
-            Assert.False(syn.Failure.FullClauseExcerpt, malformed);
+            Assert.Equal(ExpressionMessages.MissingOperator, syn.Failure.Message);
+            Assert.True(syn.Failure.FullClauseExcerpt, leadingAmp);
         }
 
         // Neighbour: binary '&' string concatenation with a right-hand identifier starting with H still parses as Concatenate.

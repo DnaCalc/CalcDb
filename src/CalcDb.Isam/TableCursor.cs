@@ -2691,7 +2691,14 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
         {
             return new FindResult(FindOutcome.NotModelled);
         }
-        if (tag == PositionTag.Empty || (direction is FindDirection.Next or FindDirection.Previous && tag != PositionTag.At))
+        bool effectivelyEmpty = tag == PositionTag.Empty && store.Next(null) is null;
+        if (tag == PositionTag.Empty && !effectivelyEmpty && direction != FindDirection.First)
+        {
+            // Only FindFirst after AddNew/Update on an initially-empty dynaset is recorded
+            // (evidence/r-expr-locale/invoke-1033 calls 120..143); FindLast/FindNext/FindPrevious stay named.
+            return new FindResult(FindOutcome.NotModelled);
+        }
+        if (effectivelyEmpty || (direction is FindDirection.Next or FindDirection.Previous && tag != PositionTag.At))
         {
             _position.FindFailed();
             return new FindResult(FindOutcome.NotFound);
@@ -2763,7 +2770,12 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
     {
         OccurrenceStore<RowId> store = _family.Store;
         PositionTag tag = _position.Tag;
-        if (tag == PositionTag.Empty || (direction is FindDirection.Next or FindDirection.Previous && tag != PositionTag.At))
+        bool effectivelyEmpty = tag == PositionTag.Empty && store.Next(null) is null;
+        if (tag == PositionTag.Empty && !effectivelyEmpty && direction != FindDirection.First)
+        {
+            return new FindResult(FindOutcome.NotModelled);
+        }
+        if (effectivelyEmpty || (direction is FindDirection.Next or FindDirection.Previous && tag != PositionTag.At))
         {
             return new FindResult(FindOutcome.NotModelled, FindOpen.FailureWithoutSearch);
         }
