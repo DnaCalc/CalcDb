@@ -813,7 +813,8 @@ public sealed class DdlTests
         // FMT1-INDEX-ENUM Open: non-[A-Za-z0-9_] logical index name when 2+ indexes exist stays refused by name.
         AssertNotModelled(db, "CREATE INDEX [IX-Dash] ON T (c)", "NotModelled.SchemaWriter");
         // evidence/r-q44-ddl-alter-types/dropcon-drop-index-accdb-dao, evidence/r-q52-ddl-make-domain/dao-idx-delete-accdb,
-        // evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb (p1), evidence/r-def-expr-sql/ddl-index-forms (call 117):
+        // evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb, evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb (p1 populated last-index drop),
+        // and evidence/r-def-expr-sql/ddl-index-forms (calls 117 & 142 shared ACCDB SQL non-last):
         // shared ACCDB SQL DROP INDEX succeeds for both non-last and last physical indexes; ADO DROP INDEX stays refused.
         AssertNotModelled(db, "DROP INDEX UX_T ON T", "NotModelled.DdlDropIndex", ActionErrorSource.Ado);
         Assert.True(ActionExecutor.Execute("DROP INDEX IX_D ON T", db).Succeeded);

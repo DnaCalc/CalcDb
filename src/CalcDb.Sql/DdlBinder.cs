@@ -232,7 +232,14 @@ public static class DdlBinder
             return nfc;
         }
         string trimmed = key.TrimEnd(' ');
-        return !string.Equals(trimmed, key, StringComparison.Ordinal) ? database.Table(trimmed) : null;
+        if (!string.Equals(trimmed, key, StringComparison.Ordinal) && database.Table(trimmed) is { } trimmedTable)
+        {
+            return trimmedTable;
+        }
+        string tcKey = SchemaWriter.TablesContainerNameKey(name);
+        return !string.Equals(tcKey, trimmed, StringComparison.Ordinal) && !string.Equals(tcKey, name, StringComparison.Ordinal)
+            ? database.Table(tcKey)
+            : null;
     }
 
     internal static bool IsLinked(ISqlDatabase database, string name)
@@ -251,16 +258,25 @@ public static class DdlBinder
             return true;
         }
         string trimmed = key.TrimEnd(' ');
-        return !string.Equals(trimmed, key, StringComparison.Ordinal) && sd.IsLinkedTable(trimmed);
+        if (!string.Equals(trimmed, key, StringComparison.Ordinal) && sd.IsLinkedTable(trimmed))
+        {
+            return true;
+        }
+        string tcKey = SchemaWriter.TablesContainerNameKey(name);
+        return !string.Equals(tcKey, trimmed, StringComparison.Ordinal)
+            && !string.Equals(tcKey, name, StringComparison.Ordinal)
+            && sd.IsLinkedTable(tcKey);
     }
 
     internal static QueryNameLookup LookupQuery(ISqlDatabase database, string name)
     {
         string key = NameKey(name);
         string trimmed = key.TrimEnd(' ');
+        string tcKey = SchemaWriter.TablesContainerNameKey(name);
         bool matched = database.IsQuery(name)
             || (!string.Equals(key, name, StringComparison.Ordinal) && database.IsQuery(key))
-            || (!string.Equals(trimmed, key, StringComparison.Ordinal) && database.IsQuery(trimmed));
+            || (!string.Equals(trimmed, key, StringComparison.Ordinal) && database.IsQuery(trimmed))
+            || (!string.Equals(tcKey, trimmed, StringComparison.Ordinal) && !string.Equals(tcKey, name, StringComparison.Ordinal) && database.IsQuery(tcKey));
         if (!matched)
         {
             return QueryNameLookup.Absent;
@@ -282,7 +298,11 @@ public static class DdlBinder
         }
         // r-q15-ddl-open/dup-create-sql, r-def-expr-sql/ddl-name-and-size-limits, r-cat-1/names (BUG-CRB-037):
         // duplicate TablesContainer object name (local table, linked table, or saved QueryDef) is 3010 (not 3264/3380).
-        if (FindTable(database, stmt.TableName) is not null || IsLinked(database, stmt.TableName))
+        if (FindTable(database, stmt.TableName) is not null
+            || IsLinked(database, stmt.TableName)
+            || (database is ISqlSchemaDatabase schemaDb
+                && schemaDb.OpenSchemaWriter(out _) is { } schemaWriter
+                && schemaWriter.HasTablesContainerCollision(stmt.TableName)))
         {
             return Fail(BindAce(3010, SqlMessages.TableAlreadyExists(stmt.TableName)), out failure);
         }
@@ -2113,8 +2133,10 @@ public static class DdlBinder
                 if (addCols.Columns.Count > 1)
                 {
                     // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p0 -> p1:
-                    // ALTER TABLE At ADD COLUMN X4 LONG, X5 LONG): shared ACCDB SQL multi-column nullable unconstrained LONG ADD.
+                    // ALTER TABLE At ADD COLUMN X4 LONG, X5 LONG) and evidence/r-def-expr-sql/ddl-alter-column-forms (calls 42, 51):
+                    // shared ACCDB SQL 2-column nullable unconstrained LONG ADD.
                     if (route != SchemaRoute.Sql
+                        || addCols.Columns.Count != 2
                         || addCols.Columns.Any(c =>
                             c.DataType.Kind != DdlTypeKind.Long
                             || c.Constraints.Count > 0
@@ -2122,7 +2144,7 @@ public static class DdlBinder
                             || c.Nullability != DdlNullability.Unspecified
                             || c.DefaultExpression is not null))
                     {
-                        return BindOpen("NotModelled.DdlAlterTable", "ALTER TABLE ADD COLUMN with multiple columns other than SQL nullable unconstrained LONG columns is not modelled in SchemaWriter (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb)");
+                        return BindOpen("NotModelled.DdlAlterTable", "ALTER TABLE ADD COLUMN with multiple columns other than 2 SQL nullable unconstrained LONG columns is not modelled in SchemaWriter (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb)");
                     }
                     NewField[] multiAddFields = [.. addCols.Columns.Select(c => new NewField(c.Name, NewFieldType.Long))];
                     boundPlan = new BoundDdl(
@@ -2673,10 +2695,10 @@ public static class DdlBinder
                 if (canonicalDrops.Count > 1)
                 {
                     // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (ce8b1c4425.a1 p2b -> p3:
-                    // ALTER TABLE At DROP COLUMN X4, X5): shared ACCDB SQL multi-column non-indexed non-AutoNumber LONG DROP.
-                    if (route != SchemaRoute.Sql || hasDuplicateTarget || !allLongScalar)
+                    // ALTER TABLE At DROP COLUMN X4, X5): shared ACCDB SQL 2-column non-indexed non-AutoNumber LONG DROP.
+                    if (route != SchemaRoute.Sql || canonicalDrops.Count != 2 || hasDuplicateTarget || !allLongScalar)
                     {
-                        return BindOpen("NotModelled.DdlAlterTable", "ALTER TABLE DROP COLUMN with multiple columns other than distinct SQL non-indexed non-AutoNumber LONG columns is not modelled in SchemaWriter (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb)");
+                        return BindOpen("NotModelled.DdlAlterTable", "ALTER TABLE DROP COLUMN with multiple columns other than 2 distinct SQL non-indexed non-AutoNumber LONG columns is not modelled in SchemaWriter (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb)");
                     }
                     boundPlan = new BoundDdl(
                         stmt,

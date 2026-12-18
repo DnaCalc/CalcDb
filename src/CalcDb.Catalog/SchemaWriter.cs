@@ -702,18 +702,31 @@ public sealed partial class SchemaWriter
     }
 
     /// <summary>
-    /// True when two TablesContainer object names collide under ACE's naming rule: trailing ASCII spaces stripped,
-    /// UTF-16 surrogates ignored (matching <c>MSysObjects.ParentIdName</c> General Legacy zero-weight surrogates:
+    /// Canonical TablesContainer object-name key under ACE's <c>MSysObjects.ParentIdName</c> General Legacy (<c>1033/0</c>)
+    /// rule: UTF-16 surrogates stripped (zero-weight in General Legacy, <c>qualified.md</c> R-SORT-3;
     /// <c>evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb</c> <c>9d43a9f66d.a1</c> p2,
     /// <c>evidence/r-def-expr-sql/ddl-name-and-size-limits</c> <c>24eb350589.a1</c> calls 342 &amp; 347),
-    /// Unicode FormC composed, case-insensitive
+    /// trailing ASCII spaces stripped after surrogate removal, and Unicode FormC composed
     /// (r-cat-1/names, r-fix-expr-sql/querydef-name-space-then-plain).
+    /// </summary>
+    public static string TablesContainerNameKey(string name) =>
+        SafeNormalizeFormC(StripSurrogates(name).TrimEnd(' '));
+
+    /// <summary>
+    /// True when two TablesContainer object names collide under <see cref="TablesContainerNameKey"/>
+    /// (General Legacy <c>MSysObjects.ParentIdName</c>, case-insensitive).
     /// </summary>
     public static bool TablesContainerNamesEqual(string left, string right) =>
         string.Equals(
-            SafeNormalizeFormC(StripSurrogates(left.TrimEnd(' '))),
-            SafeNormalizeFormC(StripSurrogates(right.TrimEnd(' '))),
+            TablesContainerNameKey(left),
+            TablesContainerNameKey(right),
             StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when <paramref name="name"/> collides with an existing local table, linked table, or saved QueryDef
+    /// in the catalog's <c>Tables</c> container under <see cref="TablesContainerNamesEqual"/>.
+    /// </summary>
+    public bool HasTablesContainerCollision(string name) => FindTablesContainerEntry(name) is not null;
 
     private static string StripSurrogates(string value)
     {
@@ -4348,12 +4361,23 @@ public sealed partial class SchemaWriter
         bool hasNonDateTimeExtendedKeyType = false;
         bool hasNonDoubleExtendedKeyType = false;
         bool hasNonCurrencyExtendedKeyType = false;
+        bool field0IsText = false;
+        bool field1IsDateTime = false;
         string[] tableColNames = [.. table.Columns.Select(c => c.Name)];
-        foreach (string fieldName in index.Fields)
+        for (int fIdx = 0; fIdx < index.Fields.Count; fIdx++)
         {
+            string fieldName = index.Fields[fIdx];
             if (TryMatchFieldName(fieldName, tableColNames, out int colIdx, out _) && colIdx >= 0)
             {
                 byte tc = table.Columns[colIdx].TypeCode;
+                if (fIdx == 0 && tc == NativeTypes.Text)
+                {
+                    field0IsText = true;
+                }
+                else if (fIdx == 1 && tc == NativeTypes.DateTime)
+                {
+                    field1IsDateTime = true;
+                }
                 if (tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo
                     or NativeTypes.Numeric or NativeTypes.Binary or NativeTypes.BigInt or NativeTypes.ExtendedDateTime
                     or NativeTypes.Currency)
@@ -4711,6 +4735,8 @@ public sealed partial class SchemaWriter
             && !index.DisallowNull
             && !index.IgnoreNull
             && index.Fields.Count == 2
+            && field0IsText
+            && field1IsDateTime
             && isExtendedKeyType
             && !hasNonDateTimeExtendedKeyType
             && index.Descending is [false, true];
@@ -8645,7 +8671,7 @@ public sealed partial class SchemaWriter
             && request.Route != SchemaRoute.Dao
             && (isJet4Mdb || request.Route != SchemaRoute.Sql))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DROP INDEX '{targetLogical.Name}' of non-last physical index {removedPhysNum} of {remainingPhysicals.Count} in a shared {(isJet4Mdb ? "Jet 4 MDB" : request.Route.ToString())} session is not recorded (evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-mdb records exclusive MDB; evidence/r-q52-ddl-make-domain/dao-idx-delete-accdb, evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb, and evidence/r-def-expr-sql/ddl-index-forms cover shared ACCDB SQL/DAO)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DROP INDEX '{targetLogical.Name}' of non-last physical index {removedPhysNum} of {remainingPhysicals.Count} in a shared {(isJet4Mdb ? "Jet 4 MDB" : request.Route.ToString())} session is not recorded (evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-mdb records exclusive MDB; evidence/r-q52-ddl-make-domain/dao-idx-delete-accdb, evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb, and evidence/r-def-expr-sql/ddl-index-forms calls 117 & 142 cover shared ACCDB SQL/DAO)"), default, _pageCount);
         }
         PhysicalIndexSpec removedPhys = remainingPhysicals[(int)removedPhysNum];
         if (PinCopy(removedPhys.OwnedMap.Page) is not { } idxMapPage
@@ -19795,11 +19821,13 @@ public sealed partial class SchemaWriter
         if (isJet4Mdb
             || workspace.IsExclusiveSession(_cache)
             || request.Route != SchemaRoute.Sql
+            || table.TableType != 0x4E
             || table.Segments.Count != 1
-            || table.MaxColumns != table.Columns.Count)
+            || table.MaxColumns != table.Columns.Count
+            || extraFields.Count != 1)
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"multi-column ALTER TABLE ADD COLUMN on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (exclusive={workspace.IsExclusiveSession(_cache)}, segments={table.Segments.Count}, gap={table.MaxColumns != table.Columns.Count}) is not recorded (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb records shared ACCDB SQL single-page TableDef without dropped-column gaps)"),
+                new SchemaRefusal(null, $"multi-column ALTER TABLE ADD COLUMN ({1 + extraFields.Count} columns) on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (type=0x{table.TableType:X2}, exclusive={workspace.IsExclusiveSession(_cache)}, segments={table.Segments.Count}, gap={table.MaxColumns != table.Columns.Count}) is not recorded (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb records 2-column shared ACCDB SQL single-page TableDef without dropped-column gaps)"),
                 default,
                 _pageCount);
         }
@@ -19964,10 +19992,12 @@ public sealed partial class SchemaWriter
         if (isJet4Mdb
             || workspace.IsExclusiveSession(_cache)
             || request.Route != SchemaRoute.Sql
-            || table.Segments.Count != 1)
+            || table.TableType != 0x4E
+            || table.Segments.Count != 1
+            || extraNames.Count != 1)
         {
             return new SchemaOutcome(
-                new SchemaRefusal(null, $"multi-column ALTER TABLE DROP COLUMN on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (exclusive={workspace.IsExclusiveSession(_cache)}, segments={table.Segments.Count}) is not recorded (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb records shared ACCDB SQL single-page TableDef)"),
+                new SchemaRefusal(null, $"multi-column ALTER TABLE DROP COLUMN ({1 + extraNames.Count} columns) on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (type=0x{table.TableType:X2}, exclusive={workspace.IsExclusiveSession(_cache)}, segments={table.Segments.Count}) is not recorded (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb records 2-column shared ACCDB SQL single-page TableDef)"),
                 default,
                 _pageCount,
                 PublishedAny: flushedPriorDeferred);

@@ -486,6 +486,25 @@ public sealed class Wave151R87DdlAndLinkedFlagsTests
             Assert.Equal("NotModelled.DdlColumnNotNull",
                 ActionExecutor.Execute("CREATE TABLE Uq2Nn (A LONG NOT NULL, B LONG, UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
 
+            // Populated 2-column ADD COLUMN succeeds (evidence/r-def-expr-sql/ddl-alter-column-forms calls 42 & 51).
+            Assert.True(ActionExecutor.Execute("CREATE TABLE TPop (ID LONG CONSTRAINT PK_TPop PRIMARY KEY, A TEXT(10), B LONG)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO TPop (ID, A, B) VALUES (1, 'abc', 10)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE TPop ADD COLUMN X4 LONG, X5 LONG", db, DbFailOnError).Succeeded);
+            Assert.Equal(5, db.Table("TPop")!.Columns.Count);
+
+            // 3-column ADD COLUMN and 3-column DROP COLUMN stay refused by name (only 2-column tuple recorded).
+            Assert.Equal("NotModelled.DdlAlterTable",
+                ActionExecutor.Execute("ALTER TABLE T ADD COLUMN Z1 LONG, Z2 LONG, Z3 LONG", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.DdlAlterTable",
+                ActionExecutor.Execute("ALTER TABLE TPop DROP COLUMN B, X4, X5", db, DbFailOnError).Failure?.NotModelled);
+
+            // Surrogate + trailing space collision & bind-time 3010 precedence over unmodelled column type (Gate 4 Finding 2).
+            Assert.True(SchemaWriter.TablesContainerNamesEqual("T \uD800", "T"));
+            Assert.True(ActionExecutor.Execute("CREATE TABLE [Sur\uD834\uDD1E] (A LONG)", db, DbFailOnError).Succeeded);
+            DdlBinder.Prepare("CREATE TABLE [Sur\uD800] (A NUMERIC)", db, out SqlFailure? bindDup);
+            Assert.NotNull(bindDup);
+            Assert.Equal(3010, bindDup!.Number);
+
             // TEXT(0): ADO, NOT NULL, WITH COMPRESSION, ALTER TABLE ADD COLUMN -> refused
             Assert.Equal("NotModelled.DdlTextZeroSize",
                 ActionExecutor.Execute("CREATE TABLE TzAdo (C TEXT(0))", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
