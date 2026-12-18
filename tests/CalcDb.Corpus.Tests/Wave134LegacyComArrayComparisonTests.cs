@@ -114,6 +114,7 @@ public sealed class Wave134LegacyComArrayComparisonTests
                     Vt = 8201,
                     Array = new ArrayValue(9, [new ArrayBound(0, 1)])
                     {
+                        ElementOrder = "dim1-fastest",
                         Elements =
                         [
                             new CapturedValue
@@ -179,6 +180,7 @@ public sealed class Wave134LegacyComArrayComparisonTests
             Vt = 0x2000 | 13,
             Array = new ArrayValue(13, [new ArrayBound(0, 1)])
             {
+                ElementOrder = "dim1-fastest",
                 Elements = [new CapturedValue { Vt = 13, VtName = "VT_UNKNOWN", Identity = "u99" }],
             },
         };
@@ -323,5 +325,67 @@ public sealed class Wave134LegacyComArrayComparisonTests
             MakeCapture(@"C:\runs\a2", CalcDbModule, SinkWithArrayArg("19", 9, candidateDifferentType)),
             CalcDbModule);
         Assert.Equal(ComparisonStatus.Mismatched, bothPresentVerdict.Status);
+
+        // 6. Non-"dim1-fastest" ElementOrder MUST FAIL.
+        CapturedValue candidateWrongOrder = new()
+        {
+            Vt = 0x2000 | 9,
+            Array = new ArrayValue(9, [new ArrayBound(0, 1)])
+            {
+                ElementOrder = "row-major",
+                Elements = [new CapturedValue { Vt = 9, Identity = "u7" }],
+            },
+        };
+        ComparisonRecord orderVerdict = CallTraceComparison.Compare(
+            "w134/element-order-strict",
+            "ace",
+            MakeCapture(@"C:\runs\a1", null, SinkWithArrayArg("19", 9, oracleDisp)),
+            "calcdb",
+            MakeCapture(@"C:\runs\a2", CalcDbModule, SinkWithArrayArg("19", 9, candidateWrongOrder)),
+            CalcDbModule);
+        Assert.Equal(ComparisonStatus.Mismatched, orderVerdict.Status);
+
+        // 7. Oracle lacking the legacy unsupported marker MUST NOT normalize (MUST FAIL).
+        CapturedValue oracleNoUnsupported = new()
+        {
+            Vt = 0x2000 | 9,
+            Array = new ArrayValue(9, [new ArrayBound(0, 1)]),
+        };
+        CapturedValue candidateValidDisp = new()
+        {
+            Vt = 0x2000 | 9,
+            Array = new ArrayValue(9, [new ArrayBound(0, 1)])
+            {
+                ElementOrder = "dim1-fastest",
+                Elements = [new CapturedValue { Vt = 9, Identity = "u7" }],
+            },
+        };
+        ComparisonRecord noUnsupportedVerdict = CallTraceComparison.Compare(
+            "w134/missing-oracle-unsupported-strict",
+            "ace",
+            MakeCapture(@"C:\runs\a1", null, SinkWithArrayArg("19", 9, oracleNoUnsupported)),
+            "calcdb",
+            MakeCapture(@"C:\runs\a2", CalcDbModule, SinkWithArrayArg("19", 9, candidateValidDisp)),
+            CalcDbModule);
+        Assert.Equal(ComparisonStatus.Mismatched, noUnsupportedVerdict.Status);
+
+        // 8. Cross-type COM element (VT_UNKNOWN element inside VT_DISPATCH SAFEARRAY) MUST FAIL.
+        CapturedValue candidateCrossComVt = new()
+        {
+            Vt = 0x2000 | 9,
+            Array = new ArrayValue(9, [new ArrayBound(0, 1)])
+            {
+                ElementOrder = "dim1-fastest",
+                Elements = [new CapturedValue { Vt = 13, Identity = "u7" }],
+            },
+        };
+        ComparisonRecord crossComVerdict = CallTraceComparison.Compare(
+            "w134/cross-com-vt-strict",
+            "ace",
+            MakeCapture(@"C:\runs\a1", null, SinkWithArrayArg("19", 9, oracleDisp)),
+            "calcdb",
+            MakeCapture(@"C:\runs\a2", CalcDbModule, SinkWithArrayArg("19", 9, candidateCrossComVt)),
+            CalcDbModule);
+        Assert.Equal(ComparisonStatus.Mismatched, crossComVerdict.Status);
     }
 }

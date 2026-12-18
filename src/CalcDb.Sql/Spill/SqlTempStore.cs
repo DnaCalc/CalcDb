@@ -83,6 +83,7 @@ public sealed class PendingTransferHandle
 public sealed class TempFileOwner
 {
     private readonly Lock _lock = new();
+    internal Lock CleanupLock { get; } = new();
     private readonly Dictionary<ulong, PendingTransferHandle> _pendingTransfers = [];
     private readonly List<SqlFailure> _errors = [];
     private ulong _nextTransferId = 1;
@@ -523,36 +524,25 @@ public class PositionedFileSqlTempStore : ISqlTempStore
             owner.RecordError(failure);
             return false;
         }
+        bool canceled;
         lock (_lock)
         {
-            if (_disposed || owner.CancelRequested)
+            canceled = _disposed || owner.CancelRequested;
+            if (canceled)
             {
-                file.Dispose();
-                failure = SqlFailure.Canceled(SqlPhase.Open);
-                if (_deleteBackend is not null)
-                {
-                    SqlFailure? delFailure;
-                    try
-                    {
-                        delFailure = _deleteBackend(owner, file);
-                    }
-                    catch (Exception ex)
-                    {
-                        delFailure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.DeleteDeferred", $"deleting temporary file '{owner.Role}' failed: {ex.Message}");
-                    }
-                    if (delFailure is not null)
-                    {
-                        _deferredDeletes[owner.FileId] = (file, HandleClosed: true);
-                        owner.SetState(TempFileState.DeferredCleanup);
-                        owner.RecordError(delFailure);
-                        return false;
-                    }
-                }
-                owner.SetState(TempFileState.Deleted);
-                return false;
+                _deferredDeletes[owner.FileId] = (file, HandleClosed: false);
             }
-            _files[owner.FileId] = file;
-            owner.SetState(TempFileState.Open);
+            else
+            {
+                _files[owner.FileId] = file;
+                owner.SetState(TempFileState.Open);
+            }
+        }
+        if (canceled)
+        {
+            failure = SqlFailure.Canceled(SqlPhase.Open);
+            _ = TryCloseAndDelete(owner, out _);
+            return false;
         }
         return true;
     }
@@ -684,96 +674,102 @@ public class PositionedFileSqlTempStore : ISqlTempStore
     public virtual bool TryCloseAndDelete(TempFileOwner owner, out SqlFailure? failure)
     {
         failure = null;
-        owner.RequestDelete();
-        if (owner.State is TempFileState.Deleted or TempFileState.CreationFailed)
+        // Serialize close/delete per owner outside _lock (lock order: owner.CleanupLock -> _lock) so concurrent
+        // TryCloseAndDelete / CancelAndSettle / TryCreateFile cancel-race calls never double-dispose handles,
+        // duplicate _deleteBackend invocations, or observe an absent entry mid-close/delete (BUG-REV-011, T-SQL-61).
+        lock (owner.CleanupLock)
         {
-            return true;
-        }
-        if (owner.HasUnsettledBuffers)
-        {
-            owner.SetState(TempFileState.DeferredCleanup);
-            failure = SqlFailure.TempWork(
-                SqlPhase.Open,
-                "TempWork.UnsettledBuffers",
-                $"cannot complete deletion of temporary file '{owner.Role}' while {owner.PendingTransferCount} transfer buffer(s) remain unsettled");
-            owner.RecordError(failure);
-            return false;
-        }
-
-        IPositionedFile? file;
-        bool handleClosed;
-        lock (_lock)
-        {
-            if (_files.Remove(owner.FileId, out file))
+            owner.RequestDelete();
+            if (owner.State is TempFileState.Deleted or TempFileState.CreationFailed)
             {
-                handleClosed = false;
+                return true;
             }
-            else if (_deferredDeletes.TryGetValue(owner.FileId, out (IPositionedFile File, bool HandleClosed) deferred))
+            if (owner.HasUnsettledBuffers)
             {
-                file = deferred.File;
-                handleClosed = deferred.HandleClosed;
-            }
-            else
-            {
-                file = null;
-                handleClosed = false;
-            }
-        }
-        if (file is null)
-        {
-            owner.SetState(owner.State == TempFileState.Registered ? TempFileState.Deleted : TempFileState.Closed);
-            return true;
-        }
-
-        if (!handleClosed)
-        {
-            owner.SetState(TempFileState.Closing);
-            try
-            {
-                file.Dispose();
-            }
-            catch (Exception ex)
-            {
-                lock (_lock)
-                {
-                    _deferredDeletes[owner.FileId] = (file, HandleClosed: false);
-                }
-                failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.CloseFailed", $"closing temporary file '{owner.Role}' failed: {ex.Message}");
                 owner.SetState(TempFileState.DeferredCleanup);
+                failure = SqlFailure.TempWork(
+                    SqlPhase.Open,
+                    "TempWork.UnsettledBuffers",
+                    $"cannot complete deletion of temporary file '{owner.Role}' while {owner.PendingTransferCount} transfer buffer(s) remain unsettled");
                 owner.RecordError(failure);
                 return false;
             }
-        }
 
-        if (_deleteBackend is not null)
-        {
-            SqlFailure? delFailure;
-            try
+            IPositionedFile? file;
+            bool handleClosed;
+            lock (_lock)
             {
-                delFailure = _deleteBackend(owner, file);
-            }
-            catch (Exception ex)
-            {
-                delFailure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.DeleteDeferred", $"deleting temporary file '{owner.Role}' failed: {ex.Message}");
-            }
-            if (delFailure is not null)
-            {
-                lock (_lock)
+                if (_files.Remove(owner.FileId, out file))
                 {
-                    _deferredDeletes[owner.FileId] = (file, HandleClosed: true);
+                    handleClosed = false;
                 }
-                failure = delFailure;
-                owner.SetState(TempFileState.DeferredCleanup);
-                owner.RecordError(failure);
-                return false;
+                else if (_deferredDeletes.TryGetValue(owner.FileId, out (IPositionedFile File, bool HandleClosed) deferred))
+                {
+                    file = deferred.File;
+                    handleClosed = deferred.HandleClosed;
+                }
+                else
+                {
+                    file = null;
+                    handleClosed = false;
+                }
             }
+            if (file is null)
+            {
+                owner.SetState(owner.State == TempFileState.Registered ? TempFileState.Deleted : TempFileState.Closed);
+                return true;
+            }
+
+            if (!handleClosed)
+            {
+                owner.SetState(TempFileState.Closing);
+                try
+                {
+                    file.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    lock (_lock)
+                    {
+                        _deferredDeletes[owner.FileId] = (file, HandleClosed: false);
+                    }
+                    failure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.CloseFailed", $"closing temporary file '{owner.Role}' failed: {ex.Message}");
+                    owner.SetState(TempFileState.DeferredCleanup);
+                    owner.RecordError(failure);
+                    return false;
+                }
+            }
+
+            if (_deleteBackend is not null)
+            {
+                SqlFailure? delFailure;
+                try
+                {
+                    delFailure = _deleteBackend(owner, file);
+                }
+                catch (Exception ex)
+                {
+                    delFailure = SqlFailure.TempWork(SqlPhase.Open, "TempWork.DeleteDeferred", $"deleting temporary file '{owner.Role}' failed: {ex.Message}");
+                }
+                if (delFailure is not null)
+                {
+                    lock (_lock)
+                    {
+                        _deferredDeletes[owner.FileId] = (file, HandleClosed: true);
+                    }
+                    failure = delFailure;
+                    owner.SetState(TempFileState.DeferredCleanup);
+                    owner.RecordError(failure);
+                    return false;
+                }
+            }
+            lock (_lock)
+            {
+                _deferredDeletes.Remove(owner.FileId);
+            }
+            owner.SetState(TempFileState.Deleted);
+            return true;
         }
-        lock (_lock)
-        {
-            _deferredDeletes.Remove(owner.FileId);
-        }
-        owner.SetState(TempFileState.Deleted);
-        return true;
     }
 
     public TempSettlementReport CancelAndSettle()

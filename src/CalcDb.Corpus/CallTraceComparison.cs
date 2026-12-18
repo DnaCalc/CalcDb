@@ -45,8 +45,8 @@ public static partial class CallTraceComparison
                 "Labels are renumbered per lifetime in order of first appearance: a label that appears while the program holds no bound reference to it starts a new lifetime.",
                 "Two results the program holds at the same time still differ when one implementation returns the same object and the other a different one.", ["COM identity rules", "R-DAO-1 DAO-ID"]),
             new(LegacyComArrayElementsNormalization, "Worker BUG-CRB-106 upgraded Dispatch.CaptureElements to capture VT_DISPATCH (9) and VT_UNKNOWN (13) SAFEARRAY elements, making new candidate captures strictly more informative than older retained 2026-11 oracle SinkCallEvent captures that recorded only elementVt, bounds, and the legacy unsupported message (evidence/r-q2-cursor-dao/errnest-ado-recordset-event-error, evidence/r-q2-wire/events-ado-recordset, evidence/r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb, evidence/r-q2-ado-misc/ado-events-recordset-edit, evidence/r-q2-ado-misc/ado-events-recordset-batch).",
-                "On matching SinkCallEvent SAFEARRAY arguments whose elementVt (9 or 13) and bounds match exactly, when the oracle capture omitted array.elements with the legacy element-wise refusal and the candidate captured every element cleanly as VT_DISPATCH or VT_UNKNOWN without element refusals, the extra candidate elements and legacy oracle unsupported marker are set aside before held-identity renumbering.",
-                "All scalar, BSTR, DECIMAL, and VARIANT SAFEARRAY element comparisons, any array whose oracle capture already includes elements, any elementVt/dimensions/bounds mismatch, any non-COM or refused candidate element, and every other SinkCallEvent field remain strictly compared.", ["II-15 §12", "W-01/corpus-comparison"]),
+                "On matching SinkCallEvent SAFEARRAY arguments whose outer vt, elementVt (9 or 13), and bounds match exactly, when the oracle capture omitted array.elements and array.elementOrder with the exact legacy element-wise refusal and the candidate captured every element cleanly with vt == elementVt (and elementOrder absent or \"dim1-fastest\") without refusals, the extra candidate elements/elementOrder and legacy oracle unsupported marker are set aside before held-identity renumbering.",
+                "All scalar, BSTR, DECIMAL, and VARIANT SAFEARRAY element comparisons, any array whose oracle capture lacks the exact legacy refusal or already includes elements/elementOrder, any outer vt/elementVt/dimensions/bounds/elementOrder mismatch, any cross-type/non-COM or refused candidate element, and every other SinkCallEvent field remain strictly compared.", ["II-15 §12", "W-01/corpus-comparison"]),
             new(ClockNormalization, "ACE writes its clock into a file it creates or changes, so two ACE runs of one question give files and kept pages that differ there and nowhere else (ACE 2007: r-fmt-1/create-accdb-empty a1/a3, r-q11-ddl-closure/create-one-long, r-q13-new-file-interop/ace-created a2/a3, r-q28-schema-write-open/pair-dao-Aa-aA, dao-fields-7, dao-long30-26, r-q39-querydef-bytes/action-update-accdb, pause-open-accdb, union-accdb, sql-put-type-change-accdb; Jet 4: r-fmt-1-mdb-empty/r-cat-1-mdb-empty/r-cat-1-accdb-ext-v40, r-q30-sql-check/mdb-viol-ado-exec, r-q31-sql-check-2/mdb-*, r-q34-ddl-sweep/*-mdb-* including nn-two-cols-mdb-dao, r-q38-mdb-new-image/eng-general-full, r-q38-mdb-new-image/eng-langid-only, r-q38-mdb-new-image/ws-general-full, r-q39-querydef-bytes/delete-querydef-mdb; ACE 2010: r-fmt-1/create-accdb-calculated a1/a2; ACE 2016: r-fmt-1/create-accdb-bigint a1/a2; ACE 2019: r-fmt-1/create-accdb-datetime2 a1/a2). This is ACE's own nondeterminism, not a CalcDb difference.",
                 "Revision 8 (task c4rv), revision 10 (task 4t24), revision 11 (task 6qw5), revision 12 (task q3mv), revision 13 (task tpjw), and revision 14 (task t9vc): where the SHA-256 of a file observation differs and both files' bytes are available — directly or reconstructed from the capture's kept nativeRead pages (covering the whole file directly with no base file, or overlaid onto an earlier retained file or the other side's verified full file, from an adjacent HandleEvent block or forward across only ReleaseEvents and same-file same-length same-SHA-256 FilesEvents as in r-q38-mdb-new-image/eng-general-full, eng-langid-only and ws-general-full) and verified against its recorded SHA-256 — the files are compared byte for byte outside the clock fields each file's own structure locates (AceClockFields, Jet 4 and ACE 2007/2010/2016/2019 profiles); kept page-aligned nativeRead observations are compared by the same rule from each capture's own kept pages and input. Across all five profiles, the page-0 creation DATE and live MSysObjects DateCreate and DateUpdate are set aside, and the page-0 password and 2-byte SIDs of MSysObjects.Owner and MSysACEs.SID are compared with each file's creation day and SID keystream removed. Across all five profiles (ACE 2007 dao-fields-7, r-q39-querydef-bytes/action-update-accdb, r-q45-querydef-stream-rollback/qd-put-name-accdb, r-q51-codecs-props-compact/prop-errors-accdb, r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb; Jet 4 nn-two-cols-mdb-dao, r-q39-querydef-bytes/delete-querydef-mdb, qd-put-name-mdb, prop-errors-mdb, qd-deferred-then-ddl-mdb; ACE 2010 create-accdb-calculated; ACE 2016 r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb, bi-params-ado-cmd-accdb, bi-params-dao-querydef-accdb; ACE 2019 r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb, dt2-params-ado-cmd-accdb), vacated MSysObjects prefix copies (including renamed or truncated copies down to DateCreate) — recognised by C, Id, ParentId, Type without Flags (which remains unmasked and compared) — are normalized; intact and truncated deleted MSysObjects rows are normalized on ACE 2007, Jet 4, ACE 2016, and ACE 2019 (pair-dao-Aa-aA, r-q39-querydef-bytes/delete-querydef-accdb, delete-querydef-mdb, r-q44-ddl-alter-types/dropcon-check-accdb-ado, dropcon-check-mdb-ado, r-q47-bigint-expr-edges/bi-select-into-accdb, r-q49-dt2-draftprops/dt2-select-into-accdb, draft-props-errors-accdb, draft-props-errors-mdb); for ACE 2007 and Jet 4, a chained long value's tick stamp (its definition's word and its first LVAL page's stamp, where they agree and are not zero, including freed data/LVAL page pairs left after DROP TABLE as in r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb) is set aside; and for ACE 2007, Jet 4, ACE 2016, and ACE 2019, compiled query plans in MSysObjects.Lv (Type 5 rows' descriptor length and non-zero chained stamp, and compiled-plan LVAL pages identified by their 10-byte magic header as in r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb, r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb, ado-cmd-exec-noparam-mdb, r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, and r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb) are set aside. Each kind of field whose bytes differed is a note; refused or mismatched profiles stay strict, named in the comparison note.",
                 "Any other byte (including Flags in vacated or live MSysObjects rows, uninitialized DAO trailing bytes such as r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb page 46 offset 0x289, Lv flags/(slot, page) pointers, and compiled-plan LVAL page kind/marker/rowCount), a different list of clock fields, a different length, a cross-profile mismatch, deleted MSysObjects rows or compiled-plan LVALs on ACE 2010, chained long-value stamps on ACE 2010, ACE 2016 or ACE 2019, any unrecognized/refused profile, a non-page-aligned or non-MSysObjects/non-compiled-plan kept read difference, kept nativeRead pages separated from the observation by an InvokeEvent/CreateEvent/other non-release step or a FilesEvent whose file changed or is absent, kept nativeRead pages that do not cover the whole file when no base file verifies, and a file whose bytes are not available or do not hash to its recorded SHA-256 (compared by SHA-256, with a note) still differ.",
@@ -2864,7 +2864,24 @@ public static partial class CallTraceComparison
                 {
                     continue;
                 }
+                if (ev["vt"] is not JsonValue eOuterVtVal || !eOuterVtVal.TryGetValue(out int eOuterVt)
+                    || av["vt"] is not JsonValue aOuterVtVal || !aOuterVtVal.TryGetValue(out int aOuterVt)
+                    || aOuterVt != eOuterVt)
+                {
+                    continue;
+                }
                 if (eArr["elements"] is not null || aArr["elements"] is not JsonArray aElems)
+                {
+                    continue;
+                }
+                if (eArr["elementOrder"] is not null)
+                {
+                    continue;
+                }
+                if (aArr["elementOrder"] is JsonNode aOrderNode
+                    && (aOrderNode is not JsonValue aOrderVal
+                        || !aOrderVal.TryGetValue(out string? aOrder)
+                        || !string.Equals(aOrder, "dim1-fastest", StringComparison.Ordinal)))
                 {
                     continue;
                 }
@@ -2888,19 +2905,17 @@ public static partial class CallTraceComparison
                 {
                     continue;
                 }
-                if (ev["unsupported"] is JsonNode unsupportedNode)
+                if (ev["unsupported"] is not JsonValue uv || !uv.TryGetValue(out string? unsupportedText)
+                    || !IsLegacyComArrayRefusal(unsupportedText, eElemVt, eBounds.Count, expectedCount))
                 {
-                    if (unsupportedNode is not JsonValue uv || !uv.TryGetValue(out string? unsupportedText)
-                        || !IsLegacyComArrayRefusal(unsupportedText, eElemVt))
-                    {
-                        continue;
-                    }
+                    continue;
                 }
-                if (!AreAllCleanComInterfaceElements(aElems))
+                if (!AreAllCleanComInterfaceElements(aElems, eElemVt))
                 {
                     continue;
                 }
                 aArr.Remove("elements");
+                aArr.Remove("elementOrder");
                 ev.Remove("unsupported");
                 notes.Add($"{LegacyComArrayElementsNormalization} {expectedEvents[i].ProgramPath} $.args[{a}]: accepted {aElems.Count} captured VT_{(eElemVt == 9 ? "DISPATCH" : "UNKNOWN")} SAFEARRAY element(s) against legacy element-omitted oracle capture");
             }
@@ -2914,6 +2929,7 @@ public static partial class CallTraceComparison
         {
             return false;
         }
+        bool hasZero = false;
         long product = 1;
         foreach (JsonNode? boundNode in bounds)
         {
@@ -2926,24 +2942,29 @@ public static partial class CallTraceComparison
             }
             if (c == 0)
             {
-                total = 0;
-                return true;
+                hasZero = true;
+                continue;
             }
-            if (product > long.MaxValue / c)
+            if (!hasZero)
             {
-                return false;
+                if (product > long.MaxValue / c)
+                {
+                    return false;
+                }
+                product *= c;
             }
-            product *= c;
         }
-        total = product;
+        total = hasZero ? 0 : product;
         return true;
     }
 
-    private static bool IsLegacyComArrayRefusal(string text, int elementVt) =>
-        text.StartsWith($"SAFEARRAY of VARTYPE {elementVt} with ", StringComparison.Ordinal)
-        && text.EndsWith(" is not captured element-wise.", StringComparison.Ordinal);
+    private static bool IsLegacyComArrayRefusal(string text, int elementVt, int dimensions, long elementCount) =>
+        string.Equals(
+            text,
+            $"SAFEARRAY of VARTYPE {elementVt} with {dimensions} dimension(s) and {elementCount} element(s) is not captured element-wise.",
+            StringComparison.Ordinal);
 
-    private static bool AreAllCleanComInterfaceElements(JsonArray elements)
+    private static bool AreAllCleanComInterfaceElements(JsonArray elements, int expectedElementVt)
     {
         foreach (JsonNode? elem in elements)
         {
@@ -2951,7 +2972,7 @@ public static partial class CallTraceComparison
                 || elemObj["unsupported"] is not null
                 || elemObj["vt"] is not JsonValue vtVal
                 || !vtVal.TryGetValue(out int vt)
-                || vt is not (9 or 13))
+                || vt != expectedElementVt)
             {
                 return false;
             }

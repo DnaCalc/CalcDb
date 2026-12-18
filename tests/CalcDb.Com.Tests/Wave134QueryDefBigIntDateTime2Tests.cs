@@ -66,6 +66,7 @@ public sealed unsafe class Wave134QueryDefBigIntDateTime2Tests : IDisposable
         {
             case int i: v->Vt = (ushort)VarType.I4; v->Int64 = (uint)i; break;
             case long l: v->Vt = (ushort)VarType.I8; v->Int64 = l; break;
+            case double d: v->Vt = (ushort)VarType.R8; v->Double = d; break;
             case bool b: v->Vt = (ushort)VarType.Bool; v->Int64 = b ? 0xFFFF : 0; break;
             case string text: v->Vt = (ushort)VarType.Bstr; v->Pointer = Marshal.StringToBSTR(text); break;
             case DBNull: v->Vt = (ushort)VarType.Null; break;
@@ -240,6 +241,17 @@ public sealed unsafe class Wave134QueryDefBigIntDateTime2Tests : IDisposable
             Assert.Equal("DAO.Database", dtOpenFail?.Source);
             Assert.Equal("Too few parameters. Expected 1.", dtOpenFail?.Description);
             Assert.False(dtOpenFail?.PublishesErrorInfo);
+
+            // Guardrail: a failing BSTR put (3421) preserves the prior VT_DECIMAL 42 value, and unrecorded scalar
+            // types (e.g. VT_R8) on DateTime2 parameters stay refused with NotModelled.ParameterValue.
+            Assert.Equal(3421, Put(pd0, "Value", "not-a-date").Failure?.Number);
+            NativeVariant preserved = ReadVariant(Get(pd0, "Value"));
+            Assert.Equal((ushort)VarType.Decimal, preserved.Vt);
+            Assert.Equal(42u, (uint)preserved.Int64);
+
+            Failure? dtR8Fail = Put(pd0, "Value", 42.5d).Failure;
+            Assert.Equal(FailureKind.NotModelled, dtR8Fail?.Kind);
+            Assert.StartsWith("NotModelled.ParameterValue", dtR8Fail?.Description);
         }
         finally
         {

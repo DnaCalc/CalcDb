@@ -35,7 +35,7 @@ public sealed unsafe class Wave134SqlSpillTests
             CultureInfo.GetCultureInfo("de-DE").CompareInfo.Compare(left, right, CompareOptions.IgnoreCase);
     }
 
-    private sealed class CountingPositionedFile(ulong incarnation, string name) : IPositionedFile
+    private sealed class CountingPositionedFile(ulong incarnation, string name, Func<int, bool>? failDisposeOnCall = null) : IPositionedFile
     {
         public int DisposeCount { get; private set; }
 
@@ -70,7 +70,14 @@ public sealed unsafe class Wave134SqlSpillTests
 
         public FileOperationResult SetExtent(ulong extent) => FileOperationResult.Ok("set-extent");
 
-        public void Dispose() => DisposeCount++;
+        public void Dispose()
+        {
+            int call = ++DisposeCount;
+            if (failDisposeOnCall is not null && failDisposeOnCall(call))
+            {
+                throw new IOException($"simulated close failure on call {call}");
+            }
+        }
     }
 
     [Fact]
@@ -405,5 +412,127 @@ public sealed unsafe class Wave134SqlSpillTests
         Assert.NotNull(failure);
         Assert.Equal(SqlFailureKind.ResourceLimit, failure!.Kind);
         Assert.Equal("Resource.HashBudgetExceeded", failure.FailureCode);
+    }
+
+    [Fact]
+    public void BUG_REV_011_PositionedFileSqlTempStore_retries_after_close_failure_and_handles_create_cancel_race_deferred_delete()
+    {
+        // 1. Close failure on attempt 1 -> TempWork.CloseFailed + DeferredCleanup; retry succeeds -> Dispose called twice, Delete called once.
+        CountingPositionedFile? closeFailFile = null;
+        int closeFailDeletes = 0;
+        using (var store = new PositionedFileSqlTempStore(
+            fileFactory: (inc, role) =>
+            {
+                closeFailFile = new CountingPositionedFile(inc, role, failDisposeOnCall: call => call == 1);
+                return closeFailFile;
+            },
+            deleteCallback: _ => closeFailDeletes++))
+        {
+            TempFileOwner owner = store.RegisterFile("close-fail");
+            Assert.True(store.TryCreateFile(owner, out SqlFailure? cf));
+            Assert.Null(cf);
+
+            Assert.False(store.TryCloseAndDelete(owner, out SqlFailure? fail1));
+            Assert.Equal("TempWork.CloseFailed", fail1?.FailureCode);
+            Assert.Equal(TempFileState.DeferredCleanup, owner.State);
+            Assert.Equal(1, closeFailFile!.DisposeCount);
+            Assert.Equal(0, closeFailDeletes);
+
+            Assert.True(store.TryCloseAndDelete(owner, out SqlFailure? fail2));
+            Assert.Null(fail2);
+            Assert.Equal(TempFileState.Deleted, owner.State);
+            Assert.Equal(2, closeFailFile.DisposeCount);
+            Assert.Equal(1, closeFailDeletes);
+        }
+
+        // 2. TryCreateFile cancel-race: CancelAndSettle runs during file creation while delete initially fails,
+        //    leaves owner in DeferredCleanup without holding _lock during callback, then retry deletes cleanly.
+        CountingPositionedFile? racedFile = null;
+        int raceDeletes = 0;
+        bool blockRaceDelete = true;
+        PositionedFileSqlTempStore? raceStore = null;
+        raceStore = new PositionedFileSqlTempStore(
+            fileFactory: (inc, role) =>
+            {
+                racedFile = new CountingPositionedFile(inc, role);
+                // Cancel during creation (exercises TryCreateFile cancel-race cleanup path).
+                _ = raceStore!.CancelAndSettle();
+                return racedFile;
+            },
+            deleteCallback: inc =>
+            {
+                // Touch store.RegisteredFiles from inside deleteCallback to verify _lock is NOT held during callbacks.
+                Assert.NotEmpty(raceStore!.RegisteredFiles);
+                raceDeletes++;
+                if (blockRaceDelete)
+                {
+                    throw new IOException($"blocked during cancel-race for {inc}");
+                }
+            });
+
+        using (raceStore)
+        {
+            TempFileOwner owner = raceStore.RegisterFile("cancel-race");
+            Assert.False(raceStore.TryCreateFile(owner, out SqlFailure? createCancel));
+            Assert.Equal(SqlFailureKind.Canceled, createCancel?.Kind);
+            Assert.Equal(TempFileState.DeferredCleanup, owner.State);
+            Assert.Equal(1, racedFile!.DisposeCount);
+            Assert.Equal(1, raceDeletes);
+
+            blockRaceDelete = false;
+            Assert.True(raceStore.TryCloseAndDelete(owner, out SqlFailure? retryFail));
+            Assert.Null(retryFail);
+            Assert.Equal(TempFileState.Deleted, owner.State);
+            Assert.Equal(1, racedFile.DisposeCount);
+            Assert.Equal(2, raceDeletes);
+        }
+    }
+
+    [Fact]
+    public void BUG_REV_049_constructor_directory_budget_below_initial_cap_allows_unhashable_fallback_and_refuses_hashable_keys()
+    {
+        // Ordinary budget 1024B is below initial 16*(4+72)=1216B hash directory reservation, so constructor starts with
+        // _spilledToContinuation = true and _spillSorter = null. Unhashable keys must still succeed via bounded in-memory
+        // ExternalMergeSort while hashable keys still fail Resource.HashBudgetExceeded, releasing all budget on Dispose.
+        var nonGeneral = new NonGeneralTestCollation();
+        var nonGeneralComparer = new SqlKeyComparer(nonGeneral);
+        var unhashableBudget = new SqlExecutionBudget(ordinaryLimitBytes: 1024, cleanupReserveBytes: 512);
+        using (var distinct = new SpillableHashDistinct(nonGeneralComparer, keyCount: 1, payloadCount: 0, unhashableBudget, tempStore: null))
+        {
+            Assert.True(distinct.SpilledToContinuation);
+            using OwnedVariant k1 = OwnedVariant.FromText("b");
+            using OwnedVariant k2 = OwnedVariant.FromText("a");
+            using OwnedVariant k3 = OwnedVariant.FromText("A");
+            Assert.True(distinct.TryInsert([*k1.Pointer], [], 0, 0, out _, out SqlFailure? f1), f1?.Message);
+            Assert.True(distinct.TryInsert([*k2.Pointer], [], 1, 1, out _, out SqlFailure? f2), f2?.Message);
+            Assert.True(distinct.TryInsert([*k3.Pointer], [], 2, 2, out _, out SqlFailure? f3), f3?.Message);
+            Assert.True(distinct.TryDrainAscending(out HashDrainCursor? cursor, out SqlFailure? df), df?.Message);
+            var drained = new List<string>();
+            using (cursor!)
+            {
+                while (cursor.TryNext(out SortSpillRecord rec, out SqlFailure? nf))
+                {
+                    Assert.Null(nf);
+                    using (rec)
+                    {
+                        drained.Add(new string(Bstrs.Chars(rec.KeyCells[0].Pointer)));
+                    }
+                }
+            }
+            Assert.Equal(["a", "b"], drained);
+        }
+        Assert.Equal(0, unhashableBudget.OrdinaryUsedBytes);
+
+        var generalComparer = new SqlKeyComparer(GeneralCollation);
+        var hashableBudget = new SqlExecutionBudget(ordinaryLimitBytes: 1024, cleanupReserveBytes: 512);
+        using (var distinct = new SpillableHashDistinct(generalComparer, keyCount: 1, payloadCount: 0, hashableBudget, tempStore: null))
+        {
+            Assert.True(distinct.SpilledToContinuation);
+            using OwnedVariant k1 = OwnedVariant.FromInt32(42);
+            Assert.False(distinct.TryInsert([*k1.Pointer], [], 0, 0, out _, out SqlFailure? fail));
+            Assert.Equal(SqlFailureKind.ResourceLimit, fail?.Kind);
+            Assert.Equal("Resource.HashBudgetExceeded", fail?.FailureCode);
+        }
+        Assert.Equal(0, hashableBudget.OrdinaryUsedBytes);
     }
 }
