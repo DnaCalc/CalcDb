@@ -294,7 +294,7 @@ public sealed partial class JobStore
     {
         if (!TokenPattern().IsMatch(token))
         {
-            throw new ArgumentException($"Job token '{token}' must match [A-Za-z0-9][A-Za-z0-9._-]{{0,99}}.", nameof(token));
+            throw new ArgumentException($"Job token '{token}' must match [A-Za-z0-9][A-Za-z0-9._-]{{0,199}}.", nameof(token));
         }
     }
 
@@ -309,7 +309,7 @@ public sealed partial class JobStore
         }
     }
 
-    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")]
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")]
     private static partial Regex TokenPattern();
 
     [GeneratedRegex(@"\Aqk1-[0-9a-f]{64}\z")]

@@ -430,6 +430,32 @@ public sealed class SealerTests : IDisposable
         Assert.Contains(m.Problems, p => p.Contains("no status", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Job_token_accepts_long_calcdb_compare_tokens_up_to_200_chars_and_rejects_201()
+    {
+        var q = new Question
+        {
+            Probe = "r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb",
+            BookRefs = ["R-ORACLE-1"],
+            Description = "long job token length test",
+            CallerSurface = "native-idispatch/x64",
+            InvokeLcid = 0x0409,
+            ObservationRecipe = [],
+            Program = [new ObserveModules("m")],
+        };
+        const string token105 = "r-q84-ready-gate.createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb.b7e897c326.calcdb";
+        Assert.Equal(105, token105.Length);
+        var res = _store.SubmitOrQuery(token105, q, ImplementationSelection.CalcDbEnvironment);
+        Assert.False(res.Existing);
+        Assert.Equal(token105, res.Job.Token);
+
+        string token200 = new('a', 200);
+        Assert.False(_store.SubmitOrQuery(token200, q, ImplementationSelection.CalcDbEnvironment).Existing);
+
+        string token201 = new('a', 201);
+        Assert.Throws<ArgumentException>(() => _store.SubmitOrQuery(token201, q, ImplementationSelection.CalcDbEnvironment));
+    }
+
     private static void WriteStartedFor(string dir, AttemptRecord attempt) =>
         EvidenceJson.TryCreateNew(Path.Combine(dir, "receipts", "started.json"), new StartedReceipt(attempt.AttemptId, attempt.WorkerGeneration, 1, DateTimeOffset.UtcNow));
 
