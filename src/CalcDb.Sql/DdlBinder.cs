@@ -2380,13 +2380,17 @@ public static class DdlBinder
                         targetSize = sz;
                         break;
                     }
+                    case DdlTypeKind.Memo:
+                        targetType = NewFieldType.Memo;
+                        break;
                     default:
-                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' to type {alterCol.DataType.Kind} is not recorded (evidence/r-q44 and r-q49 record Long, Double, and Text)");
+                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' to type {alterCol.DataType.Kind} is not recorded (evidence/r-q44, r-q49, and r-q85 record Long, Double, Text, and Memo)");
                 }
                 bool sameTypeAndSize =
                     (existing.TypeCode == NativeTypes.Long && !existing.IsAutoNumber && targetType == NewFieldType.Long)
                     || (existing.TypeCode == NativeTypes.Double && targetType == NewFieldType.Double)
-                    || (existing.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && existing.Length == targetSize * 2);
+                    || (existing.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && existing.Length == targetSize * 2)
+                    || (existing.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Memo);
                 if (sameTypeAndSize)
                 {
                     if (alterCol.DefaultExpression is not null)
@@ -2411,7 +2415,14 @@ public static class DdlBinder
                     }
                     return BindOpen("NotModelled.DdlAlterTable", $"no-op ALTER TABLE ALTER COLUMN '{existing.Name}' with unchanged type/size and no NULL/NOT NULL clause is not recorded");
                 }
-                if (alterCol.Nullability != DdlNullability.Unspecified)
+                bool allowCombinedNotNull =
+                    alterCol.Nullability == DdlNullability.NotNull
+                    && alterCol.DefaultExpression is null
+                    && existing.TypeCode == NativeTypes.Text
+                    && !existing.IsFixed
+                    && targetType == NewFieldType.Text
+                    && targetSize * 2 > existing.Length;
+                if (alterCol.Nullability != DdlNullability.Unspecified && !allowCombinedNotNull)
                 {
                     return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' combining a type/size change with {alterCol.Nullability} is not recorded");
                 }
@@ -2425,7 +2436,8 @@ public static class DdlBinder
                         TargetType: targetType,
                         TargetSize: targetSize,
                         Route: route,
-                        DefaultValue: alterCol.DefaultExpression));
+                        DefaultValue: alterCol.DefaultExpression,
+                        SetRequired: allowCombinedNotNull));
                 return null;
             }
 

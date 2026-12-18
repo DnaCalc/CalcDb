@@ -256,7 +256,8 @@ public sealed record AlterModifyColumnRequest(
     int TargetSize = 0,
     string? DefaultValue = null,
     int? CounterSeed = null,
-    int? CounterIncrement = null);
+    int? CounterIncrement = null,
+    bool SetRequired = false);
 
 /// <summary>
 /// A typed SQL/ADO <c>ALTER TABLE ... DROP COLUMN ...</c> request (W-07 / R-CAT-1;
@@ -5929,12 +5930,14 @@ public sealed partial class SchemaWriter
 
     /// <summary>
     /// SQL/ADO <c>ALTER TABLE ... ALTER COLUMN ...</c> (W-07 / R-CAT-1; <c>evidence/r-q44-ddl-alter-types/alt-*</c>,
-    /// <c>evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-*</c>):
-    /// handles <see cref="AlterColumnKind.SetRequired"/> (LvProp only), <see cref="AlterColumnKind.ClearRequiredNoOp"/>
-    /// (ACE 0-byte no-op), <see cref="AlterColumnKind.SetDefault"/> (ADO LvProp), <see cref="AlterColumnKind.DropDefault"/>
-    /// (ADO LvProp preserving <c>Names</c>), and <see cref="AlterColumnKind.ModifyTypeOrSize"/> (<c>Long-&gt;Double</c>,
-    /// <c>Double-&gt;Text</c>, <c>Long-&gt;Text</c>, <c>Text-&gt;Text</c> with optional ADO <c>DEFAULT</c>: allocates a new
-    /// physical/variable slot preserving ordinal and <c>ColumnId</c>, and rewrites existing rows in place using ACE's
+    /// <c>evidence/r-q49-dt2-draftprops/ddl-default-alter-ado-*</c>,
+    /// <c>evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb</c>):
+    /// handles <see cref="AlterColumnKind.SetRequired"/> (LvProp only; <c>Long</c> and ACCDB SQL <c>Double</c>, even with existing <c>Null</c> rows),
+    /// <see cref="AlterColumnKind.ClearRequiredNoOp"/> (ACE 0-byte no-op), <see cref="AlterColumnKind.SetDefault"/> (ADO LvProp),
+    /// <see cref="AlterColumnKind.DropDefault"/> (ADO LvProp preserving <c>Names</c>), and <see cref="AlterColumnKind.ModifyTypeOrSize"/>
+    /// (<c>Long-&gt;Double</c>, <c>Double-&gt;Text</c>, <c>Long-&gt;Text</c>, <c>Text-&gt;Memo</c> allocating 2 empty LVAL maps on the table map page
+    /// with inline Memo compression, and <c>Text-&gt;Text</c> with optional ADO <c>DEFAULT</c> or ACCDB SQL widen + <c>NOT NULL</c>:
+    /// allocates a new physical/variable slot preserving ordinal and <c>ColumnId</c>, and rewrites existing rows in place using ACE's
     /// reused 4,096-byte scratch buffer via <see cref="RowEncoder.TryRewriteAlteredColumn"/>).
     /// </summary>
     public SchemaOutcome AlterModifyColumn(TransactionCoordinator workspace, AlterModifyColumnRequest request, ulong dateUpdateBits)
@@ -6041,19 +6044,32 @@ public sealed partial class SchemaWriter
 
         if (request.Kind == AlterColumnKind.SetRequired)
         {
-            if (request.Route != SchemaRoute.Sql || ColumnIsIndexed(table, col) || col.TypeCode != NativeTypes.Long)
+            bool setRequiredTypeAdmitted =
+                col.TypeCode == NativeTypes.Long
+                || (!isJet4Mdb && !workspace.IsExclusiveSession(_cache) && col.TypeCode == NativeTypes.Double);
+            if (request.Route != SchemaRoute.Sql || ColumnIsIndexed(table, col) || !setRequiredTypeAdmitted)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb, r-q85-ready-gate/alter-column-chained-on-populated-table-accdb)"), default, _pageCount);
             }
             if (!TryReadTableLvProp(entry, out LongValuePlan? reqOldPlan, out List<string> reqNames, out List<PropertyMap> reqMaps, out SchemaRefusal? reqLvRefusal))
             {
                 return new SchemaOutcome(reqLvRefusal, default, _pageCount);
             }
-            if (reqOldPlan is { Form: LongValueForm.Chain } || (isJet4Mdb && reqOldPlan is not null))
+            if (reqOldPlan is { Form: LongValueForm.Chain }
+                || (isJet4Mdb && reqOldPlan is not null)
+                || (col.TypeCode == NativeTypes.Double && reqMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues)))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on '{entry.Name}' with {(isJet4Mdb ? "existing Jet 4 MDB" : "chained")} MSysObjects.LvProp is not recorded"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL on '{entry.Name}' with {(isJet4Mdb ? "existing Jet 4 MDB" : reqOldPlan is { Form: LongValueForm.Chain } ? "chained" : "non-ColumnValues")} MSysObjects.LvProp is not recorded"), default, _pageCount);
             }
             UpsertColumnProperty(reqNames, reqMaps, col.Name, SqlFieldRequired);
+            if (col.TypeCode == NativeTypes.Double)
+            {
+                int reqBlobLen = PropertyBlob.Encode(reqNames, reqMaps).Length;
+                if (reqBlobLen == LongValuePlan.InlinePayloadMax + 1)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NOT NULL property blob is 65 bytes (unrecorded band between inline 64 and LVAL 66)"), default, _pageCount);
+                }
+            }
             if (TryFlushPendingQueryDef(workspace, out bool reqFlushedQd, out SchemaOutcome? reqQdFail))
             {
                 return reqQdFail!.Value;
@@ -6156,20 +6172,23 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE ALTER COLUMN ModifyTypeOrSize requires a TargetType"), default, _pageCount);
         }
+        bool isExclusive = workspace.IsExclusiveSession(_cache);
         bool admittedTransition =
-            (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Double && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
-            || (col.TypeCode == NativeTypes.Integer && targetType == NewFieldType.Long && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
-            || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
-            || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Long && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null)
-            || (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text && request.DefaultValue is null
+            (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Double && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Integer && targetType == NewFieldType.Long && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Long && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Memo && !isJet4Mdb && !isExclusive && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text && request.DefaultValue is null && !request.SetRequired
                 && ((!isJet4Mdb && (request.Route == SchemaRoute.Sql || (request.Route == SchemaRoute.Ado && table.RowCount == 0))) || (isJet4Mdb && request.Route == SchemaRoute.Sql)))
             || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is null
-                && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.TargetSize * 2 != col.Length)
-            || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is not null
+                && !isJet4Mdb && request.Route == SchemaRoute.Sql
+                && (request.SetRequired ? (!col.IsFixed && !isExclusive && request.TargetSize * 2 > col.Length) : request.TargetSize * 2 != col.Length))
+            || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is not null && !request.SetRequired
                 && request.Route == SchemaRoute.Ado && request.TargetSize * 2 > col.Length);
         if (!admittedTransition)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' from type 0x{col.TypeCode:X2} (len {col.Length}) to {targetType}({request.TargetSize}) on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, default={request.DefaultValue is not null}) is not recorded (recorded: ACCDB SQL Long->Double/Double->Text/Text widen+narrow, empty ACCDB ADO Long->Text, MDB SQL Long->Text, ADO Text widen+DEFAULT)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' from type 0x{col.TypeCode:X2} (len {col.Length}) to {targetType}({request.TargetSize}) on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, default={request.DefaultValue is not null}, required={request.SetRequired}) is not recorded (recorded: ACCDB SQL Long->Double/Double->Text/Text->Memo/Text widen+narrow/Text widen+NOT NULL, empty ACCDB ADO Long->Text, MDB SQL Long->Text, ADO Text widen+DEFAULT)"), default, _pageCount);
         }
         if (targetType == NewFieldType.Text && request.TargetSize is < 1 or > 255)
         {
@@ -6183,7 +6202,22 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(modLvRefusal, default, _pageCount);
         }
-        if (request.DefaultValue is not null)
+        if (request.SetRequired)
+        {
+            if (modOldPlan is not null)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' widening with NOT NULL when MSysObjects.LvProp already exists is not recorded (evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb records null LvProp -> inline Required)"), default, _pageCount);
+            }
+            UpsertColumnProperty(existingModNames, existingModMaps, col.Name, SqlFieldRequired);
+            int reqBlobLen = PropertyBlob.Encode(existingModNames, existingModMaps).Length;
+            if (reqBlobLen > LongValuePlan.InlinePayloadMax)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' widening with NOT NULL whose MSysObjects.LvProp blob ({reqBlobLen} bytes) exceeds inline limit ({LongValuePlan.InlinePayloadMax} bytes) is not recorded"), default, _pageCount);
+            }
+            modNames = existingModNames;
+            modMaps = [.. existingModMaps];
+        }
+        else if (request.DefaultValue is not null)
         {
             if (request.Route != SchemaRoute.Ado)
             {
@@ -6235,7 +6269,62 @@ public sealed partial class SchemaWriter
         uint sortInfo = (uint)_sortOrder.Identifier | ((uint)_sortOrder.Reserved << 16) | ((uint)(byte)_sortOrder.Version << 24);
         ColumnSpec oldColSpec = spec.Columns[colIdx];
         ColumnSpec newColSpec;
-        if (targetType is NewFieldType.Double or NewFieldType.Long)
+        bool addLvalMaps = targetType == NewFieldType.Memo;
+        byte lvalOwnedSlot = 0;
+        byte lvalFreeSlot = 0;
+        List<LvalColumnMapSpec> newLvalMaps = [.. spec.LvalColumnMaps];
+        if (addLvalMaps)
+        {
+            if (table.FreeMap.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } mapPage)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s maps are not on one readable map page"), default, _pageCount);
+            }
+            if (_d.DataPage.Owner.Read(mapPage) != 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s map page {table.OwnedMap.Page} has owner {_d.DataPage.Owner.Read(mapPage)}, expected 0"), default, _pageCount);
+            }
+            ulong mapRowCount = _d.DataPage.RowCount.Read(mapPage);
+            if (mapRowCount + 2 > MaxSinglePageMaps)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s map page holds {mapRowCount} maps: appending 2 LVAL maps exceeds single-page capacity ({MaxSinglePageMaps})"), default, _pageCount);
+            }
+            for (int mapSlotIdx = 0; mapSlotIdx < (int)mapRowCount; mapSlotIdx++)
+            {
+                SlotView? mapSlot = DataPages.CheckedSlot(mapPage, mapSlotIdx, _d, out string? mapSlotFail);
+                if (mapSlot is not { } ms || ms.Deleted)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s map page {table.OwnedMap.Page} slot {mapSlotIdx} is {(mapSlot is null ? mapSlotFail : "deleted")}: appending 2 LVAL maps for ALTER COLUMN '{col.Name}' MEMO after deleted map slots is not recorded"), default, _pageCount);
+                }
+            }
+            byte[] mapDryRun = mapPage.ToArray();
+            byte[] emptyInlineMap = MapDeclaration.EncodeInline(0, [], _d);
+            string? mapFail2 = null;
+            if (!DataPages.TryAppendRow(mapDryRun, emptyInlineMap, _d, out lvalOwnedSlot, out string? mapFail1)
+                || !DataPages.TryAppendRow(mapDryRun, emptyInlineMap, _d, out lvalFreeSlot, out mapFail2)
+                || lvalOwnedSlot != (byte)mapRowCount
+                || lvalFreeSlot != (byte)(mapRowCount + 1))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s map page {table.OwnedMap.Page} cannot append 2 LVAL maps: {mapFail1 ?? mapFail2 ?? "unexpected slot"}"), default, _pageCount);
+            }
+            newLvalMaps.Add(new LvalColumnMapSpec(newPhys, new RowLocator(table.OwnedMap.Page, lvalOwnedSlot), new RowLocator(table.OwnedMap.Page, lvalFreeSlot)));
+        }
+        if (targetType == NewFieldType.Memo)
+        {
+            ushort newVarIdx = spec.VariableColumns;
+            newVarCols = (ushort)(spec.VariableColumns + 1);
+            newColSpec = oldColSpec with
+            {
+                TypeCode = NativeTypes.Memo,
+                PhysicalNumber = newPhys,
+                VariableIndex = newVarIdx,
+                TypeInfo = sortInfo,
+                Flags = VariableColumnFlags,
+                ExtendedFlags = 0x00,
+                FixedOffset = 0,
+                Length = 0,
+            };
+        }
+        else if (targetType is NewFieldType.Double or NewFieldType.Long)
         {
             int droppedCols = spec.MaxColumns - spec.Columns.Count;
             int droppedVarCols = spec.VariableColumns - table.Columns.Count(c => !c.IsFixed);
@@ -6292,6 +6381,7 @@ public sealed partial class SchemaWriter
             MaxColumns = newMaxCols,
             VariableColumns = newVarCols,
             Columns = newCols,
+            LvalColumnMaps = newLvalMaps,
         };
         int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
         int encodedLen = EncodedTableDefLength(newSpec);
@@ -6355,6 +6445,10 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name} row ({pageNum}, {slot}) column '{col.Name}': {oldVal.Failure}"), default, _pageCount);
                     }
+                    if (request.SetRequired && oldVal.Kind == NativeKind.Null)
+                    {
+                        return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' widening with NOT NULL over an existing Null value at row ({pageNum}, {slot}) is not recorded (evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb records non-Null rows on Code TEXT(30) NOT NULL)"), default, _pageCount);
+                    }
                     if (!TryConvertAlteredColumnValue(oldVal, targetType, request.TargetSize, out EncodedField newEncoded, out string? convFail))
                     {
                         return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' row ({pageNum}, {slot}): {convFail}"), default, _pageCount);
@@ -6393,6 +6487,9 @@ public sealed partial class SchemaWriter
                 entry,
                 table,
                 newTdefBytes,
+                addLvalMaps,
+                lvalOwnedSlot,
+                lvalFreeSlot,
                 rowRewrites,
                 modNames,
                 modMaps,
@@ -6481,6 +6578,9 @@ public sealed partial class SchemaWriter
         CatalogEntry entry,
         TableDefinition table,
         byte[] newTdefBytes,
+        bool addLvalMaps,
+        byte lvalOwnedSlot,
+        byte lvalFreeSlot,
         IReadOnlyList<(uint Page, byte Slot, byte[] Body)> rowRewrites,
         IReadOnlyList<string>? explicitNames,
         PropertyMap[]? propMaps,
@@ -6495,6 +6595,15 @@ public sealed partial class SchemaWriter
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
+        if (addLvalMaps)
+        {
+            byte[] emptyInlineMap = MapDeclaration.EncodeInline(0, [], _d);
+            if (!work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(emptyInlineMap, lvalOwnedSlot, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(table.OwnedMap.Page, new DataPageAppendDelta(emptyInlineMap, lvalFreeSlot, _d), PageRole.Map)))
+            {
+                return work.NotWritten();
+            }
+        }
         if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
         {
             return work.NotWritten();
@@ -8774,6 +8883,25 @@ public sealed partial class SchemaWriter
             byte[] bytes = new byte[4];
             System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes, intVal);
             encoded = EncodedField.OfBytes(bytes);
+            return true;
+        }
+        if (targetType == NewFieldType.Memo && oldVal.Kind == NativeKind.Text)
+        {
+            string text = oldVal.Text ?? "";
+            int rawLength = text.Length * 2;
+            if (rawLength > LongValuePlan.InlinePayloadMax)
+            {
+                failure = $"converting Text value of {rawLength} raw UTF-16 bytes (> {LongValuePlan.InlinePayloadMax}) to off-page LVAL Memo is not recorded (evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb records inline Memo <= {LongValuePlan.InlinePayloadMax} raw bytes)";
+                return false;
+            }
+            if (!TextCodec.TryEncode(text, TextCompressionPolicy.CompressIfShorter, out byte[]? payload, out string? encFail) || payload is null)
+            {
+                failure = encFail ?? "failed to encode Memo payload";
+                return false;
+            }
+            // evidence/r-q85-ready-gate/alter-column-chained-on-populated-table-accdb (9356c52093.a1 p1 page 45):
+            // inline Memo uses CompressIfShorter ("hi" uncompressed 4 B, "there" compressed 7 B with FF FE prefix).
+            encoded = EncodedField.OfBytes(LongValuePlan.EncodeInline(payload));
             return true;
         }
         if (targetType == NewFieldType.Text)

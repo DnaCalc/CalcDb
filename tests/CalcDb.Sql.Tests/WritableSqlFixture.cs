@@ -33,14 +33,16 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     private readonly Dictionary<string, TableEditContext> _editContexts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, TableDefinition?> _tables = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<TransactionCoordinator> _extraWorkspaces = [];
+    private readonly bool _exclusive;
 
-    public WritableSqlFixture(string sha256, bool readOnly = false)
-        : this(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(sha256), readOnly)
+    public WritableSqlFixture(string sha256, bool readOnly = false, bool exclusive = false)
+        : this(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(sha256), readOnly, exclusive)
     {
     }
 
-    public WritableSqlFixture(byte[] file, bool readOnly = false)
+    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false)
     {
+        _exclusive = exclusive;
         _image = new MemoryDatabaseFile(file, D.PageSize);
         _pageCount = _image.PageCount;
         _cache = new PageCache(_image, _image.Incarnation, D.PageSize, 256);
@@ -63,6 +65,8 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     public ExpressionContext Context { get; }
 
     public bool ReadOnly { get; }
+
+    public bool IsExclusiveSession(PageCache cache) => _exclusive;
 
     public TransactionCoordinator Workspace { get; }
 
