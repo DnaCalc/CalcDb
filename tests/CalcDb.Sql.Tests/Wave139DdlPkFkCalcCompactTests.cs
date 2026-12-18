@@ -6,6 +6,7 @@ using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Sql;
 using CalcDb.Isam.Edit;
+using CalcDb.Isam.Transactions;
 
 namespace CalcDb.Sql.Tests;
 
@@ -163,15 +164,12 @@ public sealed class Wave139DdlPkFkCalcCompactTests
             ExecOk(db, "ALTER TABLE ShortChild ADD CONSTRAINT FK_SC_SP FOREIGN KEY (SID) REFERENCES ShortParent (SID)");
             ExecOk(db, "ALTER TABLE GuidChild ADD CONSTRAINT FK_GC_GP FOREIGN KEY (GID) REFERENCES GuidParent (GID)");
         });
-        // Every table, column, index, FK, B-tree, row, and allocation map matches 032a4b69bb.a1 after-all with 0
-        // findings; the sole remaining finding is the pre-existing out-of-scope EditFrame AutoNumber burn on call 55's
-        // 3201 FK insert failure (FxRates.AutoNumber exp=2, act=1).
-        NativeImageVerdict afterAllVerdict = NativeImageComparison.Compare(snapshots[3], img, D);
-        StructuralFinding onlyFinding = Assert.Single(afterAllVerdict.Findings);
-        Assert.Equal("SchemaAutoNumberMismatch", onlyFinding.Code);
-        Assert.Equal("table[FxRates].AutoNumber", onlyFinding.Path);
-        Assert.Equal("2", onlyFinding.Expected);
-        Assert.Equal("1", onlyFinding.Actual);
+        AssertStructuralMatch(snapshots[3], img, "032a4b69bb after-all");
+
+        // Verify FxRates TDEF counts (RowCount, AutoNumber, PK_FxR UniqueEntryCount, FK_FxR_Ccy UniqueEntryCount)
+        // match 032a4b69bb.a1 after-all page 45 verbatim after call 55's 3201 FK refusal.
+        Assert.Equal(ReadTableTdefCounts(snapshots[3], "FxRates"), ReadTableTdefCounts(img, "FxRates"));
+        Assert.Equal((1u, 2u, 2u, 1u), ReadTableTdefCounts(img, "FxRates"));
     }
 
     [Fact]
@@ -390,5 +388,148 @@ public sealed class Wave139DdlPkFkCalcCompactTests
     {
         byte[] decodedPage0 = HeaderMask.Decode(image.AsSpan(0, D.PageSize), D);
         return BinaryPrimitives.ReadUInt64LittleEndian(decodedPage0.AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8));
+    }
+
+    [Fact]
+    public void SingleRow_3201_fk_violation_burns_autonumber_and_pk_unique_count_on_recorded_tuple_and_preserves_negative_boundaries()
+    {
+        // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1, call 55, FxRates TDEF p45):
+        // Autocommit dbFailOnError DAO SQL INSERT ... VALUES into a populated ACCDB generated unit-increment
+        // AutoNumber table (PK at physical 0, single child FK at physical 1, no CHECK) failing 3201 persists
+        // AutoNumber (TDEF+20) +1 and PK UniqueEntryCount (TDEF+67) +1 while keeping RowCount and FK UniqueEntryCount.
+        byte[] emptyAccdb = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Ace2007, NewDatabaseRequest.GeneralLegacySort, 1252, FixedDateBits), D);
+
+        byte[] emptyTableImg = RunSqlSession(emptyAccdb, db =>
+        {
+            ExecOk(db, "CREATE TABLE Currencies (CcyCode TEXT(3) CONSTRAINT PK_Ccy PRIMARY KEY, CcyName TEXT(30))");
+            ExecOk(db, "CREATE TABLE FxRates (RateID COUNTER CONSTRAINT PK_FxR PRIMARY KEY, CcyCode TEXT(3), Rate DOUBLE)");
+            ExecOk(db, "INSERT INTO Currencies (CcyCode, CcyName) VALUES ('USD', 'US Dollar')");
+            ExecOk(db, "INSERT INTO Currencies (CcyCode, CcyName) VALUES ('EUR', 'Euro')");
+            ExecOk(db, "ALTER TABLE FxRates ADD CONSTRAINT FK_FxR_Ccy FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode)");
+        });
+
+        // Negative boundary 1: empty table (RowCount == 0) has no record for single-row 3201 burn -> disk counts stay (0, 0, 0, 0).
+        byte[] afterEmptyFail = RunSqlSession([.. emptyTableImg], db =>
+        {
+            ExecAceError(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", 3201);
+        });
+        Assert.Equal((0u, 0u, 0u, 0u), ReadTableTdefCounts(afterEmptyFail, "FxRates"));
+
+        // Populate row 1 ('USD', 1.0): RowCount=1, AutoNumber=1, PK.UniqueEntryCount=1, FK.UniqueEntryCount=1.
+        byte[] populatedImg = RunSqlSession([.. emptyTableImg], db =>
+        {
+            ExecOk(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('USD', 1.0)");
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(populatedImg, "FxRates"));
+
+        // Positive recorded tuple: call 55 burns AutoNumber 1->2 and PK.UniqueEntryCount 1->2, keeping RowCount=1, FK.UEC=1.
+        byte[] afterBurn = RunSqlSession([.. populatedImg], db =>
+        {
+            ExecAceError(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", 3201);
+            Assert.Equal((1u, 2u, 2u, 1u), ReadTableTdefCounts(db.Image.Snapshot(), "FxRates"));
+
+            // Subsequent valid insert in the same session receives RateID = 3 (distinct CcyCode 'EUR' bumps FK.UEC 1->2).
+            ExecOk(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('EUR', 0.92)");
+            var rows = db.ReadSelect("SELECT RateID, CcyCode FROM FxRates ORDER BY RateID");
+            Assert.Equal<string>(["1|USD", "3|EUR"], [.. rows.Select(static r => $"{r[0].Integer}|{r[1].Text}")]);
+        });
+        Assert.Equal((2u, 3u, 3u, 2u), ReadTableTdefCounts(afterBurn, "FxRates"));
+
+        // Reopen after burn only: next valid insert in a new session also receives RateID = 3 (duplicate CcyCode 'USD' keeps FK.UEC = 1).
+        byte[] afterBurnOnly = RunSqlSession([.. populatedImg], db =>
+        {
+            ExecAceError(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", 3201);
+        });
+        Assert.Equal((1u, 2u, 2u, 1u), ReadTableTdefCounts(afterBurnOnly, "FxRates"));
+        byte[] afterReopenInsert = RunSqlSession([.. afterBurnOnly], db =>
+        {
+            ExecOk(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('USD', 1.10)");
+            var rows = db.ReadSelect("SELECT RateID, CcyCode FROM FxRates ORDER BY RateID");
+            Assert.Equal<string>(["1|USD", "3|USD"], [.. rows.Select(static r => $"{r[0].Integer}|{r[1].Text}")]);
+        });
+        Assert.Equal((2u, 3u, 3u, 1u), ReadTableTdefCounts(afterReopenInsert, "FxRates"));
+
+        // Negative boundary 2: explicit BeginTrans (Depth > 0) does not persist TDEF burn on disk (neither at failure nor on Rollback).
+        using (var db = new WritableSqlFixture([.. populatedImg]))
+        {
+            Assert.Null(db.Workspace.BeginTrans());
+            ExecAceError(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", 3201);
+            Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(db.Image.Snapshot(), "FxRates"));
+            ResolutionOutcome rb = db.Workspace.Rollback();
+            Assert.True(rb.Succeeded, rb.Detail ?? rb.Open.ToString());
+            Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(db.Image.Snapshot(), "FxRates"));
+        }
+
+        // Negative boundary 3: options: 0 (without dbFailOnError) does not burn on disk.
+        byte[] afterNoFailOnError = RunSqlSession([.. populatedImg], db =>
+        {
+            ActionOutcome o = ActionExecutor.Execute("INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", db, options: 0, source: ActionErrorSource.Database);
+            Assert.True(o.Succeeded, o.Failure?.ToString());
+            Assert.Equal(0, o.RecordsAffected);
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(afterNoFailOnError, "FxRates"));
+
+        // Negative boundary 4: ADO route (ActionErrorSource.Ado) does not widen into the DAO burn.
+        byte[] afterAdoFail = RunSqlSession([.. populatedImg], db =>
+        {
+            ActionOutcome o = ActionExecutor.Execute("INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", db, options: 128, source: ActionErrorSource.Ado);
+            Assert.False(o.Succeeded);
+            Assert.Equal(3201, o.Failure?.Number);
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(afterAdoFail, "FxRates"));
+
+        // Negative boundary 5: FROM-less INSERT ... SELECT (not INSERT ... VALUES) does not burn on disk.
+        byte[] afterFromLessSelect = RunSqlSession([.. populatedImg], db =>
+        {
+            ExecAceError(db, "INSERT INTO FxRates (CcyCode, Rate) SELECT 'JPY', 150.0", 3201);
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(afterFromLessSelect, "FxRates"));
+
+        // Negative boundary 6: explicit AutoNumber assignment does not burn on disk.
+        byte[] afterExplicitAuto = RunSqlSession([.. populatedImg], db =>
+        {
+            ExecAceError(db, "INSERT INTO FxRates (RateID, CcyCode, Rate) VALUES (10, 'JPY', 150.0)", 3201);
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(afterExplicitAuto, "FxRates"));
+
+        // Negative boundary 7: non-standard index layout (extra secondary index -> 3 physical indexes) does not burn on disk.
+        byte[] threeIndexImg = RunSqlSession([.. populatedImg], db =>
+        {
+            ExecOk(db, "CREATE INDEX IX_FxR_Rate ON FxRates (Rate)");
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(threeIndexImg, "FxRates"));
+        byte[] afterThreeIndexFail = RunSqlSession([.. threeIndexImg], db =>
+        {
+            ExecAceError(db, "INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)", 3201);
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(afterThreeIndexFail, "FxRates"));
+
+        // Negative boundary 8: Jet 4 MDB format does not burn on disk.
+        byte[] emptyMdb = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Jet4, NewDatabaseRequest.GeneralLegacySort, 1252, FixedDateBits), D);
+        byte[] populatedMdb = RunSqlSession([.. emptyMdb], db =>
+        {
+            ExecOk(db, "CREATE TABLE MdbParent (PID LONG CONSTRAINT PK_MP PRIMARY KEY)");
+            ExecOk(db, "CREATE TABLE MdbChild (CID COUNTER CONSTRAINT PK_MC PRIMARY KEY, PID LONG, Rate DOUBLE)");
+            ExecOk(db, "INSERT INTO MdbParent (PID) VALUES (1)");
+            ExecOk(db, "ALTER TABLE MdbChild ADD CONSTRAINT FK_MC_MP FOREIGN KEY (PID) REFERENCES MdbParent (PID)");
+            ExecOk(db, "INSERT INTO MdbChild (PID, Rate) VALUES (1, 1.0)");
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(populatedMdb, "MdbChild"));
+        byte[] afterMdbFail = RunSqlSession([.. populatedMdb], db =>
+        {
+            ExecAceError(db, "INSERT INTO MdbChild (PID, Rate) VALUES (999, 150.0)", 3201);
+        });
+        Assert.Equal((1u, 1u, 1u, 1u), ReadTableTdefCounts(afterMdbFail, "MdbChild"));
+    }
+
+    private static (uint RowCount, uint AutoNumber, uint Phys0UniqueEntries, uint Phys1UniqueEntries) ReadTableTdefCounts(byte[] image, string tableName)
+    {
+        using var db = new WritableSqlFixture(image);
+        TableDefinition td = db.Table(tableName)!;
+        uint p0 = td.PhysicalIndexes.Count > 0 ? td.PhysicalIndexes[0].UniqueEntryCount : 0u;
+        uint p1 = td.PhysicalIndexes.Count > 1 ? td.PhysicalIndexes[1].UniqueEntryCount : 0u;
+        return (td.RowCount, td.AutoNumber, p0, p1);
     }
 }
