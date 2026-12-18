@@ -289,7 +289,12 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
-        AdoFieldDescriptor[] columns = BuildSelectColumns(session, effectiveSql, plan, cursor, out AdoSelectShape shape);
+        bool allowFixedChar = !context.IsMdb
+            && context.Route == AdoSelectRoute.RecordsetOpenSql
+            && context.CursorLocation == 3
+            && context.CursorType == 3
+            && context.LockType == 1;
+        AdoFieldDescriptor[] columns = BuildSelectColumns(session, effectiveSql, plan, cursor, out AdoSelectShape shape, allowFixedChar);
 
         string[] heldTables = [.. plan.Sources.Where(s => s.TableName.Length > 0).Select(s => s.TableName).Distinct(StringComparer.OrdinalIgnoreCase)];
         int knownCount = cursor.Eof ? 0 : -1;
@@ -308,7 +313,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         return true;
     }
 
-    private static AdoFieldDescriptor[] BuildSelectColumns(AdoOpenSession session, string sql, BoundSelect plan, SelectCursor? cursor, out AdoSelectShape shape)
+    private static AdoFieldDescriptor[] BuildSelectColumns(AdoOpenSession session, string sql, BoundSelect plan, SelectCursor? cursor, out AdoSelectShape shape, bool allowFixedChar = false)
     {
         IReadOnlyList<ResultColumn> resultCols = cursor is not null ? cursor.Columns : plan.Columns;
         int colCount = resultCols.Count;
@@ -362,7 +367,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                     && canIndexItems
                     ? parsedSelect!.Items[i].Expression?.Syntax.Root
                     : null;
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources, ResolveComplexColumn, ResolveTable, session.Format);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources, ResolveComplexColumn, ResolveTable, session.Format, allowFixedChar);
             }
             return columns;
         }
@@ -10322,7 +10327,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         using (val)
         {
-            return Int32(AdoFieldValues.ActualSizeOf(val, desc, IsClientCursor));
+            if (!AdoFieldValues.TryActualSizeOf(val, desc, IsClientCursor, out int actualSize, out Failure? actualSizeRefusal))
+            {
+                return CallResult.Fail(actualSizeRefusal!);
+            }
+            return Int32(actualSize);
         }
     }
 

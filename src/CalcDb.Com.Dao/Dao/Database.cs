@@ -7006,6 +7006,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (compiled.Family == QueryFamily.Crosstab)
         {
+            if (rows.Any(static r => r.Attribute == QueryAttributes.Parameter))
+            {
+                refusalName = "NotModelled.QueryDefCrosstabParameters";
+                refusalDetail = "crosstab PARAMETERS is only recorded for ACCDB CreateQueryDef in evidence/r-sql-2-3/create-sel-accdb";
+                return true;
+            }
             string? pivotGroup = rows.FirstOrDefault(static r => r.Attribute == QueryAttributes.GroupBy && r.Flag == 1)?.Expression;
             string? pivotOut = rows.FirstOrDefault(static r => r.Attribute == QueryAttributes.Output && r.Flag == 1)?.Expression;
             if (pivotGroup is not null && pivotOut is not null && !string.Equals(pivotGroup, pivotOut, StringComparison.Ordinal))

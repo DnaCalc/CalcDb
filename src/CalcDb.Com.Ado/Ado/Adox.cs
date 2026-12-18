@@ -494,6 +494,21 @@ internal sealed unsafe class AdoxTablesObject : AdoObject
             byte effectiveType = col.CalculatedResultType ?? col.TypeCode;
             (_, _, bool lvPropRequired, _) = AdoSchema.ReadColumnProps(blob, col.Name);
             bool nullable = (col.Flags & 0x02) != 0 && effectiveType != NativeTypes.Boolean && !col.IsAutoNumber && !lvPropRequired;
+            if (effectiveType == NativeTypes.Text && col.IsFixed)
+            {
+                table.PopulateExistingColumn(
+                    col.Name,
+                    dataType: -1,
+                    definedSize: 0,
+                    precision: 0,
+                    numericScale: 0,
+                    autoIncrement: col.IsAutoNumber,
+                    required: !nullable,
+                    typeRefusal: Failure.NotModelled(
+                        "NotModelled.AdoxColumnFixedChar",
+                        $"ADOX.Column DataTypeEnum for fixed-length NCHAR column '{col.Name}' is not recorded"));
+                continue;
+            }
             if (MapNativeTypeToDataType(effectiveType) is not int dataType)
             {
                 table.PopulateExistingColumn(

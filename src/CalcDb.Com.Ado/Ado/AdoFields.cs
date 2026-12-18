@@ -36,7 +36,8 @@ internal sealed record AdoFieldDescriptor(
     bool HasUnrecordedKeyColumnShape = false,
     string? ExpressionBaseColumnName = null,
     string? ExpressionBaseTableName = null,
-    Failure? PrecisionScaleRefusal = null)
+    Failure? PrecisionScaleRefusal = null,
+    Failure? AttributesRefusal = null)
 {
     internal string? PropertyBaseColumnName => BaseColumn?.Name ?? ExpressionBaseColumnName;
 
@@ -132,7 +133,8 @@ internal sealed record AdoFieldDescriptor(
         ComplexColumnInfo? complexInfo = null,
         string? baseTableName = null,
         bool isKeyColumn = false,
-        bool hasUnrecordedKeyColumnShape = false)
+        bool hasUnrecordedKeyColumnShape = false,
+        bool allowFixedChar = false)
     {
         string name = aliasName ?? col.Name;
         byte typeCode = col.CalculatedResultType ?? col.TypeCode;
@@ -161,6 +163,27 @@ internal sealed record AdoFieldDescriptor(
             NativeTypes.Double => new(name, 5, 8, 15, 255, AttrBaseFixedNullable, true, col, sourceIndex),
             NativeTypes.DateTime => new(name, 7, 8, 255, 255, AttrBaseFixedNullable, true, col, sourceIndex),
             NativeTypes.Binary => new(name, 204, col.Length, 255, 255, AttrBaseVarNullable, true, col, sourceIndex),
+            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 366-371, 405, 414, 423):
+            // fixed-layout NCHAR(n) Text column reports adWChar (130), DefinedSize=n, Precision=255, NumericScale=255
+            // on ACCDB SQL Recordset.Open Client Static ReadOnly (3, 3, 1); Field.Attributes and other cursors stay refused by name.
+            NativeTypes.Text when col.IsFixed => allowFixedChar
+                ? new(
+                    name,
+                    130,
+                    col.Length / 2,
+                    255,
+                    255,
+                    0,
+                    true,
+                    col,
+                    sourceIndex,
+                    AttributesRefusal: Failure.NotModelled(
+                        "NotModelled.AdoFixedCharAttributes",
+                        $"ADO Field.Attributes for fixed-length NCHAR column '{name}' (adWChar 130) is not recorded"))
+                : Refused(
+                    name,
+                    "NotModelled.AdoFixedCharCursor",
+                    $"ADO Field metadata for fixed-length NCHAR column '{name}' (adWChar 130) is recorded only on ACCDB SQL Recordset.Open Client Static ReadOnly (3, 3, 1) (evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl)"),
             NativeTypes.Text => new(name, 202, col.Length / 2, 255, 255, AttrBaseVarNullable, true, col, sourceIndex),
             NativeTypes.Ole => new(name, 205, 1073741823, 255, 255, AttrBaseLongNullable, true, col, sourceIndex),
             NativeTypes.Memo => new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex),
@@ -210,7 +233,8 @@ internal sealed record AdoFieldDescriptor(
         IReadOnlyList<SourceSlot>? sources = null,
         Func<string, string, ComplexColumnInfo?>? resolveComplexColumn = null,
         Func<string, TableDefinition?>? resolveTable = null,
-        FormatDescriptor? format = null)
+        FormatDescriptor? format = null,
+        bool allowFixedChar = false)
     {
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } src)
         {
@@ -227,7 +251,7 @@ internal sealed record AdoFieldDescriptor(
             TableDefinition? tbl = baseTableName is not null && resolveTable is not null ? resolveTable(baseTableName) : null;
             bool isKeyColumn = format is not null && IsPrimaryKeyColumn(tbl, format, src.Column);
             bool unrecordedKeyShape = format is not null && HasUnrecordedTableKeyColumnShape(tbl, format);
-            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn, unrecordedKeyShape);
+            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn, unrecordedKeyShape, allowFixedChar);
         }
 
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is null)
@@ -1124,6 +1148,14 @@ internal static unsafe class AdoFieldValues
             actualSize = shape[0].Count < 0 ? 0 : shape[0].Count;
             return true;
         }
+        if (desc.AdoType == 130)
+        {
+            actualSize = 0;
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFixedCharActualSize",
+                $"ADO Field.ActualSize for fixed-length NCHAR column '{desc.Name}' (adWChar 130) is not recorded");
+            return false;
+        }
         actualSize = desc.AdoType switch
         {
             11 => 2,  // adBoolean
@@ -1576,7 +1608,7 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         .Get("DefinedSize", (self, args) => Meta(self, d => Int32(d.DefinedSize)))
         .Get("Precision", (self, args) => MetaPrecisionScale(self, d => CallResult.OfScalar(VarType.UI1, d.Precision)))
         .Get("NumericScale", (self, args) => MetaPrecisionScale(self, d => CallResult.OfScalar(VarType.UI1, d.NumericScale)))
-        .Get("Attributes", (self, args) => Meta(self, d => Int32(d.Attributes)))
+        .Get("Attributes", (self, args) => MetaAttributes(self, d => Int32(d.Attributes)))
         .Get("ActualSize", (self, args) => Live(self, f => f.ActualSize()))
         .Get("Value", (self, args) => Live(self, f => f.GetValue()))
         .Put("Value", (self, args) =>
@@ -1649,6 +1681,9 @@ internal sealed unsafe class AdoFieldObject : AdoObject
 
     private static CallResult MetaPrecisionScale(ComObject self, Func<AdoFieldDescriptor, CallResult> op) =>
         Live(self, f => (f.Desc.MetadataRefusal ?? f.Desc.PrecisionScaleRefusal) is { } refusal ? CallResult.Fail(refusal) : op(f.Desc));
+
+    private static CallResult MetaAttributes(ComObject self, Func<AdoFieldDescriptor, CallResult> op) =>
+        Live(self, f => (f.Desc.MetadataRefusal ?? f.Desc.AttributesRefusal) is { } refusal ? CallResult.Fail(refusal) : op(f.Desc));
 
     private CallResult GetChunk(nint lengthArg)
     {
@@ -1741,6 +1776,12 @@ internal sealed unsafe class AdoFieldObject : AdoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoFieldPropertiesMdb",
                 "Field.Properties on a Jet 4 MDB Recordset is not recorded"));
+        }
+        if (Desc.AdoType == 130)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFixedCharProperties",
+                $"ADO Field.Properties for fixed-length NCHAR column '{Desc.Name}' (adWChar 130) is not recorded"));
         }
         if (rs.IsClientCursor)
         {

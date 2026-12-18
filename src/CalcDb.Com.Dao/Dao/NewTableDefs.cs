@@ -519,6 +519,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         .Put("Required", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "Required", InvokeKind.PropertyPut, args, f => f.SetRequired(val)); })
         .Put("AllowZeroLength", (self, args) => { nint val = args[^1]; return ForwardOrDraft(self, "AllowZeroLength", InvokeKind.PropertyPut, args, f => f.SetAllowZeroLength(val)); });
 
+    private readonly bool _isJet4;
     private bool _refreshed;
     private int _attributes;
     private short _ordinalPosition;
@@ -820,7 +821,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             // evidence/r-q46-dao-ddl-multi/cf-attached-decimal-accdb, cf-attached-decimal-mdb,
             // evidence/r-q53-conv-abspos-subq-loc/dao-draft-decimal-accdb, dao-draft-decimal-mdb:
             // both draft and attached CreateField(name, 20[, 16]) return a draft Field with Type=16, Size=8, Attributes=0.
-            var decField = new NewFieldObject(engine, fieldName, type: DbBigInt, size: 8, isAttachedDecimal: true);
+            var decField = new NewFieldObject(engine, fieldName, type: DbBigInt, size: 8, isAttachedDecimal: true, isJet4: isJet4);
             CallResult decResult = Object(decField);
             decField.Release();
             return decResult;
@@ -871,7 +872,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
             default:
                 return CallResult.Fail(Failure.NotModelled("NotModelled.DaoCreateFieldType", $"CreateField of DAO type {t} is not recorded"));
         }
-        var field = new NewFieldObject(engine, fieldName, (short)t, resolvedSize, isAttachedDecimal: false);
+        var field = new NewFieldObject(engine, fieldName, (short)t, resolvedSize, isAttachedDecimal: false, isJet4: isJet4);
         CallResult result = Object(field);
         field.Release();
         return result;
@@ -920,8 +921,11 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 notWritten = $"TableDefs.Append of a field of DAO type {Type} with dbAutoIncrField (16) is not recorded (Text DAO 3001 is recorded in r-q49-dt2-draftprops/draft-props-errors-*)";
                 return null;
             }
+            // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 124, 144, 169, 194, 229, 249, 269, 294):
+            // ACCDB draft dbLong with Attributes = 17 (dbFixedField | dbAutoIncrField) lowers to AutoNumber (NewFieldType.Counter).
             bool allowedDraftAttrs = _attributes == 0
                 || (!IsAttachedDecimal && _attributes == 16 && Type is DbLong or DbGUID or DbText)
+                || (!IsAttachedDecimal && !_isJet4 && _attributes == 17 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 1 && Type == DbLong)
                 || (!IsAttachedDecimal && _attributes == 2 && Type == DbText);
             if (!allowedDraftAttrs)
@@ -1214,9 +1218,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
         return CallResult.Nothing;
     }
 
-    public NewFieldObject(EngineState engine, string name, short type, int size, bool isAttachedDecimal = false, DraftExtendedKind extendedKind = DraftExtendedKind.None)
+    public NewFieldObject(EngineState engine, string name, short type, int size, bool isAttachedDecimal = false, DraftExtendedKind extendedKind = DraftExtendedKind.None, bool isJet4 = false)
         : base(Decl, Vtable, engine, "DAO.Field")
     {
+        _isJet4 = isJet4;
         Name = name;
         Type = type;
         Size = size;
