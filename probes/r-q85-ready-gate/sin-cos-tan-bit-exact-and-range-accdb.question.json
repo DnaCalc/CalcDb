@@ -1,0 +1,124 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb",
+  "bookRefs": ["R-EXPR-1", "R-SQL-1", "W-02"],
+  "description": "Fresh ACCDB with One(ID LONG PK, X DOUBLE) holding 1 row (1, 0.5). Captures exact VT_R8 bit patterns for Sin, Cos, and Tan across: (a) direct and medium-reduced inputs (0, -0.0, 0.5, X, pi/4, 1, -1, pi/2, pi, 10, 100, 499999.5), (b) large Payne-Hanek inputs >= 500,000 (500000, 1000000, 1E9, 1E15, 9.223371E18, 9.2233719E18), (c) exact |x| range-limit boundary: last succeeding IEEE-754 double +/-9.223371999999999E18 (0x43DFFFFFFDDAD22F / 0xC3DFFFFFFDDAD22F) vs first failing +/-9.223372E18 (0x43DFFFFFFDDAD230 / 0xC3DFFFFFFDDAD230), plus 2^63-1024 (9.2233720368547748E18), +/-2^63 (9.2233720368547758E18), 9.2233721E18, 1E19, and 1E22 on Sin/Cos/Tan (all raising 0x800A0005 Invalid procedure call), and (d) Null and non-numeric ('bad') inputs (3464).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-sin-cos-tan.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE One (ID LONG PRIMARY KEY, X DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO One (ID, X) VALUES (1, 0.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q85-sin-cos-tan.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-sin-cos-tan.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT -0.0 AS LitNZ, -X * 0 AS ExprNZ, Sin(0) AS S0, Cos(0) AS C0, Tan(0) AS T0, Sin(-0.0) AS SNZ, Cos(-0.0) AS CNZ, Tan(-0.0) AS TNZ, Sin(-X * 0) AS SExprNZ, Cos(-X * 0) AS CExprNZ, Tan(-X * 0) AS TExprNZ, Sin(0.5) AS S05, Cos(0.5) AS C05, Tan(0.5) AS T05, Sin(X) AS SX, Cos(X) AS CX, Tan(X) AS TX FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA1"},
+    {"op": "invoke", "target": "rsA1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA1"},
+    {"op": "forEachItem", "target": "fsA1", "bind": "f", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsA1"},
+    {"op": "invoke", "target": "rsA1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(0.7853981633974483) AS SPi4, Cos(0.7853981633974483) AS CPi4, Tan(0.7853981633974483) AS TPi4, Sin(1) AS S1, Cos(1) AS C1, Tan(1) AS T1, Sin(-1) AS SM1, Cos(-1) AS CM1, Tan(-1) AS TM1, Sin(1.5707963267948966) AS SPi2, Cos(1.5707963267948966) AS CPi2, Tan(1.5707963267948966) AS TPi2 FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA2"},
+    {"op": "invoke", "target": "rsA2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA2"},
+    {"op": "forEachItem", "target": "fsA2", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsA2"},
+    {"op": "invoke", "target": "rsA2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA2"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(3.141592653589793) AS SPi, Cos(3.141592653589793) AS CPi, Tan(3.141592653589793) AS TPi, Sin(10) AS S10, Cos(10) AS C10, Tan(10) AS T10, Sin(100) AS S100, Cos(100) AS C100, Tan(100) AS T100, Sin(499999.5) AS S499k, Cos(499999.5) AS C499k, Tan(499999.5) AS T499k FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA3"},
+    {"op": "invoke", "target": "rsA3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA3"},
+    {"op": "forEachItem", "target": "fsA3", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsA3"},
+    {"op": "invoke", "target": "rsA3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA3"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(500000) AS S500k, Cos(500000) AS C500k, Tan(500000) AS T500k, Sin(1000000) AS S1M, Cos(1000000) AS C1M, Tan(1000000) AS T1M, Sin(1E9) AS S1E9, Cos(1E9) AS C1E9, Tan(1E9) AS T1E9, Sin(1E15) AS S1E15, Cos(1E15) AS C1E15, Tan(1E15) AS T1E15 FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB1"},
+    {"op": "invoke", "target": "rsB1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB1"},
+    {"op": "forEachItem", "target": "fsB1", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsB1"},
+    {"op": "invoke", "target": "rsB1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDbl(9.223371999999999E18) AS DLastOk, CDbl(9.223372E18) AS DFirstErr, Sin(9.223371E18) AS S9223371, Cos(9.223371E18) AS C9223371, Tan(9.223371E18) AS T9223371, Sin(9.2233719E18) AS S92233719, Cos(9.2233719E18) AS C92233719, Tan(9.2233719E18) AS T92233719 FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB2"},
+    {"op": "invoke", "target": "rsB2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB2"},
+    {"op": "forEachItem", "target": "fsB2", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsB2"},
+    {"op": "invoke", "target": "rsB2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB2"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(9.223371999999999E18) AS SLastOk, Cos(9.223371999999999E18) AS CLastOk, Tan(9.223371999999999E18) AS TLastOk, Sin(-9.223371999999999E18) AS SNegLastOk, Cos(-9.223371999999999E18) AS CNegLastOk, Tan(-9.223371999999999E18) AS TNegLastOk FROM One"}, {"type": "i4", "value": 4}], "bind": "rsC1"},
+    {"op": "invoke", "target": "rsC1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsC1"},
+    {"op": "forEachItem", "target": "fsC1", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsC1"},
+    {"op": "invoke", "target": "rsC1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsC1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(9.223372E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(9.223372E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(9.223372E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(-9.223372E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(-9.223372E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(-9.223372E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(9.2233720368547748E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(9.2233720368547748E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(9.2233720368547748E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(9.2233720368547758E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(9.2233720368547758E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(9.2233720368547758E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(-9.2233720368547758E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(-9.2233720368547758E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(-9.2233720368547758E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(9.2233721E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(9.2233721E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(9.2233721E18) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(1E19) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(1E19) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(1E19) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(1E22) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(1E22) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(1E22) AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin(Null) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Cos(Null) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(Null) AS V FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sin('bad') AS V FROM One"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
