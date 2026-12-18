@@ -2585,15 +2585,17 @@ public static class SqlParser
                     {
                         stop--;
                     }
-                    if (stop == s.Length && stop > onStart + 1 && s[stop - 1] != ';')
+                    bool trimmed = stop == s.Length && stop > onStart + 1 && s[stop - 1] != ';';
+                    if (trimmed)
                     {
                         stop--;
                     }
                     string excerpt = s[onStart..stop];
+                    on.Syntax.Dispose();
                     SelectSyntax.DisposeSource(right);
                     SelectSyntax.DisposeSource(source);
                     source = null;
-                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error{SqlFailure.QueryExpression}{excerpt}'.") { ExcerptExact = true };
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error{SqlFailure.QueryExpression}{excerpt}'.") { ExcerptExact = trimmed };
                 }
                 if (JoinWord(peekOnly: true) is not null || IsWord("ON"))
                 {

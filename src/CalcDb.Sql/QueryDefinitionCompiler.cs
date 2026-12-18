@@ -308,7 +308,7 @@ public static class QueryDefinitionCompiler
             && select.Predicate == SelectPredicate.All
             && select.Top is null
             && !select.WithOwnerAccess
-            && select.Items.Count > 0;
+            && select.Items is [{ Alias: null, Star: false }];
         if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true, allowMultiPredicateInnerJoin: startFlag == 0, allowZeroSources: allowZeroSources) is { } fromRefusal)
         {
             return fromRefusal;
@@ -1285,8 +1285,8 @@ public static class QueryDefinitionCompiler
     }
 
     /// <summary>
-    /// Renders a saved query's SQL text via <see cref="QuerySql.Render"/>, plus the recorded plain FROM-less DAO
-    /// SELECT shape (<c>SELECT 1;\r\n</c>, <c>evidence/r-def-expr-sql/sql-querydef-create-texts</c> Q21).
+    /// Renders a saved query's SQL text via <see cref="QuerySql.Render"/>, plus the recorded single-output unaliased
+    /// FROM-less DAO SELECT shape (<c>SELECT 1;\r\n</c>, <c>evidence/r-def-expr-sql/sql-querydef-create-texts</c> Q21).
     /// </summary>
     public static RenderedSql RenderSql(SavedQuery query)
     {
@@ -1295,27 +1295,37 @@ public static class QueryDefinitionCompiler
         {
             return rendered;
         }
-        if (query.Family != QueryFamily.Select)
+        if (query.Family != QueryFamily.Select || query.OrderingFailure is not null)
         {
             return rendered;
         }
-        List<string> outputs = [];
+        string? outputExpression = null;
         foreach (QueryRow row in query.Rows)
         {
-            if (row.Attribute is QueryAttributes.Start or QueryAttributes.End)
+            if (row.Attribute == QueryAttributes.Start)
+            {
+                if ((row.Flag ?? 0) != 0)
+                {
+                    return rendered;
+                }
+                continue;
+            }
+            if (row.Attribute == QueryAttributes.End)
             {
                 continue;
             }
             if (row.Attribute != QueryAttributes.Output
                 || (row.Flag ?? 0) != 0
+                || row.Name1 is not null
                 || row.Name2 is not null
-                || string.IsNullOrEmpty(row.Expression))
+                || string.IsNullOrEmpty(row.Expression)
+                || outputExpression is not null)
             {
                 return rendered;
             }
-            outputs.Add(row.Name1 is { Length: > 0 } alias ? $"{row.Expression} AS {alias}" : row.Expression);
+            outputExpression = row.Expression;
         }
-        return outputs.Count > 0 ? RenderedSql.Of($"SELECT {string.Join(", ", outputs)};\r\n") : rendered;
+        return outputExpression is not null ? RenderedSql.Of($"SELECT {outputExpression};\r\n") : rendered;
     }
 
     private static QueryDefinitionCompilation? ValidateSingleSource(SelectSyntax select, out string? tableName)

@@ -67,12 +67,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
 
             DispatchObject qd = Recover<DispatchObject>(qdRes);
             DispatchObject? pColl = null;
-            DispatchObject? rs = null;
-            DispatchObject? flds = null;
             int paramIdx = 0;
-            int fieldIdx = 0;
-            int rowIdx = 0;
-            bool rsBroken = false;
 
             for (int j = i + 1; j < events.Count; j++)
             {
@@ -153,50 +148,16 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
                     CallResult openRes = Method(qd, "OpenRecordset", DbOpenSnapshot);
                     if (CheckOutcome(ce, openRes, $"{sql} OpenRecordset", mismatches) && openRes.Failure is null)
                     {
-                        rs = Recover<DispatchObject>(openRes);
-                        rowIdx = 0;
-                        rsBroken = false;
+                        DispatchObject rs = Recover<DispatchObject>(openRes);
+                        try
+                        {
+                            VerifyRecordsetRows(rs, ce.Bind!, events, j, sql, mismatches);
+                        }
+                        finally
+                        {
+                            Method(rs, "Close").ReleaseUntaken();
+                        }
                     }
-                    else
-                    {
-                        rs = null;
-                        rsBroken = true;
-                    }
-                }
-                else if (rs is not null && !rsBroken && ce.Member == "EOF" && ce.Result?.Integer is { } expEofStr)
-                {
-                    bool expEof = expEofStr != "0";
-                    bool actEof = BoolValue(Ok(Get(rs, "EOF")));
-                    if (actEof != expEof)
-                    {
-                        mismatches.Add($"[{ce.ProgramPath}] {sql} row {rowIdx}: expected EOF={expEof}, got {actEof}");
-                        rsBroken = true;
-                    }
-                    else if (!actEof)
-                    {
-                        flds = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
-                        fieldIdx = 0;
-                    }
-                }
-                else if (rs is not null && !rsBroken && flds is not null && ce.Target.EndsWith('x') && ce.Member == "Value")
-                {
-                    DispatchObject field = Item(flds, fieldIdx++);
-                    CallResult valRes = Get(field, "Value");
-                    if (valRes.Failure is not null || !ValuesMatch(ce.Result, valRes))
-                    {
-                        mismatches.Add($"[{ce.ProgramPath}] {sql} row {rowIdx}: expected {DescribeExpected(ce.Result)}, got {(valRes.Failure is not null ? valRes.Failure.Description : DescribeActual(valRes))}");
-                    }
-                    valRes.ReleaseUntaken();
-                }
-                else if (rs is not null && !rsBroken && ce.Member == "MoveNext")
-                {
-                    Ok(Method(rs, "MoveNext"));
-                    rowIdx++;
-                }
-                else if (rs is not null && ce.Member == "Close" && ce.Target.StartsWith("rs", StringComparison.Ordinal))
-                {
-                    Method(rs, "Close").ReleaseUntaken();
-                    rs = null;
                 }
                 else if (ce.Member == "Errors" && ce.Target == "eng")
                 {
@@ -210,6 +171,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
         {
             output.WriteLine("  " + m);
         }
+        Assert.True(checkedCount > 0);
         Assert.Empty(mismatches);
     }
 
@@ -274,6 +236,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
         {
             output.WriteLine("  " + m);
         }
+        Assert.True(checkedCount > 0);
         Assert.Empty(mismatches);
     }
 
@@ -316,7 +279,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
                         Method(rs, "Close").ReleaseUntaken();
                     }
                 }
-                VerifyFollowingErrors(eng, events, i, "OpenRecordset", label, mismatches);
+                VerifyFollowingErrors(eng, events, i, label, mismatches);
             }
             else if (call.Member == "Execute" && call.Args.Count >= 2)
             {
@@ -359,6 +322,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
         {
             output.WriteLine("  " + m);
         }
+        Assert.True(checkedCount > 0);
         Assert.Empty(mismatches);
     }
 
@@ -464,6 +428,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
         {
             output.WriteLine("  " + m);
         }
+        Assert.True(checkedCount > 0);
         Assert.Empty(mismatches);
     }
 
@@ -607,6 +572,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
         {
             output.WriteLine("  " + m);
         }
+        Assert.True(checkedCount > 0);
         Assert.Empty(mismatches);
     }
 
@@ -636,7 +602,7 @@ public sealed unsafe class Wave149DaoDefSqlReplayTests(ITestOutputHelper output)
         }
     }
 
-    private void VerifyFollowingErrors(DBEngineObject eng, IReadOnlyList<CaptureEvent> events, int startIdx, string stopMember, string label, List<string> mismatches)
+    private void VerifyFollowingErrors(DBEngineObject eng, IReadOnlyList<CaptureEvent> events, int startIdx, string label, List<string> mismatches)
     {
         for (int j = startIdx + 1; j < events.Count; j++)
         {

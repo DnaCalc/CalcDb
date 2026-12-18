@@ -22,7 +22,7 @@ public sealed class Wave149SqlDefQueryDefJoinsParamsTests
         Assert.Contains(selectOne.Rows!, r => r.Attribute == QueryAttributes.Output && r.Expression == "1");
         Assert.DoesNotContain(selectOne.Rows!, r => r.Attribute == QueryAttributes.Source);
 
-        // Zero-source SELECT with clauses (DISTINCT / PARAMETERS) remains refused by name.
+        // Zero-source SELECT with clauses, aliases, or multiple outputs remains refused by name.
         QueryDefinitionCompilation selectDistinctOne = QueryDefinitionCompiler.Compile("SELECT DISTINCT 1");
         Assert.False(selectDistinctOne.Succeeded);
         Assert.Equal("NotModelled.NoFrom", selectDistinctOne.Failure?.NotModelled);
@@ -30,6 +30,14 @@ public sealed class Wave149SqlDefQueryDefJoinsParamsTests
         QueryDefinitionCompilation selectParamOne = QueryDefinitionCompiler.Compile("PARAMETERS p Long; SELECT 1");
         Assert.False(selectParamOne.Succeeded);
         Assert.Equal("NotModelled.QueryDefMultipleSources", selectParamOne.Failure?.NotModelled);
+
+        QueryDefinitionCompilation selectAliasedOne = QueryDefinitionCompiler.Compile("SELECT 1 AS X");
+        Assert.False(selectAliasedOne.Succeeded);
+        Assert.Equal("NotModelled.QueryDefMultipleSources", selectAliasedOne.Failure?.NotModelled);
+
+        QueryDefinitionCompilation selectTwoOutputs = QueryDefinitionCompiler.Compile("SELECT 1, 2");
+        Assert.False(selectTwoOutputs.Succeeded);
+        Assert.Equal("NotModelled.QueryDefMultipleSources", selectTwoOutputs.Failure?.NotModelled);
 
         // DROP TABLE and ALTER TABLE compile to DataDefinition Type(Flag=7, Expression=sql).
         QueryDefinitionCompilation drop = QueryDefinitionCompiler.Compile("DROP TABLE Nope");
@@ -142,12 +150,18 @@ public sealed class Wave149SqlDefQueryDefJoinsParamsTests
             Assert.Equal("Syntax error in query expression 'Dm.ID = One.ID AND (SELECT 1 FROM One) = '.", f3?.Message);
         }
 
-        // Duplicate alias in a JOIN fails 3135 ("Syntax error in JOIN operation.").
+        // Duplicate alias in a JOIN fails 3135 ("Syntax error in JOIN operation."), while unaliased repeated table stays NotModelled.RepeatedSource.
         using (BoundSelect? dup = BoundSelect.Prepare("SELECT d.ID FROM Dm AS d INNER JOIN Dm AS d ON d.ID = d.ID", db, out SqlFailure? dupFail))
         {
             Assert.Null(dup);
             Assert.Equal(3135, dupFail?.Number);
             Assert.Equal("Syntax error in JOIN operation.", dupFail?.Message);
+        }
+
+        using (BoundSelect? unaliasedDup = BoundSelect.Prepare("SELECT Dm.ID FROM Dm INNER JOIN Dm ON Dm.ID = Dm.ID", db, out SqlFailure? unaliasedDupFail))
+        {
+            Assert.Null(unaliasedDup);
+            Assert.Equal("NotModelled.RepeatedSource", unaliasedDupFail?.NotModelled);
         }
     }
 }

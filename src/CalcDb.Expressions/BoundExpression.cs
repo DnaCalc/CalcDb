@@ -218,6 +218,10 @@ public class ExpressionSchema
         return null;
     }
 
+    /// <summary>Node-aware overload of <see cref="Resolve(string, out ExpressionFailure?)"/> so scopes can inspect raw bracketing without mutable side-channels.</summary>
+    public virtual ColumnBinding? Resolve(SyntaxNode node, out ExpressionFailure? failure) =>
+        Resolve(node.Text!, out failure);
+
     /// <summary>A node the row supplies as a slot value; consulted before the node is bound (none in the table scope).</summary>
     public virtual SlotBinding? Substitute(SyntaxNode node) => null;
 
@@ -2895,11 +2899,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// </summary>
         private Bound Field(SyntaxNode node, bool allowBinary, bool allowGuid, bool allowComplex, int at)
         {
-            if (schema.Resolve(node.Text!, out ExpressionFailure? failure) is not { } binding)
+            if (schema.Resolve(node, out ExpressionFailure? failure) is not { } binding)
             {
                 if (failure is not null)
                 {
-                    if (hostContext is not null && DomainCallPlan.IsHostNamespaceReference(node.Text!))
+                    if (failure.Number != 3126 && hostContext is not null && DomainCallPlan.IsHostNamespaceReference(node.Text!))
                     {
                         return BindHostNamespaceOrProperty(node);
                     }

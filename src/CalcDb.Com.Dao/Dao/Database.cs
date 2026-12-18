@@ -7067,6 +7067,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return true;
         }
+        if (candidate.AsSpan().TrimEnd(' ').Length > 64)
+        {
+            return false;
+        }
         return Collation is { } order && order.TryCompare(existing, candidate, out int cmp) && cmp == 0;
     }
 

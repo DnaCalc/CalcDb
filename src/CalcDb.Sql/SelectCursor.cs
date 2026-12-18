@@ -4983,14 +4983,31 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 call 7: SELECT Dm.ID FROM Dm, One):
                 // a 2-table single-page Snapshot cross join with no WHERE where one side has <= 1 row (and the other <= 8)
-                // is join-order-invariant regardless of physical indexes (both nesting orders emit the identical RowId sequence).
-                _joinOrderIdentified = kind == ResultKind.Snapshot
+                // is join-order-invariant when every physical index on the multi-row side agrees with its physical RowId order.
+                bool invariantSingleSide = kind == ResultKind.Snapshot
                     && singlePage
-                    && ((count0 <= 6 && count1 <= 6
-                            && plan.Sources[0].Table.PhysicalIndexes.Count == 0
-                            && plan.Sources[1].Table.PhysicalIndexes.Count == 0
-                            && !two.WhereTouchesBothOrIndexed)
-                        || (plan.Where is null && count0 <= 8 && count1 <= 8 && (count0 <= 1 || count1 <= 1)));
+                    && plan.Where is null
+                    && count0 <= 8 && count1 <= 8
+                    && (count0 <= 1 || count1 <= 1);
+                if (invariantSingleSide)
+                {
+                    if ((count0 > 1 && !AllIndexesMatchPhysicalOrder(0, rows0, out failure))
+                        || (count1 > 1 && !AllIndexesMatchPhysicalOrder(1, rows1, out failure)))
+                    {
+                        if (failure is not null)
+                        {
+                            return null;
+                        }
+                        invariantSingleSide = false;
+                    }
+                }
+                _joinOrderIdentified = (kind == ResultKind.Snapshot
+                        && singlePage
+                        && count0 <= 6 && count1 <= 6
+                        && plan.Sources[0].Table.PhysicalIndexes.Count == 0
+                        && plan.Sources[1].Table.PhysicalIndexes.Count == 0
+                        && !two.WhereTouchesBothOrIndexed)
+                    || invariantSingleSide;
                 var crossList = new List<RowId?[]>(outerRows.Count * innerStorage.Count);
                 foreach (RowId o in outerRows)
                 {
@@ -5297,6 +5314,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return result;
         }
 
+        private bool AllIndexesMatchPhysicalOrder(int slot, IReadOnlyList<RowId> physicalRows, out SqlFailure? failure)
+        {
+            failure = null;
+            IReadOnlyList<PhysicalIndex> indexes = plan.Sources[slot].Table.PhysicalIndexes;
+            if (indexes.Count == 0 || physicalRows.Count <= 1)
+            {
+                return true;
+            }
+            foreach (PhysicalIndex pi in indexes)
+            {
+                if (!WalkIndexRows(slot, pi, physicalRows.Count, out List<RowId>? indexRows, out failure))
+                {
+                    return false;
+                }
+                if (indexRows is null || indexRows.Count != physicalRows.Count)
+                {
+                    return false;
+                }
+                for (int i = 0; i < physicalRows.Count; i++)
+                {
+                    if (indexRows[i] != physicalRows[i])
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         private bool WalkIndexRows(int slot, PhysicalIndex index, int capacity, out List<RowId>? rows, out SqlFailure? failure)
         {
             rows = null;
@@ -5443,10 +5489,35 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && !isEqualityOn
                             && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
                             && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                            && ((left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
-                                    && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
-                                    && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0)
-                                || (left.Count <= 8 && right.Count <= 1));
+                            && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
+                            && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
+                            && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0;
+                        if (!isRecordedInnerSmallNonEqCandidate
+                            && isTopBaseTwoTableSnapshotNoWhere
+                            && join.Kind == JoinKind.Inner
+                            && !isEqualityOn
+                            && left.Count <= 8 && right.Count <= 1
+                            && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1)
+                        {
+                            // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 calls 133, 140, 161):
+                            // admit single-page Snapshot non-eq INNER JOIN (<= 8 x <= 1) only when every physical index
+                            // on the multi-row left table agrees with its physical RowId order (preventing index range-scan drift).
+                            int leftSlot = join.Left.Slots[0];
+                            List<RowId> leftPhysical = new(left.Count);
+                            foreach (RowId?[] row in left)
+                            {
+                                leftPhysical.Add(row[leftSlot]!.Value);
+                            }
+                            if (AllIndexesMatchPhysicalOrder(leftSlot, leftPhysical, out failure))
+                            {
+                                isRecordedInnerSmallNonEqCandidate = true;
+                            }
+                            else if (failure is not null)
+                            {
+                                return null;
+                            }
+                        }
                         // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
                         // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
                         // runs outer=right forward, inner=left forward. Indexed bare columns and reversed operands stay refused.
@@ -5751,12 +5822,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return true;
             }
             // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 call 105: (Dm LEFT JOIN One ON Dm.ID = One.ID) INNER JOIN Dm AS d2 ON d2.ID = Dm.ID):
-            // 3-table single-page base-table Snapshot (T1 LEFT JOIN T2) INNER JOIN T3 on LONG equality where the outer INNER
-            // joins preserved T1 to T3 (<= 8 rows/table, <= 1 match per outer row on both joins).
+            // 3-table single-page base-table Snapshot (T1 LEFT JOIN T2) INNER JOIN T1 AS alias on LONG equality where the outer INNER
+            // self-joins preserved T1 to T3 on the same column (<= 8 rows/table, <= 1 match per outer row, and every physical index on
+            // T1/T3 agrees with physical RowId order; T2 has <= 1 row when indexed).
             if (root is { Kind: JoinKind.Inner, Left: JoinNode { Kind: JoinKind.Left, Left: TableNode lt1, Right: TableNode lt2 } lLeft, Right: TableNode lt3 }
                 && TryNestedLongEqualityKeys(lLeft, out _, out _)
-                && TryNestedLongEqualityKeys(root, out ColumnBinding outerLeftKey, out _)
+                && TryNestedLongEqualityKeys(root, out ColumnBinding outerLeftKey, out ColumnBinding outerRightKey)
                 && outerLeftKey.Source == lt1.Slots[0]
+                && string.Equals(plan.Sources[lt1.Slots[0]].TableName, plan.Sources[lt3.Slots[0]].TableName, StringComparison.OrdinalIgnoreCase)
+                && outerLeftKey.Column.PhysicalNumber == outerRightKey.Column.PhysicalNumber
                 && IsRecordedNestedLeaf(lt1, requireUnindexed: false)
                 && IsRecordedNestedLeaf(lt2, requireUnindexed: false)
                 && IsRecordedNestedLeaf(lt3, requireUnindexed: false))
@@ -5876,6 +5950,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return false;
                 }
+                if (requireSingleMatchPerOuter && !AllIndexesMatchPhysicalOrder(s, scanned, out failure))
+                {
+                    return false;
+                }
                 rows = new List<RowId?[]>(scanned.Count);
                 foreach (RowId r in scanned)
                 {
@@ -5895,6 +5973,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return false;
             }
             if (left!.Count > maxRows || right!.Count > maxRows)
+            {
+                return false;
+            }
+            if (requireSingleMatchPerOuter
+                && join.Kind == JoinKind.Left
+                && join.Right is TableNode rightLeafCheck
+                && plan.Sources[rightLeafCheck.Slots[0]].Table.PhysicalIndexes.Count > 0
+                && right.Count > 1)
             {
                 return false;
             }
