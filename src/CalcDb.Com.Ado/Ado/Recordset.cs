@@ -1939,9 +1939,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Method("Resync", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Resync(args))
         .Method("_xResync", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Resync(args))
         .Method("Requery", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Requery(args))
-        .Method("Seek", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).OpenOrRefuse("Recordset.Seek (belongs to a later stretch)"))
-        .Get("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).OpenOrRefuse("Recordset.Index get (belongs to a later stretch)"))
-        .Put("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).OpenOrRefuse("Recordset.Index put (belongs to a later stretch)"))
+        .Method("Seek", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Seek(args))
+        .Get("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetIndex())
+        .Put("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutIndex(args[0]))
         .Method("Clone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
         .Method("_xClone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
         .Get("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetFilter())
@@ -2432,6 +2432,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             Failure.NotModelled("NotModelled.AdoFindArgumentType", $"Recordset.Find Criteria with {sourceType} argument (only BSTR, Null and ACCDB ByRef forms are recorded)"),
         ("Find", 1) when sourceType != VarType.I4 =>
             Failure.NotModelled("NotModelled.AdoFindArgumentType", $"Recordset.Find SkipRecords with {sourceType} argument (only I4 and ACCDB ByRef I4 are recorded)"),
+        ("Index", 0) when member.Kind == InvokeKind.PropertyPut && sourceType != VarType.Bstr =>
+            Failure.NotModelled("NotModelled.AdoTableDirectIndexArg", $"Recordset.Index put with {sourceType} argument is not recorded"),
+        ("Seek", 1) when sourceType != VarType.I4 =>
+            Failure.NotModelled("NotModelled.AdoTableDirectSeekOption", $"Recordset.Seek SeekOption with {sourceType} argument is not recorded (only by-value VT_I4 is recorded)"),
         _ => null,
     };
 
@@ -3293,6 +3297,204 @@ internal sealed unsafe class RecordsetObject : AdoObject
     }
 
     private CallResult OpenOrRefuse(string what) => IsOpen ? NotImplemented(what) : FailAdo(AdoErrors.ObjectClosed);
+
+    private CallResult GetIndex()
+    {
+        if (!IsOpen)
+        {
+            return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (_isMdb)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexSeekMdb",
+                "Recordset.Index get on Jet 4 MDB is not recorded"));
+        }
+        if (_openedCommandType != AdoSqlText.AdCmdTableDirect
+            || _effectiveCursorLocation != 2
+            || _effectiveCursorType != 1
+            || _effectiveLockType != 3
+            || _rows is not KeysetRowSource ks)
+        {
+            return NotImplemented("Recordset.Index get (only ACCDB server TableDirect (2, 1, 3, 512) is recorded in evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb)");
+        }
+        // evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb (c092001e29.a1 seq 34, 36):
+        // unset Index returns a null BSTR pointer (vt=8, byteLength=0); after Index put it returns the index name.
+        return ks.ActiveIndexName is { Length: > 0 } name ? Text(name) : CallResult.OfOwnedBstr(0);
+    }
+
+    private CallResult PutIndex(nint arg)
+    {
+        if (!IsOpen)
+        {
+            return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (HasActiveChunkState)
+        {
+            return FailChunkNavigation("Index");
+        }
+        if (IsEditing)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexWhileEditing",
+                "Recordset.Index put while editing is not recorded"));
+        }
+        if (_isMdb)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexSeekMdb",
+                "Recordset.Index put on Jet 4 MDB is not recorded"));
+        }
+        if (_openedCommandType != AdoSqlText.AdCmdTableDirect
+            || _effectiveCursorLocation != 2
+            || _effectiveCursorType != 1
+            || _effectiveLockType != 3
+            || _rows is not KeysetRowSource ks)
+        {
+            return NotImplemented("Recordset.Index put (only ACCDB server TableDirect (2, 1, 3, 512) is recorded in evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb)");
+        }
+        if (_viewMap is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexFiltered",
+                "Recordset.Index put on a filtered TableDirect Recordset is not recorded"));
+        }
+        if (arg == 0 || TypedCall.IsMissing(Args.Cell(arg)))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexArg",
+                "Recordset.Index put with missing argument is not recorded"));
+        }
+        NativeVariant* cell = Args.Cell(arg);
+        if ((VarType)cell->Vt != VarType.Bstr)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexArg",
+                $"Recordset.Index put with {(VarType)cell->Vt} argument is not recorded"));
+        }
+        string raw = cell->Pointer == 0 ? "" : Bstrs.Chars(cell->Pointer).ToString();
+        if (raw.Length == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexClear",
+                "Clearing Recordset.Index to empty string is not recorded"));
+        }
+        if (raw.Trim().Length != raw.Length)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexWhitespace",
+                $"Recordset.Index put with leading or trailing whitespace '{raw}' is not recorded"));
+        }
+        if (!ks.TrySetIndex(raw, out Failure? refusal))
+        {
+            return CallResult.Fail(refusal!);
+        }
+        ResetServerValueReadState();
+        _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
+        _suspendedAfterForwardMoveLast = false;
+        _initialPositionPending = false;
+        if (ks.IsEmpty)
+        {
+            _bof = true;
+            _eof = true;
+            _position = 0;
+        }
+        else
+        {
+            _bof = false;
+            _eof = false;
+            _position = 0;
+        }
+        return CallResult.Nothing;
+    }
+
+    private CallResult Seek(ReadOnlySpan<nint> args)
+    {
+        if (!IsOpen)
+        {
+            return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (HasActiveChunkState)
+        {
+            return FailChunkNavigation("Seek");
+        }
+        if (IsEditing)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekWhileEditing",
+                "Recordset.Seek while editing is not recorded"));
+        }
+        if (_isMdb)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexSeekMdb",
+                "Recordset.Seek on Jet 4 MDB is not recorded"));
+        }
+        if (_openedCommandType != AdoSqlText.AdCmdTableDirect
+            || _effectiveCursorLocation != 2
+            || _effectiveCursorType != 1
+            || _effectiveLockType != 3
+            || _rows is not KeysetRowSource ks)
+        {
+            return NotImplemented("Recordset.Seek (only ACCDB server TableDirect (2, 1, 3, 512) is recorded in evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb)");
+        }
+        if (_viewMap is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekFiltered",
+                "Recordset.Seek on a filtered TableDirect Recordset is not recorded"));
+        }
+        if (args.Length < 1 || args[0] == 0 || TypedCall.IsMissing(Args.Cell(args[0])))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekArg",
+                "Recordset.Seek with missing KeyValues argument is not recorded"));
+        }
+        if (args.Length < 2 || args[1] == 0 || TypedCall.IsMissing(Args.Cell(args[1])))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekOptionOmitted",
+                "Recordset.Seek with omitted SeekOption is not recorded"));
+        }
+        NativeVariant* optCell = Args.Cell(args[1]);
+        VarType optVt = (VarType)optCell->Vt;
+        if ((optVt & VarType.ByRef) != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekByRef",
+                $"Recordset.Seek with ByRef SeekOption ({optVt}) is not recorded"));
+        }
+        if (optVt != VarType.I4)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekOption",
+                $"Recordset.Seek with non-I4 SeekOption {optVt} is not recorded (only by-value VT_I4 is recorded)"));
+        }
+        int seekOption = (int)optCell->Int64;
+        if (!ks.TrySeekIndex(args[0], seekOption, out bool found, out int foundIndex, out Failure? refusal))
+        {
+            return CallResult.Fail(refusal!);
+        }
+        ResetServerValueReadState();
+        _bothBofEofAfterForwardMove = false;
+        _pendingForwardGetRowsZeroBackwards = false;
+        _suspendedAfterForwardMoveLast = false;
+        _initialPositionPending = false;
+        if (!found)
+        {
+            // evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb (c092001e29.a1 seq 104-106):
+            // adSeekFirstEQ miss positions at EOF (BOF=False, EOF=True).
+            _bof = ks.IsEmpty;
+            _eof = true;
+            _position = ks.KnownCount;
+            return CallResult.Nothing;
+        }
+        _bof = false;
+        _eof = false;
+        _position = foundIndex;
+        return CallResult.Nothing;
+    }
 
     // ---- Immediate server-keyset editing (W-09/immediate-edit; R-ADO-1 ADO-EDIT, ADO-VALUES; R-CURSOR-1 CUR-EDIT) ----
 
@@ -5174,9 +5376,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             if (code is 1 or 2 or 3 or 5)
             {
-                if (_rows is not ClientBatchRowSource cbGroup)
+                if (_rows is not ClientBatchRowSource cbGroup || cbGroup.Buffer.IsFabricated)
                 {
-                    return NotImplemented($"Recordset.Filter = FilterGroupEnum({code}) on a non-client-batch cursor");
+                    return NotImplemented($"Recordset.Filter = FilterGroupEnum({code}) on a non-client-batch or fabricated cursor");
                 }
                 if (FlushPendingEdit(out _) is { } flushErr)
                 {
@@ -5968,13 +6170,20 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ArgumentsWrongType);
         }
-        ConsumeDeletedCurrent();
+        if (ConsumeDeletedCurrent())
+        {
+            count = ViewKnownCount;
+        }
         int pageCount = count == 0 ? 0 : ((count - 1) / _pageSize) + 1;
         if (page > pageCount)
         {
             ResetServerValueReadState();
             _bof = count == 0;
             _eof = true;
+            _bothBofEofAfterForwardMove = false;
+            _pendingForwardGetRowsZeroBackwards = false;
+            _suspendedAfterForwardMoveLast = false;
+            _initialPositionPending = false;
             _position = count;
             return CallResult.Nothing;
         }
@@ -5989,6 +6198,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _bothBofEofAfterForwardMove = false;
         _pendingForwardGetRowsZeroBackwards = false;
         _suspendedAfterForwardMoveLast = false;
+        _initialPositionPending = false;
         _position = target;
         return CallResult.Nothing;
     }
@@ -7720,6 +7930,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         PersistedRecordsetData? snapshot;
         if (_rows is ClientBatchRowSource cb)
         {
+            if (cb.Buffer.IsFabricated)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFabricatedSave",
+                    "Recordset.Save on a fabricated connectionless Recordset is not recorded"));
+            }
             snapshot = cb.SnapshotForPersist(isUpdatable: _effectiveLockType is 3 or 4);
         }
         else if (_rows is MemoryRowSource mem && IsClientCursor)
@@ -9459,6 +9675,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
     {
         if (IsOpen && _rows is ClientBatchRowSource cb)
         {
+            if (cb.Buffer.IsFabricated)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFabricatedOriginalValue",
+                    $"Field.OriginalValue on fabricated connectionless field '{_rows.Columns[ordinal].Name}' is not recorded"));
+            }
             EnsureInitialPositionRealized();
             SyncClientBatchPosition();
             if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
@@ -9502,6 +9724,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
     {
         if (IsOpen && _rows is ClientBatchRowSource cb)
         {
+            if (cb.Buffer.IsFabricated)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFabricatedUnderlyingValue",
+                    $"Field.UnderlyingValue on fabricated connectionless field '{_rows.Columns[ordinal].Name}' is not recorded"));
+            }
             EnsureInitialPositionRealized();
             SyncClientBatchPosition();
             if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
@@ -9558,6 +9786,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
     {
         if (IsOpen && _rows is ClientBatchRowSource { IsBatchOptimistic: true } cb)
         {
+            if (cb.Buffer.IsFabricated)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFabricatedFieldStatus",
+                    $"Field.Status on fabricated connectionless field '{_rows.Columns[ordinal].Name}' is not recorded"));
+            }
             EnsureInitialPositionRealized();
             SyncClientBatchPosition();
             if (!cb.NoCurrentAfterCancelAdd && !cb.IsDeletedCurrent && !_bof && !_eof
@@ -9731,6 +9965,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (desc.MetadataRefusal is { } metaRefusal)
         {
             return CallResult.Fail(metaRefusal);
+        }
+        if (_rows is ClientBatchRowSource { Buffer.IsFabricated: true })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFabricatedFieldActualSize",
+                $"Field.ActualSize on fabricated connectionless field '{desc.Name}' is not recorded"));
         }
         if (_chunkConsumedOrdinals is not null && _chunkConsumedOrdinals.Contains(ordinal))
         {
