@@ -943,7 +943,7 @@ internal static class TextKeys
                 {
                     secondary[s++] = ov.Secondary;
                 }
-                offset++;
+                offset += ov.SecondaryCount;
                 idx += ov.AdvanceChars - 1;
                 continue;
             }

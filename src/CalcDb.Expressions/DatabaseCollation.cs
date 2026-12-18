@@ -282,9 +282,9 @@ internal sealed class CollationLikePrefix
         for (int idx = 0; idx < prefix.Length; idx++)
         {
             char c = prefix[idx];
-            if (collation.Sort is null && LocaleTextKeys.TryGetOverrideAdvance(collation.Order, prefix, idx, out int advanceChars))
+            if (collation.Sort is null && LocaleTextKeys.TryGetOverrideAdvance(collation.Order, prefix, idx, out int advanceChars, out int offsetAdvance))
             {
-                offsetCount++;
+                offsetCount += offsetAdvance;
                 idx += advanceChars - 1;
                 continue;
             }

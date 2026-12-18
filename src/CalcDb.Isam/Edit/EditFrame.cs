@@ -609,24 +609,47 @@ public sealed class EditFrame : IDisposable
             _ticket = newTicket;
             _cells[auto.Ordinal] = new EditCell { State = CellState.Accepted, Value = new NativeValue(NativeKind.Long) { Integer = _ticket.Value, Bits = (uint)(int)_ticket.Value } };
         }
-        int nextComplexFloor = -1;
+        // R-COMPLEX-1 (evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put f910b433a2.a1 page 42/60;
+        // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator c152f0be3f.a1 TMulti):
+        // ACE 16 allocates one shared row-level complex FK ID per parent row across all complex columns of that row,
+        // advancing TDEF+28 (ComplexAutoNumber) once per row rather than once per complex column.
+        int sharedComplexId = 0;
+        foreach (ColumnSemantics colSem in s.Columns)
+        {
+            ColumnDescriptor col = colSem.Column;
+            if (col.TypeCode == NativeTypes.Complex && _cells[col.Ordinal].State != CellState.Unset && _cells[col.Ordinal].Value.Kind == NativeKind.Long && _cells[col.Ordinal].Value.Integer > 0)
+            {
+                sharedComplexId = (int)_cells[col.Ordinal].Value.Integer;
+                break;
+            }
+        }
         foreach (ColumnSemantics colSem in s.Columns)
         {
             ColumnDescriptor col = colSem.Column;
             if (col.TypeCode == NativeTypes.Complex && _cells[col.Ordinal].State == CellState.Unset)
             {
-                PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
-                if (nextComplexFloor < 0)
+                if (sharedComplexId == 0)
                 {
-                    nextComplexFloor = ReadLiveComplexAutoNumberFloor(seen);
+                    PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
+                    int floor = ReadLiveComplexAutoNumberFloor(seen);
+                    int maxExisting = 0;
+                    foreach (ColumnSemantics existingColSem in s.Columns)
+                    {
+                        if (existingColSem.Column.TypeCode == NativeTypes.Complex)
+                        {
+                            int colMax = _table.Writer?.MaxInt32ColumnValue(existingColSem.Column, seen) ?? 0;
+                            if (colMax > maxExisting)
+                            {
+                                maxExisting = colMax;
+                            }
+                        }
+                    }
+                    sharedComplexId = Math.Max(floor, maxExisting) + 1;
                 }
-                int maxExisting = _table.Writer?.MaxInt32ColumnValue(col, seen) ?? 0;
-                int nextId = Math.Max(nextComplexFloor, maxExisting) + 1;
-                nextComplexFloor = nextId;
                 _cells[col.Ordinal] = new EditCell
                 {
                     State = CellState.Accepted,
-                    Value = new NativeValue(NativeKind.Long) { Integer = nextId, Bits = unchecked((uint)nextId) },
+                    Value = new NativeValue(NativeKind.Long) { Integer = sharedComplexId, Bits = unchecked((uint)sharedComplexId) },
                 };
             }
         }
@@ -788,7 +811,7 @@ public sealed class EditFrame : IDisposable
         return EditOutcome.Ok;
     }
 
-    /// <summary>Returns the current 1-based Int32 FK ID for a complex column in AddNew/Edit, allocating sequentially if Unset or Null.</summary>
+    /// <summary>Returns the current 1-based Int32 FK ID for a complex column in AddNew/Edit, reusing any row-level sibling complex FK ID or allocating one sequentially if all complex columns on the row are Unset or Null.</summary>
     public int? EnsureComplexColumnId(ColumnDescriptor column)
     {
         if (Mode == EditMode.None || column.TypeCode != NativeTypes.Complex)
@@ -800,26 +823,38 @@ public sealed class EditFrame : IDisposable
         {
             return (int)cell.Value.Integer;
         }
-        PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
-        int floor = ReadLiveComplexAutoNumberFloor(seen);
-        // Include any complex FK IDs already staged in sibling complex columns of this edit buffer so two
-        // initially-NULL complex columns edited in the same Edit() receive distinct sequential IDs.
+        // R-COMPLEX-1 (evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put f910b433a2.a1;
+        // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator c152f0be3f.a1 TMulti):
+        // ACE 16 shares one row-level complex FK ID across all complex columns of the same parent row.
         foreach (ColumnSemantics colSem in _table.Semantics.Columns)
         {
             if (colSem.Column.TypeCode == NativeTypes.Complex)
             {
                 EditCell sibling = _cells[colSem.Column.Ordinal];
-                if (sibling.State != CellState.Unset && sibling.Value.Kind == NativeKind.Long)
+                if (sibling.State != CellState.Unset && sibling.Value.Kind == NativeKind.Long && sibling.Value.Integer > 0)
                 {
-                    int stagedId = (int)sibling.Value.Integer;
-                    if (stagedId > floor)
-                    {
-                        floor = stagedId;
-                    }
+                    int sharedId = (int)sibling.Value.Integer;
+                    cell.State = CellState.Accepted;
+                    cell.Value = new NativeValue(NativeKind.Long) { Integer = sharedId, Bits = unchecked((uint)sharedId) };
+                    cell.Assigned = true;
+                    return sharedId;
                 }
             }
         }
-        int maxExisting = _table.Writer?.MaxInt32ColumnValue(column, seen) ?? 0;
+        PrivateOverlay? seen = _table.Writer is { } w ? _workspace.OverlayOf(w.File) : null;
+        int floor = ReadLiveComplexAutoNumberFloor(seen);
+        int maxExisting = 0;
+        foreach (ColumnSemantics colSem in _table.Semantics.Columns)
+        {
+            if (colSem.Column.TypeCode == NativeTypes.Complex)
+            {
+                int colMax = _table.Writer?.MaxInt32ColumnValue(colSem.Column, seen) ?? 0;
+                if (colMax > maxExisting)
+                {
+                    maxExisting = colMax;
+                }
+            }
+        }
         int nextId = Math.Max(floor, maxExisting) + 1;
         cell.State = CellState.Accepted;
         cell.Value = new NativeValue(NativeKind.Long) { Integer = nextId, Bits = unchecked((uint)nextId) };

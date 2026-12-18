@@ -743,7 +743,7 @@ public sealed class Wave109CompactorRepairTests
                 [new NewField("ID", NewFieldType.Long)],
                 SchemaRoute.Ado,
                 Indexes: [new NewIndex("PK_Guarded", ["ID"], PrimaryKey: true)],
-                CheckConstraint: new NewCheckConstraint("CK_Guarded_Pos", "ID", "[ID] > 0")),
+                CheckConstraint: new NewCheckConstraint("CK_Guarded_Pos", "ID", "ID > 0")),
             dateBits, dateBits).Succeeded);
         session.Close();
 
@@ -754,7 +754,7 @@ public sealed class Wave109CompactorRepairTests
                 [new NewField("ID", NewFieldType.Long)],
                 SchemaRoute.Ado,
                 Indexes: [new NewIndex("PK_Survivor", ["ID"], PrimaryKey: true)],
-                CheckConstraint: new NewCheckConstraint("CK_Survivor_Pos", "ID", "[ID] > 0")),
+                CheckConstraint: new NewCheckConstraint("CK_Survivor_Pos", "ID", "ID > 0")),
             dateBits, dateBits).Succeeded);
         session.Close();
 

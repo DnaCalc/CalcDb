@@ -546,7 +546,9 @@ public sealed class PositionState<T> where T : struct
             return MoveOutcome.NotModelled;
         }
         bool startedAfter = Tag == PositionTag.After;
-        NoMatch = false;
+        // R-CURSOR-1 CUR-SEEK (BUG-REV-007, w-04-key-navigation/seek-miss-position): do not clear NoMatch before
+        // stepping; MoveNext()/MovePrevious() clear NoMatch via Step(...) when stepping toward/into rows while
+        // preserving NoMatch = true when stepping away from a seek miss (AwayFromRows) or failing with NoCurrentRecord.
         bool forward = rows > 0;
         ulong distance = forward ? (ulong)rows : (ulong)(-(rows + 1)) + 1;
         for (ulong i = 0; i < distance; i++)

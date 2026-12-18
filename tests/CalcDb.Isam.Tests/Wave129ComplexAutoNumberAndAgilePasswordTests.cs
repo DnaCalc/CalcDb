@@ -173,8 +173,11 @@ public sealed class Wave129ComplexAutoNumberAndAgilePasswordTests
     }
 
     [Fact]
-    public void EnsureComplexColumnId_allocates_distinct_sequential_ids_for_two_null_columns_and_respects_deferred_floor()
+    public void EnsureComplexColumnId_shares_row_level_id_across_null_columns_and_respects_deferred_floor()
     {
+        // Updated to match ACE 16 row-level shared ComplexAutoNumber (R-COMPLEX-1;
+        // evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put f910b433a2.a1 page 42/60;
+        // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator c152f0be3f.a1 TMulti).
         byte[] image = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTs), D);
         using var s = new EncryptedMemorySession(image);
 
@@ -200,7 +203,7 @@ public sealed class Wave129ComplexAutoNumberAndAgilePasswordTests
             FixedTsBits).Succeeded);
         s.Close();
 
-        // Insert a row via AddNew (allocating V1=1, V2=2 and setting TDEF+28=2).
+        // Insert a row via AddNew -> shared row-level ID V1=1, V2=1 and TDEF+28=1.
         TableDefinition defAfter = DecodeTableDef(s, "MultiCx");
         CatalogSnapshot cat1 = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
         CatalogEntry entry1 = cat1.Entries.Single(e => e.Name == "MultiCx");
@@ -212,15 +215,15 @@ public sealed class Wave129ComplexAutoNumberAndAgilePasswordTests
             Assert.True(frame0.AddNew().Succeeded);
             Assert.True(frame0.AssignNative(defAfter.Columns.Single(c => c.Name == "Name"), new NativeValue(NativeKind.Text) { Text = "r1" }).Succeeded);
             Assert.Equal(1, (int)frame0.Read(defAfter.Columns.Single(c => c.Name == "V1")).Value.Integer);
-            Assert.Equal(2, (int)frame0.Read(defAfter.Columns.Single(c => c.Name == "V2")).Value.Integer);
+            Assert.Equal(1, (int)frame0.Read(defAfter.Columns.Single(c => c.Name == "V2")).Value.Integer);
             UpdateOutcome u0 = frame0.Update();
             Assert.True(u0.Succeeded, u0.Detail ?? u0.Error?.ToString() ?? u0.Open.ToString());
         }
         s.Close();
-        Assert.Equal(2u, DecodeTableDef(s, "MultiCx").ComplexAutoNumber);
+        Assert.Equal(1u, DecodeTableDef(s, "MultiCx").ComplexAutoNumber);
 
         // Edit the existing row, clear both complex cells to Null in-buffer, and ensure both calls to
-        // EnsureComplexColumnId receive distinct sequential IDs (3 and 4) rather than colliding on 3.
+        // EnsureComplexColumnId share the newly allocated row-level ID (2) rather than advancing twice.
         defAfter = DecodeTableDef(s, "MultiCx");
         using (MutationSemantics sem1 = MutationSemantics.Compile(entry1.Name, defAfter, null, NoRules.Instance, D.IndexDescriptor))
         {
@@ -235,15 +238,15 @@ public sealed class Wave129ComplexAutoNumberAndAgilePasswordTests
             Assert.True(frame1.AssignNative(v2, NativeValue.Null).Succeeded);
             int? id1 = frame1.EnsureComplexColumnId(v1);
             int? id2 = frame1.EnsureComplexColumnId(v2);
-            Assert.Equal(3, id1);
-            Assert.Equal(4, id2);
+            Assert.Equal(2, id1);
+            Assert.Equal(2, id2);
             UpdateOutcome u1 = frame1.Update();
             Assert.True(u1.Succeeded, u1.Detail ?? u1.Error?.ToString() ?? u1.Open.ToString());
         }
         s.Close();
-        Assert.Equal(4u, DecodeTableDef(s, "MultiCx").ComplexAutoNumber);
+        Assert.Equal(2u, DecodeTableDef(s, "MultiCx").ComplexAutoNumber);
 
-        // Buffer a deferred close edit advancing ComplexAutoNumberFloor to 7 -> AddNew allocates 8 and 9!
+        // Buffer a deferred close edit advancing ComplexAutoNumberFloor to 7 -> AddNew allocates shared row ID 8!
         TableDefinition defDef = DecodeTableDef(s, "MultiCx");
         s.Workspace.AppendDeferredCloseEdits(
             s.Cache,
@@ -255,7 +258,7 @@ public sealed class Wave129ComplexAutoNumberAndAgilePasswordTests
             using var frame2 = new EditFrame(ctx2, cur2, s.Workspace);
             Assert.True(frame2.AddNew().Succeeded);
             Assert.Equal(8, (int)frame2.Read(defDef.Columns.Single(c => c.Name == "V1")).Value.Integer);
-            Assert.Equal(9, (int)frame2.Read(defDef.Columns.Single(c => c.Name == "V2")).Value.Integer);
+            Assert.Equal(8, (int)frame2.Read(defDef.Columns.Single(c => c.Name == "V2")).Value.Integer);
             frame2.CancelUpdate();
         }
     }

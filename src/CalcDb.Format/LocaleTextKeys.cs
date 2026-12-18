@@ -310,16 +310,18 @@ public static class LocaleTextKeys
 
     /// <summary>
     /// If <paramref name="order"/> overrides the character or digraph at <paramref name="index"/>, returns the
-    /// number of UTF-16 code units consumed by that override (always producing 1 positional offset).
+    /// number of UTF-16 code units consumed by that override and its positional offset advance (<see cref="OverrideWeight.SecondaryCount"/>).
     /// </summary>
-    public static bool TryGetOverrideAdvance(TextSortOrder order, ReadOnlySpan<char> units, int index, out int advanceChars)
+    public static bool TryGetOverrideAdvance(TextSortOrder order, ReadOnlySpan<char> units, int index, out int advanceChars, out int offsetAdvance)
     {
         if (TryGetOverride(order, units, index, out OverrideWeight weight))
         {
             advanceChars = weight.AdvanceChars;
+            offsetAdvance = weight.SecondaryCount;
             return true;
         }
         advanceChars = 0;
+        offsetAdvance = 0;
         return false;
     }
 

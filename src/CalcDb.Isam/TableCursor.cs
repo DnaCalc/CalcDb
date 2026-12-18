@@ -1291,77 +1291,135 @@ internal static class StoragePercentLanding
             return null;
         }
         int pages = scan.PageCount;
-        int? firstNonEmptyLive = null;
-        int? minNonEmptyLive = null;
-        for (int i = 0; i < pages; i++)
-        {
-            int? count = scan.LiveCount(i, out TraversalFailure? f);
-            if (count is null || f is not null)
-            {
-                refusal = CursorFailure.Storage;
-                return null;
-            }
-            if (count.Value > 0)
-            {
-                firstNonEmptyLive ??= count.Value;
-                minNonEmptyLive = minNonEmptyLive is int min ? Math.Min(min, count.Value) : count.Value;
-            }
-        }
-        if (firstNonEmptyLive is null)
+        if (pages <= 0)
         {
             refusal = CursorFailure.OutOfRange;
             return null;
         }
+
         // r-q72-q3 (Big 114p, M 28p) and r-cursor-1b/percent-table-pages: out-of-range bounds anchor on the
         // first non-empty page (M page 0 is empty, page 1 live=8, M -1% -> 3001) and the tightest/last
         // non-empty page (M has a live=1 page so 101% -> accepted, 103.6% -> 3001).
+        // BUG-REV-012: avoid O(N) full-table scans on normal in-range assignments (0 <= t <= pages) and clearly
+        // out-of-range assignments (t <= -1 or t >= pages + 1); inspect only the target or boundary pages needed.
         double t = percent * (double)pages / 100.0;
-        if (t <= -1.0 / Math.Max(firstNonEmptyLive ?? 1, 1) || t >= pages + 1.0 / Math.Max(minNonEmptyLive ?? 1, 1))
+        if (t <= -1.0 || t >= pages + 1.0)
         {
             refusal = CursorFailure.OutOfRange;
             return null;
         }
-        if (t >= pages)
+        if (t < 0.0)
         {
-            return null;
-        }
-        int page;
-        int rank;
-        if (t < 0)
-        {
-            page = 0;
-            rank = 0;
-        }
-        else
-        {
-            // r-q72-q3 (Big 49/50/51%, M 3.5..46.5%) and r-cursor-1b/percent-partial-population #74:
-            // k = floor(percent * pages / 100), page = max(k - 1, 0) (skipping empty pages forward),
-            // rank = floor(frac(percent / 100 * (k + 1)) * live).
-            int k = (int)Math.Floor(t);
-            page = Math.Max(k - 1, 0);
-            int? live = null;
-            while (page < pages)
+            int firstNonEmptyPage = -1;
+            int firstNonEmptyLive = 0;
+            for (int i = 0; i < pages; i++)
             {
-                live = scan.LiveCount(page, out TraversalFailure? f3);
-                if (live is null || f3 is not null)
+                int? count = scan.LiveCount(i, out TraversalFailure? f);
+                if (count is null || f is not null)
                 {
                     refusal = CursorFailure.Storage;
                     return null;
                 }
-                if (live.Value > 0)
+                if (count.Value > 0)
                 {
+                    firstNonEmptyPage = i;
+                    firstNonEmptyLive = count.Value;
                     break;
                 }
-                page++;
             }
-            if (page >= pages || live is not { } nonZeroLive || nonZeroLive == 0)
+            if (firstNonEmptyPage < 0 || t <= -1.0 / firstNonEmptyLive)
             {
+                refusal = CursorFailure.OutOfRange;
                 return null;
             }
-            double phase = (percent / 100.0) * (k + 1);
-            double frac = phase - Math.Floor(phase);
-            rank = Math.Min((int)Math.Floor(frac * nonZeroLive), nonZeroLive - 1);
+            RowId? firstRow = scan.RowAtRank(firstNonEmptyPage, 0, out TraversalFailure? fFirst);
+            if (fFirst is not null)
+            {
+                refusal = CursorFailure.Storage;
+            }
+            return firstRow;
         }
+        if (t >= pages)
+        {
+            if (t == pages)
+            {
+                for (int i = pages - 1; i >= 0; i--)
+                {
+                    int? count = scan.LiveCount(i, out TraversalFailure? f);
+                    if (count is null || f is not null)
+                    {
+                        refusal = CursorFailure.Storage;
+                        return null;
+                    }
+                    if (count.Value > 0)
+                    {
+                        return null;
+                    }
+                }
+                refusal = CursorFailure.OutOfRange;
+                return null;
+            }
+            // pages < t < pages + 1: accepted iff some non-empty page satisfies t < pages + 1 / live
+            // (equivalent to t < pages + 1 / minNonEmptyLive).
+            for (int i = pages - 1; i >= 0; i--)
+            {
+                int? count = scan.LiveCount(i, out TraversalFailure? f);
+                if (count is null || f is not null)
+                {
+                    refusal = CursorFailure.Storage;
+                    return null;
+                }
+                if (count.Value > 0 && t < pages + 1.0 / count.Value)
+                {
+                    return null;
+                }
+            }
+            refusal = CursorFailure.OutOfRange;
+            return null;
+        }
+
+        // r-q72-q3 (Big 49/50/51%, M 3.5..46.5%) and r-cursor-1b/percent-partial-population #74:
+        // k = floor(percent * pages / 100), page = max(k - 1, 0) (skipping empty pages forward),
+        // rank = floor(frac(percent / 100 * (k + 1)) * live).
+        int k = (int)Math.Floor(t);
+        int startPage = Math.Max(k - 1, 0);
+        int page = startPage;
+        int? live = null;
+        while (page < pages)
+        {
+            live = scan.LiveCount(page, out TraversalFailure? f3);
+            if (live is null || f3 is not null)
+            {
+                refusal = CursorFailure.Storage;
+                return null;
+            }
+            if (live.Value > 0)
+            {
+                break;
+            }
+            page++;
+        }
+        if (page >= pages || live is not { } nonZeroLive || nonZeroLive == 0)
+        {
+            for (int i = startPage - 1; i >= 0; i--)
+            {
+                int? prevCount = scan.LiveCount(i, out TraversalFailure? fPrev);
+                if (prevCount is null || fPrev is not null)
+                {
+                    refusal = CursorFailure.Storage;
+                    return null;
+                }
+                if (prevCount.Value > 0)
+                {
+                    return null;
+                }
+            }
+            refusal = CursorFailure.OutOfRange;
+            return null;
+        }
+        double phase = (percent / 100.0) * (k + 1);
+        double frac = phase - Math.Floor(phase);
+        int rank = Math.Min((int)Math.Floor(frac * nonZeroLive), nonZeroLive - 1);
         RowId? row = scan.RowAtRank(page, rank, out TraversalFailure? f4);
         if (f4 is not null)
         {

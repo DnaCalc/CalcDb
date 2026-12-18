@@ -1506,6 +1506,23 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, chkColUndecided ?? $"CHECK constraint '{chk.Name}' names column '{chk.ColumnName}', which table '{request.Name}' does not have");
             }
+            // II-11 §28 (BUG-REV-035): parse the CHECK expression and verify its column and literal kind match
+            // the target column's native type (mirroring AddCheckConstraint and MutationSemantics) before persisting
+            // any MSysObjects Type 9 CHECK row.
+            if (!CheckConstraintExpression.TryParse(chk.Expression, out CheckConstraintExpression? parsedChk, out string? chkExprFailure, allowCompoundAnd: true))
+            {
+                return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}': {chkExprFailure}");
+            }
+            if (!TryMatchFieldName(parsedChk!.ColumnName, fieldNames, out int chkExprColIdx, out string? chkExprColUndecided) || chkExprColIdx != chkColIdx)
+            {
+                return new SchemaRefusal(null, chkExprColUndecided ?? $"CHECK constraint '{chk.Name}' expression column '{parsedChk.ColumnName}' does not match '{chk.ColumnName}'");
+            }
+            byte chkColType = NativeTypeOf(request.Fields[chkColIdx].Type);
+            if ((parsedChk.LiteralKind == CheckLiteralKind.Long && chkColType != NativeTypes.Long)
+                || (parsedChk.LiteralKind == CheckLiteralKind.Text && chkColType != NativeTypes.Text))
+            {
+                return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}' on {request.Fields[chkColIdx].Name} (type 0x{chkColType:X2}) does not match {parsedChk.LiteralKind} literal");
+            }
             string chkDbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)request.Fields[chkColIdx].Name.Length}{request.Fields[chkColIdx].Name}";
             if (!TryEncodeCompressedLatin1Text(chkDbText, out byte[]? chkDbPayload, out string? chkDbFail)
                 || chkDbPayload!.Length > LongValuePlan.InlinePayloadMax)

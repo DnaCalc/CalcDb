@@ -1121,7 +1121,7 @@ public sealed class ConservativeRepairTests
             [new NewField("F\u00e9", NewFieldType.Long)],
             SchemaRoute.Ado,
             Indexes: [new NewIndex("PK_T_Chk", ["F\u00e9"], PrimaryKey: true)],
-            CheckConstraint: new NewCheckConstraint("CK_1", "Fe\u0301", "[F\u00e9] > 0"));
+            CheckConstraint: new NewCheckConstraint("CK_1", "Fe\u0301", "F\u00e9 > 0"));
         SchemaWriter writerChk = session.Writer();
         Assert.Null(writerChk.Check(formCReq));
         SchemaOutcome chkOut = writerChk.CreateTable(session.Workspace, formCReq, dateBits, dateBits);
@@ -1137,7 +1137,7 @@ public sealed class ConservativeRepairTests
                 [new NewField("ID", NewFieldType.Long)],
                 SchemaRoute.Ado,
                 Indexes: [new NewIndex("PK_T_Chk_Txn", ["ID"], PrimaryKey: true)],
-                CheckConstraint: new NewCheckConstraint("CK_Txn", "ID", "[ID] > 0")),
+                CheckConstraint: new NewCheckConstraint("CK_Txn", "ID", "ID > 0")),
             dateBits,
             dateBits);
         Assert.False(inTxnChk.Succeeded);
