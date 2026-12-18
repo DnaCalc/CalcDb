@@ -1,0 +1,189 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb",
+  "bookRefs": ["R-CAT-1", "R-SQL-2", "W-07", "II-04", "II-06", "II-11"],
+  "description": "Fresh ACCDB capturing full page bytes (keep: true) before and after each COUNTER DDL + INSERT step: (p0) empty database, (p1) C1(ID COUNTER(1), V LONG) + 2 inserts, (p2) CInc(ID COUNTER(100, 5), V LONG) + implicit/explicit-150/implicit inserts, (p3) CNeg(ID COUNTER(1, -1), V LONG) + implicit/explicit-(-10)/implicit inserts, and (p4) COvf(ID COUNTER(2147483647, 1), V LONG) + 3 inserts testing Int32 counter overflow. Reads back TableDef Fields metadata, rows, and DBEngine.Errors.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-counter-seed-inc.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q86-ddl-counter-seed-inc.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-counter-seed-inc.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE C1 (ID COUNTER(1), V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1a"},
+    {"op": "forEachItem", "target": "errs1a", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1a"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C1 (V) VALUES (10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C1 (V) VALUES (20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+
+    {"op": "observeFiles", "label": "p1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q86-ddl-counter-seed-inc.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-counter-seed-inc.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE CInc (ID COUNTER(100, 5), V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CInc (V) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CInc (ID, V) VALUES (150, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CInc (V) VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db2"},
+
+    {"op": "observeFiles", "label": "p2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q86-ddl-counter-seed-inc.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-counter-seed-inc.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db3"},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE CNeg (ID COUNTER(1, -1), V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CNeg (V) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CNeg (ID, V) VALUES (-10, 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO CNeg (V) VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db3"},
+
+    {"op": "observeFiles", "label": "p3", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "work:q86-ddl-counter-seed-inc.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-counter-seed-inc.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db4"},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE COvf (ID COUNTER(2147483647, 1), V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO COvf (V) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO COvf (V) VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs4b"},
+    {"op": "forEachItem", "target": "errs4b", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs4b"},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO COvf (V) VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs4c"},
+    {"op": "forEachItem", "target": "errs4c", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs4c"},
+    {"op": "invoke", "target": "db4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db4"},
+
+    {"op": "observeFiles", "label": "p4", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p4", "file": "work:q86-ddl-counter-seed-inc.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-counter-seed-inc.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbV"},
+    {"op": "invoke", "target": "dbV", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "C1"}], "bind": "tdC1"},
+    {"op": "invoke", "target": "tdC1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fC1"},
+    {"op": "forEachItem", "target": "fC1", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fC1"}, {"op": "release", "target": "tdC1"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "CInc"}], "bind": "tdCInc"},
+    {"op": "invoke", "target": "tdCInc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fCInc"},
+    {"op": "forEachItem", "target": "fCInc", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fCInc"}, {"op": "release", "target": "tdCInc"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "CNeg"}], "bind": "tdCNeg"},
+    {"op": "invoke", "target": "tdCNeg", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fCNeg"},
+    {"op": "forEachItem", "target": "fCNeg", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fCNeg"}, {"op": "release", "target": "tdCNeg"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "COvf"}], "bind": "tdCOvf"},
+    {"op": "invoke", "target": "tdCOvf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fCOvf"},
+    {"op": "forEachItem", "target": "fCOvf", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fCOvf"}, {"op": "release", "target": "tdCOvf"},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "dbV", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V FROM C1 ORDER BY V"}, {"type": "i4", "value": 4}], "bind": "rsC1"},
+    {"op": "loopUntil", "target": "rsC1", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsC1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsC1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsC1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsC1"},
+
+    {"op": "invoke", "target": "dbV", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V FROM CInc ORDER BY V"}, {"type": "i4", "value": 4}], "bind": "rsCInc"},
+    {"op": "loopUntil", "target": "rsCInc", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsCInc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsCInc", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsCInc", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsCInc"},
+
+    {"op": "invoke", "target": "dbV", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V FROM CNeg ORDER BY V"}, {"type": "i4", "value": 4}], "bind": "rsCNeg"},
+    {"op": "loopUntil", "target": "rsCNeg", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsCNeg", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsCNeg", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsCNeg", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsCNeg"},
+
+    {"op": "invoke", "target": "dbV", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, V FROM COvf ORDER BY V"}, {"type": "i4", "value": 4}], "bind": "rsCOvf"},
+    {"op": "loopUntil", "target": "rsCOvf", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsCOvf", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsCOvf", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsCOvf", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsCOvf"},
+
+    {"op": "invoke", "target": "dbV", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbV"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-verify", "keep": true, "pageSize": 4096}
+  ]
+}

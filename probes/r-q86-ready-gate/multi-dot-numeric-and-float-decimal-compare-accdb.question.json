@@ -1,0 +1,214 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb",
+  "bookRefs": ["R-EXPR-1", "W-02", "W-06", "II-08", "II-09"],
+  "description": "Fresh ACCDB with One(ID LONG PK) holding 1 row (1) and p0 page snapshot. Part A discriminates ACE 16's multi-dot numeric literal rule (r-def-expr-sql/expr-literals-numeric-suffix-radix call 140): a.b.c with a in 0..11, b in 0..59, c in 0..59 (leading zeros allowed) evaluates to VT_I2 0 (Integer), while 12.0.0, 11.60.0, 11.59.60, -1.2.3, 1.2.3E1, 1.2.3.4, 1..2, 1.2., and .1.2 fail with 3075 Syntax error in number. Part B discriminates FloatingAgainstDecimalCompare (r-expr-1b/num-sqr-exp-log-trig call 195 and Wave 74 open item) using verified VT_DECIMAL expressions ((1.5-1.5)=0m, (1.5-0.5)=1m, (1.5+0.5)=2m, fractional and 29-digit literals, plus one CDec(1) check documenting ACE 16 SQL error 3075): VarDecFromR8 (15 sig figs, <0.5E-28 -> 0m) / VarDecFromR4 (7 sig figs) with Double fallback on Decimal overflow (1E30, -1E30, 1E308, CDbl(Decimal.MaxValue)).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-multi-dot-float-dec.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE One (ID LONG CONSTRAINT PK_One PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO One (ID) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q86-multi-dot-float-dec.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-multi-dot-float-dec.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1.2.3 AS v, VarType(1.2.3) AS vt, TypeName(1.2.3) AS tn FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA1"},
+    {"op": "loopUntil", "target": "rsA1", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA1"},
+      {"op": "forEachItem", "target": "fsA1", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA1"},
+      {"op": "invoke", "target": "rsA1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1.2.2 AS v, VarType(1.2.2) AS vt, TypeName(1.2.2) AS tn FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA2"},
+    {"op": "loopUntil", "target": "rsA2", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA2"},
+      {"op": "forEachItem", "target": "fsA2", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA2"},
+      {"op": "invoke", "target": "rsA2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1.1.1 AS v, VarType(1.1.1) AS vt, TypeName(1.1.1) AS tn FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA3"},
+    {"op": "loopUntil", "target": "rsA3", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA3"},
+      {"op": "forEachItem", "target": "fsA3", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA3"},
+      {"op": "invoke", "target": "rsA3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 2.3.4 AS v, VarType(2.3.4) AS vt, TypeName(2.3.4) AS tn FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA4"},
+    {"op": "loopUntil", "target": "rsA4", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA4"},
+      {"op": "forEachItem", "target": "fsA4", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA4"},
+      {"op": "invoke", "target": "rsA4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 0.0.0 AS v, VarType(0.0.0) AS vt, TypeName(0.0.0) AS tn FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA5"},
+    {"op": "loopUntil", "target": "rsA5", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA5", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA5"},
+      {"op": "forEachItem", "target": "fsA5", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA5"},
+      {"op": "invoke", "target": "rsA5", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 5.6.7 AS v, VarType(5.6.7) AS vt, TypeName(5.6.7) AS tn FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA6"},
+    {"op": "loopUntil", "target": "rsA6", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA6", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA6"},
+      {"op": "forEachItem", "target": "fsA6", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA6"},
+      {"op": "invoke", "target": "rsA6", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA6"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 11.59.59 AS vMax, VarType(11.59.59) AS vtMax, 011.059.059 AS vPad, VarType(011.059.059) AS vtPad, 1.2.3 + 10 AS vAdd, VarType(1.2.3 + 10) AS vtAdd, TypeName(1.2.3 + 10) AS tnAdd FROM One"}, {"type": "i4", "value": 4}], "bind": "rsA7"},
+    {"op": "loopUntil", "target": "rsA7", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsA7", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA7"},
+      {"op": "forEachItem", "target": "fsA7", "bind": "f", "maxItems": 12, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsA7"},
+      {"op": "invoke", "target": "rsA7", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA7", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA7"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 12.0.0 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 11.60.0 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 11.59.60 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT -1.2.3 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1.2.3E1 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1.2.3.4 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1..2 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT 1.2. AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT .1.2 AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eA"},
+    {"op": "forEachItem", "target": "eA", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eA"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT VarType(1.5 - 1.5) AS vt0, VarType(1.5 - 0.5) AS vt1, VarType(1.5 + 0.5) AS vt2, VarType(1.5) AS vt15, VarType(79228162514264337593543950335) AS vtMax, VarType(1.0) AS vtLit10 FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB0"},
+    {"op": "loopUntil", "target": "rsB0", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsB0", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB0"},
+      {"op": "forEachItem", "target": "fsB0", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsB0"},
+      {"op": "invoke", "target": "rsB0", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Atn(1) * 4 = 3.141592653589793 AS PiEq, Atn(1) * 4 > 3.141592653589793 AS PiGt, Atn(1) * 4 < 3.141592653589793 AS PiLt, CDbl(3.141592653589793) = 3.141592653589793 AS DPiEq16, CDbl(3.141592653589793) = 3.14159265358979 AS DPiEq15, CDbl(3.141592653589793) < 3.141592653589793 AS DPiLt16 FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB1"},
+    {"op": "loopUntil", "target": "rsB1", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsB1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB1"},
+      {"op": "forEachItem", "target": "fsB1", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsB1"},
+      {"op": "invoke", "target": "rsB1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDbl(0) = (1.5 - 1.5) AS D0Eq, CDbl(1) = (1.5 - 0.5) AS D1Eq, CDbl(1.5) = 1.5 AS D15Eq, CDbl(1.5) < (1.5 + 0.5) AS D15Lt2, CDbl(0.1) = 0.1 AS D01Eq, CSng(1.5) = 1.5 AS S15Eq, CSng(0.1) = 0.1 AS S01Eq, CSng(0.1) > 0.1 AS S01Gt, CSng(1.2345678) = 1.234568 AS S7Eq, CSng(1.2345678) = 1.2345678 AS S8Eq FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB2"},
+    {"op": "loopUntil", "target": "rsB2", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsB2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB2"},
+      {"op": "forEachItem", "target": "fsB2", "bind": "f", "maxItems": 12, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsB2"},
+      {"op": "invoke", "target": "rsB2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDbl(1E30) = (1.5 - 0.5) AS D1E30Eq, CDbl(1E30) > (1.5 - 0.5) AS D1E30Gt, CDbl(-1E30) < (1.5 - 0.5) AS DM1E30Lt, CDbl(1E308) > (1.5 - 0.5) AS D1E308Gt, CSng(1E30) > (1.5 - 0.5) AS S1E30Gt FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB3"},
+    {"op": "loopUntil", "target": "rsB3", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsB3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB3"},
+      {"op": "forEachItem", "target": "fsB3", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsB3"},
+      {"op": "invoke", "target": "rsB3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDbl(79228162514264337593543950335) = 79228162514264337593543950335 AS MaxEq, CDbl(79228162514264337593543950335) = 79228162514264337593543950334 AS MaxEqM1, CDbl(79228162514264337593543950335) > 79228162514264337593543950334 AS MaxGtM1, CDbl(7.92281625142643E28) < 79228162514264337593543950335 AS UnderMaxLt, CDbl(1E-29) = (1.5 - 1.5) AS Tiny29Eq0, CDbl(1E-29) > (1.5 - 1.5) AS Tiny29Gt0, CDbl(1E-28) = (1.5 - 1.5) AS Tiny28Eq0, CDbl(1E-28) > (1.5 - 1.5) AS Tiny28Gt0 FROM One"}, {"type": "i4", "value": 4}], "bind": "rsB4"},
+    {"op": "loopUntil", "target": "rsB4", "member": "EOF", "maxIterations": 4, "body": [
+      {"op": "invoke", "target": "rsB4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB4"},
+      {"op": "forEachItem", "target": "fsB4", "bind": "f", "maxItems": 12, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fsB4"},
+      {"op": "invoke", "target": "rsB4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDec(1) AS v FROM One"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eB"},
+    {"op": "forEachItem", "target": "eB", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eB"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
