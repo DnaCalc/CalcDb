@@ -1029,7 +1029,11 @@ internal static class TextKeys
                         : r.Modifier;
                     if (s > 0)
                     {
-                        secondary[s - 1] += modifier;
+                        // ACE 16 wraps stacked combining-mark secondary weights modulo 256 (unsigned byte wrap, NOT
+                        // saturating): e.g. 'e' + 22x U+0301 gives 0x02 + 22*0x0C = 0x10A -> 0x0A, sorting before
+                        // 1x U+0301 = 0x0E (R-SORT-3, II-05, BUG-REV-092;
+                        // evidence/r-q80-ready-gate/stacked-combining-marks-index-accdb d744886997.a1 IX_S leaf p45).
+                        secondary[s - 1] = unchecked((byte)(secondary[s - 1] + modifier));
                     }
                     else
                     {

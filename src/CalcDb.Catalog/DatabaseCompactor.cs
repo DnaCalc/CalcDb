@@ -382,13 +382,51 @@ public static class DatabaseCompactor
     {
         if (isMdbToAccdb && srcObjects.Any(static o => o.ParentId == TablesContainerId && o.Name.Equals("MSysCompactError", StringComparison.OrdinalIgnoreCase)))
         {
-            // BUG-REV-021: MDB -> ACCDB synthesizes MSysCompactError into MSysObjects under TablesContainerId.
-            // If the source MDB already has an MSysCompactError table, refuse cleanly rather than emitting
-            // duplicate (ParentId, Name) entries in MSysObjects.ParentIdName.
-            return CompactResult.Fail(
-                CompactFailureKind.NotModelled,
-                "CompactDatabase from Jet 4 MDB to ACCDB when the source database already contains MSysCompactError is not recorded",
-                "NotModelled.CompactExistingMSysCompactError");
+            // R-REBUILD-1, II-06, BUG-REV-021 (evidence/r-q80-ready-gate/compact-mdb-existing-msyscompacterror-to-accdb
+            // 0d3919486e.a1): on MDB -> ACCDB, discard a pre-existing local MSysCompactError user table (Type == 1,
+            // plus its rows/ACEs) before step 11 synthesizes the fresh built-in MSysCompactError (-3831 / MSysACEs).
+            // Non-local objects (saved queries or linked tables) named MSysCompactError or relationships/FKs
+            // referencing MSysCompactError are unrecorded and stay refused cleanly.
+            List<SourceObjectRow> matchingCompactErrors =
+            [
+                .. srcObjects.Where(static o => o.ParentId == TablesContainerId && o.Name.Equals("MSysCompactError", StringComparison.OrdinalIgnoreCase)),
+            ];
+            if (matchingCompactErrors.Any(o => o.Type != d.Catalog.LocalTableType))
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    "CompactDatabase from Jet 4 MDB to ACCDB when a non-local object (query or linked table) named MSysCompactError exists under Tables is not recorded",
+                    "NotModelled.CompactNonLocalMSysCompactError");
+            }
+            HashSet<int> discardedCompactErrorIds = [.. matchingCompactErrors.Select(static o => o.Id)];
+            bool referencedByFk = userTables.Any(ut =>
+                !discardedCompactErrorIds.Contains(ut.Object.Id)
+                && ut.Definition.LogicalIndexes.Any(li => li.RelatedTable != 0 && discardedCompactErrorIds.Contains((int)li.RelatedTable)));
+            bool referencedByRel = false;
+            if (!referencedByFk && srcRels.Count > 0)
+            {
+                ColumnDescriptor? szObjCol = srcRelsDef.Columns.FirstOrDefault(static c => c.Name.Equals("szObject", StringComparison.OrdinalIgnoreCase));
+                ColumnDescriptor? szRefCol = srcRelsDef.Columns.FirstOrDefault(static c => c.Name.Equals("szReferencedObject", StringComparison.OrdinalIgnoreCase));
+                foreach (SourceRawRow relRow in srcRels)
+                {
+                    if ((szObjCol is not null && TryReadText(relRow, szObjCol, out string? objName, out _) && string.Equals(objName, "MSysCompactError", StringComparison.OrdinalIgnoreCase))
+                        || (szRefCol is not null && TryReadText(relRow, szRefCol, out string? refName, out _) && string.Equals(refName, "MSysCompactError", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        referencedByRel = true;
+                        break;
+                    }
+                }
+            }
+            if (referencedByFk || referencedByRel)
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    "CompactDatabase from Jet 4 MDB to ACCDB when a pre-existing MSysCompactError table participates in a relationship or foreign key is not recorded",
+                    "NotModelled.CompactRelatedMSysCompactError");
+            }
+            srcObjects = [.. srcObjects.Where(o => !discardedCompactErrorIds.Contains(o.Id))];
+            userTables = [.. userTables.Where(ut => !discardedCompactErrorIds.Contains(ut.Object.Id))];
+            srcAces = [.. srcAces.Where(a => !discardedCompactErrorIds.Contains(a.ObjectId))];
         }
 
         uint sortTypeInfo = NewDatabaseSynthesizer.PackSortOrder(targetSort);
@@ -1187,10 +1225,10 @@ public static class DatabaseCompactor
         }
         else if (source.Rows.Count == 0)
         {
-            return CompactResult.Fail(
-                CompactFailureKind.NotModelled,
-                $"table '{source.Object.Name}' has ComplexAutoNumber={srcDef.ComplexAutoNumber} with 0 live rows (empty used complex counter reset is not recorded)",
-                "NotModelled.CompactEmptyUsedComplexAutoNumber");
+            // R-REBUILD-1, R-COMPLEX-1, II-06 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb
+            // d1d4396056.a1): ACCDB -> ACCDB resets ComplexAutoNumber (TDEF+28) to 0 whenever the table has 0 live
+            // rows (TAllDel 3->0, TAllDelWhere 3->0, TEmptyAfterEmptyInsert 2->0).
+            newComplexAutoNumber = 0u;
         }
         else if (srcDef.ComplexAutoNumber == uint.MaxValue)
         {

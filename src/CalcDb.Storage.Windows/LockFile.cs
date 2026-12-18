@@ -42,8 +42,69 @@ public sealed class LockFile : IDisposable
     /// <summary>The slot this session holds, from 1.</summary>
     public int Slot { get; }
 
+    /// <summary>
+    /// Companion lock-file path beside <paramref name="databasePath"/> (<c>.ldb</c> for Jet 4 MDB/MDE, <c>.laccdb</c>
+    /// for ACE 12+ ACCDB/ACCDE; R-LOCK-2, II-09 §3, BUG-REV-006;
+    /// <c>evidence/r-q80-ready-gate/lockfile-extension-mde-accde-and-custom-ext</c> <c>d3d754280a.a1</c>).
+    /// Determined strictly by the database file's page-0 format header when the file exists and carries a recognized
+    /// Jet 4 or ACE header, falling back to filename extension (<c>.mdb</c>/<c>.mde</c> -&gt; <c>.ldb</c>) otherwise.
+    /// </summary>
     public static string PathFor(string databasePath) =>
-        System.IO.Path.ChangeExtension(databasePath, databasePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase) ? ".ldb" : ".laccdb");
+        PathFor(
+            databasePath,
+            isJet4: TrySniffIsJet4Header(databasePath, out bool isJet4)
+                ? isJet4
+                : databasePath.EndsWith(".mdb", StringComparison.OrdinalIgnoreCase)
+                    || databasePath.EndsWith(".mde", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Companion lock-file path beside <paramref name="databasePath"/> for an already-known format.</summary>
+    public static string PathFor(string databasePath, bool isJet4) =>
+        System.IO.Path.ChangeExtension(databasePath, isJet4 ? ".ldb" : ".laccdb");
+
+    private static bool TrySniffIsJet4Header(string databasePath, out bool isJet4)
+    {
+        isJet4 = false;
+        if (string.IsNullOrEmpty(databasePath) || !System.IO.File.Exists(databasePath))
+        {
+            return false;
+        }
+        try
+        {
+            using var stream = new FileStream(databasePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> header = stackalloc byte[24];
+            int total = 0;
+            while (total < header.Length)
+            {
+                int read = stream.Read(header[total..]);
+                if (read == 0)
+                {
+                    return false;
+                }
+                total += read;
+            }
+            if (!header[..4].SequenceEqual("\0\x01\0\0"u8))
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> signature = header.Slice(4, 16);
+            byte version = header[20];
+            if (signature.SequenceEqual("Standard Jet DB\0"u8) && version == 1)
+            {
+                isJet4 = true;
+                return true;
+            }
+            if (signature.SequenceEqual("Standard ACE DB\0"u8) && version is 2 or 3 or 5 or 6)
+            {
+                isJet4 = false;
+                return true;
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// Probe the companion lock file for an actively locked slot (<see cref="SlotLockBase"/> + 1..<see cref="MaxSlots"/>)
