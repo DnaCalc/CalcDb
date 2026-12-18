@@ -8645,7 +8645,11 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 // reading a non-ASCII 42-byte ExtendedDateTime payload (stored by ADO VT_DATE as a raw OLE DB DBTIMESTAMP)
                 // via DAO Dynaset (type 2) or Snapshot (type 4) Field.Value on ACCDB returns a null-pointer VT_BSTR
                 // (display "null BSTR pointer") with zero Errors. Unrecorded neighbours (Collect, GetRows, MDB, ForwardOnly) stay refused by name.
-                if (!fromCollect && !fromGetRows && !recordset.IsMdb && recordset.RecordsetType is 2 or 4)
+                if (!fromCollect
+                    && !fromGetRows
+                    && !recordset.IsMdb
+                    && recordset.RecordsetType is 2 or 4
+                    && readColumn.Origin == ColumnOrigin.BaseColumn)
                 {
                     return CallResult.Of(OwnedVariant.NullBstr());
                 }

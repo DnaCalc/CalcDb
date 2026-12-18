@@ -86,7 +86,8 @@ internal static class AdoSqlErrors
     /// <summary>
     /// Client Static (3, 3, 1) <c>Field.Value</c> on an ASCII DATETIME2 value whose ACE 0-based-month <c>DBTIMESTAMP</c>
     /// cannot convert to OLE <c>VT_DATE</c> (<c>evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where</c>
-    /// c92cc58be8.a1 #235, #240): Microsoft Cursor Engine <c>0x80040E21</c>, NativeError 0, SQLState "", helpContext 0, IErrorInfo guid Guid.Empty.
+    /// c92cc58be8.a1 #235, #240): Microsoft Cursor Engine <c>0x80040E21</c>, helpContext 0, IErrorInfo guid Guid.Empty.
+    /// <c>Connection.Errors</c> <c>SQLState</c>/<c>NativeError</c> are not observed in <c>c92cc58be8.a1</c> and stay refused by name.
     /// </summary>
     public static MappedProviderError CursorEngineDateTime2ConversionFailure() => new(
         AdoObject.CursorEngineFailure(AdoObject.HResultErrorsOccurred, "Multiple-step operation generated errors. Check each status value."),
@@ -96,8 +97,8 @@ internal static class AdoSqlErrors
             "Multiple-step operation generated errors. Check each status value.",
             "",
             0,
-            "",
-            0));
+            null,
+            null));
 
     /// <summary>Empty command text on Recordset.Open (r-ado-1b/rs-open-by-properties #72).</summary>
     public static MappedProviderError CommandTextNotSet() => Make(

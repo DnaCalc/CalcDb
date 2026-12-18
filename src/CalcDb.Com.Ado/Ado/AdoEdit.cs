@@ -963,16 +963,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Date)
         {
             // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #47-#67,
-            // after-ado-close page 49 IX_D & page 51): ADO AddNew/Update VT_DATE into a single-column non-unique ascending
-            // indexed DATETIME2 column stores the raw 42-byte DBTIMESTAMP and indexes it with the standard 55-byte chunk key.
-            // Unrecorded indexed neighbours (existing-row Edit, UNIQUE, DESC, or multi-column indexes) stay refused by name.
+            // after-ado-close page 49 IX_D & page 51): ADO (2, 1, 3) SQL SELECT AddNew/Update VT_DATE into a single
+            // single-column non-unique ascending indexed DATETIME2 column stores the raw 42-byte DBTIMESTAMP and
+            // indexes it with the standard 55-byte chunk key. Unrecorded indexed neighbours (non-(2,1,3) cursors,
+            // existing-row Edit, UNIQUE, DESC, composite, or multiple indexes on the column) stay refused by name.
+            int matchingIndexes = 0;
             foreach (PhysicalIndex idx in _table.PhysicalIndexes)
             {
                 foreach (IndexColumn ic in idx.Columns)
                 {
                     if (ic.PhysicalNumber == col.PhysicalNumber)
                     {
-                        bool recordedIndexedAddNew = _frame.Mode == EditMode.AddNew
+                        matchingIndexes++;
+                        bool recordedIndexedAddNew = IsRecordedOptimisticSelectKeyset
+                            && _frame.Mode == EditMode.AddNew
+                            && matchingIndexes == 1
                             && idx.Columns.Count == 1
                             && ic.Ascending
                             && !idx.Unique(_session.Format.IndexDescriptor);
@@ -980,7 +985,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                         {
                             refusal = Failure.NotModelled(
                                 "NotModelled.AdoIndexedDateTime2Put",
-                                $"Field.Value assignment of Date into indexed DATETIME2 column '{col.Name}' (mode={_frame.Mode}, cols={idx.Columns.Count}, asc={ic.Ascending}, unique={idx.Unique(_session.Format.IndexDescriptor)}) is not recorded");
+                                $"Field.Value assignment of Date into indexed DATETIME2 column '{col.Name}' (mode={_frame.Mode}, optSelect={IsRecordedOptimisticSelectKeyset}, idxCount={matchingIndexes}, cols={idx.Columns.Count}, asc={ic.Ascending}, unique={idx.Unique(_session.Format.IndexDescriptor)}) is not recorded");
                             return false;
                         }
                     }

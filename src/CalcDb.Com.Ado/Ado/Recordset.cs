@@ -926,11 +926,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
                 if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
                 {
-                    if (_context.CursorType != 0)
+                    if (!IsRecordedForwardOnlyCorruptDateTime2Context)
                     {
                         failure = Failure.NotModelled(
                             "NotModelled.AdoCorruptDateTime2Read",
-                            $"ADO server cursor (type={_context.CursorType}) read of non-ASCII DATETIME2 column '{desc.Name}' is not recorded");
+                            $"ADO server cursor (route={_context.Route}, type={_context.CursorType}, lock={_context.LockType}) read of non-ASCII DATETIME2 column '{desc.Name}' is not recorded");
                         return true;
                     }
                     (_corruptDateTime2Columns ??= []).Add(ordinal);
@@ -1104,6 +1104,12 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         _plan.Dispose();
     }
 
+    private bool IsRecordedForwardOnlyCorruptDateTime2Context =>
+        !_context.IsMdb
+        && _context.CursorType == 0
+        && _context.LockType == 1
+        && _context.Route is AdoSelectRoute.ConnectionExecuteSql or AdoSelectRoute.RecordsetOpenSql;
+
     internal bool TryReadDateTime2ActualSize(int ordinal, out int actualSize, out Failure? failure)
     {
         actualSize = 0;
@@ -1133,7 +1139,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
                 if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
                 {
-                    if (_context.CursorType == 0)
+                    if (IsRecordedForwardOnlyCorruptDateTime2Context)
                     {
                         // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #103):
                         // Forward-only server cursor Field.ActualSize returns 42 on an unpoisoned non-ASCII 42-byte DATETIME2 cell.
@@ -2117,9 +2123,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Put("CacheSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutCacheSize(args[0]))
         .Get("PageSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._pageSize))
         .Put("PageSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutPageSize(args[0]))
-        .Get("PageCount", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetPageCount())
-        .Get("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetAbsolutePage())
-        .Put("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutAbsolutePage(args[0]))
+        .Get("PageCount", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("PageCount") ?? ((RecordsetObject)self).GetPageCount())
+        .Get("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("AbsolutePage") ?? ((RecordsetObject)self).GetAbsolutePage())
+        .Put("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("AbsolutePage") ?? ((RecordsetObject)self).PutAbsolutePage(args[0]))
         .Get("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetSource())
         .Put("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSource(args[0]))
         .PutRef("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSourceRef(args[0]))
@@ -2132,9 +2138,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Get("EOF", (self, args) => ((RecordsetObject)self).GetEof())
         .Get("RecordCount", (self, args) => ((RecordsetObject)self).GetRecordCount())
         .Get("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetAbsolutePosition())
-        .Put("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutAbsolutePosition(args[0]))
-        .Get("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetBookmark())
-        .Put("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutBookmark(args[0]))
+        .Put("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("AbsolutePosition") ?? ((RecordsetObject)self).PutAbsolutePosition(args[0]))
+        .Get("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Bookmark") ?? ((RecordsetObject)self).GetBookmark())
+        .Put("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Bookmark") ?? ((RecordsetObject)self).PutBookmark(args[0]))
         .Method("CompareBookmarks", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).CompareBookmarks(args[0], args[1]))
         .Get("EditMode", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetEditMode())
         .Get("Status", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetStatus())
@@ -2146,11 +2152,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Method("Open", (self, args) => ((RecordsetObject)self).Open(args))
         .Method("Close", (self, args) => ((RecordsetObject)self).Close())
         .Method("Cancel", (self, args) => ((RecordsetObject)self).Cancel())
-        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveFirst())
-        .Method("MoveLast", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveLast())
+        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("MoveFirst") ?? ((RecordsetObject)self).MoveFirst())
+        .Method("MoveLast", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("MoveLast") ?? ((RecordsetObject)self).MoveLast())
         .Method("MoveNext", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveNext())
-        .Method("MovePrevious", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MovePrevious())
-        .Method("Move", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Move(args[0], args.Length > 1 ? args[1] : 0))
+        .Method("MovePrevious", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("MovePrevious") ?? ((RecordsetObject)self).MovePrevious())
+        .Method("Move", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Move") ?? ((RecordsetObject)self).Move(args[0], args.Length > 1 ? args[1] : 0))
         .Method("NextRecordset", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).NextRecordset())
         // Server keyset immediate editing (W-09/immediate-edit) and client batch/optimistic editing (W-09/edit-client-batch).
         .Method("AddNew", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).AddNew(args))
@@ -2165,17 +2171,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Method("Seek", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Seek(args))
         .Get("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetIndex())
         .Put("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutIndex(args[0]))
-        .Method("Clone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
-        .Method("_xClone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
+        .Method("Clone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Clone") ?? ((RecordsetObject)self).Clone(args))
+        .Method("_xClone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Clone") ?? ((RecordsetObject)self).Clone(args))
         .Get("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetFilter())
-        .Put("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutFilter(args[0]))
+        .Put("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Filter") ?? ((RecordsetObject)self).PutFilter(args[0]))
         .Get("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetSort())
-        .Put("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSort(args[0]))
-        .Method("Find", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Find(args))
-        .Method("GetRows", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? AdoBulk.GetRows((RecordsetObject)self, args))
-        .Method("GetString", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? AdoBulk.GetString((RecordsetObject)self, args))
-        .Method("Save", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Save(args))
-        .Method("_xSave", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Save(args));
+        .Put("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Sort") ?? ((RecordsetObject)self).PutSort(args[0]))
+        .Method("Find", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Find") ?? ((RecordsetObject)self).Find(args))
+        .Method("GetRows", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("GetRows") ?? AdoBulk.GetRows((RecordsetObject)self, args))
+        .Method("GetString", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("GetString") ?? AdoBulk.GetString((RecordsetObject)self, args))
+        .Method("Save", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Save") ?? ((RecordsetObject)self).Save(args))
+        .Method("_xSave", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Save") ?? ((RecordsetObject)self).Save(args));
 
     private int _requestedCursorType;     // adOpenForwardOnly (0)
     private int _requestedLockType = 1;   // adLockReadOnly (1)
@@ -3061,6 +3067,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         return Object(FieldsCollection);
     }
+
+    private CallResult? RefuseIfClientDeferredFetchError(string operation) =>
+        _rows is MemoryRowSource { ClientDeferredFetchError: not null }
+            ? CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoClientDeferredFetchErrorOp",
+                $"Recordset.{operation} on a client static Recordset with a deferred provider E_FAIL row is not recorded"))
+            : null;
 
     private CallResult? EnsureReadyForRead()
     {

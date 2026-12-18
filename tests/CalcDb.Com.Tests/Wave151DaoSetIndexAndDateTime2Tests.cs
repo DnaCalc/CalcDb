@@ -184,6 +184,12 @@ public sealed unsafe class Wave151DaoSetIndexAndDateTime2Tests : IDisposable
         Assert.Equal(5, Int32Of(Get(fid, "Value")));
         Assert.Equal(40, Int32Of(Get(fn, "Value")));
 
+        // Gate 4 Finding #2: unrecorded operations while stale BOF/EOF/NoMatch flags are active refuse honestly by name.
+        Assert.StartsWith("NotModelled.SetIndexStaleBoundaryOp", Fail(Method(rs, "GetRows", 1)).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.SetIndexStaleBoundaryOp", Fail(Method(rs, "Move", 1)).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.SetIndexStaleBoundaryOp", Fail(Method(rs, "MoveNext")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.SetIndexStaleBoundaryOp", Fail(Get(rs, "Bookmark")).Description, StringComparison.Ordinal);
+
         // Calls 88..91: MovePrevious from stale-EOF + row 0 -> BOF=-1, EOF=-1, Field.Value -> 3021!
         OkVoid(Method(rs, "MovePrevious"));
         Assert.True(BoolOf(Get(rs, "BOF")));
@@ -559,6 +565,15 @@ public sealed unsafe class Wave151DaoSetIndexAndDateTime2Tests : IDisposable
         Assert.Equal(unchecked((int)0x80004005), cliCount.Scode);
         Assert.Equal("Microsoft Cursor Engine", cliCount.Source);
         Assert.Equal("Data provider or other service returned an E_FAIL status.", cliCount.Description);
+
+        // Gate 4 Finding #1: unrecorded operations on Client Static with deferred E_FAIL row refuse cleanly without crashing.
+        Assert.StartsWith("NotModelled.AdoClientDeferredFetchErrorOp", Fail(Put(rsCli, "Sort", "ID")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.AdoClientDeferredFetchErrorOp", Fail(Put(rsCli, "Filter", "ID = 1")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.AdoClientDeferredFetchErrorOp", Fail(Method(rsCli, "Clone")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.AdoClientDeferredFetchErrorOp", Fail(Method(rsCli, "MoveLast")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.AdoClientDeferredFetchErrorOp", Fail(Get(rsCli, "Bookmark")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.AdoClientDeferredFetchErrorOp", Fail(Get(rsCli, "PageCount")).Description, StringComparison.Ordinal);
+
         OkVoid(Method(rsCli, "Close"));
 
         // Negative boundary: Client Static (3, 3, 1) whose row 0 is corrupt DATETIME2 refuses by name.
@@ -663,6 +678,13 @@ public sealed unsafe class Wave151DaoSetIndexAndDateTime2Tests : IDisposable
         Assert.Equal(unchecked((int)0x80040E21), r3.Scode);
         Assert.Equal("Microsoft Cursor Engine", r3.Source);
         Assert.Equal("Multiple-step operation generated errors. Check each status value.", r3.Description);
+        // Gate 4 Finding #4: unobserved NativeError/SQLState on Cursor Engine 0x80040E21 refuse honestly by name.
+        DispatchObject errs3 = As<DispatchObject>(Get(cn, "Errors"));
+        Assert.Equal(1, Int32Of(Get(errs3, "Count")));
+        DispatchObject err3 = As<DispatchObject>(Get(errs3, "Item", 0));
+        Assert.StartsWith("NotModelled.AdoErrorDetail", Fail(Get(err3, "NativeError")).Description, StringComparison.Ordinal);
+        Assert.StartsWith("NotModelled.AdoErrorDetail", Fail(Get(err3, "SQLState")).Description, StringComparison.Ordinal);
+        ClearConnectionErrors(cn);
         OkVoid(Method(ac, "MoveNext"));
 
         // Row 4: 9999-12-31 (Nov 31 invalid) -> ActualSize 16, Value fails Cursor Engine 0x80040E21

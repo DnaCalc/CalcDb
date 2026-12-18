@@ -20,10 +20,12 @@ namespace CalcDb.Com.Tests;
 /// <summary>
 /// Wave 150 Track 1 DAO tests (<c>R-DAO-1</c>, <c>EXT-READ</c>, <c>R-COMPLEX-1</c>, <c>CX-ATT</c>):
 /// <list type="bullet">
-/// <item>DAO Snapshot (<c>type=4</c>) <c>Field.Value</c> readback of non-ASCII 42-byte raw <c>DBTIMESTAMP</c>
-/// <c>DATETIME2</c> payloads written via ADO <c>VT_DATE</c> (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c>,
-/// <c>312634245f.a2</c> steps <c>177</c>, <c>185[0..7]</c>) returning <c>VT_BSTR ""</c> with zero <c>DBEngine.Errors</c>,
-/// while keeping unrecorded cursor types (<c>Table</c>, <c>Dynaset</c>, <c>ForwardOnly</c>, <c>Collect</c>) refused by name
+/// <item>DAO Snapshot (<c>type=4</c>), SELECT Dynaset (<c>type=2</c>), and Table (<c>type=1</c>) <c>Field.Value</c> readback
+/// of non-ASCII 42-byte raw <c>DBTIMESTAMP</c> <c>DATETIME2</c> payloads written via ADO <c>VT_DATE</c>
+/// (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c>, <c>312634245f.a2</c> steps <c>177</c>, <c>185[0..7]</c>;
+/// <c>evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb</c>, <c>1f7121b281.a1</c> #251, #283, #315)
+/// returning null-pointer <c>VT_BSTR</c> with zero <c>DBEngine.Errors</c>, while keeping unrecorded neighbours
+/// (<c>ForwardOnly</c>, <c>Collect</c>, <c>GetRows</c>, Table-opened <c>Dynaset</c>/<c>Snapshot</c>) refused by name
 /// (<c>NotModelled.DaoNonAsciiDateTime2Read</c>).</item>
 /// <item>Complex child <c>Recordset2.AddNew()</c> after a failed <c>Update()</c> on Attachment duplicate <c>3820</c>
 /// (<c>evidence/r-cplx-rebuild/att-load-variants</c>, <c>c481913d20.a1</c> calls <c>74..166</c>) and scalar MVF
