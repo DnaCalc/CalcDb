@@ -383,7 +383,7 @@ public sealed unsafe class Wave136AdoPropertiesSmp104Tests : IDisposable
         ConnectionObject cn = OpenAce(path);
 
         // 1) Pure base-column SELECT on Client Optimistic (3, 3, 3) (ClientBatchRowSource path):
-        //    KEYCOLUMN, BASECOLUMNNAME, BASETABLENAME, ISAUTOINCREMENT, case-insensitive lookup, and OPTIMIZE toggle.
+        //    KEYCOLUMN, BASECOLUMNNAME, BASETABLENAME, ISAUTOINCREMENT, case-insensitive lookup, and OPTIMIZE put rules.
         AdoRecordsetObject rsCliBase = CreateAdoRecordset();
         OkVoid(Put(rsCliBase, "CursorLocation", 3));
         OkVoid(Method(rsCliBase, "Open", "SELECT CustomerID, CustName FROM Customers ORDER BY CustomerID", cn, 3, 3, 1));
@@ -401,25 +401,34 @@ public sealed unsafe class Wave136AdoPropertiesSmp104Tests : IDisposable
         Assert.Equal("Customers", Str(Get(As<AdoPropertyObject>(Get(pkProps, "Item", "BASETABLENAME")), "Value")));
         Assert.True(BoolVal(Get(As<AdoPropertyObject>(Get(pkProps, "Item", "KEYCOLUMN")), "Value")));
         Assert.True(BoolVal(Get(As<AdoPropertyObject>(Get(pkProps, "Item", "ISAUTOINCREMENT")), "Value")));
-
-        // OPTIMIZE toggles True/False; non-Boolean put and puts on other field properties refuse E_NOTIMPL.
-        AdoPropertyObject opt = As<AdoPropertyObject>(Get(pkProps, "Item", "optimize"));
-        Assert.False(BoolVal(Get(opt, "Value")));
-        OkVoid(Put(opt, "Value", true));
-        Assert.True(BoolVal(Get(opt, "Value")));
-        OkVoid(Put(opt, "Value", false));
-        Assert.False(BoolVal(Get(opt, "Value")));
-        Assert.Equal(HResults.E_NOTIMPL, Fail(Put(opt, "Value", 1)).Scode);
+        // Writing OPTIMIZE on PK/AutoNumber column, non-recorded Client Field.Properties BSTR miss, and out-of-range ordinal stay E_NOTIMPL.
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Put(As<AdoPropertyObject>(Get(pkProps, "Item", "OPTIMIZE")), "Value", true)).Scode);
         Assert.Equal(HResults.E_NOTIMPL, Fail(Put(As<AdoPropertyObject>(Get(pkProps, "Item", "KEYCOLUMN")), "Value", false)).Scode);
         Assert.Equal(HResults.E_NOTIMPL, Fail(Get(pkProps, "Item", 9)).Scode);
-        AssertPropertyNotFound(Get(pkProps, "Item", "NoSuchFieldProp"));
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Get(pkProps, "Item", "NoSuchFieldProp")).Scode);
 
+        // Non-PK base column CustName: OPTIMIZE accepts True; False and non-Boolean puts stay E_NOTIMPL.
         AdoPropertiesObject nameProps = As<AdoPropertiesObject>(Get(As<AdoFieldObject>(Get(cliFields, "Item", "CustName")), "Properties"));
         Assert.False(BoolVal(Get(As<AdoPropertyObject>(Get(nameProps, "Item", "KEYCOLUMN")), "Value")));
         Assert.False(BoolVal(Get(As<AdoPropertyObject>(Get(nameProps, "Item", "ISAUTOINCREMENT")), "Value")));
+        AdoPropertyObject opt = As<AdoPropertyObject>(Get(nameProps, "Item", "optimize"));
+        Assert.False(BoolVal(Get(opt, "Value")));
+        OkVoid(Put(opt, "Value", true));
+        Assert.True(BoolVal(Get(opt, "Value")));
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Put(opt, "Value", false)).Scode);
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Put(opt, "Value", 1)).Scode);
         OkVoid(Method(rsCliBase, "Close"));
 
-        // 2) Unrecorded expression shapes (constant, multi-column, AutoNumber/PK expression) refuse Field.Properties by name.
+        // 2) Unrecorded expression shapes (constant, multi-column, AutoNumber/PK expression) refuse Field.Properties by name;
+        //    non-PlainSingleTable shapes (DISTINCT, JOIN) refuse Field.Properties by name;
+        //    expression OPTIMIZE put on Client (3, 3, 3) stays E_NOTIMPL.
+        AdoRecordsetObject rsExprOpt = CreateAdoRecordset();
+        OkVoid(Put(rsExprOpt, "CursorLocation", 3));
+        OkVoid(Method(rsExprOpt, "Open", "SELECT CustomerID, Balance * 2 AS DoubleBal FROM Customers ORDER BY CustomerID", cn, 3, 3, 1));
+        AdoPropertiesObject exprFp = As<AdoPropertiesObject>(Get(As<AdoFieldObject>(Get(As<AdoFieldsObject>(Get(rsExprOpt, "Fields")), "Item", "DoubleBal")), "Properties"));
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Put(As<AdoPropertyObject>(Get(exprFp, "Item", "OPTIMIZE")), "Value", true)).Scode);
+        OkVoid(Method(rsExprOpt, "Close"));
+
         string[] unrecordedExprQueries =
         [
             "SELECT 1 + 1 AS ConstVal FROM Customers",
@@ -439,15 +448,53 @@ public sealed unsafe class Wave136AdoPropertiesSmp104Tests : IDisposable
                 Assert.Contains("NotModelled.AdoFieldPropertiesExpression", exprFail.Description, StringComparison.Ordinal);
                 OkVoid(Method(rsExpr, "Close"));
             }
+
+            foreach (string shapeSql in new[]
+            {
+                "SELECT DISTINCT CustomerID FROM Customers",
+                "SELECT a.CustomerID, b.CustName FROM Customers AS a INNER JOIN Customers AS b ON a.CustomerID = b.CustomerID",
+            })
+            {
+                AdoRecordsetObject rsShape = CreateAdoRecordset();
+                OkVoid(Put(rsShape, "CursorLocation", loc));
+                OkVoid(Method(rsShape, "Open", shapeSql, cn, cur, lck, 1));
+                AdoFieldObject f0 = As<AdoFieldObject>(Get(As<AdoFieldsObject>(Get(rsShape, "Fields")), "Item", 0));
+                Failure shapeFail = Fail(Get(f0, "Properties"));
+                Assert.Equal(HResults.E_NOTIMPL, shapeFail.Scode);
+                Assert.Contains("NotModelled.AdoFieldPropertiesSource", shapeFail.Description, StringComparison.Ordinal);
+                OkVoid(Method(rsShape, "Close"));
+            }
         }
 
-        // 3) Out-of-range ordinal on Server Keyset Field.Properties stays E_NOTIMPL.
+        // 3) Out-of-range ordinal on Server Keyset Field.Properties and unrecorded BSTR miss on Server ForwardOnly Recordset.Properties stay E_NOTIMPL.
         AdoRecordsetObject rsSrv = CreateAdoRecordset();
         OkVoid(Put(rsSrv, "CursorLocation", 2));
         OkVoid(Method(rsSrv, "Open", "SELECT CustomerID FROM Customers", cn, 1, 3, 1));
         AdoPropertiesObject srvFp = As<AdoPropertiesObject>(Get(As<AdoFieldObject>(Get(As<AdoFieldsObject>(Get(rsSrv, "Fields")), "Item", 0)), "Properties"));
         Assert.Equal(HResults.E_NOTIMPL, Fail(Get(srvFp, "Item", 5)).Scode);
         OkVoid(Method(rsSrv, "Close"));
+
+        AdoRecordsetObject rsFwd = CreateAdoRecordset();
+        OkVoid(Put(rsFwd, "CursorLocation", 2));
+        OkVoid(Method(rsFwd, "Open", "SELECT CustomerID FROM Customers", cn, 0, 1, 1));
+        AdoPropertiesObject fwdRp = As<AdoPropertiesObject>(Get(rsFwd, "Properties"));
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Get(fwdRp, "Item", "NoSuchProp")).Scode);
+        OkVoid(Method(rsFwd, "Close"));
+
+        // 4) Composite PK and non-PK unique index tables refuse Client Optimistic (3, 3, 3) Field.Properties with NotModelled.AdoFieldPropertiesKeyColumn.
+        OkVoid(Method(cn, "Execute", "CREATE TABLE CompPk (A LONG, B LONG, CONSTRAINT PK_Comp PRIMARY KEY (A, B))", Missing, 129));
+        OkVoid(Method(cn, "Execute", "CREATE TABLE UniqNonPk (ID COUNTER PRIMARY KEY, Code TEXT(20) CONSTRAINT UQ_Code UNIQUE)", Missing, 129));
+        foreach (string keySql in new[] { "SELECT A, B FROM CompPk", "SELECT ID, Code FROM UniqNonPk" })
+        {
+            AdoRecordsetObject rsKey = CreateAdoRecordset();
+            OkVoid(Put(rsKey, "CursorLocation", 3));
+            OkVoid(Method(rsKey, "Open", keySql, cn, 3, 3, 1));
+            AdoFieldObject f0 = As<AdoFieldObject>(Get(As<AdoFieldsObject>(Get(rsKey, "Fields")), "Item", 0));
+            Failure keyFail = Fail(Get(f0, "Properties"));
+            Assert.Equal(HResults.E_NOTIMPL, keyFail.Scode);
+            Assert.Contains("NotModelled.AdoFieldPropertiesKeyColumn", keyFail.Description, StringComparison.Ordinal);
+            OkVoid(Method(rsKey, "Close"));
+        }
 
         OkVoid(Method(cn, "Close"));
     }

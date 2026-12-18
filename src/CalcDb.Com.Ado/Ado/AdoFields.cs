@@ -33,6 +33,7 @@ internal sealed record AdoFieldDescriptor(
     bool IsComplexChildValue = false,
     string? BaseTableName = null,
     bool IsKeyColumn = false,
+    bool HasUnrecordedKeyColumnShape = false,
     string? ExpressionBaseColumnName = null,
     string? ExpressionBaseTableName = null)
 {
@@ -62,6 +63,35 @@ internal sealed record AdoFieldDescriptor(
         foreach (IndexColumn ixCol in pkPhys.Columns)
         {
             if (ixCol.PhysicalNumber == col.PhysicalNumber)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// True when the base table has a composite primary key or a non-PK unique index, where Client Optimistic (3,3,3)
+    /// <c>Field.Properties("KEYCOLUMN")</c> is not recorded (only single-column PK without extra unique indexes is
+    /// recorded in evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1).
+    /// </summary>
+    internal static bool HasUnrecordedTableKeyColumnShape(TableDefinition? table, FormatDescriptor? format)
+    {
+        if (table is null || format is null)
+        {
+            return false;
+        }
+        LogicalIndex? pkLogical = table.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == format.IndexDescriptor.PrimaryKeyType);
+        PhysicalIndex? pkPhys = pkLogical is null
+            ? null
+            : table.PhysicalIndexes.FirstOrDefault(p => p.Number == pkLogical.PhysicalNumber);
+        if (pkPhys is not null && pkPhys.Columns.Count > 1)
+        {
+            return true;
+        }
+        foreach (PhysicalIndex phys in table.PhysicalIndexes)
+        {
+            if (phys.Unique(format.IndexDescriptor) && (pkPhys is null || phys.Number != pkPhys.Number))
             {
                 return true;
             }
@@ -100,7 +130,8 @@ internal sealed record AdoFieldDescriptor(
         int sourceIndex = 0,
         ComplexColumnInfo? complexInfo = null,
         string? baseTableName = null,
-        bool isKeyColumn = false)
+        bool isKeyColumn = false,
+        bool hasUnrecordedKeyColumnShape = false)
     {
         string name = aliasName ?? col.Name;
         byte typeCode = col.CalculatedResultType ?? col.TypeCode;
@@ -111,7 +142,7 @@ internal sealed record AdoFieldDescriptor(
                 // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 23-32 (a1/a2) and 50-54 (a5):
                 // Through ADO, complex columns (dbComplexText 109, dbAttachment 101) report adLongVarWChar (203),
                 // DefinedSize=536870910, Precision=255, NumericScale=255, Attributes=234 (AttrBaseLongNullable).
-                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName, IsKeyColumn: isKeyColumn);
+                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName, IsKeyColumn: isKeyColumn, HasUnrecordedKeyColumnShape: hasUnrecordedKeyColumnShape);
             }
             return Refused(
                 name,
@@ -154,9 +185,14 @@ internal sealed record AdoFieldDescriptor(
         {
             return desc;
         }
-        return baseTableName is null && !isKeyColumn
+        return baseTableName is null && !isKeyColumn && !hasUnrecordedKeyColumnShape
             ? desc
-            : desc with { BaseTableName = baseTableName ?? desc.BaseTableName, IsKeyColumn = isKeyColumn };
+            : desc with
+            {
+                BaseTableName = baseTableName ?? desc.BaseTableName,
+                IsKeyColumn = isKeyColumn,
+                HasUnrecordedKeyColumnShape = hasUnrecordedKeyColumnShape,
+            };
     }
 
     /// <summary>
@@ -187,11 +223,10 @@ internal sealed record AdoFieldDescriptor(
             {
                 info = resolveComplexColumn(baseTableName, src.Column.Name);
             }
-            bool isKeyColumn = baseTableName is not null
-                && resolveTable is not null
-                && format is not null
-                && IsPrimaryKeyColumn(resolveTable(baseTableName), format, src.Column);
-            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn);
+            TableDefinition? tbl = baseTableName is not null && resolveTable is not null ? resolveTable(baseTableName) : null;
+            bool isKeyColumn = format is not null && IsPrimaryKeyColumn(tbl, format, src.Column);
+            bool unrecordedKeyShape = format is not null && HasUnrecordedTableKeyColumnShape(tbl, format);
+            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn, unrecordedKeyShape);
         }
 
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is null)
@@ -315,6 +350,7 @@ internal sealed record AdoFieldDescriptor(
         {
             ExpressionBaseColumnName = srcCol.Name,
             ExpressionBaseTableName = col.SourceTable,
+            HasUnrecordedKeyColumnShape = HasUnrecordedTableKeyColumnShape(tbl, format),
         };
     }
 
@@ -1676,6 +1712,12 @@ internal sealed unsafe class AdoFieldObject : AdoObject
                     "NotModelled.AdoFieldPropertiesExpression",
                     $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
             }
+            if (Desc.HasUnrecordedKeyColumnShape)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFieldPropertiesKeyColumn",
+                    $"Client optimistic (3,3,3) Field.Properties on table with composite primary key or non-PK unique index ('{Desc.Name}') is not recorded"));
+            }
             _properties ??= new PropertiesObject(
                 AceProperties.CreateFieldClientOptimisticSlots(Desc),
                 () => _fields.ClearRecordsetConnectionErrors(),
@@ -1695,8 +1737,8 @@ internal sealed unsafe class AdoFieldObject : AdoObject
                 "NotModelled.AdoFieldPropertiesSource",
                 "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
         }
-        bool allowExpressionOrigin = rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3;
-        bool hasOrigin = allowExpressionOrigin
+        bool isServerKeysetOptimistic = rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3;
+        bool hasOrigin = isServerKeysetOptimistic
             ? Desc.HasRecordedFieldPropertyBaseOrigin
             : Desc.IsBaseTableColumn && Desc.BaseColumn is not null && !string.IsNullOrEmpty(Desc.BaseTableName);
         if (!hasOrigin)
@@ -1715,7 +1757,8 @@ internal sealed unsafe class AdoFieldObject : AdoObject
             AceProperties.CreateFieldServerSlots(Desc),
             () => _fields.ClearRecordsetConnectionErrors(),
             static _ => { },
-            PropertiesMode.Field);
+            PropertiesMode.Field,
+            allowStringMiss: isServerKeysetOptimistic);
         return Object(_properties);
     }
 

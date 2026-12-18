@@ -2108,7 +2108,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
     internal int CacheSizeValue => _cacheSize;
 
     internal bool IsDirectSqlSelectSource =>
-        !_openedFromSavedQuery && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.ClientBatchSelect;
+        !_openedFromSavedQuery
+        && _selectShape == AdoSelectShape.PlainSingleTable
+        && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.ClientBatchSelect;
 
     internal int? DatabaseCollatingOrder => _activeConnection?.OpenSession?.SortOrder?.Identifier;
 
@@ -5071,6 +5073,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (fullServerRecorded)
         {
             bool othersChangesVisible = _effectiveCursorType == 1;
+            bool allowStringMiss = !isTableDirect
+                && _requestedCursorType == 1 && _requestedLockType == 3
+                && _effectiveCursorType == 1 && _effectiveLockType == 3;
             _properties ??= new PropertiesObject(
                 AceProperties.CreateServerRecordsetSlots(
                     _effectiveCursorType,
@@ -5080,7 +5085,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     othersChangesVisible),
                 ClearConnectionErrors,
                 entries => _activeConnection?.SetProviderError(entries[0]),
-                PropertiesMode.ServerRecordset);
+                PropertiesMode.ServerRecordset,
+                allowStringMiss: allowStringMiss);
             return Object(_properties);
         }
         if (!isTableDirect

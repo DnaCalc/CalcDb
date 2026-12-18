@@ -693,20 +693,26 @@ internal static class AceProperties
     /// The 9 dynamic properties of an open client-cursor optimistic (3,3,3) Field
     /// (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 78[0]-78[2], 79-84):
     /// BASECOLUMNNAME, BASETABLENAME, BASECATALOGNAME (Null), BASESCHEMANAME (Null), KEYCOLUMN, ISAUTOINCREMENT,
-    /// RELATIONCONDITIONS (Null), CALCULATIONINFO (Null), and writable OPTIMIZE.
+    /// RELATIONCONDITIONS (Null), CALCULATIONINFO (Null), and OPTIMIZE (writable True on non-PK, non-AutoNumber base columns).
     /// </summary>
-    public static PropertySlot[] CreateFieldClientOptimisticSlots(AdoFieldDescriptor desc) =>
-    [
-        new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), desc.PropertyBaseColumnName is { } col ? OwnedVariant.FromText(col) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("BASETABLENAME", 202, 1), desc.PropertyBaseTableName is { } tbl ? OwnedVariant.FromText(tbl) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("BASECATALOGNAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("BASESCHEMANAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("KEYCOLUMN", 11, 1), OwnedVariant.FromBoolean(desc.IsKeyColumn), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("ISAUTOINCREMENT", 11, 1), OwnedVariant.FromBoolean(desc.BaseColumn?.IsAutoNumber ?? false), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("RELATIONCONDITIONS", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("CALCULATIONINFO", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("OPTIMIZE", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.ClientFieldOptimizeWritable),
-    ];
+    public static PropertySlot[] CreateFieldClientOptimisticSlots(AdoFieldDescriptor desc)
+    {
+        PropertySlotKind optimizeKind = desc.IsBaseTableColumn && desc.BaseColumn is { IsAutoNumber: false } && !desc.IsKeyColumn
+            ? PropertySlotKind.ClientFieldOptimizeWritable
+            : PropertySlotKind.RecordedReadOnly;
+        return
+        [
+            new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), desc.PropertyBaseColumnName is { } col ? OwnedVariant.FromText(col) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("BASETABLENAME", 202, 1), desc.PropertyBaseTableName is { } tbl ? OwnedVariant.FromText(tbl) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("BASECATALOGNAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("BASESCHEMANAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("KEYCOLUMN", 11, 1), OwnedVariant.FromBoolean(desc.IsKeyColumn), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("ISAUTOINCREMENT", 11, 1), OwnedVariant.FromBoolean(desc.BaseColumn?.IsAutoNumber ?? false), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("RELATIONCONDITIONS", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("CALCULATIONINFO", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+            new(new PropertyDescriptor("OPTIMIZE", 11, 1), OwnedVariant.FromBoolean(false), optimizeKind),
+        ];
+    }
 }
 
 internal enum PropertiesMode : byte
@@ -792,6 +798,7 @@ internal sealed class PropertiesObject : AdoObject
     private readonly Action _onLookupMiss;
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
     private readonly PropertiesMode _mode;
+    private readonly bool _allowStringMiss;
     private PropertySlot[] _slots;
     private PropertyObject?[] _wrappers;
     private string[] _names;
@@ -803,7 +810,8 @@ internal sealed class PropertiesObject : AdoObject
         PropertySlot[] initialSlots,
         Action onLookupMiss,
         Action<AdoErrorEntry[]> onReadOnlyPropertyPut,
-        PropertiesMode mode = PropertiesMode.Connection) : base(Decl, Vtable, "ADODB.Properties")
+        PropertiesMode mode = PropertiesMode.Connection,
+        bool allowStringMiss = false) : base(Decl, Vtable, "ADODB.Properties")
     {
         _slots = initialSlots;
         _wrappers = new PropertyObject?[initialSlots.Length];
@@ -811,6 +819,7 @@ internal sealed class PropertiesObject : AdoObject
         _onLookupMiss = onLookupMiss;
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
         _mode = mode;
+        _allowStringMiss = allowStringMiss;
     }
 
     protected override OperationTable Table => Operations;
@@ -1084,9 +1093,14 @@ internal sealed class PropertiesObject : AdoObject
                     }
                 }
                 // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb (3d1ef04b43.a1 calls 43, 46[0]-46[2]):
-                // missing BSTR property name on Server Recordset.Properties and Field.Properties fails 0x800A0CC1 (IErrorInfo absent).
-                _onLookupMiss();
-                return Fail(AdoErrors.ItemNotFound, publishesErrorInfo: false);
+                // missing BSTR property name on recorded Server Keyset (2,1,3) Recordset.Properties and Field.Properties
+                // fails 0x800A0CC1 (IErrorInfo absent); unrecorded cursor shapes stay refused by name.
+                if (_allowStringMiss)
+                {
+                    _onLookupMiss();
+                    return Fail(AdoErrors.ItemNotFound, publishesErrorInfo: false);
+                }
+                return NotImplemented($"{kindLabel}.Properties.Item('{propName}') miss (not recorded)");
             }
             return NotImplemented($"{kindLabel}.Properties.Item with out-of-range ordinal or unrecorded index form");
         }
@@ -1209,15 +1223,20 @@ internal sealed unsafe class PropertyObject : AdoObject
         if (_slot.Kind == PropertySlotKind.ClientFieldOptimizeWritable)
         {
             // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb (3d1ef04b43.a1 calls 82-84):
-            // Client optimistic (3,3,3) Field.Properties("OPTIMIZE").Value accepts VT_BOOL and reads back the stored Boolean.
+            // Client optimistic (3,3,3) Field.Properties("OPTIMIZE").Value accepts VT_BOOL True (-1) and reads back True;
+            // writing False or non-Boolean values was not recorded and refuses by name.
             NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
             if ((VarType)deref.Vt != VarType.Bool)
             {
                 return NotImplemented("Client Field.Properties(\"OPTIMIZE\").Value = non-Boolean (not recorded)");
             }
             bool flag = (short)deref.Int64 != 0;
+            if (!flag)
+            {
+                return NotImplemented("Client Field.Properties(\"OPTIMIZE\").Value = False (not recorded)");
+            }
             _slot.Value.Dispose();
-            _slot.Value = OwnedVariant.FromBoolean(flag);
+            _slot.Value = OwnedVariant.FromBoolean(true);
             _slot.Modified = true;
             return CallResult.Nothing;
         }
