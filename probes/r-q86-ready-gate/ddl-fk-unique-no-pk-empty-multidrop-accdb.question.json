@@ -1,0 +1,172 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb",
+  "bookRefs": ["R-CAT-1", "R-SQL-2", "W-07", "II-04", "II-06", "II-11"],
+  "description": "Fresh ACCDB capturing full page bytes (keep: true) before and after each DDL step: (p0) Dp1(A LONG PK), (p1) Dp2 with named FK_Dp2 and no PK, (p2) UqAnon with unnamed UNIQUE and no PK, (p3) UqNamed with named UQ_A UNIQUE and no PK, (p4) FkAnon with unnamed REFERENCES Dp1(A) FK and no PK, (p5) CREATE TABLE EmptyT () 0-column table, and (p6) multi-table DROP TABLE UqAnon, UqNamed. Reads back TableDefs, Indexes (including unnamed UNIQUE before drop), and Relations names and attributes plus DBEngine.Errors on any failing DDL.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Dp1 (A LONG CONSTRAINT PK_Dp1 PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Dp2 (B LONG, CONSTRAINT FK_Dp2 FOREIGN KEY (B) REFERENCES Dp1 (A))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+
+    {"op": "observeFiles", "label": "p1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE UqAnon (A LONG UNIQUE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db2"},
+
+    {"op": "observeFiles", "label": "p2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db3"},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE UqNamed (A LONG CONSTRAINT UQ_A UNIQUE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db3"},
+
+    {"op": "observeFiles", "label": "p3", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db4"},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE FkAnon (B LONG REFERENCES Dp1 (A))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db4"},
+
+    {"op": "observeFiles", "label": "p4", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p4", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db5"},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE EmptyT ()"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs5"},
+    {"op": "forEachItem", "target": "errs5", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs5"},
+    {"op": "invoke", "target": "db5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db5"},
+
+    {"op": "observeFiles", "label": "p5", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p5", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p5"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbPreDrop"},
+    {"op": "invoke", "target": "dbPreDrop", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdsPre"},
+    {"op": "invoke", "target": "tdsPre", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "UqAnon"}], "bind": "tdUqA"},
+    {"op": "invoke", "target": "tdUqA", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixUqA"},
+    {"op": "forEachItem", "target": "ixUqA", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixUqA"}, {"op": "release", "target": "tdUqA"},
+    {"op": "invoke", "target": "tdsPre", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "UqNamed"}], "bind": "tdUqN"},
+    {"op": "invoke", "target": "tdUqN", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixUqN"},
+    {"op": "forEachItem", "target": "ixUqN", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixUqN"}, {"op": "release", "target": "tdUqN"}, {"op": "release", "target": "tdsPre"},
+    {"op": "invoke", "target": "dbPreDrop", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbPreDrop"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db6"},
+    {"op": "invoke", "target": "db6", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE UqAnon, UqNamed"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs6"},
+    {"op": "forEachItem", "target": "errs6", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs6"},
+    {"op": "invoke", "target": "db6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db6"},
+
+    {"op": "observeFiles", "label": "p6", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p6", "file": "work:q86-ddl-fk-uq-empty.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p6", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p6"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q86-ddl-fk-uq-empty.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbV"},
+    {"op": "invoke", "target": "dbV", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "forEachItem", "target": "tds", "bind": "td", "maxItems": 32, "body": [
+      {"op": "invoke", "target": "td", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "td", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Dp1"}], "bind": "tdDp1"},
+    {"op": "invoke", "target": "tdDp1", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixDp1"},
+    {"op": "forEachItem", "target": "ixDp1", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixDp1"}, {"op": "release", "target": "tdDp1"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Dp2"}], "bind": "tdDp2"},
+    {"op": "invoke", "target": "tdDp2", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixDp2"},
+    {"op": "forEachItem", "target": "ixDp2", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixDp2"}, {"op": "release", "target": "tdDp2"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "FkAnon"}], "bind": "tdFkA"},
+    {"op": "invoke", "target": "tdFkA", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixFkA"},
+    {"op": "forEachItem", "target": "ixFkA", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixFkA"}, {"op": "release", "target": "tdFkA"},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "dbV", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "forEachItem", "target": "rels", "bind": "rel", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rel", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Table", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "ForeignTable", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rflds"},
+      {"op": "forEachItem", "target": "rflds", "bind": "rf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "rf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "rf", "member": "ForeignName", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rflds"}
+    ]},
+    {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "dbV", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbV"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-verify", "keep": true, "pageSize": 4096}
+  ]
+}
