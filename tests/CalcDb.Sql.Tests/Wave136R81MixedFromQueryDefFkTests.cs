@@ -501,4 +501,101 @@ public sealed class Wave136R81MixedFromQueryDefFkTests
             }
         }
     }
+
+    [Fact]
+    public void R81_gate4_guards_refuse_unrecorded_neighbours_honestly()
+    {
+        // Finding 1: mixed FROM in UPDATE/DELETE and nested/multi-JOIN comma lists stay refused as NotModelled.MixedFrom.
+        byte[] seedMixed = ReadHandle(R81MixedFromRelPath, "p0");
+        using (var dbMixed = new WritableSqlFixture(seedMixed))
+        {
+            ActionOutcome mixedUpdate = ActionExecutor.Execute(
+                "UPDATE (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID), TaxBrackets AS b SET p.GrossPay = 10 WHERE p.StubID = 10",
+                dbMixed,
+                options: 128);
+            Assert.False(mixedUpdate.Succeeded);
+            Assert.Equal("NotModelled.MixedFrom", mixedUpdate.Failure?.NotModelled);
+
+            SqlFailure nestedMixed = ExpectSelectFailure(
+                dbMixed,
+                "SELECT p.StubID FROM ((PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID) INNER JOIN Employees AS e2 ON p.EmpID = e2.EmpID), TaxBrackets AS b ORDER BY p.StubID");
+            Assert.Equal("NotModelled.MixedFrom", nestedMixed.NotModelled);
+
+            SqlFailure multiJoinMixed = ExpectSelectFailure(
+                dbMixed,
+                "SELECT p.StubID FROM (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID), (TaxBrackets AS b INNER JOIN TaxBrackets AS b2 ON b.BracketID = b2.BracketID) ORDER BY p.StubID");
+            Assert.Equal("NotModelled.MixedFrom", multiJoinMixed.NotModelled);
+        }
+
+        // Finding 2: non-UNION derived table in CreateQueryDef refuses NotModelled.QueryDefSubquery.
+        Assert.Equal(
+            "NotModelled.QueryDefSubquery",
+            QueryDefinitionCompiler.Compile("SELECT u.City FROM (SELECT City FROM Customers) AS u").Failure?.NotModelled);
+
+        // Findings 3, 4, 5, 6: TEXT cascade width guard, collation-equal TEXT PK edit, child TEXT UPDATE,
+        // populated/self-ref/PK-overlap non-Long ALTER FK, and DAO 3289 precedence over ValidateForeignKey.
+        byte[] p0 = ReadHandle(R81AlterFkRelPath, "p0");
+        using var db = new WritableSqlFixture(p0);
+
+        // Finding 6: pre-parsed DAO ALTER TABLE ... REFERENCES MissingTable(ID) ON DELETE CASCADE hits 3289 before 3371.
+        DdlStatement? preParsed = DdlParser.Parse(
+            "ALTER TABLE FxRates ADD CONSTRAINT FK_Bad FOREIGN KEY (CcyCode) REFERENCES MissingTable (CcyCode) ON DELETE CASCADE",
+            out SqlFailure? parseFail,
+            allowAdoCheck: true);
+        Assert.Null(parseFail);
+        Assert.NotNull(preParsed);
+        BoundDdl? boundDao = DdlBinder.Bind(preParsed!, db, out SqlFailure? bindDaoFail, SchemaRoute.Sql);
+        Assert.Null(boundDao);
+        Assert.NotNull(bindDaoFail);
+        Assert.False(bindDaoFail!.IsNotModelled);
+        Assert.Equal(3289, bindDaoFail.Number);
+
+        // Finding 5: populated child, self-ref TEXT, and 1-to-1 PK-overlapping TEXT ALTER FK refuse cleanly.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE SelfText (Code TEXT(3) CONSTRAINT PK_ST PRIMARY KEY, ParentCode TEXT(3))", db).Succeeded);
+        ActionOutcome selfTextFk = ActionExecutor.Execute(
+            "ALTER TABLE SelfText ADD CONSTRAINT FK_ST FOREIGN KEY (ParentCode) REFERENCES SelfText (Code)",
+            db,
+            options: 128);
+        Assert.False(selfTextFk.Succeeded);
+        Assert.True(selfTextFk.Failure!.IsNotModelled);
+
+        Assert.True(ActionExecutor.Execute("CREATE TABLE OneText (CcyCode TEXT(3) CONSTRAINT PK_OT PRIMARY KEY)", db).Succeeded);
+        ActionOutcome oneToOneTextFk = ActionExecutor.Execute(
+            "ALTER TABLE OneText ADD CONSTRAINT FK_OT FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode)",
+            db,
+            options: 128);
+        Assert.False(oneToOneTextFk.Succeeded);
+        Assert.True(oneToOneTextFk.Failure!.IsNotModelled);
+
+        Assert.True(ActionExecutor.Execute("INSERT INTO FxWide (CcyCode) VALUES ('USD')", db).Succeeded);
+        ActionOutcome populatedTextFk = ActionExecutor.Execute(
+            "ALTER TABLE FxWide ADD CONSTRAINT FK_Pop FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode)",
+            db,
+            options: 128);
+        Assert.False(populatedTextFk.Succeeded);
+        Assert.True(populatedTextFk.Failure!.IsNotModelled);
+
+        // Finding 3: cascading parent TEXT(5) -> child TEXT(3) refuses when new key exceeds child width.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE WideParent (Code TEXT(5) CONSTRAINT PK_WP PRIMARY KEY)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE NarrowChild (ID COUNTER CONSTRAINT PK_NC PRIMARY KEY, Code TEXT(3))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO WideParent (Code) VALUES ('EUR')", db).Succeeded);
+        Assert.True(ActionExecutor.Execute(
+            "ALTER TABLE NarrowChild ADD CONSTRAINT FK_NC_WP FOREIGN KEY (Code) REFERENCES WideParent (Code) ON UPDATE CASCADE ON DELETE CASCADE",
+            db,
+            options: 128,
+            source: ActionErrorSource.Ado).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO NarrowChild (Code) VALUES ('EUR')", db).Succeeded);
+        ActionOutcome overflowCascade = ActionExecutor.Execute("UPDATE WideParent SET Code = 'EUROX' WHERE Code = 'EUR'", db, options: 128);
+        Assert.False(overflowCascade.Succeeded);
+        Assert.True(overflowCascade.Failure!.IsNotModelled);
+
+        // Finding 4: collation-equal parent TEXT PK edit ('EUR' -> 'eur') and child TEXT FK UPDATE refuse cleanly.
+        ActionOutcome caseOnlyParent = ActionExecutor.Execute("UPDATE WideParent SET Code = 'eur' WHERE Code = 'EUR'", db, options: 128);
+        Assert.False(caseOnlyParent.Succeeded);
+        Assert.True(caseOnlyParent.Failure!.IsNotModelled);
+
+        ActionOutcome childTextUpdate = ActionExecutor.Execute("UPDATE NarrowChild SET Code = 'USD' WHERE ID = 1", db, options: 128);
+        Assert.False(childTextUpdate.Succeeded);
+        Assert.True(childTextUpdate.Failure!.IsNotModelled);
+    }
 }

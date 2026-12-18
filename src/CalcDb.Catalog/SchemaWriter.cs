@@ -14296,6 +14296,7 @@ public sealed partial class SchemaWriter
             {
                 byte tc = childColumns[matchedIdx].TypeCode;
                 bool isRecordedAlterType = isAlterTable
+                    && !isSelfRef
                     && fk.Fields.Count == 1
                     && !isJet4Mdb
                     && (route == SchemaRoute.Ado
@@ -14303,7 +14304,7 @@ public sealed partial class SchemaWriter
                         : tc is NativeTypes.Text or NativeTypes.Integer or NativeTypes.Guid);
                 if (childColumns[matchedIdx].IsAutoNumber
                     || (tc != NativeTypes.Long && !isRecordedAlterType)
-                    || (isAlterTable && route == SchemaRoute.Ado && tc != NativeTypes.Text))
+                    || (isAlterTable && route == SchemaRoute.Ado && (tc != NativeTypes.Text || isSelfRef)))
                 {
                     return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {(childColumns[matchedIdx].IsAutoNumber ? "Counter" : $"native type 0x{tc:X2}")} column '{childColumns[matchedIdx].Name}' on {route} route is not recorded (evidence/r-q34-ddl-sweep/fk-*, alt-fk-* and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
                 }
@@ -14738,6 +14739,14 @@ public sealed partial class SchemaWriter
 
             if (!isDao)
             {
+                // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 25, 44, 45, 68, 69, 70):
+                // non-Long (Text/Short/Guid) and ADO ALTER TABLE ADD CONSTRAINT FOREIGN KEY are recorded only on empty, non-self-ref
+                // child tables whose FK column does not overlap the child PRIMARY KEY.
+                bool isR81AlterShape = isAlterTable && (route == SchemaRoute.Ado || matchedChildCols[0].TypeCode != NativeTypes.Long);
+                if (isR81AlterShape && childTable.RowCount > 0)
+                {
+                    return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on populated child table '{childTableName}' ({route} route / native type 0x{matchedChildCols[0].TypeCode:X2}) is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb records empty child tables)");
+                }
                 // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb, r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb (after-fk4-alter-lval-dao),
                 // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 121-137):
                 // child table must hold exactly one single-column PRIMARY KEY plus any FK indexes (PK-overlapping 1-to-1 FK creates a separate 0x80 physical FK index).
@@ -14761,9 +14770,9 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' without a single-column PRIMARY KEY is not recorded");
                 }
-                if (isSelfRef && pkCol is not null && canonicalChildCols.Any(c => FieldNameLookupClashOf(c, pkCol.Name, _sortOrder, out _) == FieldNameClash.Duplicate))
+                if ((isSelfRef || isR81AlterShape) && pkCol is not null && canonicalChildCols.Any(c => FieldNameLookupClashOf(c, pkCol.Name, _sortOrder, out _) == FieldNameClash.Duplicate))
                 {
-                    return new SchemaRefusal(null, $"self-referencing 1-to-1 FOREIGN KEY '{fk.Name}' overlapping PRIMARY KEY on '{childTableName}' is not recorded");
+                    return new SchemaRefusal(null, $"{(isSelfRef ? "self-referencing " : "")}1-to-1 FOREIGN KEY '{fk.Name}' overlapping PRIMARY KEY on '{childTableName}' is not recorded");
                 }
                 if (childTable.LogicalIndexes.Count + 1 > 32)
                 {
@@ -15015,7 +15024,7 @@ public sealed partial class SchemaWriter
                         anyNull = true;
                         break;
                     }
-                    if (v.Kind is not (NativeKind.Long or NativeKind.Text or NativeKind.Integer or NativeKind.Guid) || EntryKeys.ValueOf(v) is not { } kv)
+                    if (v.Kind is not (NativeKind.Long or NativeKind.Text) || EntryKeys.ValueOf(v) is not { } kv)
                     {
                         return new SchemaRefusal(null, $"FOREIGN KEY '{fkName}' child row {row.Root} column '{childCols[i].Name}' has unexpected value kind {v.Kind}");
                     }

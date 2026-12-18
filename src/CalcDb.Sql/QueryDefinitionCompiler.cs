@@ -424,20 +424,26 @@ public static class QueryDefinitionCompiler
                 return null;
 
             case SubquerySource sub:
-                if (allowDerived && !sub.IsBracketDot && sub.Alias is { } subAlias && sub.InnerStart < sub.InnerEnd)
+                if (allowDerived
+                    && !sub.IsBracketDot
+                    && sub.Alias is { } subAlias
+                    && sub.InnerStart < sub.InnerEnd
+                    && sub.Query.IsUnion
+                    && sub.Query.Parameters.Count == 0
+                    && !sub.Query.WithOwnerAccess)
                 {
                     if (ValidatePlainIdentifier(subAlias, "FROM alias") is { } subAliasRefusal)
                     {
                         return subAliasRefusal;
                     }
                     // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 qDerivedUnion):
-                    // aliased parenthesized derived-table FROM stores Attribute=5 (Source) with Name1=null, Name2=alias, Expression=inner SQL.
+                    // aliased parenthesized UNION derived-table FROM stores Attribute=5 (Source) with Name1=null, Name2=alias, Expression=inner SQL.
                     string innerSql = sourceText[sub.InnerStart..sub.InnerEnd].Trim();
                     sources.Add(new QuerySourceSpec(Name: null, Alias: subAlias, Expression: innerSql));
                     keys.Add(subAlias);
                     return null;
                 }
-                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with an unaliased, bracket-dot, or joined subquery in FROM (only aliased parenthesized derived-table FROM is recorded in evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb)");
+                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with an unaliased, non-UNION, bracket-dot, or joined subquery in FROM (only aliased parenthesized UNION derived-table FROM is recorded in evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb)");
 
             default:
                 return Open("NotModelled.QueryDefSource", "CreateQueryDef with an unrecorded FROM source shape");

@@ -2161,6 +2161,12 @@ public static class DdlBinder
                 }
                 if (tc.Kind == DdlConstraintKind.ForeignKey)
                 {
+                    if ((tc.OnDeleteCascade || tc.OnUpdateCascade) && route != SchemaRoute.Ado)
+                    {
+                        // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 33):
+                        // DAO ANSI-89 ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON UPDATE/DELETE CASCADE fails 3289.
+                        return BindAce(3289, SqlMessages.ConstraintSyntaxError);
+                    }
                     if (ValidateForeignKey(database, sortOrder, null, null, null, null, tc.Columns, tc.RefTable!, tc.RefColumns, table) is { } fkErr)
                     {
                         return fkErr;
@@ -2171,12 +2177,6 @@ public static class DdlBinder
                     }
                     if (tc.OnDeleteCascade || tc.OnUpdateCascade)
                     {
-                        if (route != SchemaRoute.Ado)
-                        {
-                            // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 33):
-                            // DAO ANSI-89 ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON UPDATE/DELETE CASCADE fails 3289.
-                            return BindAce(3289, SqlMessages.ConstraintSyntaxError);
-                        }
                         if (tc.OnUpdateCascade && !tc.OnDeleteCascade)
                         {
                             return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON UPDATE CASCADE without ON DELETE CASCADE is not recorded");

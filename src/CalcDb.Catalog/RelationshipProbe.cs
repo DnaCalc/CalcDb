@@ -152,7 +152,9 @@ internal sealed class CatalogRelationshipProbe(
     {
         List<ChildFailure> childFailures = [];
         int totalChildFailureRelations = 0;
+        bool anyNonLongChildFailure = false;
         List<string> parentFailures = [];
+        bool anyNonLongParentFailure = false;
         List<string> cascadingTables = [];
         List<CascadeStep>? cascades = null;
         string? openDetail = null;
@@ -188,6 +190,17 @@ internal sealed class CatalogRelationshipProbe(
             {
                 openDetail ??= $"relationship '{r.Name}' foreign-key column '{tableName}.{unsupportedFk!.Name}' (type {unsupportedFk.TypeCode}) is not recorded";
                 continue;
+            }
+            bool isTextFk = IsTextRelation(fkCols!);
+            if (isTextFk)
+            {
+                // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 53-55):
+                // single-column TEXT child RI is recorded only for non-self-ref SQL INSERT (Attributes != dbRelationUnique).
+                if (!workspace.InStatement || isEdit || isSelfRef || r.Attributes == CatalogRelationshipContext.DbRelationUnique)
+                {
+                    openDetail ??= $"TEXT foreign-key child check on relationship '{r.Name}' for {(isEdit ? "UPDATE" : isSelfRef ? "self-reference" : !workspace.InStatement ? "non-SQL recordset edit" : "dbRelationUnique")} is not recorded";
+                    continue;
+                }
             }
 
             var fkValues = new NativeValue[fkCols!.Length];
@@ -287,6 +300,7 @@ internal sealed class CatalogRelationshipProbe(
             if (matches.Count == 0)
             {
                 totalChildFailureRelations++;
+                anyNonLongChildFailure |= isTextFk;
                 AddDistinctChildFailure(childFailures, r, isPartialNull: false);
             }
         }
@@ -325,8 +339,14 @@ internal sealed class CatalogRelationshipProbe(
                     openDetail ??= $"relationship '{r.Name}' referenced column '{tableName}.{unsupportedRef!.Name}' (type {unsupportedRef.TypeCode}) is not recorded";
                     continue;
                 }
+                bool isTextRef = IsTextRelation(refCols!);
+                if (isTextRef && (!workspace.InStatement || r.Attributes == CatalogRelationshipContext.DbRelationUnique))
+                {
+                    openDetail ??= $"TEXT parent key UPDATE check on relationship '{r.Name}' for {(!workspace.InStatement ? "non-SQL recordset edit" : "dbRelationUnique")} is not recorded";
+                    continue;
+                }
                 string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
-                if (!TryFindIndex(table, refColNames, preferredName: null, requirePrimaryKey: true, out _, out _))
+                if (!TryFindIndex(table, refColNames, preferredName: null, requirePrimaryKey: true, out LogicalIndex? parentPkIndex, out ColumnDescriptor[]? parentPkCols))
                 {
                     openDetail ??= $"parent table '{tableName}' has no matching primary-key index in relationship column order for '{r.Name}' (non-PK unique targets and permuted compound orders are not recorded)";
                     continue;
@@ -350,6 +370,21 @@ internal sealed class CatalogRelationshipProbe(
                 {
                     openDetail ??= $"relationship '{r.Name}' referenced key value kind {badOldKind} is not recorded";
                     continue;
+                }
+                if (isTextRef && newValues[0].Kind == NativeKind.Text && table.PhysicalOf(parentPkIndex!) is { } parentPkPhys)
+                {
+                    byte[]? oldKeyBytes = IndexEntryInsert.EncodeKey(parentPkCols!, parentPkPhys.Columns, oldValues, out string? oldKeyFail, valuesByColumnOrdinal: false);
+                    byte[]? newKeyBytes = oldKeyBytes is null ? null : IndexEntryInsert.EncodeKey(parentPkCols!, parentPkPhys.Columns, newValues, out string? newKeyFail, valuesByColumnOrdinal: false);
+                    if (oldKeyBytes is null || newKeyBytes is null)
+                    {
+                        openDetail ??= $"relationship '{r.Name}' TEXT key comparison encoding failed: {oldKeyFail}";
+                        continue;
+                    }
+                    if (oldKeyBytes.AsSpan().SequenceEqual(newKeyBytes))
+                    {
+                        openDetail ??= $"collation-equal parent TEXT key UPDATE on relationship '{r.Name}' (case-only or trailing-space change) is not recorded";
+                        continue;
+                    }
                 }
 
                 bool isUpdateCascade = (r.Attributes & CatalogRelationshipContext.DbRelationUpdateCascade) != 0;
@@ -397,6 +432,7 @@ internal sealed class CatalogRelationshipProbe(
 
                 if (!isUpdateCascade)
                 {
+                    anyNonLongParentFailure |= isTextRef;
                     AddDistinct(parentFailures, r.ForeignTable);
                     continue;
                 }
@@ -414,7 +450,7 @@ internal sealed class CatalogRelationshipProbe(
             }
         }
 
-        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades, isEdit: isEdit, inStatement: workspace.InStatement, totalChildFailureRelations: totalChildFailureRelations);
+        return CombineOutcome(childFailures, parentFailures, cascadingTables, openDetail, cascades, isEdit: isEdit, inStatement: workspace.InStatement, totalChildFailureRelations: totalChildFailureRelations, anyNonLongChildFailure: anyNonLongChildFailure, anyNonLongParentFailure: anyNonLongParentFailure);
     }
 
     public RelationshipOutcome CheckDelete(
@@ -423,6 +459,7 @@ internal sealed class CatalogRelationshipProbe(
         TransactionCoordinator workspace)
     {
         List<string> parentFailures = [];
+        bool anyNonLongParentFailure = false;
         List<string> cascadingTables = [];
         List<CascadeStep>? cascades = null;
         string? openDetail = null;
@@ -446,6 +483,13 @@ internal sealed class CatalogRelationshipProbe(
             if (!IsSupportedRelationKeyColumns(refCols!, out ColumnDescriptor? unsupportedRef))
             {
                 openDetail ??= $"relationship '{r.Name}' referenced column '{tableName}.{unsupportedRef!.Name}' (type {unsupportedRef.TypeCode}) is not recorded";
+                continue;
+            }
+            bool isTextRef = IsTextRelation(refCols!);
+            bool isSelfRef = CatalogRelationshipContext.NamesEqual(r.Table, r.ForeignTable);
+            if (isTextRef && (!workspace.InStatement || isSelfRef || r.Attributes == CatalogRelationshipContext.DbRelationUnique))
+            {
+                openDetail ??= $"TEXT parent DELETE check on relationship '{r.Name}' for {(isSelfRef ? "self-reference" : !workspace.InStatement ? "non-SQL recordset delete" : "dbRelationUnique")} is not recorded";
                 continue;
             }
             string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
@@ -473,7 +517,6 @@ internal sealed class CatalogRelationshipProbe(
                 continue;
             }
 
-            bool isSelfRef = CatalogRelationshipContext.NamesEqual(r.Table, r.ForeignTable);
             bool isDeleteCascade = (r.Attributes & CatalogRelationshipContext.DbRelationDeleteCascade) != 0;
             TableEditContext? childCtx = context.ResolveEditContext(r.ForeignTable);
             if (childCtx is null)
@@ -518,10 +561,11 @@ internal sealed class CatalogRelationshipProbe(
 
             if (!isDeleteCascade)
             {
+                anyNonLongParentFailure |= isTextRef;
                 AddDistinct(parentFailures, r.ForeignTable);
                 continue;
             }
-            if (!TryPlanDeleteCascades(r, isSelfRef, self, childCtx, childMatches, workspace, ref cascades, out string? cascadeOpen))
+            if (!TryPlanDeleteCascades(r, isSelfRef, isTextRef, self, childCtx, childMatches, workspace, ref cascades, out string? cascadeOpen))
             {
                 openDetail ??= cascadeOpen;
             }
@@ -531,7 +575,7 @@ internal sealed class CatalogRelationshipProbe(
             }
         }
 
-        return CombineOutcome([], parentFailures, cascadingTables, openDetail, cascades, isDelete: true);
+        return CombineOutcome([], parentFailures, cascadingTables, openDetail, cascades, isDelete: true, anyNonLongParentFailure: anyNonLongParentFailure);
     }
 
     private bool TryPlanUpdateCascades(
@@ -584,6 +628,11 @@ internal sealed class CatalogRelationshipProbe(
         if (!supportedCascadeKey)
         {
             openDetail = $"update cascade on key '{childName}.{fkCol.Name}' (type {fkCol.TypeCode}, value {newValues[0].Kind}) is not recorded";
+            return false;
+        }
+        if (fkCol.TypeCode == NativeTypes.Text && (newValues[0].Text is not { } newText || newText.Length > fkCol.Length / 2))
+        {
+            openDetail = $"update cascade of TEXT value exceeding child column '{childName}.{fkCol.Name}' width ({fkCol.Length / 2} chars) is not recorded";
             return false;
         }
         if (context.HasOtherEnforcedChildRelationshipOnColumn(childName, r.Name, fkCol.Name))
@@ -651,6 +700,7 @@ internal sealed class CatalogRelationshipProbe(
     private bool TryPlanDeleteCascades(
         Relationship r,
         bool isSelfRef,
+        bool isTextKey,
         RowId rootSelf,
         TableEditContext childCtx,
         List<RowId> childMatches,
@@ -670,9 +720,9 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"delete cascade on '{r.Name}' outside a SQL action statement (recordset Delete) is not recorded";
             return false;
         }
-        if (workspace.Depth > 1)
+        if (workspace.Depth > (isTextKey ? 0 : 1))
         {
-            openDetail = $"delete cascade on '{r.Name}' inside a nested explicit transaction (depth {workspace.Depth}) is not recorded";
+            openDetail = $"delete cascade on '{r.Name}' inside an explicit transaction (depth {workspace.Depth}) is not recorded";
             return false;
         }
         if (r.Columns.Count != 1)
@@ -1144,7 +1194,9 @@ internal sealed class CatalogRelationshipProbe(
         bool isDelete = false,
         bool isEdit = false,
         bool inStatement = false,
-        int totalChildFailureRelations = 0)
+        int totalChildFailureRelations = 0,
+        bool anyNonLongChildFailure = false,
+        bool anyNonLongParentFailure = false)
     {
         if (childFailures.Count > 0 && parentFailures.Count > 0)
         {
@@ -1157,10 +1209,11 @@ internal sealed class CatalogRelationshipProbe(
             // relations (Attributes == 0, non-self-ref) sharing the same FK column where both miss their parent PK and
             // MSysRelationships encounter order agrees with relation-name and parent-table-name order, ACE reports 3201
             // naming the first parent table. Every other multi-FK conflict (distinct FK columns, UPDATE, recordset
-            // AddNew, order disagreement, partial-Null, 3+ failing relations) stays refused.
+            // AddNew, order disagreement, partial-Null, 3+ failing relations, non-LONG) stays refused.
             bool isRecordedSharedFkInsertOrder = !isEdit
                 && !isDelete
                 && inStatement
+                && !anyNonLongChildFailure
                 && childFailures.Count == 2
                 && totalChildFailureRelations == 2
                 && !childFailures[0].IsPartialNull
@@ -1179,7 +1232,7 @@ internal sealed class CatalogRelationshipProbe(
                 return RelationshipOutcome.AmbiguousOrder($"multiple enforced relationships failed 3201 ({string.Join(", ", childFailures.Select(static f => f.ParentTable))}): reporting order is open (qualified.md CAT-D Open)");
             }
         }
-        if (!isDelete && parentFailures.Count > 1)
+        if ((!isDelete || anyNonLongParentFailure) && parentFailures.Count > 1)
         {
             return RelationshipOutcome.AmbiguousOrder($"multiple enforced relationships failed 3200 ({string.Join(", ", parentFailures)}): reporting order is open");
         }
@@ -1234,4 +1287,6 @@ internal sealed class CatalogRelationshipProbe(
         }
         return AllLongValues(values, out badKind);
     }
+
+    private static bool IsTextRelation(ColumnDescriptor[] cols) => cols.Length == 1 && cols[0].TypeCode == NativeTypes.Text;
 }

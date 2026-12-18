@@ -117,9 +117,11 @@ public static class QuerySql
         if (ownerAccess && (family != QueryFamily.Select || (options & ~OwnerAccess) != 0
             || q.Role(QueryAttributes.Parameter).Any()
             || q.Role(QueryAttributes.Where).Any()
-            || q.Role(QueryAttributes.OrderBy).Any()))
+            || q.Role(QueryAttributes.OrderBy).Any()
+            || q.Role(QueryAttributes.Join).Any()
+            || q.Role(QueryAttributes.Source).ToArray() is not [{ Name1: not null, Expression: null }]))
         {
-            return RenderedSql.Refuse("WITH OWNERACCESS OPTION combined with non-SELECT, PARAMETERS, WHERE, ORDER BY, or other SELECT option bits (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb)");
+            return RenderedSql.Refuse("WITH OWNERACCESS OPTION combined with non-SELECT, PARAMETERS, WHERE, ORDER BY, multiple/derived sources, JOIN, or other SELECT option bits (only plain single-table SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-accdb, ddl-view-create-drop-mdb)");
         }
         short selectOptions = (short)(options & ~OwnerAccess);
         QueryRow[] outputs = [.. q.Role(QueryAttributes.Output)];
@@ -363,7 +365,7 @@ public static class QuerySql
     {
         if (from)
         {
-            if (From(q, sql) is { } fromFailure)
+            if (From(q, sql, family) is { } fromFailure)
             {
                 return RenderedSql.Refuse(fromFailure);
             }
@@ -424,12 +426,12 @@ public static class QuerySql
         return RenderedSql.Of(sql.ToString());
     }
 
-    private static string? From(SavedQuery q, StringBuilder sql)
+    private static string? From(SavedQuery q, StringBuilder sql, QueryFamily family)
     {
         QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
         QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
         if (sources.Length == 0
-            || sources.Any(s => (s.Name1 is null && (s.Expression is null || s.Name2 is null))
+            || sources.Any(s => (s.Name1 is null && (s.Expression is null || s.Name2 is null || (s.Flag ?? 0) != 0 || family != QueryFamily.Select))
                 || (s.Name1 is not null && s.Expression is not null)))
         {
             return "a source with an expression or no name (not observed)";
@@ -439,9 +441,9 @@ public static class QuerySql
         {
             if (sources.Length > 1)
             {
-                if (sources.Any(s => s.Name1 is null))
+                if (family != QueryFamily.Select || sources.Any(s => s.Name1 is null))
                 {
-                    return "several sources without a join including a derived table (not observed)";
+                    return "several sources without a join (not observed)";
                 }
                 // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 call 56[0].2 qCommaReserved):
                 // comma-joined named sources render in encounter order separated by ", ".
