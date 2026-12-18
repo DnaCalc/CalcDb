@@ -10012,9 +10012,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
                 || (a.Kind is AggregateKind.Sum or AggregateKind.Avg or AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
 
-        private static bool ContainsRightJoin(SourceNode node) =>
-            node is JoinNode j
-            && (j.Kind == JoinKind.Right || ContainsRightJoin(j.Left) || ContainsRightJoin(j.Right));
+        private static bool ContainsRightJoin(SourceNode node) => node switch
+        {
+            JoinNode j => j.Kind == JoinKind.Right || ContainsRightJoin(j.Left) || ContainsRightJoin(j.Right),
+            CrossNode c => c.Items.Exists(ContainsRightJoin),
+            _ => false,
+        };
 
         private bool HasIndexedGroupKey()
         {
@@ -10041,8 +10044,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Tree is not null)
             {
-                // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QGroupMulti) and
-                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1):
+                // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QGroupMulti),
+                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1), and
+                // evidence/r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb (803ab4daf6.a1):
                 // floating Sum/Avg over small (<= 16 joined rows) INNER/LEFT joins match left-major scan order;
                 // First/Last/Var/StDev, RIGHT JOINs, and larger join feeds keep PAR-ORDER refusal.
                 bool hasStrictOrderAgg = plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last
