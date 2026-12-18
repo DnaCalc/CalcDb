@@ -2591,9 +2591,10 @@ public sealed class EditFrame : IDisposable
         {
             // R-COMPLEX-1, R-SQL-2 (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr
             // 354891b4ce.a1 call 93, after-cx-src-close pages 42, 61, 63, 64, 66, 67):
-            // recorded only for autocommit (Depth == 0) filtered SQL DELETE (InStatement) on ACCDB tables without
-            // relationships that hold a VersionHistory_<guid> complex backing column; non-SQL recordset Delete stays refused.
-            if (!_workspace.InStatement || !hasComplexColumns)
+            // recorded only for single-row autocommit (Depth == 0) filtered SQL DELETE (InStatement) on ACCDB tables
+            // without relationships that hold a VersionHistory_<guid> complex backing column; non-SQL recordset Delete
+            // and multi-row/transactional deletes (Depth > 0) stay refused by name.
+            if (!_workspace.InStatement || _workspace.Depth > 0 || !hasComplexColumns)
             {
                 return new UpdateOutcome(
                     null,
@@ -4391,7 +4392,8 @@ public sealed class EditFrame : IDisposable
         ColumnDescriptor? idCol = objDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "Id", StringComparison.OrdinalIgnoreCase));
         ColumnDescriptor? nameCol = objDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "Name", StringComparison.OrdinalIgnoreCase));
         ColumnDescriptor? typeCol = objDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "Type", StringComparison.OrdinalIgnoreCase));
-        if (idCol is null || nameCol is null || typeCol is null)
+        ColumnDescriptor? flagsCol = objDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "Flags", StringComparison.OrdinalIgnoreCase));
+        if (idCol is null || nameCol is null || typeCol is null || flagsCol is null)
         {
             return false;
         }
@@ -4409,9 +4411,13 @@ public sealed class EditFrame : IDisposable
             }
             FieldResult typeRead = objCursor.Read(typeCol);
             FieldResult nameRead = objCursor.Read(nameCol);
+            FieldResult flagsRead = objCursor.Read(flagsCol);
             return typeRead.Succeeded
                 && typeRead.Value.Kind == NativeKind.Integer
                 && typeRead.Value.Integer == 1
+                && flagsRead.Succeeded
+                && flagsRead.Value.Kind == NativeKind.Long
+                && ((int)flagsRead.Value.Integer & unchecked((int)0x80000000)) != 0
                 && nameRead.Succeeded
                 && nameRead.Value.Kind == NativeKind.Text
                 && nameRead.Value.Text is { } objName

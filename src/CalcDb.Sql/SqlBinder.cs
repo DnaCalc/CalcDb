@@ -165,10 +165,14 @@ public sealed class SourceSlot
             int suffixMatches = 0;
             for (int i = 0; i < Subquery.Columns.Count; i++)
             {
-                string colName = Subquery.Columns[i].Name;
-                int dot = colName.LastIndexOf('.');
+                ResultColumn c = Subquery.Columns[i];
+                if (!c.IsCollisionDisambiguated)
+                {
+                    continue;
+                }
+                int dot = c.Name.LastIndexOf('.');
                 if (dot > 0
-                    && string.Equals(colName[(dot + 1)..], name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(c.Name[(dot + 1)..], name, StringComparison.OrdinalIgnoreCase)
                     && ++suffixMatches >= 2)
                 {
                     ambiguous = true;
@@ -498,6 +502,13 @@ public sealed class ResultColumn
 
     /// <summary>True when this column is a dynamic or fixed pivot value column of a <c>TRANSFORM</c> crosstab.</summary>
     public bool IsCrosstabPivot { get; internal set; }
+
+    /// <summary>
+    /// True when <c>Collisions()</c> renamed this unaliased base column to a table-qualified name (<c>T1.Id</c>, <c>T2.Id</c>)
+    /// because multiple FROM sources projected the same column leaf name
+    /// (<c>evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where</c> <c>c92cc58be8.a1</c> calls 181-182).
+    /// </summary>
+    internal bool IsCollisionDisambiguated { get; set; }
 
     /// <summary>
     /// The resolved base-table column when <see cref="Origin"/> is <see cref="ColumnOrigin.BaseColumn"/> or
@@ -3298,7 +3309,9 @@ public sealed class BoundSelect : IDisposable
                         string qualifiedName = c.Root is null
                             ? $"{bound.SourceList[BareSourceOf(c)!.Value].ScopeName}.{c.Name}"
                             : c.Root.Text!;
-                        bound.ColumnList[at] = Renamed(c, qualifiedName);
+                        ResultColumn qualified = Renamed(c, qualifiedName);
+                        qualified.IsCollisionDisambiguated = true;
+                        bound.ColumnList[at] = qualified;
                     }
                     continue;
                 }
@@ -7572,6 +7585,7 @@ public sealed class BoundSelect : IDisposable
             IsGroupExpressionKey = c.IsGroupExpressionKey,
             IsScalarSubquery = c.IsScalarSubquery,
             IsCrosstabPivot = c.IsCrosstabPivot,
+            IsCollisionDisambiguated = c.IsCollisionDisambiguated,
             SourceColumn = c.SourceColumn,
             TypeRule = c.TypeRule,
             FieldType = c.FieldType,

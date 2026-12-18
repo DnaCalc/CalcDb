@@ -161,7 +161,20 @@ public sealed class Wave153R87Text0Q77DerivedAndComplexDeleteTests
             Assert.Equal("Id", bSingleDot.Parameters[0].Name);
         }
 
-        // Negative boundaries for joined UPDATE with derived subquery: non-grouped and LEFT JOIN stay refused.
+        // Negative boundary (Gate 4 Finding 1): dotted output column(s) NOT disambiguated by Collisions()
+        // (e.g. same-source duplicate pair renamed to Expr1000 + T1.Id) do NOT falsely fail 3079 on outer Id / sub.Id.
+        using (BoundSelect? bSameSource = BoundSelect.Prepare(
+            "SELECT Id FROM (SELECT [T1.Id], [T1.Id] FROM T1) AS sub",
+            db,
+            out SqlFailure? fSameSource))
+        {
+            Assert.Null(fSameSource);
+            Assert.NotNull(bSameSource);
+            Assert.Single(bSameSource!.Parameters);
+            Assert.Equal("Id", bSameSource.Parameters[0].Name);
+        }
+
+        // Negative boundaries for joined UPDATE with derived subquery: non-grouped, LEFT JOIN, and 3-table joins stay refused.
         ActionOutcome nonGrouped = ActionExecutor.Execute(
             "UPDATE JP INNER JOIN (SELECT PId, V FROM JC) AS s ON JP.Id = s.PId SET JP.Tot = s.V",
             db,
@@ -175,6 +188,13 @@ public sealed class Wave153R87Text0Q77DerivedAndComplexDeleteTests
             options: 128);
         Assert.False(leftJoinGrouped.Succeeded);
         Assert.Equal("NotModelled.JoinedAction", leftJoinGrouped.Failure?.NotModelled);
+
+        ActionOutcome threeTableGrouped = ActionExecutor.Execute(
+            "UPDATE (JP LEFT JOIN T1 ON JP.Id = T1.Id) INNER JOIN (SELECT PId, SUM(V) AS SV FROM JC GROUP BY PId) AS s ON JP.Id = s.PId SET JP.Tot = s.SV",
+            db,
+            options: 128);
+        Assert.False(threeTableGrouped.Succeeded);
+        Assert.Equal("NotModelled.JoinedAction", threeTableGrouped.Failure?.NotModelled);
     }
 
     [Fact]
@@ -234,6 +254,13 @@ public sealed class Wave153R87Text0Q77DerivedAndComplexDeleteTests
         // parent row and f_*_VersionHistory_* / f_*_Att / f_*_Tags backing rows cleanly; unrecorded paths stay refused.
         using (var dbDel = new WritableSqlFixture((byte[])cxSrc.Clone()))
         {
+            Assert.Equal(4u, ReadVersionHistoryRowCount(dbDel.Image.Snapshot()));
+            Assert.Equal(2u, ReadTableRowCount(dbDel.Image.Snapshot(), "TCx"));
+
+            // Negative boundary (Gate 4 Finding 3): multi-row dbFailOnError DELETE (Depth == 1 statement txn) stays refused.
+            ActionOutcome delMulti = ActionExecutor.Execute("DELETE FROM TCx WHERE Id > 0", dbDel, options: 128);
+            Assert.False(delMulti.Succeeded);
+            Assert.Contains("ComplexRowDelete", delMulti.Failure!.Message, StringComparison.Ordinal);
             Assert.Equal(4u, ReadVersionHistoryRowCount(dbDel.Image.Snapshot()));
             Assert.Equal(2u, ReadTableRowCount(dbDel.Image.Snapshot(), "TCx"));
 

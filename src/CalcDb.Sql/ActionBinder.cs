@@ -748,11 +748,12 @@ public sealed class BoundAction : IDisposable
             }
             return SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnknownUpdateColumn", $"UPDATE SET target column '{unknownUnqualifiedColumn}' is not a column of any source table");
         }
-        if (boundFrom.Tree is JoinNode { Kind: JoinKind.Inner }
+        if (boundFrom.Tree is JoinNode { Kind: JoinKind.Inner, Left: TableNode, Right: TableNode }
+            && boundFrom.ComplexExpansionList.Count == 0
             && boundFrom.SourceList.Any(static s => s.Subquery is { Grouped: true, IsUnion: false, IsCrosstab: false }))
         {
             // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 184):
-            // UPDATE JP INNER JOIN (SELECT PId, SUM(V) AS SV FROM JC GROUP BY PId) AS s ON JP.Id = s.PId SET JP.Tot = s.SV
+            // 2-table UPDATE JP INNER JOIN (SELECT PId, SUM(V) AS SV FROM JC GROUP BY PId) AS s ON JP.Id = s.PId SET JP.Tot = s.SV
             // fails DAO 3073 ("Operation must use an updateable query.").
             return SqlFailure.Ace(SqlPhase.Bind, 3073, SqlMessages.NotUpdateable);
         }
