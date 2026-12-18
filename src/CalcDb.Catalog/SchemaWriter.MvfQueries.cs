@@ -36,9 +36,7 @@ public sealed partial class SchemaWriter
     {
         plan = null;
         refusal = null;
-        if (request.IsAdoDdl
-            || request.Family != QueryFamily.Select
-            || !_catalog.LocalTables(_d).Any(static e => string.Equals(e.Name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)))
+        if (!_catalog.LocalTables(_d).Any(static e => string.Equals(e.Name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)))
         {
             return false;
         }
@@ -192,6 +190,12 @@ public sealed partial class SchemaWriter
             return false;
         }
 
+        if (request.IsAdoDdl || request.Family != QueryFamily.Select)
+        {
+            refusal = new SchemaRefusal(null, "NotModelled.QueryDefMvfJoin: ADO CREATE VIEW/PROCEDURE or non-SELECT query joining on an MVF .Value column is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+            return false;
+        }
+
         if (hasOtherClauses
             || parsedJoins.Count != joinRows.Count
             || sourceRows.Any(static s => s.Name1 is null || s.Name2 is not null || s.Expression is not null)
@@ -274,9 +278,12 @@ public sealed partial class SchemaWriter
 
         // Template B: 1+ INNER JOINs to right-side MVF table (qBorrowOne, qBorrowTwo in be9be34e8c.a1).
         if (parsedJoins.All(static j => j.JoinFlag == 1)
+            && sourceRows.Count == parsedJoins.Count + 1
             && joinRows.All(j => string.Equals(j.Name2, mvfTable, StringComparison.OrdinalIgnoreCase))
             && string.Equals(sourceRows[^1].Name1, mvfTable, StringComparison.OrdinalIgnoreCase)
-            && parsedJoins.Select(static j => j.MvfColumn).Distinct(StringComparer.OrdinalIgnoreCase).Count() == parsedJoins.Count)
+            && parsedJoins.Select(static j => j.MvfColumn).Distinct(StringComparer.OrdinalIgnoreCase).Count() == parsedJoins.Count
+            && parsedJoins.Select(static j => j.OtherTable).Distinct(StringComparer.OrdinalIgnoreCase).Count() == parsedJoins.Count
+            && sourceRows.Take(sourceRows.Count - 1).All(s => parsedJoins.Any(j => string.Equals(j.OtherTable, s.Name1, StringComparison.OrdinalIgnoreCase))))
         {
             string helperName = $"{request.Name}_{NewUpperGuid()}";
             string subAlias = $"QESubquery_{NewUpperGuid()}";
@@ -330,7 +337,7 @@ public sealed partial class SchemaWriter
             for (int i = 0; i < parsedOrders.Count; i++)
             {
                 string expr = string.Equals(parsedOrders[i].Table, mvfTable, StringComparison.OrdinalIgnoreCase)
-                    ? $"[{subAlias}].[{parsedOrders[i].Table}].[{parsedOrders[i].Column}]"
+                    ? $"[{subAlias}].[{mvfTable}].[{parsedOrders[i].Column}]"
                     : $"[{parsedOrders[i].Table}].[{parsedOrders[i].Column}]";
                 helperRows.Add(new QueryRow(default, 0, QueryAttributes.OrderBy, expr, null, null, null, null, QueryOrderBytes(i + 1)));
             }
@@ -353,7 +360,7 @@ public sealed partial class SchemaWriter
             {
                 int ord = i + 1;
                 string expr = string.Equals(parsedOutputs[i].Table, mvfTable, StringComparison.OrdinalIgnoreCase)
-                    ? $"[{subAlias}].[{parsedOutputs[i].Table}].[{parsedOutputs[i].Column}]"
+                    ? $"[{subAlias}].[{mvfTable}].[{parsedOutputs[i].Column}]"
                     : $"[{parsedOutputs[i].Table}].[{parsedOutputs[i].Column}]";
                 helperRows.Add(new QueryRow(default, 0, QueryAttributes.Output, expr, 0, ord, null, null, QueryOrderBytes(ord)));
                 helperRows.Add(new QueryRow(default, 0, QueryAttributes.OutputCaption, parsedOutputs[i].Raw, null, ord, null, null, QueryOrderBytes(ord)));
@@ -365,6 +372,50 @@ public sealed partial class SchemaWriter
         }
 
         refusal = new SchemaRefusal(null, "NotModelled.QueryDefMvfJoin: CreateQueryDef with this MVF JOIN shape is not recorded (only INNER JOIN to right-side MVF .Value and LEFT JOIN from left-side MVF .Value are recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb)");
+        return false;
+    }
+
+    private bool HasComplexJoinInRows(IReadOnlyList<QueryRow> rows)
+    {
+        if (!_catalog.LocalTables(_d).Any(static e => string.Equals(e.Name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+        var complexByScope = new Dictionary<string, IReadOnlyList<ComplexColumnInfo>>(StringComparer.OrdinalIgnoreCase);
+        bool anyJoin = false;
+        foreach (QueryRow r in rows)
+        {
+            if (r.Attribute == QueryAttributes.Join)
+            {
+                anyJoin = true;
+            }
+            else if (r.Attribute == QueryAttributes.Source && r.Name1 is not null && r.Expression is null)
+            {
+                string scope = r.Name2 ?? r.Name1;
+                CatalogEntry? tableEntry = _catalog.LocalTables(_d)
+                    .FirstOrDefault(e => string.Equals(e.Name, r.Name1, StringComparison.OrdinalIgnoreCase));
+                if (tableEntry is not null)
+                {
+                    IReadOnlyList<ComplexColumnInfo>? cols = ComplexColumnsCatalog.ReadForTable(
+                        _cache, _d, _catalog, _pageCount, tableEntry.Id, out _, _overlay);
+                    if (cols is { Count: > 0 })
+                    {
+                        complexByScope[scope] = cols;
+                    }
+                }
+            }
+        }
+        if (!anyJoin || complexByScope.Count == 0)
+        {
+            return false;
+        }
+        foreach (QueryRow r in rows)
+        {
+            if (r.Attribute == QueryAttributes.Join && r.Expression is not null && MentionsComplexColumn(r.Expression, complexByScope))
+            {
+                return true;
+            }
+        }
         return false;
     }
 

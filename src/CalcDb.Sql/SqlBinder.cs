@@ -2800,9 +2800,16 @@ public sealed class BoundSelect : IDisposable
             // Unqualified uses bind to a declared parameter before same-named source columns (SourceScope.Substitute),
             // while qualified names (e.g. TG.R) still bind to the table column (SourceScope.Resolve):
             // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 173-180).
-            if (bound.Tree is { } tree && JoinChecks(tree) is { } joinFailure)
+            if (bound.Tree is { } tree)
             {
-                return joinFailure;
+                if (JoinChecks(tree) is { } joinFailure)
+                {
+                    return joinFailure;
+                }
+                if (ValidateMvfJoinTree(tree) is { } mvfTreeFailure)
+                {
+                    return mvfTreeFailure;
+                }
             }
             bool grouped = syntax.IsCrosstab || syntax.GroupBy.Count > 0 || Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null));
             if (syntax.Where is { } where)
@@ -2854,6 +2861,19 @@ public sealed class BoundSelect : IDisposable
             {
                 return failure;
             }
+            if (bound.HasMvfInnerJoin)
+            {
+                foreach (SelectItem item in syntax.Items)
+                {
+                    if (!item.Star
+                        && item.Alias is null
+                        && item.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } itemName }
+                        && !itemName.Contains('.'))
+                    {
+                        return Open("NotModelled.MvfInnerJoinUnqualifiedOutput", $"unqualified output column '{itemName}' in an MVF .Value INNER JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                    }
+                }
+            }
             if (bound.ColumnList.Count > 255)
             {
                 // qualified.md R-SQL-1 SQL-B: 255 output columns open, 256 fail 3190.
@@ -2881,9 +2901,16 @@ public sealed class BoundSelect : IDisposable
                 return sourceFailure;
             }
             _scope = new SourceScope(bound.SourceList, [], bound.ParameterList, syntax.Source, outerChain, BindEmbeddedSubquery, TryBindComplexProperty, bound.ComplexExpansionList);
-            if (bound.Tree is { } tree && JoinChecks(tree) is { } joinFailure)
+            if (bound.Tree is { } tree)
             {
-                return joinFailure;
+                if (JoinChecks(tree) is { } joinFailure)
+                {
+                    return joinFailure;
+                }
+                if (ValidateMvfJoinTree(tree) is { } mvfTreeFailure)
+                {
+                    return mvfTreeFailure;
+                }
             }
             if (_deferredSystemTableFailure is not null)
             {
@@ -4428,9 +4455,34 @@ public sealed class BoundSelect : IDisposable
         private SqlFailure? Program(Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false) =>
             Program(fragment.Syntax.Root!, fragment, scope, out program, allowBareBinary, allowBareGuid, allowBareComplex);
 
+        private SqlFailure? ValidateMvfJoinTree(SourceNode tree)
+        {
+            if (bound.ComplexExpansionList.Count == 0)
+            {
+                return null;
+            }
+            if (Has(tree, static j => j.Kind == JoinKind.Right))
+            {
+                return Open("NotModelled.MvfRightJoin", "RIGHT JOIN combined with an MVF .Value JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+            }
+            if (bound.HasMvfInnerJoin && Has(tree, static j => j.Kind == JoinKind.Left))
+            {
+                return Open("NotModelled.MvfMixedJoinKind", "mixing LEFT JOIN with an MVF .Value INNER JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+            }
+            return null;
+        }
+
         private SqlFailure? Program(SyntaxNode node, Fragment fragment, ExpressionSchema scope, out BoundExpression? program, bool allowBareBinary = false, bool allowBareGuid = false, bool allowBareComplex = false)
         {
+            _mvfJoinBindRefusal = null;
             program = BoundExpression.Bind(node, scope, _context, _hostContext, out ExpressionFailure? failure, allowBareBinary, allowBareGuid, allowBareComplex);
+            if (_mvfJoinBindRefusal is { } mvfRefusal)
+            {
+                _mvfJoinBindRefusal = null;
+                program?.Dispose();
+                program = null;
+                return mvfRefusal;
+            }
             if (failure is null)
             {
                 return null;
@@ -4810,11 +4862,19 @@ public sealed class BoundSelect : IDisposable
                     propName = leafProp;
                 }
             }
-            else if (_bindingJoinOn && bound.Tree is not null && TrySplitThreePartName(name, out string joinQual, out string joinCol, out string joinProp))
+            else if (bound.Tree is not null && TrySplitThreePartName(name, out string joinQual, out string joinCol, out string joinProp))
             {
                 s = bound.SourceList.FirstOrDefault(slot => slot.Subquery is null && string.Equals(joinQual, slot.ScopeName, StringComparison.OrdinalIgnoreCase));
                 colName = joinCol;
                 propName = joinProp;
+                if (!_bindingJoinOn)
+                {
+                    if (s?.Column(colName) is { TypeCode: NativeTypes.Complex } cc && (cc.ExtendedFlags & 0x20) == 0)
+                    {
+                        _mvfJoinBindRefusal = Open("NotModelled.MvfJoinClause", $"3-part complex reference '{name}' outside JOIN ON in a joined query is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                    }
+                    return null;
+                }
                 isJoinedMvfOn = true;
             }
             else
@@ -6402,6 +6462,10 @@ public sealed class BoundSelect : IDisposable
         /// <summary><c>*</c> and <c>s.*</c>: every column of the sources in field order (II-11 §2), bound once.</summary>
         private SqlFailure? Star(SelectItem item)
         {
+            if (bound.HasMvfInnerJoin)
+            {
+                return Open("NotModelled.MvfInnerJoinStar", "SELECT * / table.* with an MVF .Value INNER JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+            }
             foreach (SourceSlot s in bound.SourceList)
             {
                 if (item.StarSource is { } q && !string.Equals(q, s.ScopeName, StringComparison.OrdinalIgnoreCase))

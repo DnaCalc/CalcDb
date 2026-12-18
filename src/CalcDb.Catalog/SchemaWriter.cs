@@ -11039,8 +11039,12 @@ public sealed partial class SchemaWriter
         int helperId = 0;
         if (mvfHelper is not null)
         {
+            if (queryId == -1)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "no negative Int32 MSysObjects.Id remains available for an MVF helper query"), default, _pageCount);
+            }
             usedIds.Add(queryId);
-            helperId = queryId == -1 ? int.MinValue : queryId + 1;
+            helperId = queryId + 1;
             while (usedIds.Contains(helperId))
             {
                 if (helperId == -1)
@@ -11219,6 +11223,10 @@ public sealed partial class SchemaWriter
             || request.Rows[1].Attribute != QueryAttributes.End)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO QueryDef.SQL put expects Start (0x00), End (0xFF), and at least one clause row"), default, _pageCount);
+        }
+        if (HasComplexJoinInRows(request.Rows))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.QueryDefMvfJoin: DAO QueryDef.SQL put to an MVF JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb"), default, _pageCount);
         }
         for (int i = 2; i < request.Rows.Count; i++)
         {

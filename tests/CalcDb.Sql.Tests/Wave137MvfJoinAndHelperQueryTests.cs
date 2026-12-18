@@ -296,10 +296,37 @@ public sealed class Wave137MvfJoinAndHelperQueryTests
         byte[] p1 = ReadHandle(R81MvfRelPath, "p1");
         using var db = new WritableSqlFixture(p1);
 
-        // RIGHT JOIN on MVF .Value -> NotModelled.MvfRightJoin.
+        // RIGHT JOIN on MVF .Value (direct and wrapping an MVF INNER JOIN) -> NotModelled.MvfRightJoin.
         Assert.Equal(
             "NotModelled.MvfRightJoin",
             ExpectSelectFailure(db, "SELECT Book.Title, Borrow.BRW_ID FROM Book RIGHT JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
+        Assert.Equal(
+            "NotModelled.MvfRightJoin",
+            ExpectSelectFailure(db, "SELECT Member.MName, Book.Title, Borrow.BRW_ID FROM Member RIGHT JOIN (Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value) ON Member.M_ID = Borrow.BRW_ID ORDER BY Borrow.BRW_ID").NotModelled);
+
+        // Mixed LEFT JOIN + MVF INNER JOIN -> NotModelled.MvfMixedJoinKind.
+        Assert.Equal(
+            "NotModelled.MvfMixedJoinKind",
+            ExpectSelectFailure(db, "SELECT Member.MName, Book.Title, Borrow.BRW_ID FROM (Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value) LEFT JOIN Member ON Borrow.BRW_ID = Member.M_ID ORDER BY Borrow.BRW_ID").NotModelled);
+
+        // SELECT * / table.* and unqualified unaliased bare outputs in MVF INNER JOIN -> NotModelled.
+        Assert.Equal(
+            "NotModelled.MvfInnerJoinStar",
+            ExpectSelectFailure(db, "SELECT * FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
+        Assert.Equal(
+            "NotModelled.MvfInnerJoinStar",
+            ExpectSelectFailure(db, "SELECT Book.*, Borrow.BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
+        Assert.Equal(
+            "NotModelled.MvfInnerJoinUnqualifiedOutput",
+            ExpectSelectFailure(db, "SELECT Title, BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
+
+        // 3-part MVF .Value outside JOIN ON in a joined query -> NotModelled.MvfJoinClause (not spurious DAO 3061).
+        Assert.Equal(
+            "NotModelled.MvfJoinClause",
+            ExpectSelectFailure(db, "SELECT Book.Title, Borrow.Books.Value FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID").NotModelled);
+        Assert.Equal(
+            "NotModelled.MvfJoinClause",
+            ExpectSelectFailure(db, "SELECT Book.Title, Borrow.BRW_ID FROM Book INNER JOIN Borrow ON Book.BK_ID = Borrow.Books.Value WHERE Borrow.Books.Value = 101 ORDER BY Borrow.BRW_ID").NotModelled);
 
         // LEFT JOIN with MVF .Value on Null-extended right side -> NotModelled.MvfLeftJoinRightSide.
         Assert.Equal(
@@ -341,7 +368,8 @@ public sealed class Wave137MvfJoinAndHelperQueryTests
         Assert.False(del.Succeeded);
         Assert.Equal("NotModelled.MvfJoinAction", del.Failure?.NotModelled);
 
-        // SchemaWriter refuses unrecorded MVF RIGHT JOIN CreateQueryDef, plus Delete/Rename/UpdateSql on a query with 0x0C helper.
+        // SchemaWriter refuses unrecorded MVF CreateQueryDef shapes (RIGHT JOIN, ADO CREATE VIEW/PROC, comma + MVF INNER JOIN),
+        // UpdateQueryDefSql to an MVF JOIN, and Delete/Rename/UpdateSql on an existing 0x0C query.
         QueryDefinitionCompilation rightComp = QueryDefinitionCompiler.Compile(
             "SELECT Book.Title, Borrow.BRW_ID FROM Book RIGHT JOIN Borrow ON Book.BK_ID = Borrow.Books.Value ORDER BY Borrow.BRW_ID");
         Assert.True(rightComp.Succeeded);
@@ -351,6 +379,20 @@ public sealed class Wave137MvfJoinAndHelperQueryTests
         Assert.False(rightOut.Succeeded);
         Assert.Contains("NotModelled.QueryDefMvfJoin", rightOut.Refused?.NotWritten ?? "");
 
+        QueryDefinitionCompilation adoViewComp = QueryDefinitionCompiler.Compile(SqlBorrowOne, isAdoDdl: true);
+        Assert.True(adoViewComp.Succeeded);
+        SchemaOutcome adoViewOut = writer.CreateQueryDef(db.Workspace, new CreateQueryDefRequest("vBadMvf", adoViewComp.Family, adoViewComp.Rows!, IsAdoDdl: true), ts, ts, out _);
+        Assert.False(adoViewOut.Succeeded);
+        Assert.Contains("NotModelled.QueryDefMvfJoin", adoViewOut.Refused?.NotWritten ?? "");
+
+        QueryDefinitionCompilation commaMvfComp = QueryDefinitionCompiler.Compile(SqlBorrowOne);
+        Assert.True(commaMvfComp.Succeeded);
+        List<QueryRow> commaMvfRows = [.. commaMvfComp.Rows!, new QueryRow(default, 0, QueryAttributes.Source, null, null, null, "Member", null, [0, 0, 0, 3])];
+        SchemaOutcome commaMvfOut = writer.CreateQueryDef(db.Workspace, new CreateQueryDefRequest("qBadCommaMvf", commaMvfComp.Family, commaMvfRows), ts, ts, out _);
+        Assert.False(commaMvfOut.Succeeded);
+        Assert.Contains("NotModelled.QueryDefMvfJoin", commaMvfOut.Refused?.NotWritten ?? "");
+
+        QueryDefinitionCompilation simpleSql = QueryDefinitionCompiler.Compile("SELECT BK_ID FROM Book");
         SchemaOutcome delQd = writer.DeleteQueryDef(db.Workspace, "qBorrowOne", out _, isAdoDdl: false);
         Assert.False(delQd.Succeeded);
         Assert.Contains("0x0C", delQd.Accepted.Detail ?? delQd.Refused?.NotWritten ?? "");
@@ -359,10 +401,21 @@ public sealed class Wave137MvfJoinAndHelperQueryTests
         Assert.False(renQd.Succeeded);
         Assert.Contains("0x0C", renQd.Refused?.NotWritten ?? "");
 
-        QueryDefinitionCompilation simpleSql = QueryDefinitionCompiler.Compile("SELECT BK_ID FROM Book");
         SchemaOutcome updQd = writer.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("qBorrowOne", simpleSql.Family, simpleSql.Rows!), ts);
         Assert.False(updQd.Succeeded);
         Assert.Contains("0x0C", updQd.Accepted.Detail ?? updQd.Refused?.NotWritten ?? "");
+
+        // Create a plain non-MVF query and verify UpdateQueryDefSql refuses rewriting it to an MVF JOIN.
+        SchemaOutcome plainCreated = writer.CreateQueryDef(db.Workspace, new CreateQueryDefRequest("qPlain", simpleSql.Family, simpleSql.Rows!), ts, ts, out _);
+        Assert.True(plainCreated.Succeeded, plainCreated.Refused?.NotWritten ?? plainCreated.Accepted.Detail);
+        db.OnSchemaPublished(plainCreated.ExtentPages);
+        writer = db.OpenSchemaWriter(out _)!;
+        SchemaOutcome updPlainToMvf = writer.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("qPlain", commaMvfComp.Family, commaMvfComp.Rows!), ts);
+        Assert.False(updPlainToMvf.Succeeded);
+        Assert.Contains("NotModelled.QueryDefMvfJoin", updPlainToMvf.Refused?.NotWritten ?? "");
+        Assert.Equal(MutationOpen.None, db.Workspace.FlushDeferredCatalogCommit(db.Cache).Open);
+        db.OnSchemaPublished(Math.Max(db.PageCount, db.Cache.KnownExtentPages));
+        writer = db.OpenSchemaWriter(out _)!;
 
         // Attachment .FileName join -> NotModelled.MvfJoinAttachment.
         SchemaOutcome addAtt = writer.AddField(

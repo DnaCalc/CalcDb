@@ -3785,6 +3785,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     }
                 case JoinNode join:
                     {
+                        if (join.Kind == JoinKind.Right)
+                        {
+                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MvfRightJoin", "RIGHT JOIN combined with an MVF .Value JOIN is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+                            return null;
+                        }
                         List<(RowId?[] Rows, NativeVariant[] Complex)>? left = ProduceWithComplex(join.Left, out failure);
                         List<(RowId?[] Rows, NativeVariant[] Complex)>? right = left is null ? null : ProduceWithComplex(join.Right, out failure);
                         if (left is null || right is null)
