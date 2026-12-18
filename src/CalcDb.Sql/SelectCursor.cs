@@ -4981,12 +4981,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             List<RowId> innerStorage = innerSlot == 0 ? rows0 : rows1;
             if (two.Form == TwoTableJoinForm.Cross)
             {
+                // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 call 7: SELECT Dm.ID FROM Dm, One):
+                // a 2-table single-page Snapshot cross join with no WHERE where one side has <= 1 row (and the other <= 8)
+                // is join-order-invariant regardless of physical indexes (both nesting orders emit the identical RowId sequence).
                 _joinOrderIdentified = kind == ResultKind.Snapshot
                     && singlePage
-                    && count0 <= 6 && count1 <= 6
-                    && plan.Sources[0].Table.PhysicalIndexes.Count == 0
-                    && plan.Sources[1].Table.PhysicalIndexes.Count == 0
-                    && !two.WhereTouchesBothOrIndexed;
+                    && ((count0 <= 6 && count1 <= 6
+                            && plan.Sources[0].Table.PhysicalIndexes.Count == 0
+                            && plan.Sources[1].Table.PhysicalIndexes.Count == 0
+                            && !two.WhereTouchesBothOrIndexed)
+                        || (plan.Where is null && count0 <= 8 && count1 <= 8 && (count0 <= 1 || count1 <= 1)));
                 var crossList = new List<RowId?[]>(outerRows.Count * innerStorage.Count);
                 foreach (RowId o in outerRows)
                 {
@@ -5403,9 +5407,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && plan.TwoTable is null
                             && kind == ResultKind.Snapshot
                             && plan.Where is null
-                            && IsRecordedNestedLongEqualityJoin(join))
+                            && IsRecordedNestedLongEqualityJoin(join, out int nestedMaxRows, out bool nestedSingleMatch))
                         {
-                            if (TryProduceNestedLongEqualityJoin(join, out List<RowId?[]>? nestedRows, out failure))
+                            if (TryProduceNestedLongEqualityJoin(join, nestedMaxRows, nestedSingleMatch, out List<RowId?[]>? nestedRows, out failure))
                             {
                                 _joinOrderIdentified = true;
                                 return nestedRows;
@@ -5437,11 +5441,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         bool isRecordedInnerSmallNonEqCandidate = isTopBaseTwoTableSnapshotNoWhere
                             && join.Kind == JoinKind.Inner
                             && !isEqualityOn
-                            && left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
-                            && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
-                            && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0
                             && readers[join.Left.Slots[0]]!.Scan.Navigator.PageCount <= 1
-                            && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1;
+                            && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1
+                            && ((left.Count <= 6 && right.Count <= 6 && left.Count == right.Count
+                                    && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
+                                    && plan.Sources[join.Right.Slots[0]].Table.PhysicalIndexes.Count == 0)
+                                || (left.Count <= 8 && right.Count <= 1));
                         // r-sql-1/b-join-bound-types (#16/#20: S AS a INNER JOIN S AS b ON Left(a.m, 255) = b.t):
                         // Snapshot self INNER JOIN on non-bare-expr(slot 0) = bare-unindexed-col(slot 1) (<= 16 rows/side, 1 page)
                         // runs outer=right forward, inner=left forward. Indexed bare columns and reversed operands stay refused.
@@ -5733,14 +5738,31 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// Indexed nested <c>INNER</c> joins, multi-match indexed inner keys, unprobed nesting shapes, and
         /// intermediate counts &gt; 6 stay refused as <c>NotModelled.RowOrder</c>.
         /// </summary>
-        private bool IsRecordedNestedLongEqualityJoin(JoinNode root)
+        private bool IsRecordedNestedLongEqualityJoin(JoinNode root, out int maxRows, out bool requireSingleMatchPerOuter)
         {
+            maxRows = 6;
+            requireSingleMatchPerOuter = false;
             if (IsLeftDeepNestedChain(root, requireAllUnindexed: true))
             {
                 return true;
             }
             if (IsLeftDeepAllLeftChain(root))
             {
+                return true;
+            }
+            // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 call 105: (Dm LEFT JOIN One ON Dm.ID = One.ID) INNER JOIN Dm AS d2 ON d2.ID = Dm.ID):
+            // 3-table single-page base-table Snapshot (T1 LEFT JOIN T2) INNER JOIN T3 on LONG equality where the outer INNER
+            // joins preserved T1 to T3 (<= 8 rows/table, <= 1 match per outer row on both joins).
+            if (root is { Kind: JoinKind.Inner, Left: JoinNode { Kind: JoinKind.Left, Left: TableNode lt1, Right: TableNode lt2 } lLeft, Right: TableNode lt3 }
+                && TryNestedLongEqualityKeys(lLeft, out _, out _)
+                && TryNestedLongEqualityKeys(root, out ColumnBinding outerLeftKey, out _)
+                && outerLeftKey.Source == lt1.Slots[0]
+                && IsRecordedNestedLeaf(lt1, requireUnindexed: false)
+                && IsRecordedNestedLeaf(lt2, requireUnindexed: false)
+                && IsRecordedNestedLeaf(lt3, requireUnindexed: false))
+            {
+                maxRows = 8;
+                requireSingleMatchPerOuter = true;
                 return true;
             }
             // Right-nested unindexed T1 LEFT (T2 LEFT T3) (join-nesting-four-tables #15)
@@ -5837,7 +5859,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
-        private bool TryProduceNestedLongEqualityJoin(SourceNode node, out List<RowId?[]>? rows, out SqlFailure? failure)
+        private bool TryProduceNestedLongEqualityJoin(SourceNode node, int maxRows, bool requireSingleMatchPerOuter, out List<RowId?[]>? rows, out SqlFailure? failure)
         {
             rows = null;
             failure = null;
@@ -5850,7 +5872,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return false;
                 }
-                if (scanned.Count > 6)
+                if (scanned.Count > maxRows)
                 {
                     return false;
                 }
@@ -5867,12 +5889,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return false;
             }
-            if (!TryProduceNestedLongEqualityJoin(join.Left, out List<RowId?[]>? left, out failure)
-                || !TryProduceNestedLongEqualityJoin(join.Right, out List<RowId?[]>? right, out failure))
+            if (!TryProduceNestedLongEqualityJoin(join.Left, maxRows, requireSingleMatchPerOuter, out List<RowId?[]>? left, out failure)
+                || !TryProduceNestedLongEqualityJoin(join.Right, maxRows, requireSingleMatchPerOuter, out List<RowId?[]>? right, out failure))
             {
                 return false;
             }
-            if (left!.Count > 6 || right!.Count > 6)
+            if (left!.Count > maxRows || right!.Count > maxRows)
             {
                 return false;
             }
@@ -5916,9 +5938,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (test == RowTest.Match)
                     {
                         matchCount++;
-                        if (innerKeyIndexed && matchCount > 1)
+                        if ((innerKeyIndexed || requireSingleMatchPerOuter) && matchCount > 1)
                         {
-                            // Indexed inner join key with >1 matches per outer row is unprobed; fall back to NotModelled.RowOrder.
+                            // Indexed inner join key or single-match-recorded shape with >1 matches per outer row is unprobed; fall back to NotModelled.RowOrder.
                             return false;
                         }
                         result.Add(t);

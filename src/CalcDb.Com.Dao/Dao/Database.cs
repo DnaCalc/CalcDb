@@ -1762,7 +1762,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return SelectRoute.Open(this, name, type, options.Value, pessimistic: lockEdit != 3);
             }
-            if (Queries?.Queries.FirstOrDefault(q => string.Equals(q.Name.TrimEnd(' '), name.TrimEnd(' '), StringComparison.OrdinalIgnoreCase)) is { } saved)
+            if (Queries?.Queries.FirstOrDefault(q => TablesContainerEntryMatches(q.Name, name)) is { } saved)
             {
                 return OpenSaved(saved, type, options.Value);
             }
@@ -1923,7 +1923,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented($"OpenRecordset of a saved {query.Family?.ToString() ?? "unclassified"} query (W-06/relational-spill, W-07)"));
         }
-        RenderedSql sql = QuerySql.Render(query);
+        RenderedSql sql = QueryDefinitionCompiler.RenderSql(query);
         return sql.Text is { } text
             ? SelectRoute.Open(this, text, type, options, name: query.Name, queryEntry: query.Entry)
             : CallResult.Fail(Failure.NotModelled("NotModelled.QuerySqlShape", $"the SQL of '{query.Name}': {sql.NotModelled}"));
@@ -2137,8 +2137,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 ? CallResult.Fail(Failure.NotModelled("NotModelled.ExecuteParameterSelect", "Database.Execute of a SELECT with a PARAMETERS clause: 3061 or 3065 is not recorded"))
                 : Affected(Fail(3065, SelectRoute.CannotExecuteSelect));
         }
-        string trimmedQueryName = sql.TrimEnd(' ');
-        if (Queries?.Queries.FirstOrDefault(q => string.Equals(q.Name.TrimEnd(' '), trimmedQueryName, StringComparison.OrdinalIgnoreCase)) is { } saved)
+        if (Queries?.Queries.FirstOrDefault(q => TablesContainerEntryMatches(q.Name, sql)) is { } saved)
         {
             return ActionRoute.ExecuteSaved(this, this, saved, options, null, ref _recordsAffected);
         }
@@ -5283,6 +5282,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return Fail(3421, DaoErrors.ConversionError);
         }
+        int nameNul = name.IndexOf('\0', StringComparison.Ordinal);
+        if (nameNul >= 0)
+        {
+            // evidence/r-def-expr-sql/sql-querydef-names (2af3791a03.a1 call 126): CreateQueryDef("q\0q", ...)
+            // decodes the BSTR name with LPCWSTR NUL truncation -> "q" (colliding with existing "q " -> DAO 3012).
+            name = name[..nameNul];
+        }
 
         if (name.Length == 0)
         {
@@ -5725,11 +5731,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         if (name.Length > 64)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefNameOver64", "CreateQueryDef with a name longer than 64 characters (not recorded for QueryDef)"));
+            // evidence/r-def-expr-sql/sql-querydef-names (2af3791a03.a1 call 105): CreateQueryDef with a 65-char name
+            // fails DAO 3125 from DAO.Database (not DAO.QueryDefs) with no IErrorInfo; QueryDefs.Append of a >64-char
+            // draft remains unrecorded.
+            return existingDraft is null
+                ? Fail(3125, DaoErrors.InvalidName(name))
+                : CallResult.Fail(Failure.NotModelled("NotModelled.QueryDefNameOver64", "QueryDefs.Append with a name longer than 64 characters (not recorded for QueryDefs.Append)"));
         }
-        // Check duplicate name in TablesContainer (tables or queries, trailing spaces ignored, FormC composed, case-insensitive:
-        // r-dao-1-err-1/draft-querydef [16]-[22], r-cat-1/names [204]/[210], r-fix-expr-sql/querydef-name-space-then-plain [43]).
-        if (Catalog.Entries.Any(e => e.ParentId == Catalog.TablesContainer && SchemaWriter.TablesContainerNamesEqual(e.Name, name)))
+        // Check duplicate name in TablesContainer (tables or queries, trailing spaces ignored, FormC composed, case-insensitive,
+        // and database collation equal such as zero-weight astral surrogate pairs matching "q ":
+        // r-dao-1-err-1/draft-querydef [16]-[22], r-cat-1/names [204]/[210], r-fix-expr-sql/querydef-name-space-then-plain [43],
+        // r-def-expr-sql/sql-querydef-names [119]/[122]).
+        if (Catalog.Entries.Any(e => e.ParentId == Catalog.TablesContainer && TablesContainerEntryMatches(e.Name, name)))
         {
             return CallResult.Fail(Failure.Dao(3012, "DAO.QueryDefs", DaoErrors.ObjectExists(name)));
         }
@@ -7030,9 +7043,31 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 }
             }
         }
+        if (compiled.Family == QueryFamily.Select && !rows.Any(static r => r.Attribute == QueryAttributes.Source))
+        {
+            refusalName = "NotModelled.QueryDefZeroSourceSelect";
+            refusalDetail = "FROM-less SELECT QueryDef is only recorded for ACCDB CreateQueryDef in evidence/r-def-expr-sql/sql-querydef-create-texts";
+            return true;
+        }
+        if (compiled.Family == QueryFamily.DataDefinition
+            && rows.Any(static r => r.Attribute == QueryAttributes.Type && r.Expression is { } e && !e.TrimStart().StartsWith("CREATE", StringComparison.OrdinalIgnoreCase)))
+        {
+            refusalName = "NotModelled.QueryDefDropOrAlterDdl";
+            refusalDetail = "DROP TABLE / ALTER TABLE QueryDef is only recorded for ACCDB CreateQueryDef in evidence/r-def-expr-sql/sql-querydef-create-texts";
+            return true;
+        }
         refusalName = null;
         refusalDetail = null;
         return false;
+    }
+
+    private bool TablesContainerEntryMatches(string existing, string candidate)
+    {
+        if (SchemaWriter.TablesContainerNamesEqual(existing, candidate))
+        {
+            return true;
+        }
+        return Collation is { } order && order.TryCompare(existing, candidate, out int cmp) && cmp == 0;
     }
 
     /// <summary>
@@ -7092,7 +7127,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "QueryDef.Connect put with a non-ODBC connect string on a saved QueryDef is not recorded (only 'ODBC;...' and '' are recorded in evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
         }
 
-        RenderedSql rendered = QuerySql.Render(existing);
+        RenderedSql rendered = QueryDefinitionCompiler.RenderSql(existing);
         if (rendered.Text is not { Length: > 0 } currentSql)
         {
             return CallResult.Fail(Failure.NotModelled(

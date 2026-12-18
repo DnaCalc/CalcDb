@@ -344,9 +344,11 @@ public sealed unsafe class DaoCreateQueryDefTests : IDisposable
         Assert.Equal(3125, badCtrl.Failure!.Scode & 0xFFFF);
         Assert.Equal("DAO.QueryDefs", badCtrl.Failure.Source);
 
-        // Name > 64 chars, 1-arg CreateQueryDef(name), and temporary non-SELECT Type refuse by name (F6, F8).
+        // Name > 64 chars fails 3125 from DAO.Database (evidence/r-def-expr-sql/sql-querydef-names call 105);
+        // 1-arg CreateQueryDef(name) and temporary non-SELECT Type still refuse by name (F6, F8).
         CallResult longName = Method(db, "CreateQueryDef", new string('Q', 65), "SELECT ID FROM T");
-        Assert.Equal(unchecked((int)0x80004001), longName.Failure!.Scode);
+        Assert.Equal(3125, longName.Failure!.Scode & 0xFFFF);
+        Assert.Equal("DAO.Database", longName.Failure.Source);
 
         CallResult oneArgNamed = Method(db, "CreateQueryDef", "QNoSql");
         Assert.Equal(unchecked((int)0x80004001), oneArgNamed.Failure!.Scode);

@@ -1314,7 +1314,10 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                         }
                         return call;
                     }
-                    return new SyntaxNode { Kind = SyntaxKind.Name, Text = t.Text, Bracketed = t.Bracketed, Offset = t.Start };
+                    string? rawNameText = t.Bracketed || t.Text.Contains('.') || t.Text.Contains('!')
+                        ? source[t.Start..(t.Start + t.Length)]
+                        : null;
+                    return new SyntaxNode { Kind = SyntaxKind.Name, Text = t.Text, RawText = rawNameText, Bracketed = t.Bracketed, Offset = t.Start };
                 case TokenKind.Symbol when t.Text == "(":
                     {
                         Token innerFirst = Peek();

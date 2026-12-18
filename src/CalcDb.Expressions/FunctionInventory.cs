@@ -394,8 +394,9 @@ public static class FunctionInventory
         "REPLICATE", "REVERSE", "STUFF", "CHARINDEX", "ASCII", "CHAR", "NCHAR", "UNICODE",
         "SIGN", "LN",
         "USER", "DATABASE", "VERSION", "LAST_INSERT_ID", "DB_NAME", "OBJECT_ID",
-        // r-expr-1/bind-names-and-literals (6d103e5942.a1 call 61: SELECT NoSuchFunc(1) FROM One -> 3085).
-        "NoSuchFunc",
+        // r-expr-1/bind-names-and-literals (6d103e5942.a1 call 61: SELECT NoSuchFunc(1) FROM One -> 3085);
+        // r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 333.count, 335: SELECT ID FROM Dm WHERE ID = NoSuch(1) -> 3085).
+        "NoSuchFunc", "NoSuch",
         // r-fix-expr-sql/array-functions-split-only (0b22e64004.a1 calls 51, 95, 216, 227, 238):
         // LBound, IRR, NPV, MIRR fail 3085 in standalone queries; unprobed Find criteria retain NotModelled.Function.
         "LBound", "IRR", "NPV", "MIRR",
