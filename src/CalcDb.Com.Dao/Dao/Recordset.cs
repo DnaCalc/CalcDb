@@ -105,17 +105,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     internal sealed class RecordsetFamily
     {
-        public RecordsetFamily(RecordsetObject root, int? tempSlot, (string Name, string Detail)? bookmarkBaseRefusal)
+        public RecordsetFamily(RecordsetObject root, uint? tempStartPage, (string Name, string Detail)? bookmarkBaseRefusal)
         {
             Root = root;
-            TempSlot = tempSlot;
+            TempStartPage = tempStartPage;
             BookmarkBaseRefusal = bookmarkBaseRefusal;
             Live.Add(root);
         }
 
         public RecordsetObject Root { get; }
 
-        public int? TempSlot { get; private set; }
+        public uint? TempStartPage { get; private set; }
 
         public (string Name, string Detail)? BookmarkBaseRefusal { get; set; }
 
@@ -190,21 +190,21 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
         public void ReleaseTempSlot()
         {
-            if (TempSlot is int slot)
+            if (TempStartPage is uint startPage)
             {
-                TempSlot = null;
-                Root.Database.Engine.ReleaseTempSlot(slot, Root);
+                TempStartPage = null;
+                Root.Database.Engine.ReleaseTempPages(startPage, Root);
             }
         }
 
-        public void ReassignTempSlot(int newSlot)
+        public void ReassignTempStartPage(uint newStartPage)
         {
-            if (TempSlot is int oldSlot && oldSlot != newSlot)
+            if (TempStartPage is uint oldStartPage && oldStartPage != newStartPage)
             {
-                Root.Database.Engine.ReleaseTempSlot(oldSlot, Root);
+                Root.Database.Engine.ReleaseTempPages(oldStartPage, Root);
             }
-            TempSlot = newSlot;
-            Root.Database.Engine.OccupyTempSlot(newSlot, Root);
+            TempStartPage = newStartPage;
+            Root.Database.Engine.OccupyTempPages(newStartPage, Root);
         }
     }
 
@@ -246,13 +246,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     /// <param name="options">The admitted OpenRecordset Options bits (<see cref="RecordsetOptions"/>).</param>
     /// <param name="pessimistic">LockEdits: True unless LockEdit dbOptimistic (3) was given (r-fix-cursor-dao/updatable-members-rw).</param>
-    /// <param name="tempSlot">Slot in <see cref="EngineState"/>'s temp-page allocator for table-opened dynasets and snapshots.</param>
+    /// <param name="tempStartPage">First allocated temp-DB page (&gt;= 1) in <see cref="EngineState"/>'s temp-page allocator for table-opened dynasets and snapshots.</param>
     /// <param name="bookmarkBaseRefusal">Named refusal when a snapshot opened without a recorded bookmark base.</param>
     /// <param name="readOnlyByLockEdit">True when opened with LockEdit = dbReadOnly (4) (r-cursor-1b/open-lockedits-values).</param>
-    public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, int? tempSlot = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false, ComDatabaseSession? linkedTargetSession = null, string? linkedTargetPath = null, string? linkedTableName = null)
+    public RecordsetObject(DatabaseObject database, CatalogEntry entry, IRecordCursor cursor, int recordsetType, int options, bool pessimistic, uint? tempStartPage = null, (string Name, string Detail)? bookmarkBaseRefusal = null, bool readOnlyByLockEdit = false, ComDatabaseSession? linkedTargetSession = null, string? linkedTargetPath = null, string? linkedTableName = null)
         : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
-        _family = new RecordsetFamily(this, tempSlot, bookmarkBaseRefusal);
+        _family = new RecordsetFamily(this, tempStartPage, bookmarkBaseRefusal);
         Database = database;
         _entry = entry;
         _linkedTargetSession = linkedTargetSession;
@@ -313,6 +313,49 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             return !DatabaseObject.FitsOnSingleSnapshotTempPage(pop.Table, pop.RecordCount);
         }
+        return false;
+    }
+
+    /// <summary>
+    /// Total temp-DB pages currently occupied by this dynaset or snapshot family (2 overhead + data pages).
+    /// Returns false when the family is past its first temp page in an unrecorded configuration (partially populated,
+    /// Jet 4 MDB, multi-page 0x0200-class snapshot, or LVAL/dropped-column snapshot).
+    /// </summary>
+    internal bool TryGetOccupiedTempPageCount(uint startPage, out uint pageCount)
+    {
+        if (!IsPastFirstTempPage())
+        {
+            pageCount = 3;
+            return true;
+        }
+        RecordsetObject live = _family.Live.Count > 0 ? _family.Live[0] : this;
+        if (live.Cursor is not PopulationCursor pop)
+        {
+            pageCount = 3;
+            return true;
+        }
+        if (!Database.Profile.IsAce || !pop.IsFullyPopulated)
+        {
+            pageCount = 0;
+            return false;
+        }
+        if (RecordsetType == 2)
+        {
+            // r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset: 2048-row Big dynaset uses ceil(2048/453)=5 keyset
+            // data pages + 2 overhead pages = 7 pages ([1..7]), shifting the next snapshot to page 10 (0x0a00).
+            long dataPages = Math.Max(1L, (pop.RecordCount + KeysetBookmark.BlockEntries - 1) / KeysetBookmark.BlockEntries);
+            pageCount = 2u + (uint)dataPages;
+            return true;
+        }
+        if (RecordsetType == 4 && !DatabaseObject.IsLong1Or2Snapshot(pop.Table)
+            && pop.TryComputeSnapshotTempPageLayout(startPage + 2, out int snapDataPages, out _))
+        {
+            // r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot: 2048-row Big snapshot packs 34 rows/page across
+            // 61 data pages (0x03..0x3f) + 2 overhead pages = 63 pages, shifting the next snapshot to 0x4200.
+            pageCount = 2u + (uint)Math.Max(1, snapDataPages);
+            return true;
+        }
+        pageCount = 0;
         return false;
     }
 
@@ -2773,14 +2816,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             Database.Workspace.Transactions.EndLazyBurst(StorageCache);
         }
         PageSource source = new(StorageCache, Transactions);
-        int? newTempSlot = null;
+        uint? newTempStartPage = null;
         uint? newBookmarkBase = null;
         (string Name, string Detail)? newBookmarkBaseRefusal = null;
         bool updateBookmarkBase = RecordsetType is 2 or 4;
         if (updateBookmarkBase)
         {
-            newTempSlot = Database.Engine.PeekFreeTempSlot(excludingSlot: _family.TempSlot);
-            newBookmarkBase = Database.ResolveKeysetBookmarkBase(RecordsetType, pop.Table, newTempSlot.Value, excludingFamilyRoot: _family.Root, out newBookmarkBaseRefusal);
+            newTempStartPage = Database.Engine.PeekFreeTempStartPage(excludingFamilyRoot: _family.Root, out bool hasMultiPageNeighbour, out bool hasUnrecordedMultiPageNeighbour);
+            newBookmarkBase = Database.ResolveKeysetBookmarkBase(RecordsetType, pop.Table, newTempStartPage.Value, hasMultiPageNeighbour, hasUnrecordedMultiPageNeighbour, out newBookmarkBaseRefusal);
         }
         ulong requeryExtent = PageAllocator.ExtentOf(StorageCache, StoragePageCount, Transactions.OverlayOf(StorageCache));
         bool requeried = updateBookmarkBase
@@ -2797,9 +2840,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
             return CallResult.Fail(Failure.NotImplemented("Requery when the table cannot be traversed: " + failure?.Predicate));
         }
-        if (newTempSlot is int claimedSlot)
+        if (newTempStartPage is uint claimedStart)
         {
-            _family.ReassignTempSlot(claimedSlot);
+            _family.ReassignTempStartPage(claimedStart);
             _family.BookmarkBaseRefusal = newBookmarkBaseRefusal;
         }
         _family.AddedInFrame = null;
@@ -2970,8 +3013,24 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             && snapPop.Ordinal is int ord
             && !DatabaseObject.FitsOnSingleSnapshotTempPage(snapPop.Table, ord + 1))
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.SnapshotBookmarkPastFirstPage",
-                "Bookmark on a 0x0300-class snapshot at a row past its first temp page: ACE encodes temp-table page and slot rather than 453-entry keyset blocks (r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 073f0000, r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot 073f0000)"));
+            if (Database.Profile.IsAce
+                && _family.BookmarkBaseRefusal is null
+                && _family.TempStartPage is uint startPage
+                && snapPop.BookmarkBase is uint snapBase
+                && snapPop.IsFullyPopulated
+                && snapPop.TryComputeSnapshotTempPageLayout(snapBase >> 8, out int dataPages, out RowId? tempLocator)
+                && tempLocator is { } loc
+                && !Database.Engine.HasInterleavedTempPages(startPage, 2u + (uint)Math.Max(1, dataPages), _family.Root))
+            {
+                // r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot call 6 & r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot call 7:
+                // 0x0300-class ACCDB snapshot encodes each row's temp-DB page and slot locator (Big row 2047 -> 073f0000).
+                bookmark = TableBookmark.Encode(loc);
+            }
+            else
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.SnapshotBookmarkPastFirstPage",
+                    "Bookmark on a 0x0300-class snapshot at a row past its first temp page in an unrecorded configuration (partially populated, MDB, LVAL, or interleaved temp pages)"));
+            }
         }
         nint array = SafeArrays.Create(VarType.UI1, (0, bookmark.Length));
         bookmark.CopyTo(new Span<byte>(SafeArrays.ElementPointer(array, 0), bookmark.Length));

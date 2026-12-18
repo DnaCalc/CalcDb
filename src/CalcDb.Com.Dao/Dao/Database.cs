@@ -1854,13 +1854,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
         // (Isam PageSource, tasks rf2n, hm8k; evidence/r-q65-ready-gate/edit-publication-counter-and-rules-accdb-mdb e3b7830578.a1 calls 173-190).
         // Snapshot materializes its rows on Open and keeps those read values across Rollback while failing writes 3027.
         PageSource source = new(Cache, _workspace.Transactions);
-        int? tempSlot = null;
+        uint? tempStartPage = null;
         uint? bookmarkBase = null;
         (string Name, string Detail)? bookmarkBaseRefusal = null;
         if (recordsetType is 2 or 4)
         {
-            tempSlot = Engine.PeekFreeTempSlot();
-            bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempSlot.Value, excludingFamilyRoot: null, out bookmarkBaseRefusal);
+            tempStartPage = Engine.PeekFreeTempStartPage(excludingFamilyRoot: null, out bool hasMultiPageNeighbour, out bool hasUnrecordedMultiPageNeighbour);
+            bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempStartPage.Value, hasMultiPageNeighbour, hasUnrecordedMultiPageNeighbour, out bookmarkBaseRefusal);
         }
         ulong cursorExtent = OverlayExtentPages;
         IComparer<string>? databaseOrder = Collation is { } order
@@ -1882,10 +1882,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             _workspace.Transactions.EndLazyBurst(Cache);
         }
         EnsureReadOnlyFirstView();
-        var recordset = new RecordsetObject(this, entry, cursor, recordsetType, effectiveOptions, lockEdit != 3, tempSlot, bookmarkBaseRefusal, readOnlyByLockEdit: lockEdit == 4);
-        if (tempSlot is int claimedSlot)
+        var recordset = new RecordsetObject(this, entry, cursor, recordsetType, effectiveOptions, lockEdit != 3, tempStartPage, bookmarkBaseRefusal, readOnlyByLockEdit: lockEdit == 4);
+        if (tempStartPage is uint claimedStart)
         {
-            Engine.OccupyTempSlot(claimedSlot, recordset);
+            Engine.OccupyTempPages(claimedStart, recordset);
         }
         _recordsets.Add(recordset);
         CallResult result = Object(recordset);
@@ -2013,10 +2013,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// r-q24-bookmarks/r2-q3-idx-text-pk).</item>
     /// </list>
     /// Unprobed column types (DECIMAL, VARBINARY, ExtendedDateTime) refuse with <c>NotModelled.SnapshotBookmarkBaseSchema</c>;
-    /// an open neighbour populated past its first temp page refuses with <c>NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour</c>
-    /// (r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset 0x0a00, r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 0x4200).
+    /// a fully populated ACCDB multi-page dynaset (2 + ceil(N / 453) temp pages) or inline 0x0300-class snapshot
+    /// (2 + dataPages temp pages) shifts the first data page cleanly
+    /// (r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset 0x0a00, r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 0x4200),
+    /// while a partially populated, MDB, or otherwise unrecorded multi-page neighbour refuses with
+    /// <c>NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour</c>.
     /// </summary>
-    internal uint? ResolveKeysetBookmarkBase(int recordsetType, TableDefinition table, int slot, RecordsetObject? excludingFamilyRoot, out (string Name, string Detail)? refusal)
+    internal uint? ResolveKeysetBookmarkBase(
+        int recordsetType,
+        TableDefinition table,
+        uint tempStartPage,
+        bool hasMultiPageNeighbour,
+        bool hasUnrecordedMultiPageNeighbour,
+        out (string Name, string Detail)? refusal)
     {
         if (recordsetType == 2 || IsLong1Or2Snapshot(table))
         {
@@ -2029,14 +2038,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "Bookmark on a snapshot whose table has a DECIMAL, VARBINARY or other unrecorded column type (not probed in r-q6-bookmarks or r-q24-bookmarks)");
             return null;
         }
-        if (Engine.HasMultiPageTempNeighbour(excludingFamilyRoot))
+        if (hasUnrecordedMultiPageNeighbour || (hasMultiPageNeighbour && !Profile.IsAce))
         {
             refusal = ("NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour",
-                "Bookmark on a snapshot opened while an open dynaset or snapshot neighbour has populated past its first temp page (r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset 0x0a00, r2-q1-snap-t-beside-big-snapshot 0x4200)");
+                "Bookmark on a snapshot opened while an open dynaset or snapshot neighbour has an unrecorded multi-page temp-page span (partially populated, MDB, LVAL, or interleaved)");
             return null;
         }
         refusal = null;
-        return KeysetBookmark.SnapshotBaseForSlot(slot);
+        return KeysetBookmark.SnapshotBaseForFirstDataPage(tempStartPage + 2);
     }
 
     /// <summary>True for a 1- or 2-column table where every column is native LONG (including COUNTER, indexed or unindexed).</summary>
@@ -2841,13 +2850,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotImplemented("OpenRecordset when linked TableDef cannot be read: " + viewFailure));
         }
         PageSource source = new(targetSession.Cache, _workspace.Transactions);
-        int? tempSlot = null;
+        uint? tempStartPage = null;
         uint? bookmarkBase = null;
         (string Name, string Detail)? bookmarkBaseRefusal = null;
         if (recordsetType is 2 or 4)
         {
-            tempSlot = Engine.PeekFreeTempSlot();
-            bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempSlot.Value, excludingFamilyRoot: null, out bookmarkBaseRefusal);
+            tempStartPage = Engine.PeekFreeTempStartPage(excludingFamilyRoot: null, out bool hasMultiPageNeighbour, out bool hasUnrecordedMultiPageNeighbour);
+            bookmarkBase = ResolveKeysetBookmarkBase(recordsetType, table, tempStartPage.Value, hasMultiPageNeighbour, hasUnrecordedMultiPageNeighbour, out bookmarkBaseRefusal);
         }
         ulong cursorExtent = PageAllocator.ExtentOf(targetSession.Cache, targetSession.PageCount, _workspace.Transactions.OverlayOf(targetSession.Cache));
         DatabaseCollation? targetCollation = DatabaseCollation.For(targetSession.Header.SortOrder);
@@ -2867,11 +2876,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             _workspace.Transactions.EndLazyBurst(targetSession.Cache);
         }
-        var recordset = new RecordsetObject(this, targetEntry, cursor, recordsetType, options, lockEdit != 3, tempSlot, bookmarkBaseRefusal, readOnlyByLockEdit: lockEdit == 4,
+        var recordset = new RecordsetObject(this, targetEntry, cursor, recordsetType, options, lockEdit != 3, tempStartPage, bookmarkBaseRefusal, readOnlyByLockEdit: lockEdit == 4,
             linkedTargetSession: targetSession, linkedTargetPath: fullPath, linkedTableName: linkedEntry.Name);
-        if (tempSlot is int claimedSlot)
+        if (tempStartPage is uint claimedStart)
         {
-            Engine.OccupyTempSlot(claimedSlot, recordset);
+            Engine.OccupyTempPages(claimedStart, recordset);
         }
         _recordsets.Add(recordset);
         CallResult result = Object(recordset);

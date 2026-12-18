@@ -49,9 +49,11 @@ public static class TableBookmark
 /// families (r-q24-bookmarks/q1-snap-w-alone, r-q24-bookmarks/q1a-snap-w-beside-dynaset-unmoved,
 /// r-q24-bookmarks/q1b-snap-w-beside-2-dynasets, r-q24-bookmarks/q1c-snap-w-beside-snapshot,
 /// r-q24-bookmarks/r2-q1-gap-reuse, r-cursor-1/life-requery 0x0600 -> 0x0300,
-/// r-cursor-1b/clone-bookmark-sharing 0x0900). Unrecorded schemas (DECIMAL, VARBINARY) and snapshots opened beside a
-/// multi-page neighbour (r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset 0x0a00,
-/// r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 0x4200) pass no base, whose bookmarks are then NotObserved.</para>
+/// r-cursor-1b/clone-bookmark-sharing 0x0900) or from <see cref="SnapshotBaseForFirstDataPage"/> when a fully
+/// populated multi-page neighbour shifts the allocator's first data page
+/// (r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset 0x0a00, r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 0x4200).
+/// Unrecorded schemas (DECIMAL, VARBINARY) and snapshots opened beside a partially populated or unrecorded multi-page
+/// neighbour pass no base, whose bookmarks are then NotObserved.</para>
 /// </summary>
 public static class KeysetBookmark
 {
@@ -69,6 +71,13 @@ public static class KeysetBookmark
 
     /// <summary>Snapshot bookmark base for temp-page allocator slot <paramref name="slot"/> (0 -> 0x0300, 1 -> 0x0600, 2 -> 0x0900).</summary>
     public static uint SnapshotBaseForSlot(int slot) => SnapshotBase + (uint)slot * SnapshotSlotStep;
+
+    /// <summary>
+    /// Snapshot bookmark base for temp-DB first data page <paramref name="firstDataPage"/>
+    /// (page 3 -> 0x0300, page 6 -> 0x0600, page 10 -> 0x0a00, page 66 -> 0x4200;
+    /// r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset, r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot).
+    /// </summary>
+    public static uint SnapshotBaseForFirstDataPage(uint firstDataPage) => firstDataPage << 8;
 
     public static byte[] Encode(uint @base, int ordinal)
     {

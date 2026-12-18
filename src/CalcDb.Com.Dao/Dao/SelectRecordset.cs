@@ -187,6 +187,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private ulong _openPublishedSerial;
     private readonly bool _isSingleTableRowSelect;
     private readonly bool _hasOrderBy;
+    private readonly bool _hasWhere;
     private readonly bool _dynamicOverlay;
     private readonly bool _isMaterializedSnapshot;
     private readonly bool _isLazyUnorderedSnapshot;
@@ -380,7 +381,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         IReadOnlyList<NativeVariant?>? initialParameterValues = null,
         bool fromTempQueryDef = false,
         bool hasFixedCrosstabPivotIn = false,
-        IDisposable? linkedSnapshotScope = null) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
+        IDisposable? linkedSnapshotScope = null,
+        bool hasWhere = false) : base(Decl, Vtable, database.Engine, "DAO.Recordset", new ConnectionPointHub())
     {
         Database = database;
         Plan = plan;
@@ -425,6 +427,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _openPublishedSerial = primarySession.Cache.PublishedSerial;
         _isSingleTableRowSelect = singleTableRowSelect;
         _hasOrderBy = hasOrderBy;
+        _hasWhere = hasWhere;
         _isMaterializedSnapshot = recordsetType == 4 && IsMaterializedPlan(plan);
         bool isSingleTableUnorderedExprSnapshot = !singleTableRowSelect
             && plan.Sources.Count == 1
@@ -2392,6 +2395,28 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordsetBookmark",
                 "Recordset.Bookmark on an ordered SELECT snapshot at an intermediate row, after walking intermediate rows, or before row 0 was bookmarked (not recorded)"));
+        }
+        if (!IsMdb && !_isDerived && _isSingleTableRowSelect && !_hasOrderBy && !_hasWhere && !HasGroupBy
+            && Plan.Predicate == SelectPredicate.All && Plan.Parameters.Count == 0
+            && RecordsetType == 4 && _options == 0 && !_appendOnly
+            && _queryEntry is null && !FromTempQueryDef && _selectFamily is null
+            && Plan.Sources.Count == 1 && Plan.Sources[0].Table is { } snapTable
+            && !DatabaseObject.IsLong1Or2Snapshot(snapTable)
+            && !Database.Engine.HasOpenTempAllocations)
+        {
+            if (_deletedCurrent || IsAtBof || IsAtEof || _selectOrdinal < 0)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            if (_selectOrdinal == 0)
+            {
+                // r-q24-bookmarks/r2-q1-snap-w-beside-queries call 16: unordered single-table ACCDB SELECT snapshot
+                // over a 0x0300-class table (W) with no open table-opened temp-page neighbours returns 00070000 at row 0.
+                return Bytes(BitConverter.GetBytes(0x00000700u));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetBookmark",
+                "Recordset.Bookmark on an unordered SELECT snapshot past row 0 (not recorded)"));
         }
         if (!_isSingleTableRowSelect || _appendOnly || RecordsetType != 2)
         {
@@ -4624,7 +4649,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _queryEntry,
                 _selectFamily,
                 _planRef,
-                linkedSnapshotScope: cloneLinkedScope);
+                linkedSnapshotScope: cloneLinkedScope,
+                hasWhere: _hasWhere);
             if (RecordsetType == 2 && _selectFamily.FullyPopulated)
             {
                 clone.EnsureFamilyPopulation();
@@ -8091,15 +8117,27 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 return Int16(1033);
             }
         }
+        if (Recordset.FromTempQueryDef)
+        {
+            // evidence/r-sql-1/agg-arg-kinds call 63 (akqrs, ungrouped aggregate) and
+            // evidence/r-sql-1/b-routes call 22 (rtrs, grouped LEFT JOIN GroupKey + Aggregate):
+            // on an ACCDB snapshot opened from a temporary QueryDef, Field.Properties("Precision").Value
+            // fails DAO 3078 naming '#Temporary QueryDef#' from DAO.Field without IErrorInfo.
+            if (!Recordset.IsMdb
+                && Recordset.RecordsetType == 4
+                && (Recordset.HasGroupBy || Column.Origin == ColumnOrigin.Aggregate))
+            {
+                return Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.TempQueryDefPrecisionScale",
+                $"Field.Properties(\"Precision\") on a temporary QueryDef {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} column {Column.Name} (not recorded)"));
+        }
         if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
         {
             if (Recordset.RecordsetType == 4)
             {
-                // r-sql-1/agg-arg-kinds call 63 (akqrs): ungrouped aggregate snapshot opened from a temporary QueryDef
-                // fails DAO 3078 naming '#Temporary QueryDef#' on Precision.Value.
-                return Recordset.FromTempQueryDef
-                    ? Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"))
-                    : Fail(3021, DaoErrors.NoCurrentRecord);
+                return Fail(3021, DaoErrors.NoCurrentRecord);
             }
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Precision", $"Field.Properties(\"Precision\") of ungrouped aggregate {Column.Name} on type {Recordset.RecordsetType} SELECT (not recorded)"));
         }
@@ -8156,15 +8194,27 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 return Int16(0);
             }
         }
+        if (Recordset.FromTempQueryDef)
+        {
+            // evidence/r-sql-1/agg-arg-kinds call 63 (akqrs, ungrouped aggregate) and
+            // evidence/r-sql-1/b-routes call 22 (rtrs, grouped LEFT JOIN GroupKey + Aggregate):
+            // on an ACCDB snapshot opened from a temporary QueryDef, Field.Properties("Scale").Value
+            // fails DAO 3078 naming '#Temporary QueryDef#' from DAO.Field without IErrorInfo.
+            if (!Recordset.IsMdb
+                && Recordset.RecordsetType == 4
+                && (Recordset.HasGroupBy || Column.Origin == ColumnOrigin.Aggregate))
+            {
+                return Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.TempQueryDefPrecisionScale",
+                $"Field.Properties(\"Scale\") on a temporary QueryDef {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} column {Column.Name} (not recorded)"));
+        }
         if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
         {
             if (Recordset.RecordsetType == 4)
             {
-                // r-sql-1/agg-arg-kinds call 63 (akqrs): ungrouped aggregate snapshot opened from a temporary QueryDef
-                // fails DAO 3078 naming '#Temporary QueryDef#' on Scale.Value.
-                return Recordset.FromTempQueryDef
-                    ? Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"))
-                    : Fail(3021, DaoErrors.NoCurrentRecord);
+                return Fail(3021, DaoErrors.NoCurrentRecord);
             }
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.Scale", $"Field.Properties(\"Scale\") of ungrouped aggregate {Column.Name} on type {Recordset.RecordsetType} SELECT (not recorded)"));
         }

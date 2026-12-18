@@ -27,49 +27,114 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     private ErrorsObject? _errors;
     private ulong _nextSeq;
 
-    // Per-engine temp-page slot allocator for table-opened dynaset (2) and snapshot (4) families
+    // Per-engine temp-DB page allocator for table-opened dynaset (2) and snapshot (4) families
     // (r-q24-bookmarks/q1a-snap-w-beside-dynaset-unmoved, r-q24-bookmarks/q1b-snap-w-beside-2-dynasets,
-    // r-q24-bookmarks/r2-q1-gap-reuse, r-cursor-1/life-requery, r-cursor-1b/clone-bookmark-sharing).
-    // Slot k maps to 0x0300 + 0x0300 * k for 0x0300-class snapshots; clones share their family root's slot;
-    // table-type (1), forward-only (8) and SELECT query recordsets take no slot.
-    private readonly Dictionary<int, RecordsetObject> _tempSlots = [];
+    // r-q24-bookmarks/r2-q1-gap-reuse, r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset,
+    // r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot, r-cursor-1/life-requery,
+    // r-cursor-1b/clone-bookmark-sharing).
+    // Each family allocates 2 overhead pages + its data pages (minimum 1 data page = 3 pages initial, so first
+    // data page is startPage + 2 -> 0x0300, 0x0600, 0x0900 for small families, 0x0a00 beside a 2048-row dynaset
+    // spanning 2 + 5 = 7 pages, 0x4200 beside a 2048-row Big snapshot spanning 2 + 61 = 63 pages). Clones share
+    // their family root's allocation; table-type (1), forward-only (8) and SELECT query recordsets take no pages.
+    private readonly Dictionary<uint, RecordsetObject> _tempAllocations = [];
 
     /// <summary>The open Database sessions of this engine, whose caches its Workspaces publish into (W-05/same-width-mutation).</summary>
     public List<DatabaseObject> Sessions { get; } = [];
 
-    /// <summary>Lowest free non-negative temp-page slot, treating <paramref name="excludingSlot"/> as free (for Requery).</summary>
-    public int PeekFreeTempSlot(int? excludingSlot = null)
+    /// <summary>True when at least one table-opened dynaset or snapshot family currently holds temp-DB pages.</summary>
+    public bool HasOpenTempAllocations => _tempAllocations.Count > 0;
+
+    /// <summary>
+    /// Lowest free 3-page start page (&gt;= 1) in ACE's per-engine temp-DB page allocator, excluding
+    /// <paramref name="excludingFamilyRoot"/> (for Requery). Sets <paramref name="hasMultiPageNeighbour"/> when any
+    /// other family occupies more than 3 pages and <paramref name="hasUnrecordedMultiPageNeighbour"/> when a
+    /// multi-page neighbour's exact page span is not recorded (e.g. partially populated, MDB, LVAL, or interleaved).
+    /// </summary>
+    public uint PeekFreeTempStartPage(
+        RecordsetObject? excludingFamilyRoot,
+        out bool hasMultiPageNeighbour,
+        out bool hasUnrecordedMultiPageNeighbour)
     {
-        int slot = 0;
-        while (excludingSlot != slot && _tempSlots.ContainsKey(slot))
+        hasMultiPageNeighbour = false;
+        hasUnrecordedMultiPageNeighbour = false;
+        if (_tempAllocations.Count == 0)
         {
-            slot++;
+            return 1;
         }
-        return slot;
+        var intervals = new List<(uint Start, uint End)>(_tempAllocations.Count);
+        foreach ((uint startPage, RecordsetObject holder) in _tempAllocations)
+        {
+            if (ReferenceEquals(holder, excludingFamilyRoot))
+            {
+                continue;
+            }
+            if (holder.IsPastFirstTempPage())
+            {
+                hasMultiPageNeighbour = true;
+            }
+            if (!holder.TryGetOccupiedTempPageCount(startPage, out uint pageCount))
+            {
+                hasUnrecordedMultiPageNeighbour = true;
+                pageCount = 3;
+            }
+            intervals.Add((startPage, startPage + pageCount - 1));
+        }
+        if (intervals.Count == 0)
+        {
+            return 1;
+        }
+        intervals.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        for (int i = 1; i < intervals.Count; i++)
+        {
+            if (intervals[i].Start <= intervals[i - 1].End)
+            {
+                hasUnrecordedMultiPageNeighbour = true;
+            }
+        }
+        uint candidate = 1;
+        foreach ((uint start, uint end) in intervals)
+        {
+            if (candidate + 2 < start)
+            {
+                break;
+            }
+            if (end >= candidate)
+            {
+                candidate = end + 1;
+            }
+        }
+        return candidate;
     }
 
-    /// <summary>Claim <paramref name="slot"/> for the table-opened dynaset or snapshot family rooted at <paramref name="familyRoot"/>.</summary>
-    public void OccupyTempSlot(int slot, RecordsetObject familyRoot) => _tempSlots[slot] = familyRoot;
+    /// <summary>Claim <paramref name="startPage"/> for the table-opened dynaset or snapshot family rooted at <paramref name="familyRoot"/>.</summary>
+    public void OccupyTempPages(uint startPage, RecordsetObject familyRoot) => _tempAllocations[startPage] = familyRoot;
 
-    /// <summary>Release <paramref name="slot"/> if still held by <paramref name="familyRoot"/>.</summary>
-    public void ReleaseTempSlot(int slot, RecordsetObject familyRoot)
+    /// <summary>Release <paramref name="startPage"/> if still held by <paramref name="familyRoot"/>.</summary>
+    public void ReleaseTempPages(uint startPage, RecordsetObject familyRoot)
     {
-        if (_tempSlots.TryGetValue(slot, out RecordsetObject? holder) && ReferenceEquals(holder, familyRoot))
+        if (_tempAllocations.TryGetValue(startPage, out RecordsetObject? holder) && ReferenceEquals(holder, familyRoot))
         {
-            _tempSlots.Remove(slot);
+            _tempAllocations.Remove(startPage);
         }
     }
 
     /// <summary>
-    /// True when any other currently occupying dynaset or snapshot family has populated past its first temp page,
-    /// shifting a newly opened 0x0300-class snapshot's base beyond the single-page stride 0x0300
-    /// (r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset 0x0a00, r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 0x4200).
+    /// True when any other open family's temp allocation intersects <c>[startPage, startPage + pageCount - 1]</c>,
+    /// indicating non-contiguous interleaved multi-page growth (unrecorded).
     /// </summary>
-    public bool HasMultiPageTempNeighbour(RecordsetObject? excludingFamilyRoot = null)
+    public bool HasInterleavedTempPages(uint startPage, uint pageCount, RecordsetObject familyRoot)
     {
-        foreach (RecordsetObject holder in _tempSlots.Values)
+        uint endPage = startPage + pageCount - 1;
+        foreach ((uint otherStart, RecordsetObject holder) in _tempAllocations)
         {
-            if (!ReferenceEquals(holder, excludingFamilyRoot) && holder.IsPastFirstTempPage())
+            if (ReferenceEquals(holder, familyRoot))
+            {
+                continue;
+            }
+            uint otherEnd = holder.TryGetOccupiedTempPageCount(otherStart, out uint otherCount)
+                ? otherStart + otherCount - 1
+                : otherStart + 2;
+            if (otherStart <= endPage && otherEnd >= startPage)
             {
                 return true;
             }

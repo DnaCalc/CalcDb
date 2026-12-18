@@ -453,7 +453,8 @@ internal sealed unsafe class TableDefObject : DaoObject
     internal const int AttachedTableFlag = 0x40000000;
     internal const int AttachSavePwdFlag = 0x00020000;
     // evidence/r-enc-link/create-linked (71871f1208ea): MSysObjects.Flags stores 0x20000000 | 0x00200000 on LKP
-    // (CalcDb SchemaWriter writes 0x20000000), while plain LK stores 0x00200000 with empty Connect;
+    // (CalcDb SchemaWriter.CreateLinkedTable writes 0x20200000 with dbAttachSavePWD and 0x00200000 without),
+    // while plain LK stores 0x00200000 with empty Connect;
     // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 after-refresh-open ->
     // after-attr0-close): ACE RefreshLink stores 0x00200000 with non-empty Connect and Attributes = 0 clears Flags
     // to 0 while leaving MSysObjects.Connect untouched (DAO exposes dbAttachSavePWD = 0x00020000).

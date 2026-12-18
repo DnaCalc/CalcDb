@@ -269,4 +269,35 @@ public sealed class KeysetBookmarkTests
         Assert.Equal("eb0a0000", Bookmark(rs));
         Assert.Equal(2048, Id(rs));
     }
+
+    [Fact]
+    public void Snapshot_temp_page_packing_of_2048_row_Big_table_matches_073f0000_and_61_data_pages()
+    {
+        // r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot call 6 & r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot calls 5, 7, 9:
+        // Big (2048 rows, 115-byte bodies + 2-byte slots = 34 rows/4096B page) packs across 61 data pages (0x03..0x3f),
+        // placing row 0 at 00030000 and row 2047 at 073f0000, and shifting the next snapshot to first data page 0x42 (0x4200).
+        Assert.Equal(0x0300u, KeysetBookmark.SnapshotBaseForFirstDataPage(0x03));
+        Assert.Equal(0x0a00u, KeysetBookmark.SnapshotBaseForFirstDataPage(0x0a));
+        Assert.Equal(0x4200u, KeysetBookmark.SnapshotBaseForFirstDataPage(0x42));
+
+        byte[] file = NativeFixtures.Read(QMain);
+        var image = new ImagePageSource(file, D.PageSize);
+        var cache = new PageCache(image, 1, D.PageSize, 128);
+        CatalogSnapshot catalog = CatalogBootstrap.Open(cache, D, image.PageCount, out _)!;
+        CatalogEntry entry = catalog.LocalTables(D).Single(e => e.Name == "Big");
+        TableDefinition table = TableDefDecoder.Decode(TableDefSegmentView.Open((uint)entry.Id, p => cache.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 8, out _)!, (uint)entry.Id, D, out _)!;
+
+        using PopulationCursor snap = PopulationCursor.Open(cache, D, table, image.PageCount, forwardOnly: false, out _,
+            bookmarkBase: KeysetBookmark.SnapshotBaseForFirstDataPage(0x03), snapshot: true)!;
+        Assert.False(snap.IsFullyPopulated);
+        Assert.Equal("00030000", Bookmark(snap));
+
+        Assert.Equal(MoveOutcome.Moved, snap.MoveLast());
+        Assert.True(snap.IsFullyPopulated);
+        Assert.Equal(2048, snap.RecordCount);
+        Assert.True(snap.TryComputeSnapshotTempPageLayout(0x03, out int dataPages, out RowId? currentLocator));
+        Assert.Equal(61, dataPages);
+        Assert.Equal(new RowId(0x3f, 7), currentLocator);
+        Assert.Equal("073f0000", Convert.ToHexStringLower(TableBookmark.Encode(currentLocator!.Value)));
+    }
 }

@@ -309,33 +309,39 @@ public sealed unsafe class DaoBookmarkTests : IDisposable
     }
 
     [Fact]
-    public void Multi_page_neighbours_and_multi_page_0x0300_snapshot_bookmarks_refuse_by_name()
+    public void Multi_page_neighbours_and_multi_page_0x0300_snapshot_bookmarks_match_r2_records_and_refuse_unrecorded_cases()
     {
-        // r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset (0x0a00),
-        // r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot (0x4200, sbig 073f0000),
-        // r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot (dt 0x0200).
+        // r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset (000a0000, 020a0000),
+        // r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot (00030000, 073f0000, 00420000, 02420000),
+        // r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot (073f0000, 00020000, 02020000).
         DatabaseObject db = Open(QMain, readOnly: true);
 
-        // Multi-page dynaset (2048 rows > 453) shifts T snapshot past 0x0600 -> refuse by name.
+        // 1. r-q24-bookmarks/r2-q1-snap-t-beside-big-dynaset:
+        // MoveLast-populated Big dynaset (2048 rows -> 2 + 5 = 7 temp pages) shifts T snapshot to 0x0a00.
         RecordsetObject dbig = OpenRecordset(db, "Big", 2);
         Ok(Method(dbig, "MoveLast"));
         Assert.Equal("eb0a0000", Hex(BytesValue(Ok(Get(dbig, "Bookmark")))));
         RecordsetObject stBesideDyn = OpenRecordset(db, "T", 4);
-        AssertNotModelled(Get(stBesideDyn, "Bookmark"), "NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour");
-        AssertNotModelled(Put(stBesideDyn, "Bookmark", new byte[] { 0x00, 0x0a, 0x00, 0x00 }), "NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour");
+        Assert.Equal("000a0000", Hex(BytesValue(Ok(Get(stBesideDyn, "Bookmark")))));
+        Ok(Method(stBesideDyn, "Move", 2));
+        Assert.Equal("020a0000", Hex(BytesValue(Ok(Get(stBesideDyn, "Bookmark")))));
         Ok(Method(stBesideDyn, "Close"));
         Ok(Method(dbig, "Close"));
 
-        // Multi-page 0x0300 snapshot (2048 rows): row 0 is 00030000, ordinal 2047 refuses by name,
-        // T snapshot beside it refuses by name, and T dynaset beside it still uses 0x0200.
+        // 2. r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot & r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot:
+        // Big snapshot (2048 rows): row 0 = 00030000, MoveLast row 2047 = 073f0000 (61 data pages -> 63 temp pages);
+        // T snapshot beside it gets 00420000 / 02420000; T dynaset beside it stays 00020000 / 02020000;
+        // Bookmark put past first page on Big snapshot stays refused by name.
         RecordsetObject sbig = OpenRecordset(db, "Big", 4);
         Assert.Equal("00030000", Hex(BytesValue(Ok(Get(sbig, "Bookmark")))));
         Ok(Method(sbig, "MoveLast"));
-        AssertNotModelled(Get(sbig, "Bookmark"), "NotModelled.SnapshotBookmarkPastFirstPage");
+        Assert.Equal("073f0000", Hex(BytesValue(Ok(Get(sbig, "Bookmark")))));
         AssertNotModelled(Put(sbig, "Bookmark", new byte[] { 0x07, 0x3f, 0x00, 0x00 }), "NotModelled.SnapshotBookmarkPastFirstPage");
 
         RecordsetObject stBesideSnap = OpenRecordset(db, "T", 4);
-        AssertNotModelled(Get(stBesideSnap, "Bookmark"), "NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour");
+        Assert.Equal("00420000", Hex(BytesValue(Ok(Get(stBesideSnap, "Bookmark")))));
+        Ok(Method(stBesideSnap, "Move", 2));
+        Assert.Equal("02420000", Hex(BytesValue(Ok(Get(stBesideSnap, "Bookmark")))));
         Ok(Method(stBesideSnap, "Close"));
 
         RecordsetObject dtBesideSnap = OpenRecordset(db, "T", 2);
@@ -344,6 +350,63 @@ public sealed unsafe class DaoBookmarkTests : IDisposable
         Assert.Equal("02020000", Hex(BytesValue(Ok(Get(dtBesideSnap, "Bookmark")))));
         Ok(Method(dtBesideSnap, "Close"));
         Ok(Method(sbig, "Close"));
+
+        // 3. Negative boundaries: partially populated multi-page neighbour (Open in qualified.md) still refuses by name.
+        RecordsetObject partialDyn = OpenRecordset(db, "Big", 2);
+        Ok(Method(partialDyn, "Move", 500));
+        RecordsetObject stBesidePartial = OpenRecordset(db, "T", 4);
+        AssertNotModelled(Get(stBesidePartial, "Bookmark"), "NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour");
+        AssertNotModelled(Put(stBesidePartial, "Bookmark", new byte[] { 0x00, 0x0a, 0x00, 0x00 }), "NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour");
+        Ok(Method(stBesidePartial, "Close"));
+        Ok(Method(partialDyn, "Close"));
+
+        RecordsetObject partialSnap = OpenRecordset(db, "Big", 4);
+        Ok(Method(partialSnap, "Move", 500));
+        AssertNotModelled(Get(partialSnap, "Bookmark"), "NotModelled.SnapshotBookmarkPastFirstPage");
+        Ok(Method(partialSnap, "Close"));
+    }
+
+    [Fact]
+    public void Unordered_select_snapshot_beside_table_snapshot_matches_r2_q1_snap_w_beside_queries()
+    {
+        // r-q24-bookmarks/r2-q1-snap-w-beside-queries (8ef875bff9.a1 calls 7-27):
+        // qd (SELECT n, t FROM W, type 2) -> 00020000, sw1 (W, type 4) -> 00030000;
+        // close both -> qs1 (SELECT n, t FROM W, type 4) -> 00070000, sw2 (W, type 4) -> 00030000;
+        // close both -> qs2 (SELECT n, t FROM W ORDER BY n, type 4) -> 01000000, sw3 (W, type 4) -> 00030000.
+        DatabaseObject db = Open(Nav, readOnly: false);
+        Ok(Method(db, "Execute", "CREATE TABLE W (n LONG, t TEXT(10))", 128));
+        Ok(Method(db, "Execute", "INSERT INTO W (n, t) VALUES (1, 'a')", 128));
+        Ok(Method(db, "Execute", "INSERT INTO W (n, t) VALUES (2, 'b')", 128));
+
+        DispatchObject qd = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W", 2)));
+        Assert.Equal("00020000", Hex(BytesValue(Ok(Get(qd, "Bookmark")))));
+        RecordsetObject sw1 = OpenRecordset(db, "W", 4);
+        Assert.Equal("00030000", Hex(BytesValue(Ok(Get(sw1, "Bookmark")))));
+        Ok(Method(sw1, "Close"));
+        Ok(Method(qd, "Close"));
+
+        DispatchObject qs1 = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W", 4)));
+        Assert.Equal("00070000", Hex(BytesValue(Ok(Get(qs1, "Bookmark")))));
+        RecordsetObject sw2 = OpenRecordset(db, "W", 4);
+        Assert.Equal("00030000", Hex(BytesValue(Ok(Get(sw2, "Bookmark")))));
+
+        // Negative boundary: unordered SELECT snapshot past row 0 or with open temp-page neighbour refuses by name.
+        AssertNotModelled(Get(qs1, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
+        Ok(Method(sw2, "Close"));
+        Ok(Method(qs1, "MoveNext"));
+        AssertNotModelled(Get(qs1, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
+        Ok(Method(qs1, "Close"));
+
+        DispatchObject qsWhere = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W WHERE n = 1", 4)));
+        AssertNotModelled(Get(qsWhere, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
+        Ok(Method(qsWhere, "Close"));
+
+        DispatchObject qs2 = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W ORDER BY n", 4)));
+        Assert.Equal("01000000", Hex(BytesValue(Ok(Get(qs2, "Bookmark")))));
+        RecordsetObject sw3 = OpenRecordset(db, "W", 4);
+        Assert.Equal("00030000", Hex(BytesValue(Ok(Get(sw3, "Bookmark")))));
+        Ok(Method(sw3, "Close"));
+        Ok(Method(qs2, "Close"));
     }
 
     [Fact]
