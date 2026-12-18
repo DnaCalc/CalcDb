@@ -35,7 +35,8 @@ internal sealed record AdoFieldDescriptor(
     bool IsKeyColumn = false,
     bool HasUnrecordedKeyColumnShape = false,
     string? ExpressionBaseColumnName = null,
-    string? ExpressionBaseTableName = null)
+    string? ExpressionBaseTableName = null,
+    Failure? PrecisionScaleRefusal = null)
 {
     internal string? PropertyBaseColumnName => BaseColumn?.Name ?? ExpressionBaseColumnName;
 
@@ -1305,7 +1306,9 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         RefreshClosedFieldsIfNeeded();
         if (!rs.IsOpen && _fabricatedColumns.Count > 0)
         {
-            return NotImplemented("Fields.Count on a closed Recordset with appended fabricated fields before Open (not recorded)");
+            // evidence/r-q85-ready-gate/ado-fabricated-connectionless-recordset-accdb (bc82cbdce7.a1 seq 9):
+            // Fields.Count on a closed Recordset after Fields.Append returns the appended column count.
+            return Int32(_fabricatedColumns.Count);
         }
         if (_pendingPrepareError is { } err)
         {
@@ -1408,9 +1411,18 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
             definedSize = parsedSize;
         }
         bool attribProvided = args.Length > 3 && args[3] != 0 && !TypedCall.IsMissing(Args.Cell(args[3]));
+        int attrib = 0;
         if (attribProvided)
         {
-            return NotImplemented("Fields.Append with explicit Attrib argument (only omitted Attrib is recorded in r-q-wire/ado-connectionless-recordset)");
+            if (AdoArgs.Int32(args[3]) is not int parsedAttrib)
+            {
+                return NotImplemented("Fields.Append with non-numeric Attrib argument (not recorded)");
+            }
+            if (parsedAttrib != 32)
+            {
+                return NotImplemented($"Fields.Append with Attrib={parsedAttrib} (only omitted Attrib or adFldIsNullable=32 is recorded)");
+            }
+            attrib = parsedAttrib;
         }
         if (args.Length > 4 && args[4] != 0 && !TypedCall.IsMissing(Args.Cell(args[4])) && Args.TypeOf(args[4]) != VarType.Empty)
         {
@@ -1418,7 +1430,14 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
         }
 
         // r-q-wire/ado-connectionless-recordset #4-#5: Append("A", adInteger=3) and Append("B", adVarWChar=202, 50).
-        // Metadata properties (Type/DefinedSize/Precision/NumericScale/Attributes) were not observed in that record and refuse honestly.
+        // evidence/r-q85-ready-gate/ado-fabricated-connectionless-recordset-accdb (bc82cbdce7.a1 seq 6-8, 22-37):
+        // Append("ID", 3) -> Type=3, DefinedSize=4, Attributes=20 (adFldFixed|adFldUpdatable);
+        // Append("Name", 202, 40, 32) -> Type=202, DefinedSize=40, Attributes=36 (adFldIsNullable|adFldUpdatable);
+        // Append("Amt", 6, 0, 32) -> Type=6, DefinedSize=8, Attributes=52 (adFldFixed|adFldIsNullable|adFldUpdatable).
+        // Precision and NumericScale on fabricated connectionless fields remain unrecorded and refuse by name.
+        Failure precScaleRefusal = Failure.NotModelled(
+            "NotModelled.AdoFabricatedFieldPrecisionScale",
+            $"Reading Precision/NumericScale on fabricated connectionless field '{name}' is not recorded");
         Failure metaRefusal = Failure.NotModelled(
             "NotModelled.AdoFabricatedFieldMetadata",
             $"Reading Field metadata on fabricated connectionless field '{name}' is not recorded");
@@ -1429,7 +1448,11 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
             {
                 return NotImplemented($"Fields.Append(adInteger) with explicit DefinedSize={definedSize} (only omitted DefinedSize is recorded)");
             }
-            descriptor = new AdoFieldDescriptor(name, 3, 4, 10, 255, 16, false, null, -1, MetadataRefusal: metaRefusal);
+            if (attribProvided)
+            {
+                return NotImplemented($"Fields.Append(adInteger) with explicit Attrib={attrib} (only omitted Attrib is recorded)");
+            }
+            descriptor = new AdoFieldDescriptor(name, 3, 4, 10, 255, 20, false, null, -1, PrecisionScaleRefusal: precScaleRefusal);
         }
         else if (adoType == 202) // adVarWChar
         {
@@ -1437,11 +1460,25 @@ internal sealed unsafe class AdoFieldsObject : AdoObject
             {
                 return NotImplemented($"Fields.Append(adVarWChar) with DefinedSize={definedSize} (positive DefinedSize required)");
             }
-            descriptor = new AdoFieldDescriptor(name, 202, definedSize, 255, 255, 0, false, null, -1, MetadataRefusal: metaRefusal);
+            descriptor = attribProvided
+                ? new AdoFieldDescriptor(name, 202, definedSize, 255, 255, 36, false, null, -1, PrecisionScaleRefusal: precScaleRefusal)
+                : new AdoFieldDescriptor(name, 202, definedSize, 255, 255, 4, false, null, -1, MetadataRefusal: metaRefusal);
+        }
+        else if (adoType == 6) // adCurrency
+        {
+            if (!sizeProvided || definedSize != 0)
+            {
+                return NotImplemented($"Fields.Append(adCurrency) with DefinedSize={definedSize} (only DefinedSize=0 is recorded)");
+            }
+            if (!attribProvided)
+            {
+                return NotImplemented("Fields.Append(adCurrency) with omitted Attrib (only Attrib=32 adFldIsNullable is recorded)");
+            }
+            descriptor = new AdoFieldDescriptor(name, 6, 8, 19, 255, 52, false, null, -1, PrecisionScaleRefusal: precScaleRefusal);
         }
         else
         {
-            return NotImplemented($"Fields.Append with Type={adoType} (only adInteger=3 and adVarWChar=202 are recorded in r-q-wire/ado-connectionless-recordset)");
+            return NotImplemented($"Fields.Append with Type={adoType} (only adInteger=3, adCurrency=6, and adVarWChar=202 are recorded)");
         }
 
         _fabricatedColumns.Add(descriptor);
@@ -1524,8 +1561,8 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         .Get("Name", (self, args) => Live(self, f => Text(f.Desc.Name)))
         .Get("Type", (self, args) => Meta(self, d => Int32(d.AdoType)))
         .Get("DefinedSize", (self, args) => Meta(self, d => Int32(d.DefinedSize)))
-        .Get("Precision", (self, args) => Meta(self, d => CallResult.OfScalar(VarType.UI1, d.Precision)))
-        .Get("NumericScale", (self, args) => Meta(self, d => CallResult.OfScalar(VarType.UI1, d.NumericScale)))
+        .Get("Precision", (self, args) => MetaPrecisionScale(self, d => CallResult.OfScalar(VarType.UI1, d.Precision)))
+        .Get("NumericScale", (self, args) => MetaPrecisionScale(self, d => CallResult.OfScalar(VarType.UI1, d.NumericScale)))
         .Get("Attributes", (self, args) => Meta(self, d => Int32(d.Attributes)))
         .Get("ActualSize", (self, args) => Live(self, f => f.ActualSize()))
         .Get("Value", (self, args) => Live(self, f => f.GetValue()))
@@ -1596,6 +1633,9 @@ internal sealed unsafe class AdoFieldObject : AdoObject
 
     private static CallResult Meta(ComObject self, Func<AdoFieldDescriptor, CallResult> op) =>
         Live(self, f => f.Desc.MetadataRefusal is { } refusal ? CallResult.Fail(refusal) : op(f.Desc));
+
+    private static CallResult MetaPrecisionScale(ComObject self, Func<AdoFieldDescriptor, CallResult> op) =>
+        Live(self, f => (f.Desc.MetadataRefusal ?? f.Desc.PrecisionScaleRefusal) is { } refusal ? CallResult.Fail(refusal) : op(f.Desc));
 
     private CallResult GetChunk(nint lengthArg)
     {

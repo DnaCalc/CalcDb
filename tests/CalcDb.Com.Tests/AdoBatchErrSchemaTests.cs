@@ -119,12 +119,13 @@ public sealed unsafe class AdoBatchErrSchemaTests
             nint af = (nint)Get(ar, "Fields")!;
             try
             {
-                // r-q-wire/ado-connectionless-recordset #4-#23
+                // r-q-wire/ado-connectionless-recordset #4-#23 + r-q85-ready-gate/ado-fabricated-connectionless-recordset-accdb (bc82cbdce7.a1 seq 9, 22-25)
                 Assert.Null(Call(af, "Append", "A", 3).Failure);
                 Assert.Null(Call(af, "Append", "B", 202, 50).Failure);
-                // Unrecorded field type and pre-open Fields reads refuse honestly.
+                // Unrecorded field type and pre-open Fields.Item refuse honestly; pre-open Fields.Count returns appended count (bc82cbdce7.a1 seq 9).
                 Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, Call(af, "Append", "C", 5).Failure!.Value.Scode);
-                Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, TryGet(af, "Count").Failure!.Value.Scode);
+                Assert.Equal(2, Get(af, "Count"));
+                Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, TryGet(af, "Item", 0).Failure!.Value.Scode);
                 Assert.Equal(0, Get(ar, "State"));
 
                 Assert.Null(Call(ar, "Open").Failure);
@@ -136,10 +137,13 @@ public sealed unsafe class AdoBatchErrSchemaTests
 
                 Assert.Null(Call(ar, "AddNew").Failure);
                 nint fa = (nint)Get(af, "Item", "A")!;
-                // Unrecorded VT_EMPTY / VT_NULL / metadata reads refuse honestly.
+                // Unrecorded VT_EMPTY / non-nullable VT_NULL / Precision reads refuse honestly; Type/DefinedSize/Attributes on adInteger(3) match bc82cbdce7.a1 seq 22-25.
                 Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, Put(fa, "Value", null).Failure!.Value.Scode);
                 Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, Put(fa, "Value", DBNull.Value).Failure!.Value.Scode);
-                Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, TryGet(fa, "Type").Failure!.Value.Scode);
+                Assert.Equal(3, Get(fa, "Type"));
+                Assert.Equal(4, Get(fa, "DefinedSize"));
+                Assert.Equal(20, Get(fa, "Attributes"));
+                Assert.Equal(CalcDb.Com.Com.HResults.E_NOTIMPL, TryGet(fa, "Precision").Failure!.Value.Scode);
                 Assert.Null(Put(fa, "Value", 7).Failure);
                 Release(fa);
                 nint fb = (nint)Get(af, "Item", "B")!;

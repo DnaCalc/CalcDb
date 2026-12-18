@@ -2030,10 +2030,28 @@ internal sealed unsafe class ClientRowBuffer
                 $"Fabricated Field.Value assignment of VT_EMPTY into column '{desc.Name}' is not recorded");
             return null;
         }
-        // r-q-wire/ado-connectionless-recordset #12, #15: only VT_I4 -> adInteger(3) and VT_BSTR (within DefinedSize) -> adVarWChar(202) are recorded.
+        // r-q-wire/ado-connectionless-recordset #12, #15 and
+        // evidence/r-q85-ready-gate/ado-fabricated-connectionless-recordset-accdb (bc82cbdce7.a1 seq 43-55):
+        // VT_I4 -> adInteger(3), VT_CY -> adCurrency(6), VT_BSTR (within DefinedSize) -> adVarWChar(202),
+        // and VT_NULL -> nullable (adFldIsNullable=32) fabricated columns.
+        if (incoming.Type == VarType.Null)
+        {
+            if ((desc.Attributes & 32) != 0)
+            {
+                return OwnedVariant.Null();
+            }
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFabricatedAssign",
+                $"Field.Value assignment of VT_NULL into non-nullable fabricated column '{desc.Name}' is not recorded");
+            return null;
+        }
         if (desc.AdoType == 3 && incoming.Type == VarType.I4)
         {
             return OwnedVariant.FromInt32((int)incoming.Int64);
+        }
+        if (desc.AdoType == 6 && incoming.Type == VarType.Currency)
+        {
+            return OwnedVariant.FromCurrency(incoming.Int64);
         }
         if (desc.AdoType == 202 && incoming.Type == VarType.Bstr)
         {

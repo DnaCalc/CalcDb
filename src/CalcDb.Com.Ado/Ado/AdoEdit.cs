@@ -56,6 +56,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private bool _hasKeysetShapeMutated;
     private int _recordStatus;
     private OwnedVariant[]? _originalSnapshot;
+    private string? _activeIndexName;
+    private LogicalIndex? _activeLogicalIndex;
+    private PhysicalIndex? _activePhysicalIndex;
+    private Dictionary<RowId, int>? _rowIdToIndex;
 
     private KeysetRowSource(
         AdoOpenSession session,
@@ -349,6 +353,248 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     public bool IsDeletedCurrent => _deletedCurrent;
 
     public bool HasPendingFailedDelete => _failedDelete;
+
+    public string? ActiveIndexName => _activeIndexName;
+
+    /// <summary>
+    /// Switch a server-side <c>adCmdTableDirect</c> keyset to the named logical index and repopulate
+    /// <see cref="_rowIds"/> in index walk order, resetting the current row to the first row of the index
+    /// (evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb, c092001e29.a1 seq 35-93).
+    /// </summary>
+    public bool TrySetIndex(string indexName, out Failure? refusal)
+    {
+        refusal = null;
+        string tableName = _heldTables.Length > 0 ? _heldTables[0] : "";
+        LogicalIndex? logical = _table.FindIndex(indexName);
+        PhysicalIndex? physical = logical is null ? null : _table.PhysicalOf(logical);
+        if (logical is null || physical is null)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectUnknownIndex",
+                $"Recordset.Index '{indexName}' is not an index on table '{tableName}' (ADO error for unknown Index name is not recorded)");
+            return false;
+        }
+        if (!string.Equals(logical.Name, indexName, StringComparison.Ordinal))
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectIndexCase",
+                $"Case-variant Recordset.Index '{indexName}' (catalog name '{logical.Name}') is not recorded");
+            return false;
+        }
+
+        PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
+        ulong extent = PageAllocator.ExtentOf(_session.Cache, _session.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(
+            new PageSource(_session.Cache, overlay),
+            _session.Format,
+            _table,
+            extent,
+            0,
+            out TraversalFailure? tf);
+        if (cursor is null)
+        {
+            refusal = Failure.NotImplemented($"Recordset.Index cursor open failed for '{tableName}': {tf?.Predicate}");
+            return false;
+        }
+        IndexRefusal setRef = cursor.SetIndex(indexName);
+        if (setRef != IndexRefusal.None)
+        {
+            refusal = Failure.NotImplemented($"Recordset.Index '{indexName}' failed: {setRef} {cursor.LastTraversalFailure?.Predicate}");
+            return false;
+        }
+
+        var newRowIds = new List<RowId>();
+        var newRowIdToIndex = new Dictionary<RowId, int>();
+        if (!cursor.Eof)
+        {
+            do
+            {
+                if (cursor.CurrentRow is { } rid)
+                {
+                    newRowIdToIndex[rid] = newRowIds.Count;
+                    newRowIds.Add(rid);
+                }
+            }
+            while (cursor.MoveNext() == MoveOutcome.Moved);
+            if (cursor.LastTraversalFailure is { } walkFail)
+            {
+                refusal = Failure.NotImplemented($"Recordset.Index '{indexName}' walk failed: {walkFail.Predicate}");
+                return false;
+            }
+        }
+
+        DisposeOriginalSnapshot();
+        _rowIds.Clear();
+        _rowIds.AddRange(newRowIds);
+        _rowDepths.Clear();
+        for (int i = 0; i < newRowIds.Count; i++)
+        {
+            _rowDepths.Add(0);
+        }
+        _deletedTombstones.Clear();
+        _deletedCurrent = false;
+        _deletedAtDepth = -1;
+        _failedDelete = false;
+        _recordStatus = 0;
+        _activeIndexName = indexName;
+        _activeLogicalIndex = logical;
+        _activePhysicalIndex = physical;
+        _rowIdToIndex = newRowIdToIndex;
+        _currentIndex = newRowIds.Count > 0 ? 0 : -1;
+        return true;
+    }
+
+    /// <summary>
+    /// Seek on the active <c>adCmdTableDirect</c> index using CalcDb's single ISAM <see cref="TableCursor.Seek"/>
+    /// (evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb, c092001e29.a1 seq 98-121).
+    /// Admits <c>adSeekFirstEQ(1)</c> (hit and miss -&gt; EOF), <c>adSeekAfterEQ(4)</c>, <c>adSeekAfter(8)</c>, and
+    /// <c>adSeekBeforeEQ(16)</c> with a by-value <c>VT_BSTR</c> scalar key on a single-column Text index; refuses
+    /// unrecorded seek modes, multi-column/SAFEARRAY keys, non-Text keys, non-unique <c>adSeekBeforeEQ</c>, and
+    /// unrecorded non-EQ misses by name.
+    /// </summary>
+    public bool TrySeekIndex(nint keyArg, int seekOption, out bool found, out int foundIndex, out Failure? refusal)
+    {
+        found = false;
+        foundIndex = -1;
+        refusal = null;
+        string tableName = _heldTables.Length > 0 ? _heldTables[0] : "";
+        if (_activeIndexName is null || _activeLogicalIndex is null || _activePhysicalIndex is null)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekNoIndex",
+                "Recordset.Seek before setting Recordset.Index is not recorded");
+            return false;
+        }
+        SeekOperator? op = seekOption switch
+        {
+            1 => SeekOperator.Equal,          // adSeekFirstEQ
+            4 => SeekOperator.GreaterOrEqual, // adSeekAfterEQ
+            8 => SeekOperator.Greater,        // adSeekAfter
+            16 => SeekOperator.LessOrEqual,   // adSeekBeforeEQ
+            _ => null,
+        };
+        if (op is null)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekOption",
+                $"Recordset.Seek with SeekOption={seekOption} is not recorded (only adSeekFirstEQ=1, adSeekAfterEQ=4, adSeekAfter=8, and adSeekBeforeEQ=16 are recorded)");
+            return false;
+        }
+        if (_activePhysicalIndex.Columns.Count != 1)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekMultiColumn",
+                $"Recordset.Seek on {_activePhysicalIndex.Columns.Count}-column index '{_activeIndexName}' is not recorded (only single-column Text index is recorded)");
+            return false;
+        }
+        if (!_activePhysicalIndex.Columns[0].Ascending)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekDescending",
+                $"Recordset.Seek on descending index '{_activeIndexName}' is not recorded");
+            return false;
+        }
+        ColumnDescriptor? keyCol = _table.Columns.FirstOrDefault(c => c.PhysicalNumber == _activePhysicalIndex.Columns[0].PhysicalNumber);
+        if (keyCol is not { TypeCode: NativeTypes.Text })
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekKeyType",
+                $"Recordset.Seek on index '{_activeIndexName}' with native column type {keyCol?.TypeCode} is not recorded (only Text index is recorded)");
+            return false;
+        }
+        if (seekOption == 16 && !_activePhysicalIndex.Unique(_session.Format.IndexDescriptor))
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekNonUnique",
+                $"Recordset.Seek with adSeekBeforeEQ(16) on non-unique index '{_activeIndexName}' is not recorded");
+            return false;
+        }
+        if (keyArg == 0 || TypedCall.IsMissing(Args.Cell(keyArg)))
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekArg",
+                "Recordset.Seek with missing KeyValues argument is not recorded");
+            return false;
+        }
+        NativeVariant* cell = Args.Cell(keyArg);
+        VarType rawVt = (VarType)cell->Vt;
+        if ((rawVt & VarType.ByRef) != 0)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekByRef",
+                $"Recordset.Seek with ByRef KeyValues ({rawVt}) is not recorded");
+            return false;
+        }
+        if ((rawVt & VarType.Array) != 0)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekKeyArray",
+                $"Recordset.Seek with SAFEARRAY KeyValues ({rawVt}) is not recorded");
+            return false;
+        }
+        if (rawVt != VarType.Bstr)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoTableDirectSeekKeyType",
+                $"Recordset.Seek with {rawVt} KeyValues is not recorded (only by-value VT_BSTR on a Text index is recorded)");
+            return false;
+        }
+        string text = cell->Pointer == 0 ? "" : Bstrs.Chars(cell->Pointer).ToString();
+
+        PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
+        ulong extent = PageAllocator.ExtentOf(_session.Cache, _session.PageCount, overlay);
+        using TableCursor? cursor = TableCursor.Open(
+            new PageSource(_session.Cache, overlay),
+            _session.Format,
+            _table,
+            extent,
+            0,
+            out TraversalFailure? tf);
+        if (cursor is null)
+        {
+            refusal = Failure.NotImplemented($"Recordset.Seek cursor open failed for '{tableName}': {tf?.Predicate}");
+            return false;
+        }
+        IndexRefusal setRef = cursor.SetIndex(_activeIndexName);
+        if (setRef != IndexRefusal.None)
+        {
+            refusal = Failure.NotImplemented($"Recordset.Seek SetIndex('{_activeIndexName}') failed: {setRef} {cursor.LastTraversalFailure?.Predicate}");
+            return false;
+        }
+
+        ReadOnlySpan<SeekKey> keys = [new SeekKey(KeyValue.OfText(text.AsMemory()))];
+        IndexRefusal seekRef = cursor.Seek(op.Value, keys, out bool matched);
+        if (seekRef != IndexRefusal.None)
+        {
+            refusal = seekRef == IndexRefusal.SortOrderNotModelled
+                ? Failure.NotModelled("NotModelled.SortOrder", "ADO Recordset.Seek on a Text index sort order outside General/General-Legacy/General-97 is not modelled")
+                : Failure.NotImplemented($"Recordset.Seek failed: {seekRef} {cursor.LastTraversalFailure?.Predicate}");
+            return false;
+        }
+        if (!matched)
+        {
+            if (seekOption != 1)
+            {
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoTableDirectSeekMiss",
+                    $"Recordset.Seek miss with SeekOption={seekOption} is not recorded (only adSeekFirstEQ=1 miss -> EOF is recorded)");
+                return false;
+            }
+            found = false;
+            foundIndex = -1;
+            _currentIndex = -1;
+            return true;
+        }
+        if (cursor.CurrentRow is not { } hitRow || _rowIdToIndex is null || !_rowIdToIndex.TryGetValue(hitRow, out int idx))
+        {
+            refusal = Failure.NotImplemented($"Recordset.Seek matched row missing from TableDirect keyset on '{_activeIndexName}'");
+            return false;
+        }
+        found = true;
+        foundIndex = idx;
+        TrySeek(idx, out _);
+        return true;
+    }
 
     /// <summary>
     /// Remove a row deleted through this same server keyset when the cursor moves away from it
