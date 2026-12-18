@@ -8967,7 +8967,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     return null;
                 }
 
-                bool emptyFixedCollision = xtab.PivotIn is { Count: > 1 } fixedPivotList && HasDuplicateNumericFixedPivot(fixedPivotList);
+                bool emptyFixedCollision = xtab.PivotIn is { Count: > 1 } fixedPivotList && HasDuplicateNumericFixedPivot(fixedPivotList, xtab.PivotDaoType);
                 List<ResultRow> rows;
                 if (emptyFixedCollision)
                 {
@@ -9145,15 +9145,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
         }
 
-        private static bool HasDuplicateNumericFixedPivot(IReadOnlyList<BoundPivotInEntry> entries)
+        private static bool HasDuplicateNumericFixedPivot(IReadOnlyList<BoundPivotInEntry> entries, int? pivotDaoType)
         {
+            bool useFloatEquality = pivotDaoType is 6 or 7;
             var seenDec = new HashSet<decimal>();
             var seenDouble = new HashSet<double>();
             foreach (BoundPivotInEntry entry in entries)
             {
                 if (entry.Kind is PivotInMatchKind.Number or PivotInMatchKind.NumberOrText)
                 {
-                    if (entry.DecimalValue is decimal dv)
+                    if (!useFloatEquality && entry.DecimalValue is decimal dv)
                     {
                         if (!seenDec.Add(dv))
                         {

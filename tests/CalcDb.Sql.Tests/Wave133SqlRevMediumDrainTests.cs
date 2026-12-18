@@ -13,7 +13,7 @@ namespace CalcDb.Sql.Tests;
 /// Wave 133 Track 1 regression tests draining remaining <c>CalcDb.Sql</c> medium review findings:
 /// <list type="bullet">
 ///   <item><c>BUG-REV-033</c> (<c>W-07/actions</c>, <c>II-11 §24</c>, <c>R-SQL-2</c>): column-to-column <c>UPDATE</c> for
-///     <c>DATETIME2</c>, <c>BINARY</c>/<c>LONGBINARY</c>, and <c>GUID</c>.</item>
+///     <c>BINARY</c>/<c>LONGBINARY</c> and <c>GUID</c> (keeping unprobed non-Null <c>DATETIME2</c> column copy refused).</item>
 ///   <item><c>BUG-REV-035</c> + <c>BUG-REV-036</c> (<c>W-07/ddl</c>, <c>II-11 §28</c>): <c>CREATE TABLE</c> <c>CHECK</c>
 ///     literal/column type validation, <c>CREATE TABLE</c> <c>UNIQUE</c>-overlapping <c>FOREIGN KEY</c> guard, and inline
 ///     <c>LONGBINARY</c> constraints mapping to ACE <c>3409</c>.</item>
@@ -38,11 +38,13 @@ public sealed unsafe class Wave133SqlRevMediumDrainTests
     // -------------------------------------------------------------------------
 
     [Fact]
-    public void BugRev033_column_to_column_update_handles_DateTime2_Binary_Ole_and_Guid()
+    public void BugRev033_column_to_column_update_handles_Binary_Ole_and_Guid_and_keeps_DateTime2_refused()
     {
         using var db = new WritableSqlFixture(EmptyAccdbSha);
 
-        // DATETIME2 column-to-column UPDATE and INSERT ... SELECT (preserving 100ns precision and Null).
+        // Non-Null DATETIME2 column-to-column UPDATE stays honestly refused via NotModelled.ActionConversion until ACE 16
+        // scale-char ('0' vs '7') bytes are probed (matching DaoBigIntDateTime2Tests.cs and Wave120 ExecuteInsertSelect);
+        // Null DATETIME2 column copy succeeds.
         Assert.True(ActionExecutor.Execute(
             "CREATE TABLE TDt2 (ID LONG CONSTRAINT PK_TDt2 PRIMARY KEY, D1 DATETIME2, D2 DATETIME2)",
             db, options: DbFailOnError).Succeeded);
@@ -50,19 +52,17 @@ public sealed unsafe class Wave133SqlRevMediumDrainTests
             "INSERT INTO TDt2 VALUES (1, '2020-01-01 00:00:00.0000000', '2026-03-05 13:45:01.1234567')",
             db, options: DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute(
-            "INSERT INTO TDt2 VALUES (2, '2020-01-01 00:00:00.0000000', '0001-01-01 00:00:00.0000001')",
-            db, options: DbFailOnError).Succeeded);
-        Assert.True(ActionExecutor.Execute(
-            "INSERT INTO TDt2 VALUES (3, '2020-01-01 00:00:00.0000000', Null)",
+            "INSERT INTO TDt2 VALUES (2, '2020-01-01 00:00:00.0000000', Null)",
             db, options: DbFailOnError).Succeeded);
 
-        // Column-to-column UPDATE writes ExtendedDateTimeWriteMode.SqlUpdateOrDynaset (whole-second scale '0').
-        ActionOutcome dt2Upd = ActionExecutor.Execute("UPDATE TDt2 SET D1 = D2", db, options: DbFailOnError);
-        Assert.True(dt2Upd.Succeeded, dt2Upd.Failure?.ToString());
-        Assert.Equal(3, dt2Upd.RecordsAffected);
-        Assert.Equal(
-            ["03/05/2026 13:45:01.0000000", "01/01/0001 00:00:00.0000000", null],
-            ReadDt2Formatted(db, "SELECT D1 FROM TDt2 ORDER BY ID"));
+        ActionOutcome dt2NonNullUpd = ActionExecutor.Execute("UPDATE TDt2 SET D1 = D2 WHERE ID = 1", db, options: DbFailOnError);
+        Assert.False(dt2NonNullUpd.Succeeded);
+        Assert.Equal("NotModelled.ActionConversion", dt2NonNullUpd.Failure?.NotModelled);
+
+        ActionOutcome dt2NullUpd = ActionExecutor.Execute("UPDATE TDt2 SET D1 = D2 WHERE ID = 2", db, options: DbFailOnError);
+        Assert.True(dt2NullUpd.Succeeded, dt2NullUpd.Failure?.ToString());
+        Assert.Equal(1, dt2NullUpd.RecordsAffected);
+        Assert.Equal([null], ReadDt2Formatted(db, "SELECT D1 FROM TDt2 WHERE ID = 2"));
 
         // Binary / Ole / GUID column-to-column UPDATE (plain + joined UPDATE).
         Assert.True(ActionExecutor.Execute(
@@ -348,6 +348,41 @@ public sealed unsafe class Wave133SqlRevMediumDrainTests
             Assert.Equal("B", ReadText(cur, 0));
             Assert.Equal(7.0, ReadDouble(cur, 1));
             Assert.Equal(5.0, ReadDouble(cur, 2));
+        }
+
+        // Sub-decimal scientific literal (1e-30) does not underflow to 0m or collide with 0 in fixed PIVOT IN.
+        using (BoundSelect? tinyPlan = BoundSelect.Prepare(
+            "TRANSFORM Sum(Amt) SELECT Grp FROM TDec GROUP BY Grp ORDER BY Grp PIVOT PDec IN (0, 1e-30)",
+            db, out SqlFailure? tbf))
+        {
+            Assert.Null(tbf);
+            using SelectCursor? cur = SelectCursor.Open(tinyPlan!, db, ResultKind.Snapshot, out SqlFailure? tof);
+            Assert.Null(tof);
+            Assert.Equal(MoveOutcome.Moved, cur!.MoveFirst());
+            Assert.Equal("A", ReadText(cur, 0));
+            Assert.Null(ReadDouble(cur, 1));
+            Assert.Null(ReadDouble(cur, 2));
+
+            Assert.Equal(MoveOutcome.Moved, cur.MoveNext());
+            Assert.Equal("B", ReadText(cur, 0));
+            Assert.Equal(5.0, ReadDouble(cur, 1));
+            Assert.Null(ReadDouble(cur, 2));
+        }
+
+        // DOUBLE fixed pivot still detects double-precision numeric duplicates (r-sql-13b/pivot-in-list-forms).
+        Assert.True(ActionExecutor.Execute(
+            "CREATE TABLE TDblPiv (ID LONG CONSTRAINT PK_TDblP PRIMARY KEY, Grp TEXT(10), PDbl DOUBLE, Amt LONG)",
+            db, options: DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO TDblPiv VALUES (1, 'A', 1.0, 10)", db, options: DbFailOnError).Succeeded);
+        using (BoundSelect? dblDupPlan = BoundSelect.Prepare(
+            "TRANSFORM Sum(Amt) SELECT Grp FROM TDblPiv GROUP BY Grp PIVOT PDbl IN (1.00000000000000001, 1.00000000000000002)",
+            db, out SqlFailure? dbf))
+        {
+            Assert.Null(dbf);
+            using SelectCursor? cur = SelectCursor.Open(dblDupPlan!, db, ResultKind.Snapshot, out SqlFailure? dof);
+            Assert.Null(dof);
+            Assert.True(cur!.Eof);
+            Assert.Equal(MoveOutcome.NoCurrentRecord, cur.MoveFirst());
         }
 
         // DATETIME2 fixed pivot matching #date# literals via ExtendedDateTimeCodec.

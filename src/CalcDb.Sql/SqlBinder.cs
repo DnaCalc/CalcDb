@@ -767,6 +767,7 @@ internal static class CrosstabHeading
         {
             string heading = Sanitize(raw);
             decimal? decVal = decimal.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal parsedDec)
+                && (parsedDec != 0m || num == 0.0)
                 ? parsedDec
                 : null;
             if (pivotDaoType == 1)
