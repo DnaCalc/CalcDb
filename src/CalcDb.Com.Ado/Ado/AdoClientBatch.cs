@@ -486,7 +486,15 @@ internal sealed unsafe class ClientRowBuffer
             for (int i = 0; i < colCount; i++)
             {
                 int? daoType = select.FieldType(i, out string? typeOpen);
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources, ResolveComplex);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(
+                    select.Columns[i],
+                    daoType,
+                    typeOpen,
+                    null,
+                    plan.Sources,
+                    ResolveComplex,
+                    tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+                    session.Format);
                 if (columns[i].AdoType is 204 or 205)
                 {
                     // r-str-ado-act/ado-persist opens (3,3,4) on SELECT * FROM K ORDER BY ID (which includes OLE B),

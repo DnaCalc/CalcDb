@@ -42,6 +42,12 @@ internal enum PropertySlotKind
     /// (evidence/r-oledb-odbc/prop-rowset-requests, update-others-visible, buffer-typed-server, buffer-typed-client).
     /// </summary>
     RecordedReadOnly,
+
+    /// <summary>
+    /// Client optimistic (3,3,3) Field.Properties("OPTIMIZE") slot whose Boolean Value is writable and reads back
+    /// (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 81-84).
+    /// </summary>
+    ClientFieldOptimizeWritable,
 }
 
 /// <summary>A property's current value; the collection owns it, so every wrapper of the entry sees the same value.</summary>
@@ -653,20 +659,21 @@ internal static class AceProperties
     }
 
     /// <summary>
-    /// The 5 dynamic properties of an open server-cursor base-table Field
-    /// (evidence/r-oledb-odbc/buffer-typed-server #16-44, evidence/r-oledb-odbc/act-describe-adodb #30).
+    /// The 5 dynamic properties of an open server-cursor Field
+    /// (evidence/r-oledb-odbc/buffer-typed-server #16-44, evidence/r-oledb-odbc/act-describe-adodb #30,
+    /// evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 46[0]-46[2]).
     /// </summary>
     public static PropertySlot[] CreateFieldServerSlots(AdoFieldDescriptor desc) =>
     [
-        new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), desc.BaseColumn?.Name is { } col ? OwnedVariant.FromText(col) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
-        new(new PropertyDescriptor("BASETABLENAME", 202, 1), desc.BaseTableName is { } tbl ? OwnedVariant.FromText(tbl) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), desc.PropertyBaseColumnName is { } col ? OwnedVariant.FromText(col) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASETABLENAME", 202, 1), desc.PropertyBaseTableName is { } tbl ? OwnedVariant.FromText(tbl) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
         new(new PropertyDescriptor("ISAUTOINCREMENT", 11, 1), OwnedVariant.FromBoolean(desc.BaseColumn?.IsAutoNumber ?? false), PropertySlotKind.RecordedReadOnly),
         new(new PropertyDescriptor("ISCASESENSITIVE", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.RecordedReadOnly),
         new(new PropertyDescriptor("COLLATINGSEQUENCE", 3, 1), OwnedVariant.FromInt32(1033), PropertySlotKind.RecordedReadOnly),
     ];
 
     /// <summary>
-    /// The 9 dynamic properties of an open client-cursor read-only Field
+    /// The 9 dynamic properties of an open client-cursor read-only (3,3,1) Field
     /// (evidence/r-oledb-odbc/buffer-typed-client #19-47).
     /// </summary>
     public static PropertySlot[] CreateFieldClientReadOnlySlots() =>
@@ -680,6 +687,25 @@ internal static class AceProperties
         new(new PropertyDescriptor("RELATIONCONDITIONS", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
         new(new PropertyDescriptor("CALCULATIONINFO", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
         new(new PropertyDescriptor("OPTIMIZE", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.RecordedReadOnly),
+    ];
+
+    /// <summary>
+    /// The 9 dynamic properties of an open client-cursor optimistic (3,3,3) Field
+    /// (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 78[0]-78[2], 79-84):
+    /// BASECOLUMNNAME, BASETABLENAME, BASECATALOGNAME (Null), BASESCHEMANAME (Null), KEYCOLUMN, ISAUTOINCREMENT,
+    /// RELATIONCONDITIONS (Null), CALCULATIONINFO (Null), and writable OPTIMIZE.
+    /// </summary>
+    public static PropertySlot[] CreateFieldClientOptimisticSlots(AdoFieldDescriptor desc) =>
+    [
+        new(new PropertyDescriptor("BASECOLUMNNAME", 202, 1), desc.PropertyBaseColumnName is { } col ? OwnedVariant.FromText(col) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASETABLENAME", 202, 1), desc.PropertyBaseTableName is { } tbl ? OwnedVariant.FromText(tbl) : OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASECATALOGNAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("BASESCHEMANAME", 202, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("KEYCOLUMN", 11, 1), OwnedVariant.FromBoolean(desc.IsKeyColumn), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("ISAUTOINCREMENT", 11, 1), OwnedVariant.FromBoolean(desc.BaseColumn?.IsAutoNumber ?? false), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("RELATIONCONDITIONS", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("CALCULATIONINFO", 204, 1), OwnedVariant.Null(), PropertySlotKind.RecordedReadOnly),
+        new(new PropertyDescriptor("OPTIMIZE", 11, 1), OwnedVariant.FromBoolean(false), PropertySlotKind.ClientFieldOptimizeWritable),
     ];
 }
 
@@ -696,8 +722,10 @@ internal enum PropertiesMode : byte
 
     /// <summary>
     /// Open server Recordset: full 88-property inventory with Name, Type, Value, and Attributes
-    /// (evidence/r-oledb-odbc/prop-rowset-requests q1..q4, q6..q8; evidence/r-oledb-odbc/update-others-visible k1..k3).
-    /// Supports Count, ordinal Item(0..87), and exact/case-insensitive name lookup; Refresh, misses, out-of-range ordinals, and puts refuse by name.
+    /// (evidence/r-oledb-odbc/prop-rowset-requests; evidence/r-oledb-odbc/update-others-visible;
+    /// evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1).
+    /// Supports Count, ordinal Item(0..87), exact/case-insensitive name lookup, and BSTR miss -> 0x800A0CC1 (IErrorInfo absent);
+    /// Refresh, out-of-range ordinals, and puts refuse by name.
     /// </summary>
     ServerRecordset,
 
@@ -708,8 +736,11 @@ internal enum PropertiesMode : byte
     ClientReadOnlyAccdb,
 
     /// <summary>
-    /// Open Field.Properties: 5-property server base-table inventory (evidence/r-oledb-odbc/buffer-typed-server, act-describe-adodb)
-    /// or 9-property client read-only inventory (evidence/r-oledb-odbc/buffer-typed-client).
+    /// Open Field.Properties: 5-property server inventory (evidence/r-oledb-odbc/buffer-typed-server,
+    /// evidence/r-oledb-odbc/act-describe-adodb, evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb),
+    /// 9-property client read-only inventory (evidence/r-oledb-odbc/buffer-typed-client), or 9-property client optimistic
+    /// inventory with populated base/key metadata and writable OPTIMIZE (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb).
+    /// BSTR name misses fail 0x800A0CC1 (IErrorInfo absent).
     /// </summary>
     Field,
 
@@ -721,9 +752,11 @@ internal enum PropertiesMode : byte
     ClientRecordset,
 
     /// <summary>
-    /// ACCDB client optimistic (3,3,3) Recordset: only Count (103) and reads of "Update Criteria" (2) and
-    /// "Update Resync" (1) are recorded (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb #121-131);
-    /// all other names, ordinals, and puts refuse by name.
+    /// ACCDB client optimistic (3,3,3) Recordset: Count (103), reads of "Update Criteria" (2) and "Update Resync" (1)
+    /// (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb #121-131), reads of "Bookmarkable", "IRowsetIdentity",
+    /// "Preserve on Commit", and "Preserve on Abort" (all True, Attributes=513), and unknown BSTR name -> 0x800A0CC1
+    /// (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 54-75);
+    /// all other in-inventory names, ordinals, and puts refuse by name.
     /// </summary>
     ClientOptimisticAccdb,
 
@@ -930,31 +963,42 @@ internal sealed class PropertiesObject : AdoObject
         EnsureFresh();
         if (_mode == PropertiesMode.ClientOptimisticAccdb)
         {
-            // r-q48-ado-batch-edits/client-props-inventory-accdb #121-131: only read of "Update Criteria" and "Update Resync" is recorded on (3,3,3).
-            if (Args.Text(index) is { } optName
-                && (string.Equals(optName, "Update Criteria", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(optName, "Update Resync", StringComparison.OrdinalIgnoreCase)))
+            // evidence/r-q48-ado-batch-edits/client-props-inventory-accdb #121-131 ("Update Criteria", "Update Resync") and
+            // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 54-75
+            // ("Bookmarkable", "IRowsetIdentity", "Preserve on Commit", "Preserve on Abort", and unknown BSTR -> 0x800A0CC1).
+            NativeVariant deref = index != 0 ? ByRefValues.Dereference(Args.Cell(index)) : default;
+            VarType indexVt = index != 0 ? (VarType)deref.Vt : VarType.Empty;
+            if (indexVt == VarType.Bstr)
             {
+                string optName = deref.Pointer != 0 ? System.Runtime.InteropServices.Marshal.PtrToStringBSTR(deref.Pointer) : "";
+                bool recordedRead = string.Equals(optName, "Update Criteria", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(optName, "Update Resync", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(optName, "Bookmarkable", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(optName, "IRowsetIdentity", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(optName, "Preserve on Commit", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(optName, "Preserve on Abort", StringComparison.OrdinalIgnoreCase);
                 for (int i = 0; i < _names.Length; i++)
                 {
                     if (string.Equals(_names[i], optName, StringComparison.OrdinalIgnoreCase))
                     {
-                        PropertySlot readOnlySlot = new(_slots[i].Descriptor, _slots[i].Value.CopyPreservingReference(), PropertySlotKind.ClientRecordsetRecordedRead);
+                        if (!recordedRead)
+                        {
+                            return NotImplemented($"Client optimistic (3,3,3) Recordset.Properties.Item('{optName}') (not recorded)");
+                        }
                         if (_wrappers[i] is null)
                         {
+                            PropertySlot readOnlySlot = new(_slots[i].Descriptor, _slots[i].Value.CopyPreservingReference(), PropertySlotKind.ClientRecordsetRecordedRead);
                             _slots[i].Value.Dispose();
                             _slots[i] = readOnlySlot;
                             _wrappers[i] = new PropertyObject(_slots[i], _onReadOnlyPropertyPut);
                         }
-                        else
-                        {
-                            readOnlySlot.Value.Dispose();
-                        }
                         return Object(_wrappers[i]!);
                     }
                 }
+                _onLookupMiss();
+                return Fail(AdoErrors.ItemNotFound, publishesErrorInfo: false);
             }
-            return NotImplemented("Client optimistic (3,3,3) Recordset.Properties.Item outside 'Update Criteria'/'Update Resync' (not recorded)");
+            return NotImplemented("Client optimistic (3,3,3) Recordset.Properties.Item with ordinal or unrecorded index form");
         }
         if (_mode == PropertiesMode.ClientBatchMdb)
         {
@@ -1039,7 +1083,10 @@ internal sealed class PropertiesObject : AdoObject
                         return Object(_wrappers[i] ??= new PropertyObject(_slots[i], _onReadOnlyPropertyPut));
                     }
                 }
-                return NotImplemented($"{kindLabel}.Properties.Item('{propName}') miss (not recorded)");
+                // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb (3d1ef04b43.a1 calls 43, 46[0]-46[2]):
+                // missing BSTR property name on Server Recordset.Properties and Field.Properties fails 0x800A0CC1 (IErrorInfo absent).
+                _onLookupMiss();
+                return Fail(AdoErrors.ItemNotFound, publishesErrorInfo: false);
             }
             return NotImplemented($"{kindLabel}.Properties.Item with out-of-range ordinal or unrecorded index form");
         }
@@ -1158,6 +1205,21 @@ internal sealed unsafe class PropertyObject : AdoObject
         if (_slot.Kind is PropertySlotKind.NameOnlyUnrecorded or PropertySlotKind.ClientRecordsetRecordedRead or PropertySlotKind.RecordedReadOnly)
         {
             return NotImplemented($"Property.Value = ... on '{_slot.Descriptor.Name}' (not recorded)");
+        }
+        if (_slot.Kind == PropertySlotKind.ClientFieldOptimizeWritable)
+        {
+            // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb (3d1ef04b43.a1 calls 82-84):
+            // Client optimistic (3,3,3) Field.Properties("OPTIMIZE").Value accepts VT_BOOL and reads back the stored Boolean.
+            NativeVariant deref = ByRefValues.Dereference(Args.Cell(arg));
+            if ((VarType)deref.Vt != VarType.Bool)
+            {
+                return NotImplemented("Client Field.Properties(\"OPTIMIZE\").Value = non-Boolean (not recorded)");
+            }
+            bool flag = (short)deref.Int64 != 0;
+            _slot.Value.Dispose();
+            _slot.Value = OwnedVariant.FromBoolean(flag);
+            _slot.Modified = true;
+            return CallResult.Nothing;
         }
         if (_slot.Kind == PropertySlotKind.ClientRecordsetWritable)
         {

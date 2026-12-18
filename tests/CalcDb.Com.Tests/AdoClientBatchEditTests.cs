@@ -774,14 +774,22 @@ public sealed unsafe class AdoClientBatchEditTests
             Release(fS3);
             Release(f3);
 
-            // Finding #7 (ACCDB 3,3,3): Count=103 + read-only Update Criteria/Resync; puts and unrecorded names refuse E_NOTIMPL.
+            // Finding #7 (ACCDB 3,3,3): Count=103 + read-only Update Criteria/Resync (r-q48-ado-batch-edits/client-props-inventory-accdb)
+            // + read-only Bookmarkable/IRowsetIdentity/Preserve on Commit/Preserve on Abort and unknown BSTR -> 0x800A0CC1
+            // (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 54-75);
+            // puts and unrecorded in-inventory names still refuse E_NOTIMPL.
             nint p3 = (nint)Get(rs3, "Properties")!;
             Assert.Equal(103, Get(p3, "Count"));
             nint pUc3 = (nint)Get(p3, "Item", "Update Criteria")!;
             Assert.Equal(2, Get(pUc3, "Value"));
             Assert.Equal(HResults.E_NOTIMPL, Put(pUc3, "Value", 1).Failure!.Value.Scode);
             Release(pUc3);
-            Assert.Equal(HResults.E_NOTIMPL, TryGet(p3, "Item", "Bookmarkable").Failure!.Value.Scode);
+            nint pBm3 = (nint)Get(p3, "Item", "Bookmarkable")!;
+            Assert.Equal(true, Get(pBm3, "Value"));
+            Assert.Equal(513, Get(pBm3, "Attributes"));
+            Release(pBm3);
+            AssertError(TryGet(p3, "Item", "NoSuchProp"), unchecked((int)0x800A0CC1), "ADODB.Properties");
+            Assert.Equal(HResults.E_NOTIMPL, TryGet(p3, "Item", "Batch Size").Failure!.Value.Scode);
             Release(p3);
             Assert.Null(Call(rs3, "Close").Failure);
             Release(rs3);

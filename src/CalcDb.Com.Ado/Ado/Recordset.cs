@@ -307,13 +307,24 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         int colCount = resultCols.Count;
         var columns = new AdoFieldDescriptor[colCount];
         SelectSyntax? parsedSelect = SqlParser.Parse(sql, out _);
+        Dictionary<string, TableDefinition?>? tableCache = null;
+        TableDefinition? ResolveTable(string tableName)
+        {
+            tableCache ??= new Dictionary<string, TableDefinition?>(StringComparer.OrdinalIgnoreCase);
+            if (!tableCache.TryGetValue(tableName, out TableDefinition? tbl))
+            {
+                tbl = session.Sql.Table(tableName);
+                tableCache[tableName] = tbl;
+            }
+            return tbl;
+        }
         Dictionary<string, IReadOnlyList<ComplexColumnInfo>?>? complexCache = null;
         ComplexColumnInfo? ResolveComplexColumn(string tableName, string columnName)
         {
             complexCache ??= new Dictionary<string, IReadOnlyList<ComplexColumnInfo>?>(StringComparer.OrdinalIgnoreCase);
             if (!complexCache.TryGetValue(tableName, out IReadOnlyList<ComplexColumnInfo>? infos))
             {
-                TableDefinition? tbl = session.Sql.Table(tableName);
+                TableDefinition? tbl = ResolveTable(tableName);
                 infos = tbl is null ? null : session.Sql.ComplexColumns(tableName, tbl, out _);
                 complexCache[tableName] = infos;
             }
@@ -344,7 +355,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                     && canIndexItems
                     ? parsedSelect!.Items[i].Expression?.Syntax.Root
                     : null;
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources, ResolveComplexColumn);
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources, ResolveComplexColumn, ResolveTable, session.Format);
             }
             return columns;
         }
@@ -2097,7 +2108,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     internal int CacheSizeValue => _cacheSize;
 
     internal bool IsDirectSqlSelectSource =>
-        !_openedFromSavedQuery && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect;
+        !_openedFromSavedQuery && _recordCountSource is AdoRecordCountSource.Select or AdoRecordCountSource.KeysetSelect or AdoRecordCountSource.ClientBatchSelect;
 
     internal int? DatabaseCollatingOrder => _activeConnection?.OpenSession?.SortOrder?.Identifier;
 
@@ -4987,8 +4998,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
     /// - Open ACCDB client read-only <c>(3,3,1)</c> SQL cursor: visibility-only reads (evidence/r-oledb-odbc/update-others-visible k4).
     /// - Open ACCDB client batch-optimistic <c>(3,3,4)</c> cursor: full 103-property inventory incl. "Update Criteria" (0..3) and
     ///   "Update Resync" (0..15) (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb, r-ado-1b/batch-update-criteria, batch-update-resync).
-    /// - Open ACCDB client optimistic <c>(3,3,3)</c> cursor: Count=103 + read-only "Update Criteria" and "Update Resync"
-    ///   (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb #121-131).
+    /// - Open ACCDB client optimistic <c>(3,3,3)</c> cursor: Count=103, read-only "Update Criteria" and "Update Resync"
+    ///   (evidence/r-q48-ado-batch-edits/client-props-inventory-accdb #121-131), read-only "Bookmarkable", "IRowsetIdentity",
+    ///   "Preserve on Commit", and "Preserve on Abort", and unknown BSTR name -> 0x800A0CC1
+    ///   (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 54-75).
     /// - Open Jet 4 MDB client batch-optimistic <c>(3,3,4)</c> cursor: read/write "Update Criteria" (0..3)
     ///   (evidence/r-q48-ado-batch-edits/conflict-update-criteria-mdb).
     /// - All other cursor/lock/format/source combinations refuse by name.

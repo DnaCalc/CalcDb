@@ -252,7 +252,15 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             for (int i = 0; i < colCount; i++)
             {
                 int? daoType = select.FieldType(i, out string? typeOpen);
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(select.Columns[i], daoType, typeOpen, null, plan.Sources, ResolveComplex)
+                columns[i] = AdoFieldDescriptor.FromSelectColumn(
+                    select.Columns[i],
+                    daoType,
+                    typeOpen,
+                    null,
+                    plan.Sources,
+                    ResolveComplex,
+                    tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,
+                    session.Format)
                     .WithServerKeysetUpdatable(updatable);
                 columnMap[i] = select.Columns[i].SourceColumn!.Column;
             }

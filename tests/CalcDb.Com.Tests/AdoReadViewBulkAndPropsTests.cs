@@ -964,9 +964,14 @@ public sealed unsafe class AdoReadViewBulkAndPropsTests
             nint pBmSrv = (nint)Get(srvProps, "Item", "Bookmarkable")!;
             Assert.Equal(true, Get(pBmSrv, "Value"));
             Release(pBmSrv);
-            // Unrecorded on rs.Properties: Refresh, missing name, out-of-range ordinal -> E_NOTIMPL.
+            // Unrecorded on rs.Properties: Refresh and out-of-range ordinal -> E_NOTIMPL;
+            // unknown BSTR name -> 0x800A0CC1 (ADODB.Properties, IErrorInfo absent;
+            // evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 call 43).
             Assert.Equal(HResults.E_NOTIMPL, Call(srvProps, "Refresh").Failure!.Value.Scode);
-            Assert.Equal(HResults.E_NOTIMPL, TryGet(srvProps, "Item", "NoSuchProp").Failure!.Value.Scode);
+            Outcome srvMiss = TryGet(srvProps, "Item", "NoSuchProp");
+            Assert.Equal(unchecked((int)0x800A0CC1), srvMiss.Failure!.Value.Scode);
+            Assert.Equal("ADODB.Properties", srvMiss.Failure!.Value.Source);
+            Assert.Equal(Guid.Empty, srvMiss.Failure!.Value.ErrorInfoGuid);
             Assert.Equal(HResults.E_NOTIMPL, TryGet(srvProps, "Item", 88).Failure!.Value.Scode);
 
             // Closing rs invalidates held srvProps and p0 with 0x800A0D5C (publishesErrorInfo: false).

@@ -31,8 +31,43 @@ internal sealed record AdoFieldDescriptor(
     Failure? MetadataRefusal = null,
     ComplexColumnInfo? ComplexInfo = null,
     bool IsComplexChildValue = false,
-    string? BaseTableName = null)
+    string? BaseTableName = null,
+    bool IsKeyColumn = false,
+    string? ExpressionBaseColumnName = null,
+    string? ExpressionBaseTableName = null)
 {
+    internal string? PropertyBaseColumnName => BaseColumn?.Name ?? ExpressionBaseColumnName;
+
+    internal string? PropertyBaseTableName => BaseTableName ?? ExpressionBaseTableName;
+
+    internal bool HasRecordedFieldPropertyBaseOrigin =>
+        !string.IsNullOrEmpty(PropertyBaseColumnName) && !string.IsNullOrEmpty(PropertyBaseTableName);
+
+    internal static bool IsPrimaryKeyColumn(TableDefinition? table, FormatDescriptor? format, ColumnDescriptor col)
+    {
+        if (table is null || format is null)
+        {
+            return false;
+        }
+        LogicalIndex? pkLogical = table.LogicalIndexes.FirstOrDefault(ix => ix.IndexType == format.IndexDescriptor.PrimaryKeyType);
+        if (pkLogical is null)
+        {
+            return false;
+        }
+        PhysicalIndex? pkPhys = table.PhysicalIndexes.FirstOrDefault(p => p.Number == pkLogical.PhysicalNumber);
+        if (pkPhys is null || pkPhys.Columns.Count == 0)
+        {
+            return false;
+        }
+        foreach (IndexColumn ixCol in pkPhys.Columns)
+        {
+            if (ixCol.PhysicalNumber == col.PhysicalNumber)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
     // FieldAttributeEnum bit combinations observed in r-ado-1b/fields-meta-mdb & fields-meta-expressions:
     //   2 (adFldMayDefer) | 8 (adFldUnknownUpdatable) | 16 (adFldFixed) | 32 (adFldIsNullable) | 64 (adFldMayBeNull) | 128 (adFldLong)
     private const int AttrBaseFixedNotNull = 90;  // 2 | 8 | 16 | 64 (AutoNumber, Boolean)
@@ -64,7 +99,8 @@ internal sealed record AdoFieldDescriptor(
         string? aliasName = null,
         int sourceIndex = 0,
         ComplexColumnInfo? complexInfo = null,
-        string? baseTableName = null)
+        string? baseTableName = null,
+        bool isKeyColumn = false)
     {
         string name = aliasName ?? col.Name;
         byte typeCode = col.CalculatedResultType ?? col.TypeCode;
@@ -75,7 +111,7 @@ internal sealed record AdoFieldDescriptor(
                 // evidence/r-cplx-rebuild/read-cx-ado (f6ba571307.a1) calls 23-32 (a1/a2) and 50-54 (a5):
                 // Through ADO, complex columns (dbComplexText 109, dbAttachment 101) report adLongVarWChar (203),
                 // DefinedSize=536870910, Precision=255, NumericScale=255, Attributes=234 (AttrBaseLongNullable).
-                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName);
+                return new(name, 203, 536870910, 255, 255, AttrBaseLongNullable, true, col, sourceIndex, ComplexInfo: complexInfo, BaseTableName: baseTableName, IsKeyColumn: isKeyColumn);
             }
             return Refused(
                 name,
@@ -114,7 +150,13 @@ internal sealed record AdoFieldDescriptor(
             NativeTypes.ExtendedDateTime => new(name, 135, 42, 255, 255, AttrBaseVarNullable, true, col, sourceIndex),
             _ => Refused(name, "NotModelled.AdoFieldType", $"ADO Field metadata for native column type code {typeCode} ('{name}') is not recorded"),
         };
-        return baseTableName is null || desc.MetadataRefusal is not null ? desc : desc with { BaseTableName = baseTableName };
+        if (desc.MetadataRefusal is not null)
+        {
+            return desc;
+        }
+        return baseTableName is null && !isKeyColumn
+            ? desc
+            : desc with { BaseTableName = baseTableName ?? desc.BaseTableName, IsKeyColumn = isKeyColumn };
     }
 
     /// <summary>
@@ -129,7 +171,9 @@ internal sealed record AdoFieldDescriptor(
         string? typeOpen,
         SyntaxNode? expressionRoot = null,
         IReadOnlyList<SourceSlot>? sources = null,
-        Func<string, string, ComplexColumnInfo?>? resolveComplexColumn = null)
+        Func<string, string, ComplexColumnInfo?>? resolveComplexColumn = null,
+        Func<string, TableDefinition?>? resolveTable = null,
+        FormatDescriptor? format = null)
     {
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is { } src)
         {
@@ -143,7 +187,11 @@ internal sealed record AdoFieldDescriptor(
             {
                 info = resolveComplexColumn(baseTableName, src.Column.Name);
             }
-            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName);
+            bool isKeyColumn = baseTableName is not null
+                && resolveTable is not null
+                && format is not null
+                && IsPrimaryKeyColumn(resolveTable(baseTableName), format, src.Column);
+            return FromTableColumn(src.Column, col.Name, src.SourceIndex, info, baseTableName, isKeyColumn);
         }
 
         if (col.Origin == ColumnOrigin.BaseColumn && col.SourceColumn is null)
@@ -168,7 +216,7 @@ internal sealed record AdoFieldDescriptor(
             if (expressionRoot is not null && sources is not null
                 && TryResolveDecimalExpression(col.Name, expressionRoot, sources) is { } decimalDesc)
             {
-                return decimalDesc;
+                return WithExpressionBaseOrigin(decimalDesc, col, resolveTable, format);
             }
             if (expressionRoot is { Kind: SyntaxKind.Call, Items.Count: 0 }
                 && string.Equals(expressionRoot.Text, "Now", StringComparison.OrdinalIgnoreCase))
@@ -191,7 +239,8 @@ internal sealed record AdoFieldDescriptor(
                 // r-fix-wire-ado/fields-meta-decimal-expressions (x1/x3/x4/x5), r-ado-1b/fields-meta-expressions (e2/e14):
                 // expression Decimal reports adNumeric (131), DefinedSize=19, Attr=114, server ActualSize=16 / client ActualSize=19.
                 int decAttr = col.Origin == ColumnOrigin.Union ? AttrBaseFixedNullable : AttrExprFixed;
-                return new(col.Name, 131, 19, prec, scale, decAttr, false, null, -1, DecimalActualSize19OnServer: false);
+                AdoFieldDescriptor decDesc = new(col.Name, 131, 19, prec, scale, decAttr, false, null, -1, DecimalActualSize19OnServer: false);
+                return WithExpressionBaseOrigin(decDesc, col, resolveTable, format);
             }
             return Refused(
                 col.Name,
@@ -206,7 +255,7 @@ internal sealed record AdoFieldDescriptor(
             return new(col.Name, 6, 8, 19, 255, AttrBaseFixedNullable, false, null, -1);
         }
 
-        return daoType switch
+        AdoFieldDescriptor exprDesc = daoType switch
         {
             // r-ado-1b/fields-meta-expressions: boolean expressions report adSmallInt (2), Prec=5, Attr=114, VT_I2
             1 => new(col.Name, 2, 2, 5, 255, AttrExprFixed, false, null, -1),
@@ -230,6 +279,42 @@ internal sealed record AdoFieldDescriptor(
             // r-q47-bigint-expr-edges/bi-select-arith-dao-ado-accdb #154[1]: BIGINT expression -> adBigInt(20), DefinedSize=8, Prec=255, Scale=255, Attr=98.
             16 => new(col.Name, 20, 8, 255, 255, AttrExprVar, false, null, -1),
             _ => Refused(col.Name, "NotModelled.AdoFieldType", $"ADO Field metadata for DAO Field.Type {daoType} ('{col.Name}') is not recorded"),
+        };
+        return WithExpressionBaseOrigin(exprDesc, col, resolveTable, format);
+    }
+
+    /// <summary>
+    /// Propagates <c>BASECOLUMNNAME</c>/<c>BASETABLENAME</c> origin for an ungrouped single-column expression referencing
+    /// a non-AutoNumber, non-primary-key base column (e.g. <c>Balance * 2 AS DoubleBal</c> in
+    /// evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 46[2] and 78[2]).
+    /// Expressions over AutoNumber/PK columns, constants, aggregates, or multi-column expressions remain without base origin.
+    /// </summary>
+    private static AdoFieldDescriptor WithExpressionBaseOrigin(
+        AdoFieldDescriptor desc,
+        ResultColumn col,
+        Func<string, TableDefinition?>? resolveTable,
+        FormatDescriptor? format)
+    {
+        if (desc.MetadataRefusal is not null
+            || col.Origin != ColumnOrigin.Expression
+            || resolveTable is null
+            || format is null
+            || string.IsNullOrEmpty(col.SourceTable)
+            || string.IsNullOrEmpty(col.SourceField))
+        {
+            return desc;
+        }
+        TableDefinition? tbl = resolveTable(col.SourceTable);
+        ColumnDescriptor? srcCol = tbl?.Columns.FirstOrDefault(
+            c => string.Equals(c.Name, col.SourceField, StringComparison.OrdinalIgnoreCase));
+        if (srcCol is null || srcCol.IsAutoNumber || IsPrimaryKeyColumn(tbl, format, srcCol))
+        {
+            return desc;
+        }
+        return desc with
+        {
+            ExpressionBaseColumnName = srcCol.Name,
+            ExpressionBaseTableName = col.SourceTable,
         };
     }
 
@@ -1555,11 +1640,11 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         }
         if (rs.IsClientCursor)
         {
-            if (rs.CurrentLockTypeValue != 1 || rs.CurrentCursorTypeValue != 3)
+            if (rs.CurrentCursorTypeValue != 3 || rs.CurrentLockTypeValue is not (1 or 3))
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoClientFieldPropertiesWritable",
-                    $"Field.Properties on client cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (3, 1) is recorded)"));
+                    $"Field.Properties on client cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (3, 1) and (3, 3) are recorded)"));
             }
             if (!rs.IsDirectSqlSelectSource)
             {
@@ -1567,24 +1652,42 @@ internal sealed unsafe class AdoFieldObject : AdoObject
                     "NotModelled.AdoFieldPropertiesSource",
                     "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
             }
-            if (!Desc.IsBaseTableColumn)
+            if (rs.CurrentLockTypeValue == 1)
+            {
+                if (!Desc.IsBaseTableColumn)
+                {
+                    return CallResult.Fail(Failure.NotModelled(
+                        "NotModelled.AdoFieldPropertiesExpression",
+                        $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
+                }
+                _properties ??= new PropertiesObject(
+                    AceProperties.CreateFieldClientReadOnlySlots(),
+                    () => _fields.ClearRecordsetConnectionErrors(),
+                    static _ => { },
+                    PropertiesMode.Field);
+                return Object(_properties);
+            }
+            // Client optimistic (3, 3, 3) (evidence/r-q81-ready-gate/ado-server-rs-and-field-properties-accdb 3d1ef04b43.a1 calls 78-84):
+            // base columns and single-column non-AutoNumber/non-PK expressions expose 9 properties with populated
+            // BASECOLUMNNAME, BASETABLENAME, KEYCOLUMN, ISAUTOINCREMENT, and writable OPTIMIZE.
+            if (!Desc.HasRecordedFieldPropertyBaseOrigin)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoFieldPropertiesExpression",
                     $"Field.Properties on non-base-table column '{Desc.Name}' is not recorded"));
             }
             _properties ??= new PropertiesObject(
-                AceProperties.CreateFieldClientReadOnlySlots(),
+                AceProperties.CreateFieldClientOptimisticSlots(Desc),
                 () => _fields.ClearRecordsetConnectionErrors(),
                 static _ => { },
                 PropertiesMode.Field);
             return Object(_properties);
         }
-        if (rs.CurrentLockTypeValue != 1 || rs.CurrentCursorTypeValue is not (0 or 1))
+        if ((rs.CurrentCursorTypeValue, rs.CurrentLockTypeValue) is not ((0, 1) or (1, 1) or (1, 3)))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoServerFieldPropertiesCursor",
-                $"Field.Properties on server cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only read-only ForwardOnly/Keyset is recorded)"));
+                $"Field.Properties on server cursor ({rs.CurrentCursorTypeValue}, {rs.CurrentLockTypeValue}) (only (0, 1), (1, 1), and (1, 3) are recorded)"));
         }
         if (!rs.IsDirectSqlSelectSource)
         {
@@ -1592,7 +1695,11 @@ internal sealed unsafe class AdoFieldObject : AdoObject
                 "NotModelled.AdoFieldPropertiesSource",
                 "Field.Properties outside a direct SQL SELECT Recordset is not recorded"));
         }
-        if (!Desc.IsBaseTableColumn || Desc.BaseColumn is null || string.IsNullOrEmpty(Desc.BaseTableName))
+        bool allowExpressionOrigin = rs.CurrentCursorTypeValue == 1 && rs.CurrentLockTypeValue == 3;
+        bool hasOrigin = allowExpressionOrigin
+            ? Desc.HasRecordedFieldPropertyBaseOrigin
+            : Desc.IsBaseTableColumn && Desc.BaseColumn is not null && !string.IsNullOrEmpty(Desc.BaseTableName);
+        if (!hasOrigin)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoFieldPropertiesExpression",
