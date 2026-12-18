@@ -236,11 +236,14 @@ public static partial class NativeImageComparison
 
         CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
 
+        MvfHelperQueryMap oracleHelpers = ExtractMvfHelperQueryMap(oracle, oracleComplex);
+        MvfHelperQueryMap candidateHelpers = ExtractMvfHelperQueryMap(candidate, candidateComplex);
+
         CompareLinkedTables(oracle.LinkedTables, candidate.LinkedTables, oracleAttemptDirectory, candidateAttemptDirectory, addFinding);
-        CompareQueries(oracle.Queries, candidate.Queries, addFinding);
+        CompareQueries(oracle.Queries, candidate.Queries, oracleComplex, candidateComplex, oracleHelpers, candidateHelpers, addFinding);
         CompareRelationships(oracle.Relationships, candidate.Relationships, oracleComplex, candidateComplex, addFinding);
         CompareCheckConstraints(oracle.CheckConstraints, candidate.CheckConstraints, addFinding);
-        CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, addFinding, notes);
+        CompareSecurityDescriptors(oracle, candidate, oracleComplex, candidateComplex, oracleHelpers, candidateHelpers, addFinding, notes);
     }
 
     private static void CompareTableSchema(
@@ -866,14 +869,159 @@ public static partial class NativeImageComparison
         return true;
     }
 
+    private sealed class MvfHelperQueryMap
+    {
+        public Dictionary<int, string> CanonicalNamesById { get; } = [];
+        public Dictionary<string, string> CanonicalNamesByRawName { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<int, string> ParentPrefixById { get; } = [];
+        public Dictionary<int, List<(string Raw, string Canonical)>> TokenReplacementsById { get; } = [];
+
+        public bool IsCanonicalHelper(int queryId) => CanonicalNamesById.ContainsKey(queryId);
+
+        public string CanonicalQueryName(SavedQuery query) =>
+            CanonicalNamesById.TryGetValue(query.Entry.Id, out string? canonical) ? canonical : query.Name;
+
+        public string? CanonicalizeHelperName(string? name) =>
+            name is not null && CanonicalNamesByRawName.TryGetValue(name, out string? canonical) ? canonical : name;
+
+        public string? CanonicalizeHelperText(int queryId, string? text, ComplexCatalogMap complex)
+        {
+            if (text is null)
+            {
+                return null;
+            }
+            string result = complex.CanonicalizeFlatNameInText(text);
+            if (TokenReplacementsById.TryGetValue(queryId, out List<(string Raw, string Canonical)>? tokens))
+            {
+                foreach ((string raw, string canonical) in tokens)
+                {
+                    if (result.Contains(raw, StringComparison.OrdinalIgnoreCase))
+                    {
+                        result = result.Replace(raw, canonical, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    private static bool TrySplitUpperGuidSuffix(string name, out string prefix)
+    {
+        prefix = "";
+        if (name.Length < 34 || name[^33] != '_')
+        {
+            return false;
+        }
+        ReadOnlySpan<char> hex = name.AsSpan(name.Length - 32);
+        for (int i = 0; i < hex.Length; i++)
+        {
+            char c = hex[i];
+            if (c is not ((>= '0' and <= '9') or (>= 'A' and <= 'F')))
+            {
+                return false;
+            }
+        }
+        prefix = name[..^33];
+        return prefix.Length > 0;
+    }
+
+    private static MvfHelperQueryMap ExtractMvfHelperQueryMap(NativeImageReport report, ComplexCatalogMap complex)
+    {
+        var map = new MvfHelperQueryMap();
+        var byName = new Dictionary<string, SavedQuery>(report.Queries.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (SavedQuery q in report.Queries)
+        {
+            byName.TryAdd(q.Name, q);
+        }
+
+        foreach (SavedQuery q in report.Queries)
+        {
+            if (q.Entry.Flags != QueryCatalog.InternalMvfHelperFlags
+                || !TrySplitUpperGuidSuffix(q.Name, out string parentPrefix))
+            {
+                continue;
+            }
+            // Verify mutual 0x0D (helper -> parent) and 0x0C (parent -> helper) links recorded in
+            // evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb (be9be34e8c.a1).
+            bool hasParentLink = q.Role(QueryAttributes.MvfParentLink)
+                .Any(r => r.Flag == 1 && string.Equals(r.Name1, parentPrefix, StringComparison.OrdinalIgnoreCase));
+            if (!hasParentLink
+                || !byName.TryGetValue(parentPrefix, out SavedQuery? parent)
+                || parent.Entry.Flags == QueryCatalog.InternalMvfHelperFlags)
+            {
+                continue;
+            }
+            bool parentLinksBack = parent.Role(QueryAttributes.MvfHelperLink)
+                .Any(r => r.Flag == 1 && string.Equals(r.Name1, q.Name, StringComparison.OrdinalIgnoreCase));
+            if (!parentLinksBack)
+            {
+                continue;
+            }
+
+            string canonicalName = $"{parentPrefix}_<mvf-helper>";
+            map.CanonicalNamesById[q.Entry.Id] = canonicalName;
+            map.CanonicalNamesByRawName[q.Name] = canonicalName;
+            map.ParentPrefixById[q.Entry.Id] = parentPrefix;
+
+            var tokens = new List<(string Raw, string Canonical)>();
+            var seenTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddToken(string raw, string canonical)
+            {
+                if (seenTokens.Add(raw))
+                {
+                    tokens.Add((raw, canonical));
+                }
+            }
+
+            foreach (QueryRow s in q.Role(QueryAttributes.Source))
+            {
+                if (s.Name2 is { } alias && TrySplitUpperGuidSuffix(alias, out string aliasPrefix))
+                {
+                    if (s.Name1 is null && string.Equals(aliasPrefix, "QESubquery", StringComparison.Ordinal))
+                    {
+                        AddToken(alias, "QESubquery_<guid>");
+                    }
+                    else if (s.Name1 is not null && complex.CanonicalFlatNamesByRawName.ContainsKey(s.Name1))
+                    {
+                        AddToken(alias, $"{aliasPrefix}_<guid>");
+                    }
+                }
+                if (s.Name1 is null && s.Expression is { } expr)
+                {
+                    foreach (Match m in MvfSubqueryFlatAliasPattern().Matches(expr))
+                    {
+                        string flatRaw = m.Groups["flat"].Value;
+                        string flatAlias = m.Groups["alias"].Value;
+                        if (complex.CanonicalFlatNamesByRawName.ContainsKey(flatRaw)
+                            && TrySplitUpperGuidSuffix(flatAlias, out string colPrefix))
+                        {
+                            AddToken(flatAlias, $"{colPrefix}_<guid>");
+                        }
+                    }
+                }
+            }
+            tokens.Sort(static (a, b) => b.Raw.Length.CompareTo(a.Raw.Length));
+            map.TokenReplacementsById[q.Entry.Id] = tokens;
+        }
+
+        return map;
+    }
+
+    [GeneratedRegex(@"\b(?<flat>f_[0-9A-F]{32}_[A-Za-z0-9_]+)\s+AS\s+(?<alias>[A-Za-z0-9_]+_[0-9A-F]{32})\b", RegexOptions.CultureInvariant)]
+    private static partial Regex MvfSubqueryFlatAliasPattern();
+
     private static void CompareQueries(
         IReadOnlyList<SavedQuery> oracle,
         IReadOnlyList<SavedQuery> candidate,
+        ComplexCatalogMap oracleComplex,
+        ComplexCatalogMap candidateComplex,
+        MvfHelperQueryMap oracleHelpers,
+        MvfHelperQueryMap candidateHelpers,
         Action<StructuralFinding> addFinding)
     {
-        var oByName = ToSafeLookup(oracle, q => q.Name, StringComparer.OrdinalIgnoreCase,
+        var oByName = ToSafeLookup(oracle, oracleHelpers.CanonicalQueryName, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateQueryDef", $"oracle.query[{dup.Name}]", $"Oracle contains duplicate QueryDef '{dup.Name}'.")));
-        var cByName = ToSafeLookup(candidate, q => q.Name, StringComparer.OrdinalIgnoreCase,
+        var cByName = ToSafeLookup(candidate, candidateHelpers.CanonicalQueryName, StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateQueryDef", $"query[{dup.Name}]", $"Candidate contains duplicate QueryDef '{dup.Name}'.")));
 
         foreach (string name in oByName.Keys.Union(cByName.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
@@ -903,8 +1051,12 @@ public static partial class NativeImageComparison
                 continue;
             }
 
-            string qPath = $"query[{oq!.Name}]";
-            if (!string.Equals(oq.Name, cq!.Name, StringComparison.Ordinal))
+            bool isCanonicalHelper = oracleHelpers.IsCanonicalHelper(oq!.Entry.Id) && candidateHelpers.IsCanonicalHelper(cq!.Entry.Id);
+            string qPath = $"query[{oq.Name}]";
+            bool nameMatches = isCanonicalHelper
+                ? string.Equals(oracleHelpers.ParentPrefixById[oq.Entry.Id], candidateHelpers.ParentPrefixById[cq!.Entry.Id], StringComparison.Ordinal)
+                : string.Equals(oq.Name, cq!.Name, StringComparison.Ordinal);
+            if (!nameMatches)
             {
                 addFinding(new StructuralFinding(
                     StructuralView.CatalogAndSchema,
@@ -936,8 +1088,8 @@ public static partial class NativeImageComparison
                     Actual: $"0x{unchecked((uint)cq.Entry.Flags):X8}"));
             }
 
-            string expRows = QueryRowsSignature(oq.Rows);
-            string actRows = QueryRowsSignature(cq.Rows);
+            string expRows = QueryRowsSignature(oq.Rows, oq.Entry.Id, oracleComplex, oracleHelpers);
+            string actRows = QueryRowsSignature(cq.Rows, cq.Entry.Id, candidateComplex, candidateHelpers);
             if (expRows != actRows)
             {
                 addFinding(new StructuralFinding(
@@ -956,7 +1108,16 @@ public static partial class NativeImageComparison
     }
 
     internal static string QueryRowsSignature(IReadOnlyList<QueryRow> rows) =>
-        string.Join(" | ", rows
+        QueryRowsSignature(rows, queryId: 0, complex: null, helpers: null);
+
+    private static string QueryRowsSignature(
+        IReadOnlyList<QueryRow> rows,
+        int queryId,
+        ComplexCatalogMap? complex,
+        MvfHelperQueryMap? helpers)
+    {
+        bool isHelper = helpers is not null && complex is not null && helpers.IsCanonicalHelper(queryId);
+        return string.Join(" | ", rows
             .Select((r, idx) => (Row: r, Index: idx))
             .OrderBy(x => QueryAttributeRank(x.Row.Attribute))
             .ThenBy(x => x.Index)
@@ -967,10 +1128,16 @@ public static partial class NativeImageComparison
                 string lv = r.Attribute == 0x08
                     ? "-"
                     : r.LvExtra?.ToString(CultureInfo.InvariantCulture) ?? "-";
+                string? expr = isHelper ? helpers!.CanonicalizeHelperText(queryId, r.Expression, complex!) : r.Expression;
+                string? n1 = r.Attribute == QueryAttributes.MvfHelperLink && helpers is not null
+                    ? helpers.CanonicalizeHelperName(r.Name1)
+                    : isHelper ? helpers!.CanonicalizeHelperText(queryId, r.Name1, complex!) : r.Name1;
+                string? n2 = isHelper ? helpers!.CanonicalizeHelperText(queryId, r.Name2, complex!) : r.Name2;
                 return string.Create(
                     CultureInfo.InvariantCulture,
-                    $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={lv};expr={r.Expression ?? "-"};n1={r.Name1 ?? "-"};n2={r.Name2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}");
+                    $"attr=0x{r.Attribute:X2};flag={r.Flag?.ToString(CultureInfo.InvariantCulture) ?? "-"};lv={lv};expr={expr ?? "-"};n1={n1 ?? "-"};n2={n2 ?? "-"};ord={(r.Order is null ? "-" : Convert.ToHexStringLower(r.Order))}");
             }));
+    }
 
     private static int QueryAttributeRank(byte attribute) =>
         attribute == 0x00 ? 0 : attribute == 0xFF ? 1 : 2 + attribute;
@@ -1184,11 +1351,13 @@ public static partial class NativeImageComparison
         NativeImageReport candidate,
         ComplexCatalogMap oracleComplex,
         ComplexCatalogMap candidateComplex,
+        MvfHelperQueryMap oracleHelpers,
+        MvfHelperQueryMap candidateHelpers,
         Action<StructuralFinding> addFinding,
         List<string> notes)
     {
-        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex, "oracle", allowStaleOwnerDelta: true, notes);
-        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex, "candidate", allowStaleOwnerDelta: oSec?.HasStaleOwnerDelta ?? false, notes);
+        SecurityCatalog? oSec = ExtractSecurityCatalog(oracle, oracleComplex, oracleHelpers, "oracle", allowStaleOwnerDelta: true, notes);
+        SecurityCatalog? cSec = ExtractSecurityCatalog(candidate, candidateComplex, candidateHelpers, "candidate", allowStaleOwnerDelta: oSec?.HasStaleOwnerDelta ?? false, notes);
         if (oSec is null && cSec is null)
         {
             return;
@@ -1261,6 +1430,7 @@ public static partial class NativeImageComparison
     private static SecurityCatalog? ExtractSecurityCatalog(
         NativeImageReport report,
         ComplexCatalogMap complex,
+        MvfHelperQueryMap helpers,
         string side,
         bool allowStaleOwnerDelta,
         List<string> notes)
@@ -1299,7 +1469,11 @@ public static partial class NativeImageComparison
             int parentId = (int)row.Values[parentIdx].Integer;
             string rawName = row.Values[nameIdx].Text ?? "";
             short type = (short)row.Values[typeIdx].Integer;
-            string canonicalName = complex.CanonicalFlatNamesById.TryGetValue(id, out string? flat) ? flat : rawName;
+            string canonicalName = complex.CanonicalFlatNamesById.TryGetValue(id, out string? flat)
+                ? flat
+                : type == 5 && helpers.CanonicalNamesById.TryGetValue(id, out string? helperName)
+                    ? helperName
+                    : rawName;
             NativeValue ownerVal = row.Values[ownerIdx];
             byte[]? unmasked2 = ownerVal.Kind != NativeKind.Null
                 && ownerVal.Bytes is { Length: 2 } ob

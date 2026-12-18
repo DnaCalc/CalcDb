@@ -746,6 +746,10 @@ public sealed class BoundAction : IDisposable
         {
             return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined UPDATE involving a derived subquery source is not recorded");
         }
+        if (boundFrom.ComplexExpansionList.Count > 0)
+        {
+            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.MvfJoinAction", "joined UPDATE on an MVF .Value column is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
+        }
 
         SourceSlot targetSlot = boundFrom.SourceList[_assignments[0].SourceSlot];
         UpdateTargetSlot = targetSlot.Index;
@@ -771,6 +775,10 @@ public sealed class BoundAction : IDisposable
             if (boundFrom.SourceList.Any(static s => s.Subquery is not null))
             {
                 return SqlFailure.Open(SqlPhase.Bind, "NotModelled.JoinedAction", "joined DELETE involving a derived subquery source is not recorded");
+            }
+            if (boundFrom.ComplexExpansionList.Count > 0)
+            {
+                return SqlFailure.Open(SqlPhase.Bind, "NotModelled.MvfJoinAction", "joined DELETE on an MVF .Value column is not recorded in evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb");
             }
             string qual = _syntax.DeleteQualifier!;
             SourceSlot? matchedSlot = null;

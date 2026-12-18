@@ -354,7 +354,7 @@ public static class NativeImageInspector
         }
 
         IReadOnlyList<SavedQuery> queries = [];
-        QueryCatalog? queryCatalog = QueryCatalog.Read(cache, d, catalog, (ulong)pageCount, out string? queryFail);
+        QueryCatalog? queryCatalog = QueryCatalog.Read(cache, d, catalog, (ulong)pageCount, out string? queryFail, includeInternalHelpers: true);
         if (queryCatalog is null)
         {
             findings.Add(new StructuralFinding(
