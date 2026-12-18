@@ -5483,13 +5483,59 @@ public sealed partial class SchemaWriter
             }
         }
 
-        if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
+        bool isMultiPageTdef = table.Segments.Count > 1;
+        TableDefSpec spec;
+        byte[]? storedSingleTdef = null;
+        uint[]? multiPageSegmentNumbers = null;
+        if (!isMultiPageTdef)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef: {specFailure}"), default, _pageCount);
+            if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } singleSpec)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef: {specFailure}"), default, _pageCount);
+            }
+            if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, singleSpec))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)"), default, _pageCount);
+            }
+            spec = singleSpec;
+            storedSingleTdef = storedTdef;
         }
-        if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, spec))
+        else
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)"), default, _pageCount);
+            // BUG-HRV-147; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1
+            // call 33: ALTER TABLE Wide ADD COLUMN C121 LONG, after-compact -> after-alter pages 41, 43):
+            // only 2-page ACCDB SQL shared-session ADD COLUMN LONG (no Required/Default/dropped-column gap)
+            // on an ordinary user table is recorded; all other multi-page TableDef shapes remain refused by name.
+            if (isJet4Mdb
+                || table.Segments.Count != 2
+                || table.TableType != 0x4E
+                || request.Route != SchemaRoute.Sql
+                || workspace.IsExclusiveSession(_cache)
+                || f.Type != NewFieldType.Long
+                || f.Required
+                || f.DefaultValue is not null
+                || table.MaxColumns != table.Columns.Count)
+            {
+                return new SchemaOutcome(
+                    new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN '{f.Name}' ({f.Type}) on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} {table.Segments.Count}-page TableDef '{entry.Name}' is not recorded (evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb records shared ACCDB SQL ADD COLUMN LONG on a 2-page ordinary TableDef)"),
+                    default,
+                    _pageCount);
+            }
+            spec = BuildMultiPageTableDefSpec(table);
+            multiPageSegmentNumbers = [.. table.Segments.Select(s => s.Page)];
+            byte[][] storedSegments = new byte[multiPageSegmentNumbers.Length][];
+            for (int sIdx = 0; sIdx < multiPageSegmentNumbers.Length; sIdx++)
+            {
+                if (PinCopy(multiPageSegmentNumbers[sIdx]) is not { } segBytes)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {multiPageSegmentNumbers[sIdx]} could not be pinned"), default, _pageCount);
+                }
+                storedSegments[sIdx] = segBytes;
+            }
+            if (!LiveMultiPageTableDefMatchesStored(storedSegments, multiPageSegmentNumbers, spec))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s {table.Segments.Count}-page TableDef holds bytes its re-encoding does not reproduce (R-PRESERVE-1)"), default, _pageCount);
+            }
         }
         if (table.MaxColumns < table.Columns.Count)
         {
@@ -5629,11 +5675,32 @@ public sealed partial class SchemaWriter
         };
         int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
         int encodedLen = EncodedTableDefLength(newSpec);
-        if (encodedLen > maxSinglePage)
+        (uint Page, byte[] Bytes)[] newTdefPageEdits;
+        if (!isMultiPageTdef)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef with column '{f.Name}' needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes)"), default, _pageCount);
+            if (encodedLen > maxSinglePage)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef with column '{f.Name}' needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes); growing 1-page to multi-page on ALTER TABLE ADD COLUMN is not recorded"), default, _pageCount);
+            }
+            newTdefPageEdits = [(table.FirstPage, EncodeTableDefPreservingTail(newSpec, storedSingleTdef!))];
         }
-        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
+        else
+        {
+            int newPageCount = TableDefEncoder.RequiredPageCount(encodedLen, _d);
+            if (newPageCount != 2
+                || encodedLen <= _d.PageSize
+                || (encodedLen - _d.PageSize) > (maxSinglePage - _d.TableDef.ContinuationDataOffset))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef with column '{f.Name}' needs {encodedLen} bytes ({newPageCount} pages); only 2-page -> 2-page multi-page ALTER TABLE ADD COLUMN within final-page free-space capacity is recorded"), default, _pageCount);
+            }
+            byte[][] encodedPages = [new byte[_d.PageSize], new byte[_d.PageSize]];
+            TableDefEncoder.EncodePages(encodedPages, multiPageSegmentNumbers!, newSpec, _d);
+            newTdefPageEdits =
+            [
+                (multiPageSegmentNumbers![0], encodedPages[0]),
+                (multiPageSegmentNumbers[1], encodedPages[1]),
+            ];
+        }
 
         List<DaoPropertyStep> propSteps = [];
         IReadOnlyList<string>? extBaseNames = null;
@@ -5728,7 +5795,7 @@ public sealed partial class SchemaWriter
                 p,
                 entry,
                 table,
-                newTdefBytes,
+                newTdefPageEdits,
                 isMemo,
                 lvalOwnedSlot,
                 lvalFreeSlot,
@@ -5749,7 +5816,7 @@ public sealed partial class SchemaWriter
         FileParticipant p,
         CatalogEntry entry,
         TableDefinition table,
-        byte[] newTdefBytes,
+        IReadOnlyList<(uint Page, byte[] Bytes)> newTdefPages,
         bool addLvalMaps,
         byte lvalOwnedSlot,
         byte lvalFreeSlot,
@@ -5778,9 +5845,12 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
         }
-        if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
+        for (int i = 0; i < newTdefPages.Count; i++)
         {
-            return work.NotWritten();
+            if (!work.Apply(new PageEdit(newTdefPages[i].Page, new WholePage(newTdefPages[i].Bytes), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
         }
         if (hasBigInt || hasDateTime2)
         {
@@ -14424,6 +14494,58 @@ public sealed partial class SchemaWriter
         byte[] reenc = new byte[_d.PageSize];
         int end = TableDefEncoder.Encode(reenc, spec, _d);
         return stored.Length == _d.PageSize && stored[..end].SequenceEqual(reenc.AsSpan(0, end));
+    }
+
+    private static TableDefSpec BuildMultiPageTableDefSpec(TableDefinition t) => new(
+        TableType: t.TableType,
+        RowCount: t.RowCount,
+        AutoNumber: t.AutoNumber,
+        MaxColumns: (ushort)t.MaxColumns,
+        VariableColumns: (ushort)t.VariableColumns,
+        OwnedMap: t.OwnedMap,
+        FreeMap: t.FreeMap,
+        Columns: [.. t.Columns.Select(c => new ColumnSpec(c.Name, c.TypeCode, (ushort)c.PhysicalNumber, (ushort)c.VariableIndex, (ushort)c.ColumnId, c.TypeInfo, c.Flags, c.ExtendedFlags, (ushort)c.FixedOffset, (ushort)c.Length))],
+        PhysicalIndexes: [.. t.PhysicalIndexes.Select(p => new PhysicalIndexSpec(p.Columns, p.OwnedMap, p.RootPage, p.Flags, p.EntryCount, p.UniqueEntryCount, p.ExtendedFlags))],
+        LogicalIndexes: [.. t.LogicalIndexes.Select(l => new LogicalIndexSpec(l.Name, (uint)l.Number, (uint)l.PhysicalNumber, l.IndexType, l.RelatedTableType, l.RelatedIndex, l.RelatedTable, l.UpdateAction, l.DeleteAction))],
+        LvalColumnMaps: [.. t.LongValueMaps],
+        AutoNumberIncrement: t.AutoNumberIncrement,
+        ComplexAutoNumber: t.ComplexAutoNumber);
+
+    private bool LiveMultiPageTableDefMatchesStored(byte[][] storedPages, uint[] segmentNumbers, TableDefSpec spec)
+    {
+        if (storedPages.Length != segmentNumbers.Length || storedPages.Length < 2)
+        {
+            return false;
+        }
+        int totalLen = TableDefEncoder.EncodedLength(spec, _d);
+        if (TableDefEncoder.RequiredPageCount(totalLen, _d) != storedPages.Length)
+        {
+            return false;
+        }
+        byte[][] reenc = [.. Enumerable.Range(0, storedPages.Length).Select(_ => new byte[_d.PageSize])];
+        int written = TableDefEncoder.EncodePages(reenc, segmentNumbers, spec, _d);
+        int chunkCap = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        if (storedPages[0].Length != _d.PageSize || !storedPages[0].AsSpan().SequenceEqual(reenc[0]))
+        {
+            return false;
+        }
+        int offset = _d.PageSize;
+        for (int i = 1; i < storedPages.Length; i++)
+        {
+            if (storedPages[i].Length != _d.PageSize)
+            {
+                return false;
+            }
+            bool isLast = i == storedPages.Length - 1;
+            int sliceLen = Math.Min(chunkCap, Math.Max(0, written - offset));
+            offset += sliceLen;
+            int compareEnd = isLast ? _d.TableDef.ContinuationDataOffset + sliceLen : _d.PageSize;
+            if (!storedPages[i].AsSpan(0, compareEnd).SequenceEqual(reenc[i].AsSpan(0, compareEnd)))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static uint LowestUnusedLogicalIndexId(IReadOnlyList<LogicalIndexSpec> logicals, uint? alsoUsed = null)
