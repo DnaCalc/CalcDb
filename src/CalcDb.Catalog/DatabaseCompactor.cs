@@ -494,7 +494,7 @@ public static class DatabaseCompactor
         foreach (SourceUserTable ut in userTables)
         {
             CompactResult? tableFail = BuildUserTable(
-                ut, pages, targetSort, sortTypeInfo, d, dstIsAccdb,
+                ut, pages, targetSort, sortTypeInfo, d, srcIsAccdb, dstIsAccdb,
                 out BuiltUserTable? built);
             if (tableFail is not null)
             {
@@ -989,17 +989,48 @@ public static class DatabaseCompactor
         TextSortOrder targetSort,
         uint sortTypeInfo,
         FormatDescriptor d,
+        bool srcIsAccdb,
         bool dstIsAccdb,
         out BuiltUserTable? built)
     {
         built = null;
         TableDefinition srcDef = source.Definition;
-        if (srcDef.Columns.Count != srcDef.MaxColumns)
+        bool hasDroppedColumns = srcDef.Columns.Count != srcDef.MaxColumns;
+        if (hasDroppedColumns)
         {
-            return CompactResult.Fail(
-                CompactFailureKind.NotModelled,
-                $"table '{source.Object.Name}' has dropped/altered columns (Columns={srcDef.Columns.Count}, MaxColumns={srcDef.MaxColumns}; compact column renumbering is not recorded)",
-                "NotModelled.CompactDroppedColumns");
+            // evidence/r-q83-ready-gate/compact-dropped-and-altered-columns-accdb (2c3936be79.a1 before-compact & after-compact):
+            // ACCDB -> ACCDB compaction of ordinary tables with dropped/altered columns (including Memo LVALs and
+            // secondary indexes) renumbers live columns to PhysicalNumber=0..N-1, compacts VariableIndex and FixedOffset,
+            // sets MaxColumns=N and VariableColumns=liveVarCount, and remaps PhysicalIndex and LongValueMaps.
+            // Keep Jet 4 MDB, complex/calculated columns, FK/relationship tables, MR2 LvProp tables, empty column lists,
+            // and non-contiguous ColumnIds gated as unrecorded.
+            if (!srcIsAccdb || !dstIsAccdb)
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    $"table '{source.Object.Name}' has dropped/altered columns (Columns={srcDef.Columns.Count}, MaxColumns={srcDef.MaxColumns}) on Jet 4 MDB (only ACCDB -> ACCDB is recorded in evidence/r-q83-ready-gate/compact-dropped-and-altered-columns-accdb)",
+                    "NotModelled.CompactDroppedColumns");
+            }
+            if (srcDef.Columns.Count == 0
+                || HasComplexOrCalculatedColumn(source)
+                || srcDef.LogicalIndexes.Any(static l => l.RelatedTable != 0)
+                || source.Object.LvPropPayload is { Length: > 0 })
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    $"table '{source.Object.Name}' has dropped/altered columns (Columns={srcDef.Columns.Count}, MaxColumns={srcDef.MaxColumns}) combined with complex/calculated columns, relationships, or MR2 LvProp properties (not recorded)",
+                    "NotModelled.CompactDroppedColumns");
+            }
+            for (int i = 0; i < srcDef.Columns.Count; i++)
+            {
+                if (srcDef.Columns[i].ColumnId != i)
+                {
+                    return CompactResult.Fail(
+                        CompactFailureKind.NotModelled,
+                        $"table '{source.Object.Name}' has dropped/altered columns with non-contiguous ColumnId {srcDef.Columns[i].ColumnId} at ordinal {i} (not recorded)",
+                        "NotModelled.CompactDroppedColumns");
+                }
+            }
         }
         ColumnDescriptor? srcAutoCol = srcDef.Columns.FirstOrDefault(c => c.IsAutoNumber && c.TypeCode == NativeTypes.Long);
         if (srcAutoCol is not null && srcDef.AutoNumberIncrement != 1)
@@ -1029,18 +1060,22 @@ public static class DatabaseCompactor
         // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator c152f0be3f.a1,
         // evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb d1d4396056.a1,
         // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1).
-        bool renumberColumns = false;
-        for (int i = 0; i < srcDef.Columns.Count; i++)
+        bool renumberColumns = hasDroppedColumns;
+        if (!renumberColumns)
         {
-            if (srcDef.Columns[i].PhysicalNumber != i)
+            for (int i = 0; i < srcDef.Columns.Count; i++)
             {
-                renumberColumns = true;
-                break;
+                if (srcDef.Columns[i].PhysicalNumber != i)
+                {
+                    renumberColumns = true;
+                    break;
+                }
             }
         }
 
         ColumnSpec[] colSpecs = new ColumnSpec[srcDef.Columns.Count];
         Dictionary<int, ushort>? oldPhysToNewPhys = renumberColumns ? new Dictionary<int, ushort>(srcDef.Columns.Count) : null;
+        ushort targetVariableColumns = (ushort)srcDef.VariableColumns;
         if (renumberColumns)
         {
             ushort varCount = 0;
@@ -1084,7 +1119,17 @@ public static class DatabaseCompactor
                     newFixedOff,
                     (ushort)c.Length);
             }
-            if (varCount != srcDef.VariableColumns)
+            if (hasDroppedColumns)
+            {
+                if (varCount > srcDef.VariableColumns)
+                {
+                    return CompactResult.Fail(
+                        CompactFailureKind.Malformed,
+                        $"table '{source.Object.Name}' live variable column count {varCount} exceeds TableDef VariableColumns={srcDef.VariableColumns}");
+                }
+                targetVariableColumns = varCount;
+            }
+            else if (varCount != srcDef.VariableColumns)
             {
                 return CompactResult.Fail(
                     CompactFailureKind.Malformed,
@@ -1123,9 +1168,14 @@ public static class DatabaseCompactor
                 {
                     if (!oldPhysToNewPhys!.TryGetValue(srcPhys, out ushort mappedPhys))
                     {
-                        return CompactResult.Fail(
-                            CompactFailureKind.Malformed,
-                            $"table '{source.Object.Name}' LVAL map references unknown PhysicalNumber {srcPhys}");
+                        return hasDroppedColumns
+                            ? CompactResult.Fail(
+                                CompactFailureKind.NotModelled,
+                                $"table '{source.Object.Name}' LVAL map references dropped PhysicalNumber {srcPhys} (not recorded)",
+                                "NotModelled.CompactDroppedColumns")
+                            : CompactResult.Fail(
+                                CompactFailureKind.Malformed,
+                                $"table '{source.Object.Name}' LVAL map references unknown PhysicalNumber {srcPhys}");
                     }
                     lvalPhysCols[i] = mappedPhys;
                 }
@@ -1249,8 +1299,8 @@ public static class DatabaseCompactor
             TableType: srcDef.TableType,
             RowCount: (uint)source.Rows.Count,
             AutoNumber: 0,
-            MaxColumns: (ushort)srcDef.MaxColumns,
-            VariableColumns: (ushort)srcDef.VariableColumns,
+            MaxColumns: hasDroppedColumns ? (ushort)colSpecs.Length : (ushort)srcDef.MaxColumns,
+            VariableColumns: targetVariableColumns,
             OwnedMap: new RowLocator(mapPage, 0),
             FreeMap: new RowLocator(mapPage, 1),
             Columns: colSpecs,

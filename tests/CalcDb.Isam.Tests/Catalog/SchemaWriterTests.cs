@@ -574,7 +574,10 @@ public sealed partial class SchemaWriterTests
         Assert.NotNull(w.Check(new("T", [Long("id"), Long("a"), Text("b"), new("m", NewFieldType.Memo)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_2", ["a", "b"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Text("s"), Long("id")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("UX_T", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [Long("id"), Text("s")], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true), new("PK_T", ["s"], PrimaryKey: false, Unique: true)]))?.NotWritten);
-        Assert.NotNull(w.Check(new("T", [new("d", NewFieldType.Double, Required: true)], SchemaRoute.Sql))?.NotWritten);
+        // evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb (1eef0c664e.a1 TNotNullNums):
+        // ACCDB SQL DOUBLE NOT NULL is admitted; unrecorded BINARY NOT NULL stays refused by name.
+        Assert.Null(w.Check(new("T", [new("d", NewFieldType.Double, Required: true)], SchemaRoute.Sql)));
+        Assert.NotNull(w.Check(new("T", [new("b", NewFieldType.Binary, Size: 4, Required: true)], SchemaRoute.Sql))?.NotWritten);
         Assert.NotNull(w.Check(new("T", [new("a", NewFieldType.Long, Required: true)], SchemaRoute.Dao))?.NotWritten);
         // BUG-HRV-003 (r-q73-q1b.a1 Orders2): single-col SQL LONG NOT NULL PK is admitted; 2-col SQL PK with NOT NULL stays refused.
         Assert.Null(w.Check(new("T", [new("id", NewFieldType.Long, Required: true)], SchemaRoute.Sql, [new("PK_T", ["id"], PrimaryKey: true)])));

@@ -1005,10 +1005,18 @@ public sealed partial class SchemaWriter
                 }
                 else
                 {
+                    // evidence/r-q34-ddl-sweep/nn-*, r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb,
+                    // evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb (1eef0c664e.a1 after-tnotnullnums pages 51, 54):
+                    // ACCDB SQL CREATE TABLE NOT NULL is recorded across Byte, Short, Long, Single, Double, Currency, DateTime, YesNo, Text, and Memo.
+                    bool isRecordedSqlAccdbNotNullNum = request.Route == SchemaRoute.Sql
+                        && !isJet4Mdb
+                        && f.Type is NewFieldType.Byte or NewFieldType.Short or NewFieldType.Single
+                            or NewFieldType.Double or NewFieldType.Currency;
                     if (f.Type is not (NewFieldType.Long or NewFieldType.Text or NewFieldType.Memo)
-                        && !(request.Route == SchemaRoute.Sql && f.Type is NewFieldType.DateTime or NewFieldType.YesNo))
+                        && !(request.Route == SchemaRoute.Sql && f.Type is NewFieldType.DateTime or NewFieldType.YesNo)
+                        && !isRecordedSqlAccdbNotNullNum)
                     {
-                        return new SchemaRefusal(null, $"NOT NULL on {f.Type} field {f.Name} on {request.Route} route is not recorded (evidence/r-q34-ddl-sweep/nn-*, r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb)");
+                        return new SchemaRefusal(null, $"NOT NULL on {f.Type} field {f.Name} on {request.Route} route is not recorded (evidence/r-q34-ddl-sweep/nn-*, r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb, r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb)");
                     }
                     requiredFields.Add(f);
                 }
@@ -1273,16 +1281,25 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, "CREATE TABLE with indexes other than one SQL/ADO PRIMARY KEY (optionally followed by one named UNIQUE constraint) is not recorded (r-q11 create-primary-key, r-q34-ddl-sweep)");
             }
             NewIndex pk = request.AllIndexes[0];
+            bool isRecorded3ColSqlPk = !isJet4Mdb
+                && request.Route == SchemaRoute.Sql
+                && pk.PrimaryKey
+                && !pk.Unique
+                && !pk.DisallowNull
+                && !pk.IgnoreNull
+                && !pk.IsGeneratedName
+                && pk.Fields.Count == 3
+                && (pk.Descending is null || pk.Descending.All(d => !d));
             if (!pk.PrimaryKey || (pk.Unique && request.Route != SchemaRoute.Dao) || pk.DisallowNull || pk.IgnoreNull
-                || pk.Fields.Count is < 1 or > 2 || (pk.Descending is not null && pk.Descending.Any(d => d)))
+                || (pk.Fields.Count is < 1 or > 2 && !isRecorded3ColSqlPk) || (pk.Descending is not null && pk.Descending.Any(d => d)))
             {
-                return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns (r-q11, r-q34, r-q61 NP3)");
+                return new SchemaRefusal(null, "CREATE TABLE with first index other than one SQL/ADO PRIMARY KEY constraint on 1-2 ascending Long, Counter, or (Text, Long) columns or a named 3-column ACCDB SQL PRIMARY KEY on (Long, Short, Text) columns (r-q11, r-q34, r-q61 NP3, r-q82 1eef0c664e.a1)");
             }
             if (pk.Fields.Count > 1 && (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || (requiredFields.Count > 0 && request.Route != SchemaRoute.Ado)))
             {
-                return new SchemaRefusal(null, "CREATE TABLE combining a 2-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao records a standalone 2-column PRIMARY KEY)");
+                return new SchemaRefusal(null, "CREATE TABLE combining a multi-column PRIMARY KEY with UNIQUE, FOREIGN KEY, NOT NULL (non-ADO), or Memo/Ole columns is not recorded (evidence/r-q34-ddl-sweep/fk-table-2col-accdb-dao and evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb record standalone composite PRIMARY KEYs)");
             }
-            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count == 2 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql), route: request.Route) is { } pkRefused)
+            if (IndexRefusal(pk, fieldTypes, allowText: pk.Fields.Count is 2 or 3 || (pk.Fields.Count == 1 && request.Route == SchemaRoute.Sql), route: request.Route) is { } pkRefused)
             {
                 return pkRefused;
             }
@@ -1297,6 +1314,25 @@ public sealed partial class SchemaWriter
                 if (request.Fields[pkIdx].Expression is not null)
                 {
                     return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on calculated column '{request.Fields[pkIdx].Name}' is not recorded");
+                }
+                if (pk.Fields.Count == 3 && request.Fields[pkIdx].Type == NewFieldType.Counter)
+                {
+                    return new SchemaRefusal(null, $"3-column PRIMARY KEY index {pk.Name} containing Counter column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb records Long/Short/Text columns)");
+                }
+                if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid)
+                {
+                    if (isJet4Mdb)
+                    {
+                        return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' in a Jet 4 MDB is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb record ACCDB only)");
+                    }
+                    if (request.Fields[pkIdx].Type == NewFieldType.Guid && pk.IsGeneratedName)
+                    {
+                        return new SchemaRefusal(null, $"unnamed PRIMARY KEY on GUID column '{request.Fields[pkIdx].Name}' is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb 032a4b69bb.a1 call 11 records named GUID PRIMARY KEY)");
+                    }
+                    if (request.AllIndexes.Count > 1 || firstLvalIdx >= 0 || request.ForeignKey is not null || requiredFields.Count > 0)
+                    {
+                        return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' combined with UNIQUE, FOREIGN KEY, NOT NULL, or Memo/Ole columns is not recorded");
+                    }
                 }
                 if (request.Fields[pkIdx].Required
                     && request.Route != SchemaRoute.Ado
@@ -1662,14 +1698,20 @@ public sealed partial class SchemaWriter
     {
         NewFieldType.YesNo => NativeTypes.Integer,
         NewFieldType.Decimal => NativeTypes.Double,
+        // evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb (0ed0144840.a1 after-writes page 42):
+        // attached DAO Fields.Append of a calculated Memo (ResultType=12) writes TypeCode=0x0A (Text), Length=0,
+        // Flags=0x02, ExtendedFlags=0xC0, plus trailing LVAL column maps.
+        NewFieldType.Memo => NativeTypes.Text,
         _ => NativeTypeOf(type),
     };
 
-    private static SchemaRefusal? ValidateAddedCalculatedField(
+    private SchemaRefusal? ValidateAddedCalculatedField(
+        CatalogEntry entry,
         TableDefinition table,
         NewField f,
         string expr,
-        IMutationRuleBinder binder)
+        IMutationRuleBinder binder,
+        PrivateOverlay? overlay)
     {
         byte resultType = NativeTypeOf(f.Type);
         byte storageType = CalculatedStorageTypeCode(f.Type);
@@ -1719,6 +1761,13 @@ public sealed partial class SchemaWriter
             out string? detail);
         if (status == CalculatedBindStatus.Admitted)
         {
+            if (bound is not null
+                && HasAddedCalculatedCycle(entry, table, probeTable, newCol.Ordinal, bound.ReferencedColumnOrdinals, binder, overlay))
+            {
+                return new SchemaRefusal(
+                    null,
+                    $"NotModelled.CircularCalculatedColumn: appending calculated column '{f.Name}' creates a circular dependency with an existing calculated column");
+            }
             return null;
         }
         if (status == CalculatedBindStatus.Disallowed)
@@ -1743,6 +1792,99 @@ public sealed partial class SchemaWriter
             return new SchemaRefusal(3950, null, detail ?? "Syntax error in expression.");
         }
         return new SchemaRefusal(null, detail ?? $"calculated column '{f.Name}' expression '{expr}' is not recorded");
+    }
+
+    private bool HasAddedCalculatedCycle(
+        CatalogEntry entry,
+        TableDefinition table,
+        TableDefinition probeTable,
+        int newOrdinal,
+        IReadOnlyList<int> newRefs,
+        IMutationRuleBinder binder,
+        PrivateOverlay? overlay)
+    {
+        if (newRefs.Count == 0)
+        {
+            return false;
+        }
+        bool refsExistingCalc = false;
+        for (int i = 0; i < newRefs.Count; i++)
+        {
+            int ord = newRefs[i];
+            if ((uint)ord < (uint)table.Columns.Count
+                && (table.Columns[ord].CalculatedResultType is not null || ScalarCodecs.IsCalculated(table.Columns[ord], _d.Payload)))
+            {
+                refsExistingCalc = true;
+                break;
+            }
+        }
+        if (!refsExistingCalc)
+        {
+            return false;
+        }
+
+        byte[]? rawLvProp = TryReadTableLvPropRaw(entry, overlay);
+        if (rawLvProp is not { Length: > 0 } || PropertyBlob.Read(rawLvProp, out _) is not { } blob)
+        {
+            return false;
+        }
+
+        var edges = new Dictionary<int, int[]>();
+        for (int i = 0; i < table.Columns.Count; i++)
+        {
+            ColumnDescriptor col = table.Columns[i];
+            if (col.CalculatedResultType is null && !ScalarCodecs.IsCalculated(col, _d.Payload))
+            {
+                continue;
+            }
+            PropertyMap? map = blob.Map(PropertySectionKind.ColumnValues, col.Name);
+            StoredProperty? exprProp = map?.Properties.FirstOrDefault(static p => string.Equals(p.Name, "Expression", StringComparison.OrdinalIgnoreCase));
+            if (exprProp is null)
+            {
+                continue;
+            }
+            PropertyValue decoded = PropertyBlob.Decode(exprProp);
+            string? existingExpr = decoded.Failure is null ? decoded.Text?.TrimEnd('\0') : null;
+            if (string.IsNullOrWhiteSpace(existingExpr))
+            {
+                continue;
+            }
+            using ICalculatedExpression? existingBound = binder.BindCalculated(
+                probeTable,
+                probeTable.Columns[i],
+                existingExpr,
+                admissionOnly: false,
+                out CalculatedBindStatus existingStatus,
+                out _);
+            if (existingStatus == CalculatedBindStatus.Admitted && existingBound is not null && existingBound.ReferencedColumnOrdinals.Count > 0)
+            {
+                edges[i] = [.. existingBound.ReferencedColumnOrdinals];
+            }
+        }
+
+        var visited = new HashSet<int>();
+        var stack = new Stack<int>();
+        for (int i = 0; i < newRefs.Count; i++)
+        {
+            stack.Push(newRefs[i]);
+        }
+        while (stack.Count > 0)
+        {
+            int curr = stack.Pop();
+            if (curr == newOrdinal)
+            {
+                return true;
+            }
+            if (!visited.Add(curr) || !edges.TryGetValue(curr, out int[]? nexts))
+            {
+                continue;
+            }
+            for (int i = 0; i < nexts.Length; i++)
+            {
+                stack.Push(nexts[i]);
+            }
+        }
+        return false;
     }
 
     private static bool TryExtractQuotedRef(string detail, string prefix, out string? name)
@@ -1786,7 +1928,7 @@ public sealed partial class SchemaWriter
                 FixedOffset = cs.FixedOffset,
                 Length = cs.Length,
                 IsFixed = (cs.Flags & 0x01) != 0,
-                CalculatedResultType = request.Fields[i].Expression is not null ? cs.TypeCode : null,
+                CalculatedResultType = request.Fields[i].Expression is not null ? NativeTypeOf(request.Fields[i].Type) : null,
             };
         }
         var table = new TableDefinition
@@ -9481,7 +9623,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of calculated column '{f.Name}' requires a rule binder"), default, _pageCount);
             }
-            if (ValidateAddedCalculatedField(table, f, calcExpr, calcBinder) is { } calcRefusal)
+            if (ValidateAddedCalculatedField(entry, table, f, calcExpr, calcBinder, EffectiveOverlay(workspace)) is { } calcRefusal)
             {
                 return new SchemaOutcome(calcRefusal, default, _pageCount);
             }
@@ -9574,9 +9716,10 @@ public sealed partial class SchemaWriter
         bool isLval = f.Type is NewFieldType.Memo or NewFieldType.Ole;
         if (f.Expression is not null)
         {
-            // r-q59-ready-gate/calc-field-expression-accdb & r-cplx-rebuild/create-cx-calc (da6db6ad8b79):
+            // r-q59-ready-gate/calc-field-expression-accdb, r-cplx-rebuild/create-cx-calc (da6db6ad8b79), and
+            // r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb (0ed0144840.a1 page 42):
             // calculated columns always use Flags=0x02 (variable), ExtendedFlags=0xC0, TypeInfo=0,
-            // Length=509 (Text), 0 (Memo), or 39 (fixed/Decimal), with TypeCode 0x03 for YesNo and 0x07 for Decimal.
+            // Length=509 (Text), 0 (Memo), or 39 (fixed/Decimal), with TypeCode 0x03 for YesNo, 0x07 for Decimal, and 0x0A for Memo.
             byte calcTypeCode = CalculatedStorageTypeCode(f.Type);
             ushort calcLength = f.Type switch
             {
@@ -14854,10 +14997,23 @@ public sealed partial class SchemaWriter
                     return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on populated child table '{childTableName}' ({route} route / native type 0x{matchedChildCols[0].TypeCode:X2}) is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb records empty child tables)");
                 }
                 // evidence/r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-accdb, r-q54-excl-ddl-ix-cmd/second-fk-negid-and-lvalchild-mdb (after-fk4-alter-lval-dao),
-                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 121-137):
-                // child table must hold exactly one single-column PRIMARY KEY plus any FK indexes (PK-overlapping 1-to-1 FK creates a separate 0x80 physical FK index).
+                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 calls 121-137),
+                // evidence/r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb (e0bf968b4d.a1 after-add-fk-main page 46, after-add-fk-main2 page 52):
+                // child table must hold exactly one single-column PRIMARY KEY plus any FK indexes, and on ACCDB SQL
+                // ALTER TABLE single-column plain Long FK may also hold non-FK secondary indexes (sharing an existing
+                // 0x80 ascending physical index on the FK column, or allocating a new 0x80 physical index when none matches).
+                bool allowSqlSecondaryIndexes = isAlterTable
+                    && route == SchemaRoute.Sql
+                    && !isJet4Mdb
+                    && !isSelfRef
+                    && !fk.Unique
+                    && !fk.OnUpdateCascade
+                    && !fk.OnDeleteCascade
+                    && fk.Fields.Count == 1
+                    && matchedChildCols[0].TypeCode == NativeTypes.Long;
                 int pkCount = 0;
                 ColumnDescriptor? pkCol = null;
+                bool hasSqlSecondaryIndex = false;
                 foreach (LogicalIndex li in childTable.LogicalIndexes)
                 {
                     if (li.IndexType == _d.IndexDescriptor.PrimaryKeyType
@@ -14866,6 +15022,36 @@ public sealed partial class SchemaWriter
                     {
                         pkCount++;
                         pkCol = childTable.Columns.FirstOrDefault(col => col.PhysicalNumber == pkPhys.Columns[0].PhysicalNumber);
+                    }
+                    else if (li.IndexType == 0 && allowSqlSecondaryIndexes)
+                    {
+                        if (childTable.PhysicalOf(li) is not { } secPhys)
+                        {
+                            return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}': secondary index '{li.Name}' has no physical index");
+                        }
+                        if (secPhys.Columns.Count != 1)
+                        {
+                            return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' with multi-column secondary index '{li.Name}' is not recorded (evidence/r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb records single-column secondary indexes)");
+                        }
+                        ColumnDescriptor? secCol = childTable.Columns.FirstOrDefault(c => c.PhysicalNumber == secPhys.Columns[0].PhysicalNumber);
+                        if (secPhys.ExtendedFlags != 0 || secCol?.TypeCode == NativeTypes.Complex)
+                        {
+                            return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' with internal complex secondary index '{li.Name}' (extFlags 0x{secPhys.ExtendedFlags:X2}) is not recorded (evidence/r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb records ordinary scalar secondary indexes only)");
+                        }
+                        hasSqlSecondaryIndex = true;
+                        bool sameColumns = secCol is not null && string.Equals(secCol.Name, canonicalChildCols[0], StringComparison.Ordinal);
+                        if (sameColumns)
+                        {
+                            if (secPhys.Flags != PlainIndexFlags || !secPhys.Columns[0].Ascending)
+                            {
+                                return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' sharing non-plain secondary index '{li.Name}' (flags 0x{secPhys.Flags:X2}) on FK column is not recorded (evidence/r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb records sharing a 0x80 ascending secondary index only)");
+                            }
+                            if (sharedChildPhysicalNumber is not null && sharedChildPhysicalNumber != (uint)secPhys.Number)
+                            {
+                                return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' with multiple distinct 0x80 physical secondary indexes ({sharedChildPhysicalNumber}, {secPhys.Number}) on '{canonicalChildCols[0]}' is not recorded");
+                            }
+                            sharedChildPhysicalNumber ??= (uint)secPhys.Number;
+                        }
                     }
                     else if (li.IndexType != _d.IndexDescriptor.ForeignKeyType)
                     {
@@ -14876,7 +15062,7 @@ public sealed partial class SchemaWriter
                 {
                     return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on child table '{childTableName}' without a single-column PRIMARY KEY is not recorded");
                 }
-                if ((isSelfRef || isR81AlterShape) && pkCol is not null && canonicalChildCols.Any(c => FieldNameLookupClashOf(c, pkCol.Name, _sortOrder, out _) == FieldNameClash.Duplicate))
+                if ((isSelfRef || isR81AlterShape || hasSqlSecondaryIndex) && pkCol is not null && canonicalChildCols.Any(c => FieldNameLookupClashOf(c, pkCol.Name, _sortOrder, out _) == FieldNameClash.Duplicate))
                 {
                     return new SchemaRefusal(null, $"{(isSelfRef ? "self-referencing " : "")}1-to-1 FOREIGN KEY '{fk.Name}' overlapping PRIMARY KEY on '{childTableName}' is not recorded");
                 }
@@ -14987,6 +15173,11 @@ public sealed partial class SchemaWriter
                 decodedChildSpec = decoded;
             }
 
+            if (childTable.RowCount > 0
+                && VerifyChildRowsExistInParent(childTable, canonicalChildCols, resolvedParentEntry.Name, resolvedParentTable, parentTargetLogical, fk.Name, route) is { } orphanRefusal)
+            {
+                return orphanRefusal;
+            }
             if (sharedChildPhysicalNumber is null)
             {
                 if (childTable.FreeMap.Page != childTable.OwnedMap.Page || PinCopy(childTable.OwnedMap.Page) is not { } mapPage)
@@ -15010,11 +15201,6 @@ public sealed partial class SchemaWriter
                 childMapSlot = drySlot;
 
                 var fkIndexShape = new NewIndex(fk.Name, canonicalChildCols, PrimaryKey: false, Unique: fk.Unique);
-                if (childTable.RowCount > 0
-                    && VerifyChildRowsExistInParent(childTable, canonicalChildCols, resolvedParentEntry.Name, resolvedParentTable, parentTargetLogical, fk.Name, route) is { } orphanRefusal)
-                {
-                    return orphanRefusal;
-                }
                 if (!BuildIndexLeaf(childTable, fkIndexShape, out populatedLeafBytes, out entryCount, out uniqueEntryCount, out _, out _, out _, out string? buildFailure))
                 {
                     return new SchemaRefusal(null, buildFailure);
@@ -15281,7 +15467,7 @@ public sealed partial class SchemaWriter
     /// (<see cref="DefaultAdminSecurity.NewRelationshipAces"/>), and <c>MSysRelationships</c> row(s) BEFORE allocating
     /// any child FK index leaf page. For <see cref="NewForeignKey.DontEnforce"/>, returns immediately leaving TDEFs and
     /// <c>DateUpdate</c> untouched. For enforced relationships, attaches the child FK logical/physical index (sharing an
-    /// existing <c>0x81</c> physical index when <see cref="PreparedForeignKey.SharedChildPhysicalNumber"/> is set) and
+    /// existing <c>0x81</c> or <c>0x80</c> physical index when <see cref="PreparedForeignKey.SharedChildPhysicalNumber"/> is set) and
     /// the parent <c>.r*</c> hidden logical index (combining both on one TDEF rewrite for self-referencing relations),
     /// and updates <c>MSysObjects.DateUpdate</c>.
     /// </summary>
@@ -17898,9 +18084,20 @@ public sealed partial class SchemaWriter
             && matchedFields[0].TypeCode == NativeTypes.Text
             && matchedFields[1].TypeCode == NativeTypes.Long
             && matchedFields[2].TypeCode == NativeTypes.Double;
-        if (index.Fields.Count == 3 && !allowed3ColLong && !allowed3ColTextLongDouble)
+        // evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb (1eef0c664e.a1 after-t3pk page 48):
+        // named 3-column ascending SQL PRIMARY KEY on (Long, Short, Text) columns.
+        bool allowed3ColSqlPk = index.Fields.Count == 3
+            && index.PrimaryKey
+            && !index.Unique
+            && !index.DisallowNull
+            && !index.IgnoreNull
+            && allAsc
+            && route == SchemaRoute.Sql
+            && !allowExtendedCreateIndexTypes
+            && matchedFields.All(f => f.TypeCode is NativeTypes.Long or NativeTypes.Integer or NativeTypes.Text);
+        if (index.Fields.Count == 3 && !allowed3ColLong && !allowed3ColTextLongDouble && !allowed3ColSqlPk)
         {
-            return new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61 record supported 3-column SQL indexes)");
+            return new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61/r-q82 record supported 3-column SQL indexes)");
         }
         for (int i = 0; i < matchedFields.Length; i++)
         {
@@ -17922,10 +18119,22 @@ public sealed partial class SchemaWriter
                 && !allowExtendedCreateIndexTypes
                 && route == SchemaRoute.Sql
                 && index.PrimaryKey
-                && index.Fields.Count == 1
-                && !(index.Descending is { Count: > 0 } && index.Descending[0]))
+                && (index.Fields.Count == 1 || allowed3ColSqlPk)
+                && allAsc)
             {
-                // evidence/r-def-cat-txn/cat-rel-type-pairs (faee8cb732.a1 #7: CREATE TABLE P_Int (ID SMALLINT CONSTRAINT PK_PI PRIMARY KEY)).
+                // evidence/r-def-cat-txn/cat-rel-type-pairs (faee8cb732.a1 #7),
+                // evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb (1eef0c664e.a1 TShortPk, TSmallIntPk, T3Pk),
+                // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 ShortParent).
+                continue;
+            }
+            if (tc == NativeTypes.Guid
+                && !allowExtendedCreateIndexTypes
+                && route == SchemaRoute.Sql
+                && index.PrimaryKey
+                && index.Fields.Count == 1
+                && allAsc)
+            {
+                // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 11: GuidParent).
                 continue;
             }
             if (allowExtendedCreateIndexTypes && tc is NativeTypes.Double or NativeTypes.DateTime or NativeTypes.Guid or NativeTypes.Memo

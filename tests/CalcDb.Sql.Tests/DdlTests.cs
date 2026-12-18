@@ -680,10 +680,11 @@ public sealed class DdlTests
         });
 
         // r-q34-ddl-sweep/nn-*, r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb,
-        // r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb:
-        // NOT NULL is admitted on LONG (including SQL single-column LONG PK), TEXT, MEMO, DATETIME, and YESNO/BIT,
-        // including multi-slot SingleRow LvProp compaction, PK+LvProp spill, and shared-LVAL reuse.
-        AssertNotModelled(db, "CREATE TABLE NnDbl (a DOUBLE NOT NULL)", "NotModelled.DdlColumnNotNull");
+        // r-q73-lab-ready-gate/create-table-notnull-pk-lvprop-spill-accdb-mdb,
+        // r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb (1eef0c664e.a1 TNotNullNums):
+        // NOT NULL is admitted on ACCDB SQL BYTE, SHORT, LONG, SINGLE, DOUBLE, CURRENCY, DATETIME, YESNO/BIT, TEXT, and MEMO;
+        // unrecorded BINARY NOT NULL remains refused by name.
+        AssertNotModelled(db, "CREATE TABLE NnBin (a BINARY(4) NOT NULL)", "NotModelled.DdlColumnNotNull");
         using (var dbNnPk = new WritableSqlFixture(EmptyAccdbSha))
         {
             ActionOutcome nnPk = ActionExecutor.Execute("CREATE TABLE NnPk (a LONG NOT NULL CONSTRAINT PK_NnPk PRIMARY KEY)", dbNnPk);
@@ -740,7 +741,9 @@ public sealed class DdlTests
             ActionOutcome pkText = ActionExecutor.Execute("CREATE TABLE PkText (s TEXT(10) CONSTRAINT PK_Txt PRIMARY KEY)", dbPkText);
             Assert.True(pkText.Succeeded, pkText.Failure?.ToString());
         }
-        AssertNotModelled(db, "CREATE TABLE PkMulti (a LONG, b LONG, c LONG, CONSTRAINT PK_M PRIMARY KEY (a, b, c))", "NotModelled.DdlPrimaryKeyShape");
+        // r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb (1eef0c664e.a1 T3Pk) admits 3-column ACCDB SQL PK;
+        // 4-column composite PRIMARY KEY remains refused by name.
+        AssertNotModelled(db, "CREATE TABLE PkMulti (a LONG, b LONG, c LONG, d LONG, CONSTRAINT PK_M PRIMARY KEY (a, b, c, d))", "NotModelled.DdlPrimaryKeyShape");
         Assert.True(ActionExecutor.Execute("CREATE TABLE Pk2 (a LONG, b LONG, CONSTRAINT PK_2 PRIMARY KEY (a, b))", db).Succeeded);
         // evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb: column-level, table-level composite, and ALTER TABLE unnamed PK.
         Assert.True(ActionExecutor.Execute("CREATE TABLE PkU (a LONG PRIMARY KEY)", db).Succeeded);
