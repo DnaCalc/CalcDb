@@ -140,8 +140,11 @@ public sealed class SourceSlot
 
     public ColumnDescriptor? Column(string name) => _columns.GetValueOrDefault(name);
 
-    internal int SubqueryColumn(string name)
+    internal int SubqueryColumn(string name) => SubqueryColumn(name, out _);
+
+    internal int SubqueryColumn(string name, out bool ambiguous)
     {
+        ambiguous = false;
         if (Subquery is null)
         {
             return -1;
@@ -151,6 +154,26 @@ public sealed class SourceSlot
             if (string.Equals(Subquery.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase))
             {
                 return i;
+            }
+        }
+        // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 181, 182):
+        // When a derived table selects duplicate-named base columns from distinct tables (e.g. SELECT T1.Id, T2.Id ...),
+        // Collisions() disambiguates their output names to "T1.Id" and "T2.Id". Referencing the shared leaf name ("Id"
+        // or "sub.Id") from the outer query fails 3079 (ambiguous field reference), not 3061 (unbound parameter).
+        if (!name.Contains('.'))
+        {
+            int suffixMatches = 0;
+            for (int i = 0; i < Subquery.Columns.Count; i++)
+            {
+                string colName = Subquery.Columns[i].Name;
+                int dot = colName.LastIndexOf('.');
+                if (dot > 0
+                    && string.Equals(colName[(dot + 1)..], name, StringComparison.OrdinalIgnoreCase)
+                    && ++suffixMatches >= 2)
+                {
+                    ambiguous = true;
+                    return -1;
+                }
             }
         }
         return -1;
@@ -2346,12 +2369,13 @@ public sealed class BoundSelect : IDisposable
             {
                 return null;
             }
-            if (TryDerivedColumn(name, out int sourceIndex, out int colIndex, out ResultColumn? col, out bool derivedAmbiguous))
+            bool hasDerived = TryDerivedColumn(name, out int sourceIndex, out int colIndex, out ResultColumn? col, out bool derivedAmbiguous);
+            if (derivedAmbiguous)
             {
-                if (derivedAmbiguous)
-                {
-                    return null;
-                }
+                return null;
+            }
+            if (hasDerived)
+            {
                 sources[sourceIndex].ReferencedColumns![colIndex] = true;
                 bool isBool = col!.FieldType == 1 || col.Program.Type == StaticType.Boolean;
                 return new SlotBinding(EncodeDerivedSlot(sourceIndex, colIndex), isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, col.FieldType == 26, IsGuid: col.FieldType == 15);
@@ -2435,7 +2459,12 @@ public sealed class BoundSelect : IDisposable
                     {
                         continue;
                     }
-                    int idx = s.SubqueryColumn(field);
+                    int idx = s.SubqueryColumn(field, out bool slotAmbiguous);
+                    if (slotAmbiguous)
+                    {
+                        ambiguous = true;
+                        return false;
+                    }
                     if (idx >= 0)
                     {
                         sourceIndex = s.Index;
@@ -2453,7 +2482,12 @@ public sealed class BoundSelect : IDisposable
                 {
                     continue;
                 }
-                int idx = s.SubqueryColumn(name);
+                int idx = s.SubqueryColumn(name, out bool slotAmbiguous);
+                if (slotAmbiguous)
+                {
+                    ambiguous = true;
+                    continue;
+                }
                 if (idx >= 0)
                 {
                     if (found)
@@ -2546,6 +2580,14 @@ public sealed class BoundSelect : IDisposable
                     {
                         return new ColumnBinding(s.Index, column);
                     }
+                }
+                TryDerivedColumn(name, out _, out _, out _, out bool qualifiedDerivedAmbiguous);
+                if (qualifiedDerivedAmbiguous)
+                {
+                    // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 182):
+                    // qualified reference to an ambiguous column of a derived table (SELECT sub.Id FROM (SELECT T1.Id, T2.Id ...) AS sub) fails 3079.
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3079, $"The specified field '{name}' could refer to more than one table listed in the FROM clause of your SQL statement.") with { Subject = name };
+                    return null;
                 }
             }
             else

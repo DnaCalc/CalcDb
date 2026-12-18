@@ -1127,7 +1127,10 @@ public static class DatabaseCompactor
                     (ushort)i,
                     newVarIdx,
                     (ushort)c.ColumnId,
-                    c.TypeCode is NativeTypes.Text or NativeTypes.Memo ? sortTypeInfo : c.TypeInfo,
+                    // Update TypeInfo on Text columns and non-zero Memo columns; preserve TypeInfo=0 on DAO/VersionHistory Memo columns
+                    // (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1
+                    // after-cx-compact page 60 TCx.Notes and page 47 f_*_VersionHistory_*.Notes keep TypeInfo=0x0000).
+                    c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0) ? sortTypeInfo : c.TypeInfo,
                     c.Flags,
                     c.ExtendedFlags,
                     newFixedOff,
@@ -1161,7 +1164,10 @@ public static class DatabaseCompactor
                     (ushort)c.PhysicalNumber,
                     (ushort)c.VariableIndex,
                     (ushort)c.ColumnId,
-                    c.TypeCode is NativeTypes.Text or NativeTypes.Memo ? sortTypeInfo : c.TypeInfo,
+                    // Update TypeInfo on Text columns and non-zero Memo columns; preserve TypeInfo=0 on DAO/VersionHistory Memo columns
+                    // (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1
+                    // after-cx-compact page 60 TCx.Notes and page 47 f_*_VersionHistory_*.Notes keep TypeInfo=0x0000).
+                    c.TypeCode == NativeTypes.Text || (c.TypeCode == NativeTypes.Memo && c.TypeInfo != 0) ? sortTypeInfo : c.TypeInfo,
                     c.Flags,
                     c.ExtendedFlags,
                     (ushort)c.FixedOffset,

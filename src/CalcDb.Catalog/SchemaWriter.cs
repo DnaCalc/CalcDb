@@ -5616,7 +5616,19 @@ public sealed partial class SchemaWriter
                     return new SchemaOutcome(new SchemaRefusal(3001, null), rollbackStep, _pageCount, PublishedAny: true);
                 }
             }
-            if (isJet4Mdb || request.Route != SchemaRoute.Sql || (f.Type != NewFieldType.BigInt && table.RowCount > 0) || f.Required || f.DefaultValue is not null)
+            // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 call 174,
+            // after-sql-close page 0 offset 20 = 5, page 83 TNum9 TDEF col 10 C_BigInt, page 86 FCMin*Ver LvProp):
+            // ADO ALTER TABLE ADD COLUMN BIGINT on an empty ACCDB table without NOT NULL/DEFAULT writes the same
+            // version-5 upgrade, BigInt column descriptor, and FCMin*Ver LvProp as SQL DAO.
+            bool allowAdoEmptyBigInt = f.Type == NewFieldType.BigInt
+                && request.Route == SchemaRoute.Ado
+                && !isJet4Mdb
+                && !workspace.IsExclusiveSession(_cache)
+                && table.RowCount == 0
+                && !f.Required
+                && f.DefaultValue is null;
+            if (!allowAdoEmptyBigInt
+                && (isJet4Mdb || request.Route != SchemaRoute.Sql || (f.Type != NewFieldType.BigInt && table.RowCount > 0) || f.Required || f.DefaultValue is not null))
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN {f.Type} on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}) is not recorded (evidence/r-q44-ddl-alter-types/ext-*-alter-accdb-dao, r-q65-ready-gate/schemawriter-mdb-props-and-validation-accdb-mdb)"), default, _pageCount);
             }

@@ -77,9 +77,14 @@ public sealed class CatalogRelationshipContext(
             && !IsDontEnforce(r.Attributes)
             && r.Columns.Any(c => NamesEqual(c.Foreign, foreignColumnName)));
 
-    /// <summary>Composed case-insensitive identifier comparison matching <see cref="SchemaWriter"/> (R-CAT-1 CAT-B, FormC).</summary>
+    /// <summary>
+    /// Composed case-insensitive identifier comparison matching <see cref="SchemaWriter"/> (R-CAT-1 CAT-B, FormC),
+    /// using <see cref="SchemaWriter.SafeNormalizeFormC"/> so unpaired UTF-16 surrogates in sibling table names
+    /// (<c>evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb</c> <c>9d43a9f66d.a1</c> p2/p3)
+    /// do not throw <see cref="ArgumentException"/>.
+    /// </summary>
     public static bool NamesEqual(string a, string b) =>
-        string.Equals(a.Normalize(NormalizationForm.FormC), b.Normalize(NormalizationForm.FormC), StringComparison.OrdinalIgnoreCase);
+        string.Equals(SchemaWriter.SafeNormalizeFormC(a), SchemaWriter.SafeNormalizeFormC(b), StringComparison.OrdinalIgnoreCase);
 
     internal static bool IsDontEnforce(int attributes) => (attributes & DbRelationDontEnforce) != 0;
 
@@ -763,7 +768,7 @@ internal sealed class CatalogRelationshipProbe(
         // - evidence/r-def-cat-txn/cat-rel-self-reference-cascade (304e55f8dd.a1 #32, #40): self-referencing 1-col Long delete cascade (S -> S).
         // - evidence/r-def-cat-txn/cat-rel-cascade-cycle (58eafda6ec.a1 #49): mutual 2-table 1-col Long delete cascade cycle (A <-> B).
         // Any multi-level graph outside these two recorded shapes (e.g., 3-table chain A -> B -> C or non-cascade blocking child) stays refused by name.
-        static string NormName(string n) => n.Normalize(NormalizationForm.FormC).ToUpperInvariant();
+        static string NormName(string n) => SchemaWriter.SafeNormalizeFormC(n).ToUpperInvariant();
         string rootNorm = NormName(tableName);
         string childNorm = NormName(childName);
 

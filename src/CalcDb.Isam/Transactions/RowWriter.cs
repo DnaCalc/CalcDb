@@ -1426,9 +1426,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool catalogDelete = false,
         bool allowChainedCatalogOleReleaseAtClose = false,
         bool allowComplexParentDelete = false,
-        bool allowEmptySingleLvalReleaseAtClose = false)
+        bool allowEmptySingleLvalReleaseAtClose = false,
+        bool allowAppendOnlyParentDelete = false)
     {
-        bool allowComplexParent = allowComplexParentDelete && !semantics.HasAppendOnlyColumns;
+        bool allowComplexParent = allowComplexParentDelete && (!semantics.HasAppendOnlyColumns || allowAppendOnlyParentDelete);
         if (!catalogDelete && !allowComplexParent && HasComplexOrAppendOnlyBacking(semantics, _table))
         {
             return NotWritten($"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
