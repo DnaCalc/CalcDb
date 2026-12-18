@@ -904,7 +904,13 @@ public static unsafe class ActionExecutor
                     }
                 }
 
-                if (CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!) is { } reseedOpen)
+                bool allowNonUnitExplicit = isInsertValues
+                    && database.Workspace.Depth == 0
+                    && errorSource == ActionErrorSource.Database
+                    && plan.TargetTable.LogicalIndexes.Count == 0
+                    && editContext!.Writer is { } expAnWriter
+                    && expAnWriter.IsAccdb(null);
+                if (CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!, allowNonUnitExplicit) is { } reseedOpen)
                 {
                     return ActionOutcome.Fail(reseedOpen);
                 }
@@ -2401,15 +2407,19 @@ public static unsafe class ActionExecutor
 
     /// <summary>
     /// Guard against unrecorded explicit AutoNumber assignments before <see cref="EditFrame.AddNew"/>:
-    /// any explicit AutoNumber column under a non-1 increment is Open (qualified.md R-CAT-1 CAT-X / R-FMT-2,
-    /// <c>evidence/r-q23-counter-step/</c>) and must refuse before issuing a ticket. Under unit increment, explicit
-    /// AutoNumber values (including downward reseeds, accepted or refused 3022) are handled by <see cref="EditFrame"/>
+    /// under a non-1 non-zero increment, single-row autocommit ACCDB DAO SQL INSERT VALUES on an unindexed table is
+    /// recorded (<c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c> <c>fa4b19c855.a1</c>
+    /// <c>CInc</c>/<c>CNeg</c>, <c>evidence/r-def-expr-sql/ddl-counter-seed-increment</c> <c>Cs1</c>/<c>Cs5</c>/<c>Cs6</c>);
+    /// every other non-1 explicit AutoNumber shape (indexed table, INSERT...SELECT, BeginTrans, Jet 4 MDB, ADO) stays
+    /// refused before issuing a ticket. Under unit increment, explicit AutoNumber values (including downward reseeds,
+    /// accepted or refused 3022) are handled by <see cref="EditFrame"/>
     /// (<c>evidence/r-q27-autonumber-txn/exp-gap-5</c>, <c>exp-gap-10</c>, <c>exp-pk-dup-5</c>, <c>exp-pk-dup-10</c>,
     /// <c>exp-uk-dup-5</c>, <c>exp-uk-dup-40</c>; <c>evidence/r-q-expr-sql/act-ins-autonumber</c>).
     /// </summary>
     private static SqlFailure? CheckExplicitAutoNumberIncrement(
         IReadOnlyList<ColumnDescriptor> columns,
-        TableEditContext editContext)
+        TableEditContext editContext,
+        bool allowSingleRowAutocommitAccdb = false)
     {
         if (editContext.Counter is not { } counter)
         {
@@ -2417,7 +2427,7 @@ public static unsafe class ActionExecutor
         }
         for (int i = 0; i < columns.Count; i++)
         {
-            if (columns[i].IsAutoNumber && counter.Increment != 1)
+            if (columns[i].IsAutoNumber && counter.Increment != 1 && !(allowSingleRowAutocommitAccdb && counter.Increment != 0))
             {
                 return SqlFailure.Open(
                     SqlPhase.Execute,

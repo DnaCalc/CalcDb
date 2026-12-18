@@ -49,9 +49,12 @@ public sealed class AutoNumberCounter(uint stored, int increment = 1)
     /// <summary>
     /// Try to issue the next AutoNumber ticket (<see cref="Last"/> + <see cref="Increment"/>). Refuses by name without
     /// mutating <see cref="Last"/> when <see cref="Increment"/> is 0 or when the next value overflows signed 32-bit
-    /// <see cref="int"/> (above <see cref="int.MaxValue"/> or below <see cref="int.MinValue"/>; qualified.md Open).
+    /// <see cref="int"/> (above <see cref="int.MaxValue"/> or below <see cref="int.MinValue"/>; qualified.md Open),
+    /// unless <paramref name="allowPositiveUnitWrap"/> is true under unit increment (<c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c>
+    /// <c>fa4b19c855.a1</c> <c>COvf</c> <c>p4</c>, <c>evidence/r-def-expr-sql/ddl-counter-seed-increment</c> <c>Cs7</c>:
+    /// ACE wraps <c>2147483647 + 1</c> unchecked to <c>-2147483648</c>).
     /// </summary>
-    public bool TryIssue(out GeneratedTicket? ticket, out MutationOpen open, out string? detail)
+    public bool TryIssue(out GeneratedTicket? ticket, out MutationOpen open, out string? detail, bool allowPositiveUnitWrap = false)
     {
         ticket = null;
         if (Increment == 0)
@@ -61,7 +64,20 @@ public sealed class AutoNumberCounter(uint stored, int increment = 1)
             return false;
         }
         long next = _last + (long)Increment;
-        if (next > int.MaxValue || next < int.MinValue)
+        if (next > int.MaxValue)
+        {
+            if (allowPositiveUnitWrap && Increment == 1)
+            {
+                next = unchecked((int)next);
+            }
+            else
+            {
+                open = MutationOpen.AutoNumberOverflow;
+                detail = $"AutoNumber step {_last} + ({Increment}) = {next} overflows signed 32-bit int (qualified.md R-CAT-1 CAT-X / R-FMT-2 Open)";
+                return false;
+            }
+        }
+        else if (next < int.MinValue)
         {
             open = MutationOpen.AutoNumberOverflow;
             detail = $"AutoNumber step {_last} + ({Increment}) = {next} overflows signed 32-bit int (qualified.md R-CAT-1 CAT-X / R-FMT-2 Open)";
@@ -84,12 +100,13 @@ public sealed class AutoNumberCounter(uint stored, int increment = 1)
     }
 
     /// <summary>
-    /// Under unit increment, a non-explicit or monotonic observation moves the counter only when <paramref name="value"/>
-    /// is higher than <see cref="Last"/> (preventing a concurrent recordset's earlier ticket from regressing the counter).
+    /// A non-explicit or monotonic observation moves the counter only in its increment direction (upward for positive
+    /// increment, downward for negative increment; preventing a concurrent recordset's earlier ticket from regressing
+    /// the counter; <c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c> <c>CInc</c>/<c>CNeg</c>).
     /// </summary>
     public void Observe(long value)
     {
-        if (Increment == 1 && value > _last)
+        if (Increment > 0 ? value > _last : Increment < 0 && value < _last)
         {
             _last = value;
         }
@@ -102,12 +119,15 @@ public sealed class AutoNumberCounter(uint stored, int increment = 1)
     /// seq 283; <c>evidence/r-sql-2-3/act-ins-defaults</c> seq 81 and 91, where the next value 2 is inferred from the 3022
     /// at seq 101). An accepted explicit value only raises the counter (<see cref="Observe"/>;
     /// <c>evidence/r-fix-fmt-sort/fmt2b-au-explicit-high-ladder</c> seq 139, next 101 at seq 302); one below it is refused
-    /// by name (<see cref="MutationOpen.AutoNumberReseed"/>). Explicit values under non-1 increments are refused before
-    /// reaching here (qualified.md Open).
+    /// by name (<see cref="MutationOpen.AutoNumberReseed"/>). When <paramref name="allowNonUnit"/> is true for an
+    /// accepted single-row autocommit ACCDB SQL INSERT on an unindexed table under a non-zero increment
+    /// (<c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c> <c>CInc</c>/<c>CNeg</c>,
+    /// <c>evidence/r-def-expr-sql/ddl-counter-seed-increment</c> <c>Cs1</c>/<c>Cs5</c>/<c>Cs6</c>), sets <see cref="Last"/>
+    /// to <paramref name="value"/> directly.
     /// </summary>
-    public void Reseed(long value)
+    public void Reseed(long value, bool allowNonUnit = false)
     {
-        if (Increment == 1)
+        if (Increment == 1 || (allowNonUnit && Increment != 0))
         {
             _last = value;
         }

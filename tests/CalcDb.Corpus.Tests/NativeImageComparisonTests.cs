@@ -872,6 +872,13 @@ public sealed class NativeImageComparisonTests(ITestOutputHelper output)
         Assert.False(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_01234567-89AB-CDEF"));
         Assert.False(NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName("Index_01234567_89AB_CDEFF"));
 
+        Assert.True(NativeImageComparison.IsGeneratedUnnamedForeignKeyName("Rel_0F91B47A_D3A7_4189"));
+        Assert.True(NativeImageComparison.IsGeneratedUnnamedForeignKeyName("Rel_deadbeef_cafe_babe"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedForeignKeyName("FK_Dp2"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedForeignKeyName("Rel_0123456G_89AB_CDEF"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedForeignKeyName("Rel_01234567-89AB-CDEF"));
+        Assert.False(NativeImageComparison.IsGeneratedUnnamedForeignKeyName("Rel_01234567_89AB_CDEFF"));
+
         byte[] src = Bytes(CatQueries);
         CompactResult compacted = DatabaseCompactor.Compact(src, new CompactRequest(FileFormat.Ace2007, CreationDateBits: BitConverter.DoubleToUInt64Bits(new DateTime(2026, 12, 1, 12, 0, 0, DateTimeKind.Utc).ToOADate())));
         Assert.True(compacted.Succeeded, compacted.Detail);
