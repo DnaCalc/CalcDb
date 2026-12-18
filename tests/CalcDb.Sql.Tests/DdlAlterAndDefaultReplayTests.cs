@@ -347,8 +347,9 @@ public sealed class DdlAlterAndDefaultReplayTests
             Assert.StartsWith(expectedPrefix, r.Failure.NotModelled!, StringComparison.Ordinal);
         }
 
-        // Unrecorded ADD COLUMN shapes:
-        ExpectRefused("ALTER TABLE T ADD COLUMN X1 LONG, COLUMN X2 LONG", "NotModelled.DdlAlterTable");
+        // Unrecorded ADD COLUMN shapes (multi-column nullable LONG on shared ACCDB SQL is admitted per
+        // evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb; mixed-type multi-column ADD stays refused):
+        ExpectRefused("ALTER TABLE T ADD COLUMN X1 LONG, COLUMN X2 TEXT(10)", "NotModelled.DdlAlterTable");
         ExpectRefused("ALTER TABLE T ADD COLUMN X SINGLE", "NotModelled.DdlAlterTable");
         ExpectRefused("ALTER TABLE T ADD COLUMN X DATETIME NOT NULL", "NotModelled.DdlAlterTable");
         ExpectRefused("ALTER TABLE T ADD COLUMN X LONG NULL", "NotModelled.DdlAlterTable");

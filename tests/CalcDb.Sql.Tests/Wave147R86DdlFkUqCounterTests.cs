@@ -291,11 +291,13 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.Equal("NotModelled.DdlCounterSingleArg",
                 ActionExecutor.Execute("CREATE TABLE C1Ado (ID COUNTER(1), V LONG)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
 
-            // Multi-column UNIQUE or FK without PK stays refused.
-            Assert.Equal("NotModelled.DdlUniqueConstraint",
-                ActionExecutor.Execute("CREATE TABLE Uq2NoPk (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
+            // 2-column unnamed UNIQUE without PK is now admitted (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb p2);
+            // named 2-column UNIQUE, 3-column UNIQUE, and multi-column FK without PK stay refused.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Uq2NoPk (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlUniqueConstraint",
                 ActionExecutor.Execute("CREATE TABLE Uq2NamedNoPk (A LONG, B LONG, CONSTRAINT UQ_AB UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.DdlUniqueConstraint",
+                ActionExecutor.Execute("CREATE TABLE Uq3NoPk (A LONG, B LONG, C LONG, UNIQUE (A, B, C))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",
                 ActionExecutor.Execute("CREATE TABLE Fk2NoPk (A LONG, B LONG, CONSTRAINT FK_AB FOREIGN KEY (A, B) REFERENCES P2 (A, B))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",

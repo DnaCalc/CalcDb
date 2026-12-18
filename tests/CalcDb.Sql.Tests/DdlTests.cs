@@ -713,8 +713,13 @@ public sealed class DdlTests
         AssertAceError(db, "CREATE TABLE Fe1 ([Fé] LONG, [FÉ] LONG)", 3380);
         AssertAceError(db, "CREATE TABLE Fe2 ([Fé] LONG, [Fe\u0301] LONG)", 3380);
 
-        // Other named NotModelled.Ddl* refusals for valid DDL shapes outside SchemaWriter's current scope.
-        AssertNotModelled(db, "CREATE TABLE Tz (s TEXT(0))", "NotModelled.DdlTextZeroSize");
+        // evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb (p3) and
+        // evidence/r-q87-ready-gate/ddl-text0-and-2col-desc-index-accdb-mdb (mdb-p1, accdb-p1):
+        // SQL CREATE TABLE TEXT(0) coerces to Size=255 (510 bytes); ADO / NOT NULL TEXT(0) stay refused.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Tz (s TEXT(0))", db).Succeeded);
+        Assert.Equal(510, db.Table("Tz")!.Columns[0].Length);
+        AssertNotModelled(db, "CREATE TABLE TzAdo (s TEXT(0))", "NotModelled.DdlTextZeroSize", ActionErrorSource.Ado);
+        AssertNotModelled(db, "CREATE TABLE TzNn (s TEXT(0) NOT NULL)", "NotModelled.DdlTextZeroSize");
         AssertNotModelled(db, "CREATE TABLE Nm (n NUMERIC)", "NotModelled.DdlFieldType");
         AssertNotModelled(db, "CREATE TABLE Vb (b VARBINARY)", "NotModelled.DdlVarBinaryDefaultSize");
         AssertNotModelled(db, "CREATE TABLE B0 (b BINARY(0))", "NotModelled.DdlBinarySize");
@@ -788,10 +793,12 @@ public sealed class DdlTests
         AssertNotModelled(db, $"CREATE TABLE C33 ({uq33})", "NotModelled.DdlTooManyTableConstraints");
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE T (a LONG, b LONG, c LONG, d DOUBLE, s SINGLE)", db).Succeeded);
-        // evidence/r-q44-ddl-alter-types/add-long-empty-accdb-dao: single-column ADD COLUMN LONG succeeds; unrecorded Single / multi-column ADD refuse.
+        // evidence/r-q44-ddl-alter-types/add-long-empty-accdb-dao & evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb (p1):
+        // single-column and multi-column nullable LONG ADD COLUMN succeed on shared ACCDB SQL; Single and mixed-type multi-column ADD stay refused.
         Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN e LONG", db).Succeeded);
         AssertNotModelled(db, "ALTER TABLE T ADD COLUMN f SINGLE", "NotModelled.DdlAlterTable");
-        AssertNotModelled(db, "ALTER TABLE T ADD COLUMN g1 LONG, COLUMN g2 LONG", "NotModelled.DdlAlterTable");
+        Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN g1 LONG, COLUMN g2 LONG", db).Succeeded);
+        AssertNotModelled(db, "ALTER TABLE T ADD COLUMN g3 LONG, COLUMN g4 TEXT(10)", "NotModelled.DdlAlterTable");
         AssertNotModelled(db, "CREATE INDEX IX_DI ON T (a) WITH DISALLOW NULL IGNORE NULL", "NotModelled.DdlIndexOptions");
         AssertNotModelled(db, "CREATE INDEX IX_PI ON T (a) WITH PRIMARY IGNORE NULL", "NotModelled.DdlIndexOptions");
         // evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb records 4..10-col ascending non-unique Long SQL CREATE INDEX;
@@ -805,9 +812,12 @@ public sealed class DdlTests
         Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_T ON T (b)", db).Succeeded);
         // FMT1-INDEX-ENUM Open: non-[A-Za-z0-9_] logical index name when 2+ indexes exist stays refused by name.
         AssertNotModelled(db, "CREATE INDEX [IX-Dash] ON T (c)", "NotModelled.SchemaWriter");
-        // evidence/r-q44-ddl-alter-types/dropcon-drop-index-accdb-dao: dropping the last DAO index succeeds; ADO DROP INDEX and non-last index drop refuse.
+        // evidence/r-q44-ddl-alter-types/dropcon-drop-index-accdb-dao, evidence/r-q52-ddl-make-domain/dao-idx-delete-accdb,
+        // evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb, evidence/r-q87-ready-gate/ddl-drop-index-populated-surrogate-and-text0-accdb (p1 populated last-index drop),
+        // and evidence/r-def-expr-sql/ddl-index-forms (calls 117 & 142 shared ACCDB SQL non-last):
+        // shared ACCDB SQL DROP INDEX succeeds for both non-last and last physical indexes; ADO DROP INDEX stays refused.
         AssertNotModelled(db, "DROP INDEX UX_T ON T", "NotModelled.DdlDropIndex", ActionErrorSource.Ado);
-        AssertNotModelled(db, "DROP INDEX IX_D ON T", "NotModelled.SchemaWriter");
+        Assert.True(ActionExecutor.Execute("DROP INDEX IX_D ON T", db).Succeeded);
         Assert.True(ActionExecutor.Execute("DROP INDEX UX_T ON T", db).Succeeded);
         // B11: multi-name DROP TABLE refuses by name even when one table is missing.
         AssertNotModelled(db, "DROP TABLE T, NoSuchTable", "NotModelled.DdlMultiDropTable");
