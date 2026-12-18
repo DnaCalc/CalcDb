@@ -4286,6 +4286,17 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "3-column SQL UNIQUE Long CREATE INDEX on Jet 4 MDB is not recorded (evidence/r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb records ACCDB only)"), default, _pageCount);
         }
+        if (index.Fields.Count >= 4
+            && (isJet4Mdb
+                || workspace.IsExclusiveSession(_cache)
+                || request.Route != SchemaRoute.Sql
+                || table.RowCount > 0))
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"CREATE INDEX '{index.Name}' of {index.Fields.Count} columns on {(isJet4Mdb ? "Jet 4 MDB" : workspace.IsExclusiveSession(_cache) ? "exclusive session" : table.RowCount > 0 ? "populated table" : request.Route.ToString())} is not recorded (evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb records shared ACCDB SQL empty-table 4–10-column ascending Long CREATE INDEX)"),
+                default,
+                _pageCount);
+        }
         bool isExtendedKeyType = false;
         bool isAccdbOnlyExtendedKeyType = false;
         bool hasNonMemoExtendedKeyType = false;
@@ -4659,12 +4670,35 @@ public sealed partial class SchemaWriter
                             && (!isJet4Mdb || (index.Descending is not null && index.Descending.Any(d => d)))))))
             && !workspace.HasGlobalMapAllocationOrReservation(_cache)
             && sessionReserved.Count == 0;
+        // evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb (7eededa746.a1 p1 -> p2: X32 IX_X29..IX_X32):
+        // 1-page -> 2-page TableDef overflow (IX_X29: page 46 -> 77) and 2-page -> 2-page continuation reallocation
+        // (IX_X30..IX_X32: 77 -> 79 -> 81 -> 83, freeing prior continuation pages in page-1 global map at Close)
+        // are recorded for shared ACCDB SQL empty-table non-unique single-column ascending Long CREATE INDEX on an
+        // ordinary user table without LVAL maps or dropped-column gaps (TableType 0x4E, Segments 1..2).
+        bool allowMultiPageTdef = !isJet4Mdb
+            && request.Route == SchemaRoute.Sql
+            && workspace.Depth == 0
+            && !workspace.IsExclusiveSession(_cache)
+            && table.TableType == 0x4E
+            && table.RowCount == 0
+            && table.LongValueMaps.Count == 0
+            && table.MaxColumns == table.Columns.Count
+            && index.Fields.Count == 1
+            && !index.Unique
+            && !index.PrimaryKey
+            && !index.DisallowNull
+            && !index.IgnoreNull
+            && (index.Descending is null || !index.Descending[0])
+            && !isExtendedKeyType
+            && TryMatchFieldName(index.Fields[0], tableColNames, out int multiPageColIdx, out _)
+            && multiPageColIdx >= 0
+            && table.Columns[multiPageColIdx].TypeCode == NativeTypes.Long;
         bool daoBurstCommit = !fromDraftTableCreate && request.Route == SchemaRoute.Dao;
         ulong extent = _pageCount;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileCreateIndex(p, entry, table, index, leafBytes, sortedEntries, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent, absorbRolledBack, reusableExtentSession: workspace.Depth == 0 && !workspace.IsExclusiveSession(_cache) && workspace.HasReusableExtentSession(_cache), allowFreeInsideExtentForSingleLeafPk: allowFreeInsideExtentForSingleLeafPk),
+            p => CompileCreateIndex(p, entry, table, index, leafBytes, sortedEntries, entryCount, uniqueEntryCount, dateUpdateBits, sessionReserved, useSessionExtentReservation, out extent, absorbRolledBack, reusableExtentSession: workspace.Depth == 0 && !workspace.IsExclusiveSession(_cache) && workspace.HasReusableExtentSession(_cache), allowFreeInsideExtentForSingleLeafPk: allowFreeInsideExtentForSingleLeafPk, allowMultiPageTdef: allowMultiPageTdef),
             allowPendingDeferredKind: allowedNoOpTableDef,
             commitMode: daoBurstCommit ? CommitMode.LazyBurst : CommitMode.Immediate);
         if (Published(accepted) && allowedNoOpTableDef is not null)
@@ -16461,17 +16495,50 @@ public sealed partial class SchemaWriter
         out ulong extent,
         IReadOnlyList<uint>? absorbRolledBack = null,
         bool reusableExtentSession = false,
-        bool allowFreeInsideExtentForSingleLeafPk = false)
+        bool allowFreeInsideExtentForSingleLeafPk = false,
+        bool allowMultiPageTdef = false)
     {
         extent = _pageCount;
         var work = new Work(p);
-        if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
+        bool existingMultiPageTdef = table.Segments.Count > 1;
+        TableDefSpec spec;
+        byte[]? storedSingle = null;
+        uint oldContinuationPage = 0;
+        if (!existingMultiPageTdef)
         {
-            return NotWritten($"{entry.Name}'s TableDef: {specFailure}");
+            if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } singleSpec)
+            {
+                return NotWritten($"{entry.Name}'s TableDef: {specFailure}");
+            }
+            if (PinCopy(table.FirstPage) is not { } stored || !LiveTableDefMatchesStored(stored, singleSpec))
+            {
+                return NotWritten($"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its live re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)");
+            }
+            spec = singleSpec;
+            storedSingle = stored;
         }
-        if (PinCopy(table.FirstPage) is not { } stored || !LiveTableDefMatchesStored(stored, spec))
+        else
         {
-            return NotWritten($"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its live re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)");
+            if (!allowMultiPageTdef || table.Segments.Count != 2 || table.Segments[0].Page != table.FirstPage)
+            {
+                return NotWritten($"{entry.Name}'s TableDef spans {table.Segments.Count} pages (multi-page TableDef CREATE INDEX is recorded only for shared ACCDB SQL empty-table non-unique single-column ascending Long CREATE INDEX on a 2-page ordinary TableDef: evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb)");
+            }
+            spec = BuildMultiPageTableDefSpec(table);
+            uint[] existingSegments = [.. table.Segments.Select(s => s.Page)];
+            byte[][] storedSegments = new byte[existingSegments.Length][];
+            for (int sIdx = 0; sIdx < existingSegments.Length; sIdx++)
+            {
+                if (PinCopy(existingSegments[sIdx]) is not { } segBytes)
+                {
+                    return NotWritten($"{entry.Name}'s TableDef page {existingSegments[sIdx]} could not be pinned");
+                }
+                storedSegments[sIdx] = segBytes;
+            }
+            if (!LiveMultiPageTableDefMatchesStored(storedSegments, existingSegments, spec))
+            {
+                return NotWritten($"{entry.Name}'s {table.Segments.Count}-page TableDef holds bytes its live re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)");
+            }
+            oldContinuationPage = existingSegments[1];
         }
         if (table.FreeMap.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } mapPage)
         {
@@ -16501,9 +16568,21 @@ public sealed partial class SchemaWriter
         TableDefSpec sizedSpec = WithIndex(spec, index, new RowLocator(table.OwnedMap.Page, mapSlot), 0, entryCount, uniqueEntryCount);
         int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
         int encodedLen = EncodedTableDefLength(sizedSpec);
-        if (encodedLen > maxSinglePage)
+        bool targetMultiPageTdef = encodedLen > maxSinglePage;
+        if (targetMultiPageTdef)
         {
-            return NotWritten($"{entry.Name}'s TableDef with index {index.Name} needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes; multi-page TableDef is not recorded)");
+            int targetPages = TableDefEncoder.RequiredPageCount(encodedLen, _d);
+            if (!allowMultiPageTdef
+                || targetPages != 2
+                || encodedLen <= _d.PageSize
+                || (encodedLen - _d.PageSize) > (maxSinglePage - _d.TableDef.ContinuationDataOffset))
+            {
+                return NotWritten($"{entry.Name}'s TableDef with index {index.Name} needs {encodedLen} bytes ({targetPages} pages); multi-page TableDef CREATE INDEX is recorded only for 2-page shared ACCDB SQL empty-table non-unique single-column ascending Long CREATE INDEX within final-page free-space capacity (evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb)");
+            }
+        }
+        else if (existingMultiPageTdef)
+        {
+            return NotWritten($"{entry.Name}'s 2-page TableDef unexpectedly fits in {encodedLen} bytes after CREATE INDEX {index.Name}");
         }
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved, reusableExtentSession: reusableExtentSession);
         if (absorbRolledBack is { Count: > 0 })
@@ -16551,17 +16630,49 @@ public sealed partial class SchemaWriter
                 return work.NotWritten();
             }
         }
-        byte[] tdef = EncodeTableDefPreservingTail(WithIndex(spec, index, new RowLocator(table.OwnedMap.Page, mapSlot), rootPage, entryCount, uniqueEntryCount), stored);
-        if (!ApplyOwnedMapDeclaration(work, allocator, table.OwnedMap.Page, mapSlot, ownedIndexPages)
-            || !work.Apply(new PageEdit(table.FirstPage, new WholePage(tdef), PageRole.Catalog)))
+        TableDefSpec finalSpec = WithIndex(spec, index, new RowLocator(table.OwnedMap.Page, mapSlot), rootPage, entryCount, uniqueEntryCount);
+        uint? freedOldContinuationPage = null;
+        if (!targetMultiPageTdef)
         {
-            return work.NotWritten();
+            byte[] tdef = EncodeTableDefPreservingTail(finalSpec, storedSingle!);
+            if (!ApplyOwnedMapDeclaration(work, allocator, table.OwnedMap.Page, mapSlot, ownedIndexPages)
+                || !work.Apply(new PageEdit(table.FirstPage, new WholePage(tdef), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
+        }
+        else
+        {
+            if (work.Allocate(allocator) is not { } newContinuationPage)
+            {
+                return work.NotWritten();
+            }
+            if (existingMultiPageTdef)
+            {
+                if (!allocator.CanFree(p.Overlay, oldContinuationPage, out string? freeFail))
+                {
+                    return NotWritten(freeFail ?? $"cannot free superseded TableDef continuation page {oldContinuationPage}");
+                }
+                freedOldContinuationPage = oldContinuationPage;
+            }
+            byte[][] encodedPages = [new byte[_d.PageSize], new byte[_d.PageSize]];
+            TableDefEncoder.EncodePages(encodedPages, [table.FirstPage, newContinuationPage], finalSpec, _d);
+            if (!ApplyOwnedMapDeclaration(work, allocator, table.OwnedMap.Page, mapSlot, ownedIndexPages)
+                || !work.Apply(new PageEdit(table.FirstPage, new WholePage(encodedPages[0]), PageRole.Catalog))
+                || !work.Apply(new PageEdit(newContinuationPage, new WholePage(encodedPages[1]), PageRole.Catalog)))
+            {
+                return work.NotWritten();
+            }
         }
         if (!work.SetDateUpdate(this, entry, dateUpdateBits))
         {
             return work.NotWritten();
         }
         List<uint> releasedAtClose = [];
+        if (freedOldContinuationPage is uint oldCont)
+        {
+            releasedAtClose.Add(oldCont);
+        }
         List<uint> reservedExtentPages = [];
         if (captureForExtent && allocator.AllocatedCount > 0 && CanReserveWithinBlock(allocator, firstFreeBefore, globalMapBefore))
         {
@@ -18806,11 +18917,11 @@ public sealed partial class SchemaWriter
             && !index.DisallowNull
             && !index.IgnoreNull
             && allAsc;
-        if (index.Fields.Count is < 1 or > 3)
+        if (index.Fields.Count is < 1 or > 10)
         {
             return isDao && index.Fields.Count == 0
                 ? new SchemaRefusal(3264, null)
-                : new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61 record supported 3-column SQL indexes)");
+                : new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61 record supported 3-column SQL indexes; r-q86 records 4–10-column ascending Long SQL CREATE INDEX)");
         }
         if (index.Descending is not null && index.Descending.Count != index.Fields.Count)
         {
@@ -18870,6 +18981,17 @@ public sealed partial class SchemaWriter
         if (index.Fields.Count == 3 && !allowed3ColLong && !allowed3ColTextLongDouble && !allowed3ColSqlPk)
         {
             return new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (r-q11/r-q21 record 1–2 field indexes; r-q58/r-q61/r-q82 record supported 3-column SQL indexes)");
+        }
+        // evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb (7eededa746.a1 p0 -> p1: IX_W10 on W10(C1..C10)),
+        // evidence/r-def-expr-sql/ddl-name-and-size-limits (24eb350589.a1 call 102: IX_W10 on Wi(c1..c10)):
+        // non-unique ascending 4..10-column Long SQL CREATE INDEX (shared ACCDB / empty table gated in CreateIndex).
+        bool allowedWideSqlLong = index.Fields.Count is >= 4 and <= 10
+            && sqlNonUniqueAsc
+            && allowExtendedCreateIndexTypes
+            && matchedFields.All(f => f.TypeCode == NativeTypes.Long);
+        if (index.Fields.Count >= 4 && !allowedWideSqlLong)
+        {
+            return new SchemaRefusal(null, $"index {index.Name} of {index.Fields.Count} fields (4–10 field indexes are recorded only for shared ACCDB SQL non-unique ascending Long CREATE INDEX: evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb)");
         }
         for (int i = 0; i < matchedFields.Length; i++)
         {

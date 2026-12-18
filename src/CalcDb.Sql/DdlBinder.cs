@@ -1638,10 +1638,20 @@ public static class DdlBinder
             && (stmt.Unique || route == SchemaRoute.Sql)
             && !primary && !disallowNull && !ignoreNull
             && boundCols!.All(c => c.TypeCode == NativeTypes.Long);
-        if (stmt.Columns.Count is < 1 or > 3
-            || (stmt.Columns.Count == 3 && !allowedThreeColMixedFr && !allowedThreeColLong))
+        // evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb (7eededa746.a1 p0 -> p1: IX_W10 on W10(C1..C10)),
+        // evidence/r-def-expr-sql/ddl-name-and-size-limits (24eb350589.a1 call 102: IX_W10 on Wi(c1..c10)):
+        // shared ACCDB SQL non-unique ascending 4..10-column Long CREATE INDEX on an empty table
+        // (Jet 4 MDB, exclusive session, populated table, and BeginTrans are gated in SchemaWriter).
+        bool allowedWideLong = stmt.Columns.Count is >= 4 and <= 10
+            && route == SchemaRoute.Sql
+            && !stmt.Unique && !primary && !disallowNull && !ignoreNull
+            && !stmt.Columns.Any(c => c.Descending)
+            && boundCols!.All(c => c.TypeCode == NativeTypes.Long);
+        if (stmt.Columns.Count is < 1 or > 10
+            || (stmt.Columns.Count == 3 && !allowedThreeColMixedFr && !allowedThreeColLong)
+            || (stmt.Columns.Count >= 4 && !allowedWideLong))
         {
-            return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58/r-q64 record 3-column Long and IX_FKN3)"), out failure);
+            return Fail(BindOpen("NotModelled.DdlIndexShape", $"CREATE INDEX with {stmt.Columns.Count} columns is not modelled in SchemaWriter (r-q11/r-q21 record 1–2 columns; r-q58/r-q64 record 3-column Long and IX_FKN3; r-q86 records 4–10-column ascending non-unique Long SQL CREATE INDEX)"), out failure);
         }
         // r-cplx-rebuild/create-rb-rich2-accdb, r-cplx-rebuild/create-rb-rich2-mdb (#10 IX_Parent_Name_Born: Text ASC, DateTime DESC),
         // r-sql-1/create-accdb-main, r-sql-1/create-mdb-main (#462 IX_AGI_gd: Long ASC, Double DESC),

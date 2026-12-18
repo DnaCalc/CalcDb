@@ -278,11 +278,11 @@ public sealed class Wave146QBiInsAndDefDdlTests
         string cols256 = string.Join(", ", Enumerable.Range(1, 256).Select(i => $"c{i} LONG"));
         Assert.True(ActionExecutor.Execute($"CREATE TABLE Wc255 ({cols255})", db, DbFailOnError).Succeeded);
         Assert.Equal(3190, ActionExecutor.Execute($"CREATE TABLE Wc256 ({cols256})", db, DbFailOnError).Failure?.Number);
-        // 10-col index refused by name; 11-col index fails 3277.
+        // 10-col ascending Long index succeeds (evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb p1,
+        // evidence/r-def-expr-sql/ddl-name-and-size-limits call 102); 11-col index fails 3277 (call 107).
         string cols12 = string.Join(", ", Enumerable.Range(1, 12).Select(i => $"c{i} LONG"));
         Assert.True(ActionExecutor.Execute($"CREATE TABLE Wi ({cols12})", db, DbFailOnError).Succeeded);
-        Assert.Equal("NotModelled.DdlIndexShape",
-            ActionExecutor.Execute("CREATE INDEX IX_W10 ON Wi (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)", db, DbFailOnError).Failure?.NotModelled);
+        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_W10 ON Wi (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10)", db, DbFailOnError).Succeeded);
         Assert.Equal(3277,
             ActionExecutor.Execute("CREATE INDEX IX_W11 ON Wi (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11)", db, DbFailOnError).Failure?.Number);
         // Special table name syntax/error boundaries (calls 282-437).

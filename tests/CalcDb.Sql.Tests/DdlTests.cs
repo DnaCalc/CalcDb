@@ -794,8 +794,9 @@ public sealed class DdlTests
         AssertNotModelled(db, "ALTER TABLE T ADD COLUMN g1 LONG, COLUMN g2 LONG", "NotModelled.DdlAlterTable");
         AssertNotModelled(db, "CREATE INDEX IX_DI ON T (a) WITH DISALLOW NULL IGNORE NULL", "NotModelled.DdlIndexOptions");
         AssertNotModelled(db, "CREATE INDEX IX_PI ON T (a) WITH PRIMARY IGNORE NULL", "NotModelled.DdlIndexOptions");
-        // evidence/r-q58-ready-gate/ddl-create-table-multi-notnull-lvprop-accdb records 3-Long-column CREATE INDEX; 4 columns stays refused.
-        AssertNotModelled(db, "CREATE INDEX IX_4 ON T (a, b, c, e)", "NotModelled.DdlIndexShape");
+        // evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb records 4..10-col ascending non-unique Long SQL CREATE INDEX;
+        // 4-column UNIQUE / DESC / mixed-type forms stay refused by name.
+        AssertNotModelled(db, "CREATE UNIQUE INDEX IX_4 ON T (a, b, c, e)", "NotModelled.DdlIndexShape");
         // evidence/r-q44-ddl-alter-types/ixtype-double-empty-accdb-dao: Double index succeeds; unrecorded Single refuses.
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_D ON T (d)", db).Succeeded);
         AssertNotModelled(db, "CREATE INDEX IX_S ON T (s)", "NotModelled.DdlIndexKeyType");

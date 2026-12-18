@@ -610,8 +610,9 @@ public sealed partial class SchemaWriterTests
         // Index refusals on a created table.
         session.Create(new("T", [Long("a"), Long("b"), Long("c"), new("d", NewFieldType.Single), Long("e")], SchemaRoute.Sql), 1, 1);
         SchemaWriter w2 = session.Writer();
-        // 4-column index remains unrecorded (3-column SQL Long indexes IX_ABC/IX_MixDesc are recorded in r-q64 7569501987.a1).
-        Assert.NotNull(w2.CreateIndex(session.Workspace, new("T", new("IX_4", ["a", "b", "c", "e"], PrimaryKey: false), SchemaRoute.Sql), 2).Refused?.NotWritten);
+        // 4..10-column ascending non-unique Long SQL CREATE INDEX is recorded in evidence/r-q86-ready-gate/ddl-10col-index-and-32index-multipage-accdb;
+        // 4-column UNIQUE / DESC / non-Long forms remain unrecorded.
+        Assert.NotNull(w2.CreateIndex(session.Workspace, new("T", new("IX_4", ["a", "b", "c", "e"], PrimaryKey: false, Unique: true), SchemaRoute.Sql), 2).Refused?.NotWritten);
         // Unrecorded option combinations.
         Assert.NotNull(w2.CreateIndex(session.Workspace, new("T", new("IX_PI", ["a"], PrimaryKey: true, IgnoreNull: true), SchemaRoute.Sql), 2).Refused?.NotWritten);
         Assert.NotNull(w2.CreateIndex(session.Workspace, new("T", new("IX_DI", ["a"], PrimaryKey: false, DisallowNull: true, IgnoreNull: true), SchemaRoute.Sql), 2).Refused?.NotWritten);
