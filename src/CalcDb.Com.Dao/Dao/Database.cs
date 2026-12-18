@@ -5378,11 +5378,36 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.SQL put inside BeginTrans is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
         }
+        string? compileConnect = null;
         if (existing.Family == QueryFamily.PassThrough)
         {
-            return CallResult.Fail(Failure.NotImplemented("QueryDef.SQL put: DAO QueryDef.SQL put to or from a pass-through query is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)"));
+            if (Profile.Format == FileFormat.Jet4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefSqlPutPassThroughMdb",
+                    "QueryDef.SQL put on a saved Jet 4 MDB pass-through query is not recorded (only ACCDB is recorded in evidence/r-q45-querydef-stream-rollback/qd-sql-put-passthrough-accdb)"));
+            }
+            if (workspace.IsExclusiveSession(Cache))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefSqlPutPassThroughExclusive",
+                    "QueryDef.SQL put on a saved pass-through query in an exclusive session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-sql-put-passthrough-accdb)"));
+            }
+            if (existing.TypeRow?.Name1 is not { Length: > 0 } existingConnect)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefSqlPutPassThroughConnect",
+                    "QueryDef.SQL put on a saved pass-through query without a stored Connect string is not recorded"));
+            }
+            if (!IsLeadingSelectKeyword(sql))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefSqlPutPassThroughNonSelect",
+                    "QueryDef.SQL put with non-SELECT SQL on a saved pass-through query is not recorded (qualified.md R-CAT-1 CAT-Q r-q45 Open; evidence/r-q45-querydef-stream-rollback/qd-sql-put-passthrough-accdb)"));
+            }
+            compileConnect = existingConnect;
         }
-        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql, connect: null);
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(sql, connect: compileConnect);
         if (!compiled.Succeeded)
         {
             SqlFailure f = compiled.Failure!;
@@ -5396,9 +5421,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "NotModelled.QueryDefSqlPutParameterType",
                 "QueryDef.SQL put with PARAMETERS BigInt (19) or DateTime2 (20) (only ACCDB CreateQueryDef is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
         }
-        if (HasAccdbOnlyCreateQueryDefR82Shape(compiled, out string? r82SqlPutRefusalName, out string? r82SqlPutRefusalDetail))
+        if (HasAccdbOnlyCreateQueryDefShape(compiled, out string? accdbOnlySqlPutRefusalName, out string? accdbOnlySqlPutRefusalDetail))
         {
-            return CallResult.Fail(Failure.NotModelled(r82SqlPutRefusalName!, "QueryDef.SQL put: " + r82SqlPutRefusalDetail));
+            return CallResult.Fail(Failure.NotModelled(accdbOnlySqlPutRefusalName!, "QueryDef.SQL put: " + accdbOnlySqlPutRefusalDetail));
         }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
@@ -5492,11 +5517,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return deferredOpen;
         }
 
-        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        ulong dateUpdateBits = existing.Entry.DateUpdateBits ?? SchemaWriter.DateBits(DateTime.Now);
         SchemaOutcome outcome = writer.RenameQueryDef(
             workspace,
             new RenameQueryDefRequest(existing.Name, newName, SchemaRoute.Dao),
-            nowBits);
+            dateUpdateBits);
         if (outcome.Refused is { } refused)
         {
             if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
@@ -5698,9 +5723,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "CreateQueryDef with PARAMETERS BigInt (19) or DateTime2 (20) on Jet 4 MDB (only ACCDB is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
         }
         if (Profile.Format == FileFormat.Jet4
-            && HasAccdbOnlyCreateQueryDefR82Shape(compiled, out string? r82MdbRefusalName, out string? r82MdbRefusalDetail))
+            && HasAccdbOnlyCreateQueryDefShape(compiled, out string? accdbOnlyMdbRefusalName, out string? accdbOnlyMdbRefusalDetail))
         {
-            return CallResult.Fail(Failure.NotModelled(r82MdbRefusalName! + "Mdb", "CreateQueryDef on Jet 4 MDB: " + r82MdbRefusalDetail));
+            return CallResult.Fail(Failure.NotModelled(accdbOnlyMdbRefusalName! + "Mdb", "CreateQueryDef on Jet 4 MDB: " + accdbOnlyMdbRefusalDetail));
         }
 
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
@@ -6912,7 +6937,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return true;
     }
 
-    private static bool HasAccdbOnlyCreateQueryDefR82Shape(
+    private static bool HasAccdbOnlyCreateQueryDefShape(
         QueryDefinitionCompilation compiled,
         out string? refusalName,
         out string? refusalDetail)
@@ -6941,9 +6966,203 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 return true;
             }
         }
+        if (compiled.Family == QueryFamily.Update)
+        {
+            if (rows.Any(static r => r.Attribute == QueryAttributes.Join))
+            {
+                refusalName = "NotModelled.QueryDefJoinedUpdateDistinctRow";
+                refusalDetail = "joined UPDATE DISTINCTROW is only recorded for ACCDB CreateQueryDef in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb";
+                return true;
+            }
+            if (rows.Any(static r => r.Attribute == QueryAttributes.Options && ((r.Flag ?? 0) & 0x0008) != 0))
+            {
+                refusalName = "NotModelled.QueryDefUpdateDistinctRow";
+                refusalDetail = "UPDATE DISTINCTROW is only recorded for ACCDB CreateQueryDef in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb";
+                return true;
+            }
+        }
+        if (compiled.Family == QueryFamily.Select
+            && rows.Any(static r => r.Attribute == QueryAttributes.Options && ((r.Flag ?? 0) & 0x0001) != 0)
+            && rows.Any(static r => r.Attribute == QueryAttributes.Output && r.Expression is { } e && e.EndsWith(".*", StringComparison.Ordinal)))
+        {
+            refusalName = "NotModelled.QueryDefMixedStar";
+            refusalDetail = "SELECT T.*, * is only recorded for ACCDB CreateQueryDef in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb";
+            return true;
+        }
+        List<QueryRow> joinRows = [.. rows.Where(static r => r.Attribute == QueryAttributes.Join)];
+        for (int i = 0; i < joinRows.Count; i++)
+        {
+            for (int j = i + 1; j < joinRows.Count; j++)
+            {
+                if (string.Equals(joinRows[i].Name1, joinRows[j].Name1, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(joinRows[i].Name2, joinRows[j].Name2, StringComparison.OrdinalIgnoreCase))
+                {
+                    refusalName = "NotModelled.QueryDefMultiPredicateJoin";
+                    refusalDetail = "two-predicate equality INNER JOIN is only recorded for ACCDB CreateQueryDef in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb";
+                    return true;
+                }
+            }
+        }
         refusalName = null;
         refusalDetail = null;
         return false;
+    }
+
+    /// <summary>
+    /// DAO <c>QueryDef.Connect</c> put on a saved query (W-07/saved-definition, R-CAT-1 CAT-Q;
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb</c>,
+    /// <c>evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-mdb</c>): setting an <c>ODBC;...</c>
+    /// connection string on a saved SELECT or PassThrough query rewrites <c>MSysQueries</c> + <c>MSysObjects.DateUpdate</c>
+    /// immediately (+1 on page 0) and queues <c>MSysQueries</c> TableDef counts + <c>MSysObjects.Flags</c> (<c>0x00 -> 0x70</c>)
+    /// for Close while preserving the pre-change session <c>Type</c>; setting <c>""</c> on a PassThrough query recompiles
+    /// the stored SQL back to SELECT (<c>0x70 -> 0x00</c> at Close).
+    /// </summary>
+    internal CallResult UpdateQueryDefConnect(QueryDefObject queryDef, SavedQuery existing, string connect)
+    {
+        if (ReadOnly)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutReadOnly",
+                "QueryDef.Connect put on a read-only Database (ACE's refusal is not recorded)"));
+        }
+        if (InheritedWritable)
+        {
+            return InheritedWriteRefusal("QueryDef.Connect put");
+        }
+        TransactionCoordinator workspace = _workspace.Transactions;
+        if (workspace.Depth > 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutInTxn",
+                "QueryDef.Connect put inside BeginTrans is not recorded (evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb)"));
+        }
+        if (workspace.IsExclusiveSession(Cache))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutExclusive",
+                "QueryDef.Connect put in an exclusive session is not recorded (evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
+        }
+        if (existing.Family is not (QueryFamily.Select or QueryFamily.PassThrough))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutFamily",
+                $"QueryDef.Connect put on saved {existing.Family?.ToString() ?? $"flag 0x{existing.FlagClass:X2}"} query is not recorded (only SELECT and PassThrough are recorded in evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
+        }
+        bool clearingConnect = connect.Length == 0;
+        if (clearingConnect)
+        {
+            if (existing.Family != QueryFamily.PassThrough)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefConnectClearOnNonPassThrough",
+                    "QueryDef.Connect = '' on a saved non-PassThrough query is not recorded (evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb)"));
+            }
+        }
+        else if (!connect.StartsWith("ODBC;", StringComparison.OrdinalIgnoreCase))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutNonOdbc",
+                "QueryDef.Connect put with a non-ODBC connect string on a saved QueryDef is not recorded (only 'ODBC;...' and '' are recorded in evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
+        }
+
+        RenderedSql rendered = QuerySql.Render(existing);
+        if (rendered.Text is not { Length: > 0 } currentSql)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutSqlShape",
+                $"QueryDef.Connect put on '{existing.Name}': {rendered.NotModelled ?? "stored SQL could not be rendered"}"));
+        }
+        if (existing.Family == QueryFamily.PassThrough && !IsLeadingSelectKeyword(currentSql))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutPassThroughNonSelect",
+                "QueryDef.Connect put on a saved pass-through query with non-SELECT SQL is not recorded (qualified.md R-CAT-1 CAT-Q r-q45 Open; evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
+        }
+
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(
+            currentSql,
+            connect: clearingConnect ? null : connect);
+        if (!compiled.Succeeded)
+        {
+            SqlFailure f = compiled.Failure!;
+            return f.IsNotModelled
+                ? CallResult.Fail(Failure.NotModelled(f.NotModelled!, f.Message))
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefConnectClearInvalidJetSql",
+                    $"QueryDef.Connect = '' on stored SQL failing Jet parse ({f.Number}: {f.Message}) is not recorded (evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
+        }
+        if (clearingConnect && compiled.Family != QueryFamily.Select)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectClearTargetFamily",
+                $"QueryDef.Connect = '' recompiling to {compiled.Family} is not recorded (only PassThrough -> SELECT is recorded in evidence/r-q45-querydef-stream-rollback/qd-put-connect-returns-accdb, qd-put-connect-returns-mdb)"));
+        }
+        if (compiled.Rows!.Any(static r => r.Attribute == QueryAttributes.Parameter && r.Flag is 19 or 20))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryDefConnectPutParameterType",
+                "QueryDef.Connect put with PARAMETERS BigInt (19) or DateTime2 (20) is not recorded"));
+        }
+        if (HasAccdbOnlyCreateQueryDefShape(compiled, out string? accdbOnlyConnRefusalName, out string? accdbOnlyConnRefusalDetail))
+        {
+            return CallResult.Fail(Failure.NotModelled(accdbOnlyConnRefusalName!, "QueryDef.Connect put: " + accdbOnlyConnRefusalDetail));
+        }
+        if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
+        {
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Connect put: " + writerFailure));
+        }
+        ulong nowBits = SchemaWriter.DateBits(DateTime.Now);
+        var request = new UpdateQueryDefSqlRequest(existing.Name, compiled.Family, compiled.Rows!);
+        SchemaOutcome outcome = writer.UpdateQueryDefSql(workspace, request, nowBits);
+        if (outcome.Refused is { } refused)
+        {
+            if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } staleRefused)
+            {
+                return CallResult.Fail(Failure.NotImplemented(staleRefused));
+            }
+            return refused.Error switch
+            {
+                3265 => CallResult.Fail(Failure.Dao(3265, "DAO.QueryDef", DaoErrors.ItemNotFound)),
+                _ => CallResult.Fail(Failure.NotImplemented("QueryDef.Connect put: " + refused.NotWritten)),
+            };
+        }
+        AcceptOutcome accepted = outcome.Accepted;
+        if (outcome.PublishedAny && SchemaPublished(outcome.ExtentPages) is { } stale)
+        {
+            return CallResult.Fail(Failure.NotImplemented(stale));
+        }
+        if (accepted.Error is { } error)
+        {
+            return EditPublication.Published(error);
+        }
+        if (accepted.Open != MutationOpen.None)
+        {
+            return EditPublication.Open(accepted.Open, accepted.Detail);
+        }
+        Engine.IdleCalledForDeferredQueryDef = false;
+
+        if (Queries?.Queries.FirstOrDefault(q => q.Entry.Id == existing.Entry.Id) is not { } updatedQuery)
+        {
+            return CallResult.Fail(Failure.NotImplemented("QueryDef.Connect put published the query, but it could not be read back from MSysQueries: " + _queriesFailure));
+        }
+
+        int? priorType = queryDef.SessionTypeOverride ?? (existing.Family is { } oldFamily ? (int)oldFamily : null);
+        if (priorType is int sessionType)
+        {
+            _sessionQueryTypeOverrides.TryAdd(existing.Entry.Id, sessionType);
+        }
+        _sessionSavedSqlOverrides.Remove(existing.Entry.Id);
+        SqlSchemaGeneration++;
+        queryDef.ApplySavedSqlUpdate(updatedQuery, verbatimSql: null);
+        _queryDefs?.Relist();
+        return CallResult.Nothing;
+    }
+
+    private static bool IsLeadingSelectKeyword(string sql)
+    {
+        ReadOnlySpan<char> trimmed = sql.AsSpan().TrimStart();
+        return trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+            && (trimmed.Length == 6 || (!char.IsLetterOrDigit(trimmed[6]) && trimmed[6] != '_'));
     }
 }
 

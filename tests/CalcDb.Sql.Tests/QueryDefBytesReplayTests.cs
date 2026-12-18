@@ -6,6 +6,7 @@ using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
+using CalcDb.Corpus;
 
 namespace CalcDb.Sql.Tests;
 
@@ -364,7 +365,6 @@ public sealed class QueryDefBytesReplayTests
     [Fact]
     public void Stretch2_refusals_fail_by_name_without_writing()
     {
-        // 1. SQL put introducing an external LVAL Expression (> 32 UTF-16 units) refuses without writing (r-q39 Open).
         byte[] afterQ1 = ReadSnapshots("sql-put-accdb")["pg1"];
         // 1b. SQL put to UNION succeeds (r-q62-ready-gate/querydef-union-sql-rewrite-and-orderby-accdb 083e1da065.a1).
         using (var udb = new WritableSqlFixture(afterQ1))
@@ -379,14 +379,17 @@ public sealed class QueryDefBytesReplayTests
             Assert.Equal("SELECT ID FROM T UNION SELECT V FROM T;\r\n", QuerySql.Render(qAfterUnion).Text);
         }
 
+        // 1. SQL put introducing a single SingleRow external LVAL Expression (> 32 UTF-16 units) now succeeds
+        //    (evidence/r-q45-querydef-stream-rollback/qd-sql-inline-to-lval-accdb); chained (> 3816 bytes) still refuses without writing.
         using (var db = new WritableSqlFixture(afterQ1))
         {
-            QueryDefinitionCompilation longExpr = QueryDefinitionCompiler.Compile("SELECT ID FROM T WHERE W = 'aaaaaaaaaaaaaaaaaaaaaaaaaaa'");
-            Assert.True(longExpr.Succeeded);
-            SchemaOutcome res = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("Q1", longExpr.Family, longExpr.Rows!), 0);
+            string chainedLiteral = new('a', 2000);
+            QueryDefinitionCompilation chainedExpr = QueryDefinitionCompiler.Compile($"SELECT ID FROM T WHERE W = '{chainedLiteral}'");
+            Assert.True(chainedExpr.Succeeded);
+            SchemaOutcome res = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("Q1", chainedExpr.Family, chainedExpr.Rows!), 0);
             Assert.NotNull(res.Refused);
-            Assert.Contains("LVAL Expression", res.Refused.Value.NotWritten, StringComparison.Ordinal);
-            AssertImageEqual("sql-put-long-expr-refused", afterQ1, db.Image.Snapshot());
+            Assert.Contains("chained", res.Refused.Value.NotWritten, StringComparison.Ordinal);
+            AssertImageEqual("sql-put-chained-expr-refused", afterQ1, db.Image.Snapshot());
 
             // SQL put inside BeginTrans refuses without writing.
             Assert.Null(db.Workspace.BeginTrans());
@@ -437,16 +440,17 @@ public sealed class QueryDefBytesReplayTests
             Assert.Contains(cat.Entries, e => e.Name == "Q2");
         }
 
-        // 3. Delete on a query owning an external Expression LVAL page succeeds (r-q60), while SQL put replacing
-        // external Expression LVAL remains refused without writing.
+        // 3. Delete on a query owning an external Expression LVAL page succeeds (r-q60); SQL put replacing
+        //    SingleRow external Expression LVAL with inline also succeeds on SELECT -> SELECT (r-q45), while
+        //    replacing it on a family change (SELECT -> UPDATE) still refuses without writing.
         byte[] longExprClosed = ReadSnapshots("expr-len-33-accdb")["pg2"];
         using (var db = new WritableSqlFixture(longExprClosed))
         {
-            QueryDefinitionCompilation shortSql = QueryDefinitionCompiler.Compile("SELECT ID FROM T");
-            SchemaOutcome exprPut = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("Q1", shortSql.Family, shortSql.Rows!), 0);
+            QueryDefinitionCompilation updSql = QueryDefinitionCompiler.Compile("UPDATE T SET V = 1 WHERE ID = 1");
+            SchemaOutcome exprPut = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db.Workspace, new UpdateQueryDefSqlRequest("Q1", updSql.Family, updSql.Rows!), 0);
             Assert.False(exprPut.Succeeded);
-            Assert.Contains("external LVAL Expression", exprPut.Accepted.Detail ?? exprPut.Refused?.NotWritten, StringComparison.Ordinal);
-            AssertImageEqual("sql-put-replace-expr-lval-refused", longExprClosed, db.Image.Snapshot());
+            Assert.Contains("non-SELECT transition", exprPut.Accepted.Detail ?? exprPut.Refused?.NotWritten, StringComparison.Ordinal);
+            AssertImageEqual("sql-put-replace-expr-lval-nonselect-refused", longExprClosed, db.Image.Snapshot());
 
             SchemaOutcome exprDel = db.OpenSchemaWriter(out _)!.DeleteQueryDef(db.Workspace, "Q1", out _);
             Assert.True(exprDel.Succeeded, exprDel.Refused?.NotWritten ?? exprDel.Accepted.Detail);
@@ -636,9 +640,9 @@ public sealed class QueryDefBytesReplayTests
         return null;
     }
 
-    private static Dictionary<string, byte[]> ReadSnapshots(string question)
+    private static Dictionary<string, byte[]> ReadSnapshots(string question, string card = "r-q39-querydef-bytes")
     {
-        string folder = Path.Combine(SqlFixture.Root(), "evidence", "r-q39-querydef-bytes", question);
+        string folder = Path.Combine(SqlFixture.Root(), "evidence", card, question);
         string record = Directory.GetFiles(folder, "*.a1.json").Single();
         using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(record));
         var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -705,5 +709,203 @@ public sealed class QueryDefBytesReplayTests
             }
         }
         Assert.True(diffs.Count == 0, $"{label}: {diffs.Count} diff line(s):\n" + string.Join("\n", diffs.Take(60)));
+    }
+
+    [Theory]
+    [InlineData("qd-sql-inline-to-lval-accdb", "SELECT ID FROM T WHERE W = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'")]
+    [InlineData("qd-sql-lval-to-inline-accdb", "SELECT ID FROM T WHERE W = 'short'")]
+    [InlineData("qd-sql-lval-to-lval-accdb", "SELECT ID FROM T WHERE W = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'")]
+    public void R_q45_sql_put_lval_accdb_matches_ace_byte_exact_and_native_image(string question, string newSql)
+    {
+        Dictionary<string, byte[]> snaps = ReadSnapshots(question, "r-q45-querydef-stream-rollback");
+        byte[] pg1 = snaps["pg1"];
+        byte[] pg2o = snaps["pg2o"];
+        byte[] pg2c = snaps["pg2c"];
+
+        (_, _, ulong upd) = ExtractQueryDates(pg2o, "Q1");
+        QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile(newSql, connect: null);
+        Assert.True(compiled.Succeeded, compiled.Failure?.ToString());
+
+        using var db = new WritableSqlFixture(pg1);
+        SchemaOutcome outcome = db.OpenSchemaWriter(out _)!.UpdateQueryDefSql(
+            db.Workspace,
+            new UpdateQueryDefSqlRequest("Q1", compiled.Family, compiled.Rows!),
+            upd);
+        Assert.True(outcome.Succeeded, outcome.Refused?.NotWritten ?? outcome.Accepted.Detail);
+        db.OnSchemaPublished(outcome.ExtentPages);
+
+        AssertImageEqual($"{question} (pg2o)", pg2o, db.Image.Snapshot());
+        NativeImageVerdict openVerdict = NativeImageComparison.Compare(pg2o, db.Image.Snapshot(), D);
+        Assert.All(openVerdict.Findings, f => Assert.Equal("AllocationUnreachableAllocatedPage", f.Code));
+
+        (MutationOpen closeOpen, string? closeDetail) = db.Workspace.PublishCloseCommit(db.Cache);
+        Assert.Equal(MutationOpen.None, closeOpen);
+        Assert.Null(closeDetail);
+
+        AssertImageEqual($"{question} (pg2c)", pg2c, db.Image.Snapshot());
+        Assert.Empty(NativeImageComparison.Compare(pg2c, db.Image.Snapshot(), D).Findings);
+    }
+
+    [Fact]
+    public void R_q45_sql_put_lval_roundtrip_mdb_matches_ace_byte_exact_and_native_image()
+    {
+        Dictionary<string, byte[]> snaps = ReadSnapshots("qd-sql-lval-roundtrip-mdb", "r-q45-querydef-stream-rollback");
+        string longSql = "SELECT ID FROM T WHERE W = '" + new string('a', 164) + "'";
+        string shortSql = "SELECT ID FROM T WHERE W = 'short'";
+
+        // Session 2: inline -> LVAL
+        (_, _, ulong upd1) = ExtractQueryDates(snaps["pg2o"], "Q1");
+        QueryDefinitionCompilation comp1 = QueryDefinitionCompiler.Compile(longSql, connect: null);
+        Assert.True(comp1.Succeeded);
+        byte[] afterS2;
+        using (var db2 = new WritableSqlFixture(snaps["pg1"]))
+        {
+            SchemaOutcome o1 = db2.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db2.Workspace, new UpdateQueryDefSqlRequest("Q1", comp1.Family, comp1.Rows!), upd1);
+            Assert.True(o1.Succeeded, o1.Refused?.NotWritten ?? o1.Accepted.Detail);
+            db2.OnSchemaPublished(o1.ExtentPages);
+            AssertImageEqual("qd-sql-lval-roundtrip-mdb (pg2o)", snaps["pg2o"], db2.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg2o"], db2.Image.Snapshot(), D).Findings);
+            Assert.Equal(MutationOpen.None, db2.Workspace.PublishCloseCommit(db2.Cache).Open);
+            afterS2 = db2.Image.Snapshot();
+            AssertImageEqual("qd-sql-lval-roundtrip-mdb (pg2c)", snaps["pg2c"], afterS2);
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg2c"], afterS2, D).Findings);
+        }
+
+        // Session 3: LVAL -> inline
+        (_, _, ulong upd2) = ExtractQueryDates(snaps["pg3o"], "Q1");
+        QueryDefinitionCompilation comp2 = QueryDefinitionCompiler.Compile(shortSql, connect: null);
+        Assert.True(comp2.Succeeded);
+        using (var db3 = new WritableSqlFixture(afterS2))
+        {
+            SchemaOutcome o2 = db3.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db3.Workspace, new UpdateQueryDefSqlRequest("Q1", comp2.Family, comp2.Rows!), upd2);
+            Assert.True(o2.Succeeded, o2.Refused?.NotWritten ?? o2.Accepted.Detail);
+            db3.OnSchemaPublished(o2.ExtentPages);
+            AssertImageEqual("qd-sql-lval-roundtrip-mdb (pg3o)", snaps["pg3o"], db3.Image.Snapshot());
+            Assert.All(
+                NativeImageComparison.Compare(snaps["pg3o"], db3.Image.Snapshot(), D).Findings,
+                f => Assert.Equal("AllocationUnreachableAllocatedPage", f.Code));
+            Assert.Equal(MutationOpen.None, db3.Workspace.PublishCloseCommit(db3.Cache).Open);
+            AssertImageEqual("qd-sql-lval-roundtrip-mdb (pg3c)", snaps["pg3c"], db3.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg3c"], db3.Image.Snapshot(), D).Findings);
+        }
+    }
+
+    [Fact]
+    public void R_q45_put_name_mdb_matches_ace_byte_exact_and_native_image()
+    {
+        Dictionary<string, byte[]> snaps = ReadSnapshots("qd-put-name-mdb", "r-q45-querydef-stream-rollback");
+        (_, _, ulong upd) = ExtractQueryDates(snaps["pg2"], "Q1Renamed");
+        using var db = new WritableSqlFixture(snaps["pg1"]);
+        SchemaOutcome o = db.OpenSchemaWriter(out _)!.RenameQueryDef(
+            db.Workspace,
+            new RenameQueryDefRequest("Q1", "Q1Renamed", SchemaRoute.Dao),
+            upd);
+        Assert.True(o.Succeeded, o.Refused?.NotWritten ?? o.Accepted.Detail);
+        db.OnSchemaPublished(o.ExtentPages);
+        AssertImageEqual("qd-put-name-mdb (pg2)", snaps["pg2"], db.Image.Snapshot());
+        Assert.Empty(NativeImageComparison.Compare(snaps["pg2"], db.Image.Snapshot(), D).Findings);
+        Assert.False(db.Workspace.NeedsCloseCommit(db.Cache));
+        AssertImageEqual("qd-put-name-mdb (pg3)", snaps["pg3"], db.Image.Snapshot());
+        Assert.Empty(NativeImageComparison.Compare(snaps["pg3"], db.Image.Snapshot(), D).Findings);
+    }
+
+    [Theory]
+    [InlineData("qd-put-connect-returns-accdb")]
+    [InlineData("qd-put-connect-returns-mdb")]
+    public void R_q45_put_connect_matches_ace_byte_exact_and_native_image(string question)
+    {
+        Dictionary<string, byte[]> snaps = ReadSnapshots(question, "r-q45-querydef-stream-rollback");
+
+        // S2: SELECT -> PassThrough ("ODBC;DSN=CalcDbProbeNoSuchDsn;")
+        (_, _, ulong upd2) = ExtractQueryDates(snaps["pg2o"], "Q1");
+        QueryDefinitionCompilation c2 = QueryDefinitionCompiler.Compile("SELECT *\r\nFROM T;\r\n", connect: "ODBC;DSN=CalcDbProbeNoSuchDsn;");
+        Assert.True(c2.Succeeded);
+        byte[] afterS2;
+        using (var db2 = new WritableSqlFixture(snaps["pg1"]))
+        {
+            SchemaOutcome o2 = db2.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db2.Workspace, new UpdateQueryDefSqlRequest("Q1", c2.Family, c2.Rows!), upd2);
+            Assert.True(o2.Succeeded, o2.Refused?.NotWritten ?? o2.Accepted.Detail);
+            db2.OnSchemaPublished(o2.ExtentPages);
+            AssertImageEqual($"{question} (pg2o)", snaps["pg2o"], db2.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg2o"], db2.Image.Snapshot(), D).Findings);
+            Assert.Equal(MutationOpen.None, db2.Workspace.PublishCloseCommit(db2.Cache).Open);
+            afterS2 = db2.Image.Snapshot();
+            AssertImageEqual($"{question} (pg2c)", snaps["pg2c"], afterS2);
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg2c"], afterS2, D).Findings);
+        }
+
+        // S4: PassThrough -> PassThrough ("ODBC;DSN=CalcDbProbeOtherDsn;")
+        (_, _, ulong upd4) = ExtractQueryDates(snaps["pg4o"], "Q1");
+        QueryDefinitionCompilation c4 = QueryDefinitionCompiler.Compile("SELECT *\r\nFROM T;\r\n", connect: "ODBC;DSN=CalcDbProbeOtherDsn;");
+        Assert.True(c4.Succeeded);
+        byte[] afterS4;
+        using (var db4 = new WritableSqlFixture(afterS2))
+        {
+            SchemaOutcome o4 = db4.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db4.Workspace, new UpdateQueryDefSqlRequest("Q1", c4.Family, c4.Rows!), upd4);
+            Assert.True(o4.Succeeded, o4.Refused?.NotWritten ?? o4.Accepted.Detail);
+            db4.OnSchemaPublished(o4.ExtentPages);
+            AssertImageEqual($"{question} (pg4o)", snaps["pg4o"], db4.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg4o"], db4.Image.Snapshot(), D).Findings);
+            Assert.Equal(MutationOpen.None, db4.Workspace.PublishCloseCommit(db4.Cache).Open);
+            afterS4 = db4.Image.Snapshot();
+            AssertImageEqual($"{question} (pg4c)", snaps["pg4c"], afterS4);
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg4c"], afterS4, D).Findings);
+        }
+
+        // S5: PassThrough -> SELECT (Connect = "")
+        (_, _, ulong upd5) = ExtractQueryDates(snaps["pg5o"], "Q1");
+        QueryDefinitionCompilation c5 = QueryDefinitionCompiler.Compile("SELECT *\r\nFROM T;\r\n", connect: null);
+        Assert.True(c5.Succeeded);
+        using (var db5 = new WritableSqlFixture(afterS4))
+        {
+            SchemaOutcome o5 = db5.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db5.Workspace, new UpdateQueryDefSqlRequest("Q1", c5.Family, c5.Rows!), upd5);
+            Assert.True(o5.Succeeded, o5.Refused?.NotWritten ?? o5.Accepted.Detail);
+            db5.OnSchemaPublished(o5.ExtentPages);
+            AssertImageEqual($"{question} (pg5o)", snaps["pg5o"], db5.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg5o"], db5.Image.Snapshot(), D).Findings);
+            Assert.Equal(MutationOpen.None, db5.Workspace.PublishCloseCommit(db5.Cache).Open);
+            AssertImageEqual($"{question} (pg5c)", snaps["pg5c"], db5.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg5c"], db5.Image.Snapshot(), D).Findings);
+        }
+    }
+
+    [Fact]
+    public void R_q45_sql_put_passthrough_accdb_matches_ace_byte_exact_and_native_image()
+    {
+        Dictionary<string, byte[]> snaps = ReadSnapshots("qd-sql-put-passthrough-accdb", "r-q45-querydef-stream-rollback");
+
+        // S2: QPass.SQL = "SELECT 2"
+        (_, _, ulong upd2) = ExtractQueryDates(snaps["pg2"], "QPass");
+        QueryDefinitionCompilation c2 = QueryDefinitionCompiler.Compile("SELECT 2", connect: "ODBC;DSN=CalcDbProbeNoSuchDsn;");
+        Assert.True(c2.Succeeded);
+        byte[] afterS2;
+        using (var db2 = new WritableSqlFixture(snaps["pg1"]))
+        {
+            SchemaOutcome o2 = db2.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db2.Workspace, new UpdateQueryDefSqlRequest("QPass", c2.Family, c2.Rows!), upd2);
+            Assert.True(o2.Succeeded, o2.Refused?.NotWritten ?? o2.Accepted.Detail);
+            db2.OnSchemaPublished(o2.ExtentPages);
+            AssertImageEqual("qd-sql-put-passthrough-accdb (pg2)", snaps["pg2"], db2.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg2"], db2.Image.Snapshot(), D).Findings);
+            Assert.Equal(MutationOpen.None, db2.Workspace.PublishCloseCommit(db2.Cache).Open);
+            afterS2 = db2.Image.Snapshot();
+            AssertImageEqual("qd-sql-put-passthrough-accdb (pg3)", snaps["pg3"], afterS2);
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg3"], afterS2, D).Findings);
+        }
+
+        // S4: QPass.SQL = "SELECT 3"
+        (_, _, ulong upd4) = ExtractQueryDates(snaps["pg6"], "QPass");
+        QueryDefinitionCompilation c4 = QueryDefinitionCompiler.Compile("SELECT 3", connect: "ODBC;DSN=CalcDbProbeNoSuchDsn;");
+        Assert.True(c4.Succeeded);
+        using (var db4 = new WritableSqlFixture(afterS2))
+        {
+            SchemaOutcome o4 = db4.OpenSchemaWriter(out _)!.UpdateQueryDefSql(db4.Workspace, new UpdateQueryDefSqlRequest("QPass", c4.Family, c4.Rows!), upd4);
+            Assert.True(o4.Succeeded, o4.Refused?.NotWritten ?? o4.Accepted.Detail);
+            db4.OnSchemaPublished(o4.ExtentPages);
+            AssertImageEqual("qd-sql-put-passthrough-accdb (pg6)", snaps["pg6"], db4.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg6"], db4.Image.Snapshot(), D).Findings);
+            Assert.Equal(MutationOpen.None, db4.Workspace.PublishCloseCommit(db4.Cache).Open);
+            AssertImageEqual("qd-sql-put-passthrough-accdb (pg7)", snaps["pg7"], db4.Image.Snapshot());
+            Assert.Empty(NativeImageComparison.Compare(snaps["pg7"], db4.Image.Snapshot(), D).Findings);
+        }
     }
 }
