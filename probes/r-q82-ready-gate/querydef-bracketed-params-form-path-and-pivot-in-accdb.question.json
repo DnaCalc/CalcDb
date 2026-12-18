@@ -1,0 +1,147 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb",
+  "bookRefs": ["R-CAT-1", "R-SQL-1", "R-SQL-2", "R-EXPR-1"],
+  "description": "Fresh ACCDB with Orders(OrderID LONG PK, OrderDate DATETIME, Category TEXT(20), Qtr TEXT(10), Amt CURRENCY) and 4 rows. Keeps full page bytes (including MSysObjects and MSysQueries pages) before and after CreateQueryDef for qDateRange (bracketed PARAMETERS), qFormBang (Forms![Sales Dialog]!StartDate), qFormDotBang ([__Subform1].Form!OrderID Value), and qPivotIn (TRANSFORM ... PIVOT Qtr In ('Q1','Q2','Q3','Q4')). Captures QueryDef.SQL/Type/Parameters metadata, unbracketed vs bracketed Parameters lookup on qDateRange, parameterized execution of qDateRange, and DAO OpenRecordset(4) execution of qPivotIn.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-qd-params-pivot.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Orders (OrderID LONG CONSTRAINT PK_Orders PRIMARY KEY, OrderDate DATETIME, Category TEXT(20), Qtr TEXT(10), Amt CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders (OrderID, OrderDate, Category, Qtr, Amt) VALUES (1, #2025-01-15#, 'Beverages', 'Q1', 100.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders (OrderID, OrderDate, Category, Qtr, Amt) VALUES (2, #2025-04-20#, 'Beverages', 'Q2', 200.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders (OrderID, OrderDate, Category, Qtr, Amt) VALUES (3, #2025-07-10#, 'Condiments', 'Q3', 150.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Orders (OrderID, OrderDate, Category, Qtr, Amt) VALUES (4, #2025-02-05#, 'Condiments', 'Q1', 50.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+
+    {"op": "observeFiles", "label": "before-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q82-qd-params-pivot.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-qd-params-pivot.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbq"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qDateRange"},
+      {"type": "bstr", "text": "PARAMETERS [Beginning Date] DateTime, [Ending Date] DateTime; SELECT OrderID, Amt FROM Orders WHERE OrderDate Between [Beginning Date] And [Ending Date] ORDER BY OrderID"}
+    ], "bind": "q1"},
+    {"op": "release", "target": "q1"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qFormBang"},
+      {"type": "bstr", "text": "PARAMETERS Forms![Sales Dialog]!StartDate DateTime; SELECT OrderID FROM Orders WHERE OrderDate >= Forms![Sales Dialog]!StartDate"}
+    ], "bind": "q2"},
+    {"op": "release", "target": "q2"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qFormDotBang"},
+      {"type": "bstr", "text": "PARAMETERS [__Subform1].Form!OrderID Value; SELECT OrderID FROM Orders WHERE [__Subform1].Form!OrderID = OrderID"}
+    ], "bind": "q3"},
+    {"op": "release", "target": "q3"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qPivotIn"},
+      {"type": "bstr", "text": "TRANSFORM Sum(Orders.Amt) AS SumOfAmt SELECT Orders.Category FROM Orders GROUP BY Orders.Category PIVOT Orders.Qtr In (\"Q1\",\"Q2\",\"Q3\",\"Q4\")"}
+    ], "bind": "q4"},
+    {"op": "release", "target": "q4"},
+    {"op": "invoke", "target": "dbq", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbq"},
+
+    {"op": "observeFiles", "label": "after-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q82-qd-params-pivot.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-qd-params-pivot.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbr"},
+
+    {"op": "invoke", "target": "dbr", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds"},
+    {"op": "invoke", "target": "qds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "qds", "bind": "qd", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "qd", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "SQL", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "qps"},
+      {"op": "invoke", "target": "qps", "member": "Count", "kind": "propertyGet", "args": []},
+      {"op": "forEachItem", "target": "qps", "bind": "qp", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "qp", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "qp", "member": "Type", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "qps"}
+    ]},
+
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "qDateRange"}], "bind": "qdDR"},
+    {"op": "invoke", "target": "qdDR", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "drps"},
+    {"op": "invoke", "target": "drps", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Beginning Date"}], "bind": "pUnbr"},
+    {"op": "invoke", "target": "pUnbr", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pUnbr", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "pUnbr"},
+    {"op": "invoke", "target": "drps", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "[Beginning Date]"}], "bind": "pBr1"},
+    {"op": "invoke", "target": "pBr1", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pBr1", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pBr1", "member": "Value", "kind": "propertyPut", "args": [{"type": "date", "bits": "40e64b4000000000"}]},
+    {"op": "release", "target": "pBr1"},
+    {"op": "invoke", "target": "drps", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "[Ending Date]"}], "bind": "pBr2"},
+    {"op": "invoke", "target": "pBr2", "member": "Value", "kind": "propertyPut", "args": [{"type": "date", "bits": "40e65a4000000000"}]},
+    {"op": "release", "target": "pBr2"},
+    {"op": "release", "target": "drps"},
+
+    {"op": "invoke", "target": "qdDR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "i4", "value": 4}], "bind": "rsDR"},
+    {"op": "loopUntil", "target": "rsDR", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsDR", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsDR", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsDR", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsDR"},
+    {"op": "release", "target": "qdDR"},
+
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "qFormBang"}], "bind": "qdFB"},
+    {"op": "invoke", "target": "qdFB", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "fbps"},
+    {"op": "invoke", "target": "fbps", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Forms![Sales Dialog]!StartDate"}], "bind": "pFB"},
+    {"op": "invoke", "target": "pFB", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pFB", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "pFB"},
+    {"op": "release", "target": "fbps"},
+    {"op": "release", "target": "qdFB"},
+
+    {"op": "invoke", "target": "qds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "qFormDotBang"}], "bind": "qdFDB"},
+    {"op": "invoke", "target": "qdFDB", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "fdbps"},
+    {"op": "invoke", "target": "fdbps", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "[__Subform1].Form!OrderID"}], "bind": "pFDB"},
+    {"op": "invoke", "target": "pFDB", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pFDB", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "pFDB"},
+    {"op": "release", "target": "fdbps"},
+    {"op": "release", "target": "qdFDB"},
+    {"op": "release", "target": "qds"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qPivotIn"}, {"type": "i4", "value": 4}], "bind": "rsPiv"},
+    {"op": "invoke", "target": "rsPiv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsPiv"},
+    {"op": "forEachItem", "target": "fsPiv", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsPiv"},
+    {"op": "loopUntil", "target": "rsPiv", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsPiv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsPiv", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsPiv", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsPiv"},
+
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbr"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

@@ -1,0 +1,151 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q82-ready-gate/ado-filter-affected-records-after-updatebatch-accdb",
+  "bookRefs": ["R-ADO-1", "ADO-VIEW", "ADO-BATCH-SCOPE"],
+  "description": "Fresh ACCDB with Customers(ID LONG PK, Name TEXT(30), City TEXT(30)) and 6 rows (Alice..Frank). Opens Client BatchOptimistic (3,3,4), modifies ID=1 and ID=3, filters adFilterPendingRecords(1), calls UpdateBatch(adAffectGroup=2), checks RecordCount under adFilterPendingRecords then adFilterAffectedRecords(2) with Status and row values, resets adFilterNone(0), modifies ID=2 and AddNew ID=7, calls UpdateBatch(adAffectAll=3), checks adFilterAffectedRecords(2) with Status and row values, then modifies ID=4, calls CancelBatch(adAffectAll=3), and checks adFilterAffectedRecords(2). Keeps full page bytes before and after batch updates.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ado-filter-affected.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Customers (ID LONG CONSTRAINT PK_Customers PRIMARY KEY, Name TEXT(30), City TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (ID, Name, City) VALUES (1, 'Alice', 'Paris')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (ID, Name, City) VALUES (2, 'Bob', 'London')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (ID, Name, City) VALUES (3, 'Carol', 'Berlin')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (ID, Name, City) VALUES (4, 'Dave', 'Madrid')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (ID, Name, City) VALUES (5, 'Eve', 'Vienna')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (ID, Name, City) VALUES (6, 'Frank', 'Lisbon')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+
+    {"op": "observeFiles", "label": "before-batch", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q82-ado-filter-affected.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cds"},
+    {"op": "invoke", "target": "cds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q82-ado-filter-affected.accdb"}]},
+    {"op": "release", "target": "cds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rs"},
+    {"op": "invoke", "target": "rs", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rs", "member": "Open", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ID, Name, City FROM Customers ORDER BY ID"},
+      {"type": "object", "name": "cn"},
+      {"type": "i4", "value": 3},
+      {"type": "i4", "value": 4},
+      {"type": "i4", "value": 1}
+    ]},
+    {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+    {"op": "invoke", "target": "fs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ID"}], "bind": "fId"},
+    {"op": "invoke", "target": "fs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Name"}], "bind": "fName"},
+    {"op": "invoke", "target": "fs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "City"}], "bind": "fCity"},
+
+    {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Nice"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Bordeaux"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "Filter", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "loopUntil", "target": "rs", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs", "member": "Status", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fName", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+
+    {"op": "invoke", "target": "rs", "member": "UpdateBatch", "kind": "method", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "Filter", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "loopUntil", "target": "rs", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs", "member": "Status", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fName", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+
+    {"op": "invoke", "target": "rs", "member": "Filter", "kind": "propertyPut", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Lyon"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 7}]},
+    {"op": "invoke", "target": "fName", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Grace"}]},
+    {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Paris"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "UpdateBatch", "kind": "method", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rs", "member": "Filter", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "loopUntil", "target": "rs", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs", "member": "Status", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fName", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+
+    {"op": "invoke", "target": "rs", "member": "Filter", "kind": "propertyPut", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Rome"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "CancelBatch", "kind": "method", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rs", "member": "Filter", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rs", "member": "RecordCount", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "BOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rs", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "loopUntil", "target": "rs", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs", "member": "Status", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fId", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fName", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fCity", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rs", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+
+    {"op": "release", "target": "fCity"}, {"op": "release", "target": "fName"}, {"op": "release", "target": "fId"}, {"op": "release", "target": "fs"},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs"},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-batch", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q82-ado-filter-affected.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"}
+  ]
+}

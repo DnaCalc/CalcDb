@@ -1,0 +1,94 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q82-ready-gate/sql-arith-long-double-sub-and-sum-diff-accdb",
+  "bookRefs": ["R-SQL-1", "R-EXPR-1", "R-SQL-2"],
+  "description": "Fresh ACCDB with LineItems(ID LONG PK, Grp TEXT(10), Price DOUBLE, Discount DOUBLE, Qty LONG, Cost LONG, Fee CURRENCY, SShort SHORT, SSingle SINGLE) and 4 rows (including Null in Discount/Cost). Captures Field Name/Type/Size and row values for grouped Sum(Price * (1 - Discount)), Sum(1 - Discount), Sum(Qty - Cost), Sum(Qty + Cost), row-level arithmetic (1 - Discount, Discount - 1, Qty - Cost, Qty + Cost, Price * (1 - Discount), Fee * (1 - Discount), SShort - 1, SSingle - 1), and grouped Sum(SShort - 1), Sum(SSingle - 1), Sum(Fee * (1 - Discount)).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-sql-arith-sum.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE LineItems (ID LONG CONSTRAINT PK_LineItems PRIMARY KEY, Grp TEXT(10), Price DOUBLE, Discount DOUBLE, Qty LONG, Cost LONG, Fee CURRENCY, SShort SHORT, SSingle SINGLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO LineItems (ID, Grp, Price, Discount, Qty, Cost, Fee, SShort, SSingle) VALUES (1, 'A', 100.0, 0.1, 10, 4, 25.50, 5, 2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO LineItems (ID, Grp, Price, Discount, Qty, Cost, Fee, SShort, SSingle) VALUES (2, 'A', 200.0, 0.25, 20, 7, 40.00, 8, 3.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO LineItems (ID, Grp, Price, Discount, Qty, Cost, Fee, SShort, SSingle) VALUES (3, 'B', 150.0, Null, 15, Null, 10.25, 3, 1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO LineItems (ID, Grp, Price, Discount, Qty, Cost, Fee, SShort, SSingle) VALUES (4, 'B', 50.0, 0.2, 5, 2, 12.00, 4, 4.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Grp, Sum(Price * (1 - Discount)) AS Rev, Sum(1 - Discount) AS SumOneMinusDisc, Sum(Qty - Cost) AS SumLongDiff, Sum(Qty + Cost) AS SumLongAdd FROM LineItems GROUP BY Grp ORDER BY Grp"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsA"},
+    {"op": "invoke", "target": "rsA", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA"},
+    {"op": "forEachItem", "target": "fsA", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsA"},
+    {"op": "loopUntil", "target": "rsA", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsA", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsA", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ID, 1 - Discount AS OneMinusD, Discount - 1 AS DMinusOne, Qty - Cost AS LngDiff, Qty + Cost AS LngAdd, Price * (1 - Discount) AS RowRev, Fee * (1 - Discount) AS CurRev, SShort - 1 AS ShDiff, SSingle - 1 AS SngDiff FROM LineItems ORDER BY ID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsB"},
+    {"op": "invoke", "target": "rsB", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB"},
+    {"op": "forEachItem", "target": "fsB", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsB"},
+    {"op": "loopUntil", "target": "rsB", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsB", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsB", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Grp, Sum(SShort - 1) AS SumShDiff, Sum(SSingle - 1) AS SumSngDiff, Sum(Fee * (1 - Discount)) AS SumCurRev FROM LineItems GROUP BY Grp ORDER BY Grp"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsC"},
+    {"op": "invoke", "target": "rsC", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsC"},
+    {"op": "forEachItem", "target": "fsC", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsC"},
+    {"op": "loopUntil", "target": "rsC", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsC", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsC", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsC", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsC"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

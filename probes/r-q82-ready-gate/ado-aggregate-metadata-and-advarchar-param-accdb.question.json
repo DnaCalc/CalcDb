@@ -1,0 +1,244 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb",
+  "bookRefs": ["R-ADO-1", "ADO-PROPS", "ADO-PARAM"],
+  "description": "Fresh ACCDB with Metrics(ID LONG PK, Grp TEXT(10), DblVal DOUBLE, CurVal CURRENCY, LngVal LONG, NameCol TEXT(20)) and 4 rows across groups A/B. Opens ungrouped and grouped Min/Max/StDev/Var/StDevP/VarP aggregates via ADO on both Server Keyset (2,1,3) and Client Static (3,3,1), capturing Field Name/Type/DefinedSize/Precision/NumericScale/Attributes/Value. Also executes parameterized ADODB.Command queries with CreateParameter for adVarChar(200), adVarWChar(202), adChar(129), adWChar(130) at Size=20 plus adVarChar at Size=-1 and Size=0.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ado-agg-param.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Metrics (ID LONG CONSTRAINT PK_Metrics PRIMARY KEY, Grp TEXT(10), DblVal DOUBLE, CurVal CURRENCY, LngVal LONG, NameCol TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Metrics (ID, Grp, DblVal, CurVal, LngVal, NameCol) VALUES (1, 'A', 10.5, 100.25, 10, 'Alpha')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Metrics (ID, Grp, DblVal, CurVal, LngVal, NameCol) VALUES (2, 'A', 20.5, 200.75, 20, 'Beta')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Metrics (ID, Grp, DblVal, CurVal, LngVal, NameCol) VALUES (3, 'B', 30.0, 300.50, 30, 'Alpha')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Metrics (ID, Grp, DblVal, CurVal, LngVal, NameCol) VALUES (4, 'B', 50.0, 400.00, 40, 'Gamma')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cds"},
+    {"op": "invoke", "target": "cds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q82-ado-agg-param.accdb"}]},
+    {"op": "release", "target": "cds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rsU1"},
+    {"op": "invoke", "target": "rsU1", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rsU1", "member": "Open", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Min(DblVal) AS MnD, Max(DblVal) AS MxD, StDev(DblVal) AS SdD, Var(DblVal) AS VrD, StDevP(DblVal) AS SdpD, VarP(DblVal) AS VrpD, Min(CurVal) AS MnC, Max(LngVal) AS MxL FROM Metrics"},
+      {"type": "object", "name": "cn"},
+      {"type": "i4", "value": 1},
+      {"type": "i4", "value": 3},
+      {"type": "i4", "value": 1}
+    ]},
+    {"op": "invoke", "target": "rsU1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsU1"},
+    {"op": "forEachItem", "target": "fsU1", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "DefinedSize", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Precision", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "NumericScale", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsU1"},
+    {"op": "invoke", "target": "rsU1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsU1"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rsU2"},
+    {"op": "invoke", "target": "rsU2", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rsU2", "member": "Open", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Min(DblVal) AS MnD, Max(DblVal) AS MxD, StDev(DblVal) AS SdD, Var(DblVal) AS VrD, StDevP(DblVal) AS SdpD, VarP(DblVal) AS VrpD, Min(CurVal) AS MnC, Max(LngVal) AS MxL FROM Metrics"},
+      {"type": "object", "name": "cn"},
+      {"type": "i4", "value": 3},
+      {"type": "i4", "value": 1},
+      {"type": "i4", "value": 1}
+    ]},
+    {"op": "invoke", "target": "rsU2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsU2"},
+    {"op": "forEachItem", "target": "fsU2", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "DefinedSize", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Precision", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "NumericScale", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsU2"},
+    {"op": "invoke", "target": "rsU2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsU2"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rsG1"},
+    {"op": "invoke", "target": "rsG1", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "rsG1", "member": "Open", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Grp, Min(DblVal) AS MnD, Max(DblVal) AS MxD, StDev(DblVal) AS SdD, Var(DblVal) AS VrD FROM Metrics GROUP BY Grp ORDER BY Grp"},
+      {"type": "object", "name": "cn"},
+      {"type": "i4", "value": 1},
+      {"type": "i4", "value": 3},
+      {"type": "i4", "value": 1}
+    ]},
+    {"op": "invoke", "target": "rsG1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsG1"},
+    {"op": "forEachItem", "target": "fsG1", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "DefinedSize", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Precision", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "NumericScale", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsG1"},
+    {"op": "loopUntil", "target": "rsG1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsG1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsG1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsG1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsG1"},
+
+    {"op": "create", "progId": "ADODB.Recordset", "bind": "rsG2"},
+    {"op": "invoke", "target": "rsG2", "member": "CursorLocation", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "rsG2", "member": "Open", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Grp, Min(DblVal) AS MnD, Max(DblVal) AS MxD, StDev(DblVal) AS SdD, Var(DblVal) AS VrD FROM Metrics GROUP BY Grp ORDER BY Grp"},
+      {"type": "object", "name": "cn"},
+      {"type": "i4", "value": 3},
+      {"type": "i4", "value": 1},
+      {"type": "i4", "value": 1}
+    ]},
+    {"op": "invoke", "target": "rsG2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsG2"},
+    {"op": "forEachItem", "target": "fsG2", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "DefinedSize", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Precision", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "NumericScale", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsG2"},
+    {"op": "loopUntil", "target": "rsG2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsG2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsG2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsG2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsG2"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "c200"},
+    {"op": "invoke", "target": "c200", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "c200", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, NameCol FROM Metrics WHERE NameCol = ? ORDER BY ID"}]},
+    {"op": "invoke", "target": "c200", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c200", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "p1"}, {"type": "i4", "value": 200}, {"type": "i4", "value": 1}, {"type": "i4", "value": 20}, {"type": "bstr", "text": "Alpha"}], "bind": "p200"},
+    {"op": "invoke", "target": "c200", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "ps200"},
+    {"op": "invoke", "target": "ps200", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "p200"}]},
+    {"op": "invoke", "target": "c200", "member": "Execute", "kind": "method", "args": [], "bind": "r200"},
+    {"op": "loopUntil", "target": "r200", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "r200", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "r200", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r200", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r200"},
+    {"op": "release", "target": "p200"}, {"op": "release", "target": "ps200"}, {"op": "release", "target": "c200"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "c202"},
+    {"op": "invoke", "target": "c202", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "c202", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, NameCol FROM Metrics WHERE NameCol = ? ORDER BY ID"}]},
+    {"op": "invoke", "target": "c202", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c202", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "p1"}, {"type": "i4", "value": 202}, {"type": "i4", "value": 1}, {"type": "i4", "value": 20}, {"type": "bstr", "text": "Alpha"}], "bind": "p202"},
+    {"op": "invoke", "target": "c202", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "ps202"},
+    {"op": "invoke", "target": "ps202", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "p202"}]},
+    {"op": "invoke", "target": "c202", "member": "Execute", "kind": "method", "args": [], "bind": "r202"},
+    {"op": "loopUntil", "target": "r202", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "r202", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "r202", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r202", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r202"},
+    {"op": "release", "target": "p202"}, {"op": "release", "target": "ps202"}, {"op": "release", "target": "c202"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "c129"},
+    {"op": "invoke", "target": "c129", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "c129", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, NameCol FROM Metrics WHERE NameCol = ? ORDER BY ID"}]},
+    {"op": "invoke", "target": "c129", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c129", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "p1"}, {"type": "i4", "value": 129}, {"type": "i4", "value": 1}, {"type": "i4", "value": 20}, {"type": "bstr", "text": "Alpha"}], "bind": "p129"},
+    {"op": "invoke", "target": "c129", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "ps129"},
+    {"op": "invoke", "target": "ps129", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "p129"}]},
+    {"op": "invoke", "target": "c129", "member": "Execute", "kind": "method", "args": [], "bind": "r129"},
+    {"op": "loopUntil", "target": "r129", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "r129", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "r129", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r129", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r129"},
+    {"op": "release", "target": "p129"}, {"op": "release", "target": "ps129"}, {"op": "release", "target": "c129"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "c130"},
+    {"op": "invoke", "target": "c130", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "c130", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, NameCol FROM Metrics WHERE NameCol = ? ORDER BY ID"}]},
+    {"op": "invoke", "target": "c130", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c130", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "p1"}, {"type": "i4", "value": 130}, {"type": "i4", "value": 1}, {"type": "i4", "value": 20}, {"type": "bstr", "text": "Alpha"}], "bind": "p130"},
+    {"op": "invoke", "target": "c130", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "ps130"},
+    {"op": "invoke", "target": "ps130", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "p130"}]},
+    {"op": "invoke", "target": "c130", "member": "Execute", "kind": "method", "args": [], "bind": "r130"},
+    {"op": "loopUntil", "target": "r130", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "r130", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "r130", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r130", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r130"},
+    {"op": "release", "target": "p130"}, {"op": "release", "target": "ps130"}, {"op": "release", "target": "c130"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "c200m1"},
+    {"op": "invoke", "target": "c200m1", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "c200m1", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, NameCol FROM Metrics WHERE NameCol = ? ORDER BY ID"}]},
+    {"op": "invoke", "target": "c200m1", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c200m1", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "p1"}, {"type": "i4", "value": 200}, {"type": "i4", "value": 1}, {"type": "i4", "value": -1}, {"type": "bstr", "text": "Alpha"}], "bind": "p200m1"},
+    {"op": "invoke", "target": "c200m1", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "ps200m1"},
+    {"op": "invoke", "target": "ps200m1", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "p200m1"}]},
+    {"op": "invoke", "target": "c200m1", "member": "Execute", "kind": "method", "args": [], "bind": "r200m1"},
+    {"op": "loopUntil", "target": "r200m1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "r200m1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "r200m1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r200m1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "r200m1"},
+    {"op": "release", "target": "p200m1"}, {"op": "release", "target": "ps200m1"}, {"op": "release", "target": "c200m1"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "c200z"},
+    {"op": "invoke", "target": "c200z", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "c200z", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "SELECT ID, NameCol FROM Metrics WHERE NameCol = ? ORDER BY ID"}]},
+    {"op": "invoke", "target": "c200z", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "c200z", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "p1"}, {"type": "i4", "value": 200}, {"type": "i4", "value": 1}, {"type": "i4", "value": 0}, {"type": "bstr", "text": "Alpha"}], "bind": "p200z"},
+    {"op": "invoke", "target": "c200z", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "ps200z"},
+    {"op": "invoke", "target": "ps200z", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "p200z"}]},
+    {"op": "invoke", "target": "c200z", "member": "Execute", "kind": "method", "args": []},
+    {"op": "release", "target": "p200z"}, {"op": "release", "target": "ps200z"}, {"op": "release", "target": "c200z"},
+
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

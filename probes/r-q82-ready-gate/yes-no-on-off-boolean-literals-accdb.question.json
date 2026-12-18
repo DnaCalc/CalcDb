@@ -1,0 +1,152 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q82-ready-gate/yes-no-on-off-boolean-literals-accdb",
+  "bookRefs": ["R-SQL-1", "R-EXPR-1", "R-CURSOR-1"],
+  "description": "Fresh ACCDB with Products(ProductID LONG PK, ProductName TEXT(40), Discontinued YESNO) and Shadow(ID LONG PK, [Yes] LONG, [No] LONG). Reads field metadata (Name, Type, Size) and values for Yes/No/On/Off/True/False boolean literals in WHERE (including aliased table with Discontinued = No), SELECT projection, column-shadowing discriminator (SELECT Yes, No, [Yes], [No] FROM Shadow), and DAO dynaset FindFirst with Discontinued = No/Yes/Off/On.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-yes-no-on-off.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Products (ProductID LONG CONSTRAINT PK_Products PRIMARY KEY, ProductName TEXT(40), Discontinued YESNO)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Products (ProductID, ProductName, Discontinued) VALUES (1, 'Chai', False)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Products (ProductID, ProductName, Discontinued) VALUES (2, 'Chang', True)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Products (ProductID, ProductName, Discontinued) VALUES (3, 'Aniseed Syrup', False)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Shadow (ID LONG CONSTRAINT PK_Shadow PRIMARY KEY, [Yes] LONG, [No] LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Shadow (ID, [Yes], [No]) VALUES (1, 10, 20)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT [Product List].ProductID, [Product List].ProductName FROM Products AS [Product List] WHERE ((([Product List].Discontinued)=No)) ORDER BY [Product List].ProductName"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsA"},
+    {"op": "invoke", "target": "rsA", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA"},
+    {"op": "forEachItem", "target": "fsA", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsA"},
+    {"op": "loopUntil", "target": "rsA", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsA", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsA", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ProductID, ProductName FROM Products WHERE Discontinued = Yes ORDER BY ProductID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsB1"},
+    {"op": "loopUntil", "target": "rsB1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsB1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsB1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ProductID, ProductName FROM Products WHERE Discontinued = On ORDER BY ProductID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsB2"},
+    {"op": "loopUntil", "target": "rsB2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsB2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsB2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ProductID, ProductName FROM Products WHERE Discontinued = Off ORDER BY ProductID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsB3"},
+    {"op": "loopUntil", "target": "rsB3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsB3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsB3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Yes AS Y, No AS N, On AS O1, Off AS O0, True AS T, False AS F FROM Products WHERE ProductID = 1"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsC"},
+    {"op": "invoke", "target": "rsC", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsC"},
+    {"op": "forEachItem", "target": "fsC", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsC"},
+    {"op": "invoke", "target": "rsC", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsC"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT Yes, No, [Yes], [No] FROM Shadow WHERE ID = 1"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsD"},
+    {"op": "invoke", "target": "rsD", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsD"},
+    {"op": "forEachItem", "target": "fsD", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsD"},
+    {"op": "invoke", "target": "rsD", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsD"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT ProductID, ProductName, Discontinued FROM Products ORDER BY ProductID"},
+      {"type": "i4", "value": 2}
+    ], "bind": "rsE"},
+    {"op": "invoke", "target": "rsE", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsE"},
+    {"op": "invoke", "target": "fsE", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ProductID"}], "bind": "fPid"},
+    {"op": "invoke", "target": "fsE", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Discontinued"}], "bind": "fDisc"},
+
+    {"op": "invoke", "target": "rsE", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "Discontinued = No"}]},
+    {"op": "invoke", "target": "rsE", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fPid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fDisc", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rsE", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "Discontinued = Yes"}]},
+    {"op": "invoke", "target": "rsE", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fPid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fDisc", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rsE", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "Discontinued = Off"}]},
+    {"op": "invoke", "target": "rsE", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fPid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fDisc", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "rsE", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "Discontinued = On"}]},
+    {"op": "invoke", "target": "rsE", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fPid", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fDisc", "member": "Value", "kind": "propertyGet", "args": []},
+
+    {"op": "release", "target": "fDisc"}, {"op": "release", "target": "fPid"}, {"op": "release", "target": "fsE"},
+    {"op": "invoke", "target": "rsE", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsE"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

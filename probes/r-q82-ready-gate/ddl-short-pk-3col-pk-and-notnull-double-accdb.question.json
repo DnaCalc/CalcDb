@@ -1,0 +1,157 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb",
+  "bookRefs": ["R-CAT-1", "R-DDL-1", "R-SQL-2"],
+  "description": "Fresh ACCDB capturing full page bytes before and after each CREATE TABLE via DAO Execute: (a) TShortPk(Code SHORT PRIMARY KEY, Label TEXT(20)) and TSmallIntPk(Code SMALLINT PRIMARY KEY, Label TEXT(20)); (b) T3Pk(A LONG, B SHORT, C TEXT(10), Val DOUBLE, CONSTRAINT PK_T3 PRIMARY KEY (A, B, C)) with duplicate PK (3022), Null key col, and TableDefs('T3Pk').Indexes inspection; (c) TNotNullNums(ID COUNTER PRIMARY KEY, NByte BYTE NOT NULL, NShort SHORT NOT NULL, NLong LONG NOT NULL, NSingle SINGLE NOT NULL, NDouble DOUBLE NOT NULL, NCur CURRENCY NOT NULL, NDt DATETIME NOT NULL) verifying Field.Required on every column, valid insert, and Null insert failure on NDouble and NCur.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ddl-pk-notnull.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "before-ddl", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q82-ddl-pk-notnull.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ddl-pk-notnull.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TShortPk (Code SHORT PRIMARY KEY, Label TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+
+    {"op": "observeFiles", "label": "after-tshortpk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q82-ddl-pk-notnull.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ddl-pk-notnull.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TSmallIntPk (Code SMALLINT PRIMARY KEY, Label TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db2"},
+
+    {"op": "observeFiles", "label": "after-tsmallintpk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q82-ddl-pk-notnull.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ddl-pk-notnull.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db3"},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T3Pk (A LONG, B SHORT, C TEXT(10), Val DOUBLE, CONSTRAINT PK_T3 PRIMARY KEY (A, B, C))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db3"},
+
+    {"op": "observeFiles", "label": "after-t3pk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "work:q82-ddl-pk-notnull.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ddl-pk-notnull.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db4"},
+    {"op": "invoke", "target": "db4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TNotNullNums (ID COUNTER PRIMARY KEY, NByte BYTE NOT NULL, NShort SHORT NOT NULL, NLong LONG NOT NULL, NSingle SINGLE NOT NULL, NDouble DOUBLE NOT NULL, NCur CURRENCY NOT NULL, NDt DATETIME NOT NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db4"},
+
+    {"op": "observeFiles", "label": "after-tnotnullnums", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p4", "file": "work:q82-ddl-pk-notnull.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q82-ddl-pk-notnull.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db5"},
+
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TShortPk (Code, Label) VALUES (1, 'One')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TShortPk (Code, Label) VALUES (1, 'Dup')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSmallIntPk (Code, Label) VALUES (2, 'Two')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T3Pk (A, B, C, Val) VALUES (1, 10, 'x', 1.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T3Pk (A, B, C, Val) VALUES (1, 10, 'y', 2.5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T3Pk (A, B, C, Val) VALUES (1, 10, 'x', 9.9)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T3Pk (A, B, C, Val) VALUES (Null, 10, 'z', 3.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T3Pk (A, B, C, Val) VALUES (2, 20, Null, 4.0)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db5", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TShortPk"}], "bind": "tdSp"},
+    {"op": "invoke", "target": "tdSp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsSp"},
+    {"op": "forEachItem", "target": "fsSp", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsSp"},
+    {"op": "invoke", "target": "tdSp", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixSp"},
+    {"op": "forEachItem", "target": "ixSp", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixfs"},
+      {"op": "forEachItem", "target": "ixfs", "bind": "ixf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "ixf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "ixf", "member": "Attributes", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixfs"}
+    ]},
+    {"op": "release", "target": "ixSp"}, {"op": "release", "target": "tdSp"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TSmallIntPk"}], "bind": "tdSi"},
+    {"op": "invoke", "target": "tdSi", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsSi"},
+    {"op": "forEachItem", "target": "fsSi", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsSi"}, {"op": "release", "target": "tdSi"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T3Pk"}], "bind": "td3"},
+    {"op": "invoke", "target": "td3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs3"},
+    {"op": "forEachItem", "target": "fs3", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs3"},
+    {"op": "invoke", "target": "td3", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ix3"},
+    {"op": "forEachItem", "target": "ix3", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixfs"},
+      {"op": "forEachItem", "target": "ixfs", "bind": "ixf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "ixf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "ixf", "member": "Attributes", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixfs"}
+    ]},
+    {"op": "release", "target": "ix3"}, {"op": "release", "target": "td3"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TNotNullNums"}], "bind": "tdNn"},
+    {"op": "invoke", "target": "tdNn", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsNn"},
+    {"op": "forEachItem", "target": "fsNn", "bind": "f", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsNn"}, {"op": "release", "target": "tdNn"},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNotNullNums (NByte, NShort, NLong, NSingle, NDouble, NCur, NDt) VALUES (1, 2, 3, 1.5, 2.5, 3.25, #2025-05-01#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNotNullNums (NByte, NShort, NLong, NSingle, NDouble, NCur, NDt) VALUES (1, 2, 3, 1.5, Null, 3.25, #2025-05-01#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNotNullNums (NByte, NShort, NLong, NSingle, NDouble, NCur, NDt) VALUES (1, 2, 3, 1.5, 2.5, Null, #2025-05-01#)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db5"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-verify", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p5", "file": "work:q82-ddl-pk-notnull.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p5"}
+  ]
+}
