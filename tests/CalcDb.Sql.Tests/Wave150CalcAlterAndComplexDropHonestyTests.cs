@@ -73,6 +73,13 @@ public sealed class Wave150CalcAlterAndComplexDropHonestyTests
         Assert.Contains("NotModelled.DdlAlterColumnOnCalculatedTable", setReq.Failure.Message, StringComparison.Ordinal);
         Assert.Equal(beforeCall77, db.Image.Snapshot());
 
+        // Gate 4 Finding 3: ModifyTypeOrSize combined with NOT NULL (SetRequired: true) must NOT slip into 3799.
+        ActionOutcome widenNotNull = ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN S TEXT(50) NOT NULL", db);
+        Assert.False(widenNotNull.Succeeded);
+        Assert.True(widenNotNull.Failure!.IsNotModelled);
+        Assert.Contains("NotModelled.DdlAlterColumnOnCalculatedTable", widenNotNull.Failure.Message, StringComparison.Ordinal);
+        Assert.Equal(beforeCall77, db.Image.Snapshot());
+
         ActionOutcome reseed = ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN ID COUNTER(10, 1)", db);
         Assert.False(reseed.Succeeded);
         Assert.True(reseed.Failure!.IsNotModelled);
@@ -149,6 +156,18 @@ public sealed class Wave150CalcAlterAndComplexDropHonestyTests
         Assert.True(dropTags2.Failure!.IsNotModelled);
         Assert.Equal("NotModelled.DdlDropComplexColumn", dropTags2.Failure.NotModelled);
         Assert.Equal(beforeDrops, db.Image.Snapshot());
+
+        // Gate 4 Finding 1: direct SchemaWriter.AlterDropColumn (SQL and DAO routes) also refuses Complex (0x12)
+        // columns as NotModelled.DdlDropComplexColumn before the 3280 index check, writing 0 B.
+        SchemaWriter swDirect = db.OpenSchemaWriter(out _)!;
+        foreach (SchemaRoute route in new[] { SchemaRoute.Sql, SchemaRoute.Dao })
+        {
+            SchemaOutcome directDrop = swDirect.AlterDropColumn(db.Workspace, new AlterDropColumnRequest("T2", "Extra", route), db.NowDateBits());
+            Assert.False(directDrop.Succeeded);
+            Assert.Null(directDrop.Refused?.Error);
+            Assert.StartsWith("NotModelled.DdlDropComplexColumn:", directDrop.Refused?.NotWritten, StringComparison.Ordinal);
+            Assert.Equal(beforeDrops, db.Image.Snapshot());
+        }
 
         // Control: dropping indexed PK column ID still raises ACE 3280 with 0 B written.
         ActionOutcome dropId = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN ID", db);
