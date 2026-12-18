@@ -1608,7 +1608,7 @@ internal static class ActionRoute
     }
 
     /// <summary>Run a QueryDef's bound action plan with the QueryDef's parameter values (missing ones: 3061, SQL-B).</summary>
-    public static CallResult Execute(DatabaseObject database, DaoObject caller, BoundAction plan, int options, IReadOnlyList<NativeVariant?> values, ref int recordsAffected)
+    public static CallResult Execute(DatabaseObject database, DaoObject caller, BoundAction plan, int options, IReadOnlyList<NativeVariant?> values, ref int recordsAffected, bool allowRecordedDaoBigIntParameters = false)
     {
         if (database.SchemaFailure is { } stale)
         {
@@ -1632,7 +1632,7 @@ internal static class ActionRoute
             return denied;
         }
         database.Sql.ClearLastLinkedError();
-        ActionOutcome outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef);
+        ActionOutcome outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {
             recordsAffected = 0;

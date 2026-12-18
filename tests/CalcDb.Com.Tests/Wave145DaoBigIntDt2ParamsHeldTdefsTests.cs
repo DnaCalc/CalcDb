@@ -14,7 +14,7 @@ namespace CalcDb.Com.Tests;
 /// <c>W-08/dao-inventory</c>):
 /// <list type="bullet">
 ///   <item><c>evidence/r-q79-ready-gate/querydef-bigint-dt2-sql-readback</c> (<c>121853796c.a1</c> calls 7–88)</item>
-///   <item><c>evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb</c> (<c>20a9cbf2ff.a2</c> calls 7–183; <c>QBiIns.Execute</c> stays deferred in <c>ActionExecutor</c>)</item>
+///   <item><c>evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb</c> (<c>20a9cbf2ff.a2</c> calls 7–230, including <c>QBiIns.Execute(128)</c>)</item>
 ///   <item><c>evidence/r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb</c> (<c>28265f92f3.a2</c> calls 7–236)</item>
 ///   <item><c>evidence/r-q49-dt2-draftprops/held-tabledefs-dao-mutations-accdb</c> (<c>546194ac37.a2</c> calls 7–141) and <c>evidence/r-q49-dt2-draftprops/held-tabledefs-dao-mutations-mdb</c> (<c>48a1866035.a2</c> calls 7–141)</item>
 /// </list>
@@ -284,17 +284,42 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
             Assert.True(BoolOf(Get(rrs, "EOF")));
             Assert.Null(Method(rrs, "Close").Failure);
 
-            // Calls 184-192: QBiIns binds parameters cleanly; ActionExecutor.cs (owned by Track 2) keeps Execute refused until Wave 146.
+            // Calls 184-200: QBiIns binds pid=99 and pv="9223372036854775806" (stored as VT_I8 9223372036854775806);
+            // Execute(128) succeeds with RecordsAffected=1 and writes (99, 0) per ACE 16.0.20625.20044 (20a9cbf2ff.a2 #192-#225).
             DefinitionCollection iprs = Recover<DefinitionCollection>(Get(qins, "Parameters"));
-            Assert.Null(Put(Recover<ParameterObject>(Get(iprs, "Item", "pid")), "Value", 99).Failure);
-            Assert.Null(Put(Recover<ParameterObject>(Get(iprs, "Item", "pv")), "Value", "9223372036854775806").Failure);
-            Failure? insFail = Method(qins, "Execute", DbFailOnError).Failure;
-            Assert.Equal(FailureKind.NotModelled, insFail?.Kind);
-            Assert.StartsWith("NotModelled.BigIntParameterExecution", insFail?.Description);
+            ParameterObject ipid = Recover<ParameterObject>(Get(iprs, "Item", "pid"));
+            ParameterObject ipv = Recover<ParameterObject>(Get(iprs, "Item", "pv"));
+            Assert.Null(Put(ipid, "Value", 99).Failure);
+            Assert.Null(Put(ipv, "Value", "9223372036854775806").Failure);
+            Assert.Equal(9223372036854775806L, LongOf(Get(ipv, "Value")));
+            Assert.Null(Method(qins, "Execute", DbFailOnError).Failure);
+            Assert.Equal(1, IntOf(Get(qins, "RecordsAffected")));
+            Assert.Equal(9223372036854775806L, LongOf(Get(ipv, "Value")));
         }
         finally
         {
             Assert.Null(Method(db, "Close").Failure);
+        }
+
+        // Calls 216-229: reopen read-only and verify row ID=99 was persisted with B = VT_I8 0 (20a9cbf2ff.a2 #216-#228).
+        DatabaseObject dbr7 = Recover<DatabaseObject>(Method(eng, "OpenDatabase", path, false, true));
+        try
+        {
+            SelectRecordsetObject drs8 = Recover<SelectRecordsetObject>(Method(dbr7, "OpenRecordset", "SELECT ID, B FROM T WHERE ID = 99", DbOpenSnapshot));
+            SelectFieldsObject drs8f = Recover<SelectFieldsObject>(Get(drs8, "Fields"));
+            Assert.Equal(2, IntOf(Get(drs8f, "Count")));
+            VerifyFieldMeta(drs8f, 0, "ID", 4, 4, 1);
+            VerifyFieldMeta(drs8f, 1, "B", 16, 8, 2);
+            Assert.False(BoolOf(Get(drs8, "EOF")));
+            Assert.Equal(99, IntOf(Get(Recover<SelectFieldObject>(Get(drs8f, "Item", 0)), "Value")));
+            Assert.Equal(0L, LongOf(Get(Recover<SelectFieldObject>(Get(drs8f, "Item", 1)), "Value")));
+            Assert.Null(Method(drs8, "MoveNext").Failure);
+            Assert.True(BoolOf(Get(drs8, "EOF")));
+            Assert.Null(Method(drs8, "Close").Failure);
+        }
+        finally
+        {
+            Assert.Null(Method(dbr7, "Close").Failure);
         }
     }
 

@@ -177,7 +177,7 @@ public static unsafe class ActionExecutor
         }
         using (plan)
         {
-            return Execute(plan, database, options, parameters, source, acceptsFailure, abortOnSuccess, cancellationToken);
+            return Execute(plan, database, options, parameters, source, acceptsFailure, abortOnSuccess, cancellationToken: cancellationToken);
         }
     }
 
@@ -190,6 +190,7 @@ public static unsafe class ActionExecutor
         ActionErrorSource source = ActionErrorSource.Database,
         Func<SqlFailure, bool>? acceptsFailure = null,
         bool abortOnSuccess = false,
+        bool allowRecordedDaoBigIntParameters = false,
         CancellationToken cancellationToken = default)
     {
         bool validPassThrough = (options & DbSqlPassThrough) != 0 && source == ActionErrorSource.Database;
@@ -252,20 +253,25 @@ public static unsafe class ActionExecutor
             // evidence/r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb call 292 (QDtIns: 1 of 2 set -> "Expected 2.").
             return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, 3061, SqlMessages.TooFewParameters(plan.Parameters.Count)));
         }
-        for (int i = 0; i < plan.Parameters.Count; i++)
+        if (!TryBindRecordedBigIntParameters(
+                plan,
+                options,
+                source,
+                abortOnSuccess,
+                allowRecordedDaoBigIntParameters,
+                parameters,
+                out bool[]? zeroOutBigIntParams,
+                out SqlFailure? bigIntFailure))
         {
-            if (plan.Parameters[i].DaoType == 19)
-            {
-                // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, bi-params-ado-cmd-accdb:
-                // ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0 during action execution; refuse explicitly.
-                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.BigIntParameterExecution", $"executing an action query with bound BigInt parameter '{plan.Parameters[i].Name}' (ACE 16.0.20625.20044 evaluates non-Null BigInt parameters as 0)"));
-            }
+            return ActionOutcome.Fail(bigIntFailure!);
         }
 
         var paramValues = new NativeVariant[plan.Parameters.Count];
         for (int i = 0; i < paramValues.Length; i++)
         {
-            paramValues[i] = SelectValues.Copy(parameters![i]!.Value);
+            paramValues[i] = zeroOutBigIntParams is not null && zeroOutBigIntParams[i]
+                ? new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 }
+                : SelectValues.Copy(parameters![i]!.Value);
         }
 
         bool failOnError = (options & DbFailOnError) != 0;
@@ -663,6 +669,120 @@ public static unsafe class ActionExecutor
             }
         }
         return $"Field already exists in table '{tableName}'.";
+    }
+
+    /// <summary>
+    /// Admits the sealed ACE 16 saved-DAO action shape with a declared <c>BigInt</c> (<c>DaoType == 19</c>) parameter
+    /// (<c>QBiIns</c>: <c>PARAMETERS pid Long, pv BigInt; INSERT INTO T (ID, B) VALUES (pid, pv);</c> executed via
+    /// <c>QueryDef.Execute(128)</c> on a shared read/write ACCDB at transaction depth 0:
+    /// <c>evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb</c>, <c>20a9cbf2ff.a2</c> calls 184–225 and kept
+    /// pages 42/44/46, where ACE 16.0.20625.20044 stores exact <c>VT_I8</c> on <c>Parameter.Value</c> but evaluates the
+    /// non-Null <c>BigInt</c> parameter as <c>VT_I8 0</c> during execution) and refuses every unrecorded neighbouring
+    /// route, option, statement kind, target column type, expression form, or parameter value by name
+    /// (<c>NotModelled.BigIntParameterExecution</c>).
+    /// </summary>
+    private static bool TryBindRecordedBigIntParameters(
+        BoundAction plan,
+        int options,
+        ActionErrorSource source,
+        bool abortOnSuccess,
+        bool allowRecordedDaoBigIntParameters,
+        IReadOnlyList<NativeVariant?>? parameters,
+        out bool[]? zeroOutBigIntParams,
+        out SqlFailure? failure)
+    {
+        zeroOutBigIntParams = null;
+        failure = null;
+        int firstBigInt = -1;
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            if (plan.Parameters[i].DaoType == 19)
+            {
+                firstBigInt = i;
+                break;
+            }
+        }
+        if (firstBigInt < 0)
+        {
+            return true;
+        }
+        SqlFailure Refuse(string detail) =>
+            SqlFailure.Open(
+                SqlPhase.Execute,
+                "NotModelled.BigIntParameterExecution",
+                $"executing an action query with bound BigInt parameter '{plan.Parameters[firstBigInt].Name}': {detail}");
+
+        if (!allowRecordedDaoBigIntParameters
+            || source != ActionErrorSource.QueryDef
+            || abortOnSuccess
+            || options != DbFailOnError)
+        {
+            failure = Refuse("only saved shared ACCDB DAO QueryDef.Execute(dbFailOnError) at transaction depth 0 is recorded (evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb)");
+            return false;
+        }
+        if (plan.Kind != ActionKind.InsertValues
+            || plan.Subqueries.Count > 0
+            || plan.InsertColumns.Count != plan.InsertValues.Count)
+        {
+            failure = Refuse("only plain single-table INSERT INTO ... VALUES (...) is recorded (evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb)");
+            return false;
+        }
+        var zeroOut = new bool[plan.Parameters.Count];
+        int bigIntCount = 0;
+        for (int i = 0; i < plan.Parameters.Count; i++)
+        {
+            QueryParameter p = plan.Parameters[i];
+            if (p.DaoType != 19)
+            {
+                if (!p.Declared || p.DaoType != 4)
+                {
+                    failure = Refuse($"mixing BigInt with {(p.Declared ? $"DaoType {p.DaoType}" : "undeclared")} parameter '{p.Name}' in an action query is not recorded (only Long + BigInt in bi-params-dao-querydef-accdb)");
+                    return false;
+                }
+                continue;
+            }
+            if (!p.Declared)
+            {
+                failure = Refuse("undeclared BigInt parameter in an action query is not recorded");
+                return false;
+            }
+            bigIntCount++;
+            if (bigIntCount > 1)
+            {
+                failure = Refuse("multiple BigInt parameters in an action query are not recorded (only single BigInt param in bi-params-dao-querydef-accdb)");
+                return false;
+            }
+            NativeVariant raw = parameters![i]!.Value;
+            if (raw.Vt != (ushort)VarType.I8)
+            {
+                failure = Refuse($"BigInt action parameter with variant type {(VarType)raw.Vt} is not recorded (only non-Null VT_I8 is recorded in bi-params-dao-querydef-accdb)");
+                return false;
+            }
+            int slot = BoundSelect.ParameterSlot0 + i;
+            bool used = false;
+            for (int v = 0; v < plan.InsertValues.Count; v++)
+            {
+                BoundExpression expr = plan.InsertValues[v];
+                if (!expr.UsesSlotInRange(slot, slot + 1))
+                {
+                    continue;
+                }
+                if (expr.BareSlot != slot || plan.InsertColumns[v].TypeCode != NativeTypes.BigInt)
+                {
+                    failure = Refuse($"BigInt action parameter '{p.Name}' must bind directly to a BIGINT target column in INSERT VALUES");
+                    return false;
+                }
+                used = true;
+            }
+            if (!used)
+            {
+                failure = Refuse($"unused BigInt action parameter '{p.Name}' is not recorded");
+                return false;
+            }
+            zeroOut[i] = true;
+        }
+        zeroOutBigIntParams = zeroOut;
+        return true;
     }
 
     // ---- INSERT INTO ... VALUES (...) ----------------------------------------------------------------------------------

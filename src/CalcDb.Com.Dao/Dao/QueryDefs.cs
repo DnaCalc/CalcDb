@@ -1522,7 +1522,17 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (_action is { } action)
         {
             // r-fix-wire-ado/create-param #1078-#1132: LongText unusable BSTRs keep/read Parameter.Value, then fail 3061 on Execute.
-            return ActionRoute.Execute(Database, this, action, options, EffectiveParameterValues(), ref _recordsAffected);
+            // evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb (20a9cbf2ff.a2 #192): saved shared ACCDB
+            // Append QueryDef Execute(128) at depth 0 admits the recorded BigInt INSERT VALUES shape.
+            bool allowRecordedDaoBigIntParameters = _mode == QueryDefMode.Saved
+                && EffectiveFamily == QueryFamily.Append
+                && Database.Profile.IsAce
+                && !Database.Exclusive
+                && !Database.ReadOnly
+                && !Database.InheritedWritable
+                && Database.Workspace.Transactions.Depth == 0
+                && options == 128;
+            return ActionRoute.Execute(Database, this, action, options, EffectiveParameterValues(), ref _recordsAffected, allowRecordedDaoBigIntParameters);
         }
         if (_planFailure is { } failure)
         {
