@@ -218,6 +218,10 @@ public class ExpressionSchema
         return null;
     }
 
+    /// <summary>Node-aware overload of <see cref="Resolve(string, out ExpressionFailure?)"/> so scopes can inspect raw bracketing without mutable side-channels.</summary>
+    public virtual ColumnBinding? Resolve(SyntaxNode node, out ExpressionFailure? failure) =>
+        Resolve(node.Text!, out failure);
+
     /// <summary>A node the row supplies as a slot value; consulted before the node is bound (none in the table scope).</summary>
     public virtual SlotBinding? Substitute(SyntaxNode node) => null;
 
@@ -2851,7 +2855,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
             Bound result = node.Kind switch
             {
                 SyntaxKind.Literal => Literal(node),
-                SyntaxKind.Name => Field(node, allowBinary, allowGuid, allowComplex),
+                SyntaxKind.Name => Field(node, allowBinary, allowGuid, allowComplex, at),
                 SyntaxKind.Unary => Unary(node, at),
                 SyntaxKind.Binary => Binary(node, at),
                 SyntaxKind.Call => Call(node, at),
@@ -2893,17 +2897,26 @@ public sealed unsafe partial class BoundExpression : IDisposable
         /// A field by name, as the schema resolves it (the table scope: case-insensitive, a qualified name such as F.N is not
         /// resolved: 3070 with the name as written). A name the scope takes as a parameter binds as a Null placeholder.
         /// </summary>
-        private Bound Field(SyntaxNode node, bool allowBinary, bool allowGuid, bool allowComplex)
+        private Bound Field(SyntaxNode node, bool allowBinary, bool allowGuid, bool allowComplex, int at)
         {
-            if (schema.Resolve(node.Text!, out ExpressionFailure? failure) is not { } binding)
+            if (schema.Resolve(node, out ExpressionFailure? failure) is not { } binding)
             {
                 if (failure is not null)
                 {
-                    if (hostContext is not null && DomainCallPlan.IsHostNamespaceReference(node.Text!))
+                    if (failure.Number != 3126 && hostContext is not null && DomainCallPlan.IsHostNamespaceReference(node.Text!))
                     {
                         return BindHostNamespaceOrProperty(node);
                     }
                     throw new BindError(failure with { Site = node.Offset });
+                }
+                if (Query && !node.Bracketed && node.RawText is null
+                    && (node.Text!.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                        || node.Text.Equals("Rnd", StringComparison.OrdinalIgnoreCase)))
+                {
+                    // evidence/r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 225.count, 227, 249.count, 251):
+                    // bare unbracketed Now and Rnd bind as zero-arg Now()/Rnd() in SQL queries when no column or declared
+                    // parameter shadows them, while [Now]/[Rnd] and bare Date/CurrentUser stay implicit parameters.
+                    return Call(new SyntaxNode { Kind = SyntaxKind.Call, Text = node.Text, Offset = node.Offset, Items = [] }, at);
                 }
                 if (hostContext is not null)
                 {

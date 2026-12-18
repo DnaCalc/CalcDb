@@ -492,7 +492,10 @@ public sealed class QueryDefBytesReplayTests
     [InlineData("SELECT ID FROM T WHERE ID = 1 WITH OWNERACCESS OPTION", "NotModelled.QueryDefOwnerAccess")]
     [InlineData("TRANSFORM Count(ID) SELECT V FROM T GROUP BY V PIVOT W IN ('a','b')", "NotModelled.QueryDefPivotIn")]
     [InlineData("SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T UNION SELECT ID FROM T", "NotModelled.QueryDefMultiUnion")]
-    [InlineData("DROP TABLE T", "NotModelled.QueryDefDdlStatement")]
+    // DROP TABLE and ALTER TABLE QueryDefs are now admitted per evidence/r-def-expr-sql/sql-querydef-create-texts
+    // (de3cc11c88.a1 Q29, Q30); DROP INDEX / GRANT / REVOKE remain refused as NotModelled.QueryDefDdlStatement.
+    [InlineData("DROP INDEX IX ON T", "NotModelled.QueryDefDdlStatement")]
+    [InlineData("GRANT SELECT ON T TO Admin", "NotModelled.QueryDefDdlStatement")]
     [InlineData("SELECT [A] AS [My Col] FROM T", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT ID FROM [My Table]", "NotModelled.QueryDefDelimitedIdentifier")]
     [InlineData("SELECT * FROM T WHERE ID > 1 ORDER BY ID", "NotModelled.QueryDefStarWithClauses")]

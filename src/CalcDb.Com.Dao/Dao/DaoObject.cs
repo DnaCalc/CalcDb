@@ -385,7 +385,10 @@ internal sealed class CollectionNames
         _first = new Dictionary<string, int>(names.Count, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < names.Count; i++)
         {
-            string key = normalizeComposed ? names[i].Normalize(System.Text.NormalizationForm.FormC) : names[i];
+            // evidence/r-def-expr-sql/str-sql-text-edge-bytes (ce1931d13d.a1 call 50): unpaired UTF-16 surrogates
+            // (e.g. SELECT 1 AS [\uD800] FROM One) cannot be FormC-normalized by String.Normalize; SafeNormalizeFormC
+            // preserves invalid UTF-16 code units verbatim instead of throwing ArgumentException.
+            string key = normalizeComposed ? CalcDb.Catalog.SchemaWriter.SafeNormalizeFormC(names[i]) : names[i];
             _first.TryAdd(key, i);
         }
         _byChars = _first.GetAlternateLookup<ReadOnlySpan<char>>();
@@ -399,7 +402,7 @@ internal sealed class CollectionNames
         {
             return _byChars.TryGetValue(name, out int i) ? i : null;
         }
-        return _first.TryGetValue(new string(name).Normalize(System.Text.NormalizationForm.FormC), out int j) ? j : null;
+        return _first.TryGetValue(CalcDb.Catalog.SchemaWriter.SafeNormalizeFormC(new string(name)), out int j) ? j : null;
     }
 }
 

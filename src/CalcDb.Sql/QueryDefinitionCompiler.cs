@@ -84,16 +84,16 @@ public static class QueryDefinitionCompiler
         {
             return CompileCrosstab(sql, startFlag);
         }
-        if (lead.Equals("CREATE", StringComparison.OrdinalIgnoreCase))
+        if (lead.Equals("CREATE", StringComparison.OrdinalIgnoreCase)
+            || lead.Equals("ALTER", StringComparison.OrdinalIgnoreCase)
+            || lead.Equals("DROP", StringComparison.OrdinalIgnoreCase))
         {
             return CompileDdl(sql);
         }
-        if (lead.Equals("ALTER", StringComparison.OrdinalIgnoreCase)
-            || lead.Equals("DROP", StringComparison.OrdinalIgnoreCase)
-            || lead.Equals("GRANT", StringComparison.OrdinalIgnoreCase)
+        if (lead.Equals("GRANT", StringComparison.OrdinalIgnoreCase)
             || lead.Equals("REVOKE", StringComparison.OrdinalIgnoreCase))
         {
-            return Open("NotModelled.QueryDefDdlStatement", $"CreateQueryDef of DDL statement starting with '{lead}' (only CREATE TABLE is recorded in r-q39/ddl-accdb)");
+            return Open("NotModelled.QueryDefDdlStatement", $"CreateQueryDef of DDL statement starting with '{lead}' (only CREATE TABLE, DROP TABLE, and ALTER TABLE are recorded in r-q39/ddl-accdb and r-def-expr-sql/sql-querydef-create-texts)");
         }
         if (lead.Equals("PROCEDURE", StringComparison.OrdinalIgnoreCase))
         {
@@ -298,7 +298,18 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses, multiple sources, derived table, or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
         }
-        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true, allowMultiPredicateInnerJoin: startFlag == 0) is { } fromRefusal)
+        bool allowZeroSources = startFlag == 0
+            && select.From.Count == 0
+            && select.Parameters.Count == 0
+            && select.Where is null
+            && select.GroupBy.Count == 0
+            && select.Having is null
+            && select.OrderBy.Count == 0
+            && select.Predicate == SelectPredicate.All
+            && select.Top is null
+            && !select.WithOwnerAccess
+            && select.Items is [{ Alias: null, Star: false }];
+        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true, allowMultiPredicateInnerJoin: startFlag == 0, allowZeroSources: allowZeroSources) is { } fromRefusal)
         {
             return fromRefusal;
         }
@@ -380,13 +391,16 @@ public static class QueryDefinitionCompiler
         out List<QuerySourceSpec> sources,
         out List<QueryJoinSpec> joins,
         bool allowCommaAndDerived = false,
-        bool allowMultiPredicateInnerJoin = false)
+        bool allowMultiPredicateInnerJoin = false,
+        bool allowZeroSources = false)
     {
         sources = [];
         joins = [];
         if (select.From.Count == 0)
         {
-            return Open("NotModelled.QueryDefMultipleSources", "CreateQueryDef with 0 FROM sources");
+            // evidence/r-def-expr-sql/sql-querydef-create-texts (de3cc11c88.a1 call 114 Q21):
+            // plain FROM-less DAO SELECT (`SELECT 1`) emits [Start(0), End, Output(0, Expr)*] with no Source rows.
+            return allowZeroSources ? null : Open("NotModelled.QueryDefMultipleSources", "CreateQueryDef with 0 FROM sources");
         }
         if (select.From.Count > 1)
         {
@@ -1260,14 +1274,58 @@ public static class QueryDefinitionCompiler
         {
             return QueryDefinitionCompilation.Fail(failure!);
         }
-        if (ddl is not CreateTableStatement)
+        if (ddl is not (CreateTableStatement or DropTableStatement or AlterTableStatement))
         {
-            return Open("NotModelled.QueryDefDdlStatement", $"CreateQueryDef of DDL {ddl.GetType().Name} (only CREATE TABLE is recorded in r-q39/ddl-accdb)");
+            return Open("NotModelled.QueryDefDdlStatement", $"CreateQueryDef of DDL {ddl.GetType().Name} (only CREATE TABLE, DROP TABLE, and ALTER TABLE are recorded in r-q39/ddl-accdb and r-def-expr-sql/sql-querydef-create-texts)");
         }
-        // r-q39-querydef-bytes/ddl-accdb: [0x00, 0xFF, 0x01(Flag=7, Expression=sql)].
+        // r-q39-querydef-bytes/ddl-accdb & r-def-expr-sql/sql-querydef-create-texts (Q28/Q29/Q30): [0x00, 0xFF, 0x01(Flag=7, Expression=sql)].
         var b = new RowBuilder();
         b.Add(QueryAttributes.Type, flag: TypeDataDefinition, expression: sql);
         return QueryDefinitionCompilation.Ok(QueryFamily.DataDefinition, b.Build());
+    }
+
+    /// <summary>
+    /// Renders a saved query's SQL text via <see cref="QuerySql.Render"/>, plus the recorded single-output unaliased
+    /// FROM-less DAO SELECT shape (<c>SELECT 1;\r\n</c>, <c>evidence/r-def-expr-sql/sql-querydef-create-texts</c> Q21).
+    /// </summary>
+    public static RenderedSql RenderSql(SavedQuery query)
+    {
+        RenderedSql rendered = QuerySql.Render(query);
+        if (rendered.Text is not null)
+        {
+            return rendered;
+        }
+        if (query.Family != QueryFamily.Select || query.OrderingFailure is not null)
+        {
+            return rendered;
+        }
+        string? outputExpression = null;
+        foreach (QueryRow row in query.Rows)
+        {
+            if (row.Attribute == QueryAttributes.Start)
+            {
+                if ((row.Flag ?? 0) != 0)
+                {
+                    return rendered;
+                }
+                continue;
+            }
+            if (row.Attribute == QueryAttributes.End)
+            {
+                continue;
+            }
+            if (row.Attribute != QueryAttributes.Output
+                || (row.Flag ?? 0) != 0
+                || row.Name1 is not null
+                || row.Name2 is not null
+                || string.IsNullOrEmpty(row.Expression)
+                || outputExpression is not null)
+            {
+                return rendered;
+            }
+            outputExpression = row.Expression;
+        }
+        return outputExpression is not null ? RenderedSql.Of($"SELECT {outputExpression};\r\n") : rendered;
     }
 
     private static QueryDefinitionCompilation? ValidateSingleSource(SelectSyntax select, out string? tableName)

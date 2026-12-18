@@ -1675,7 +1675,7 @@ internal static class ActionRoute
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.ExecutePassThrough", $"Execute of the {query.Family?.ToString() ?? "unclassified"} query '{query.Name}'"));
         }
-        RenderedSql sql = QuerySql.Render(query);
+        RenderedSql sql = QueryDefinitionCompiler.RenderSql(query);
         if (sql.Text is not { } text)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QuerySqlShape", $"the SQL of '{query.Name}': {sql.NotModelled}"));

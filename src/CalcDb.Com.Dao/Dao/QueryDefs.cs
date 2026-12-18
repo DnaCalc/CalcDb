@@ -822,11 +822,11 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             return Text(_savedSqlOverride);
         }
-        RenderedSql sql = QuerySql.Render(_query!);
+        RenderedSql sql = QueryDefinitionCompiler.RenderSql(_query!);
         return sql.Text is { } text ? Text(text) : CallResult.Fail(Failure.NotModelled("NotModelled.QuerySqlShape", $"QueryDef.SQL of '{_query!.Name}': {sql.NotModelled}"));
     }
 
-    private string? EffectiveSqlText() => _mode == QueryDefMode.Saved ? QuerySql.Render(_query!).Text : _rawSql;
+    private string? EffectiveSqlText() => _mode == QueryDefMode.Saved ? QueryDefinitionCompiler.RenderSql(_query!).Text : _rawSql;
 
     /// <summary>
     /// OpenRecordset(Type, Options): the saved or temporary query's recordset, as Database.OpenRecordset opens it, with
@@ -926,7 +926,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
                 && type == 4
                 && (optionsMissing || (optionsDeref.Vt is (ushort)VarType.I2 or (ushort)VarType.I4 && options.Value == 0));
             result = (EffectiveFamily is QueryFamily.Select or QueryFamily.Crosstab || (EffectiveFamily == QueryFamily.Union && (Database.Profile.IsAce ? type is 2 or 4 : type == 4) && options.Value == 0))
-                && plan is not null && QuerySql.Render(_query!).Text is { } text
+                && plan is not null && QueryDefinitionCompiler.RenderSql(_query!).Text is { } text
                 ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters)
                 : Database.OpenSaved(_query!, type, options.Value);
         }

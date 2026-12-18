@@ -119,6 +119,9 @@ public sealed class SourceSlot
     /// <summary>The table's own name, as the catalog spells it, or "" for a derived table.</summary>
     public string TableName { get; }
 
+    /// <summary>Whether the FROM source declared an explicit alias (<c>AS d</c>).</summary>
+    internal bool HasAlias { get; init; }
+
     public TableDefinition Table { get; }
 
     /// <summary>The bound derived table when this slot is <c>(SELECT …)</c>; null for a base table.</summary>
@@ -2358,11 +2361,31 @@ public sealed class BoundSelect : IDisposable
                     return null;
                 }
             }
+            if (!node.Bracketed && node.RawText is null
+                && (name.Equals("Now", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("Rnd", StringComparison.OrdinalIgnoreCase)))
+            {
+                // evidence/r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 225.count, 227, 249.count, 251):
+                // unresolved bare unbracketed Now and Rnd bind as zero-arg functions rather than implicit parameters.
+                return null;
+            }
+            if (IsInvalidBracketedDottedName(node))
+            {
+                // evidence/r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 33.count, 35: WHERE ID = [x.y]):
+                // keep Substitute side-effect-free (do not create an implicit parameter); Resolve(SyntaxNode, ...) reports DAO 3126
+                // directly from node.RawText at the node's own offset, while a valid qualified column like [Dm.ID] resolves above.
+                return null;
+            }
             int index = parameters.FindIndex(p => !p.Declared && p.Is(name));
             if (index < 0)
             {
-                bool bracketed = node.Offset >= 0 && node.Offset < source.Length && source[node.Offset] == '[';
-                parameters.Add(new QueryParameter(bracketed ? $"[{name}]" : name, 10, Declared: false));
+                // evidence/r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 57, 81, 105, 129, 189, 369, 381):
+                // preserve the written per-segment bracket spelling (e.g. [Forms]![F]![C], [Forms]![F]!C, Reports![R]![C],
+                // [Me].x, [NoSuch].[ID], [Dm]![NoSuch]) on implicit parameters.
+                string paramName = node.RawText is { } raw && raw.Contains('[') && !raw.Contains('`')
+                    ? raw
+                    : (node.Offset >= 0 && node.Offset < source.Length && source[node.Offset] == '[' ? $"[{name}]" : name);
+                parameters.Add(new QueryParameter(paramName, 10, Declared: false));
                 index = parameters.Count - 1;
             }
             QueryParameter p = parameters[index];
@@ -2472,6 +2495,24 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             return found;
+        }
+
+        internal static bool IsInvalidBracketedDottedName(SyntaxNode node) =>
+            node.RawText is { } raw
+            && raw.Length >= 3
+            && raw[0] == '['
+            && raw[^1] == ']'
+            && raw.IndexOf(']', 1) == raw.Length - 1
+            && raw.IndexOf('.', 1) > 0;
+
+        public override ColumnBinding? Resolve(SyntaxNode node, out ExpressionFailure? failure)
+        {
+            ColumnBinding? resolved = Resolve(node.Text!, out failure);
+            if (resolved is null && failure is null && IsInvalidBracketedDottedName(node))
+            {
+                failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3126, $"Invalid bracketing of name '{node.RawText!}'.");
+            }
+            return resolved;
         }
 
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
@@ -2754,6 +2795,27 @@ public sealed class BoundSelect : IDisposable
         /// A field outside the keys and aggregates is 3122; any other name is resolved by the input scope, so an unresolved
         /// one is a parameter (r-sql-13b: <c>GROUP BY g ORDER BY n</c> with <c>n</c> an alias fails 3061).
         /// </summary>
+        public override ColumnBinding? Resolve(SyntaxNode node, out ExpressionFailure? failure)
+        {
+            string name = node.Text!;
+            failure = null;
+            if (_complexNames?.Contains(name) != true)
+            {
+                ColumnBinding? resolved = input.Resolve(node, out failure);
+                if (failure is not null)
+                {
+                    return null;
+                }
+                if (resolved is null && !input.TryDerivedColumn(name, out _, out _, out _, out _))
+                {
+                    return null;
+                }
+            }
+            string quoted = CompactExpressionQuote(Item ?? name);
+            failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3122, $"Your query does not include the specified expression '{quoted}' as part of an aggregate function.") with { Subject = name };
+            return null;
+        }
+
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
         {
             failure = null;
@@ -3435,10 +3497,14 @@ public sealed class BoundSelect : IDisposable
             }
             foreach (IGrouping<string, SourceSlot> same in bound.SourceList.Where(s => s.ScopeName.Length > 0).GroupBy(s => s.ScopeName, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
             {
-                // r-sql-13b/join-cross-forms: FROM CX, CX is 3074; a repeated name in a join is not recorded.
+                // r-sql-13b/join-cross-forms: FROM CX, CX is 3074;
+                // r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 call 210): duplicate alias in a JOIN fails 3135;
+                // unaliased repeated tables in a JOIN stay NotModelled.RepeatedSource.
                 return items.Count > 1 && items.All(i => i is TableNode)
                     ? SqlFailure.Ace(SqlPhase.Bind, 3074, $"Cannot repeat table name '{same.First().ScopeName}' in FROM clause.")
-                    : Open("NotModelled.RepeatedSource", $"'{same.Key}' twice in a join");
+                    : items is [JoinNode] && same.Any(static s => s.HasAlias)
+                        ? SqlFailure.Ace(SqlPhase.Bind, 3135, "Syntax error in JOIN operation.")
+                        : Open("NotModelled.RepeatedSource", $"'{same.Key}' twice in a join");
             }
             if (bound.SourceList.Count > 1)
             {
@@ -3498,7 +3564,7 @@ public sealed class BoundSelect : IDisposable
                                         if (viewBindFail is null && viewInner is not null && viewInner.ParameterList.Count == 0)
                                         {
                                             int viewIndex = bound.SourceList.Count;
-                                            bound.SourceList.Add(new SourceSlot(viewIndex, named.ScopeName, viewInner) { SavedQueryName = named.Name });
+                                            bound.SourceList.Add(new SourceSlot(viewIndex, named.ScopeName, viewInner) { SavedQueryName = named.Name, HasAlias = named.Alias is not null });
                                             node = new TableNode(viewIndex);
                                             return null;
                                         }
@@ -3537,7 +3603,7 @@ public sealed class BoundSelect : IDisposable
                         _deferredSystemTableFailure ??= SqlFailure.Ace(SqlPhase.Bind, 3112, SqlMessages.NoReadPermission(named.Name));
                     }
                     int index = bound.SourceList.Count;
-                    bound.SourceList.Add(new SourceSlot(index, named.ScopeName, named.Name, table));
+                    bound.SourceList.Add(new SourceSlot(index, named.ScopeName, named.Name, table) { HasAlias = named.Alias is not null });
                     node = new TableNode(index);
                     return null;
                 case SubquerySource sub:

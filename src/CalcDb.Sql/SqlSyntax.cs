@@ -854,7 +854,7 @@ public static class SqlParser
             return Complexity(fragment);
         }
 
-        private int ScanClauseExpressionEnd(int start, bool skipFirstKeyword = false, bool stopAtFrom = true)
+        private int ScanClauseExpressionEnd(int start, bool skipFirstKeyword = false, bool stopAtFrom = true, bool stopAtAs = true)
         {
             int p = start;
             int depth = 0;
@@ -929,7 +929,7 @@ public static class SqlParser
                                 || word.Equals("UNION", StringComparison.OrdinalIgnoreCase)
                                 || word.Equals("INTO", StringComparison.OrdinalIgnoreCase)
                                 || word.Equals("WITH", StringComparison.OrdinalIgnoreCase)
-                                || word.Equals("AS", StringComparison.OrdinalIgnoreCase)
+                                || (stopAtAs && word.Equals("AS", StringComparison.OrdinalIgnoreCase))
                                 || word.Equals("ASC", StringComparison.OrdinalIgnoreCase)
                                 || word.Equals("DESC", StringComparison.OrdinalIgnoreCase)
                                 || word.Equals("PIVOT", StringComparison.OrdinalIgnoreCase)))
@@ -1130,10 +1130,10 @@ public static class SqlParser
         }
 
         /// <summary>An expression followed by something its clause cannot continue with: ACE reads to the clause end and reports it.</summary>
-        private SqlFailure MissingOperator(int start, bool trimLastChar = false, bool stopAtFrom = true)
+        private SqlFailure MissingOperator(int start, bool trimLastChar = false, bool stopAtFrom = true, bool stopAtAs = true)
         {
             Skip();
-            int stop = _p < s.Length ? ScanClauseExpressionEnd(_p, skipFirstKeyword: true, stopAtFrom: stopAtFrom) : _p;
+            int stop = _p < s.Length ? ScanClauseExpressionEnd(_p, skipFirstKeyword: true, stopAtFrom: stopAtFrom, stopAtAs: stopAtAs) : _p;
             while (stop > start && IsSqlWhiteSpace(s[stop - 1]))
             {
                 stop--;
@@ -2575,15 +2575,38 @@ public static class SqlParser
                     source = null;
                     return of;
                 }
-                if (JoinWord(peekOnly: true) is not null || IsWord("ON"))
+                if (on!.Syntax.Root is { } onRoot && FindSubquery(onRoot) is not null)
                 {
-                    // r-sql-1/b-join-nesting #36, r-sql-13b/join-nesting-four-tables #25/#35/#45/#55/#95/#115
-                    // (unparenthesized JOIN), and r-sql-13b/join-keyword-forms #95 (duplicate ON):
-                    // ACE reads on into the next JOIN or duplicate ON and omits the final character in the 3075 quote.
+                    // evidence/r-def-expr-sql/sql-join-syntax-forms (0de19f645c.a1 calls 189, 196):
+                    // a subquery inside JOIN ... ON fails DAO 3075 ("Syntax error in query expression '<on>'."),
+                    // trimming the final character when the ON expression ends at the end of the SQL text without ';'.
+                    int stop = _p;
+                    while (stop > onStart && IsSqlWhiteSpace(s[stop - 1]))
+                    {
+                        stop--;
+                    }
+                    bool trimmed = stop == s.Length && stop > onStart + 1 && s[stop - 1] != ';';
+                    if (trimmed)
+                    {
+                        stop--;
+                    }
+                    string excerpt = s[onStart..stop];
+                    on.Syntax.Dispose();
                     SelectSyntax.DisposeSource(right);
                     SelectSyntax.DisposeSource(source);
                     source = null;
-                    return MissingOperator(onStart, trimLastChar: true);
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Syntax error{SqlFailure.QueryExpression}{excerpt}'.") { ExcerptExact = trimmed };
+                }
+                if (JoinWord(peekOnly: true) is not null || IsWord("ON"))
+                {
+                    // r-sql-1/b-join-nesting #36, r-sql-13b/join-nesting-four-tables #25/#35/#45/#55/#95/#115
+                    // (unparenthesized JOIN), r-def-expr-sql/sql-join-syntax-forms #70/#91/#203 (with AS alias in next JOIN),
+                    // and r-sql-13b/join-keyword-forms #95 (duplicate ON):
+                    // ACE reads on into the next JOIN or duplicate ON (past AS aliases) and omits the final character in the 3075 quote.
+                    SelectSyntax.DisposeSource(right);
+                    SelectSyntax.DisposeSource(source);
+                    source = null;
+                    return MissingOperator(onStart, trimLastChar: true, stopAtAs: false);
                 }
                 source = new JoinSource(kind, source!, right!, on!, at);
             }
