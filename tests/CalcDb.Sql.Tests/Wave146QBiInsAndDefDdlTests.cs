@@ -236,9 +236,8 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc6 (A LONG PRIMARY KEY)", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc7 (A LONG, B LONG, CONSTRAINT PK_Cc7 PRIMARY KEY (A, B))", db, DbFailOnError).Succeeded);
         Assert.Equal(3289, ActionExecutor.Execute("CREATE TABLE Cc8 (A LONG, B LONG, CONSTRAINT PK_Cc8 PRIMARY KEY (A DESC, B ASC))", db, DbFailOnError).Failure?.Number);
-        // Call 52 (Cc9): 2-column unnamed UNIQUE without PK stays refused by name (r-q86 records 1-column only).
-        Assert.Equal("NotModelled.DdlUniqueConstraint",
-            ActionExecutor.Execute("CREATE TABLE Cc9 (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
+        // Call 52 (Cc9): 2-column unnamed UNIQUE without PK is now admitted (evidence/r-q87-ready-gate/ddl-multi-add-col-and-2col-unique-accdb p2).
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Cc9 (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Succeeded);
         Assert.Equal(3283, ActionExecutor.Execute("CREATE TABLE Cc12 (A LONG PRIMARY KEY, B LONG PRIMARY KEY)", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3283, ActionExecutor.Execute("CREATE TABLE Cc13 (A LONG PRIMARY KEY, CONSTRAINT PK2 PRIMARY KEY (A))", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3292, ActionExecutor.Execute("CREATE TABLE Cc14 (A LONG, INDEX IX_A (A))", db, DbFailOnError).Failure?.Number);

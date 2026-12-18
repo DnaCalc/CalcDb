@@ -9,8 +9,12 @@ namespace CalcDb.Catalog;
 public sealed partial class SchemaWriter
 {
     private const short AttachedTableObjectType = 6;
+    // evidence/r-enc-link/create-linked (92c44b92f7.a1 output 71871f1208ea page 17: LK = 0x00200000, LKP = 0x20200000),
+    // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb (f814d88706.a1 page 17: LK1/LK2/refresh = 0x00200000),
+    // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 page 17: LKP before=0x20200000, refresh=0x00200000, attr0=0x00000000).
+    private const int AttachedTableFlags = 0x00200000;
     private const int AttachedSavePwdFlags = 0x20000000;
-    private const int LinkedClearSavePwdFlag = 0x00200000;
+    private const int LinkedClearSavePwdFlag = AttachedTableFlags;
     private const int HiddenComplexTableFlags = CatalogObjectClassifier.HiddenComplexTableFlags;
     private const int VersionHistoryComplexTypeFlags = CatalogObjectClassifier.VersionHistoryComplexTypeFlags;
     // R-COMPLEX-1 (evidence/r-cplx-rebuild/create-cx-types MByte, create-cx-attach T, create-cx-mv-text T,
@@ -293,15 +297,16 @@ public sealed partial class SchemaWriter
         byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
         List<uint> releasedAtClose = [];
         List<LockResource> extraFootprint = [];
-        // R-LINK-1 (evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages 0509ce8de5.a1):
+        // R-LINK-1 (evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages 0509ce8de5.a1;
+        // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb f814d88706.a1 after-refresh-lk1):
         // RefreshLink deletes the old MSysObjects row (clearing any chained Lv OLE pages from MSysObjects.Lv's owned
         // map immediately and releasing them in page 1 at Database.Close) and writes MSysObjects.Flags = 0x00200000
-        // (LinkedClearSavePwdFlag) when dbAttachSavePWD is active.
+        // (AttachedTableFlags, without the 0x20000000 create-time SavePWD bit).
         if (!DeleteLinkedObjectAndAces(work, p, aces, entry, releasedAtClose, allowChainedCatalogOleReleaseAtClose: true, extraFootprint: extraFootprint))
         {
             return work.NotWritten();
         }
-        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, connect, savePassword, dateCreateBits, dateUpdateBits, savePasswordFlags: LinkedClearSavePwdFlag))
+        if (!InsertLinkedObjectAndAces(work, allocator, aces, keystream, newLinkId, entry.ParentId, entry.Name, entry.ForeignName!, newDatabasePath, connect, savePassword, dateCreateBits, dateUpdateBits, savePasswordFlags: 0))
         {
             return work.NotWritten();
         }
@@ -404,9 +409,11 @@ public sealed partial class SchemaWriter
         Set(objects, row, "ParentId", Long(parentId));
         Set(objects, row, "Name", new NativeValue(NativeKind.Text) { Text = name });
         Set(objects, row, "Type", new NativeValue(NativeKind.Integer) { Integer = AttachedTableObjectType });
-        // r-enc-link/create-linked (71871f1208ea): CreateLinkedTable with dbAttachSavePWD sets 0x20000000 and Connect="MS Access;PWD=...;";
-        // r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1): RefreshLink writes 0x00200000 (LinkedClearSavePwdFlag).
-        Set(objects, row, "Flags", Long(NewTableFlags | (savePassword ? savePasswordFlags : 0)));
+        // evidence/r-enc-link/create-linked (92c44b92f7.a1 output 71871f1208ea page 17): CreateLinkedTable writes
+        // 0x00200000 for plain LK and 0x20200000 (0x00200000 | 0x20000000) with dbAttachSavePWD on LKP;
+        // evidence/r-q63-ready-gate/linked-tabledef-metadata-and-delete-accdb (f814d88706.a1) &
+        // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1): RefreshLink writes 0x00200000.
+        Set(objects, row, "Flags", Long(NewTableFlags | AttachedTableFlags | (savePassword ? savePasswordFlags : 0)));
         Set(objects, row, "DateCreate", new NativeValue(NativeKind.DateTime) { Bits = dateCreateBits });
         Set(objects, row, "DateUpdate", new NativeValue(NativeKind.DateTime) { Bits = dateUpdateBits });
         Set(objects, row, "Owner", new NativeValue(NativeKind.Binary) { Bytes = DefaultAdminSecurity.Mask(DefaultAdminSecurity.Admin, keystream) });
