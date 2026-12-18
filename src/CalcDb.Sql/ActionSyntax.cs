@@ -71,6 +71,9 @@ public sealed class ActionSyntax : IDisposable
     /// <summary>The column part after <c>.</c> of a qualified <c>DELETE T.col</c>, or null for <c>T.*</c> / unqualified forms.</summary>
     public string? DeleteTargetColumn { get; internal set; }
 
+    /// <summary>Whether <c>UPDATE DISTINCTROW</c> was specified (<c>evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb</c>).</summary>
+    public bool UpdateDistinctRow { get; internal set; }
+
     /// <summary>Whether <c>DELETE DISTINCTROW</c> was specified.</summary>
     public bool DeleteDistinctRow { get; internal set; }
 
@@ -737,6 +740,8 @@ public static class ActionParser
         private ActionSyntax? Update(out SqlFailure? failure)
         {
             Skip();
+            bool hasDistinctRow = TakeWord("DISTINCTROW");
+            Skip();
             int targetStart = _p;
             SelectSyntax? updateFrom = null;
             string? target = null;
@@ -797,7 +802,7 @@ public static class ActionParser
             string effectiveTarget = updateFrom is not null
                 ? FirstLeafTableName(updateFrom.From[0]) ?? target ?? ""
                 : target!;
-            var action = new ActionSyntax(s, ActionKind.Update, effectiveTarget, alias) { UpdateFrom = updateFrom };
+            var action = new ActionSyntax(s, ActionKind.Update, effectiveTarget, alias) { UpdateFrom = updateFrom, UpdateDistinctRow = hasDistinctRow };
             action.Parameters.AddRange(parameters);
             do
             {

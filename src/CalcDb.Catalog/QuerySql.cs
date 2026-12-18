@@ -139,112 +139,152 @@ public static class QuerySql
             case QueryFamily.Select:
             case QueryFamily.MakeTable:
             case QueryFamily.Crosstab:
-            {
-                QueryRow[] projected = outputs;
-                if (family == QueryFamily.Crosstab)
                 {
-                    QueryRow[] transform = [.. outputs.Where(o => (o.Flag ?? 0) == 0)];
-                    if (transform.Length != 1)
+                    QueryRow[] projected = outputs;
+                    if (family == QueryFamily.Crosstab)
                     {
-                        return RenderedSql.Refuse($"a crosstab with {transform.Length} transform rows");
+                        QueryRow[] transform = [.. outputs.Where(o => (o.Flag ?? 0) == 0)];
+                        if (transform.Length != 1)
+                        {
+                            return RenderedSql.Refuse($"a crosstab with {transform.Length} transform rows");
+                        }
+                        sql.Append("TRANSFORM ").Append(Projection(transform[0])).Append(Line);
+                        projected = [.. outputs.Where(o => o.Flag == CrosstabOutput)];
                     }
-                    sql.Append("TRANSFORM ").Append(Projection(transform[0])).Append(Line);
-                    projected = [.. outputs.Where(o => o.Flag == CrosstabOutput)];
-                }
-                else if (outputs.Any(o => (o.Flag ?? 0) != 0 || o.Name2 is not null))
-                {
-                    return RenderedSql.Refuse("a SELECT output row with flags or a target");
-                }
-                if (Select(sql, selectOptions, TopCount(q), projected) is { } selectFailure)
-                {
-                    return RenderedSql.Refuse(selectFailure);
-                }
-                if (family == QueryFamily.MakeTable)
-                {
-                    if (type!.Name1 is not { } target)
+                    else if (outputs.Any(o => (o.Flag ?? 0) != 0 || o.Name2 is not null))
                     {
-                        return RenderedSql.Refuse("a make-table query without a target");
+                        return RenderedSql.Refuse("a SELECT output row with flags or a target");
                     }
-                    sql.Append(" INTO ").Append(QuoteIdentifier(target));
-                }
-                break;
-            }
-            case QueryFamily.Append:
-            {
-                if (type!.Name1 is not { } target || outputs.Length == 0)
-                {
-                    return RenderedSql.Refuse("an append query without a target or outputs");
-                }
-                string quotedTarget = QuoteIdentifier(target);
-                if (outputs.All(o => o.Expression is not null && o.Name1 is null && o.Flag == unchecked((short)0x8000)))
-                {
-                    if (options != 0 || q.Role(QueryAttributes.Source).Any() || q.Role(QueryAttributes.Join).Any()
-                        || q.Role(QueryAttributes.Where).Any() || q.Role(QueryAttributes.GroupBy).Any()
-                        || q.Role(QueryAttributes.Having).Any() || q.Role(QueryAttributes.OrderBy).Any())
+                    string? tableStarSource = family == QueryFamily.Select
+                        && !q.Role(QueryAttributes.Parameter).Any()
+                        && !q.Role(QueryAttributes.Join).Any()
+                        && !q.Role(QueryAttributes.Where).Any()
+                        && !q.Role(QueryAttributes.GroupBy).Any()
+                        && !q.Role(QueryAttributes.Having).Any()
+                        && q.Role(QueryAttributes.Source).ToArray() is [{ Name1: { } singleSourceName, Name2: null, Expression: null }]
+                        ? singleSourceName
+                        : null;
+                    if (Select(sql, selectOptions, TopCount(q), projected, tableStarSource) is { } selectFailure)
                     {
-                        return RenderedSql.Refuse("an INSERT VALUES query with options or table clauses (not observed)");
+                        return RenderedSql.Refuse(selectFailure);
                     }
-                    bool allNamed = outputs.All(o => o.Name2 is not null);
-                    bool allPositional = outputs.All(o => o.Name2 is null);
-                    if (!allNamed && !allPositional)
+                    if (family == QueryFamily.MakeTable)
                     {
-                        return RenderedSql.Refuse("an INSERT VALUES query mixing named and positional outputs");
+                        if (type!.Name1 is not { } target)
+                        {
+                            return RenderedSql.Refuse("a make-table query without a target");
+                        }
+                        sql.Append(" INTO ").Append(QuoteIdentifier(target));
                     }
-                    // r-q39-querydef-bytes/action-insert-values-accdb: INSERT INTO T ( ID, V, W )\r\nVALUES (1, 10, 'a');\r\n
-                    sql.Append("INSERT INTO ").Append(quotedTarget);
-                    if (allNamed)
-                    {
-                        sql.Append(" ( ").AppendJoin(", ", outputs.Select(o => QuoteIdentifier(o.Name2!))).Append(" )");
-                    }
-                    sql.Append(Line)
-                       .Append("VALUES (").AppendJoin(", ", outputs.Select(o => o.Expression)).Append(");").Append(Line);
-                    return RenderedSql.Of(sql.ToString());
-                }
-                if (outputs.Any(o => o.Name2 is null || (o.Flag ?? 0) != 0))
-                {
-                    return RenderedSql.Refuse("an append query whose outputs are not all mapped to target columns");
-                }
-                sql.Append("INSERT INTO ").Append(quotedTarget).Append(" ( ").AppendJoin(", ", outputs.Select(o => QuoteIdentifier(o.Name2!))).Append(" )").Append(Line);
-                if (Select(sql, options, TopCount(q), outputs) is { } selectFailure)
-                {
-                    return RenderedSql.Refuse(selectFailure);
-                }
-                break;
-            }
-            case QueryFamily.Update:
-            {
-                QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
-                if (outputs.Length == 0 || outputs.Any(o => o.Name2 is null || o.Expression is null || o.Name1 is not null || (o.Flag ?? 0) != 0)
-                    || sources is not [{ Name1: { } table, Name2: null, Expression: null }] || options != 0
-                    || q.Role(QueryAttributes.Join).Any())
-                {
-                    return RenderedSql.Refuse("an UPDATE other than assignments to one table");
-                }
-                // r-q39-querydef-bytes/action-update-accdb and action-update-mdb: UPDATE T SET V = 1, W = 'x'\r\nWHERE ID = 1;\r\n
-                sql.Append("UPDATE ").Append(QuoteIdentifier(table)).Append(" SET ")
-                   .AppendJoin(", ", outputs.Select(o => $"{QuoteColumnTarget(o.Name2!)} = {o.Expression}"));
-                return Tail(q, sql, from: false, family);
-            }
-            case QueryFamily.Delete:
-            {
-                if (options != 0)
-                {
-                    return RenderedSql.Refuse("a DELETE with options");
-                }
-                if (outputs.Length == 0)
-                {
-                    sql.Append("DELETE *");
                     break;
                 }
-                if (outputs.Any(o => o.Expression is null || o.Name1 is not null || o.Name2 is not null || (o.Flag ?? 0) != 0))
+            case QueryFamily.Append:
                 {
-                    return RenderedSql.Refuse("a DELETE with unexpected output rows");
+                    if (type!.Name1 is not { } target || outputs.Length == 0)
+                    {
+                        return RenderedSql.Refuse("an append query without a target or outputs");
+                    }
+                    string quotedTarget = QuoteIdentifier(target);
+                    if (outputs.All(o => o.Expression is not null && o.Name1 is null && o.Flag == unchecked((short)0x8000)))
+                    {
+                        if (options != 0 || q.Role(QueryAttributes.Source).Any() || q.Role(QueryAttributes.Join).Any()
+                            || q.Role(QueryAttributes.Where).Any() || q.Role(QueryAttributes.GroupBy).Any()
+                            || q.Role(QueryAttributes.Having).Any() || q.Role(QueryAttributes.OrderBy).Any())
+                        {
+                            return RenderedSql.Refuse("an INSERT VALUES query with options or table clauses (not observed)");
+                        }
+                        bool allNamed = outputs.All(o => o.Name2 is not null);
+                        bool allPositional = outputs.All(o => o.Name2 is null);
+                        if (!allNamed && !allPositional)
+                        {
+                            return RenderedSql.Refuse("an INSERT VALUES query mixing named and positional outputs");
+                        }
+                        // r-q39-querydef-bytes/action-insert-values-accdb: INSERT INTO T ( ID, V, W )\r\nVALUES (1, 10, 'a');\r\n
+                        sql.Append("INSERT INTO ").Append(quotedTarget);
+                        if (allNamed)
+                        {
+                            sql.Append(" ( ").AppendJoin(", ", outputs.Select(o => QuoteIdentifier(o.Name2!))).Append(" )");
+                        }
+                        sql.Append(Line)
+                           .Append("VALUES (").AppendJoin(", ", outputs.Select(o => o.Expression)).Append(");").Append(Line);
+                        return RenderedSql.Of(sql.ToString());
+                    }
+                    if (outputs.Any(o => o.Name2 is null || (o.Flag ?? 0) != 0))
+                    {
+                        return RenderedSql.Refuse("an append query whose outputs are not all mapped to target columns");
+                    }
+                    sql.Append("INSERT INTO ").Append(quotedTarget).Append(" ( ").AppendJoin(", ", outputs.Select(o => QuoteIdentifier(o.Name2!))).Append(" )").Append(Line);
+                    if (Select(sql, options, TopCount(q), outputs) is { } selectFailure)
+                    {
+                        return RenderedSql.Refuse(selectFailure);
+                    }
+                    break;
                 }
-                // evidence/r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb (r-q73-q3.a1 QDelCol, QDelStar):
-                // DELETE D.X / DELETE D.* stores the target expression(s) in Output rows.
-                sql.Append("DELETE ").AppendJoin(", ", outputs.Select(o => o.Expression));
-                break;
-            }
+            case QueryFamily.Update:
+                {
+                    QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
+                    QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
+                    if (outputs.Length == 0
+                        || outputs.Any(o => o.Name2 is null || o.Expression is null || o.Name1 is not null || (o.Flag ?? 0) != 0)
+                        || (options != 0 && options != DistinctRow))
+                    {
+                        return RenderedSql.Refuse("an UPDATE other than assignments to one table or DISTINCTROW INNER JOIN");
+                    }
+                    string targetSql;
+                    if (joins.Length == 0)
+                    {
+                        if (sources is not [{ Name1: { } table, Name2: null, Expression: null }])
+                        {
+                            return RenderedSql.Refuse("an UPDATE other than assignments to one table");
+                        }
+                        targetSql = QuoteIdentifier(table);
+                    }
+                    else
+                    {
+                        // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+                        // (b7e897c326.a1 call 51[5].2 qUpdJoinDistinctRow): UPDATE DISTINCTROW A INNER JOIN B ON ... SET ...
+                        if (options != DistinctRow
+                            || joins is not [{ Flag: 1 }]
+                            || sources.Length != 2
+                            || sources.Any(s => s.Name1 is null || s.Name2 is not null || s.Expression is not null)
+                            || ReduceJoinTree(sources, joins, out string? joinedTarget) is not null)
+                        {
+                            return RenderedSql.Refuse("an UPDATE other than assignments to one table or DISTINCTROW INNER JOIN");
+                        }
+                        targetSql = joinedTarget!;
+                    }
+                    // r-q39-querydef-bytes/action-update-accdb & action-update-mdb: UPDATE T SET V = 1, W = 'x'\r\nWHERE ID = 1;\r\n
+                    // r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb (b7e897c326.a1 calls 51[4].2, 51[5].2):
+                    // UPDATE DISTINCTROW <target> SET <qual.col> = <expr>\r\nWHERE ...;\r\n
+                    sql.Append("UPDATE ");
+                    if ((options & DistinctRow) != 0)
+                    {
+                        sql.Append("DISTINCTROW ");
+                    }
+                    sql.Append(targetSql).Append(" SET ")
+                       .AppendJoin(", ", outputs.Select(o => $"{QuoteColumnTarget(o.Name2!)} = {o.Expression}"));
+                    return Tail(q, sql, from: false, family);
+                }
+            case QueryFamily.Delete:
+                {
+                    if (options != 0)
+                    {
+                        return RenderedSql.Refuse("a DELETE with options");
+                    }
+                    if (outputs.Length == 0)
+                    {
+                        sql.Append("DELETE *");
+                        break;
+                    }
+                    if (outputs.Any(o => o.Expression is null || o.Name1 is not null || o.Name2 is not null || (o.Flag ?? 0) != 0))
+                    {
+                        return RenderedSql.Refuse("a DELETE with unexpected output rows");
+                    }
+                    // evidence/r-q73-lab-ready-gate/querysql-attr4-aliases-multijoin-groupby-params-accdb (r-q73-q3.a1 QDelCol, QDelStar):
+                    // DELETE D.X / DELETE D.* stores the target expression(s) in Output rows.
+                    sql.Append("DELETE ").AppendJoin(", ", outputs.Select(o => o.Expression));
+                    break;
+                }
             default:
                 return RenderedSql.Refuse($"the {family} family");
         }
@@ -310,7 +350,7 @@ public static class QuerySql
     /// <summary>The TOP count, stored as text in the options row's Name1 (r-cat-1 query fixture: "2", "50").</summary>
     private static string? TopCount(SavedQuery q) => q.Role(QueryAttributes.Options).FirstOrDefault()?.Name1;
 
-    private static string? Select(StringBuilder sql, short options, string? topCount, QueryRow[] outputs)
+    private static string? Select(StringBuilder sql, short options, string? topCount, QueryRow[] outputs, string? tableStarSource = null)
     {
         if ((options & ~(Star | Distinct | DistinctRow | Top | Percent)) != 0 || ((options & Percent) != 0 && (options & Top) == 0)
             || ((options & Distinct) != 0 && (options & (DistinctRow | Top)) != 0))
@@ -338,6 +378,19 @@ public static class QuerySql
         {
             if (outputs.Length != 0)
             {
+                // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+                // (b7e897c326.a1 call 51[3].2 qTableStarPlusStar): Attribute=6 Output("Doctors.*") + Attribute=3 Options(Flag=1)
+                // renders as "SELECT Doctors.*, *".
+                if (tableStarSource is not null
+                    && options == Star
+                    && outputs is [{ Expression: { } starExpr, Name1: null, Name2: null }]
+                    && starExpr.Length > 2
+                    && starExpr.EndsWith(".*", StringComparison.Ordinal)
+                    && string.Equals(starExpr[..^2], tableStarSource, StringComparison.OrdinalIgnoreCase))
+                {
+                    sql.Append(starExpr).Append(", *");
+                    return null;
+                }
                 return "SELECT * with further outputs (not observed)";
             }
             sql.Append('*');
@@ -457,6 +510,32 @@ public static class QuerySql
         {
             return "a derived-table source inside a JOIN (not observed)";
         }
+        if (ReduceJoinTree(sources, joins, out string? joinSql, allowTwoPredicateInnerJoin: family == QueryFamily.Select) is { } joinFailure)
+        {
+            return joinFailure;
+        }
+        sql.Append(joinSql);
+        return null;
+    }
+
+    private static string? ReduceJoinTree(QueryRow[] sources, QueryRow[] joins, out string? joinSql, bool allowTwoPredicateInnerJoin = false)
+    {
+        joinSql = null;
+        // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+        // (b7e897c326.a1 call 51[0].2 qDiamondJoin): two INNER JOIN Attribute=7 rows for the same (Name1, Name2) pair
+        // render in ACE LIFO order as "({expr2}) AND ({expr1})".
+        if (allowTwoPredicateInnerJoin
+            && sources.Length == 2
+            && sources.All(static s => s.Name1 is not null && s.Name2 is null && s.Expression is null)
+            && joins is [
+            { Flag: 1, Name1: { } l0, Name2: { } r0, Expression: { } e0 },
+            { Flag: 1, Name1: { } l1, Name2: { } r1, Expression: { } e1 }
+            ]
+            && string.Equals(l0, l1, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(r0, r1, StringComparison.OrdinalIgnoreCase))
+        {
+            joins = [joins[0] with { Expression = $"({e1}) AND ({e0})" }];
+        }
         var nodes = new List<FromNode>(sources.Length);
         foreach (QueryRow s in sources)
         {
@@ -492,7 +571,7 @@ public static class QuerySql
         {
             return "a join graph that does not reduce to a single FROM tree (not observed)";
         }
-        sql.Append(nodes[0].Sql);
+        joinSql = nodes[0].Sql;
         return null;
     }
 

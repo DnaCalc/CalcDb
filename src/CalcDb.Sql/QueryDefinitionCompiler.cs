@@ -243,6 +243,44 @@ public static class QueryDefinitionCompiler
             return QueryDefinitionCompilation.Ok(QueryFamily.Select, sb.Build());
         }
 
+        if (select.Items is [{ Star: true, StarSource: { } tableStar }, { Star: true, StarSource: null }])
+        {
+            if (startFlag != 0
+                || select.Parameters.Count > 0
+                || select.Predicate != SelectPredicate.All
+                || select.Top is not null
+                || select.Where is not null
+                || select.GroupBy.Count > 0
+                || select.Having is not null
+                || select.WithOwnerAccess)
+            {
+                return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.*, * and clauses other than ORDER BY (only DAO SELECT T.*, * FROM T [ORDER BY ...] is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
+            }
+            if (ValidateSingleSource(select, out string? starOnlyTable) is { } mixedSourceRefusal)
+            {
+                return mixedSourceRefusal;
+            }
+            if (ValidatePlainIdentifier(tableStar, "table.* qualifier") is { } starQualRefusal)
+            {
+                return starQualRefusal;
+            }
+            if (!string.Equals(tableStar, starOnlyTable, StringComparison.OrdinalIgnoreCase))
+            {
+                return Open("NotModelled.QueryDefMixedStar", $"CreateQueryDef table.* qualifier '{tableStar}' does not match FROM source '{starOnlyTable}'");
+            }
+            // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+            // (b7e897c326.a1 qTableStarPlusStar): [Start(0), End, Output(0, Expr="T.*"), Source(Name1=T), OrderBy*, Options(Flag=1)].
+            var mb = new RowBuilder(startFlag);
+            mb.Add(QueryAttributes.Output, flag: 0, expression: $"{tableStar}.*");
+            mb.Add(QueryAttributes.Source, name1: starOnlyTable);
+            foreach (OrderItem order in select.OrderBy)
+            {
+                mb.Add(QueryAttributes.OrderBy, name1: order.Descending ? "d" : null, expression: order.Expression.Text(src));
+            }
+            mb.Add(QueryAttributes.Options, flag: OptionStar);
+            return QueryDefinitionCompilation.Ok(QueryFamily.Select, mb.Build());
+        }
+
         if (select.Items.Any(static i => i.Star))
         {
             return Open("NotModelled.QueryDefMixedStar", "CreateQueryDef with table.* or mixed * and column expressions (undecided in r-q39)");
@@ -260,7 +298,7 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses, multiple sources, derived table, or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
         }
-        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true) is { } fromRefusal)
+        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true, allowMultiPredicateInnerJoin: startFlag == 0) is { } fromRefusal)
         {
             return fromRefusal;
         }
@@ -341,7 +379,8 @@ public static class QueryDefinitionCompiler
         SelectSyntax select,
         out List<QuerySourceSpec> sources,
         out List<QueryJoinSpec> joins,
-        bool allowCommaAndDerived = false)
+        bool allowCommaAndDerived = false,
+        bool allowMultiPredicateInnerJoin = false)
     {
         sources = [];
         joins = [];
@@ -366,7 +405,7 @@ public static class QueryDefinitionCompiler
             }
             return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source, JOIN tree, or comma list of named tables is modelled)");
         }
-        return CollectFromNode(select.From[0], select.Source, sources, joins, out _, allowDerived: allowCommaAndDerived);
+        return CollectFromNode(select.From[0], select.Source, sources, joins, out _, allowDerived: allowCommaAndDerived, allowMultiPredicateInnerJoin: allowMultiPredicateInnerJoin);
     }
 
     private static QueryDefinitionCompilation? CollectFromNode(
@@ -375,7 +414,8 @@ public static class QueryDefinitionCompiler
         List<QuerySourceSpec> sources,
         List<QueryJoinSpec> joins,
         out List<string> keys,
-        bool allowDerived = false)
+        bool allowDerived = false,
+        bool allowMultiPredicateInnerJoin = false)
     {
         keys = [];
         switch (node)
@@ -436,7 +476,33 @@ public static class QueryDefinitionCompiler
                     JoinKind.Left => JoinLeftFlag,
                     _ => JoinRightFlag,
                 };
-                joins.Add(new QueryJoinSpec(joinFlag, leftKey, rightKey, join.On.Text(sourceText)));
+                if (join.On.Syntax.Root is
+                    {
+                        Kind: CalcDb.Expressions.SyntaxKind.Binary,
+                        Operation: CalcDb.Values.Scalar.ScalarOperation.And or CalcDb.Values.Scalar.ScalarOperation.Or,
+                    } compoundOn)
+                {
+                    // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+                    // (b7e897c326.a1 qDiamondJoin): 2-predicate equality INNER JOIN ON (A.x = B.x) AND (A.y = B.y)
+                    // emits two Attribute=7 (Join) rows in encounter order with outer parentheses stripped.
+                    if (allowMultiPredicateInnerJoin
+                        && join.Kind == JoinKind.Inner
+                        && join.Left is NamedSource { Alias: null }
+                        && join.Right is NamedSource { Alias: null }
+                        && TrySplitTwoEqualityJoinConjuncts(join.On, compoundOn, sourceText, leftKey, rightKey, out string leftExpr, out string rightExpr))
+                    {
+                        joins.Add(new QueryJoinSpec(JoinInnerFlag, leftKey, rightKey, leftExpr));
+                        joins.Add(new QueryJoinSpec(JoinInnerFlag, leftKey, rightKey, rightExpr));
+                    }
+                    else
+                    {
+                        return Open("NotModelled.QueryDefJoin", "CreateQueryDef JOIN with compound ON clause other than two-predicate equality INNER JOIN (only two-predicate INNER JOIN ON (A.x = B.x) AND (A.y = B.y) is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
+                    }
+                }
+                else
+                {
+                    joins.Add(new QueryJoinSpec(joinFlag, leftKey, rightKey, join.On.Text(sourceText)));
+                }
                 keys.AddRange(leftKeys);
                 keys.AddRange(rightKeys);
                 return null;
@@ -552,6 +618,193 @@ public static class QueryDefinitionCompiler
         {
             b.Add(QueryAttributes.Source, name1: s.Name, name2: s.Alias, expression: s.Expression);
         }
+    }
+
+    private static bool TrySplitTwoEqualityJoinConjuncts(
+        Fragment onFragment,
+        CalcDb.Expressions.SyntaxNode compoundOn,
+        string sourceText,
+        string leftKey,
+        string rightKey,
+        out string leftExpr,
+        out string rightExpr)
+    {
+        leftExpr = "";
+        rightExpr = "";
+        if (compoundOn.Operation != CalcDb.Values.Scalar.ScalarOperation.And
+            || !IsQualifiedEqualityBetween(compoundOn.Left, leftKey, rightKey)
+            || !IsQualifiedEqualityBetween(compoundOn.Right, leftKey, rightKey))
+        {
+            return false;
+        }
+        StripOuterParenBounds(sourceText, onFragment.Start, onFragment.End, out int innerStart, out int innerEnd);
+        int andOffset = compoundOn.Offset;
+        if (andOffset <= innerStart || andOffset + 3 >= innerEnd)
+        {
+            return false;
+        }
+        ReadOnlySpan<char> leftSpan = StripBalancedOuterParens(sourceText.AsSpan(innerStart, andOffset - innerStart));
+        ReadOnlySpan<char> rightSpan = StripBalancedOuterParens(sourceText.AsSpan(andOffset + 3, innerEnd - (andOffset + 3)));
+        if (leftSpan.IsEmpty || rightSpan.IsEmpty)
+        {
+            return false;
+        }
+        leftExpr = leftSpan.ToString();
+        rightExpr = rightSpan.ToString();
+        return true;
+    }
+
+    private static bool IsQualifiedEqualityBetween(CalcDb.Expressions.SyntaxNode? node, string leftKey, string rightKey) =>
+        node is
+        {
+            Kind: CalcDb.Expressions.SyntaxKind.Binary,
+            Operation: CalcDb.Values.Scalar.ScalarOperation.Equal,
+            Left: { Kind: CalcDb.Expressions.SyntaxKind.Name, Text: { } leftName },
+            Right: { Kind: CalcDb.Expressions.SyntaxKind.Name, Text: { } rightName },
+        }
+        && HasQualifier(leftName, leftKey)
+        && HasQualifier(rightName, rightKey);
+
+    private static bool HasQualifier(string qualifiedName, string expectedQualifier)
+    {
+        int dot = -1;
+        bool inBracket = false;
+        for (int i = 0; i < qualifiedName.Length; i++)
+        {
+            char c = qualifiedName[i];
+            if (c == '[' && !inBracket)
+            {
+                inBracket = true;
+            }
+            else if (c == ']' && inBracket)
+            {
+                inBracket = false;
+            }
+            else if (c == '.' && !inBracket)
+            {
+                if (dot >= 0)
+                {
+                    // Reject 3+ part names such as MVF Table.Column.Value.
+                    return false;
+                }
+                dot = i;
+            }
+        }
+        if (dot <= 0 || dot >= qualifiedName.Length - 1)
+        {
+            return false;
+        }
+        string q = qualifiedName[..dot];
+        if (q.Length >= 2 && q[0] == '[' && q[^1] == ']')
+        {
+            q = q[1..^1];
+        }
+        return string.Equals(q, expectedQualifier, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void StripOuterParenBounds(string source, int start, int end, out int innerStart, out int innerEnd)
+    {
+        innerStart = start;
+        innerEnd = end;
+        while (innerStart < innerEnd && char.IsWhiteSpace(source[innerStart]))
+        {
+            innerStart++;
+        }
+        while (innerEnd > innerStart && char.IsWhiteSpace(source[innerEnd - 1]))
+        {
+            innerEnd--;
+        }
+        while (innerEnd - innerStart >= 2 && source[innerStart] == '(' && source[innerEnd - 1] == ')')
+        {
+            if (!WrapsEntireSpan(source.AsSpan(innerStart, innerEnd - innerStart)))
+            {
+                break;
+            }
+            innerStart++;
+            innerEnd--;
+            while (innerStart < innerEnd && char.IsWhiteSpace(source[innerStart]))
+            {
+                innerStart++;
+            }
+            while (innerEnd > innerStart && char.IsWhiteSpace(source[innerEnd - 1]))
+            {
+                innerEnd--;
+            }
+        }
+    }
+
+    private static ReadOnlySpan<char> StripBalancedOuterParens(ReadOnlySpan<char> span)
+    {
+        span = span.Trim();
+        while (span.Length >= 2 && span[0] == '(' && span[^1] == ')' && WrapsEntireSpan(span))
+        {
+            span = span[1..^1].Trim();
+        }
+        return span;
+    }
+
+    private static bool WrapsEntireSpan(ReadOnlySpan<char> span)
+    {
+        int depth = 0;
+        bool inSingle = false;
+        bool inDouble = false;
+        bool inBracket = false;
+        for (int i = 0; i < span.Length - 1; i++)
+        {
+            char c = span[i];
+            if (inSingle)
+            {
+                if (c == '\'')
+                {
+                    inSingle = false;
+                }
+                continue;
+            }
+            if (inDouble)
+            {
+                if (c == '"')
+                {
+                    inDouble = false;
+                }
+                continue;
+            }
+            if (inBracket)
+            {
+                if (c == ']')
+                {
+                    inBracket = false;
+                }
+                continue;
+            }
+            if (c == '\'')
+            {
+                inSingle = true;
+                continue;
+            }
+            if (c == '"')
+            {
+                inDouble = true;
+                continue;
+            }
+            if (c == '[')
+            {
+                inBracket = true;
+                continue;
+            }
+            if (c == '(')
+            {
+                depth++;
+            }
+            else if (c == ')')
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return false;
+                }
+            }
+        }
+        return depth == 1;
     }
 
     private static QueryDefinitionCompilation CompileSelectInto(SelectSyntax select, short startFlag = 0)
@@ -708,28 +961,99 @@ public static class QueryDefinitionCompiler
         switch (action.Kind)
         {
             case ActionKind.Update:
-                if (action.UpdateFrom is not null)
+                if (action.UpdateFrom is { } updateFrom)
                 {
-                    return Open("NotModelled.QueryDefJoinedUpdate", "CreateQueryDef of joined/multi-table UPDATE is not recorded");
+                    // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+                    // (b7e897c326.a1 qUpdJoinDistinctRow):
+                    // [0x00, 0xFF, 0x01(4), 0x07(1, A, B, on), 0x05(A), 0x05(B), 0x06(0, Name2=qual.col, Expr=val)*, 0x08?, 0x03(8)].
+                    if (startFlag != 0
+                        || action.Parameters.Count > 0
+                        || !action.UpdateDistinctRow
+                        || updateFrom.From is not
+                        [
+                            JoinSource
+                        {
+                            Kind: JoinKind.Inner,
+                            Left: NamedSource { Alias: null, ExternalConnect: null },
+                            Right: NamedSource { Alias: null, ExternalConnect: null },
+                        }
+                        ]
+                        || action.Assignments.Any(static a => a.Qualifier is null))
+                    {
+                        return Open("NotModelled.QueryDefJoinedUpdate", "CreateQueryDef of joined/multi-table UPDATE other than DAO UPDATE DISTINCTROW A INNER JOIN B ON ... SET qual.col = ... (only single INNER JOIN UPDATE DISTINCTROW is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
+                    }
+                    var updSources = new List<QuerySourceSpec>();
+                    var updJoins = new List<QueryJoinSpec>();
+                    if (CollectFromNode(updateFrom.From[0], src, updSources, updJoins, out List<string> updKeys, allowDerived: false, allowMultiPredicateInnerJoin: false) is { } updJoinRefusal)
+                    {
+                        return updJoinRefusal;
+                    }
+                    b.Add(QueryAttributes.Type, flag: TypeUpdate);
+                    EmitFrom(b, updSources, updJoins);
+                    foreach (SetAssignment a in action.Assignments)
+                    {
+                        if (ValidatePlainIdentifier(a.Qualifier, "SET qualifier") is { } qualRefusal)
+                        {
+                            return qualRefusal;
+                        }
+                        if (ValidatePlainIdentifier(a.Column, "SET column") is { } colRefusal)
+                        {
+                            return colRefusal;
+                        }
+                        if (!updKeys.Any(k => string.Equals(k, a.Qualifier, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return Open("NotModelled.QueryDefJoinedUpdate", $"CreateQueryDef joined UPDATE SET qualifier '{a.Qualifier}' does not match any joined source");
+                        }
+                        b.Add(QueryAttributes.Output, flag: 0, name2: $"{a.Qualifier}.{a.Column}", expression: a.Value.Text(src));
+                    }
+                    if (action.Where is { } joinedUpdWhere)
+                    {
+                        b.Add(QueryAttributes.Where, expression: joinedUpdWhere.Text(src));
+                    }
+                    b.Add(QueryAttributes.Options, flag: OptionDistinctRow);
+                    return QueryDefinitionCompilation.Ok(QueryFamily.Update, b.Build());
                 }
-                if (action.Assignments.Any(static a => a.Qualifier is not null))
+                if (action.UpdateDistinctRow && (startFlag != 0 || action.Parameters.Count > 0))
                 {
-                    return Open("NotModelled.QueryDefQualifiedSet", "CreateQueryDef of UPDATE with table-qualified SET target (undecided in r-q39)");
+                    return Open("NotModelled.QueryDefUpdateDistinctRow", "CreateQueryDef of UPDATE DISTINCTROW with PARAMETERS or ADO DDL (only DAO UPDATE DISTINCTROW without PARAMETERS is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
+                }
+                if (action.Assignments.Any(static a => a.Qualifier is not null)
+                    && (startFlag != 0 || action.Parameters.Count > 0 || !action.UpdateDistinctRow))
+                {
+                    return Open("NotModelled.QueryDefQualifiedSet", "CreateQueryDef of UPDATE with table-qualified SET target without DISTINCTROW (only DAO UPDATE DISTINCTROW with qualified SET is recorded in evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb)");
                 }
                 // r-q39-querydef-bytes/action-update-accdb & action-update-mdb: [0x00, 0xFF, 0x01(4), 0x05(T), 0x06(0, Name2=col, Expr=val)*, 0x08?].
+                // r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb (b7e897c326.a1 qUpdDistinctRow):
+                // [0x00, 0xFF, 0x01(4), 0x05(T), 0x06(0, Name2=T.col, Expr=val)*, 0x08?, 0x03(8)].
                 b.Add(QueryAttributes.Type, flag: TypeUpdate);
                 b.Add(QueryAttributes.Source, name1: action.TargetName);
                 foreach (SetAssignment a in action.Assignments)
                 {
+                    if (a.Qualifier is not null)
+                    {
+                        if (ValidatePlainIdentifier(a.Qualifier, "SET qualifier") is { } qualRefusal)
+                        {
+                            return qualRefusal;
+                        }
+                        if (!string.Equals(a.Qualifier, action.TargetName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Open("NotModelled.QueryDefQualifiedSet", $"CreateQueryDef UPDATE SET qualifier '{a.Qualifier}' does not match target table '{action.TargetName}'");
+                        }
+                    }
                     if (ValidatePlainIdentifier(a.Column, "SET column") is { } colRefusal)
                     {
                         return colRefusal;
                     }
-                    b.Add(QueryAttributes.Output, flag: 0, name2: a.Column, expression: a.Value.Text(src));
+                    string targetCol = a.Qualifier is { } qual ? $"{qual}.{a.Column}" : a.Column;
+                    b.Add(QueryAttributes.Output, flag: 0, name2: targetCol, expression: a.Value.Text(src));
                 }
                 if (action.Where is { } updWhere)
                 {
                     b.Add(QueryAttributes.Where, expression: updWhere.Text(src));
+                }
+                if (action.UpdateDistinctRow)
+                {
+                    b.Add(QueryAttributes.Options, flag: OptionDistinctRow);
                 }
                 return QueryDefinitionCompilation.Ok(QueryFamily.Update, b.Build());
 

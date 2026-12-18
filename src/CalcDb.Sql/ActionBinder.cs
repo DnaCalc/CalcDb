@@ -47,6 +47,9 @@ public sealed class BoundAction : IDisposable
 
     public BoundSelect? UpdateSelect { get; private set; }
 
+    /// <summary>Whether <c>UPDATE DISTINCTROW</c> was specified.</summary>
+    public bool UpdateDistinctRow => _syntax.UpdateDistinctRow;
+
     internal int UpdateTargetSlot { get; private set; }
 
     internal IReadOnlyList<BoundSubquery> Subqueries => _subqueries;
@@ -213,12 +216,12 @@ public sealed class BoundAction : IDisposable
         switch (DdlBinder.LookupQuery(database, syntax.TargetName))
         {
             case DdlBinder.QueryNameLookup.Present:
-            {
-                string existing = syntax.TargetName;
-                syntax.Dispose();
-                failure = SqlFailure.Ace(SqlPhase.Bind, 3010, SqlMessages.TableAlreadyExists(existing));
-                return null;
-            }
+                {
+                    string existing = syntax.TargetName;
+                    syntax.Dispose();
+                    failure = SqlFailure.Ace(SqlPhase.Bind, 3010, SqlMessages.TableAlreadyExists(existing));
+                    return null;
+                }
             case DdlBinder.QueryNameLookup.UnreadableCatalog:
                 syntax.Dispose();
                 failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.UnreadableQueryCatalog", "MSysQueries could not be read to check TablesContainer collision");

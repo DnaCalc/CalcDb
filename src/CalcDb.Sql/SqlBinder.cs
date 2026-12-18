@@ -4592,10 +4592,30 @@ public sealed class BoundSelect : IDisposable
             // a SELECT expression may reference an earlier sibling SELECT alias when unshadowed by source columns.
             var priorAliases = new Dictionary<string, SyntaxNode>(StringComparer.OrdinalIgnoreCase);
             var shadowedExpandedAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
+            // (b7e897c326.a1 calls 74-78 qTableStarPlusStar): plain unaliased single-table SELECT T.*, * FROM T [ORDER BY ...]
+            // deduplicates the trailing bare * ("Output All Fields") so T's columns appear once (Fields.Count = T.Columns.Count)
+            // while still binding ORDER BY below.
+            bool deduplicateTableStarPlusStar =
+                syntax.Items is [{ Star: true, StarSource: { } tableStarQual }, { Star: true, StarSource: null }]
+                && bound.SourceList.Count == 1
+                && bound.SourceList[0].Subquery is null
+                && syntax.From is [NamedSource { Alias: null }]
+                && syntax.Predicate == SelectPredicate.All
+                && syntax.Top is null
+                && syntax.Where is null
+                && syntax.Parameters.Count == 0
+                && !syntax.WithOwnerAccess
+                && syntax.IntoTarget is null
+                && string.Equals(tableStarQual, bound.SourceList[0].ScopeName, StringComparison.OrdinalIgnoreCase);
             foreach (SelectItem item in syntax.Items)
             {
                 if (item.Star)
                 {
+                    if (deduplicateTableStarPlusStar && item.StarSource is null)
+                    {
+                        continue;
+                    }
                     if (Star(item) is { } sf)
                     {
                         return sf;
