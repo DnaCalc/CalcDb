@@ -1,0 +1,141 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q83-ready-gate/sql-union-dup-name-null-text-and-yesno-null-accdb",
+  "bookRefs": ["R-SQL-1", "R-SQL-2", "R-EXPR-1"],
+  "description": "Fresh ACCDB with A(Id LONG PK, Name TEXT(20), Flag YESNO) and B(Id LONG PK, Name TEXT(20), Flag YESNO). Captures Field Name/Type/Size and all rows across six UNION/UNION ALL queries: (a) non-first branch repeated column name (SELECT Id, Id FROM B) with UNION and UNION ALL; (b) Null-first Text Field.Size with UNION ALL and UNION; (c) YesNo UNION / UNION ALL with Null deduplication and sort order.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-union-edges.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A (Id LONG PRIMARY KEY, Name TEXT(20), Flag YESNO)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (Id, Name, Flag) VALUES (1, 'Alpha', True)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (Id, Name, Flag) VALUES (2, 'Beta', False)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B (Id LONG PRIMARY KEY, Name TEXT(20), Flag YESNO)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (Id, Name, Flag) VALUES (2, 'Beta', False)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (Id, Name, Flag) VALUES (3, 'Gamma', True)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id AS X, Name AS Y FROM A UNION SELECT Id, Id FROM B ORDER BY 1, 2"}, {"type": "i4", "value": 4}], "bind": "rs1"},
+    {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs1"},
+    {"op": "forEachItem", "target": "fs1", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs1"},
+    {"op": "loopUntil", "target": "rs1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, Name FROM A UNION ALL SELECT Id, Id FROM B ORDER BY 1, 2"}, {"type": "i4", "value": 4}], "bind": "rs2"},
+    {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs2"},
+    {"op": "forEachItem", "target": "fs2", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs2"},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Null AS S FROM A WHERE Id = 1 UNION ALL SELECT Name FROM B ORDER BY 1"}, {"type": "i4", "value": 4}], "bind": "rs3"},
+    {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs3"},
+    {"op": "forEachItem", "target": "fs3", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs3"},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Null AS S FROM A WHERE Id = 1 UNION SELECT Name FROM B ORDER BY 1"}, {"type": "i4", "value": 4}], "bind": "rs4"},
+    {"op": "invoke", "target": "rs4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs4"},
+    {"op": "forEachItem", "target": "fs4", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs4"},
+    {"op": "loopUntil", "target": "rs4", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Flag AS F FROM A UNION SELECT Null FROM B WHERE Id = 2 ORDER BY 1"}, {"type": "i4", "value": 4}], "bind": "rs5"},
+    {"op": "invoke", "target": "rs5", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs5"},
+    {"op": "forEachItem", "target": "fs5", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs5"},
+    {"op": "loopUntil", "target": "rs5", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs5", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs5", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs5"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Flag AS F FROM A UNION ALL SELECT Null FROM B WHERE Id = 2 ORDER BY 1"}, {"type": "i4", "value": 4}], "bind": "rs6"},
+    {"op": "invoke", "target": "rs6", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs6"},
+    {"op": "forEachItem", "target": "fs6", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs6"},
+    {"op": "loopUntil", "target": "rs6", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs6", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs6", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs6", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs6"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q83-union-edges.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"}
+  ]
+}

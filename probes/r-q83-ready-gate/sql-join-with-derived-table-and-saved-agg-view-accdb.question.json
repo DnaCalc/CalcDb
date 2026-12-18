@@ -1,0 +1,121 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q83-ready-gate/sql-join-with-derived-table-and-saved-agg-view-accdb",
+  "bookRefs": ["R-SQL-1", "R-SQL-2", "R-CAT-1"],
+  "description": "Fresh ACCDB with Items(ItemId LONG PK, Sku TEXT(10), ItemName TEXT(30), ReorderPoint LONG, UnitCost CURRENCY) holding 4 items (101..104, with 104 having no StockMoves), StockMoves(MoveId COUNTER PK, ItemId LONG, QtyDelta LONG), and saved QueryDef qStockOnHand (SELECT ItemId, Sum(QtyDelta) AS OnHand FROM StockMoves GROUP BY ItemId). Captures Field Name/Type/Size and all rows for saved-view INNER JOIN, inline derived-table GROUP BY INNER JOIN, saved-view LEFT JOIN (with Null OnHand for item 104), and inline derived-table GROUP BY LEFT JOIN.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-join-derived-agg.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Items (ItemId LONG PRIMARY KEY, Sku TEXT(10), ItemName TEXT(30), ReorderPoint LONG, UnitCost CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Items (ItemId, Sku, ItemName, ReorderPoint, UnitCost) VALUES (101, 'SKU-01', 'Alpha Bolt', 10, 2.50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Items (ItemId, Sku, ItemName, ReorderPoint, UnitCost) VALUES (102, 'SKU-02', 'Beta Nut', 20, 1.25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Items (ItemId, Sku, ItemName, ReorderPoint, UnitCost) VALUES (103, 'SKU-03', 'Gamma Washer', 5, 0.75)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Items (ItemId, Sku, ItemName, ReorderPoint, UnitCost) VALUES (104, 'SKU-04', 'Delta Pin', 15, 3.00)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE StockMoves (MoveId COUNTER PRIMARY KEY, ItemId LONG, QtyDelta LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO StockMoves (ItemId, QtyDelta) VALUES (101, 50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO StockMoves (ItemId, QtyDelta) VALUES (101, -12)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO StockMoves (ItemId, QtyDelta) VALUES (102, 25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO StockMoves (ItemId, QtyDelta) VALUES (102, -5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO StockMoves (ItemId, QtyDelta) VALUES (103, 10)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qStockOnHand"},
+      {"type": "bstr", "text": "SELECT ItemId, Sum(QtyDelta) AS OnHand FROM StockMoves GROUP BY ItemId"}
+    ], "bind": "qd"},
+    {"op": "release", "target": "qd"},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q83-join-derived-agg.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-join-derived-agg.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT i.Sku, i.ItemName, s.OnHand, i.ReorderPoint, i.UnitCost FROM Items AS i INNER JOIN qStockOnHand AS s ON i.ItemId = s.ItemId ORDER BY i.Sku"}, {"type": "i4", "value": 4}], "bind": "rsA"},
+    {"op": "invoke", "target": "rsA", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsA"},
+    {"op": "forEachItem", "target": "fsA", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsA"},
+    {"op": "loopUntil", "target": "rsA", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsA", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsA", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsA", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsA"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT i.Sku, i.ItemName, s.OnHand FROM Items AS i INNER JOIN (SELECT ItemId, Sum(QtyDelta) AS OnHand FROM StockMoves GROUP BY ItemId) AS s ON i.ItemId = s.ItemId ORDER BY i.Sku"}, {"type": "i4", "value": 4}], "bind": "rsB"},
+    {"op": "invoke", "target": "rsB", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsB"},
+    {"op": "forEachItem", "target": "fsB", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsB"},
+    {"op": "loopUntil", "target": "rsB", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsB", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsB", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsB", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsB"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT i.Sku, s.OnHand FROM Items AS i LEFT JOIN qStockOnHand AS s ON i.ItemId = s.ItemId ORDER BY i.Sku"}, {"type": "i4", "value": 4}], "bind": "rsC"},
+    {"op": "invoke", "target": "rsC", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsC"},
+    {"op": "forEachItem", "target": "fsC", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsC"},
+    {"op": "loopUntil", "target": "rsC", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsC", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsC", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsC", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsC"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT i.Sku, s.OnHand FROM Items AS i LEFT JOIN (SELECT ItemId, Sum(QtyDelta) AS OnHand FROM StockMoves GROUP BY ItemId) AS s ON i.ItemId = s.ItemId ORDER BY i.Sku"}, {"type": "i4", "value": 4}], "bind": "rsD"},
+    {"op": "invoke", "target": "rsD", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsD"},
+    {"op": "forEachItem", "target": "fsD", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsD"},
+    {"op": "loopUntil", "target": "rsD", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsD", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsD", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsD", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsD"},
+
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

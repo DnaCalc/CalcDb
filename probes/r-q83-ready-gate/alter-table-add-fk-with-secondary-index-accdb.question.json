@@ -1,0 +1,152 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q83-ready-gate/alter-table-add-fk-with-secondary-index-accdb",
+  "bookRefs": ["R-CAT-1", "R-DDL-1", "R-FMT-2"],
+  "description": "Fresh ACCDB capturing full page bytes (keep: true) before and after ALTER TABLE ADD CONSTRAINT FOREIGN KEY on two child tables: Main (which already has PK, UNIQUE index on Code, and a non-unique secondary index ix_main_refid on RefId) and Main2 (which has PK and a non-unique index ix_m2_lbl on Label, with NO prior index on RefId). Inspects db.Relations, TableDefs('Main').Indexes, TableDefs('Main2').Indexes, valid child inserts, and invalid FK inserts (3201).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-alter-fk-idx.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Ref (Rid LONG CONSTRAINT pk_ref PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ref (Rid, Name) VALUES (1, 'RefOne')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ref (Rid, Name) VALUES (2, 'RefTwo')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Main (Id LONG, Code TEXT(5))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Main (Id, Code) VALUES (1, 'AB')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Main ADD CONSTRAINT pk_main PRIMARY KEY (Id)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Main ADD COLUMN RefId LONG"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Main ALTER COLUMN Code TEXT(25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE Main SET Code = 'LongerCodeValue12345', RefId = 1 WHERE Id = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Main ADD CONSTRAINT uq_code UNIQUE (Code)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX ix_main_refid ON Main (RefId)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Main2 (Id LONG CONSTRAINT pk_main2 PRIMARY KEY, Label TEXT(20), RefId LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX ix_m2_lbl ON Main2 (Label)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Main2 (Id, Label, RefId) VALUES (1, 'L1', 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "before-add-fk", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q83-alter-fk-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-alter-fk-idx.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Main ADD CONSTRAINT fk_main_ref FOREIGN KEY (RefId) REFERENCES Ref (Rid)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+
+    {"op": "observeFiles", "label": "after-add-fk-main", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q83-alter-fk-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-alter-fk-idx.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Main2 ADD CONSTRAINT fk_main2_ref FOREIGN KEY (RefId) REFERENCES Ref (Rid)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db2"},
+
+    {"op": "observeFiles", "label": "after-add-fk-main2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q83-alter-fk-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q83-alter-fk-idx.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db3"},
+
+    {"op": "invoke", "target": "db3", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "rels", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "rels", "bind": "rel", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rel", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Table", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "ForeignTable", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rfs"},
+      {"op": "forEachItem", "target": "rfs", "bind": "rf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "rf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "rf", "member": "ForeignName", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rfs"}
+    ]},
+    {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db3", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Main"}], "bind": "tdM1"},
+    {"op": "invoke", "target": "tdM1", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixM1"},
+    {"op": "invoke", "target": "ixM1", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "ixM1", "bind": "ix", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixfs"},
+      {"op": "forEachItem", "target": "ixfs", "bind": "ixf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "ixf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "ixf", "member": "Attributes", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixfs"}
+    ]},
+    {"op": "release", "target": "ixM1"}, {"op": "release", "target": "tdM1"},
+
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Main2"}], "bind": "tdM2"},
+    {"op": "invoke", "target": "tdM2", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixM2"},
+    {"op": "invoke", "target": "ixM2", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "ixM2", "bind": "ix", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Foreign", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ixfs"},
+      {"op": "forEachItem", "target": "ixfs", "bind": "ixf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "ixf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "ixf", "member": "Attributes", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "ixfs"}
+    ]},
+    {"op": "release", "target": "ixM2"}, {"op": "release", "target": "tdM2"},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Main (Id, Code, RefId) VALUES (2, 'C2', 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Main (Id, Code, RefId) VALUES (3, 'C3', 99)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Main2 (Id, Label, RefId) VALUES (2, 'L2', 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Main2 (Id, Label, RefId) VALUES (3, 'L3', 99)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, Code, RefId FROM Main ORDER BY Id"}, {"type": "i4", "value": 4}], "bind": "rsM1"},
+    {"op": "loopUntil", "target": "rsM1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsM1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsM1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsM1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsM1"},
+
+    {"op": "invoke", "target": "db3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, Label, RefId FROM Main2 ORDER BY Id"}, {"type": "i4", "value": 4}], "bind": "rsM2"},
+    {"op": "loopUntil", "target": "rsM2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsM2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsM2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsM2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsM2"},
+
+    {"op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db3"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-verify", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "work:q83-alter-fk-idx.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"}
+  ]
+}
