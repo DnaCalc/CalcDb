@@ -249,10 +249,22 @@ public static class DatabaseCompactor
             }
             if (tdef!.Segments.Count != 1)
             {
-                return CompactResult.Fail(
-                    CompactFailureKind.NotModelled,
-                    $"table '{obj.Name}' has a {tdef.Segments.Count}-page TableDef (multi-page TableDef compact is not recorded)",
-                    "NotModelled.CompactMultiPageTableDef");
+                // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1
+                // before-compact -> after-compact): 2-page ACCDB ordinary user TableDefs compact into a chained
+                // 2-page TableDef on ACCDB -> ACCDB. Jet 4 MDB, cross-format, >=3-page, and non-ordinary tables stay gated.
+                bool admittedTwoPageAccdb = srcIsAccdb
+                    && dstIsAccdb
+                    && tdef.Segments.Count == 2
+                    && tdef.TableType == 0x4E
+                    && tdef.MaxColumns == tdef.Columns.Count
+                    && !CatalogObjectClassifier.IsComplexBackingTableName(obj.Name);
+                if (!admittedTwoPageAccdb)
+                {
+                    return CompactResult.Fail(
+                        CompactFailureKind.NotModelled,
+                        $"table '{obj.Name}' has a {tdef.Segments.Count}-page TableDef (only 2-page ACCDB->ACCDB ordinary TableDef compact is recorded)",
+                        "NotModelled.CompactMultiPageTableDef");
+                }
             }
             if (tdef.Columns.Any(c => ScalarCodecs.IsCalculated(c, d.Payload))
                 && obj.LvPropPayload is { Length: > 0 } lvPropBytes
@@ -530,7 +542,8 @@ public static class DatabaseCompactor
                         }),
                     ],
                 };
-                TableDefEncoder.Encode(pages[(int)built.TdefPage], remapped, d);
+                byte[][] builtTdefPages = [.. built.TdefPages.Select(p => pages[(int)p])];
+                TableDefEncoder.EncodePages(builtTdefPages, built.TdefPages, remapped, d);
             }
         }
 
@@ -725,6 +738,7 @@ public static class DatabaseCompactor
 
     private sealed record BuiltUserTable(
         uint TdefPage,
+        uint[] TdefPages,
         TableDefSpec Spec,
         bool HasForeignKeyToRemap,
         Dictionary<uint, uint> LogicalIndexOldToNew);
@@ -1309,18 +1323,39 @@ public static class DatabaseCompactor
             LvalColumnMaps: lvalMapSpecs,
             AutoNumberIncrement: srcDef.AutoNumberIncrement);
 
-        try
+        int provisionalLen = TableDefEncoder.EncodedLength(provisionalSpec, d);
+        int singlePageMax = d.PageSize - d.TableDef.ContinuationDataOffset;
+        int tdefPageCount = TableDefEncoder.RequiredPageCount(provisionalLen, d);
+        if (tdefPageCount > 1)
         {
-            TableDefEncoder.Encode(pages[(int)tdefPage], provisionalSpec, d);
+            // BUG-HRV-144; evidence/r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb (8615c973d3.a1
+            // before-compact -> after-compact): only 2-page ACCDB -> ACCDB ordinary TableDefs within the recorded
+            // final continuation free-space boundary are admitted.
+            bool admittedMultiPage = srcIsAccdb
+                && dstIsAccdb
+                && srcDef.Segments.Count == 2
+                && tdefPageCount == 2
+                && srcDef.TableType == 0x4E
+                && !CatalogObjectClassifier.IsComplexBackingTableName(source.Object.Name)
+                && provisionalLen > d.PageSize
+                && (provisionalLen - d.PageSize) <= (singlePageMax - d.TableDef.ContinuationDataOffset);
+            if (!admittedMultiPage)
+            {
+                return CompactResult.Fail(
+                    CompactFailureKind.NotModelled,
+                    $"table '{source.Object.Name}' TableDef ({provisionalLen} bytes, {tdefPageCount} pages) exceeds single-page limit (only 2-page ACCDB->ACCDB ordinary TableDefs are recorded)",
+                    "NotModelled.CompactMultiPageTableDef");
+            }
         }
-        catch (InvalidOperationException ex)
+        uint[] tdefPageNumbers = new uint[tdefPageCount];
+        tdefPageNumbers[0] = tdefPage;
+        for (int i = 1; i < tdefPageCount; i++)
         {
-            return CompactResult.Fail(
-                CompactFailureKind.NotModelled,
-                $"table '{source.Object.Name}' TableDef exceeds single page: {ex.Message}",
-                "NotModelled.CompactMultiPageTableDef");
+            tdefPageNumbers[i] = AllocatePage(pages, d);
         }
-        TableDefinition targetDef = NewDatabaseSynthesizer.DecodeSinglePageTableDef(pages[(int)tdefPage], tdefPage, d);
+        byte[][] tdefPages = [.. tdefPageNumbers.Select(p => pages[(int)p])];
+        TableDefEncoder.EncodePages(tdefPages, tdefPageNumbers, provisionalSpec, d);
+        TableDefinition targetDef = DecodeTableDefPages(tdefPages, tdefPageNumbers, d);
 
         // Write live rows (allocating LVAL pages on demand before data pages, matching ACE page order)
         // and track AutoNumber max + row locators for index building.
@@ -1494,10 +1529,40 @@ public static class DatabaseCompactor
             ComplexAutoNumber = newComplexAutoNumber,
             PhysicalIndexes = finalPhys,
         };
-        TableDefEncoder.Encode(pages[(int)tdefPage], finalSpec, d);
+        TableDefEncoder.EncodePages(tdefPages, tdefPageNumbers, finalSpec, d);
 
-        built = new BuiltUserTable(tdefPage, finalSpec, hasFkToRemap, logicalOldToNew);
+        built = new BuiltUserTable(tdefPage, tdefPageNumbers, finalSpec, hasFkToRemap, logicalOldToNew);
         return null;
+    }
+
+    private static TableDefinition DecodeTableDefPages(byte[][] tdefPages, uint[] tdefPageNumbers, FormatDescriptor d)
+    {
+        if (tdefPages.Length == 1)
+        {
+            return NewDatabaseSynthesizer.DecodeSinglePageTableDef(tdefPages[0], tdefPageNumbers[0], d);
+        }
+        TableDefSegmentView? stream = TableDefSegmentView.Open(
+            tdefPageNumbers[0],
+            p =>
+            {
+                for (int i = 0; i < tdefPageNumbers.Length; i++)
+                {
+                    if (tdefPageNumbers[i] == p)
+                    {
+                        return (ReadOnlyMemory<byte>)tdefPages[i];
+                    }
+                }
+                return null;
+            },
+            d,
+            tdefPageNumbers.Length,
+            out string? streamFailure);
+        if (stream is null)
+        {
+            throw new InvalidOperationException($"Synthesized multi-page TableDef at page {tdefPageNumbers[0]} failed segment open: {streamFailure}");
+        }
+        TableDefinition? def = TableDefDecoder.Decode(stream, tdefPageNumbers[0], d, out string? decodeFailure);
+        return def ?? throw new InvalidOperationException($"Synthesized multi-page TableDef at page {tdefPageNumbers[0]} failed decode: {decodeFailure}");
     }
 
     private static EncodedField[] EncodeRowFields(

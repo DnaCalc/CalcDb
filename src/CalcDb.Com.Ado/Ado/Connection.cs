@@ -3410,7 +3410,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         nint optionsArg,
         string callerName,
         CommandObject? explicitCommand = null,
-        IReadOnlyList<AdoCommandParam>? commandParameters = null)
+        IReadOnlyList<AdoCommandParam>? commandParameters = null,
+        bool parametersFromAppendedCollection = false)
     {
         if (_session is not { } session)
         {
@@ -3541,7 +3542,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     {
                         return NotImplemented($"{callerName} with adAsyncExecute on action query '{queryName}' (not recorded)");
                     }
-                    return ExecuteSavedAction(session, saved, noRecords, recordsAffectedArg, explicitCommand, effectiveParams, EmitWillExec);
+                    return ExecuteSavedAction(session, saved, cmdType, noRecords, recordsAffectedArg, explicitCommand, effectiveParams, parametersFromAppendedCollection, EmitWillExec);
                 }
                 EmitWillExec();
                 return isAsyncExecute
@@ -3591,7 +3592,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     {
                         return NotImplemented($"{callerName} with adAsyncExecute on action query '{saved.Name}' (not recorded)");
                     }
-                    return ExecuteSavedAction(session, saved, noRecords, recordsAffectedArg, explicitCommand, commandParameters, EmitWillExec);
+                    return ExecuteSavedAction(session, saved, cmdType, noRecords, recordsAffectedArg, explicitCommand, commandParameters, parametersFromAppendedCollection, EmitWillExec);
                 }
                 EmitWillExec();
                 return isAsyncExecute
@@ -3867,10 +3868,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
     private CallResult ExecuteSavedAction(
         AdoOpenSession session,
         SavedQuery query,
+        int cmdType,
         bool noRecords,
         nint recordsAffectedArg,
         CommandObject? explicitCommand,
         IReadOnlyList<AdoCommandParam>? commandParameters,
+        bool parametersFromAppendedCollection,
         Action emitWillExec)
     {
         if (query.Family is not { } family || family == QueryFamily.PassThrough)
@@ -3879,7 +3882,24 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 "NotModelled.ExecutePassThrough",
                 $"Connection.Execute of the {query.Family?.ToString() ?? "unclassified"} query '{query.Name}'"));
         }
-        if (explicitCommand is not null && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete)
+        bool isConnectionExecUpdate = explicitCommand is null
+            && noRecords
+            && family == QueryFamily.Update
+            && commandParameters is { Count: > 0 };
+        // BUG-SMP-063; evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb (498e6ea9ae.a1
+        // calls 35-48 qUpdateScore, 49-65 qInsertDoc, 70-80 qDeleteDoc): ACCDB ADODB.Command with CommandType=4
+        // (adCmdStoredProc), manually appended Parameters, and adExecuteNoRecords (128) executes parameterized
+        // saved UPDATE/APPEND/DELETE queries, writes ByRef RecordsAffected, and returns null IDispatch.
+        bool isAccdbCommandStoredProcAction = explicitCommand is not null
+            && session.Profile.Format != FileFormat.Jet4
+            && cmdType == AdoSqlText.AdCmdStoredProc
+            && noRecords
+            && !explicitCommand.PreparedValue
+            && parametersFromAppendedCollection
+            && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete
+            && commandParameters is { Count: > 0 };
+
+        if (explicitCommand is not null && !isAccdbCommandStoredProcAction && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete)
         {
             RenderedSql rendered = QuerySql.Render(query);
             if (rendered.Text is { } sql)
@@ -3896,13 +3916,14 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 }
             }
         }
-        if (explicitCommand is null && noRecords && family == QueryFamily.Update && commandParameters is { Count: > 0 })
+        if (isConnectionExecUpdate || isAccdbCommandStoredProcAction)
         {
-            // r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb: Connection.Execute("EXEC P2 1, 'updated'", ..., adExecuteNoRecords)
+            // r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb (Connection.Execute EXEC UPDATE),
+            // and evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb (ACCDB Command adCmdStoredProc).
             RenderedSql rendered = QuerySql.Render(query);
             if (rendered.Text is not { } sql)
             {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoSavedActionQuery", $"Connection.Execute of saved UPDATE query '{query.Name}': {rendered.NotModelled}"));
+                return CallResult.Fail(Failure.NotModelled("NotModelled.AdoSavedActionQuery", $"{(explicitCommand is not null ? "Command.Execute" : "Connection.Execute")} of saved {family} query '{query.Name}': {rendered.NotModelled}"));
             }
             session.Sql.ClearLastLinkedError();
             using BoundAction? plan = BoundAction.Prepare(sql, session.Sql, out SqlFailure? prepFail);
@@ -3912,7 +3933,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 {
                     return CallResult.Fail(linkedPrepRefusal!);
                 }
-                MappedProviderError? mapped = AdoSqlErrors.TryMap(prepFail!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: true);
+                MappedProviderError? mapped = AdoSqlErrors.TryMap(prepFail!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: explicitCommand is null);
                 if (mapped is null)
                 {
                     return CallResult.Fail(unmodelled!);
@@ -3921,6 +3942,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 SetProviderError(mapped.Value.ErrorEntry);
                 EmitFailedExecuteComplete(noRecords, explicitCommand);
                 return CallResult.Fail(mapped.Value.ComFailure);
+            }
+            if (isAccdbCommandStoredProcAction && plan.Parameters.Count == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoSavedActionQuery",
+                    $"Command.Execute of non-parameterized saved {family} query '{query.Name}' has no retained ACE record"));
             }
             NativeVariant?[]? boundParams = AdoCommandParameters.BindPositional(
                 session,
@@ -3962,7 +3989,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 {
                     return CallResult.Fail(linkedExecRefusal!);
                 }
-                MappedProviderError? mapped = AdoSqlErrors.TryMap(outcome.Failure!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: true, session: session.Core);
+                MappedProviderError? mapped = AdoSqlErrors.TryMap(outcome.Failure!, isSavedQuery: true, out Failure? unmodelled, sql: sql, isConnectionExecuteAction: explicitCommand is null, session: session.Core);
                 if (mapped is null)
                 {
                     return CallResult.Fail(unmodelled!);
@@ -3970,6 +3997,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 SetProviderError(mapped.Value.ErrorEntry);
                 EmitFailedExecuteComplete(noRecords, explicitCommand);
                 return CallResult.Fail(mapped.Value.ComFailure);
+            }
+            if (outcome.LastIdentity is long id)
+            {
+                session.LastIdentity = (int)id;
             }
             int affected = outcome.RecordsAffected;
             if (WriteRecordsAffected(recordsAffectedArg, affected) is { } byRefFail)
@@ -3990,7 +4021,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
         return CallResult.Fail(Failure.NotModelled(
             "NotModelled.AdoSavedActionQuery",
-            $"Connection.Execute of saved {family} query '{query.Name}' has no retained ACE record"));
+            $"{(explicitCommand is not null ? "Command.Execute" : "Connection.Execute")} of saved {family} query '{query.Name}' has no retained ACE record"));
     }
 
     private readonly record struct ActionShape(ActionKind Kind, bool IsSingleRowPkEqualityWhere, bool IsJoinedUpdate);

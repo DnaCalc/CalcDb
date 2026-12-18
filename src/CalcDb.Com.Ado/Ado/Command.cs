@@ -345,6 +345,7 @@ internal sealed unsafe class CommandObject : AdoObject
         {
             optionsArg = 0;
         }
+        int optCmdType = AdoSqlText.AdCmdUnspecified;
         bool isAsyncExecute = false;
         if (optionsArg != 0)
         {
@@ -357,7 +358,7 @@ internal sealed unsafe class CommandObject : AdoObject
                 // r-ado-1b/cmd-execute-args #96: invalid Options=12345 on Command.Execute fails 0x800A0BB9 (ADODB.Command).
                 return Fail(AdoErrors.ArgumentsWrongType);
             }
-            if (!AdoSqlText.TryDecodeOptions(parsedOpt, "Command.Execute", allowNoRecords: true, out _, out _, out isAsyncExecute, out _, out Failure? optRefusal))
+            if (!AdoSqlText.TryDecodeOptions(parsedOpt, "Command.Execute", allowNoRecords: true, out optCmdType, out _, out isAsyncExecute, out _, out Failure? optRefusal))
             {
                 return CallResult.Fail(optRefusal!);
             }
@@ -547,6 +548,34 @@ internal sealed unsafe class CommandObject : AdoObject
                                 continue;
                             }
                         }
+                        if (p.HasChunkedValue)
+                        {
+                            if (p.ExecutedSinceChunk)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoParameterAppendChunkRepeatExecute",
+                                    "Re-executing a Command with a Parameter populated by AppendChunk is not recorded"));
+                            }
+                            if (_activeConnection.OpenSession.Profile.Format == CalcDb.Format.FileFormat.Jet4)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoParameterAppendChunkMdb",
+                                    "Command.Execute with Parameter.AppendChunk on Jet 4 MDB is not recorded (evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb records ACCDB only)"));
+                            }
+                            int effectiveCmdType = optCmdType != AdoSqlText.AdCmdUnspecified ? optCmdType : _commandType;
+                            if (effectiveCmdType != AdoSqlText.AdCmdText)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoParameterAppendChunkCommandType",
+                                    $"Command.Execute with Parameter.AppendChunk and CommandType {effectiveCmdType} is not recorded (only adCmdText 1 is recorded)"));
+                            }
+                            if (qCount == 0 || !CalcDb.Sql.ActionParser.IsAction(AdoSqlText.RewriteQuestionMarkParameters(text, out _)))
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoParameterAppendChunkQuery",
+                                    "Command.Execute with Parameter.AppendChunk on a non-action or non-? SQL command is not recorded"));
+                            }
+                        }
                         boundParams.Add(new AdoCommandParam(p.ValueVariant));
                     }
                 }
@@ -556,6 +585,7 @@ internal sealed unsafe class CommandObject : AdoObject
                 }
             }
 
+            bool paramsFromAppended = parametersOmitted && _parameters is { Count: > 0 };
             CallResult execResult = _activeConnection.ExecuteCommandText(
                 text,
                 _commandType,
@@ -563,15 +593,17 @@ internal sealed unsafe class CommandObject : AdoObject
                 optionsArg,
                 "Command.Execute",
                 explicitCommand: this,
-                commandParameters: boundParams ?? (IReadOnlyList<AdoCommandParam>)Array.Empty<AdoCommandParam>());
-            if (execResult.Failure is null && !isAsyncExecute && parametersOmitted && _parameters is { Count: > 0 })
+                commandParameters: boundParams ?? (IReadOnlyList<AdoCommandParam>)Array.Empty<AdoCommandParam>(),
+                parametersFromAppendedCollection: paramsFromAppended);
+            if (execResult.Failure is null && !isAsyncExecute && paramsFromAppended)
             {
-                foreach (ParameterObject p in _parameters.Items)
+                foreach (ParameterObject p in _parameters!.Items)
                 {
                     if (p.Type == 11 && p.ValueVariant.Type == VarType.Bool)
                     {
                         p.MarkBoolExecuted();
                     }
+                    p.MarkChunkExecuted();
                 }
             }
             return execResult;
@@ -1048,7 +1080,8 @@ internal sealed unsafe class ParameterObject : AdoObject
         .Get("Attributes", (self, args) => Int32(((ParameterObject)self)._attributes))
         .Put("Attributes", (self, args) => ((ParameterObject)self).PutAttributes(args[0]))
         .Get("Value", (self, args) => CallResult.Of(((ParameterObject)self)._value.CopyPreservingReference()))
-        .Put("Value", (self, args) => ((ParameterObject)self).SetValue(args[0], (ParameterObject)self));
+        .Put("Value", (self, args) => ((ParameterObject)self).SetValue(args[0], (ParameterObject)self))
+        .Method("AppendChunk", (self, args) => ((ParameterObject)self).AppendChunk(args[0]));
 
     private int _direction;
     private byte _precision;
@@ -1058,6 +1091,9 @@ internal sealed unsafe class ParameterObject : AdoObject
     private short? _executedBoolValue;
     private bool _boolPoisoned;
     private bool _pendingOversizeValue;
+    private bool _hasChunkedValue;
+    private bool _executedSinceChunk;
+    private int _chunkLength;
 
     public ParameterObject(string name, int type, int direction, int size, byte precision = 0, byte numericScale = 0, int attributes = 0)
         : base(Decl, Vtable, "ADODB.Parameter")
@@ -1084,6 +1120,18 @@ internal sealed unsafe class ParameterObject : AdoObject
     internal OwnedVariant ValueVariant => _value;
 
     internal bool HasPendingOversizeValue => _pendingOversizeValue;
+
+    internal bool HasChunkedValue => _hasChunkedValue;
+
+    internal bool ExecutedSinceChunk => _executedSinceChunk;
+
+    internal void MarkChunkExecuted()
+    {
+        if (_hasChunkedValue)
+        {
+            _executedSinceChunk = true;
+        }
+    }
 
     internal bool CheckAndMarkBoolReuseMismatch()
     {
@@ -1133,6 +1181,12 @@ internal sealed unsafe class ParameterObject : AdoObject
         // r-ado-1b/param-mutate-after-append #40: Type is mutable after Append.
         if (Type != type.Value)
         {
+            if (_hasChunkedValue)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkMutation",
+                    "Mutating Parameter.Type after Parameter.AppendChunk is not recorded"));
+            }
             ResetBoolExecutionState();
             _pendingOversizeValue = false;
         }
@@ -1151,6 +1205,12 @@ internal sealed unsafe class ParameterObject : AdoObject
         {
             return NotImplemented($"Parameter.Direction = {dir.Value} (not recorded)");
         }
+        if (_hasChunkedValue && dir.Value != 1)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkMutation",
+                $"Mutating Parameter.Direction to {dir.Value} after Parameter.AppendChunk is not recorded"));
+        }
         // r-ado-1b/param-mutate-after-append #77, #88: Direction is mutable after Append.
         _direction = dir.Value;
         return CallResult.Nothing;
@@ -1166,6 +1226,12 @@ internal sealed unsafe class ParameterObject : AdoObject
         if (size.Value < -1)
         {
             return NotImplemented($"Parameter.Size = {size.Value} (not recorded)");
+        }
+        if (_hasChunkedValue && size.Value != Size)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkMutation",
+                $"Mutating Parameter.Size to {size.Value} after Parameter.AppendChunk is not recorded"));
         }
         // r-ado-1b/param-mutate-after-append #41: Size is mutable after Append.
         Size = size.Value;
@@ -1186,7 +1252,14 @@ internal sealed unsafe class ParameterObject : AdoObject
         {
             return NotImplemented($"Parameter.Attributes = {attrs.Value} (not recorded)");
         }
-        // r-ado-1b/param-mutate-after-append #110, #112: Attributes is mutable after Append (64, 16).
+        if (_hasChunkedValue && (attrs.Value & 128) == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkMutation",
+                "Clearing adParamLong (128) on Parameter.Attributes after Parameter.AppendChunk is not recorded"));
+        }
+        // r-ado-1b/param-mutate-after-append #110, #112: Attributes is mutable after Append (64, 16);
+        // evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb calls 91, 112: Attributes = 128 (adParamLong).
         _attributes = attrs.Value;
         return CallResult.Nothing;
     }
@@ -1361,8 +1434,150 @@ internal sealed unsafe class ParameterObject : AdoObject
     private void Replace(OwnedVariant value)
     {
         _pendingOversizeValue = false;
+        _hasChunkedValue = false;
+        _executedSinceChunk = false;
+        _chunkLength = 0;
         _value.Dispose();
         _value = value;
+    }
+
+    /// <summary>
+    /// <c>Parameter.AppendChunk(Val)</c> (II-12 §17; BUG-SMP-063;
+    /// <c>evidence/r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb</c> calls 91-93, 112-114):
+    /// appends non-empty <c>VT_BSTR</c> chunks to <c>adLongVarWChar (203)</c> and non-empty 1-D
+    /// <c>VT_ARRAY|VT_UI1</c> chunks to <c>adLongVarBinary (205)</c> when <c>adParamLong (128)</c> is set in
+    /// <c>Attributes</c> and <c>Direction == adParamInput (1)</c>. Unrecorded attributes, types, chunk forms,
+    /// oversize totals, and post-Execute appends refuse by name.
+    /// </summary>
+    private CallResult AppendChunk(nint arg)
+    {
+        if ((_attributes & 128) == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkNotLong",
+                "Parameter.AppendChunk requires adParamLong (128) in Parameter.Attributes (error without adParamLong is not recorded)"));
+        }
+        if (Type is not (203 or 205))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkType",
+                $"Parameter.AppendChunk on Type {Type} is not recorded (only adLongVarWChar 203 and adLongVarBinary 205 are recorded)"));
+        }
+        if (_direction != 1)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkDirection",
+                $"Parameter.AppendChunk with Direction {_direction} is not recorded (only adParamInput 1 is recorded)"));
+        }
+        if (Size <= 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkSize",
+                $"Parameter.AppendChunk requires a positive Size (Size {Size} is not recorded)"));
+        }
+        if (_executedSinceChunk)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkAfterExecute",
+                "Parameter.AppendChunk after Command.Execute is not recorded"));
+        }
+        if (!_hasChunkedValue && _value.Type != VarType.Empty)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkAfterValue",
+                "Parameter.AppendChunk after Parameter.Value assignment is not recorded"));
+        }
+        if (arg == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoParameterAppendChunkArg",
+                "Parameter.AppendChunk with null argument pointer is not recorded"));
+        }
+        NativeVariant* cell = Args.Cell(arg);
+        VarType vt = cell->Type;
+        if (Type == 203)
+        {
+            if (vt != VarType.Bstr)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkArg",
+                    $"Parameter.AppendChunk on adLongVarWChar (203) with VarType {vt} is not recorded (only by-value VT_BSTR is recorded)"));
+            }
+            ReadOnlySpan<byte> chunkBytes = Bstrs.Bytes(cell->Pointer);
+            if (chunkBytes.Length == 0 || (chunkBytes.Length & 1) != 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkArg",
+                    $"Parameter.AppendChunk on adLongVarWChar (203) with {chunkBytes.Length}-byte BSTR is not recorded"));
+            }
+            int chunkChars = chunkBytes.Length / 2;
+            long totalChars = (long)_chunkLength + chunkChars;
+            if (totalChars > Size)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkOversize",
+                    $"Parameter.AppendChunk total character length {totalChars} exceeds Size {Size} (not recorded)"));
+            }
+            ReadOnlySpan<byte> priorBytes = _hasChunkedValue ? Bstrs.Bytes(_value.Pointer->Pointer) : ReadOnlySpan<byte>.Empty;
+            byte[] combined = new byte[checked(priorBytes.Length + chunkBytes.Length)];
+            priorBytes.CopyTo(combined);
+            chunkBytes.CopyTo(combined.AsSpan(priorBytes.Length));
+            OwnedVariant next = OwnedVariant.FromBstrBytes(combined);
+            _value.Dispose();
+            _value = next;
+            _hasChunkedValue = true;
+            _chunkLength = (int)totalChars;
+            return CallResult.Nothing;
+        }
+        else
+        {
+            if (vt != (VarType.Array | VarType.UI1) || cell->Pointer == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkArg",
+                    $"Parameter.AppendChunk on adLongVarBinary (205) with VarType {vt} is not recorded (only by-value 1-D VT_ARRAY|VT_UI1 is recorded)"));
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(cell->Pointer);
+            if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkArg",
+                    $"Parameter.AppendChunk on adLongVarBinary (205) with {shape.Length}-D array (lower={(shape.Length > 0 ? shape[0].Lower : 0)}, count={(shape.Length > 0 ? shape[0].Count : 0)}) is not recorded"));
+            }
+            int chunkLen = shape[0].Count;
+            long totalBytesLong = (long)_chunkLength + chunkLen;
+            if (totalBytesLong > Size)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoParameterAppendChunkOversize",
+                    $"Parameter.AppendChunk total byte length {totalBytesLong} exceeds Size {Size} (not recorded)"));
+            }
+            int totalBytes = (int)totalBytesLong;
+            nint psa = SafeArrays.Create(VarType.UI1, (0, totalBytes));
+            OwnedVariant next = OwnedVariant.TakeArray(psa, VarType.UI1);
+            try
+            {
+                byte* dst = (byte*)SafeArrays.ElementPointer(psa, 0);
+                int priorLen = 0;
+                if (_hasChunkedValue && _value.Pointer->Pointer != 0)
+                {
+                    (int Lower, int Count)[] priorShape = SafeArrays.Shape(_value.Pointer->Pointer);
+                    priorLen = priorShape[0].Count;
+                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(_value.Pointer->Pointer, 0), priorLen).CopyTo(new Span<byte>(dst, priorLen));
+                }
+                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(cell->Pointer, 0), chunkLen).CopyTo(new Span<byte>(dst + priorLen, chunkLen));
+            }
+            catch
+            {
+                next.Dispose();
+                throw;
+            }
+            _value.Dispose();
+            _value = next;
+            _hasChunkedValue = true;
+            _chunkLength = totalBytes;
+            return CallResult.Nothing;
+        }
     }
 
     protected override void OnFinalRelease() => _value.Dispose();
