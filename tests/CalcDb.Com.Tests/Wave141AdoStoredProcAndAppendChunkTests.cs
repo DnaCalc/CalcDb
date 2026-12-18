@@ -309,6 +309,11 @@ public sealed unsafe class Wave141AdoStoredProcAndAppendChunkTests : IDisposable
             OkVoid(Put(pOutDir, "Attributes", AdParamLong));
             Assert.Contains("NotModelled.AdoParameterAppendChunkDirection", Fail(Method(pOutDir, "AppendChunk", "abc")).Description);
 
+            // (c2) Size == 0 with adParamLong -> NotModelled.AdoParameterAppendChunkSize.
+            AdoParameterObject pZeroSize = As<AdoParameterObject>(Method(cmdChunk, "CreateParameter", "p3z", AdLongVarWChar, AdParamInput, 0));
+            OkVoid(Put(pZeroSize, "Attributes", AdParamLong));
+            Assert.Contains("NotModelled.AdoParameterAppendChunkSize", Fail(Method(pZeroSize, "AppendChunk", "abc")).Description);
+
             // (d) Wrong arg types on 203 (Null, I4, empty BSTR, byte[]) -> NotModelled.AdoParameterAppendChunkArg.
             AdoParameterObject pMemoBad = As<AdoParameterObject>(Method(cmdChunk, "CreateParameter", "p4", AdLongVarWChar, AdParamInput, 10));
             OkVoid(Put(pMemoBad, "Attributes", AdParamLong));
@@ -321,12 +326,19 @@ public sealed unsafe class Wave141AdoStoredProcAndAppendChunkTests : IDisposable
             OkVoid(Method(pMemoBad, "AppendChunk", "123456"));
             Assert.Contains("NotModelled.AdoParameterAppendChunkOversize", Fail(Method(pMemoBad, "AppendChunk", "78901")).Description);
 
-            // (f) Wrong arg types on 205 (Null, BSTR, empty byte[]) -> NotModelled.AdoParameterAppendChunkArg.
+            // (f) Wrong arg types on 205 (Null, BSTR, empty byte[], non-zero lower-bound SAFEARRAY) -> NotModelled.AdoParameterAppendChunkArg.
             AdoParameterObject pBinBad = As<AdoParameterObject>(Method(cmdChunk, "CreateParameter", "p5", AdLongVarBinary, AdParamInput, 6));
             OkVoid(Put(pBinBad, "Attributes", AdParamLong));
             Assert.Contains("NotModelled.AdoParameterAppendChunkArg", Fail(Method(pBinBad, "AppendChunk", (object?)null)).Description);
             Assert.Contains("NotModelled.AdoParameterAppendChunkArg", Fail(Method(pBinBad, "AppendChunk", "ab")).Description);
             Assert.Contains("NotModelled.AdoParameterAppendChunkArg", Fail(Method(pBinBad, "AppendChunk", Array.Empty<byte>())).Description);
+            {
+                nint psaOneBased = SafeArrays.Create(VarType.UI1, (1, 2));
+                OwnedVariant ovOneBased = OwnedVariant.TakeArray(psaOneBased, VarType.UI1);
+                _ownedVariants.Add(ovOneBased);
+                MemberDecl appendChunkMember = pBinBad.Declaration.Member("AppendChunk", InvokeKind.Method);
+                Assert.Contains("NotModelled.AdoParameterAppendChunkArg", Fail(pBinBad.Run(appendChunkMember, [(nint)ovOneBased.Pointer])).Description);
+            }
 
             // (g) Oversize total length on 205 -> NotModelled.AdoParameterAppendChunkOversize.
             OkVoid(Method(pBinBad, "AppendChunk", new byte[] { 1, 2, 3, 4 }));
@@ -337,7 +349,8 @@ public sealed unsafe class Wave141AdoStoredProcAndAppendChunkTests : IDisposable
             OkVoid(Put(pAfterVal, "Attributes", AdParamLong));
             Assert.Contains("NotModelled.AdoParameterAppendChunkAfterValue", Fail(Method(pAfterVal, "AppendChunk", "more")).Description);
 
-            // (i) AppendChunk after Command.Execute -> NotModelled.AdoParameterAppendChunkAfterExecute.
+            // (i) AppendChunk after Command.Execute -> NotModelled.AdoParameterAppendChunkAfterExecute;
+            //     repeat Command.Execute on the chunked parameter -> NotModelled.AdoParameterAppendChunkRepeatExecute.
             AdoParameterObject pExecOnce = As<AdoParameterObject>(Method(cmdChunk, "CreateParameter", "p7", AdLongVarWChar, AdParamInput, 100));
             OkVoid(Put(pExecOnce, "Attributes", AdParamLong));
             OkVoid(Method(pExecOnce, "AppendChunk", "once"));
@@ -345,6 +358,7 @@ public sealed unsafe class Wave141AdoStoredProcAndAppendChunkTests : IDisposable
             OkVoid(Method(pms, "Append", pExecOnce));
             ExecuteExpectNullDispatchAndAffected(cmdChunk, AdExecuteNoRecords, expectedAffected: 1);
             Assert.Contains("NotModelled.AdoParameterAppendChunkAfterExecute", Fail(Method(pExecOnce, "AppendChunk", "twice")).Description);
+            Assert.Contains("NotModelled.AdoParameterAppendChunkRepeatExecute", Fail(ExecuteWithByRefAffected(cmdChunk, AdExecuteNoRecords, out _)).Description);
 
             // (j) Chunked parameter on non-adCmdText (adCmdStoredProc) -> NotModelled.AdoParameterAppendChunkCommandType.
             AdoCommandObject cmdChunkSp = CreateAdoCommand();

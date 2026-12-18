@@ -117,6 +117,14 @@ public sealed class Wave141MultiPageTableDefCompactAndAlterTests
         // (d) Exclusive session -> refused.
         AssertAlterAddRefused(aceAfterCompact, new AlterAddColumnRequest("Wide", new NewField("C121", NewFieldType.Long), SchemaRoute.Sql), exclusive: true);
 
+        // (e) Non-zero trailing byte past FF FF on continuation page -> R-PRESERVE-1 refusal without writing.
+        {
+            byte[] dirtyTail = [.. aceAfterCompact];
+            // In 8615c973d3.a1 after-compact, Wide's continuation TableDef page is page 59; dirty its last byte.
+            dirtyTail[(59 * D.PageSize) + (D.PageSize - 1)] = 0x5A;
+            AssertAlterAddRefused(dirtyTail, new AlterAddColumnRequest("Wide", new NewField("C121", NewFieldType.Long), SchemaRoute.Sql));
+        }
+
         // 4. AlterAddColumn on 3-page ACCDB TableDef -> refused.
         AssertAlterAddRefused(threePageAccdb, new AlterAddColumnRequest("TooWide", new NewField("Extra", NewFieldType.Long), SchemaRoute.Sql));
 

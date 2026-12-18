@@ -14523,24 +14523,10 @@ public sealed partial class SchemaWriter
             return false;
         }
         byte[][] reenc = [.. Enumerable.Range(0, storedPages.Length).Select(_ => new byte[_d.PageSize])];
-        int written = TableDefEncoder.EncodePages(reenc, segmentNumbers, spec, _d);
-        int chunkCap = _d.PageSize - _d.TableDef.ContinuationDataOffset;
-        if (storedPages[0].Length != _d.PageSize || !storedPages[0].AsSpan().SequenceEqual(reenc[0]))
+        _ = TableDefEncoder.EncodePages(reenc, segmentNumbers, spec, _d);
+        for (int i = 0; i < storedPages.Length; i++)
         {
-            return false;
-        }
-        int offset = _d.PageSize;
-        for (int i = 1; i < storedPages.Length; i++)
-        {
-            if (storedPages[i].Length != _d.PageSize)
-            {
-                return false;
-            }
-            bool isLast = i == storedPages.Length - 1;
-            int sliceLen = Math.Min(chunkCap, Math.Max(0, written - offset));
-            offset += sliceLen;
-            int compareEnd = isLast ? _d.TableDef.ContinuationDataOffset + sliceLen : _d.PageSize;
-            if (!storedPages[i].AsSpan(0, compareEnd).SequenceEqual(reenc[i].AsSpan(0, compareEnd)))
+            if (storedPages[i].Length != _d.PageSize || !storedPages[i].AsSpan().SequenceEqual(reenc[i]))
             {
                 return false;
             }

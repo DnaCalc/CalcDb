@@ -550,6 +550,12 @@ internal sealed unsafe class CommandObject : AdoObject
                         }
                         if (p.HasChunkedValue)
                         {
+                            if (p.ExecutedSinceChunk)
+                            {
+                                return CallResult.Fail(Failure.NotModelled(
+                                    "NotModelled.AdoParameterAppendChunkRepeatExecute",
+                                    "Re-executing a Command with a Parameter populated by AppendChunk is not recorded"));
+                            }
                             if (_activeConnection.OpenSession.Profile.Format == CalcDb.Format.FileFormat.Jet4)
                             {
                                 return CallResult.Fail(Failure.NotModelled(
@@ -1117,6 +1123,8 @@ internal sealed unsafe class ParameterObject : AdoObject
 
     internal bool HasChunkedValue => _hasChunkedValue;
 
+    internal bool ExecutedSinceChunk => _executedSinceChunk;
+
     internal void MarkChunkExecuted()
     {
         if (_hasChunkedValue)
@@ -1461,11 +1469,11 @@ internal sealed unsafe class ParameterObject : AdoObject
                 "NotModelled.AdoParameterAppendChunkDirection",
                 $"Parameter.AppendChunk with Direction {_direction} is not recorded (only adParamInput 1 is recorded)"));
         }
-        if (Size < 0)
+        if (Size <= 0)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoParameterAppendChunkSize",
-                $"Parameter.AppendChunk with negative Size {Size} is not recorded"));
+                $"Parameter.AppendChunk requires a positive Size (Size {Size} is not recorded)"));
         }
         if (_executedSinceChunk)
         {
@@ -1503,22 +1511,22 @@ internal sealed unsafe class ParameterObject : AdoObject
                     $"Parameter.AppendChunk on adLongVarWChar (203) with {chunkBytes.Length}-byte BSTR is not recorded"));
             }
             int chunkChars = chunkBytes.Length / 2;
-            int totalChars = _chunkLength + chunkChars;
-            if (Size > 0 && totalChars > Size)
+            long totalChars = (long)_chunkLength + chunkChars;
+            if (totalChars > Size)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoParameterAppendChunkOversize",
                     $"Parameter.AppendChunk total character length {totalChars} exceeds Size {Size} (not recorded)"));
             }
             ReadOnlySpan<byte> priorBytes = _hasChunkedValue ? Bstrs.Bytes(_value.Pointer->Pointer) : ReadOnlySpan<byte>.Empty;
-            byte[] combined = new byte[priorBytes.Length + chunkBytes.Length];
+            byte[] combined = new byte[checked(priorBytes.Length + chunkBytes.Length)];
             priorBytes.CopyTo(combined);
             chunkBytes.CopyTo(combined.AsSpan(priorBytes.Length));
             OwnedVariant next = OwnedVariant.FromBstrBytes(combined);
             _value.Dispose();
             _value = next;
             _hasChunkedValue = true;
-            _chunkLength = totalChars;
+            _chunkLength = (int)totalChars;
             return CallResult.Nothing;
         }
         else
@@ -1530,31 +1538,40 @@ internal sealed unsafe class ParameterObject : AdoObject
                     $"Parameter.AppendChunk on adLongVarBinary (205) with VarType {vt} is not recorded (only by-value 1-D VT_ARRAY|VT_UI1 is recorded)"));
             }
             (int Lower, int Count)[] shape = SafeArrays.Shape(cell->Pointer);
-            if (shape.Length != 1 || shape[0].Count <= 0)
+            if (shape.Length != 1 || shape[0].Lower != 0 || shape[0].Count <= 0)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoParameterAppendChunkArg",
-                    $"Parameter.AppendChunk on adLongVarBinary (205) with {shape.Length}-D array (count={(shape.Length > 0 ? shape[0].Count : 0)}) is not recorded"));
+                    $"Parameter.AppendChunk on adLongVarBinary (205) with {shape.Length}-D array (lower={(shape.Length > 0 ? shape[0].Lower : 0)}, count={(shape.Length > 0 ? shape[0].Count : 0)}) is not recorded"));
             }
             int chunkLen = shape[0].Count;
-            int totalBytes = _chunkLength + chunkLen;
-            if (Size > 0 && totalBytes > Size)
+            long totalBytesLong = (long)_chunkLength + chunkLen;
+            if (totalBytesLong > Size)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.AdoParameterAppendChunkOversize",
-                    $"Parameter.AppendChunk total byte length {totalBytes} exceeds Size {Size} (not recorded)"));
+                    $"Parameter.AppendChunk total byte length {totalBytesLong} exceeds Size {Size} (not recorded)"));
             }
+            int totalBytes = (int)totalBytesLong;
             nint psa = SafeArrays.Create(VarType.UI1, (0, totalBytes));
-            byte* dst = (byte*)SafeArrays.ElementPointer(psa, 0);
-            int priorLen = 0;
-            if (_hasChunkedValue && _value.Pointer->Pointer != 0)
-            {
-                (int Lower, int Count)[] priorShape = SafeArrays.Shape(_value.Pointer->Pointer);
-                priorLen = priorShape[0].Count;
-                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(_value.Pointer->Pointer, 0), priorLen).CopyTo(new Span<byte>(dst, priorLen));
-            }
-            new ReadOnlySpan<byte>(SafeArrays.ElementPointer(cell->Pointer, 0), chunkLen).CopyTo(new Span<byte>(dst + priorLen, chunkLen));
             OwnedVariant next = OwnedVariant.TakeArray(psa, VarType.UI1);
+            try
+            {
+                byte* dst = (byte*)SafeArrays.ElementPointer(psa, 0);
+                int priorLen = 0;
+                if (_hasChunkedValue && _value.Pointer->Pointer != 0)
+                {
+                    (int Lower, int Count)[] priorShape = SafeArrays.Shape(_value.Pointer->Pointer);
+                    priorLen = priorShape[0].Count;
+                    new ReadOnlySpan<byte>(SafeArrays.ElementPointer(_value.Pointer->Pointer, 0), priorLen).CopyTo(new Span<byte>(dst, priorLen));
+                }
+                new ReadOnlySpan<byte>(SafeArrays.ElementPointer(cell->Pointer, 0), chunkLen).CopyTo(new Span<byte>(dst + priorLen, chunkLen));
+            }
+            catch
+            {
+                next.Dispose();
+                throw;
+            }
             _value.Dispose();
             _value = next;
             _hasChunkedValue = true;

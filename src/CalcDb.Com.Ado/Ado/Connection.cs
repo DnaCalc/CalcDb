@@ -3882,23 +3882,6 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 "NotModelled.ExecutePassThrough",
                 $"Connection.Execute of the {query.Family?.ToString() ?? "unclassified"} query '{query.Name}'"));
         }
-        if (explicitCommand is not null && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete)
-        {
-            RenderedSql rendered = QuerySql.Render(query);
-            if (rendered.Text is { } sql)
-            {
-                session.Sql.ClearLastLinkedError();
-                using BoundAction? plan = BoundAction.Prepare(sql, session.Sql, out _);
-                if (plan is not null && plan.Parameters.Count > (commandParameters?.Count ?? 0))
-                {
-                    emitWillExec();
-                    MappedProviderError err = AdoSqlErrors.TooFewSavedParameters(plan.Parameters.Count);
-                    SetProviderError(err.ErrorEntry);
-                    EmitFailedExecuteComplete(noRecords, explicitCommand);
-                    return CallResult.Fail(err.ComFailure);
-                }
-            }
-        }
         bool isConnectionExecUpdate = explicitCommand is null
             && noRecords
             && family == QueryFamily.Update
@@ -3915,6 +3898,24 @@ internal sealed unsafe class ConnectionObject : AdoObject
             && parametersFromAppendedCollection
             && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete
             && commandParameters is { Count: > 0 };
+
+        if (explicitCommand is not null && !isAccdbCommandStoredProcAction && family is QueryFamily.Update or QueryFamily.Append or QueryFamily.Delete)
+        {
+            RenderedSql rendered = QuerySql.Render(query);
+            if (rendered.Text is { } sql)
+            {
+                session.Sql.ClearLastLinkedError();
+                using BoundAction? plan = BoundAction.Prepare(sql, session.Sql, out _);
+                if (plan is not null && plan.Parameters.Count > (commandParameters?.Count ?? 0))
+                {
+                    emitWillExec();
+                    MappedProviderError err = AdoSqlErrors.TooFewSavedParameters(plan.Parameters.Count);
+                    SetProviderError(err.ErrorEntry);
+                    EmitFailedExecuteComplete(noRecords, explicitCommand);
+                    return CallResult.Fail(err.ComFailure);
+                }
+            }
+        }
         if (isConnectionExecUpdate || isAccdbCommandStoredProcAction)
         {
             // r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb (Connection.Execute EXEC UPDATE),
