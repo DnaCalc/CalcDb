@@ -276,7 +276,7 @@ public static class QuerySql
         return null;
     }
 
-    /// <summary>The declaration type spellings the reopened SQL shows (r-cat-1/querydefs, r-q73-q3.a1, 0d71580177.a1).</summary>
+    /// <summary>The declaration type spellings the reopened SQL shows (r-cat-1/querydefs, r-q73-q3.a1, 0d71580177.a1, r-q79-ready-gate/querydef-bigint-dt2-sql-readback).</summary>
     private static string? ParameterTypeName(short nativeType) => nativeType switch
     {
         0 => "Value",
@@ -288,6 +288,8 @@ public static class QuerySql
         CalcDb.Format.NativeTypes.Double => "IEEEDouble",
         CalcDb.Format.NativeTypes.DateTime => "DateTime",
         CalcDb.Format.NativeTypes.Text => "Text",
+        CalcDb.Format.NativeTypes.BigInt => "BigInt",
+        CalcDb.Format.NativeTypes.ExtendedDateTime => "DateTime2",
         _ => null,
     };
 

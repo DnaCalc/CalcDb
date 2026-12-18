@@ -830,6 +830,19 @@ public sealed unsafe partial class BoundExpression : IDisposable
                             Unwind(sp);
                             return false;
                         }
+                        else if (prevGuid && desc.Operation == ScalarOperation.CStr && input.Vt == (ushort)VarType.Bstr)
+                        {
+                            // evidence/r-q79-ready-gate/guid-wrapper-and-sql-literal (a17424bd21.a1 calls 11[0].1[2], 65[0..4].1[2]):
+                            // CStr(U) on a non-Null GUID column strips the "{guid ...}" wrapper and returns bare braced "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}".
+                            ReadOnlySpan<char> chars = Bstrs.Chars(input.Pointer);
+                            ReadOnlySpan<char> bare = chars.Length >= 8
+                                && chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
+                                && chars[^1] == '}'
+                                ? chars[6..^1]
+                                : chars;
+                            nint bstr = Bstrs.FromUnits(bare.Length, bare, static (dest, src) => src.CopyTo(dest));
+                            r = ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = bstr });
+                        }
                         else
                         {
                             r = ScalarKernel.Apply(desc, input, _active);
@@ -3579,9 +3592,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
             }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;
+            // evidence/r-q79-ready-gate/guid-wrapper-and-sql-literal (a17424bd21.a1 calls 10, 64):
+            // CStr(U) over a bare GUID column is admitted in SQL queries and strips the "{guid ...}" wrapper.
+            bool allowGuidArg = Query && !calculatedColumn && op == ScalarOperation.CStr && n == 1 && HasFieldTypeCode(node.Items[0], NativeTypes.Guid);
             for (int i = 0; i < n; i++)
             {
-                Bound arg = Bind(node.Items[i], at + i);
+                Bound arg = Bind(node.Items[i], at + i, allowGuid: allowGuidArg);
                 contracts[i] = arg.Contract;
                 depth = Math.Max(depth, arg.Depth + i);
             }

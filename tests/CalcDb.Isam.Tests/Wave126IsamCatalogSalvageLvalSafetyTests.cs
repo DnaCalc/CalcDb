@@ -583,7 +583,7 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
     }
 
     [Fact]
-    public void BUG_CRB_108_SameWidthWriter_Compile_IgnoreNulls_Null_to_nonNull_updates_counters_without_decrementing_word0()
+    public void BUG_CRB_108_SameWidthWriter_Compile_IgnoreNulls_Null_to_nonNull_preserves_word0_and_word1()
     {
         byte[] baseDb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp), D);
         using var session = new MemorySession(baseDb);
@@ -646,7 +646,9 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
             using var edit = new EditFrame(ctxPop, cur, session.Workspace);
 
             // 1. UPDATE row 3: K = Null -> 30 (brand-new distinct key!).
-            //    word0 MUST NOT decrement (IX_Empty stays 0, IX_Bulk stays 2); word1 MUST increment +1 (2 -> 3 for BOTH!).
+            //    evidence/r-q79-ready-gate/ignorenulls-update-null-to-nonnull-word1 (ae1379f896.a1):
+            //    ACE 16 leaves BOTH word0 (EntryCount) AND word1 (UniqueEntryCount) unchanged on IgnoreNulls
+            //    UPDATE Null -> non-Null (IX_Empty stays (0, 2), IX_Bulk stays (2, 2); zero TDEF page edits).
             Assert.Equal(IndexRefusal.None, cur.Seek(SeekOperator.Equal, [new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: 3))], out bool f3));
             Assert.True(f3);
             Assert.True(edit.Edit().Succeeded);
@@ -658,12 +660,12 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
             PhysicalIndex emptyAfterDistinct = afterDistinct.PhysicalOf(afterDistinct.FindIndex("IX_Empty")!)!;
             PhysicalIndex bulkAfterDistinct = afterDistinct.PhysicalOf(afterDistinct.FindIndex("IX_Bulk")!)!;
             Assert.Equal(0u, emptyAfterDistinct.EntryCount);
-            Assert.Equal(3u, emptyAfterDistinct.UniqueEntryCount);
+            Assert.Equal(2u, emptyAfterDistinct.UniqueEntryCount);
             Assert.Equal(2u, bulkAfterDistinct.EntryCount);
-            Assert.Equal(3u, bulkAfterDistinct.UniqueEntryCount);
+            Assert.Equal(2u, bulkAfterDistinct.UniqueEntryCount);
 
             // 2. UPDATE row 4: K = Null -> 10 (already-existing key!).
-            //    word0 unchanged (0 / 2), word1 unchanged (3 / 3).
+            //    word0 unchanged (0 / 2), word1 unchanged (2 / 2).
             Assert.Equal(IndexRefusal.None, cur.Seek(SeekOperator.Equal, [new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: 4))], out bool f4));
             Assert.True(f4);
             Assert.True(edit.Edit().Succeeded);
@@ -675,12 +677,12 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
             PhysicalIndex emptyAfterDup = afterDup.PhysicalOf(afterDup.FindIndex("IX_Empty")!)!;
             PhysicalIndex bulkAfterDup = afterDup.PhysicalOf(afterDup.FindIndex("IX_Bulk")!)!;
             Assert.Equal(0u, emptyAfterDup.EntryCount);
-            Assert.Equal(3u, emptyAfterDup.UniqueEntryCount);
+            Assert.Equal(2u, emptyAfterDup.UniqueEntryCount);
             Assert.Equal(2u, bulkAfterDup.EntryCount);
-            Assert.Equal(3u, bulkAfterDup.UniqueEntryCount);
+            Assert.Equal(2u, bulkAfterDup.UniqueEntryCount);
 
             // 3. UPDATE row 1: K = 10 -> Null (removes existing entry).
-            //    Empty-built stays (0, 3); bulk-built decrements word0 (2 -> 1) and clamps word1 (3 -> 1).
+            //    Empty-built stays (0, 2); bulk-built decrements word0 (2 -> 1) and clamps word1 (2 -> 1).
             Assert.Equal(IndexRefusal.None, cur.Seek(SeekOperator.Equal, [new SeekKey(new KeyValue(KeyValueKind.Integer, Integer: 1))], out bool f1));
             Assert.True(f1);
             Assert.True(edit.Edit().Succeeded);
@@ -692,7 +694,7 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
             PhysicalIndex emptyAfterNull = afterToNull.PhysicalOf(afterToNull.FindIndex("IX_Empty")!)!;
             PhysicalIndex bulkAfterNull = afterToNull.PhysicalOf(afterToNull.FindIndex("IX_Bulk")!)!;
             Assert.Equal(0u, emptyAfterNull.EntryCount);
-            Assert.Equal(3u, emptyAfterNull.UniqueEntryCount);
+            Assert.Equal(2u, emptyAfterNull.UniqueEntryCount);
             Assert.Equal(1u, bulkAfterNull.EntryCount);
             Assert.Equal(1u, bulkAfterNull.UniqueEntryCount);
 

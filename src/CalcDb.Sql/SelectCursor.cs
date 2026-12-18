@@ -2263,10 +2263,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             if (plan.Predicate == SelectPredicate.DistinctRow && !IsDistinctRowSupported(out _distinctRowSource))
             {
-                // qualified.md R-SQL-3 SQL-DR-01..05: single-table, single saved/derived query, and ungrouped base-table
-                // joins with 0, 1, or all contributing base sources are modelled (r-sql-2-3/dr-*); grouped DISTINCTROW,
-                // joined derived tables, and multi-source proper subsets stay refused at cursor open.
-                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.DistinctRow", "DISTINCTROW over grouped queries, joined derived tables, or multi-source proper subsets (R-SQL-3 SQL-DR)");
+                // qualified.md R-SQL-3 SQL-DR-01..05: single-table, single saved/derived query (ungrouped or grouped,
+                // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table 64115f5026.a1 calls 25, 29), and
+                // ungrouped base-table joins with 0, 1, or all contributing base sources are modelled (r-sql-2-3/dr-*);
+                // grouped base-table or joined DISTINCTROW, joined derived tables, and multi-source proper subsets stay
+                // refused at cursor open.
+                failure = SqlFailure.Open(SqlPhase.Bind, "NotModelled.DistinctRow", "DISTINCTROW over grouped base-table or joined queries, joined derived tables, or multi-source proper subsets (R-SQL-3 SQL-DR)");
                 return null;
             }
             int n = plan.ColumnList.Count;
@@ -7433,9 +7435,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool IsDistinctRowSupported(out int singleSource)
         {
             singleSource = -1;
-            if (plan.Grouped || plan.Sources.Count == 0)
+            if (plan.Sources.Count == 0)
             {
                 return false;
+            }
+            if (plan.Grouped)
+            {
+                // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 25, 29):
+                // grouped DISTINCTROW over a single derived table or saved query does not deduplicate across
+                // the subquery boundary; grouped DISTINCTROW over base tables or joins stays NotModelled.DistinctRow.
+                return plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
             }
             if (plan.Sources.Count == 1)
             {

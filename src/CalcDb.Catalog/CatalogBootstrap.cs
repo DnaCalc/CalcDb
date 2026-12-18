@@ -114,14 +114,22 @@ public static class CatalogBootstrap
     {
         var source = new PageSource(cache, overlay);
         CatalogSnapshot? snapshot = Open(source, d, pageCount, out string? detail, readProperties);
-        failure = detail is null ? null : new CatalogFailure(IsPlaintextRoot(source, d) ? CatalogFailureKind.Malformed : CatalogFailureKind.NotPlaintext, detail);
+        failure = detail is null ? null : new CatalogFailure(IsPlaintextRoot(source, d, pageCount) ? CatalogFailureKind.Malformed : CatalogFailureKind.NotPlaintext, detail);
         return snapshot;
     }
 
-    private static bool IsPlaintextRoot(PageSource source, FormatDescriptor d)
+    /// <summary>
+    /// Distinguishes a readable non-TableDef catalog root page (<see cref="CatalogFailureKind.NotPlaintext"/>) from a
+    /// truncated or unreadable plaintext file (<see cref="CatalogFailureKind.Malformed"/>; BUG-REV-021).
+    /// </summary>
+    private static bool IsPlaintextRoot(PageSource source, FormatDescriptor d, ulong pageCount)
     {
+        if (pageCount <= d.Catalog.ObjectTableRoot)
+        {
+            return true;
+        }
         using PagePin? pin = source.Pin(d.Catalog.ObjectTableRoot).Pin;
-        return pin is not null && pin.Bytes[d.DataPage.Kind.Offset] == 0x02;
+        return pin is null || pin.Bytes[d.DataPage.Kind.Offset] == 0x02;
     }
 
     private static CatalogSnapshot? Open(PageSource source, FormatDescriptor d, ulong pageCount, out string? failure, bool readProperties)
