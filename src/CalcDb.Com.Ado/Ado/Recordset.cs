@@ -7980,9 +7980,26 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         // adCmdText, adCmdUnknown, adCmdUnspecified:
-        if (AdoSqlText.IsSelectIdentity(effectiveSource))
+        if (AdoSqlText.TryParseSelectIdentity(effectiveSource, out string identityColumn, out bool hasIdentityAlias))
         {
-            return MemoryRowSource.SingleInt32(AdoFieldDescriptor.IdentityColumn(), session.LastIdentity);
+            if (hasIdentityAlias)
+            {
+                if (session.Profile.Format == FileFormat.Jet4)
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoSelectIdentityAliasMdb",
+                        "ADO SELECT @@IDENTITY AS <alias> on Jet 4 MDB is not recorded (only ACCDB is recorded in evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb)");
+                    return null;
+                }
+                if (selectContext.Route != AdoSelectRoute.RecordsetOpenSql || commandParameters is { Count: > 0 })
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoSelectIdentityAliasRoute",
+                        $"ADO SELECT @@IDENTITY AS <alias> via {selectContext.Route} is not recorded (only Recordset.Open with direct SQL is recorded in evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb)");
+                    return null;
+                }
+            }
+            return MemoryRowSource.SingleInt32(AdoFieldDescriptor.IdentityColumn(identityColumn), session.LastIdentity);
         }
 
         string parseProbeSource = AdoSqlText.RewriteQuestionMarkParameters(effectiveSource, out _);

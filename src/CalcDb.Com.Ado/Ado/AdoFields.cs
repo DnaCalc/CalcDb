@@ -541,9 +541,9 @@ internal sealed record AdoFieldDescriptor(
     private static AdoFieldDescriptor Refused(string name, string predicate, string detail) =>
         new(name, 0, 0, 255, 255, 0, false, null, -1, MetadataRefusal: Failure.NotModelled(predicate, detail));
 
-    /// <summary>Descriptor for the single column returned by <c>SELECT @@IDENTITY</c> (r-str-ado-act/ado-execute-action #25-30).</summary>
-    public static AdoFieldDescriptor IdentityColumn() =>
-        new("Expr1000", 3, 4, 10, 255, AttrExprFixed, false, null, -1);
+    /// <summary>Descriptor for the single column returned by <c>SELECT @@IDENTITY [AS alias]</c> (r-str-ado-act/ado-execute-action #25-30; evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb 30b822f478.a1 calls 67, 75, 83, 90, 98, 106).</summary>
+    public static AdoFieldDescriptor IdentityColumn(string name = "Expr1000") =>
+        new(name, 3, 4, 10, 255, AttrExprFixed, false, null, -1);
 }
 
 /// <summary>

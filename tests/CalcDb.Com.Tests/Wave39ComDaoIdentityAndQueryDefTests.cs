@@ -176,16 +176,12 @@ public sealed unsafe class Wave39ComDaoIdentityAndQueryDefTests : IDisposable
         Assert.Equal(1, IntOf(Get(flds, "Count")));
         IdentityFieldObject fld = As<IdentityFieldObject>(Get(flds, "Item", 0));
         Assert.True(ReferenceEquals(fld, As<IdentityFieldObject>(Get(flds, "Item", 0))));
-        if (expectedAlias is not null)
-        {
-            Assert.Equal(expectedAlias, TextOf(Get(fld, "Name")));
-        }
-        else
-        {
-            AssertNotModelled(Get(fld, "Name"), "NotModelled.IdentityFieldName");
-        }
+        // evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb (30b822f478.a1 calls 14[0].0, 14[0].2, 20[0].2):
+        // unaliased DAO SELECT @@IDENTITY reports Name = "Expr1000"; both unaliased and aliased report Size = 4.
+        Assert.Equal(expectedAlias ?? "Expr1000", TextOf(Get(fld, "Name")));
         Assert.Equal(4, IntOf(Get(fld, "Type")));
-        AssertNotModelled(Get(fld, "Size"), "NotModelled.IdentityFieldMember");
+        Assert.Equal(4, IntOf(Get(fld, "Size")));
+        AssertNotModelled(Get(fld, "Attributes"), "NotModelled.IdentityFieldMember");
         AssertNotModelled(Get(rs, "BOF"), "NotModelled.IdentityRecordsetMember");
         int val = IntOf(Get(fld, "Value"));
 

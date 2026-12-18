@@ -5396,6 +5396,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 "NotModelled.QueryDefSqlPutParameterType",
                 "QueryDef.SQL put with PARAMETERS BigInt (19) or DateTime2 (20) (only ACCDB CreateQueryDef is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
         }
+        if (HasAccdbOnlyCreateQueryDefR82Shape(compiled, out string? r82SqlPutRefusalName, out string? r82SqlPutRefusalDetail))
+        {
+            return CallResult.Fail(Failure.NotModelled(r82SqlPutRefusalName!, "QueryDef.SQL put: " + r82SqlPutRefusalDetail));
+        }
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.SQL put: " + writerFailure));
@@ -5692,6 +5696,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryDefParameterTypeMdb",
                 "CreateQueryDef with PARAMETERS BigInt (19) or DateTime2 (20) on Jet 4 MDB (only ACCDB is recorded in r-q47-bigint-expr-edges and r-q49-dt2-draftprops)"));
+        }
+        if (Profile.Format == FileFormat.Jet4
+            && HasAccdbOnlyCreateQueryDefR82Shape(compiled, out string? r82MdbRefusalName, out string? r82MdbRefusalDetail))
+        {
+            return CallResult.Fail(Failure.NotModelled(r82MdbRefusalName! + "Mdb", "CreateQueryDef on Jet 4 MDB: " + r82MdbRefusalDetail));
         }
 
         if (OpenSchemaWriter(out string? writerFailure) is not { } writer)
@@ -6901,6 +6910,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
         }
         return true;
+    }
+
+    private static bool HasAccdbOnlyCreateQueryDefR82Shape(
+        QueryDefinitionCompilation compiled,
+        out string? refusalName,
+        out string? refusalDetail)
+    {
+        IReadOnlyList<QueryRow> rows = compiled.Rows!;
+        if (rows.Any(static r => r.Attribute == QueryAttributes.Parameter && (r.Flag ?? 0) == 0))
+        {
+            refusalName = "NotModelled.QueryDefValueParameter";
+            refusalDetail = "PARAMETERS ... Value is only recorded for ACCDB CreateQueryDef in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb";
+            return true;
+        }
+        if (rows.Any(static r => r.Attribute == QueryAttributes.Parameter && r.Name1 is { } n && n.Contains('!')))
+        {
+            refusalName = "NotModelled.QueryDefFormPathParameter";
+            refusalDetail = "form-path PARAMETERS with '!' is only recorded for ACCDB CreateQueryDef in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb";
+            return true;
+        }
+        if (compiled.Family == QueryFamily.Crosstab)
+        {
+            string? pivotGroup = rows.FirstOrDefault(static r => r.Attribute == QueryAttributes.GroupBy && r.Flag == 1)?.Expression;
+            string? pivotOut = rows.FirstOrDefault(static r => r.Attribute == QueryAttributes.Output && r.Flag == 1)?.Expression;
+            if (pivotGroup is not null && pivotOut is not null && !string.Equals(pivotGroup, pivotOut, StringComparison.Ordinal))
+            {
+                refusalName = "NotModelled.QueryDefPivotIn";
+                refusalDetail = "crosstab PIVOT ... In (...) is only recorded for ACCDB CreateQueryDef in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb";
+                return true;
+            }
+        }
+        refusalName = null;
+        refusalDetail = null;
+        return false;
     }
 }
 

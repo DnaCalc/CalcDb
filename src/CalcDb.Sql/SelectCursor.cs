@@ -5873,6 +5873,30 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             List<BoundSelect> arms = plan.Arms!;
             int width = plan.ColumnList.Count;
             _slotWidth = width;
+            // evidence/r-q83-ready-gate/sql-union-dup-name-null-text-and-yesno-null-accdb (7fd8c95899.a1 calls 38-42):
+            // single-column ordered (ASC) distinct UNION over Yes/No + Null keeps Null distinct from False through
+            // dedup and ORDER BY (Null < True (-1) < False (0)), then projects surviving Null cells as VT_BOOL 0 (False).
+            // Unrecorded ordered Yes/No + Null shapes (multi-column, DESC, expression ORDER BY, TOP) stay refused;
+            // unordered distinct UNION (r-q-expr-sql/union-null-first rs17 calls 262-270) keeps eager Null->False.
+            bool hasNullToFalse = plan.ColumnList.Any(static c => c.Union.NullToFalse);
+            bool deferNullToFalse = false;
+            if (hasNullToFalse && plan.Order.Count > 0)
+            {
+                bool recordedOrderedShape = width == 1
+                    && plan.Order.Count == 1
+                    && !plan.Order[0].Descending
+                    && plan.Order[0].Program.BareSlot == 0
+                    && plan.Top is null;
+                if (!recordedOrderedShape)
+                {
+                    failure = SqlFailure.Open(
+                        SqlPhase.Open,
+                        "NotModelled.UnionType",
+                        "ordered distinct UNION over Yes/No + Null other than single-column ascending ORDER BY is not recorded (only single-column ORDER BY 1 ASC is recorded in evidence/r-q83-ready-gate/sql-union-dup-name-null-text-and-yesno-null-accdb)");
+                    return null;
+                }
+                deferNullToFalse = true;
+            }
             NativeVariant?[] values = CopyNullableParameters();
             var current = new List<int>();
             var unordered = new List<(int Start, int Count)>();
@@ -5945,7 +5969,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 return null;
                             }
                             armUnordered |= rowUnordered;
-                            if (ToUnion(value, plan.ColumnList[c].Union, out NativeVariant converted) is { } conversion)
+                            if (ToUnion(value, plan.ColumnList[c].Union, out NativeVariant converted, deferNullToFalse) is { } conversion)
                             {
                                 failure = conversion;
                                 return null;
@@ -6004,7 +6028,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (plan.Order.Count > 0)
             {
                 _runs.Clear();
-                return Sorted(rows, out failure);
+                List<ResultRow>? sorted = Sorted(rows, out failure);
+                if (sorted is null)
+                {
+                    return null;
+                }
+                CoerceDeferredUnionNullToFalse(sorted, width);
+                return sorted;
             }
             return rows;
         }
@@ -6190,13 +6220,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// An arm's value converted to its union column's type (UnionTypes): Null stays Null; a value of the type is
         /// copied; Yes/No widens through Integer.
         /// </summary>
-        private SqlFailure? ToUnion(in NativeVariant value, UnionConversion to, out NativeVariant result)
+        private void CoerceDeferredUnionNullToFalse(List<ResultRow> rows, int width)
+        {
+            for (int c = 0; c < width; c++)
+            {
+                if (!plan.ColumnList[c].Union.NullToFalse)
+                {
+                    continue;
+                }
+                for (int i = 0; i < rows.Count; i++)
+                {
+                    int slotIdx = (rows[i].Group * width) + c;
+                    if (_slots[slotIdx].Vt == (ushort)VarType.Null)
+                    {
+                        _slots[slotIdx] = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0 };
+                    }
+                }
+            }
+        }
+
+        private SqlFailure? ToUnion(in NativeVariant value, UnionConversion to, out NativeVariant result, bool deferNullToFalse = false)
         {
             result = default;
             VarType vt = (VarType)value.Vt;
             if (vt == VarType.Null)
             {
-                result = to.NullToFalse
+                result = to.NullToFalse && !deferNullToFalse
                     ? new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0 }
                     : Copy(value);
                 return null;

@@ -267,7 +267,7 @@ public static class QuerySql
             {
                 return $"PARAMETERS type {p.NativeType} (its spelling is not observed)";
             }
-            sql.Append(i == 0 ? "" : ", ").Append(QuoteIdentifier(p.Name)).Append(' ').Append(typeName);
+            sql.Append(i == 0 ? "" : ", ").Append(FormatParameterName(p.Name)).Append(' ').Append(typeName);
             if (p.NativeType == CalcDb.Format.NativeTypes.Text)
             {
                 int size = p.TextSize is > 0 and int s ? s : 255;
@@ -519,6 +519,75 @@ public static class QuerySql
             return $"{QuoteIdentifier(name[..dot])}.{QuoteIdentifier(name[(dot + 1)..])}";
         }
         return QuoteIdentifier(name);
+    }
+
+    /// <summary>
+    /// Formats a PARAMETERS name with per-segment bracketing across '.' and '!' separators outside brackets
+    /// (evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb 8117ccb851.a1 calls 33[1].2, 33[2].2:
+    /// Forms![Sales Dialog]!StartDate and [__Subform1].Form!OrderID keep per-segment bracketing).
+    /// </summary>
+    private static string FormatParameterName(string name)
+    {
+        if (name.Length == 0)
+        {
+            return name;
+        }
+        bool hasSeparator = false;
+        bool inBracket = false;
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (c == '[' && !inBracket)
+            {
+                inBracket = true;
+            }
+            else if (c == ']' && inBracket)
+            {
+                inBracket = false;
+            }
+            else if (!inBracket && c is '.' or '!')
+            {
+                hasSeparator = true;
+                break;
+            }
+        }
+        if (!hasSeparator)
+        {
+            return QuoteIdentifier(name);
+        }
+
+        var formatted = new StringBuilder(name.Length + 4);
+        int segStart = 0;
+        inBracket = false;
+        for (int i = 0; i <= name.Length; i++)
+        {
+            bool atEnd = i == name.Length;
+            char c = atEnd ? '\0' : name[i];
+            if (!atEnd && c == '[' && !inBracket)
+            {
+                inBracket = true;
+                continue;
+            }
+            if (!atEnd && c == ']' && inBracket)
+            {
+                inBracket = false;
+                continue;
+            }
+            if (atEnd || (!inBracket && c is '.' or '!'))
+            {
+                if (i == segStart)
+                {
+                    return QuoteIdentifier(name);
+                }
+                formatted.Append(QuoteIdentifier(name[segStart..i]));
+                if (!atEnd)
+                {
+                    formatted.Append(c);
+                }
+                segStart = i + 1;
+            }
+        }
+        return formatted.ToString();
     }
 
     private static int FindDotOutsideBrackets(string name)

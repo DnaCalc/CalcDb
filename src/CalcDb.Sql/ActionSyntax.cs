@@ -1023,10 +1023,11 @@ public static class ActionParser
                 }
                 if (IsSymbol(',') || IsJoinStart())
                 {
-                    if (!hasTargetSpec)
+                    if (!hasTargetSpec || (deleteTargetIsBareStar && IsWord("INNER")))
                     {
                         // r-def-expr-sql/sql-delete-forms: DELETE FROM Dm, One -> 3128;
-                        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136: DELETE FROM T INNER JOIN P ... -> 3128.
+                        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete call 136: DELETE FROM T INNER JOIN P ... -> 3128;
+                        // evidence/r-q83-ready-gate/sql-joined-delete-inner-join-accdb (e290aeb894.a1 call 46): DELETE * FROM Prices INNER JOIN Adjustments ... -> 3128.
                         failure = SqlFailure.Ace(SqlPhase.Parse, 3128, SqlMessages.SpecifyDeleteTable);
                         return null;
                     }

@@ -170,7 +170,9 @@ public sealed class Wave130QueryDefStarAndParamTests
     [InlineData("PARAMETERS p DateTime2; UPDATE T SET D = p WHERE ID = 1;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS p BigInt; DELETE FROM T WHERE B = p;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS p DateTime2; DELETE FROM T WHERE D = p;", "NotModelled.QueryDefParameterType")]
-    [InlineData("PARAMETERS pVal Value; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
+    // PARAMETERS ... Value is admitted for DAO SELECT per evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1);
+    // action queries with Value and unrecorded types (Single, Guid, LongText, unsized Text) stay refused.
+    [InlineData("PARAMETERS pVal Value; UPDATE T SET V = pVal WHERE ID = 1;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pS Single; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pG Guid; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
     [InlineData("PARAMETERS pM LongText; SELECT ID FROM T;", "NotModelled.QueryDefParameterType")]
