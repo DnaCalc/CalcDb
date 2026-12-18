@@ -23,6 +23,13 @@ internal static unsafe partial class StandIns
     private static readonly Guid IidIUnknown = new("00000000-0000-0000-C000-000000000046");
     private static readonly Guid IidIDispatch = new("00020400-0000-0000-C000-000000000046");
 
+    private static readonly double[] DecimalDoublePow10 =
+    [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+        1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28,
+    ];
+
     /// <summary>The stand-ins as one table, for the binding and for the comparison test.</summary>
     public static OleAutTable Table { get; } = Build();
 
@@ -718,6 +725,28 @@ internal static unsafe partial class StandIns
                 return OleAut.NotAvailableOnPlatform;
             }
             result.Pointer = BstrOf(whole.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            hr = OleAut.S_OK;
+        }
+        else if (target == VarType.Decimal && from is VarType.R4 or VarType.R8)
+        {
+            bool ok = from == VarType.R4
+                ? TrySingleToDecimalValue(*(float*)&src->Int64, out DecimalValue decVal, out hr)
+                : TryDoubleToDecimalValue(src->Double, out decVal, out hr);
+            if (ok)
+            {
+                WriteVariantDecimal(&result, decVal);
+            }
+        }
+        else if (from == VarType.Decimal && target == VarType.R8)
+        {
+            if (!IsValidDecimal(src))
+            {
+                return OleAut.E_INVALIDARG;
+            }
+            DecimalValue dv = ReadVariantDecimal(src);
+            // oleaut32 VarR8FromDec computes ((hi32 * 2^64 + lo64) / 10^scale) in IEEE-754 double.
+            double mag = ((dv.High32 * 18446744073709551616.0) + dv.Low64) / DecimalDoublePow10[dv.Scale];
+            result.Double = dv.Negative ? -mag : mag;
             hr = OleAut.S_OK;
         }
         else if (!IsNumeric(target))

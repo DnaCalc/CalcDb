@@ -133,10 +133,17 @@ public sealed class Wave74ValuesFixesTests
     }
 
     [WindowsFact]
-    public void ScalarKernel_NumericOrder_honestly_refuses_unrecorded_float_vs_decimal_overflow_while_admitting_agreeing_pairs()
+    public void ScalarKernel_NumericOrder_matches_r86_float_vs_decimal_rules_and_refuses_nonfinite_floats()
     {
+        // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 57..70)
+        // and evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 call 195):
+        // In-range Single/Double convert via VarDecFromR4/VarDecFromR8 (7/15 sig digits, |x| < 0.5E-28 -> 0) and
+        // compare as Decimal; Decimal overflow falls back to VarR8FromDec and compares as Double; non-finite stays refused.
+        NativeVariant dZero = Dec(0.0m);
+        NativeVariant dOne = Dec(1.0m);
         NativeVariant dVal = Dec(42.5m);
         NativeVariant dMax = Dec(decimal.MaxValue);
+        NativeVariant dMaxM1 = Dec(decimal.MaxValue - 1m);
         NativeVariant inRangeR8 = R8(100.0);
         NativeVariant posBigR8 = R8(1e30);
         NativeVariant negBigR8 = R8(-1e30);
@@ -146,19 +153,41 @@ public sealed class Wave74ValuesFixesTests
         ScalarDescriptor lt = ScalarDescriptor.Binary(ScalarOperation.Less, 2, OperandContract.Literal, OperandContract.Literal);
         ScalarDescriptor eq = ScalarDescriptor.Binary(ScalarOperation.Equal, 3, OperandContract.Literal, OperandContract.Literal);
 
-        // Where both candidate rules (widen to Decimal vs narrow to float) agree, NumericOrder succeeds.
+        // In-range Double/Single vs Decimal (VarDecFromR8 / VarDecFromR4).
         Assert.Equal(-1, (short)ScalarKernel.Apply(gt, inRangeR8, dVal, GeneralCtx).Value.Int64);
         Assert.Equal(-1, (short)ScalarKernel.Apply(lt, dVal, inRangeR8, GeneralCtx).Value.Int64);
+        Assert.Equal(0, (short)ScalarKernel.Apply(eq, R8(Math.Atan(1.0) * 4.0), Dec(3.141592653589793m), GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(lt, R8(Math.Atan(1.0) * 4.0), Dec(3.141592653589793m), GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(eq, R8(3.141592653589793), Dec(3.14159265358979m), GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(eq, R8(1e-29), dZero, GeneralCtx).Value.Int64);
+        Assert.Equal(0, (short)ScalarKernel.Apply(gt, R8(1e-29), dZero, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(gt, R8(1e-28), dZero, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(lt, R8(7.92281625142643e28), dMax, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(eq, R4(0.1f), Dec(0.1m), GeneralCtx).Value.Int64);
+        Assert.Equal(0, (short)ScalarKernel.Apply(gt, R4(0.1f), Dec(0.1m), GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(eq, R4(1.2345678f), Dec(1.234568m), GeneralCtx).Value.Int64);
+        Assert.Equal(0, (short)ScalarKernel.Apply(eq, R4(1.2345678f), Dec(1.2345678m), GeneralCtx).Value.Int64);
 
-        // Out-of-Decimal-range finite floats vs Decimal remain honestly refused as FloatingAgainstDecimalCompare
-        // because no retained oracle record decides whether ACE overflows (Error 6) or compares by sign.
+        // Out-of-Decimal-range finite floats fall back to VarR8FromDec and compare as Double (calls 65..70).
+        Assert.Equal(-1, (short)ScalarKernel.Apply(gt, posBigR8, dVal, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(lt, dVal, posBigR8, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(lt, negBigR8, dVal, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(gt, R8(1e308), dOne, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(gt, posBigR4, dMax, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(eq, R8((double)decimal.MaxValue), dMax, GeneralCtx).Value.Int64);
+        Assert.Equal(-1, (short)ScalarKernel.Apply(eq, R8((double)decimal.MaxValue), dMaxM1, GeneralCtx).Value.Int64);
+        Assert.Equal(0, (short)ScalarKernel.Apply(gt, R8((double)decimal.MaxValue), dMaxM1, GeneralCtx).Value.Int64);
+
+        // Non-finite floats (NaN, +/-Infinity) against Decimal remain refused by name (unprobed).
         foreach ((ScalarDescriptor op, NativeVariant a, NativeVariant b) in new[]
         {
-            (gt, posBigR8, dVal),
-            (lt, dVal, posBigR8),
-            (lt, negBigR8, dVal),
-            (gt, posBigR4, dMax),
-            (eq, R8((double)decimal.MaxValue), dMax),
+            (eq, R8(double.NaN), dOne),
+            (gt, dOne, R8(double.NaN)),
+            (gt, R8(double.PositiveInfinity), dOne),
+            (lt, R8(double.NegativeInfinity), dOne),
+            (eq, R4(float.NaN), dOne),
+            (gt, R4(float.PositiveInfinity), dOne),
+            (lt, dOne, R4(float.NegativeInfinity)),
         })
         {
             ScalarOutcome outcome = ScalarKernel.Apply(op, a, b, GeneralCtx);

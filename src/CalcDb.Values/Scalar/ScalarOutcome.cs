@@ -116,7 +116,7 @@ public enum NotModelledCase : byte
     /// <summary>BIGINT with a Decimal operand (<c>B + 1.5</c> fails 3464 at the maximum only).</summary>
     BigIntWithDecimal,
 
-    /// <summary>Single or Double against Decimal where VarCmp and the Decimal-widened comparison disagree.</summary>
+    /// <summary>Non-finite Single or Double (NaN, +/-Infinity) compared against Decimal (unprobed).</summary>
     FloatingAgainstDecimalCompare,
 
     /// <summary>Text compare mode (StrComp 1, Option Compare Text) without a host <see cref="TextCollation"/> supplied, or an unmodelled LCID selector (&gt; 2).</summary>

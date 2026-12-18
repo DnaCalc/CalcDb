@@ -471,6 +471,7 @@ public sealed unsafe class ExpressionSyntax : IDisposable
     {
         End,
         Number,
+        MultiDotZero,
         Bytes,
         Text,
         Date,
@@ -515,9 +516,18 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             return false;
         }
 
+        private enum UnaryPrefixKind : byte
+        {
+            None,
+            SingleMinus,
+            OtherUnary,
+        }
+
         private readonly int _start = start;
         private int _position = start;
         private int _lastTokenEnd = start;
+        private UnaryPrefixKind _unaryPrefix;
+        private int _unaryPrefixEnd = -1;
         private Token? _peeked;
         private int _depth;
 
@@ -627,12 +637,18 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             {
                 throw new SyntaxError(ExpressionMessages.MissingOperator);
             }
+            UnaryPrefixKind savedPrefix = _unaryPrefix;
+            int savedPrefixEnd = _unaryPrefixEnd;
+            _unaryPrefix = UnaryPrefixKind.None;
+            _unaryPrefixEnd = -1;
             try
             {
                 return Imp();
             }
             finally
             {
+                _unaryPrefix = savedPrefix;
+                _unaryPrefixEnd = savedPrefixEnd;
                 _depth--;
             }
         }
@@ -1169,8 +1185,23 @@ public sealed unsafe class ExpressionSyntax : IDisposable
             {
                 Token t = Next();
                 Guard();
-                SyntaxNode operand = Negation();
-                _depth--;
+                UnaryPrefixKind savedPrefix = _unaryPrefix;
+                int savedPrefixEnd = _unaryPrefixEnd;
+                _unaryPrefix = savedPrefix == UnaryPrefixKind.None && t.Text == "-"
+                    ? UnaryPrefixKind.SingleMinus
+                    : UnaryPrefixKind.OtherUnary;
+                _unaryPrefixEnd = t.Start + t.Length;
+                SyntaxNode operand;
+                try
+                {
+                    operand = Negation();
+                }
+                finally
+                {
+                    _unaryPrefix = savedPrefix;
+                    _unaryPrefixEnd = savedPrefixEnd;
+                    _depth--;
+                }
                 return t.Text == "+" ? operand : new SyntaxNode { Kind = SyntaxKind.Unary, Operation = ScalarOperation.Negate, Left = operand, Offset = t.Start };
             }
             return Primary();
@@ -1192,6 +1223,18 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                         throw new SyntaxError(ExpressionMessages.NumberSyntax, site: overflowSite, exactExcerpt: overflowSite.HasValue);
                     }
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Number, Value = number, Text = t.Text, Offset = t.Start };
+                case TokenKind.MultiDotZero:
+                    // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 13..37)
+                    // and evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix (4cbddc6477.a1 call 140):
+                    // a 3-segment SQL numeric literal (0..11).(0..59).(0..59) evaluates as VT_I2 0 (Integer, Field.Type = 3).
+                    return new SyntaxNode
+                    {
+                        Kind = SyntaxKind.Literal,
+                        Literal = LiteralKind.Number,
+                        Value = new NativeVariant { Vt = (ushort)CalcDb.Foundation.VarType.I2, Int64 = 0 },
+                        Text = t.Text,
+                        Offset = t.Start,
+                    };
                 case TokenKind.Bytes:
                     return new SyntaxNode { Kind = SyntaxKind.Literal, Literal = LiteralKind.Bytes, Bytes = t.Bytes, Text = t.Text, Offset = t.Start };
                 case TokenKind.Text:
@@ -1475,27 +1518,38 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 byte[] bytes = Convert.FromHexString(source.AsSpan(hexStart, hexLen));
                 return new Token(TokenKind.Bytes, start, _position - start, source[start.._position], Bytes: bytes);
             }
+            int seg1Start = _position;
             while (_position < source.Length && char.IsAsciiDigit(source[_position]))
             {
                 _position++;
             }
+            int seg1End = _position;
             bool sawDot = false;
+            int seg2Start = -1;
+            int seg2End = -1;
             if (_position < source.Length && source[_position] == '.')
             {
                 sawDot = true;
                 _position++;
+                seg2Start = _position;
                 while (_position < source.Length && char.IsAsciiDigit(source[_position]))
                 {
                     _position++;
                 }
+                seg2End = _position;
             }
             if (sawDot && _position < source.Length && source[_position] == '.')
             {
-                // r-def-expr-sql/expr-literals-numeric-suffix-radix call 140: SELECT 1.2.3 returns Integer 0 in ACE 16,
-                // but no discriminating probe decides other multi-dot numeric spellings (1.2.2, 2.3.4, 1..2); refuse by name.
-                throw new NotModelledSyntax(
-                    "NotModelled.MultiDotNumericLiteral",
-                    $"multi-dot numeric literal starting at '{source[start..Math.Min(source.Length, _position + 1)]}' is not modelled (r-def-expr-sql/expr-literals-numeric-suffix-radix call 140)");
+                if (!isFragment)
+                {
+                    // Multi-dot numeric literals are probed only in SQL queries
+                    // (evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb);
+                    // keep non-SQL contexts (Find, ValidationRule, DefaultValue, CalculatedColumn) refused by name.
+                    throw new NotModelledSyntax(
+                        "NotModelled.MultiDotNumericLiteral",
+                        $"multi-dot numeric literal starting at '{source[start..Math.Min(source.Length, _position + 1)]}' is not modelled outside SQL queries (r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb)");
+                }
+                return LexSqlMultiDotNumber(start, seg1Start, seg1End, seg2Start, seg2End, secondDot: _position);
             }
             if (_position < source.Length && source[_position] is 'e' or 'E')
             {
@@ -1549,6 +1603,85 @@ public sealed unsafe class ExpressionSyntax : IDisposable
                 }
             }
             return new Token(TokenKind.Number, start, _position - start, source[start.._position]);
+        }
+
+        private Token LexSqlMultiDotNumber(int start, int seg1Start, int seg1End, int seg2Start, int seg2End, int secondDot)
+        {
+            // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 13..49)
+            // and evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix (4cbddc6477.a1 call 140):
+            // 3-segment ASCII-digit literals (0..11).(0..59).(0..59) (leading zeros allowed, no direct unary prefix)
+            // evaluate as VT_I2 0; single adjacent '-1.2.3' (call 44) and other recorded malformed/out-of-range forms
+            // fail 3075 "Syntax error in number" at the recorded site. Unprobed unary prefix forms (+1.2.3, - 1.2.3,
+            // --1.2.3, +-1.2.3, -+1.2.3) and trailing identifier/suffix characters stay refused by name.
+            bool hasSingleAdjacentUnaryMinus = _unaryPrefix == UnaryPrefixKind.SingleMinus && _unaryPrefixEnd == start;
+            if (_unaryPrefix != UnaryPrefixKind.None && !hasSingleAdjacentUnaryMinus)
+            {
+                throw new NotModelledSyntax(
+                    "NotModelled.MultiDotNumericLiteral",
+                    $"unary-prefixed multi-dot numeric literal starting at '{source[start..Math.Min(source.Length, secondDot + 1)]}' is not modelled");
+            }
+            if (hasSingleAdjacentUnaryMinus
+                || !TryParseBoundedSegment(source.AsSpan(seg1Start, seg1End - seg1Start), max: 11)
+                || !TryParseBoundedSegment(source.AsSpan(seg2Start, seg2End - seg2Start), max: 59))
+            {
+                // Calls 41 (12.0.0 -> '12.0.'), 42 (11.60.0 -> '11.60.'), 44 (-1.2.3 -> '-1.2.'),
+                // 47 (1..2 -> '1..'), 49 (.1.2 -> '.1.').
+                throw new SyntaxError(ExpressionMessages.NumberSyntax, site: secondDot + 1, exactExcerpt: true);
+            }
+
+            int p = secondDot + 1;
+            if (p >= source.Length || !char.IsAsciiDigit(source[p]))
+            {
+                // Call 48 (1.2. -> '1.2'): trailing second '.' with no following digits stops before the second '.'.
+                throw new SyntaxError(ExpressionMessages.NumberSyntax, site: secondDot, exactExcerpt: true);
+            }
+
+            int seg3 = 0;
+            while (p < source.Length && char.IsAsciiDigit(source[p]))
+            {
+                int next = (seg3 * 10) + (source[p] - '0');
+                if (next > 59)
+                {
+                    // Call 43 (11.59.60 -> '11.59.6'): stops before the digit that overflows 59.
+                    throw new SyntaxError(ExpressionMessages.NumberSyntax, site: p, exactExcerpt: true);
+                }
+                seg3 = next;
+                p++;
+            }
+
+            if (p < source.Length && (source[p] == '.' || source[p] is 'e' or 'E'))
+            {
+                // Calls 45 (1.2.3E1 -> '1.2.3E'), 46 (1.2.3.4 -> '1.2.3.').
+                throw new SyntaxError(ExpressionMessages.NumberSyntax, site: p + 1, exactExcerpt: true);
+            }
+
+            if (p < source.Length && (source[p] is '#' or '@' or '_' || IsNamePart(source[p])))
+            {
+                throw new NotModelledSyntax(
+                    "NotModelled.MultiDotNumericLiteral",
+                    $"multi-dot numeric literal with trailing '{source[p]}' at '{source[start..Math.Min(source.Length, p + 1)]}' is not modelled");
+            }
+
+            _position = p;
+            return new Token(TokenKind.MultiDotZero, start, _position - start, source[start.._position]);
+        }
+
+        private static bool TryParseBoundedSegment(ReadOnlySpan<char> digits, int max)
+        {
+            if (digits.IsEmpty)
+            {
+                return false;
+            }
+            int value = 0;
+            foreach (char ch in digits)
+            {
+                value = (value * 10) + (ch - '0');
+                if (value > max)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>A string in either quote, the delimiter doubled inside; unterminated is "Syntax error in string".</summary>

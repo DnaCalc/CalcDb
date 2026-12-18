@@ -1726,4 +1726,201 @@ public sealed unsafe class StandInComparisonTests
         Assert.True(diffs.Count == 0, $"{diffs.Count} Gate4 diffs (first 40):\n" + string.Join("\n", diffs.Take(40)));
         Assert.True(compared >= 350, $"compared={compared}");
     }
+
+    [WindowsFact]
+    public void VariantChangeTypeEx_float_decimal_conversions_and_ace_compare_match_oleaut32()
+    {
+        // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 57..70):
+        // Verify portable StandIns VariantChangeTypeEx (R4/R8 -> Decimal, Decimal -> R8, Decimal -> Decimal)
+        // and the ACE float-vs-Decimal comparison algorithm produce identical outcomes to Windows oleaut32.dll.
+        OleAutTable real = Real();
+        List<string> diffs = [];
+        int compared = 0;
+
+        double pi = Math.Atan(1.0) * 4.0;
+        double decLimit = 79228162514264337593543950336.0; // 2^96
+        double[] r8Cases =
+        [
+            0.0, -0.0, 1.0, 1.5, 0.1, pi, 3.141592653589793, 3.14159265358979,
+            1e-29, -1e-29, 4.9e-29, 5e-29, Math.BitIncrement(5e-29), 5.00000000000001e-29, 1e-28, -1e-28,
+            7.92281625142643e28, Math.BitDecrement(decLimit), -Math.BitDecrement(decLimit),
+            decLimit, -decLimit, (double)decimal.MaxValue, 1e30, -1e30, 1e308, -1e308,
+            double.NaN, double.PositiveInfinity, double.NegativeInfinity,
+        ];
+        float[] r4Cases =
+        [
+            0f, -0f, 1.5f, 0.1f, 1.2345678f, 1e-29f, 5e-29f, 1e-28f,
+            1.234567e-23f, 9.999999e-23f, MathF.BitDecrement(1e-22f), 1e-22f, MathF.BitIncrement(1e-22f),
+            -MathF.BitDecrement(1e-22f), -1e-22f,
+            MathF.BitDecrement((float)decLimit), (float)decLimit, -(float)decLimit,
+            1e30f, -1e30f, float.MaxValue, float.NaN, float.PositiveInfinity, float.NegativeInfinity,
+        ];
+        decimal[] decCases =
+        [
+            0m, -0.0m, 0.0m, 1m, 1.0m, 1.5m, 2.0m, 0.1m, 3.141592653589793m, 3.14159265358979m,
+            1.234568m, 1.2345678m, 0.0000000000000000000000000001m,
+            7.9228162514264337593543950335m, -7.9228162514264337593543950335m,
+            79.228162514264337593543950335m, 792.28162514264337593543950335m,
+            7922.8162514264337593543950335m, 79228.162514264337593543950335m, 792281.62514264337593543950335m,
+            decimal.MaxValue, decimal.MaxValue - 1m, decimal.MinValue,
+        ];
+
+        foreach (double d in r8Cases)
+        {
+            NativeVariant src = new() { Vt = (ushort)VarType.R8, Double = d };
+            NativeVariant outReal = default, outStand = default;
+            int hrReal = real.VariantChangeTypeEx(&outReal, &src, 0x0409, 0, (ushort)VarType.Decimal);
+            int hrStand = Stand.VariantChangeTypeEx(&outStand, &src, 0x0409, 0, (ushort)VarType.Decimal);
+            if (hrReal != hrStand || (hrReal == 0 && FullVariantImage(&outReal, real) != FullVariantImage(&outStand, Stand)))
+            {
+                diffs.Add($"R8({d:R}) -> Dec: real={OleAut.Hr(hrReal)} [{Payload(&outReal, real)}] stand={OleAut.Hr(hrStand)} [{Payload(&outStand, Stand)}]");
+            }
+            compared++;
+        }
+
+        foreach (float f in r4Cases)
+        {
+            NativeVariant src = default;
+            src.Vt = (ushort)VarType.R4;
+            *(float*)&src.Int64 = f;
+            NativeVariant outReal = default, outStand = default;
+            int hrReal = real.VariantChangeTypeEx(&outReal, &src, 0x0409, 0, (ushort)VarType.Decimal);
+            int hrStand = Stand.VariantChangeTypeEx(&outStand, &src, 0x0409, 0, (ushort)VarType.Decimal);
+            if (hrReal != hrStand || (hrReal == 0 && FullVariantImage(&outReal, real) != FullVariantImage(&outStand, Stand)))
+            {
+                diffs.Add($"R4({f:R}) -> Dec: real={OleAut.Hr(hrReal)} [{Payload(&outReal, real)}] stand={OleAut.Hr(hrStand)} [{Payload(&outStand, Stand)}]");
+            }
+            compared++;
+        }
+
+        foreach (decimal dec in decCases)
+        {
+            NativeVariant src = default;
+            StandIns.WriteVariantDecimal(&src, DecimalValue.FromDecimal(dec));
+            NativeVariant outReal = default, outStand = default;
+            int hrReal = real.VariantChangeTypeEx(&outReal, &src, 0x0409, 0, (ushort)VarType.R8);
+            int hrStand = Stand.VariantChangeTypeEx(&outStand, &src, 0x0409, 0, (ushort)VarType.R8);
+            if (hrReal != hrStand || (hrReal == 0 && BitConverter.DoubleToInt64Bits(outReal.Double) != BitConverter.DoubleToInt64Bits(outStand.Double)))
+            {
+                diffs.Add($"Dec({dec}) -> R8: real={OleAut.Hr(hrReal)} {outReal.Double:R} stand={OleAut.Hr(hrStand)} {outStand.Double:R}");
+            }
+            compared++;
+        }
+
+        // Corrupt Decimal (scale 29) -> R8 must return E_INVALIDARG in both.
+        NativeVariant corruptDec = default;
+        corruptDec.Vt = (ushort)VarType.Decimal;
+        ((byte*)&corruptDec)[TargetDeclarations.WindowsX64.Decimal.ScaleOffset] = 29;
+        NativeVariant corruptReal = default, corruptStand = default;
+        int hrCorruptReal = real.VariantChangeTypeEx(&corruptReal, &corruptDec, 0x0409, 0, (ushort)VarType.R8);
+        int hrCorruptStand = Stand.VariantChangeTypeEx(&corruptStand, &corruptDec, 0x0409, 0, (ushort)VarType.R8);
+        if (hrCorruptReal != hrCorruptStand)
+        {
+            diffs.Add($"CorruptDec -> R8: real={OleAut.Hr(hrCorruptReal)} stand={OleAut.Hr(hrCorruptStand)}");
+        }
+        compared++;
+
+        // Verify the full ACE float-vs-Decimal compare algorithm matches across every finite R8/R4 x Decimal pair.
+        static int AceCompare(OleAutTable t, NativeVariant a, NativeVariant b)
+        {
+            NativeVariant ca = default, cb = default;
+            int hr = t.VariantChangeTypeEx(&ca, &a, 0x0409, 0, (ushort)VarType.Decimal);
+            int cmp = hr < 0 ? hr : (hr = t.VariantChangeTypeEx(&cb, &b, 0x0409, 0, (ushort)VarType.Decimal)) < 0 ? hr : t.VarCmp(&ca, &cb, 0x0409, 0);
+            if (cmp == OleAut.DISP_E_OVERFLOW)
+            {
+                ca = default;
+                cb = default;
+                hr = t.VariantChangeTypeEx(&ca, &a, 0x0409, 0, (ushort)VarType.R8);
+                cmp = hr < 0 ? hr : (hr = t.VariantChangeTypeEx(&cb, &b, 0x0409, 0, (ushort)VarType.R8)) < 0 ? hr : t.VarCmp(&ca, &cb, 0x0409, 0);
+            }
+            return cmp;
+        }
+
+        foreach (decimal dec in decCases)
+        {
+            NativeVariant dv = default;
+            StandIns.WriteVariantDecimal(&dv, DecimalValue.FromDecimal(dec));
+            foreach (double d in r8Cases.Where(double.IsFinite))
+            {
+                NativeVariant rv = new() { Vt = (ushort)VarType.R8, Double = d };
+                int r1 = AceCompare(real, rv, dv), s1 = AceCompare(Stand, rv, dv);
+                int r2 = AceCompare(real, dv, rv), s2 = AceCompare(Stand, dv, rv);
+                if (r1 != s1 || r2 != s2)
+                {
+                    diffs.Add($"AceCompare(R8 {d:R}, Dec {dec}): real=({r1},{r2}) stand=({s1},{s2})");
+                }
+                compared += 2;
+            }
+            foreach (float f in r4Cases.Where(float.IsFinite))
+            {
+                NativeVariant fv = default;
+                fv.Vt = (ushort)VarType.R4;
+                *(float*)&fv.Int64 = f;
+                int r1 = AceCompare(real, fv, dv), s1 = AceCompare(Stand, fv, dv);
+                int r2 = AceCompare(real, dv, fv), s2 = AceCompare(Stand, dv, fv);
+                if (r1 != s1 || r2 != s2)
+                {
+                    diffs.Add($"AceCompare(R4 {f:R}, Dec {dec}): real=({r1},{r2}) stand=({s1},{s2})");
+                }
+                compared += 2;
+            }
+        }
+
+        // Dirty dest (pre-populated BSTR) on S_OK, DISP_E_OVERFLOW, and E_INVALIDARG, plus in-place (dest == src).
+        (string Label, NativeVariant Src, VarType Target)[] dirtyAndInPlace =
+        [
+            ("R8(3.14)->Dec", new NativeVariant { Vt = (ushort)VarType.R8, Double = 3.14 }, VarType.Decimal),
+            ("R8(1e30)->Dec", new NativeVariant { Vt = (ushort)VarType.R8, Double = 1e30 }, VarType.Decimal),
+            ("R4(0.1f)->Dec", MakeR4(0.1f), VarType.Decimal),
+            ("R4(1e30f)->Dec", MakeR4(1e30f), VarType.Decimal),
+            ("Dec(1.5)->R8", MakeDec(1.5m), VarType.R8),
+            ("CorruptDec->R8", corruptDec, VarType.R8),
+        ];
+        static NativeVariant MakeR4(float f)
+        {
+            NativeVariant v = default;
+            v.Vt = (ushort)VarType.R4;
+            *(float*)&v.Int64 = f;
+            return v;
+        }
+        static NativeVariant MakeDec(decimal m)
+        {
+            NativeVariant v = default;
+            StandIns.WriteVariantDecimal(&v, DecimalValue.FromDecimal(m));
+            return v;
+        }
+        foreach (var (label, srcVal, targetVt) in dirtyAndInPlace)
+        {
+            NativeVariant sA = srcVal, sB = srcVal;
+            NativeVariant dirtyA = MakeInTable(real, VarType.Bstr, 0, "stale");
+            NativeVariant dirtyB = MakeInTable(Stand, VarType.Bstr, 0, "stale");
+            try
+            {
+                int hrA = real.VariantChangeTypeEx(&dirtyA, &sA, 0x0409, 0, (ushort)targetVt);
+                int hrB = Stand.VariantChangeTypeEx(&dirtyB, &sB, 0x0409, 0, (ushort)targetVt);
+                if (hrA != hrB || Payload(&dirtyA, real) != Payload(&dirtyB, Stand))
+                {
+                    diffs.Add($"DirtyDest {label}: real={OleAut.Hr(hrA)} [{Payload(&dirtyA, real)}] stand={OleAut.Hr(hrB)} [{Payload(&dirtyB, Stand)}]");
+                }
+                compared++;
+            }
+            finally
+            {
+                _ = real.VariantClear(&dirtyA);
+                _ = Stand.VariantClear(&dirtyB);
+            }
+
+            NativeVariant inPlaceA = srcVal, inPlaceB = srcVal;
+            int ipA = real.VariantChangeTypeEx(&inPlaceA, &inPlaceA, 0x0409, 0, (ushort)targetVt);
+            int ipB = Stand.VariantChangeTypeEx(&inPlaceB, &inPlaceB, 0x0409, 0, (ushort)targetVt);
+            if (ipA != ipB || (ipA == 0 && FullVariantImage(&inPlaceA, real) != FullVariantImage(&inPlaceB, Stand)))
+            {
+                diffs.Add($"InPlace {label}: real={OleAut.Hr(ipA)} [{Payload(&inPlaceA, real)}] stand={OleAut.Hr(ipB)} [{Payload(&inPlaceB, Stand)}]");
+            }
+            compared++;
+        }
+
+        Assert.True(diffs.Count == 0, $"{diffs.Count} float-Decimal diffs (first 30):\n" + string.Join("\n", diffs.Take(30)));
+        Assert.True(compared >= 1000, $"compared={compared}");
+    }
 }

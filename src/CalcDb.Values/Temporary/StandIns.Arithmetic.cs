@@ -13,6 +13,8 @@ internal static unsafe partial class StandIns
 {
     private const double MinOaDateExclusive = -657435.0;
     private const double MaxOaDateExclusive = 2958466.0;
+    // 2^96 (exact in IEEE-754 Single and Double): oleaut32 VarDecFromR4/VarDecFromR8 overflow at |x| >= 2^96.
+    private const double DecimalOverflowLimit = 79228162514264337593543950336.0;
 
     private enum BinaryOp
     {
@@ -290,25 +292,9 @@ internal static unsafe partial class StandIns
             case VarType.R4:
             {
                 float f = *(float*)&v->Int64;
-                if (!float.IsFinite(f))
+                if (!TrySingleToDecimalValue(f, out DecimalValue parsedDec, out hr))
                 {
                     value = 0m;
-                    hr = OleAut.DISP_E_OVERFLOW;
-                    return false;
-                }
-                // oleaut32 VarDecFromR4 rounds to 7 significant decimal digits and trims trailing zeros.
-                Span<char> buf = stackalloc char[32];
-                if (!f.TryFormat(buf, out int written, "G7", CultureInfo.InvariantCulture))
-                {
-                    value = 0m;
-                    hr = OleAut.DISP_E_OVERFLOW;
-                    return false;
-                }
-                int phr = ParseInvariantDecimal(buf[..written], out DecimalValue parsedDec);
-                if (phr != OleAut.S_OK)
-                {
-                    value = 0m;
-                    hr = phr;
                     return false;
                 }
                 value = parsedDec.ToDecimal();
@@ -317,25 +303,9 @@ internal static unsafe partial class StandIns
             case VarType.R8 or VarType.Date:
             {
                 double d = v->Double;
-                if (!double.IsFinite(d))
+                if (!TryDoubleToDecimalValue(d, out DecimalValue parsedDec, out hr))
                 {
                     value = 0m;
-                    hr = OleAut.DISP_E_OVERFLOW;
-                    return false;
-                }
-                // oleaut32 VarDecFromR8 rounds to 15 significant decimal digits and trims trailing zeros.
-                Span<char> buf = stackalloc char[40];
-                if (!d.TryFormat(buf, out int written, "G15", CultureInfo.InvariantCulture))
-                {
-                    value = 0m;
-                    hr = OleAut.DISP_E_OVERFLOW;
-                    return false;
-                }
-                int phr = ParseInvariantDecimal(buf[..written], out DecimalValue parsedDec);
-                if (phr != OleAut.S_OK)
-                {
-                    value = 0m;
-                    hr = phr;
                     return false;
                 }
                 value = parsedDec.ToDecimal();
@@ -363,6 +333,76 @@ internal static unsafe partial class StandIns
                 hr = OleAut.NotAvailableOnPlatform;
                 return false;
         }
+    }
+
+    internal static bool TrySingleToDecimalValue(float f, out DecimalValue value, out int hr)
+    {
+        if (!float.IsFinite(f) || MathF.Abs(f) >= (float)DecimalOverflowLimit)
+        {
+            value = default;
+            hr = OleAut.DISP_E_OVERFLOW;
+            return false;
+        }
+        if (f == 0f)
+        {
+            value = default;
+            hr = OleAut.S_OK;
+            return true;
+        }
+        // oleaut32 VarDecFromR4 rounds to 7 significant decimal digits and trims trailing zeros,
+        // except below 1E-22 where scale 28 leaves <= 7 digits and oleaut32 rounds the exact binary float value.
+        Span<char> buf = stackalloc char[32];
+        string format = MathF.Abs(f) < 1e-22f ? "G9" : "G7";
+        if (!f.TryFormat(buf, out int written, format, CultureInfo.InvariantCulture))
+        {
+            value = default;
+            hr = OleAut.DISP_E_OVERFLOW;
+            return false;
+        }
+        int phr = ParseInvariantDecimal(buf[..written], out DecimalValue parsedDec);
+        if (phr != OleAut.S_OK)
+        {
+            value = default;
+            hr = phr;
+            return false;
+        }
+        value = parsedDec.High32 == 0 && parsedDec.Low64 == 0 ? default : parsedDec;
+        hr = OleAut.S_OK;
+        return true;
+    }
+
+    internal static bool TryDoubleToDecimalValue(double d, out DecimalValue value, out int hr)
+    {
+        if (!double.IsFinite(d) || Math.Abs(d) >= DecimalOverflowLimit)
+        {
+            value = default;
+            hr = OleAut.DISP_E_OVERFLOW;
+            return false;
+        }
+        if (d == 0.0)
+        {
+            value = default;
+            hr = OleAut.S_OK;
+            return true;
+        }
+        // oleaut32 VarDecFromR8 rounds to 15 significant decimal digits and trims trailing zeros.
+        Span<char> buf = stackalloc char[40];
+        if (!d.TryFormat(buf, out int written, "G15", CultureInfo.InvariantCulture))
+        {
+            value = default;
+            hr = OleAut.DISP_E_OVERFLOW;
+            return false;
+        }
+        int phr = ParseInvariantDecimal(buf[..written], out DecimalValue parsedDec);
+        if (phr != OleAut.S_OK)
+        {
+            value = default;
+            hr = phr;
+            return false;
+        }
+        value = parsedDec.High32 == 0 && parsedDec.Low64 == 0 ? default : parsedDec;
+        hr = OleAut.S_OK;
+        return true;
     }
 
     private static bool TryReadAsCurrency(NativeVariant* v, VarType vt, out long scaled, out int hr)

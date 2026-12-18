@@ -347,7 +347,9 @@ public static unsafe partial class ScalarKernel
     /// Two texts compare under the context's mode; a number against text fails 3464; a date literal or computed date against
     /// text compares as less than any text (<c>#2024-03-05# = '2024-03-05'</c> is 0, <c>&lt; 'abc'</c> is -1), while a stored Date
     /// field against text fails 3464 (Find <c>D = '1/15/2020'</c>, r-cursor-1b/find-date-forms). Numbers compare through VarCmp,
-    /// except a Single against a Decimal: ACE finds 0.1 and CSng(0.1) equal, VarCmp does not.
+    /// except Single/Double against Decimal: ACE converts the floating operand to Decimal (<c>VarDecFromR4</c>/<c>VarDecFromR8</c>)
+    /// and compares as Decimal, falling back to Double (<c>VarR8FromDec</c>) on Decimal overflow
+    /// (<c>r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb</c>, <c>r-expr-1b/num-sqr-exp-log-trig</c>).
     /// </summary>
     private static ScalarOutcome Compare(in ScalarDescriptor d, NativeVariant* a, NativeVariant* b, ExpressionContext c)
     {
@@ -740,19 +742,34 @@ public static unsafe partial class ScalarKernel
             }
             return cmp;
         }
-        // The two candidate rules the records leave open: widen the floating operand to Decimal, or narrow the Decimal to
-        // the floating type (which, for Double, is VarCmp's own rule). For Single the records rule out VarCmp's answer
-        // (0.1 = CSng(0.1) is -1). Where both candidates agree, that is ACE's answer; where they differ (including
-        // out-of-Decimal-range floats where widening overflows with DISP_E_OVERFLOW while narrowing compares by sign),
-        // nothing in the retained records decides it yet.
-        VarType floating = ta == VarType.Decimal ? tb : ta;
-        int widened = CompareAs(a, b, VarType.Decimal, c), narrowed = CompareAs(a, b, floating, c);
-        if (widened < 0 || narrowed < 0 || widened != narrowed)
+        // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 57..70)
+        // and evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 call 195):
+        // ACE converts Single/Double to Decimal via VarDecFromR4 / VarDecFromR8 (7 / 15 significant digits; |x| < 0.5E-28
+        // flushes to 0) and compares as Decimal; on Decimal overflow (DISP_E_OVERFLOW), ACE falls back to VarR8FromDec
+        // and compares as Double. Non-finite floats (NaN, +/-Infinity) against Decimal are unprobed and stay refused by name.
+        if (IsNonFiniteFloating(a, ta) || IsNonFiniteFloating(b, tb))
         {
             failed = Open(d, NotModelledCase.FloatingAgainstDecimalCompare);
+            return 0;
         }
-        return widened;
+        int floatDecCmp = CompareAs(a, b, VarType.Decimal, c);
+        if (floatDecCmp == OleAut.DISP_E_OVERFLOW)
+        {
+            floatDecCmp = CompareAs(a, b, VarType.R8, c);
+        }
+        if (floatDecCmp < 0 || floatDecCmp == VarCmpNull)
+        {
+            failed = floatDecCmp < 0 ? Failure(d, floatDecCmp) : Null();
+        }
+        return floatDecCmp;
     }
+
+    private static bool IsNonFiniteFloating(NativeVariant* v, VarType tag) => tag switch
+    {
+        VarType.R4 => !float.IsFinite(*(float*)&v->Int64),
+        VarType.R8 => !double.IsFinite(v->Double),
+        _ => false,
+    };
 
     /// <summary>VarCmp after converting both operands to <paramref name="type"/>; a negative HRESULT when a conversion fails.</summary>
     private static int CompareAs(NativeVariant* a, NativeVariant* b, VarType type, ExpressionContext c)

@@ -5362,6 +5362,11 @@ public sealed class BoundSelect : IDisposable
             LiteralKind.Boolean => new(OperandKind.BooleanLiteral, 3, true),
             LiteralKind.Date => new(OperandKind.Date, 8, true),
             LiteralKind.Text => new(OperandKind.Text, 10, true),
+            // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 13..37)
+            // and evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix (4cbddc6477.a1 call 140):
+            // 3-segment multi-dot numeric literals evaluate as VT_I2 0 with DAO Field.Type 3 (dbInteger),
+            // and 1.2.3 + 10 widens Integer + Long to Field.Type 4 (dbLong).
+            LiteralKind.Number when node.Value.Vt == (ushort)VarType.I2 => new(OperandKind.Integer, 3, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.I4 => new(OperandKind.LongLiteral, 4, true, node.Value.Int64),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.R8 => new(OperandKind.Double, 7, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.Decimal => new(OperandKind.DecimalLiteral, 20, true),
@@ -6475,6 +6480,7 @@ public sealed class BoundSelect : IDisposable
             LiteralKind.Boolean => new(OperandKind.BooleanLiteral, null, true),
             LiteralKind.Date => new(OperandKind.Date, null, true),
             LiteralKind.Text => new(OperandKind.Text, null, true),
+            LiteralKind.Number when node.Value.Vt == (ushort)VarType.I2 => new(OperandKind.Integer, null, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.I4 => new(OperandKind.LongLiteral, null, true, node.Value.Int64),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.R8 => new(OperandKind.Double, null, true),
             LiteralKind.Number when node.Value.Vt == (ushort)VarType.Decimal => new(OperandKind.DecimalLiteral, null, true),

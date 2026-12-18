@@ -222,14 +222,6 @@ public sealed unsafe class Wave146ExprLocaleReplayTests(ITestOutputHelper output
 
             if (actual.Failure is not null)
             {
-                if (question == "expr-literals-numeric-suffix-radix"
-                    && sql.Contains("1.2.3", StringComparison.Ordinal)
-                    && actual.Failure.Kind == FailureKind.NotModelled
-                    && actual.Failure.Description.StartsWith("NotModelled.MultiDotNumericLiteral:", StringComparison.Ordinal))
-                {
-                    // Call 140 (1.2.3 -> VT_I2 0) is intentionally refused by name until a discriminating probe decides multi-dot numeric literals.
-                    continue;
-                }
                 mismatches.Add($"[{openCall.ProgramPath}] {sql}: expected S_OK, got {actual.Failure.Kind} {actual.Failure.Number} \"{actual.Failure.Description}\"");
                 continue;
             }

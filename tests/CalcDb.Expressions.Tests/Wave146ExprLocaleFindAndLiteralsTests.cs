@@ -135,11 +135,83 @@ public sealed unsafe class Wave146ExprLocaleFindAndLiteralsTests
     [InlineData("1.2.3")]
     [InlineData("1.2.2")]
     [InlineData("1..2")]
-    public void Multi_dot_numeric_literals_stay_refused_by_name(string expr)
+    public void Multi_dot_numeric_literals_stay_refused_outside_sql_fragments(string expr)
     {
-        // Negative boundary: r-def-expr-sql/expr-literals-numeric-suffix-radix call 140 (1.2.3 -> VT_I2 0)
-        // has no discriminating probe for other dotted spellings; refuse by name.
-        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(expr, 0, out _);
+        // Negative boundary: multi-dot numeric literals are probed only in SQL queries
+        // (evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb);
+        // non-SQL contexts (Find, ValidationRule, DefaultValue, CalculatedColumn) stay refused by name.
+        using ExpressionSyntax syntax = ExpressionSyntax.Parse(expr);
+        Assert.NotNull(syntax.Failure);
+        Assert.Equal("NotModelled.MultiDotNumericLiteral", syntax.Failure!.NotModelled);
+
+        using BoundExpression? calc = BoundExpression.CompileCalculated(expr, new EmptySchema(), QueryContext, out ExpressionFailure? calcFail);
+        Assert.Null(calc);
+        Assert.NotNull(calcFail);
+        Assert.Equal("NotModelled.MultiDotNumericLiteral", calcFail!.NotModelled);
+    }
+
+    [Theory]
+    [InlineData("0.0.0")]
+    [InlineData("1.2.3")]
+    [InlineData("1.2.2")]
+    [InlineData("1.1.1")]
+    [InlineData("2.3.4")]
+    [InlineData("5.6.7")]
+    [InlineData("11.59.59")]
+    [InlineData("011.059.059")]
+    public void Sql_fragment_multi_dot_numeric_literals_in_range_evaluate_to_integer_zero(string expr)
+    {
+        // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 13..37)
+        // and evidence/r-def-expr-sql/expr-literals-numeric-suffix-radix (4cbddc6477.a1 call 140).
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment($"{expr} AS v", 0, out _);
+        Assert.Null(syntax.Failure);
+        using BoundExpression? bound = BoundExpression.Bind(syntax, new EmptySchema(), QueryContext, out ExpressionFailure? bindFail);
+        Assert.Null(bindFail);
+        Assert.NotNull(bound);
+        Assert.True(bound!.Evaluate(new EmptyRow()));
+        Assert.Equal(VarType.I2, (VarType)bound.Value.Vt);
+        Assert.Equal((short)0, unchecked((short)bound.Value.Int64));
+    }
+
+    [Theory]
+    [InlineData("12.0.0 AS v", "12.0.")]
+    [InlineData("11.60.0 AS v", "11.60.")]
+    [InlineData("11.59.60 AS v", "11.59.6")]
+    [InlineData("-1.2.3 AS v", "-1.2.")]
+    [InlineData("1.2.3E1 AS v", "1.2.3E")]
+    [InlineData("1.2.3.4 AS v", "1.2.3.")]
+    [InlineData("1..2 AS v", "1..")]
+    [InlineData("1.2. AS v", "1.2")]
+    [InlineData(".1.2 AS v", ".1.")]
+    public void Sql_fragment_malformed_or_out_of_range_multi_dot_literals_report_exact_number_syntax_excerpts(
+        string sqlExpr,
+        string expectedExcerpt)
+    {
+        // evidence/r-q86-ready-gate/multi-dot-numeric-and-float-decimal-compare-accdb (753b8196ea.a1 calls 41..49).
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(sqlExpr, 0, out _);
+        Assert.NotNull(syntax.Failure);
+        Assert.False(syntax.Failure!.IsNotModelled);
+        Assert.Equal(3077, syntax.Failure.Number);
+        Assert.Equal(ExpressionMessages.NumberSyntax, syntax.Failure.Message);
+        Assert.True(syntax.Failure.ExactExcerpt);
+        Assert.Equal(expectedExcerpt, sqlExpr[..syntax.Failure.Site]);
+    }
+
+    [Theory]
+    [InlineData("+1.2.3 AS v")]
+    [InlineData("- 1.2.3 AS v")]
+    [InlineData("--1.2.3 AS v")]
+    [InlineData("+-1.2.3 AS v")]
+    [InlineData("-+1.2.3 AS v")]
+    [InlineData("1.2.3_0 AS v")]
+    [InlineData("1.2.3# AS v")]
+    [InlineData("1.2.3@ AS v")]
+    [InlineData("1.2.3a AS v")]
+    public void Sql_fragment_unprobed_unary_or_suffixed_multi_dot_literals_stay_refused_by_name(string sqlExpr)
+    {
+        // Negative boundary (Gate 4): only bare 3-segment literals and single adjacent '-1.2.3' are probed in 753b8196ea.a1;
+        // other unary prefixes and trailing suffixes stay refused as NotModelled.MultiDotNumericLiteral.
+        using ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(sqlExpr, 0, out _);
         Assert.NotNull(syntax.Failure);
         Assert.Equal("NotModelled.MultiDotNumericLiteral", syntax.Failure!.NotModelled);
     }
