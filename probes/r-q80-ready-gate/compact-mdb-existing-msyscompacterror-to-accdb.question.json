@@ -1,0 +1,81 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q80-ready-gate/compact-mdb-existing-msyscompacterror-to-accdb",
+  "bookRefs": ["R-REBUILD-1", "II-06"],
+  "description": "Creates a Jet 4 MDB (dbVersion40) with user table U(ID LONG PK) and table MSysCompactError populated with 1 existing row, captures full before-compact page bytes, compacts MDB to ACCDB (dbVersion120), captures full after-compact page bytes, and reads back TableDefs, MSysCompactError rows, and U rows from the destination ACCDB.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q80-msysce-src.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE U (ID LONG CONSTRAINT PK_U PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO U (ID) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE MSysCompactError (ErrorCode LONG, ErrorDescription MEMO, ErrorRecid BINARY(16), ErrorTable TEXT(255))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO MSysCompactError (ErrorCode, ErrorDescription, ErrorTable) VALUES (-1001, 'existing-error', 'U')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+
+    {"op": "observeFiles", "label": "before-compact", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q80-msysce-src.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [
+      {"type": "outputPath", "fileName": "q80-msysce-src.mdb"},
+      {"type": "outputPath", "fileName": "q80-msysce-dst.accdb"},
+      {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs"},
+    {"op": "forEachItem", "target": "errs", "bind": "e", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "e", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e", "member": "Description", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs"},
+
+    {"op": "observeFiles", "label": "after-compact", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q80-msysce-dst.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q80-msysce-dst.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbr"},
+    {"op": "invoke", "target": "dbr", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "forEachItem", "target": "tds", "bind": "td", "maxItems": 32, "body": [
+      {"op": "invoke", "target": "td", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "td", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID FROM U ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ru"},
+    {"op": "invoke", "target": "ru", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ru", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ru"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ErrorCode, ErrorDescription, ErrorTable FROM MSysCompactError"}, {"type": "i4", "value": 4}], "bind": "rce"},
+    {"op": "invoke", "target": "rce", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rce", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rce"},
+
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbr"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}

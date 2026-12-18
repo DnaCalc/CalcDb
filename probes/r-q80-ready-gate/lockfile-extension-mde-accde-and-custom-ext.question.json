@@ -1,0 +1,68 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q80-ready-gate/lockfile-extension-mde-accde-and-custom-ext",
+  "bookRefs": ["R-LOCK-2", "II-09"],
+  "description": "Opens empty ACCDB as sample-accde.accde and sample-accdb.dat, and empty Jet 4 MDB as sample-mde.mde and sample-mdb.dat, each shared ReadOnly (OpenDatabase(path, false, true)). Observes directory before open, while open (capturing exact companion lock-file name and 64-byte lock record bytes), and after close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "accde",
+      "fileName": "sample-accde.accde",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    },
+    {
+      "role": "accdbDat",
+      "fileName": "sample-accdb.dat",
+      "sha256": "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8",
+      "length": 172032,
+      "provenance": "r-cat-1.create-accdb-empty.b0170e8e97.a1 qk1-b0170e8e97f4a900a587bc248e12dc62914f621847a55144e7f596e8a500961 output:r-cat-1-accdb-empty.accdb"
+    },
+    {
+      "role": "mde",
+      "fileName": "sample-mde.mde",
+      "sha256": "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4",
+      "length": 77824,
+      "provenance": "r-cat-1.create-mdb-empty.cfd08f7225.a1 qk1-cfd08f72252d515b07316a6bd39ffcd763b2a381963ec089596450dc48b1dec3 output:r-cat-1-mdb-empty.mdb"
+    },
+    {
+      "role": "mdbDat",
+      "fileName": "sample-mdb.dat",
+      "sha256": "99da59149c57559b5658a9a08625236a936808d2be0ead100da977bd3716bdb4",
+      "length": 77824,
+      "provenance": "r-cat-1.create-mdb-empty.cfd08f7225.a1 qk1-cfd08f72252d515b07316a6bd39ffcd763b2a381963ec089596450dc48b1dec3 output:r-cat-1-mdb-empty.mdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "accde"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "d1"},
+    {"op": "observeFiles", "label": "open-accde", "keep": false},
+    {"op": "invoke", "target": "d1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d1"},
+    {"op": "observeFiles", "label": "closed-accde", "keep": false},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "accdbDat"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "d2"},
+    {"op": "observeFiles", "label": "open-accdb-dat", "keep": false},
+    {"op": "invoke", "target": "d2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d2"},
+    {"op": "observeFiles", "label": "closed-accdb-dat", "keep": false},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "mde"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "d3"},
+    {"op": "observeFiles", "label": "open-mde", "keep": false},
+    {"op": "invoke", "target": "d3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d3"},
+    {"op": "observeFiles", "label": "closed-mde", "keep": false},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "mdbDat"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "d4"},
+    {"op": "observeFiles", "label": "open-mdb-dat", "keep": false},
+    {"op": "invoke", "target": "d4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d4"},
+    {"op": "observeFiles", "label": "closed-mdb-dat", "keep": false},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
