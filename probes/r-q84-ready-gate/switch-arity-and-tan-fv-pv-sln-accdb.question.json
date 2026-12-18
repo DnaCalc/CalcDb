@@ -1,0 +1,170 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb",
+  "bookRefs": ["R-EXPR-1", "R-SQL-1"],
+  "description": "Fresh ACCDB with Accounts(ID LONG PK, Credit DOUBLE, Rate DOUBLE, NPer LONG, Pmt DOUBLE, Cost DOUBLE, Salvage DOUBLE, Life DOUBLE) holding 5 rows (Gold/Silver/Bronze/Zero buckets, Rate=0, Life=0, negative Pmt, and Null). Captures Field Name/Type/Size and all row values for Switch with 8/10/12 arguments plus no-match Null, Tan (raw VT_R8, rounded, 0, literal Null error, column Null), FV (3-arg, 5-arg, zero-rate, raw, literal Null error, column Null), PV (3-arg, 5-arg, zero-rate, raw, and column-driven), and SLN (literal, column-driven, and Life=0 error).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-switch-tan-fin.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Accounts (ID LONG PRIMARY KEY, Credit DOUBLE, Rate DOUBLE, NPer LONG, Pmt DOUBLE, Cost DOUBLE, Salvage DOUBLE, Life DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Accounts (ID, Credit, Rate, NPer, Pmt, Cost, Salvage, Life) VALUES (1, 1500, 0.05, 12, -100, 1000, 100, 9)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Accounts (ID, Credit, Rate, NPer, Pmt, Cost, Salvage, Life) VALUES (2, 250, 0, 12, -100, 1000, 100, 4)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Accounts (ID, Credit, Rate, NPer, Pmt, Cost, Salvage, Life) VALUES (3, 25, 0.08, 24, -50, 500, 50, 5)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Accounts (ID, Credit, Rate, NPer, Pmt, Cost, Salvage, Life) VALUES (4, 0, 0.05, 12, -100, 1000, 100, 0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Accounts (ID, Credit, Rate, NPer, Pmt, Cost, Salvage, Life) VALUES (5, Null, Null, 12, -100, 1000, 100, 9)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q84-switch-tan-fin.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-switch-tan-fin.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Switch(Credit >= 1000, 'Gold', Credit >= 100, 'Silver', Credit > 0, 'Bronze', True, 'Zero') AS Tier4, Switch(Credit >= 1000, 'Gold', Credit >= 100, 'Silver', Credit > 0, 'Bronze', Credit < 0, 'Neg') AS Tier4NoMatch FROM Accounts ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsSw8"},
+    {"op": "invoke", "target": "rsSw8", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsSw8"},
+    {"op": "forEachItem", "target": "fsSw8", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsSw8"},
+    {"op": "loopUntil", "target": "rsSw8", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsSw8", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsSw8", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsSw8", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsSw8"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Switch(Credit >= 1000, 'P1', Credit >= 500, 'P2', Credit >= 100, 'P3', Credit > 0, 'P4', True, 'P5') AS Sw10, Switch(Credit >= 2000, 'S1', Credit >= 1000, 'S2', Credit >= 500, 'S3', Credit >= 100, 'S4', Credit > 0, 'S5', True, 'S6') AS Sw12 FROM Accounts ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsSw12"},
+    {"op": "invoke", "target": "rsSw12", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsSw12"},
+    {"op": "forEachItem", "target": "fsSw12", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsSw12"},
+    {"op": "loopUntil", "target": "rsSw12", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsSw12", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsSw12", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsSw12", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsSw12"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Tan(0.5) AS TRaw, Round(Tan(0.5), 6) AS T1, Tan(0) AS T0 FROM Accounts WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rsTan"},
+    {"op": "invoke", "target": "rsTan", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsTan"},
+    {"op": "forEachItem", "target": "fsTan", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsTan"},
+    {"op": "invoke", "target": "rsTan", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsTan"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Tan(Null) AS TN FROM Accounts WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Tan(Credit) AS TColNull FROM Accounts WHERE ID = 5"}, {"type": "i4", "value": 4}], "bind": "rsTanNullCol"},
+    {"op": "invoke", "target": "rsTanNullCol", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsTanNullCol"},
+    {"op": "forEachItem", "target": "fsTanNullCol", "bind": "f", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsTanNullCol"},
+    {"op": "invoke", "target": "rsTanNullCol", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsTanNullCol"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Round(FV(0.05/12, 12, -100), 4) AS Fv3, Round(FV(0.05/12, 12, -100, -500, 1), 4) AS Fv5, Round(FV(0, 12, -100, -500, 0), 4) AS FvZeroRate, FV(0.05/12, 12, -100) AS Fv3Raw FROM Accounts WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rsFv"},
+    {"op": "invoke", "target": "rsFv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsFv"},
+    {"op": "forEachItem", "target": "fsFv", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsFv"},
+    {"op": "invoke", "target": "rsFv", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsFv"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FV(Null, 12, -100) AS FvNull FROM Accounts WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, FV(Rate, NPer, Pmt) AS FvColNull FROM Accounts WHERE ID = 5"}, {"type": "i4", "value": 4}], "bind": "rsFvNullCol"},
+    {"op": "invoke", "target": "rsFvNullCol", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsFvNullCol"},
+    {"op": "forEachItem", "target": "fsFvNullCol", "bind": "f", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsFvNullCol"},
+    {"op": "invoke", "target": "rsFvNullCol", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsFvNullCol"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Round(PV(0.05/12, 12, -100), 4) AS Pv3, Round(PV(0.05/12, 12, -100, 500, 1), 4) AS Pv5, Round(PV(0, 12, -100, 500, 0), 4) AS PvZeroRate, PV(0.05/12, 12, -100) AS Pv3Raw FROM Accounts WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rsPv"},
+    {"op": "invoke", "target": "rsPv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsPv"},
+    {"op": "forEachItem", "target": "fsPv", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsPv"},
+    {"op": "invoke", "target": "rsPv", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsPv"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Round(FV(Rate/12, NPer, Pmt), 4) AS FvCol, Round(PV(Rate/12, NPer, Pmt), 4) AS PvCol FROM Accounts WHERE ID IN (1, 2) ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsFinCol"},
+    {"op": "invoke", "target": "rsFinCol", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsFinCol"},
+    {"op": "forEachItem", "target": "fsFinCol", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsFinCol"},
+    {"op": "loopUntil", "target": "rsFinCol", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsFinCol", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsFinCol", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsFinCol", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsFinCol"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Round(SLN(1000, 100, 9), 4) AS Sln1, Round(SLN(1000, 100, 4), 4) AS Sln2, SLN(Cost, Salvage, Life) AS SlnCol FROM Accounts WHERE ID IN (1, 2) ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsSln"},
+    {"op": "invoke", "target": "rsSln", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsSln"},
+    {"op": "forEachItem", "target": "fsSln", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsSln"},
+    {"op": "loopUntil", "target": "rsSln", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rsSln", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsSln", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsSln", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsSln"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SLN(1000, 100, 0) AS SlnDiv0 FROM Accounts WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

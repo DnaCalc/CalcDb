@@ -1,0 +1,192 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q84-ready-gate/ado-command-storedproc-action-and-appendchunk-accdb",
+  "bookRefs": ["R-ADO-1", "ADO-PARAM", "ADO-RESULTS", "OLE-STREAM", "R-CAT-1"],
+  "description": "Fresh ACCDB with Docs(DocId LONG PK, Title TEXT(30), Body MEMO, Payload LONGBINARY, Score LONG) holding 2 initial rows and 3 parameterized action QueryDefs (qUpdateScore, qInsertDoc, qDeleteDoc). Captures full page bytes (keep: true) before and after CreateQueryDef and after ADO execution. Via ADO (Microsoft.ACE.OLEDB.12.0): (a) executes qUpdateScore, qInsertDoc, and qDeleteDoc through ADODB.Command with CommandType=4 (adCmdStoredProc), CreateParameter/Parameters.Append, and ByRef RecordsAffected, reading back persisted rows; (b) exercises Parameter.AppendChunk on ADODB.Command (CommandType=1 adCmdText) with adLongVarWChar(203) (2 text chunks) and adLongVarBinary(205) (2 binary chunks), reading back persisted Body and Payload.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-ado-cmd-sp-appendchunk.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Docs (DocId LONG PRIMARY KEY, Title TEXT(30), Body MEMO, Payload LONGBINARY, Score LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Docs (DocId, Title, Body, Score) VALUES (1, 'First', 'init-body-1', 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Docs (DocId, Title, Body, Score) VALUES (2, 'Second', 'init-body-2', 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "before-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q84-ado-cmd-sp-appendchunk.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-ado-cmd-sp-appendchunk.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbq"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qUpdateScore"},
+      {"type": "bstr", "text": "PARAMETERS pId Long, pScore Long; UPDATE Docs SET Score = pScore WHERE DocId = pId"}
+    ], "bind": "q1"},
+    {"op": "release", "target": "q1"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qInsertDoc"},
+      {"type": "bstr", "text": "PARAMETERS pId Long, pTitle Text(30), pScore Long; INSERT INTO Docs (DocId, Title, Score) VALUES (pId, pTitle, pScore)"}
+    ], "bind": "q2"},
+    {"op": "release", "target": "q2"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qDeleteDoc"},
+      {"type": "bstr", "text": "PARAMETERS pId Long; DELETE FROM Docs WHERE DocId = pId"}
+    ], "bind": "q3"},
+    {"op": "release", "target": "q3"},
+    {"op": "invoke", "target": "dbq", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbq"},
+    {"op": "release", "target": "eng"},
+
+    {"op": "observeFiles", "label": "after-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q84-ado-cmd-sp-appendchunk.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cds"},
+    {"op": "invoke", "target": "cds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q84-ado-cmd-sp-appendchunk.accdb"}]},
+    {"op": "release", "target": "cds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmdUpd"},
+    {"op": "invoke", "target": "cmdUpd", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmdUpd", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "qUpdateScore"}]},
+    {"op": "invoke", "target": "cmdUpd", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "cmdUpd", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pId"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}, {"type": "i4", "value": 4}, {"type": "i4", "value": 1}], "bind": "pu1"},
+    {"op": "invoke", "target": "cmdUpd", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pScore"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}, {"type": "i4", "value": 4}, {"type": "i4", "value": 99}], "bind": "pu2"},
+    {"op": "invoke", "target": "cmdUpd", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "pus"},
+    {"op": "invoke", "target": "pus", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pu1"}]},
+    {"op": "invoke", "target": "pus", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pu2"}]},
+    {"op": "invoke", "target": "cmdUpd", "member": "Execute", "kind": "method", "args": [
+      {"type": "byref", "inner": {"type": "empty"}, "typed": false},
+      {"type": "missing"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "release", "target": "pu1"}, {"op": "release", "target": "pu2"}, {"op": "release", "target": "pus"}, {"op": "release", "target": "cmdUpd"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmdIns"},
+    {"op": "invoke", "target": "cmdIns", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmdIns", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "qInsertDoc"}]},
+    {"op": "invoke", "target": "cmdIns", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "cmdIns", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pId"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}, {"type": "i4", "value": 4}, {"type": "i4", "value": 3}], "bind": "pi1"},
+    {"op": "invoke", "target": "cmdIns", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pTitle"}, {"type": "i4", "value": 202}, {"type": "i4", "value": 1}, {"type": "i4", "value": 30}, {"type": "bstr", "text": "Third"}], "bind": "pi2"},
+    {"op": "invoke", "target": "cmdIns", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pScore"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}, {"type": "i4", "value": 4}, {"type": "i4", "value": 30}], "bind": "pi3"},
+    {"op": "invoke", "target": "cmdIns", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "pis"},
+    {"op": "invoke", "target": "pis", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pi1"}]},
+    {"op": "invoke", "target": "pis", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pi2"}]},
+    {"op": "invoke", "target": "pis", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pi3"}]},
+    {"op": "invoke", "target": "cmdIns", "member": "Execute", "kind": "method", "args": [
+      {"type": "byref", "inner": {"type": "empty"}, "typed": false},
+      {"type": "missing"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "release", "target": "pi1"}, {"op": "release", "target": "pi2"}, {"op": "release", "target": "pi3"}, {"op": "release", "target": "pis"}, {"op": "release", "target": "cmdIns"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DocId, Title, Score FROM Docs ORDER BY DocId"}], "bind": "rsAfterIns"},
+    {"op": "loopUntil", "target": "rsAfterIns", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsAfterIns", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsAfterIns", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsAfterIns", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsAfterIns"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmdDel"},
+    {"op": "invoke", "target": "cmdDel", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmdDel", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "qDeleteDoc"}]},
+    {"op": "invoke", "target": "cmdDel", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "cmdDel", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pId"}, {"type": "i4", "value": 3}, {"type": "i4", "value": 1}, {"type": "i4", "value": 4}, {"type": "i4", "value": 2}], "bind": "pd1"},
+    {"op": "invoke", "target": "cmdDel", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "pds"},
+    {"op": "invoke", "target": "pds", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pd1"}]},
+    {"op": "invoke", "target": "cmdDel", "member": "Execute", "kind": "method", "args": [
+      {"type": "byref", "inner": {"type": "empty"}, "typed": false},
+      {"type": "missing"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "release", "target": "pd1"}, {"op": "release", "target": "pds"}, {"op": "release", "target": "cmdDel"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DocId, Title, Score FROM Docs ORDER BY DocId"}], "bind": "rsAfterDel"},
+    {"op": "loopUntil", "target": "rsAfterDel", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsAfterDel", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsAfterDel", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsAfterDel", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsAfterDel"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmdMemo"},
+    {"op": "invoke", "target": "cmdMemo", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmdMemo", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "UPDATE Docs SET Body = ? WHERE DocId = 1"}]},
+    {"op": "invoke", "target": "cmdMemo", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "cmdMemo", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pBody"}, {"type": "i4", "value": 203}, {"type": "i4", "value": 1}, {"type": "i4", "value": 100}], "bind": "pm1"},
+    {"op": "invoke", "target": "pm1", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pm1", "member": "Attributes", "kind": "propertyPut", "args": [{"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "pm1", "member": "AppendChunk", "kind": "method", "args": [{"type": "bstr", "text": "ChunkOne-"}]},
+    {"op": "invoke", "target": "pm1", "member": "AppendChunk", "kind": "method", "args": [{"type": "bstr", "text": "ChunkTwo"}]},
+    {"op": "invoke", "target": "cmdMemo", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "pms"},
+    {"op": "invoke", "target": "pms", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pm1"}]},
+    {"op": "invoke", "target": "cmdMemo", "member": "Execute", "kind": "method", "args": [
+      {"type": "byref", "inner": {"type": "empty"}, "typed": false},
+      {"type": "missing"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "release", "target": "pm1"}, {"op": "release", "target": "pms"}, {"op": "release", "target": "cmdMemo"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DocId, Body FROM Docs WHERE DocId = 1"}], "bind": "rsBody"},
+    {"op": "invoke", "target": "rsBody", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsBody"},
+    {"op": "forEachItem", "target": "fsBody", "bind": "f", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "ActualSize", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsBody"},
+    {"op": "invoke", "target": "rsBody", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsBody"},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmdBin"},
+    {"op": "invoke", "target": "cmdBin", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmdBin", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "UPDATE Docs SET Payload = ? WHERE DocId = 1"}]},
+    {"op": "invoke", "target": "cmdBin", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "cmdBin", "member": "CreateParameter", "kind": "method", "args": [{"type": "bstr", "text": "pPayload"}, {"type": "i4", "value": 205}, {"type": "i4", "value": 1}, {"type": "i4", "value": 100}], "bind": "pb1"},
+    {"op": "invoke", "target": "pb1", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "pb1", "member": "Attributes", "kind": "propertyPut", "args": [{"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "pb1", "member": "AppendChunk", "kind": "method", "args": [{"type": "bytes", "hex": "01020304"}]},
+    {"op": "invoke", "target": "pb1", "member": "AppendChunk", "kind": "method", "args": [{"type": "bytes", "hex": "aabbccdd"}]},
+    {"op": "invoke", "target": "cmdBin", "member": "Parameters", "kind": "propertyGet", "args": [], "bind": "pbs"},
+    {"op": "invoke", "target": "pbs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "pb1"}]},
+    {"op": "invoke", "target": "cmdBin", "member": "Execute", "kind": "method", "args": [
+      {"type": "byref", "inner": {"type": "empty"}, "typed": false},
+      {"type": "missing"},
+      {"type": "i4", "value": 128}
+    ]},
+    {"op": "release", "target": "pb1"}, {"op": "release", "target": "pbs"}, {"op": "release", "target": "cmdBin"},
+
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DocId, Payload FROM Docs WHERE DocId = 1"}], "bind": "rsPay"},
+    {"op": "invoke", "target": "rsPay", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsPay"},
+    {"op": "forEachItem", "target": "fsPay", "bind": "f", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "ActualSize", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fsPay"},
+    {"op": "invoke", "target": "rsPay", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsPay"},
+
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-ado", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q84-ado-cmd-sp-appendchunk.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"}
+  ]
+}

@@ -1,0 +1,96 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb",
+  "bookRefs": ["R-SQL-1", "R-SQL-2", "R-EXPR-1"],
+  "description": "Fresh ACCDB with Employees(EmpId LONG PK, Dept TEXT(20), EmpName TEXT(30)) holding 3 employees (including Carol with no Timesheets) and Timesheets(TsId COUNTER PK, EmpId LONG, Hours DOUBLE, Bonus SINGLE, Pay CURRENCY) holding 5 rows (including Null Hours and Null Bonus). Captures Field Name/Type/Size and all rows for grouped Sum/Avg over DOUBLE, SINGLE, and CURRENCY across INNER JOIN and LEFT JOIN.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-float-sum-avg-join.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Employees (EmpId LONG PRIMARY KEY, Dept TEXT(20), EmpName TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpId, Dept, EmpName) VALUES (1, 'Eng', 'Alice')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpId, Dept, EmpName) VALUES (2, 'Eng', 'Bob')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpId, Dept, EmpName) VALUES (3, 'Sales', 'Carol')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Timesheets (TsId COUNTER PRIMARY KEY, EmpId LONG, Hours DOUBLE, Bonus SINGLE, Pay CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Timesheets (EmpId, Hours, Bonus, Pay) VALUES (1, 7.5, 10.25, 300.50)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Timesheets (EmpId, Hours, Bonus, Pay) VALUES (1, 8.25, 12.5, 350.25)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Timesheets (EmpId, Hours, Bonus, Pay) VALUES (1, Null, 5.0, 100.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Timesheets (EmpId, Hours, Bonus, Pay) VALUES (2, 6.0, 8.75, 240.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Timesheets (EmpId, Hours, Bonus, Pay) VALUES (2, 9.5, Null, 380.75)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "after-setup", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q84-float-sum-avg-join.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-float-sum-avg-join.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT e.Dept, Sum(t.Hours) AS TotalHrs, Avg(t.Hours) AS AvgHrs, Sum(t.Bonus) AS TotalBonus, Sum(t.Pay) AS TotalPay FROM Employees AS e INNER JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.Dept ORDER BY e.Dept"}, {"type": "i4", "value": 4}], "bind": "rs1"},
+    {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs1"},
+    {"op": "forEachItem", "target": "fs1", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs1"},
+    {"op": "loopUntil", "target": "rs1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs1"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT e.EmpId, e.EmpName, Sum(t.Hours) AS TotalHrs, Avg(t.Hours) AS AvgHrs FROM Employees AS e LEFT JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.EmpId, e.EmpName ORDER BY e.EmpId"}, {"type": "i4", "value": 4}], "bind": "rs2"},
+    {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs2"},
+    {"op": "forEachItem", "target": "fs2", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs2"},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs2"},
+
+    {"op": "invoke", "target": "db1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT e.EmpId, Sum(t.Bonus) AS TotalBonus, Avg(t.Bonus) AS AvgBonus, Sum(t.Pay) AS TotalPay, Avg(t.Pay) AS AvgPay FROM Employees AS e LEFT JOIN Timesheets AS t ON e.EmpId = t.EmpId GROUP BY e.EmpId ORDER BY e.EmpId"}, {"type": "i4", "value": 4}], "bind": "rs3"},
+    {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs3"},
+    {"op": "forEachItem", "target": "fs3", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs3"},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs3"},
+
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

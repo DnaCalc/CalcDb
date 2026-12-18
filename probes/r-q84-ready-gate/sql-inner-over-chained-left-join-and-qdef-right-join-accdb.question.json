@@ -1,0 +1,143 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q84-ready-gate/sql-inner-over-chained-left-join-and-qdef-right-join-accdb",
+  "bookRefs": ["R-SQL-1", "R-SQL-2", "R-CAT-1"],
+  "description": "Fresh ACCDB with A(Id LONG PK, Name TEXT(20)), B(Id LONG PK, AId LONG, CId LONG, Tag TEXT(20)), and C(Id LONG PK, Label TEXT(20)). Captures full page bytes (keep: true) before and after CreateQueryDef. Tests: (a) INNER JOIN over chained LEFT JOIN on nullable side B in both orientations ((A LEFT JOIN B) INNER JOIN C and C INNER JOIN (A LEFT JOIN B)) via CreateQueryDef and OpenRecordset (both refused with 3296), plus positive control joining C onto preserved side A ((A LEFT JOIN B ON A.Id = B.AId) INNER JOIN C ON A.Id = C.Id); (b) CreateQueryDef + .SQL readback + execution for qRightAliased (A AS a RIGHT JOIN B AS b) and qNested3Aliased ((A AS a INNER JOIN B AS b) INNER JOIN C AS c).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-join-chain-and-right-qd.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE A (Id LONG PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE B (Id LONG PRIMARY KEY, AId LONG, CId LONG, Tag TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE C (Id LONG PRIMARY KEY, Label TEXT(20))"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (Id, Name) VALUES (1, 'A1')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (Id, Name) VALUES (2, 'A2')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO A (Id, Name) VALUES (3, 'A3-no-B')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (Id, AId, CId, Tag) VALUES (10, 1, 100, 'B1-C100')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (Id, AId, CId, Tag) VALUES (11, 2, 999, 'B2-no-C')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO B (Id, AId, CId, Tag) VALUES (12, 99, 100, 'B3-no-A')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, Label) VALUES (1, 'C1-on-A')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, Label) VALUES (3, 'C3-on-A')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, Label) VALUES (100, 'C100')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO C (Id, Label) VALUES (200, 'C200-no-B')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "before-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q84-join-chain-and-right-qd.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-join-chain-and-right-qd.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbq"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qRightAliased"},
+      {"type": "bstr", "text": "SELECT a.Id, b.Tag FROM A AS a RIGHT JOIN B AS b ON a.Id = b.AId ORDER BY b.Id"}
+    ], "bind": "q1"},
+    {"op": "release", "target": "q1"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qNested3Aliased"},
+      {"type": "bstr", "text": "SELECT a.Id, b.Tag, c.Label FROM (A AS a INNER JOIN B AS b ON a.Id = b.AId) INNER JOIN C AS c ON b.CId = c.Id ORDER BY a.Id"}
+    ], "bind": "q2"},
+    {"op": "release", "target": "q2"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qLeftThenInnerPreserved"},
+      {"type": "bstr", "text": "SELECT A.Id, B.Tag, C.Label FROM (A LEFT JOIN B ON A.Id = B.AId) INNER JOIN C ON A.Id = C.Id ORDER BY A.Id"}
+    ], "bind": "qPres"},
+    {"op": "release", "target": "qPres"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qLeftThenInner"},
+      {"type": "bstr", "text": "SELECT A.Id, B.Tag, C.Label FROM (A LEFT JOIN B ON A.Id = B.AId) INNER JOIN C ON B.CId = C.Id ORDER BY A.Id"}
+    ]},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qInnerThenLeft"},
+      {"type": "bstr", "text": "SELECT A.Id, B.Tag, C.Label FROM C INNER JOIN (A LEFT JOIN B ON A.Id = B.AId) ON C.Id = B.CId ORDER BY A.Id"}
+    ]},
+    {"op": "invoke", "target": "dbq", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbq"},
+
+    {"op": "observeFiles", "label": "after-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q84-join-chain-and-right-qd.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-join-chain-and-right-qd.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbr"},
+    {"op": "invoke", "target": "dbr", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds"},
+    {"op": "invoke", "target": "qds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "qds", "bind": "qd", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "qd", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "SQL", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "qds"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qRightAliased"}, {"type": "i4", "value": 4}], "bind": "rs1"},
+    {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs1"},
+    {"op": "forEachItem", "target": "fs1", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs1"},
+    {"op": "loopUntil", "target": "rs1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs1"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qNested3Aliased"}, {"type": "i4", "value": 4}], "bind": "rs2"},
+    {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs2"},
+    {"op": "forEachItem", "target": "fs2", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs2"},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs2"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qLeftThenInnerPreserved"}, {"type": "i4", "value": 4}], "bind": "rs3"},
+    {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs3"},
+    {"op": "forEachItem", "target": "fs3", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs3"},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs3"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT A.Id, B.Tag, C.Label FROM (A LEFT JOIN B ON A.Id = B.AId) INNER JOIN C ON B.CId = C.Id ORDER BY A.Id"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT A.Id, B.Tag, C.Label FROM C INNER JOIN (A LEFT JOIN B ON A.Id = B.AId) ON C.Id = B.CId ORDER BY A.Id"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbr"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

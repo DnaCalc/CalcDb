@@ -1,0 +1,103 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q84-ready-gate/compact-and-alter-multipage-tabledef-accdb",
+  "bookRefs": ["R-CAT-1", "R-DDL-1", "R-FMT-2", "R-REBUILD-1"],
+  "description": "Fresh ACCDB with wide 121-column table Wide(Id LONG PK, C001..C120 LONG) occupying a multi-page TableDef and holding 2 rows. Captures full page bytes (keep: true) before CompactDatabase, after CompactDatabase, and after ALTER TABLE Wide ADD COLUMN C121 LONG + UPDATE C121 = 999 WHERE Id = 1. Verifies Fields.Count (121 -> 122), C121 metadata, and row values across compact and alter.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-multipage-tdef-src.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Wide (Id LONG CONSTRAINT pk_w PRIMARY KEY, C001 LONG, C002 LONG, C003 LONG, C004 LONG, C005 LONG, C006 LONG, C007 LONG, C008 LONG, C009 LONG, C010 LONG, C011 LONG, C012 LONG, C013 LONG, C014 LONG, C015 LONG, C016 LONG, C017 LONG, C018 LONG, C019 LONG, C020 LONG, C021 LONG, C022 LONG, C023 LONG, C024 LONG, C025 LONG, C026 LONG, C027 LONG, C028 LONG, C029 LONG, C030 LONG, C031 LONG, C032 LONG, C033 LONG, C034 LONG, C035 LONG, C036 LONG, C037 LONG, C038 LONG, C039 LONG, C040 LONG, C041 LONG, C042 LONG, C043 LONG, C044 LONG, C045 LONG, C046 LONG, C047 LONG, C048 LONG, C049 LONG, C050 LONG, C051 LONG, C052 LONG, C053 LONG, C054 LONG, C055 LONG, C056 LONG, C057 LONG, C058 LONG, C059 LONG, C060 LONG, C061 LONG, C062 LONG, C063 LONG, C064 LONG, C065 LONG, C066 LONG, C067 LONG, C068 LONG, C069 LONG, C070 LONG, C071 LONG, C072 LONG, C073 LONG, C074 LONG, C075 LONG, C076 LONG, C077 LONG, C078 LONG, C079 LONG, C080 LONG, C081 LONG, C082 LONG, C083 LONG, C084 LONG, C085 LONG, C086 LONG, C087 LONG, C088 LONG, C089 LONG, C090 LONG, C091 LONG, C092 LONG, C093 LONG, C094 LONG, C095 LONG, C096 LONG, C097 LONG, C098 LONG, C099 LONG, C100 LONG, C101 LONG, C102 LONG, C103 LONG, C104 LONG, C105 LONG, C106 LONG, C107 LONG, C108 LONG, C109 LONG, C110 LONG, C111 LONG, C112 LONG, C113 LONG, C114 LONG, C115 LONG, C116 LONG, C117 LONG, C118 LONG, C119 LONG, C120 LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Wide (Id, C001, C060, C120) VALUES (1, 101, 160, 1120)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Wide (Id, C001, C060, C120) VALUES (2, 201, 260, 2120)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "before-compact", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q84-multipage-tdef-src.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "CompactDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-multipage-tdef-src.accdb"}, {"type": "outputPath", "fileName": "q84-multipage-tdef-dst.accdb"}]},
+
+    {"op": "observeFiles", "label": "after-compact", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q84-multipage-tdef-dst.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-multipage-tdef-dst.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbDst"},
+    {"op": "invoke", "target": "dbDst", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "invoke", "target": "tds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Wide"}], "bind": "td"},
+    {"op": "invoke", "target": "td", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+    {"op": "invoke", "target": "flds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "flds"}, {"op": "release", "target": "td"}, {"op": "release", "target": "tds"},
+
+    {"op": "invoke", "target": "dbDst", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, C001, C060, C120 FROM Wide ORDER BY Id"}, {"type": "i4", "value": 4}], "bind": "rs1"},
+    {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs1"},
+    {"op": "forEachItem", "target": "fs1", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs1"},
+    {"op": "loopUntil", "target": "rs1", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs1"},
+
+    {"op": "invoke", "target": "dbDst", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE Wide ADD COLUMN C121 LONG"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDst", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE Wide SET C121 = 999 WHERE Id = 1"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDst", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbDst"},
+
+    {"op": "observeFiles", "label": "after-alter", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q84-multipage-tdef-dst.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q84-multipage-tdef-dst.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbV"},
+    {"op": "invoke", "target": "dbV", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds2"},
+    {"op": "invoke", "target": "tds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Wide"}], "bind": "td2"},
+    {"op": "invoke", "target": "td2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds2"},
+    {"op": "invoke", "target": "flds2", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "flds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "C121"}], "bind": "fc121"},
+    {"op": "invoke", "target": "fc121", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fc121", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fc121", "member": "Size", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "fc121", "member": "OrdinalPosition", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "fc121"}, {"op": "release", "target": "flds2"}, {"op": "release", "target": "td2"}, {"op": "release", "target": "tds2"},
+
+    {"op": "invoke", "target": "dbV", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, C001, C060, C120, C121 FROM Wide ORDER BY Id"}, {"type": "i4", "value": 4}], "bind": "rs2"},
+    {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs2"},
+    {"op": "forEachItem", "target": "fs2", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "fs2"},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs2"},
+
+    {"op": "invoke", "target": "dbV", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbV"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-verify", "keep": true, "pageSize": 4096}
+  ]
+}
