@@ -28,9 +28,9 @@ namespace CalcDb.Com.Tests;
 /// <c>evidence/r-cplx-rebuild/read-cx-mv-text</c> <c>833023e918.a1</c>,
 /// <c>evidence/r-cplx-rebuild/read-cx-attach</c> <c>5350cdaed9.a1</c>,
 /// <c>evidence/r-cplx-rebuild/read-cx-types</c> <c>2adde0682f.a1</c>,
-/// <c>evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb</c> <c>a1</c>):
+/// <c>evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb</c> <c>r-q63-ready-gate.complex-fields-and-column-history-accdb.a1</c>):
 /// <c>SelectRecordset</c> <c>Field.Size</c> returns <c>4</c> for complex / MVF / Attachment base columns (<c>101</c> through <c>109</c>)
-/// while keeping genuinely unrecorded computed columns refused with <c>NotModelled.FieldSize*</c>.</item>
+/// across dynaset/snapshot/forward-only cursors while keeping genuinely unrecorded computed columns refused with <c>NotModelled.FieldSize*</c>.</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTestBase
@@ -193,24 +193,37 @@ public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTest
                 Unadvise(cpSync, cSync);
             }
 
-            // (d) Sync adUseClient Open -> Close directly without EOF/Move also emits only [14(9)] on Close.
-            AdoRecordsetObject rsSyncDirectClose = CreateAdoRecordset();
-            using var revDirect = new RecordingEventSink(DiidRecordsetEvents);
-            (nint cpDirect, uint cDirect) = Advise(rsSyncDirectClose, DiidRecordsetEvents, revDirect);
+            // (d) Sync adUseClient empty cursor Open -> RecordCount -> BOF -> Close (9b4998bcdf.a1 calls 41-45):
+            // Preserves Wave 132 EndOfRecordset(17) before WillMove(15)/MoveComplete(16) on first BOF, then Close -> [14(9)].
+            timeline.Clear();
+            AdoRecordsetObject rsSyncEmpty = CreateAdoRecordset();
+            using var revEmpty = new RecordingEventSink(DiidRecordsetEvents, (dispId, args) => timeline.Add(("revEmpty", dispId, args)));
+            (nint cpEmpty, uint cEmpty) = Advise(rsSyncEmpty, DiidRecordsetEvents, revEmpty);
             try
             {
-                Ok(Put(rsSyncDirectClose, "CursorLocation", 3));
-                Ok(Method(rsSyncDirectClose, "Open", "SELECT ID, Name FROM K ORDER BY ID", cn, 3, 1, 1));
-                Assert.Equal([15, 16], revDirect.Calls.Select(c => c.DispId).ToArray());
+                Ok(Put(rsSyncEmpty, "CursorLocation", 3));
+                Ok(Method(rsSyncEmpty, "Open", "SELECT ID, Name FROM K WHERE ID < 0", cn, 3, 3, 1));
+                Assert.Equal(
+                    [("cev", 4), ("revEmpty", 15), ("revEmpty", 16), ("cev", 5)],
+                    timeline.Select(e => (e.Sink, e.DispId)).ToArray());
 
-                revDirect.Calls.Clear();
-                Ok(Method(rsSyncDirectClose, "Close"));
-                Assert.Equal([14], revDirect.Calls.Select(c => c.DispId).ToArray());
-                Assert.Equal(9, revDirect.Calls[0].Args[0].Value);
+                timeline.Clear();
+                Assert.Equal(0, Int32Value(Ok(Get(rsSyncEmpty, "RecordCount"))));
+                Assert.Empty(timeline);
+
+                Assert.True(BoolValue(Ok(Get(rsSyncEmpty, "BOF"))));
+                Assert.Equal(
+                    [("revEmpty", 17), ("revEmpty", 15), ("revEmpty", 16)],
+                    timeline.Select(e => (e.Sink, e.DispId)).ToArray());
+
+                timeline.Clear();
+                Ok(Method(rsSyncEmpty, "Close"));
+                Assert.Equal([("revEmpty", 14)], timeline.Select(e => (e.Sink, e.DispId)).ToArray());
+                Assert.Equal(9, timeline[0].Args[0].Value);
             }
             finally
             {
-                Unadvise(cpDirect, cDirect);
+                Unadvise(cpEmpty, cEmpty);
             }
 
             // (e) Server keyset Requery -> Close still realizes initial position before Close (20f6a17c9a.a1 calls 30-31).
@@ -323,12 +336,38 @@ public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTest
         Failure missingFail = Fail(Put(fText, "Value", Missing()));
         Assert.Equal(unchecked((int)0x80020004), missingFail.Scode);
         Assert.True(missingFail.NullExcepStrings);
+        // Real COM IDispatch::Invoke / dual vtables pass args[k] = 0 for VT_ERROR DISP_E_PARAMNOTFOUND (Gate 4 Finding 1).
+        var putValueDecl = fText.Declaration.Member("Value", CalcDb.Com.Declarations.InvokeKind.PropertyPut);
+        Failure zeroArgMissingFail = Fail(fText.Run(putValueDecl, [0]));
+        Assert.Equal(unchecked((int)0x80020004), zeroArgMissingFail.Scode);
+        Assert.True(zeroArgMissingFail.NullExcepStrings);
         Ok(Method(rs, "CancelUpdate"));
         Ok(Method(rs, "Close"));
 
+        // Gate 4 Finding 2: Decimal(38, 0) puts on SQL SELECT dynasets remain refused (NotModelled.Edit.ColumnType).
+        DispatchObject tdefs = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        Ok(Method(tdefs, "Refresh"));
+        DispatchObject td = Item(tdefs, "T");
+        DispatchObject tdFields = Recover<DispatchObject>(Ok(Get(td, "Fields")));
+        DispatchObject fDecDef = Recover<DispatchObject>(Ok(Method(td, "CreateField", "FDec38", 20)));
+        Ok(Method(tdFields, "Append", fDecDef));
+        Ok(Method(db, "Close"));
+
+        DatabaseObject reopenedDec = OpenDaoPath(path, readOnly: false);
+        SelectRecordsetObject decRs = Recover<SelectRecordsetObject>(
+            Ok(Method(reopenedDec, "OpenRecordset", "SELECT ID, FDec38 FROM T ORDER BY ID", DbOpenDynaset)));
+        DispatchObject decFl = Recover<DispatchObject>(Ok(Get(decRs, "Fields")));
+        DispatchObject fDec38 = Item(decFl, "FDec38");
+        Ok(Method(decRs, "Edit"));
+        Failure dec38Fail = Fail(Put(fDec38, "Value", 7));
+        Assert.Equal(HResults.E_NOTIMPL, dec38Fail.Scode);
+        Assert.Contains("NotModelled.Edit.ColumnType", dec38Fail.Description);
+        Ok(Method(decRs, "CancelUpdate"));
+        Ok(Method(decRs, "Close"));
+
         // Verify persisted values via fresh snapshot.
         SelectRecordsetObject check = Recover<SelectRecordsetObject>(
-            Ok(Method(db, "OpenRecordset", "SELECT ID, FShort, FLong, FCur, FBool, FDate, FText FROM T ORDER BY ID", DbOpenSnapshot)));
+            Ok(Method(reopenedDec, "OpenRecordset", "SELECT ID, FShort, FLong, FCur, FBool, FDate, FText FROM T ORDER BY ID", DbOpenSnapshot)));
         DispatchObject cfl = Recover<DispatchObject>(Ok(Get(check, "Fields")));
 
         // Row 1 (edited): all scalar columns cleared via VT_EMPTY (YesNo -> False), FText -> "9876".
@@ -363,7 +402,7 @@ public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTest
         Assert.Equal("0", TextValue(Ok(Get(Item(cfl, "FText"), "Value"))));
 
         Ok(Method(check, "Close"));
-        Ok(Method(db, "Close"));
+        Ok(Method(reopenedDec, "Close"));
     }
 
     // -------------------------------------------------------------------------

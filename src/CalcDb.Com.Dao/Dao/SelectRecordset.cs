@@ -152,8 +152,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetEditCollectPut", "Collect put on a non-base or joined column while an edit is pending on a SELECT recordset (not recorded)"));
             }
+            if (value == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetEditCollectPutFailure",
+                    "Collect put with Missing argument during Edit on a SELECT recordset (not recorded)"));
+            }
             NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
-            EditOutcome outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+            EditOutcome outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
             if (!outcome.Succeeded)
             {
                 return CallResult.Fail(Failure.NotModelled(
@@ -7572,12 +7578,18 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Complex, CalculatedResultType: null } complexCol
             && ColumnFacts.Size(complexCol) is int complexSize)
         {
-            // BUG-HRV-092 (R-COMPLEX-1): complex / MVF / Attachment base columns (101 through 109) store a 4-byte complex FK
-            // (evidence/r-cplx-rebuild/read-cx-attach 5350cdaed9.a1 #18[2].2: 101->4;
+            // BUG-HRV-092 (R-COMPLEX-1): complex / MVF / Attachment base columns (101 through 109) store a 4-byte 0x12 complex FK
+            // matching TableDef / table-cursor ColumnFacts.Size (evidence/r-cplx-rebuild/read-cx-attach 5350cdaed9.a1 #18[2].2: 101->4;
             // evidence/r-cplx-rebuild/read-cx-types 2adde0682f.a1 #18[2].2: 102->4;
             // evidence/r-cplx-rebuild/read-cx-mv-text 833023e918.a1 #18[8].2: 109->4;
-            // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb a1 #53[2].2, #53[3].2: 4;
+            // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb r-q63-ready-gate.complex-fields-and-column-history-accdb.a1 #53[2].2, #53[3].2: 4;
             // evidence/r-fix-cat-txn/create-cx-types-accdb d4240bae17.a1 #8, #46, #84, #122, #160, #198, #236, #274: 102 through 109 share 0x12 4-byte FK).
+            if (Recordset.RecordsetType is not (2 or 4 or 8))
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.FieldSize.ComplexCursorType",
+                    $"Field.Size of complex column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
+            }
             if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int complexType)
             {
                 return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldSize", $"Field.Size of complex column {Column.Name}, whose complex type is not identified"));
@@ -8282,7 +8294,21 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             // direct scalar put on a complex field fails 0x800AFAE0 with null EXCEPINFO strings, no IErrorInfo.
             return CallResult.Fail(new Failure(FailureKind.Ado, unchecked((int)0x800AFAE0), "", "", null, 0) { NullExcepStrings = true });
         }
+        if (value == 0)
+        {
+            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (#471, #567):
+            // IDispatch::Invoke and dual vtables translate VT_ERROR DISP_E_PARAMNOTFOUND (Missing) to args[k] = 0;
+            // return 0x80020004 with null EXCEPINFO strings, no IErrorInfo, and untouched DBEngine.Errors.
+            return CallResult.Fail(new Failure(FailureKind.Ado, MutationError.MissingArgument, "", "", null, 0) { NullExcepStrings = true });
+        }
         NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
+        if (sc.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 }
+            && incoming.Type != VarType.Null)
+        {
+            // AssignmentConversion.cs:376-382: DAO Decimal(38, 0) puts are recorded only on table-type recordsets
+            // (r-sort-3/create-nums-accdb, r-sort-3/create-nums-mdb #380-#416); DAO SELECT dynaset puts stay refused.
+            return EditPublication.Open(MutationOpen.ColumnType, "Field.Value put on Decimal(38, 0) in a SQL SELECT dynaset is not recorded");
+        }
         EditOutcome outcome;
         if (DaoLongValueChunks.TryWrapBinaryBstr(sc.Column, incoming, out OwnedVariant? binaryWrapped))
         {
@@ -8294,7 +8320,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         else
         {
             // BUG-SMP-049 (R-FMT-2, R-DAO-1): SQL SELECT DAO dynaset Field.Value puts apply the same DAO assignment
-            // conversions as table-opened DAO recordsets (evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb
+            // conversions as table-opened FieldObject.AssignValue (evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb
             // 542d439fda.a1 #88, #171, #230, #247-#361, #471, #567; evidence/r-wire/put-tags-text 662c462ba7.a1
             // #10, #22, #26, #30, #34, #66; evidence/r-err-1b/asg-integer-from-text #11, #20).
             outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);

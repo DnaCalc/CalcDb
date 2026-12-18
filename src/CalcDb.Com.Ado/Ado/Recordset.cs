@@ -1977,6 +1977,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private bool _openedFromSavedQuery;
     private bool _openedFromCommand;
     private bool _openedWithAsyncFetch;
+    private bool _openedWithAsyncFetchNonBlocking;
     private AdoRecordCountSource _recordCountSource = AdoRecordCountSource.Select;
     private AdoSelectShape _selectShape = AdoSelectShape.PlainSingleTable;
     private bool _hasBookmarks;
@@ -2755,7 +2756,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             openedFromCommand: openedFromCommand,
             recordCountSource: rcSource,
             selectShape: selectShape,
-            openedWithAsyncFetch: openedWithAsyncFetch);
+            openedWithAsyncFetch: openedWithAsyncFetch,
+            openedWithAsyncFetchNonBlocking: asyncNonBlockingFetch);
         // r-q79-ready-gate/ado-open-event-order-accdb (9b4998bcdf.a1 #14, #23, #32, #41, #51),
         // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #99, #136):
         // RecordsetEvents WillMove(10, adStatusCantDeny=3)/MoveComplete(10, null, adStatusOK=1) fire BEFORE
@@ -6214,8 +6216,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
     }
 
     /// <summary>
-    /// Server cursors lazily realize their initial row position on first EOF/BOF/Field/AddNew/Delete/Close access;
-    /// client cursors realize on first EOF/BOF/Field/AddNew/Delete access (not on RecordCount or Close):
+    /// Server cursors and synchronous client cursors lazily realize their initial row position on first
+    /// EOF/BOF/Field/AddNew/Delete/Close access (not on RecordCount); async-fetch client cursors realize on first
+    /// positioning/EOF/BOF/Field access and do not realize on Close:
     /// ForwardOnly emits WillChangeRecordset/RecordsetChangeComplete(10) before WillMove/MoveComplete(10);
     /// Keyset/Static emit WillMove/MoveComplete(10) (r-q2-ado-misc/ado-events-recordset-moves, ado-events-recordset-edit,
     /// r-q2-cursor-dao/errnest-ado-recordset-event-error, r-q2-expr-sql/demand-ado-events-shapes, demand-ado-events-failing-row,
@@ -8316,7 +8319,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool openedFromCommand = false,
         AdoRecordCountSource recordCountSource = AdoRecordCountSource.Select,
         AdoSelectShape selectShape = AdoSelectShape.PlainSingleTable,
-        bool openedWithAsyncFetch = false)
+        bool openedWithAsyncFetch = false,
+        bool openedWithAsyncFetchNonBlocking = false)
     {
         _wasEverOpened = true;
         _closedAfterOpen = false;
@@ -8345,6 +8349,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _openedFromSavedQuery = openedFromSavedQuery;
         _openedFromCommand = openedFromCommand;
         _openedWithAsyncFetch = openedWithAsyncFetch;
+        _openedWithAsyncFetchNonBlocking = openedWithAsyncFetchNonBlocking;
         _recordCountSource = recordCountSource;
         _selectShape = selectShape;
         _hasBookmarks = hasBookmarks;
@@ -8352,7 +8357,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb (deaec11688.a1 #139),
         // r-q79-ready-gate/ado-open-event-order-accdb (9b4998bcdf.a1 #16, #25, #34, #43, #53):
         // Opened server and client cursors (empty and non-empty) defer their initial position realization
-        // until first EOF/BOF/Field/AddNew/Delete access (and Close for server cursors; not on RecordCount or client Close).
+        // until first EOF/BOF/Field/AddNew/Delete access (and Close for non-async-fetch cursors; not on RecordCount or async-fetch client Close).
         _initialPositionPending = !_isClone && (effectiveCursorLocation == 2
             || (effectiveCursorLocation == 3
                 && !openedFromExecute
@@ -8431,16 +8436,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // server keyset Close while a pending row change has not been canceled fails 0x800A0C93.
             return FailAdo(AdoErrors.NotAllowedInContext);
         }
-        // Server cursors realize pending initial position on Close (r-q2-ado-misc/ado-events-recordset-moves
-        // 20f6a17c9a.a1 #31: server keyset Close after Requery emits WillMove(10,1)/MoveComplete(10,1) before
-        // RecordsetChangeComplete(9,1)). Client cursors do not realize initial position on Close
+        // Async-fetch client static cursors do not realize pending initial position on Close
         // (r-q65-ready-gate/lithuanian-collation-like-order-and-czech-compact-accdb 61637487c6.a1 #126-#132:
         // client static (3,3,1, Options=65) Open -> State -> RecordCount -> Close emits only RecordsetChangeComplete(9,1)),
         // while keeping _initialPositionPending armed for first positioning/EOF/BOF/Field access
         // (r-q79-ready-gate/ado-open-event-order-accdb 9b4998bcdf.a1 #16/#43,
         // r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb deaec11688.a1 #139,
-        // r-q2-ado-misc/ado-async-fetch-rows 0703f487b8.a1 #18/#44).
-        if (!IsClientCursor)
+        // r-q2-ado-misc/ado-async-fetch-rows 0703f487b8.a1 #18/#44) and preserving server cursor Close realization
+        // (r-q2-ado-misc/ado-events-recordset-moves 20f6a17c9a.a1 #31).
+        if (!(IsClientCursor && (_openedWithAsyncFetch || _openedWithAsyncFetchNonBlocking)))
         {
             EnsureInitialPositionRealized();
         }
@@ -8505,6 +8509,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _openedFromExecute = false;
         _openedFromSavedQuery = false;
         _openedFromCommand = false;
+        _openedWithAsyncFetch = false;
+        _openedWithAsyncFetchNonBlocking = false;
         _recordCountSource = AdoRecordCountSource.Select;
         _selectShape = AdoSelectShape.PlainSingleTable;
         _initialPositionPending = false;
