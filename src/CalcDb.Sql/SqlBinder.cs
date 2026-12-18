@@ -2774,7 +2774,7 @@ public sealed class BoundSelect : IDisposable
 
         public SqlFailure? Run()
         {
-            if (Sources() is { } sourceFailure)
+            if (Sources(allowMixedFrom: true) is { } sourceFailure)
             {
                 return sourceFailure;
             }
@@ -2866,7 +2866,7 @@ public sealed class BoundSelect : IDisposable
 
         public SqlFailure? RunFromOnly()
         {
-            if (Sources() is { } sourceFailure)
+            if (Sources(allowMixedFrom: false) is { } sourceFailure)
             {
                 return sourceFailure;
             }
@@ -3230,11 +3230,41 @@ public sealed class BoundSelect : IDisposable
         /// list of tables. A comma list with a JOIN in it and more than 32 sources (r-fix-expr-sql/join-limit-comma-tables:
         /// 33 fail 3360) are named.
         /// </summary>
-        private SqlFailure? Sources()
+        private SqlFailure? Sources(bool allowMixedFrom)
         {
-            if (syntax.From.Count > 1 && syntax.From.Any(s => s is JoinSource))
+            if (syntax.From.Count > 1 && syntax.From.Any(static s => s is JoinSource))
             {
-                return Open("NotModelled.MixedFrom", "a comma list with a JOIN in it (ACE's answer not recorded)");
+                // evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb (356242f726.a1):
+                // SELECT only, with a single flat 2-table JoinSource plus comma-separated NamedSource(s):
+                // calls 26, 30, 37 admit INNER JOIN; calls 34, 35, 36 refuse LEFT JOIN with DAO 3296 ("JOIN expression not supported.").
+                if (!allowMixedFrom)
+                {
+                    return Open("NotModelled.MixedFrom", "a comma list with a JOIN in UPDATE/DELETE (only SELECT is recorded in evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb)");
+                }
+                JoinSource? singleFlatJoin = null;
+                foreach (SourceSyntax item in syntax.From)
+                {
+                    if (item is JoinSource j)
+                    {
+                        if (singleFlatJoin is not null || j.Left is not NamedSource || j.Right is not NamedSource)
+                        {
+                            return Open("NotModelled.MixedFrom", "nested or multiple JOINs in a comma list (only a single flat 2-table JOIN mixed with comma tables is recorded in evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb)");
+                        }
+                        singleFlatJoin = j;
+                    }
+                    else if (item is not NamedSource)
+                    {
+                        return Open("NotModelled.MixedFrom", "a comma list combining a JOIN with a non-table source (only named tables are recorded in evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb)");
+                    }
+                }
+                if (singleFlatJoin!.Kind == JoinKind.Left)
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3296, "JOIN expression not supported.");
+                }
+                if (singleFlatJoin.Kind == JoinKind.Right)
+                {
+                    return Open("NotModelled.MixedFrom", "a comma list with a RIGHT JOIN in it (only INNER JOIN and LEFT JOIN mixed with comma cross-join are recorded in evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb)");
+                }
             }
             var items = new List<SourceNode>();
             foreach (SourceSyntax s in syntax.From)
@@ -7345,6 +7375,7 @@ public sealed class BoundSelect : IDisposable
             }
             return false;
         }
+
     }
 
     internal static bool IsDomainFunctionName(string name) =>

@@ -2161,6 +2161,12 @@ public static class DdlBinder
                 }
                 if (tc.Kind == DdlConstraintKind.ForeignKey)
                 {
+                    if ((tc.OnDeleteCascade || tc.OnUpdateCascade) && route != SchemaRoute.Ado)
+                    {
+                        // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 33):
+                        // DAO ANSI-89 ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON UPDATE/DELETE CASCADE fails 3289.
+                        return BindAce(3289, SqlMessages.ConstraintSyntaxError);
+                    }
                     if (ValidateForeignKey(database, sortOrder, null, null, null, null, tc.Columns, tc.RefTable!, tc.RefColumns, table) is { } fkErr)
                     {
                         return fkErr;
@@ -2169,9 +2175,16 @@ public static class DdlBinder
                     {
                         return BindAce(3626, SqlMessages.TooManyIndexes(stmt.TableName));
                     }
-                    if (tc.OnDeleteCascade)
+                    if (tc.OnDeleteCascade || tc.OnUpdateCascade)
                     {
-                        return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON DELETE CASCADE is not recorded (evidence/r-q34-ddl-sweep/fk-cascade-* records CREATE TABLE via ADO only)");
+                        if (tc.OnUpdateCascade && !tc.OnDeleteCascade)
+                        {
+                            return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON UPDATE CASCADE without ON DELETE CASCADE is not recorded");
+                        }
+                        if (boundCols.Count != 1 || boundCols[0].TypeCode != NativeTypes.Text)
+                        {
+                            return BindOpen("NotModelled.DdlForeignKeyAction", "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON DELETE/UPDATE CASCADE is recorded only for single-column TEXT via ADO (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
+                        }
                     }
                     if (tc.Name is null)
                     {
@@ -2181,19 +2194,23 @@ public static class DdlBinder
                     {
                         return fkDupErr;
                     }
-                    if (route != SchemaRoute.Sql)
+                    if (route != SchemaRoute.Sql && !(route == SchemaRoute.Ado && tc.OnDeleteCascade))
                     {
-                        return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY on {route} route is not recorded (only DAO/SQL is recorded: evidence/r-q34-ddl-sweep/alt-fk-*)");
+                        return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY on {route} route without CASCADE is not recorded (DAO/SQL is recorded in evidence/r-q34-ddl-sweep/alt-fk-* and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb; ADO with CASCADE is recorded in evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
                     }
                     if (boundCols.Count is < 1 or > 2)
                     {
-                        return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY with {boundCols.Count} columns is not modelled in SchemaWriter (r-q34/r-q59 record 1–2 column Long FOREIGN KEY only)");
+                        return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY with {boundCols.Count} columns is not modelled in SchemaWriter (r-q34/r-q59/r-q81 record 1-2 columns)");
                     }
                     foreach (ColumnDescriptor col in boundCols)
                     {
-                        if (col.TypeCode != NativeTypes.Long || col.IsAutoNumber)
+                        // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 25, 44, 45, 68, 69, 70):
+                        // single-column ALTER TABLE ADD CONSTRAINT FOREIGN KEY admits Text (0x0A), Short (0x03), and Guid (0x0F) alongside Long (0x04).
+                        bool admittedSingleColType = boundCols.Count == 1
+                            && col.TypeCode is NativeTypes.Text or NativeTypes.Integer or NativeTypes.Guid;
+                        if (col.IsAutoNumber || (col.TypeCode != NativeTypes.Long && !admittedSingleColType))
                         {
-                            return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY on {(col.IsAutoNumber ? "Counter" : $"native type 0x{col.TypeCode:X2}")} column '{col.Name}' is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/alt-fk-* records Long columns only)");
+                            return BindOpen("NotModelled.DdlForeignKey", $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY on {(col.IsAutoNumber ? "Counter" : $"native type 0x{col.TypeCode:X2}")} column '{col.Name}' is not modelled in SchemaWriter (evidence/r-q34-ddl-sweep/alt-fk-* and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
                         }
                     }
                     if (!TryResolveReferencedColumns(database, sortOrder, tc.RefTable!, tc.RefColumns, out List<string>? refBoundCols, out SqlFailure? refFailure))
@@ -2205,7 +2222,13 @@ public static class DdlBinder
                         BoundDdlKind.AddForeignKey,
                         AddForeignKey: new AddForeignKeyRequest(
                             stmt.TableName,
-                            new NewForeignKey(tc.Name, [.. boundCols.Select(c => c.Name)], tc.RefTable!, refBoundCols!),
+                            new NewForeignKey(
+                                tc.Name,
+                                [.. boundCols.Select(c => c.Name)],
+                                tc.RefTable!,
+                                refBoundCols!,
+                                OnDeleteCascade: tc.OnDeleteCascade,
+                                OnUpdateCascade: tc.OnUpdateCascade),
                             route));
                     return null;
                 }
