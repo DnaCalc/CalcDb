@@ -338,6 +338,16 @@ public sealed class EditFrame : IDisposable
     public bool AllowDaoExplicitAutoNumberCheckViolation { get; init; }
 
     /// <summary>
+    /// Whether a DAO <c>Database.Execute</c> single-row autocommit <c>INSERT ... VALUES</c> with <c>dbFailOnError</c>
+    /// into a populated ACCDB generated unit-increment AutoNumber table with primary key at physical 0 and one child
+    /// foreign key at physical 1 (two indexes in all, no CHECK constraints) persists the refused row's AutoNumber
+    /// advance (TableDef offset 20) and primary-key <c>UniqueEntryCount</c> increment (offset 67) on a 3201 child FK
+    /// violation (<c>evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb</c> <c>032a4b69bb.a1</c> call 55,
+    /// <c>FxRates</c> TDEF p45).
+    /// </summary>
+    public bool AllowSingleRowDaoFkAutoNumberBurn { get; init; }
+
+    /// <summary>
     /// Whether the most recent <see cref="Update"/> persisted a CHECK-refused (3317) AutoNumber advance via
     /// <see cref="TransactionCoordinator.RecordStatementSideEffect"/> (used by <c>ActionExecutor</c> to expose
     /// <c>LastIdentity</c> only when CheckStage actually consumed and persisted the ticket under <c>options: 0</c>).
@@ -1741,6 +1751,83 @@ public sealed class EditFrame : IDisposable
                 if (fkOpen != MutationOpen.None)
                 {
                     return new UpdateOutcome(null, fkOpen, fkDetail);
+                }
+            }
+            else if (failure.Error?.Number == MutationError.RelatedRecordRequired
+                && Mode == EditMode.AddNew
+                && AllowSingleRowDaoFkAutoNumberBurn
+                && _workspace.InStatement
+                && !_workspace.InInsertSelect
+                && _workspace.Depth == 0
+                && s.AutoNumber is { } fkSingleAuto
+                && !s.HasCheckConstraints
+                && !_cells[fkSingleAuto.Ordinal].Assigned
+                && _table.Counter is { Increment: 1 } fkSingleCounter
+                && _table.Writer is { } fkSingleWriter
+                && _workspace.Publisher is not null
+                && _workspace.OverlayOf(fkSingleWriter.File) is null
+                && fkSingleWriter.IsVerifiedAccdb(null))
+            {
+                // R-TXN-1 TXN-STMT, R-DDL-1 (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb
+                // 032a4b69bb.a1 call 55, FxRates TDEF p45): a 3201 FK refusal on a single-row autocommit
+                // dbFailOnError DAO SQL INSERT ... VALUES into a populated ACCDB generated unit-increment
+                // AutoNumber table with PK at physical 0 and one child FK at physical 1 (two indexes in all,
+                // no CHECK constraints) persists AutoNumber (TDEF+20) and PK UniqueEntryCount (TDEF+67) into the
+                // statement's overlay while leaving RowCount (TDEF+16) and FK UniqueEntryCount (TDEF+79) unchanged.
+                byte pkType = FormatDescriptor.Jet4Family.IndexDescriptor.PrimaryKeyType;
+                byte fkType = FormatDescriptor.Jet4Family.IndexDescriptor.ForeignKeyType;
+                List<LogicalIndex> childFks = [.. s.Table.LogicalIndexes.Where(l => l.IndexType == fkType && l.RelatedTableType != 1)];
+                bool hasPkAt0 = s.Table.LogicalIndexes.Any(l => l.PhysicalNumber == 0 && l.IndexType == pkType);
+                ulong liveRowCount;
+                using (PagePin? tdefPin = fkSingleWriter.File.Pin(s.Table.FirstPage).Pin)
+                {
+                    liveRowCount = tdefPin is not null
+                        ? FormatDescriptor.Jet4Family.TableDef.RowCount.Read(tdefPin.Bytes)
+                        : (ulong)s.Table.RowCount;
+                }
+                if (liveRowCount > 0
+                    && childFks.Count == 1
+                    && s.Table.PhysicalIndexes.Count == 2
+                    && s.Table.LogicalIndexes.Count == 2
+                    && childFks[0].PhysicalNumber == 1
+                    && hasPkAt0)
+                {
+                    var candidateValues = new NativeValue[_cells.Length];
+                    for (int i = 0; i < candidateValues.Length; i++)
+                    {
+                        candidateValues[i] = CandidateValue(i);
+                    }
+                    if (candidateValues[fkSingleAuto.Ordinal].Kind == NativeKind.Long
+                        && AutoNumberFloor(candidateValues[fkSingleAuto.Ordinal].Integer, reseed: false) is { } fkSingleFloor)
+                    {
+                        CompiledChange fkSingleSide = fkSingleWriter.CompileRefusedUniqueInsert(
+                            s,
+                            candidateValues,
+                            childFks[0].PhysicalNumber,
+                            fkSingleFloor,
+                            seen: null,
+                            reseedAutoNumber: false);
+                        if (fkSingleSide.Change is not { } fkSingleCompiled)
+                        {
+                            return new UpdateOutcome(null, MutationOpen.Publication, fkSingleSide.NotWritten);
+                        }
+                        (MutationOpen fkSingleOpen, string? fkSingleDetail) = _workspace.RecordStatementSideEffect(
+                            fkSingleWriter.File,
+                            fkSingleCompiled.Edits,
+                            fkSingleCompiled.Footprint,
+                            ConflictSource,
+                            out MutationError? fkSinglePubError,
+                            targetHasAutoNumber: true);
+                        if (fkSinglePubError is not null)
+                        {
+                            return new UpdateOutcome(fkSinglePubError);
+                        }
+                        if (fkSingleOpen != MutationOpen.None)
+                        {
+                            return new UpdateOutcome(null, fkSingleOpen, fkSingleDetail);
+                        }
+                        _workspace.SaveStatementCounterBefore(fkSingleCounter, _counterBeforeAddNew);
+                    }
                 }
             }
             else if (Mode == EditMode.AddNew

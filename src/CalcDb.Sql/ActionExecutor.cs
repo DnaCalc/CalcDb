@@ -727,12 +727,17 @@ public static unsafe class ActionExecutor
                 }
             }
         }
+        bool allowSingleRowDaoFkAutoNumberBurn = isInsertValues
+            && failOnError
+            && !abortOnSuccess
+            && errorSource == ActionErrorSource.Database;
         using (cursor!)
         using (var frame = new EditFrame(editContext!, cursor!, database.Workspace)
         {
             ConflictSource = MutationErrorSource.Database,
             AllowMdbCheckInsert = allowMdbCheckInsert,
             AllowDaoExplicitAutoNumberCheckViolation = allowDaoExplicitAutoCheckViol,
+            AllowSingleRowDaoFkAutoNumberBurn = allowSingleRowDaoFkAutoNumberBurn,
         })
         {
             var evalRow = new ActionRowContext(null, paramValues, plan.Subqueries, database, plan.HostContext);
