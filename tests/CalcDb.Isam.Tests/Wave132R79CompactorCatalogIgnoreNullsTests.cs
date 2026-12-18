@@ -136,6 +136,31 @@ public sealed class Wave132R79CompactorCatalogIgnoreNullsTests
         Assert.False(emptyUsedRes.Succeeded);
         Assert.Equal(CompactFailureKind.NotModelled, emptyUsedRes.FailureKind);
         Assert.Equal("NotModelled.CompactEmptyUsedComplexAutoNumber", emptyUsedRes.NotModelledTag);
+
+        // Unrecorded non-zero ComplexAutoNumber compacted to Jet 4 MDB stays refused cleanly (Gate 4 Finding #1).
+        byte[] jet4WithComplexCounter = NewDatabaseSynthesizer.SynthesizeImage(
+            new NewDatabaseRequest(FileFormat.Jet4, NewDatabaseRequest.GeneralLegacySort, NewDatabaseRequest.WesternCodePage, FixedDateBits),
+            D);
+        using (var j4Session = new MemorySession(jet4WithComplexCounter))
+        {
+            SchemaOutcome j4Created = j4Session.Writer().CreateTable(
+                j4Session.Workspace,
+                new CreateTableRequest("TJet4", [new NewField("ID", NewFieldType.Long)], SchemaRoute.Sql),
+                FixedDateBits,
+                FixedDateBits);
+            Assert.True(j4Created.Succeeded, $"{j4Created.Refused} {j4Created.Accepted}");
+            j4Session.Close();
+            jet4WithComplexCounter = j4Session.Snapshot();
+        }
+        TableDefinition j4Def = ReadTableDef(jet4WithComplexCounter, "TJet4");
+        D.TableDef.ComplexAutoNumber.Write(jet4WithComplexCounter.AsSpan((int)(j4Def.FirstPage * D.PageSize), D.PageSize), 2u);
+        CompactResult j4ComplexRes = DatabaseCompactor.Compact(
+            jet4WithComplexCounter,
+            new CompactRequest(FileFormat.Jet4, CreationDateBits: FixedDateBits),
+            D);
+        Assert.False(j4ComplexRes.Succeeded);
+        Assert.Equal(CompactFailureKind.NotModelled, j4ComplexRes.FailureKind);
+        Assert.Equal("NotModelled.CompactComplexAutoNumberToJet4", j4ComplexRes.NotModelledTag);
     }
 
     [Fact]

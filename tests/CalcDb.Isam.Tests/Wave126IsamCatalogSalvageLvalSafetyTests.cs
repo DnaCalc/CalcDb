@@ -583,7 +583,7 @@ public sealed class Wave126IsamCatalogSalvageLvalSafetyTests
     }
 
     [Fact]
-    public void BUG_CRB_108_SameWidthWriter_Compile_IgnoreNulls_Null_to_nonNull_updates_counters_without_decrementing_word0()
+    public void BUG_CRB_108_SameWidthWriter_Compile_IgnoreNulls_Null_to_nonNull_preserves_word0_and_word1()
     {
         byte[] baseDb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral(FixedTimestamp), D);
         using var session = new MemorySession(baseDb);

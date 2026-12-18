@@ -1171,12 +1171,19 @@ public static class DatabaseCompactor
 
         // Compute ComplexAutoNumber header value (TDEF+28):
         // evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator (c152f0be3f.a1):
-        // T0 (empty, src=0) -> 0; populated complex tables (T1 1->2, T2 2->3, TGap 3->4, TTailDel 3->4, TMulti 2->3)
-        // advance to src_ComplexAutoNumber + 1 even when the highest row was deleted.
+        // ACCDB -> ACCDB: T0 (empty, src=0) -> 0; populated complex tables (T1 1->2, T2 2->3, TGap 3->4, TTailDel 3->4,
+        // TMulti 2->3) advance to src_ComplexAutoNumber + 1 even when the highest row was deleted.
         uint newComplexAutoNumber;
         if (srcDef.ComplexAutoNumber == 0)
         {
             newComplexAutoNumber = 0u;
+        }
+        else if (!dstIsAccdb)
+        {
+            return CompactResult.Fail(
+                CompactFailureKind.NotModelled,
+                $"table '{source.Object.Name}' has ComplexAutoNumber={srcDef.ComplexAutoNumber} when compacting to Jet 4 MDB (not recorded)",
+                "NotModelled.CompactComplexAutoNumberToJet4");
         }
         else if (source.Rows.Count == 0)
         {
