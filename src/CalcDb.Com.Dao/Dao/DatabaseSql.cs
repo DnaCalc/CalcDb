@@ -150,7 +150,7 @@ internal static unsafe class SelectRoute
     /// <paramref name="values"/> are a QueryDef's parameter values, one per parameter of the statement in its order, null
     /// where none was assigned (SelectCursor.Open fails 3061 then); the cursor keeps copies.
     /// </summary>
-    public static CallResult Open(DatabaseObject database, string sql, int? type, int options, IReadOnlyList<NativeVariant?>? values = null, string? name = null, bool pessimistic = true, CatalogEntry? queryEntry = null, bool fromTempQueryDef = false)
+    public static CallResult Open(DatabaseObject database, string sql, int? type, int options, IReadOnlyList<NativeVariant?>? values = null, string? name = null, bool pessimistic = true, CatalogEntry? queryEntry = null, bool fromTempQueryDef = false, bool allowRecordedDaoBigIntParameters = false)
     {
         if (database.PendingDeferredTableDefRefusal("NotModelled.OpenRecordsetWithPendingDeferredTableDef", "OpenRecordset") is { } deferredRefusal)
         {
@@ -244,7 +244,7 @@ internal static unsafe class SelectRoute
                 && plan.Sources[1].Table is not null
                 && plan.TryUpdatable(ResultKind.Dynaset, out _) == true;
             database.Sql.ClearLastLinkedError();
-            cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values, out snapshotView, out snapshotOverlay, out linkedSnapshotScope, out failure, out CallResult? viewRefusal, dynamicJoinOverlay: isUpdatableJoin);
+            cursor = OpenCursor(database, plan, recordsetType, singleTableRowSelect, hasOrderBy, values, out snapshotView, out snapshotOverlay, out linkedSnapshotScope, out failure, out CallResult? viewRefusal, dynamicJoinOverlay: isUpdatableJoin, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
             if (cursor is null)
             {
                 return viewRefusal ?? TryLinkedTargetFailure(database, failure!) ?? Published(database, failure!);
@@ -1197,7 +1197,8 @@ internal static unsafe class SelectRoute
         out CallResult? viewRefusal,
         bool useReadOnlyFirstView = true,
         bool dynamicJoinOverlay = false,
-        bool derived = false)
+        bool derived = false,
+        bool allowRecordedDaoBigIntParameters = false)
     {
         database.Session.RefreshConflictInvalidatedPages();
         if (database.Sql.HasLinkedTargetSessions)
@@ -1322,7 +1323,7 @@ internal static unsafe class SelectRoute
         {
             scanDatabase = database.Sql;
         }
-        SelectCursor? cursor = SelectCursor.Open(plan, scanDatabase, kind, values, out failure, derived: derived);
+        SelectCursor? cursor = SelectCursor.Open(plan, scanDatabase, kind, values, out failure, derived: derived, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
         if (cursor is null)
         {
             linkedScope?.Dispose();

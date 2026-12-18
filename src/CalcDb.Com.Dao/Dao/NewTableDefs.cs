@@ -79,6 +79,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     private PropertiesObject? _properties;
     private ulong? _appendedDateBits;
     private TableDefObject? _attachedTableDef;
+    private DefinitionCollection? _attachedTableDefs;
     private string _connect;
     private string _sourceTableName;
     private int _draftAttributes;
@@ -130,10 +131,11 @@ internal sealed unsafe class NewTableDefObject : DaoObject
 
     internal void MarkAppended(ulong dateBits) => _appendedDateBits = dateBits;
 
-    internal void Attach(TableDefObject attachedTable)
+    internal void Attach(TableDefObject attachedTable, DefinitionCollection? ownerCollection = null)
     {
         attachedTable.AddRef();
         _attachedTableDef = attachedTable;
+        _attachedTableDefs = ownerCollection;
         _properties?.SetForwardTarget(() => _attachedTableDef is { } t
             ? (t.EnsurePropertiesCollection(out CallResult? err), err)
             : (null, null));
@@ -297,6 +299,8 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
+        _attachedTableDefs?.Released(this);
+        _attachedTableDefs = null;
         _properties?.DetachOwner();
         _properties?.Release();
         _properties = null;

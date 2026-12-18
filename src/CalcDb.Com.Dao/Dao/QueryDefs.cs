@@ -916,9 +916,10 @@ internal sealed unsafe class QueryDefObject : DaoObject
                     "NotModelled.QueryDefExecuteAfterParameterTypeChange",
                     "opening a QueryDef after QueryDef.SQL changed a surviving parameter's declared type is not recorded (r-cat-1/held-sql-replace)"));
             }
+            bool allowRecordedDaoBigIntParameters = EffectiveFamily == QueryFamily.Select && Database.Profile.IsAce && type == 4 && options.Value == 0;
             result = (EffectiveFamily is QueryFamily.Select or QueryFamily.Crosstab || (EffectiveFamily == QueryFamily.Union && (Database.Profile.IsAce ? type is 2 or 4 : type == 4) && options.Value == 0))
                 && plan is not null && QuerySql.Render(_query!).Text is { } text
-                ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry)
+                ? SelectRoute.Open(Database, text, type, options.Value, openValues, name: _query!.Name, queryEntry: _query!.Entry, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters)
                 : Database.OpenSaved(_query!, type, options.Value);
         }
         Opened |= result.Failure is null;

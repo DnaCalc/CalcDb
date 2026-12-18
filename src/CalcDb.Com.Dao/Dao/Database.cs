@@ -3629,9 +3629,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (((workspace.Depth == 0 && outcome.PublishedAny) || (workspace.Depth > 0 && accepted.Accepted))
             && Catalog.LocalTables(Format).FirstOrDefault(e => NamesEqual(e.Name, request.Name)) is { } addedEntry)
         {
+            // evidence/r-q49-dt2-draftprops/held-tabledefs-dao-mutations-accdb (546194ac37.a2 calls 78-130) &
+            // evidence/r-q49-dt2-draftprops/held-tabledefs-dao-mutations-mdb (48a1866035.a2 calls 78-130): while a
+            // client still holds the appended draft TableDef (td2), TableDefs.Item returns that exact COM wrapper
+            // identity across Name rename and TableDefs.Refresh; once released (td1 call 21), OnFinalRelease
+            // unregisters it and Item creates a fresh wrapper.
             var attachedTable = new TableDefObject(tableDefs, addedEntry);
-            tableDefs.RegisterHeld(addedEntry.Name, attachedTable);
-            draft.Attach(attachedTable);
+            draft.Attach(attachedTable, tableDefs);
+            tableDefs.RegisterHeld(addedEntry.Name, draft);
             attachedTable.Release();
         }
         draft.MarkAppended(appendBits);
@@ -5023,7 +5028,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
         foreach ((_, DaoObject wrapper) in held)
         {
-            if (wrapper is TableDefObject t && (visited is null || visited.Add(t)))
+            TableDefObject? t = wrapper as TableDefObject ?? (wrapper as NewTableDefObject)?.AttachedTableDef;
+            if (t is not null && (visited is null || visited.Add(t)))
             {
                 if (DroppedByPeer(t.Entry) || t.LocallyDropped)
                 {
