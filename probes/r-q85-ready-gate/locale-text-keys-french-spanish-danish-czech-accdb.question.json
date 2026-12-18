@@ -1,0 +1,227 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q85-ready-gate/locale-text-keys-french-spanish-danish-czech-accdb",
+  "bookRefs": ["R-SORT-3", "SORT-CHECK", "R-FMT-2", "R-CAT-1"],
+  "description": "Creates 4 fresh ACCDB databases via DBEngine.CreateDatabase(..., locale, 128) for French (0x040C/CP1252), Spanish (0x040A/CP1252), Danish (0x0406/CP1252), and Czech (0x0405/CP1250). Each builds Words(Id LONG PK, W TEXT(30)) + INDEX ix_w(W), inserts locale-specific words, keeps full file and index page bytes (keep: true), and reads back CollatingOrder, SQL ORDER BY W, table-type ix_w scan order, and DAO Seek on accented/ligature keys.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-fr.accdb"}, {"type": "bstr", "text": ";LANGID=0x040C;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dbFr"},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Words (Id LONG PRIMARY KEY, W TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX ix_w ON Words (W)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (1, 'cote')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (2, 'côte')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (3, 'côté')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (4, 'coté')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (5, 'été')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (6, 'œuvre')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbFr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbFr"},
+
+    {"op": "observeFiles", "label": "after-fr", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pFr", "file": "work:q85-loc-fr.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pFr", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pFr"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-fr.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbFrR"},
+    {"op": "invoke", "target": "dbFrR", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dbFrR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, W FROM Words ORDER BY W"}, {"type": "i4", "value": 4}], "bind": "rsFrSql"},
+    {"op": "loopUntil", "target": "rsFrSql", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsFrSql", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsFrSql", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsFrSql", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsFrSql"},
+
+    {"op": "invoke", "target": "dbFrR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Words"}, {"type": "i4", "value": 1}], "bind": "rsFrIdx"},
+    {"op": "invoke", "target": "rsFrIdx", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ix_w"}]},
+    {"op": "loopUntil", "target": "rsFrIdx", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsFrIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsFrIdx", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsFrIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsFr"},
+    {"op": "invoke", "target": "fsFr", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "frId"},
+    {"op": "invoke", "target": "fsFr", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "W"}], "bind": "frW"},
+    {"op": "invoke", "target": "rsFrIdx", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "côte"}]},
+    {"op": "invoke", "target": "rsFrIdx", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "frId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "frW", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rsFrIdx", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "côté"}]},
+    {"op": "invoke", "target": "rsFrIdx", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "frId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "frW", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "frW"}, {"op": "release", "target": "frId"}, {"op": "release", "target": "fsFr"},
+    {"op": "invoke", "target": "rsFrIdx", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsFrIdx"},
+    {"op": "invoke", "target": "dbFrR", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbFrR"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-es.accdb"}, {"type": "bstr", "text": ";LANGID=0x040A;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dbEs"},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Words (Id LONG PRIMARY KEY, W TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX ix_w ON Words (W)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (1, 'arbol')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (2, 'árbol')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (3, 'caña')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (4, 'cano')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (5, 'chico')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (6, 'cielo')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (7, 'llave')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (8, 'luna')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbEs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbEs"},
+
+    {"op": "observeFiles", "label": "after-es", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pEs", "file": "work:q85-loc-es.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pEs", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pEs"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-es.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbEsR"},
+    {"op": "invoke", "target": "dbEsR", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dbEsR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, W FROM Words ORDER BY W"}, {"type": "i4", "value": 4}], "bind": "rsEsSql"},
+    {"op": "loopUntil", "target": "rsEsSql", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsEsSql", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsEsSql", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsEsSql", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsEsSql"},
+
+    {"op": "invoke", "target": "dbEsR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Words"}, {"type": "i4", "value": 1}], "bind": "rsEsIdx"},
+    {"op": "invoke", "target": "rsEsIdx", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ix_w"}]},
+    {"op": "loopUntil", "target": "rsEsIdx", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsEsIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsEsIdx", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsEsIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsEs"},
+    {"op": "invoke", "target": "fsEs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "esId"},
+    {"op": "invoke", "target": "fsEs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "W"}], "bind": "esW"},
+    {"op": "invoke", "target": "rsEsIdx", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "árbol"}]},
+    {"op": "invoke", "target": "rsEsIdx", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "esId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "esW", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "esW"}, {"op": "release", "target": "esId"}, {"op": "release", "target": "fsEs"},
+    {"op": "invoke", "target": "rsEsIdx", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsEsIdx"},
+    {"op": "invoke", "target": "dbEsR", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbEsR"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-da.accdb"}, {"type": "bstr", "text": ";LANGID=0x0406;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dbDa"},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Words (Id LONG PRIMARY KEY, W TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX ix_w ON Words (W)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (2, 'z')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (3, 'æ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (4, 'Æble')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (5, 'ø')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (6, 'å')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (7, 'aa')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbDa", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbDa"},
+
+    {"op": "observeFiles", "label": "after-da", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pDa", "file": "work:q85-loc-da.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pDa", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pDa"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-da.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbDaR"},
+    {"op": "invoke", "target": "dbDaR", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dbDaR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, W FROM Words ORDER BY W"}, {"type": "i4", "value": 4}], "bind": "rsDaSql"},
+    {"op": "loopUntil", "target": "rsDaSql", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsDaSql", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsDaSql", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsDaSql", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsDaSql"},
+
+    {"op": "invoke", "target": "dbDaR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Words"}, {"type": "i4", "value": 1}], "bind": "rsDaIdx"},
+    {"op": "invoke", "target": "rsDaIdx", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ix_w"}]},
+    {"op": "loopUntil", "target": "rsDaIdx", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsDaIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsDaIdx", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsDaIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsDa"},
+    {"op": "invoke", "target": "fsDa", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "daId"},
+    {"op": "invoke", "target": "fsDa", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "W"}], "bind": "daW"},
+    {"op": "invoke", "target": "rsDaIdx", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "Æble"}]},
+    {"op": "invoke", "target": "rsDaIdx", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "daId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "daW", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "daW"}, {"op": "release", "target": "daId"}, {"op": "release", "target": "fsDa"},
+    {"op": "invoke", "target": "rsDaIdx", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsDaIdx"},
+    {"op": "invoke", "target": "dbDaR", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbDaR"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-cs.accdb"}, {"type": "bstr", "text": ";LANGID=0x0405;CP=1250;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "dbCs"},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Words (Id LONG PRIMARY KEY, W TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX ix_w ON Words (W)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (1, 'cesky')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (2, 'český')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (3, 'chata')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (4, 'hroch')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (5, 'řeka')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Words (Id, W) VALUES (6, 'žluť')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "dbCs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbCs"},
+
+    {"op": "observeFiles", "label": "after-cs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "pCs", "file": "work:q85-loc-cs.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "pCs", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "pCs"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q85-loc-cs.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbCsR"},
+    {"op": "invoke", "target": "dbCsR", "member": "CollatingOrder", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "dbCsR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, W FROM Words ORDER BY W"}, {"type": "i4", "value": 4}], "bind": "rsCsSql"},
+    {"op": "loopUntil", "target": "rsCsSql", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsCsSql", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsCsSql", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsCsSql", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsCsSql"},
+
+    {"op": "invoke", "target": "dbCsR", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Words"}, {"type": "i4", "value": 1}], "bind": "rsCsIdx"},
+    {"op": "invoke", "target": "rsCsIdx", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "ix_w"}]},
+    {"op": "loopUntil", "target": "rsCsIdx", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsCsIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsCsIdx", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsCsIdx", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fsCs"},
+    {"op": "invoke", "target": "fsCs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "csId"},
+    {"op": "invoke", "target": "fsCs", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "W"}], "bind": "csW"},
+    {"op": "invoke", "target": "rsCsIdx", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "český"}]},
+    {"op": "invoke", "target": "rsCsIdx", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "csId", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "csW", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "csW"}, {"op": "release", "target": "csId"}, {"op": "release", "target": "fsCs"},
+    {"op": "invoke", "target": "rsCsIdx", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsCsIdx"},
+    {"op": "invoke", "target": "dbCsR", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbCsR"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-all", "keep": true, "pageSize": 4096}
+  ]
+}
