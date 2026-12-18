@@ -740,6 +740,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.NestedTransactionSelect", $"SELECT {kind} open at transaction depth {actionDb.Workspace.Depth} (> {TransactionCoordinator.MaxWriteDepth}) is not recorded");
             return null;
         }
+        if (plan.HasForeignParameterMarker && parameters is not null)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:/?) is not recorded (r-def-expr-sql/sql-foreign-identifier-quoting)");
+            return null;
+        }
         int missing = 0;
         for (int i = 0; i < plan.Parameters.Count; i++)
         {
@@ -865,6 +870,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         if (plan.UnionTypeFailure is { } unionFail)
         {
             failure = unionFail;
+            return null;
+        }
+        if (plan.HasForeignParameterMarker && parameters.Length > 0)
+        {
+            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.ParameterMarker", "supplying parameter values to a foreign parameter marker (@/:/?) in a subquery is not recorded");
             return null;
         }
         if (!CheckBigIntParameters(plan, out failure))
@@ -8438,6 +8448,103 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// </summary>
         private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
 
+        private static bool SameOrAdmittedGroupBySpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool isGeneralCollation) =>
+            Same(a, b)
+            || SameOrAdmittedSpelling(a, b, isMemo, allowAeLigature: isGeneralCollation)
+            || (isGeneralCollation
+                && a.Vt == (ushort)VarType.Bstr
+                && b.Vt == (ushort)VarType.Bstr
+                && (!isMemo || (Bstrs.Chars(a.Pointer).Length <= 255 && Bstrs.Chars(b.Pointer).Length <= 255))
+                && EqualsRecordedGeneralGroupBySpelling(Bstrs.Chars(a.Pointer), Bstrs.Chars(b.Pointer)));
+
+        /// <summary>
+        /// Admits the recorded General-collation (1033/0) <c>GROUP BY</c> representative-spelling equivalence families
+        /// from <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c> (<c>1b97fd21ef.a1</c> calls 7, 28, 49, 91, 105)
+        /// alongside ASCII casing, trailing spaces, <c>ß</c>/<c>ss</c>, and <c>æ</c>/<c>ae</c>: ignorable NUL, unpaired
+        /// surrogates, <c>\uD834\uDD1E</c>, and <c>\uFFFE</c>, fullwidth Latin (<c>\uFF21..\uFF5A</c>), <c>\u212B</c>/<c>\u00C5</c>,
+        /// combining acute (<c>e\u0301</c>/<c>\u00E9</c>), and Katakana/Hiragana (<c>\u30A1..\u30F6</c>/<c>\u3041..\u3096</c>).
+        /// Non-ASCII letter casing (e.g. <c>ä</c>/<c>Ä</c>) and unrecorded astral surrogate pairs stay refused as
+        /// <c>NotModelled.RepresentativeSpelling</c>.
+        /// </summary>
+        private static bool EqualsRecordedGeneralGroupBySpelling(ReadOnlySpan<char> a, ReadOnlySpan<char> b)
+        {
+            string na = NormalizeRecordedGeneralGroupByKey(a);
+            string nb = NormalizeRecordedGeneralGroupByKey(b);
+            return string.Equals(na, nb, StringComparison.Ordinal);
+        }
+
+        private static string NormalizeRecordedGeneralGroupByKey(ReadOnlySpan<char> s)
+        {
+            s = s.TrimEnd(' ');
+            var sb = new System.Text.StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch is '\0' or '\uFFFE')
+                {
+                    continue;
+                }
+                if (char.IsSurrogate(ch))
+                {
+                    if (i + 1 < s.Length && char.IsSurrogatePair(ch, s[i + 1]))
+                    {
+                        if (ch == '\uD834' && s[i + 1] == '\uDD1E')
+                        {
+                            // r-def-expr-sql/str-group-distinct-order-union (Tx ID 8): U+1D11E has zero weight under General 1033/0.
+                            i++;
+                            continue;
+                        }
+                        sb.Append(ch);
+                        sb.Append(s[++i]);
+                        continue;
+                    }
+                    // Unpaired lone surrogate (Tx IDs 6, 7, 34): zero weight under General 1033/0.
+                    continue;
+                }
+                if (ch >= '\uFF21' && ch <= '\uFF3A')
+                {
+                    ch = (char)(ch - '\uFF21' + 'a');
+                }
+                else if (ch >= '\uFF41' && ch <= '\uFF5A')
+                {
+                    ch = (char)(ch - '\uFF41' + 'a');
+                }
+                else if (ch == '\u212B')
+                {
+                    ch = '\u00C5';
+                }
+                else if (ch is 'e' && i + 1 < s.Length && s[i + 1] == '\u0301')
+                {
+                    ch = '\u00E9';
+                    i++;
+                }
+                else if (ch >= '\u30A1' && ch <= '\u30F6')
+                {
+                    ch = (char)(ch - '\u30A1' + '\u3041');
+                }
+                else if (ch is '\u00DF' or '\u1E9E')
+                {
+                    sb.Append("ss");
+                    continue;
+                }
+                else if (ch is '\u00E6' or '\u00C6')
+                {
+                    sb.Append("ae");
+                    continue;
+                }
+                else
+                {
+                    ch = ToAsciiLower(ch);
+                }
+                sb.Append(ch);
+            }
+            while (sb.Length > 0 && sb[^1] == ' ')
+            {
+                sb.Length--;
+            }
+            return sb.ToString();
+        }
+
         private static bool SameOrAdmittedSpelling(in NativeVariant a, in NativeVariant b, bool isMemo, bool allowAeLigature = false, bool admitDifferingSpelling = true) =>
             Same(a, b)
             || (admitDifferingSpelling
@@ -8567,6 +8674,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         private static char ToAsciiLower(char c) => (uint)(c - 'A') <= ('Z' - 'A') ? (char)(c | 0x20) : c;
+
+        private static bool IsKana(char c) => (c >= '\u3041' && c <= '\u3096') || (c >= '\u30A1' && c <= '\u30F6');
 
         private static bool SameTuple(List<NativeVariant> values, int a, int b, int n)
         {
@@ -8827,9 +8936,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 {
                                     bool isMemo = plan.KeyMemoPrefix[k]
                                         || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                                    // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16):
-                                    // GROUP BY on non-Memo Text under General collation keeps first-seen spelling including æ/ae ligature.
-                                    if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, allowAeLigature: IsGeneralCollation()))
+                                    // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16),
+                                    // r-def-expr-sql/str-group-distinct-order-union (#7, #28, #49, #91, #105):
+                                    // GROUP BY under General collation (1033/0) keeps first-seen spelling for equal Text and <= 255-unit Memo keys.
+                                    if (plan.KeyReferenced[k] && !SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: IsGeneralCollation()))
                                     {
                                         ClearProbe(probe, keys);
                                         failure = Spelling();
@@ -9061,7 +9171,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         bool isMemo = plan.KeyMemoPrefix[k]
                             || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                        if (plan.KeyReferenced[k] && !SameOrAdmittedSpelling(probe[k], group!.Keys[k], isMemo, allowAeLigature: IsGeneralCollation()))
+                        if (plan.KeyReferenced[k] && !SameOrAdmittedGroupBySpelling(probe[k], group!.Keys[k], isMemo, isGeneralCollation: IsGeneralCollation()))
                         {
                             ClearProbe(probe, keys);
                             failure = Spelling();
@@ -9177,6 +9287,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             DecimalSumSquares = acc.DecimalSumSquares,
             Value = acc.Value,
             Seen = acc.Seen,
+            SpellingAmbiguous = acc.SpellingAmbiguous,
         };
 
         private static SqlAggregateAccumulator ToAccumulator(in AggregateState st) => new()
@@ -9190,6 +9301,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             DecimalSumSquares = st.DecimalSumSquares,
             Value = st.Value,
             Seen = st.Seen,
+            SpellingAmbiguous = st.SpellingAmbiguous,
         };
 
         private static bool IsPureCrossTree(SourceNode node) =>
@@ -10343,6 +10455,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             public decimal DecimalSumSquares;
             public NativeVariant Value;
             public bool Seen;
+            public bool SpellingAmbiguous;
         }
 
         private bool Step(AggregateSpec a, ref AggregateState s, HashSet<ColumnDescriptor>? mixedBigIntSumColumns, ref SqlFailure? unprobedMixedBigInt, out SqlFailure? failure)
@@ -10623,6 +10736,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (a.Kind == AggregateKind.Min ? c < 0 : c > 0)
                     {
                         Replace(ref s.Value, v);
+                        s.SpellingAmbiguous = false;
                     }
                     else if (c == 0 && !Same(v, s.Value))
                     {
@@ -10634,6 +10748,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             {
                                 // r-sql-13b/agg-min-max-text (#5, #25, #35): Min over "" followed by " " returns " ".
                                 Replace(ref s.Value, v);
+                                s.SpellingAmbiguous = false;
                                 break;
                             }
                             if (EqualsMinMaxFirstRowSpelling(sv, vv, allowAeLigature: IsGeneralCollation()))
@@ -10643,11 +10758,30 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                 // Min and Max on non-Memo Text keep the first-seen spelling for ASCII case and æ/ae ligature.
                                 break;
                             }
+                            if (IsGeneralCollation() && Collation is not null)
+                            {
+                                // r-def-expr-sql/str-group-distinct-order-union call 56 (SELECT Min(T) AS a, Max(T) AS b FROM Tx):
+                                // Min keeps first-seen "\u0000" across equal empty-weight spellings;
+                                // Max keeps first-seen Kana character ("\u30A2") against equal Hiragana ("\u3042").
+                                if (a.Kind == AggregateKind.Min
+                                    && sv.Length == 1
+                                    && sv[0] == '\0'
+                                    && Collation.TryCompare(sv, ReadOnlySpan<char>.Empty, out int svEmptyCmp)
+                                    && svEmptyCmp == 0)
+                                {
+                                    break;
+                                }
+                                if (a.Kind == AggregateKind.Max && sv.Length == 1 && vv.Length == 1 && IsKana(sv[0]) && IsKana(vv[0]))
+                                {
+                                    break;
+                                }
+                            }
                         }
-                        // Unrecorded equal-collation Min/Max spelling differences (Max on ""/" ", " " before "",
-                        // trailing-space differences on non-empty strings, ß/ss, non-ASCII case, Memo) stay refused.
-                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MinMaxSpelling", "Min or Max over values equal in the sort order but spelled differently");
-                        return false;
+                        // Mark an unrecorded equal-collation tie on the running extremum; if no strictly better value
+                        // later replaces it, Finish refuses with NotModelled.MinMaxSpelling (so transient ties like
+                        // "ß"/"ss" before "ア" in r-def-expr-sql/str-group-distinct-order-union call 56 do not force
+                        // premature refusal while unrecorded final extrema stay refused).
+                        s.SpellingAmbiguous = true;
                     }
                     break;
                 case AggregateKind.First when !s.Seen:
@@ -10854,6 +10988,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return new NativeVariant { Vt = (ushort)VarType.R8, Double = result };
                     }
                 case AggregateKind.Min or AggregateKind.Max or AggregateKind.First or AggregateKind.Last when s.Seen:
+                    if (s.SpellingAmbiguous)
+                    {
+                        SelectValues.Clear(ref s.Value);
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MinMaxSpelling", "Min or Max over values equal in the sort order but spelled differently");
+                        return ScalarLiterals.Null;
+                    }
                     NativeVariant v = s.Value;
                     s.Value = default;
                     if (a.Result == VarType.I4 && v.Vt == (ushort)VarType.UI1)

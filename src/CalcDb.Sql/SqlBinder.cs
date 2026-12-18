@@ -917,6 +917,9 @@ public sealed class BoundSelect : IDisposable
     /// </summary>
     public SqlFailure? ParametersFailure { get; private set; }
 
+    /// <summary>True when this plan contains a foreign parameter marker (<c>@id</c>, <c>:id</c>, or <c>?</c>; r-def-expr-sql/sql-foreign-identifier-quoting).</summary>
+    internal bool HasForeignParameterMarker { get; set; }
+
     internal List<QueryParameter> ParameterList { get; }
 
     internal List<SourceSlot> SourceList { get; } = [];
@@ -1657,6 +1660,10 @@ public sealed class BoundSelect : IDisposable
             }
             arm.Portability = arm.ComputePortability();
         }
+        if (Arms.Any(a => a.HasForeignParameterMarker))
+        {
+            return SqlFailure.Open(SqlPhase.Bind, "NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) in a UNION query is not recorded");
+        }
         int width = Arms[0].ColumnList.Count;
         if (Arms.Any(a => a.ColumnList.Count != width))
         {
@@ -2213,6 +2220,12 @@ public sealed class BoundSelect : IDisposable
 
         public bool TreatAliasesAsParameters { get; set; }
 
+        public bool AllowBangTableQualifier { get; set; }
+
+        private HashSet<int>? _foreignParameterMarkerOffsets;
+
+        public int ForeignParameterMarkerCount => _foreignParameterMarkerOffsets?.Count ?? 0;
+
         internal OuterScopeChain? OuterChain => outerChain;
 
         internal bool CanResolve(string name) =>
@@ -2282,6 +2295,22 @@ public sealed class BoundSelect : IDisposable
             if (node.Kind != SyntaxKind.Name || node.Text is not { } name)
             {
                 return null;
+            }
+            if (node.IsParameterMarker)
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 42, 49, 63, 70, 77, 84:
+                // @ID, :ID, ?, @p, :p bind as implicit unresolved parameters (never as table columns) so OpenRecordset fails 3061.
+                // Track distinct syntax offsets because WHERE binding can visit the same node more than once.
+                (_foreignParameterMarkerOffsets ??= []).Add(node.Offset);
+                int markerIndex = parameters.FindIndex(p => !p.Declared && p.Is(name));
+                if (markerIndex < 0)
+                {
+                    parameters.Add(new QueryParameter(name, 10, Declared: false));
+                    markerIndex = parameters.Count - 1;
+                }
+                QueryParameter mp = parameters[markerIndex];
+                mp.Used = true;
+                return new SlotBinding(ParameterSlot0 + markerIndex, mp.Declaring, StaticType.Value, OperandOrigin.Parameter, false);
             }
             int declaredIdx = parameters.FindIndex(p => p.Declared && p.Is(name));
             if (declaredIdx >= 0)
@@ -2411,10 +2440,19 @@ public sealed class BoundSelect : IDisposable
         private ColumnBinding? Column(string name, out bool ambiguous)
         {
             ambiguous = false;
-            int dot = name.LastIndexOf('.');
-            if (dot > 0)
+            int sep = name.LastIndexOf('.');
+            if (sep < 0 && AllowBangTableQualifier)
             {
-                string qualifier = name[..dot], field = name[(dot + 1)..];
+                int bang = name.IndexOf('!');
+                if (bang > 0 && name.IndexOf('!', bang + 1) < 0)
+                {
+                    // r-def-expr-sql/sql-foreign-identifier-quoting calls 126, 133: [Dm]![ID] and Dm!ID resolve in single-table SELECT list.
+                    sep = bang;
+                }
+            }
+            if (sep > 0)
+            {
+                string qualifier = name[..sep], field = name[(sep + 1)..];
                 foreach (SourceSlot s in sources)
                 {
                     if (string.Equals(s.ScopeName, qualifier, StringComparison.OrdinalIgnoreCase) && s.Column(field) is { } column)
@@ -2439,10 +2477,18 @@ public sealed class BoundSelect : IDisposable
         public override ColumnBinding? Resolve(string name, out ExpressionFailure? failure)
         {
             failure = null;
-            int dot = name.LastIndexOf('.');
-            if (dot > 0)
+            int sep = name.LastIndexOf('.');
+            if (sep < 0 && AllowBangTableQualifier)
             {
-                string qualifier = name[..dot], field = name[(dot + 1)..];
+                int bang = name.IndexOf('!');
+                if (bang > 0 && name.IndexOf('!', bang + 1) < 0)
+                {
+                    sep = bang;
+                }
+            }
+            if (sep > 0)
+            {
+                string qualifier = name[..sep], field = name[(sep + 1)..];
                 foreach (SourceSlot s in sources)
                 {
                     if (string.Equals(s.ScopeName, qualifier, StringComparison.OrdinalIgnoreCase) && s.Column(field) is { } column)
@@ -2925,6 +2971,23 @@ public sealed class BoundSelect : IDisposable
             if (syntax.Predicate == SelectPredicate.Distinct && Distinct() is { } distinctFailure)
             {
                 return distinctFailure;
+            }
+            if (bound.SourceList.Any(s => s.Subquery?.HasForeignParameterMarker == true)
+                || bound.Subqueries.Any(q => q.Plan.HasForeignParameterMarker))
+            {
+                return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) inside a derived table or subquery is not recorded");
+            }
+            if (_scope.ForeignParameterMarkerCount > 1)
+            {
+                return Open("NotModelled.ParameterMarker", "multiple foreign parameter markers (@/:/?) in one SELECT (not recorded)");
+            }
+            if (_scope.ForeignParameterMarkerCount == 1)
+            {
+                if (bound.ParameterList.Count > 1 || syntax.Parameters.Count > 0 || outerChain is not null || bound.IsCrosstab)
+                {
+                    return Open("NotModelled.ParameterMarker", "foreign parameter marker (@/:/?) combined with other parameters, subqueries, or crosstab is not recorded");
+                }
+                bound.HasForeignParameterMarker = true;
             }
             return null;
         }
@@ -4608,6 +4671,40 @@ public sealed class BoundSelect : IDisposable
                 && !syntax.WithOwnerAccess
                 && syntax.IntoTarget is null
                 && string.Equals(tableStarQual, bound.SourceList[0].ScopeName, StringComparison.OrdinalIgnoreCase);
+            // evidence/r-def-expr-sql/sql-nonstandard-clauses-select calls 238, 245:
+            // plain single-unaliased-table "SELECT *, ID FROM Dm" and "SELECT ID, * FROM Dm WHERE ID = 1"
+            // deduplicate the bare unqualified column so each table column appears once (Fields.Count = T.Columns.Count).
+            string? deduplicatedStarColumn = null;
+            bool skipBareColAfterStar = false;
+            if (!deduplicateTableStarPlusStar
+                && bound.SourceList.Count == 1
+                && bound.SourceList[0].Subquery is null
+                && syntax.From is [NamedSource { Alias: null }]
+                && syntax.Predicate == SelectPredicate.All
+                && syntax.Top is null
+                && syntax.Parameters.Count == 0
+                && !syntax.WithOwnerAccess
+                && syntax.IntoTarget is null
+                && syntax.Items.Count == 2)
+            {
+                if (syntax.Items[0] is { Star: true, StarSource: null }
+                    && syntax.Items[1] is { Star: false, Alias: null, Expression.Syntax.Root: { Kind: SyntaxKind.Name, Text: { } trailingCol, IsParameterMarker: false } }
+                    && !trailingCol.Contains('.') && !trailingCol.Contains('!')
+                    && _scope.Slot(trailingCol) is not null)
+                {
+                    deduplicatedStarColumn = trailingCol;
+                    skipBareColAfterStar = true;
+                }
+                else if (syntax.Items[1] is { Star: true, StarSource: null }
+                    && syntax.Items[0] is { Star: false, Alias: null, Expression.Syntax.Root: { Kind: SyntaxKind.Name, Text: { } leadingCol, IsParameterMarker: false } }
+                    && !leadingCol.Contains('.') && !leadingCol.Contains('!')
+                    && bound.SourceList[0].Table.Columns.Count > 0
+                    && string.Equals(leadingCol, bound.SourceList[0].Table.Columns[0].Name, StringComparison.OrdinalIgnoreCase)
+                    && _scope.Slot(leadingCol) is not null)
+                {
+                    deduplicatedStarColumn = leadingCol;
+                }
+            }
             foreach (SelectItem item in syntax.Items)
             {
                 if (item.Star)
@@ -4616,10 +4713,14 @@ public sealed class BoundSelect : IDisposable
                     {
                         continue;
                     }
-                    if (Star(item) is { } sf)
+                    if (Star(item, skipColumn: !skipBareColAfterStar ? deduplicatedStarColumn : null) is { } sf)
                     {
                         return sf;
                     }
+                    continue;
+                }
+                if (skipBareColAfterStar && ReferenceEquals(item, syntax.Items[1]))
+                {
                     continue;
                 }
                 SyntaxNode rawRoot = item.Expression!.Syntax.Root!;
@@ -4648,9 +4749,25 @@ public sealed class BoundSelect : IDisposable
                         ? ExpandPriorAliases(rawRoot, priorAliases)
                         : rawRoot;
                 }
-                if (Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true) is { } f)
+                _scope.AllowBangTableQualifier = bound.SourceList.Count == 1
+                    && bound.SourceList[0].Subquery is null
+                    && item.Alias is null
+                    && effectiveRoot is { Kind: SyntaxKind.Name, Text: { } bangCandidate }
+                    && bangCandidate.Contains('!');
+                SqlFailure? programFailure = Program(effectiveRoot, item.Expression!, _scope, out BoundExpression? program, allowBareBinary: true, allowBareGuid: true, allowBareComplex: true);
+                _scope.AllowBangTableQualifier = false;
+                if (programFailure is not null)
                 {
-                    return f;
+                    return programFailure;
+                }
+                if (item.Alias is null && program!.BareField is not null)
+                {
+                    string rawBangCheck = item.Expression!.Text(syntax.Source);
+                    if (rawBangCheck.Contains('!') && (rawBangCheck[0] == '[') != (rawBangCheck[^1] == ']'))
+                    {
+                        program.Dispose();
+                        return Open("NotModelled.BangColumnName", $"mixed-bracket bang column reference '{rawBangCheck}' is not recorded");
+                    }
                 }
                 ResultColumn column = Column(item, program!, effectiveRoot);
                 if (program!.BareField is { } field)
@@ -5113,12 +5230,31 @@ public sealed class BoundSelect : IDisposable
             }
             else if (program.BareField is { } field)
             {
-                // evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb (be9be34e8c.a1 calls 131, 135, 139, 143):
-                // INNER JOIN on MVF .Value returns table-qualified field names (Book.Title, Member.MName, Borrow.BRW_ID);
-                // LEFT JOIN on MVF .Value returns unqualified field names (BRW_ID, Title).
-                name = bound.HasMvfInnerJoin
-                    ? bound.SourceList[field.Source].ScopeName + "." + field.Column.Name
-                    : field.Column.Name;
+                string rawExpr = item.Expression!.Text(syntax.Source);
+                if (rawExpr.Contains('!'))
+                {
+                    // r-def-expr-sql/sql-foreign-identifier-quoting calls 126, 133:
+                    // SELECT [Dm]![ID] -> "Dm]![ID", SELECT Dm!ID -> "Dm!ID".
+                    name = rawExpr.Length >= 2 && rawExpr[0] == '[' && rawExpr[^1] == ']'
+                        ? rawExpr[1..^1]
+                        : rawExpr;
+                }
+                else if (rawExpr.Length >= 2 && rawExpr[0] == '[' && rawExpr[^1] == ']'
+                    && rawExpr.IndexOf(']', 1) == rawExpr.Length - 1 && rawExpr.Contains('.'))
+                {
+                    // r-def-expr-sql/sql-foreign-identifier-quoting call 140:
+                    // SELECT [Dm.ID] -> "Dm.ID" (single bracketed token, distinct from [Dm].[ID] -> "ID").
+                    name = rawExpr[1..^1];
+                }
+                else
+                {
+                    // evidence/r-q81-ready-gate/mvf-join-on-value-and-helper-query-flags-accdb (be9be34e8c.a1 calls 131, 135, 139, 143):
+                    // INNER JOIN on MVF .Value returns table-qualified field names (Book.Title, Member.MName, Borrow.BRW_ID);
+                    // LEFT JOIN on MVF .Value returns unqualified field names (BRW_ID, Title).
+                    name = bound.HasMvfInnerJoin
+                        ? bound.SourceList[field.Source].ScopeName + "." + field.Column.Name
+                        : field.Column.Name;
+                }
             }
             else if (program.BareSlot is int derivedSlot && derivedSlot >= DerivedSlot0 && derivedSlot < ComplexSlot0)
             {
@@ -6539,7 +6675,7 @@ public sealed class BoundSelect : IDisposable
         private static bool IsNullLiteral(SyntaxNode? node) => node is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Null };
 
         /// <summary><c>*</c> and <c>s.*</c>: every column of the sources in field order (II-11 §2), bound once.</summary>
-        private SqlFailure? Star(SelectItem item)
+        private SqlFailure? Star(SelectItem item, string? skipColumn = null)
         {
             if (bound.HasMvfInnerJoin)
             {
@@ -6588,6 +6724,10 @@ public sealed class BoundSelect : IDisposable
                 }
                 foreach (ColumnDescriptor c in s.Table.Columns)
                 {
+                    if (skipColumn is not null && string.Equals(c.Name, skipColumn, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
                     if (c.TypeCode == NativeTypes.Complex && (c.ExtendedFlags & 0x20) != 0)
                     {
                         continue;
@@ -6946,6 +7086,11 @@ public sealed class BoundSelect : IDisposable
             bound.SetGrouped();
             if (syntax.Items.Any(i => i.Star))
             {
+                if (syntax.GroupBy.Count > 0 && syntax.Items.Any(i => i.Star && i.StarSource is null))
+                {
+                    // r-def-expr-sql/sql-nonstandard-clauses-select call 224: SELECT * FROM Dm GROUP BY ... -> 3121.
+                    return SqlFailure.Ace(SqlPhase.Bind, 3121, "Cannot group on fields selected with '*'.");
+                }
                 return Open("NotModelled.GroupedStar", "* in a grouped SELECT (ACE's answer not recorded)");
             }
             var keys = new List<SyntaxNode>();

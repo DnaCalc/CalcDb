@@ -257,6 +257,9 @@ public static class SqlParser
     /// <summary>3129 (r-sql-13b/params-declaration-syntax: two PARAMETERS clauses; union-syntax-forms: UNION DISTINCT, UNION CORRESPONDING).</summary>
     public const string InvalidStatement = "Invalid SQL statement; expected 'DELETE', 'INSERT', 'PROCEDURE', 'SELECT', or 'UPDATE'.";
 
+    /// <summary>3257 (r-def-expr-sql/sql-nonstandard-clauses-select call 70: SELECT ID FROM Dm WITH (NOLOCK)).</summary>
+    public const string WithClauseSyntaxError = "Syntax error in WITH OWNERACCESS OPTION declaration.";
+
     /// <summary>
     /// The declared type names (qualified.md R-SQL-3 SQL-META parameters, r-sql-13b/params-declared-type-names): their
     /// DAO types, or 0 for the names ACE refuses with 3139.
@@ -702,9 +705,12 @@ public static class SqlParser
         /// <summary>A bracketed name followed by another ']' was read.</summary>
         public bool BadName { get; private set; }
 
+        private static bool IsSqlWhiteSpace(char c) =>
+            c is ' ' or '\t' or '\r' or '\n' or '\v' or '\f';
+
         private void Skip()
         {
-            while (_p < s.Length && char.IsWhiteSpace(s[_p]))
+            while (_p < s.Length && IsSqlWhiteSpace(s[_p]))
             {
                 _p++;
             }
@@ -715,6 +721,8 @@ public static class SqlParser
             Skip();
             return _p >= s.Length;
         }
+
+        private static bool IsNonAsciiWhiteSpace(char c) => c > 0x7F && char.IsWhiteSpace(c);
 
         private static bool IsWordStart(char c) =>
             char.IsLetter(c) || c == '_' || (c > 0x7F && System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.CurrencySymbol);
@@ -738,7 +746,17 @@ public static class SqlParser
             return s[_p..q];
         }
 
-        private bool IsWord(string word) => string.Equals(PeekWord(), word, StringComparison.OrdinalIgnoreCase);
+        private bool IsWord(string word)
+        {
+            string? found = PeekWord();
+            if (found is null || !string.Equals(found, word, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            // r-def-expr-sql/sql-text-framing-forms calls 112, 119, 126, 133:
+            // non-ASCII whitespace (\u00A0, \u3000, \u2003) is not a token separator in ACE SQL.
+            return _p + found.Length >= s.Length || !IsNonAsciiWhiteSpace(s[_p + found.Length]);
+        }
 
         private bool TakeWord(string word)
         {
@@ -799,11 +817,11 @@ public static class SqlParser
             return word;
         }
 
-        private SqlFailure? Expression(SelectSyntax statement, out Fragment? fragment)
+        private SqlFailure? Expression(SelectSyntax statement, out Fragment? fragment, bool allowForeignParameterMarkers = false)
         {
             Skip();
             int start = _p;
-            ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, start, ParseSubquery, out int end);
+            ExpressionSyntax syntax = ExpressionSyntax.ParseFragment(s, start, ParseSubquery, out int end, allowForeignParameterMarkers: allowForeignParameterMarkers);
             if (syntax.Failure is { } f)
             {
                 syntax.Dispose();
@@ -836,7 +854,7 @@ public static class SqlParser
             return Complexity(fragment);
         }
 
-        private int ScanClauseExpressionEnd(int start, bool skipFirstKeyword = false)
+        private int ScanClauseExpressionEnd(int start, bool skipFirstKeyword = false, bool stopAtFrom = true)
         {
             int p = start;
             int depth = 0;
@@ -903,7 +921,7 @@ public static class SqlParser
                         }
                         ReadOnlySpan<char> word = s.AsSpan(p, wEnd - p);
                         if ((!skipFirstKeyword || p > start)
-                            && (word.Equals("FROM", StringComparison.OrdinalIgnoreCase)
+                            && ((stopAtFrom && word.Equals("FROM", StringComparison.OrdinalIgnoreCase))
                                 || word.Equals("WHERE", StringComparison.OrdinalIgnoreCase)
                                 || word.Equals("GROUP", StringComparison.OrdinalIgnoreCase)
                                 || word.Equals("HAVING", StringComparison.OrdinalIgnoreCase)
@@ -1112,18 +1130,18 @@ public static class SqlParser
         }
 
         /// <summary>An expression followed by something its clause cannot continue with: ACE reads to the clause end and reports it.</summary>
-        private SqlFailure MissingOperator(int start, bool trimLastChar = false)
+        private SqlFailure MissingOperator(int start, bool trimLastChar = false, bool stopAtFrom = true)
         {
             Skip();
-            int stop = _p < s.Length ? ScanClauseExpressionEnd(_p, skipFirstKeyword: true) : _p;
-            while (stop > start && char.IsWhiteSpace(s[stop - 1]))
+            int stop = _p < s.Length ? ScanClauseExpressionEnd(_p, skipFirstKeyword: true, stopAtFrom: stopAtFrom) : _p;
+            while (stop > start && IsSqlWhiteSpace(s[stop - 1]))
             {
                 stop--;
             }
             if (stop <= _p && _p < s.Length)
             {
                 stop = _p;
-                while (stop < s.Length && !char.IsWhiteSpace(s[stop]))
+                while (stop < s.Length && !IsSqlWhiteSpace(s[stop]))
                 {
                     stop++;
                 }
@@ -1208,7 +1226,7 @@ public static class SqlParser
             {
                 if (!TakeWord("OWNERACCESS") || !TakeWord("OPTION"))
                 {
-                    return Open("NotModelled.SqlSyntax", $"WITH clause at {_p} (ACE's answer not recorded)");
+                    return SqlFailure.Ace(SqlPhase.Parse, 3257, WithClauseSyntaxError);
                 }
                 statement.WithOwnerAccess = true;
             }
@@ -1811,25 +1829,33 @@ public static class SqlParser
             return s[start.._p];
         }
 
-        /// <summary>One SELECT arm, bare or in parentheses (r-sql-13b/union-syntax-forms: <c>(SELECT a FROM JA) UNION (SELECT b FROM JB)</c>).</summary>
+        /// <summary>One SELECT arm, bare or in parentheses (r-sql-13b/union-syntax-forms: <c>(SELECT a FROM JA) UNION (SELECT b FROM JB)</c>; r-def-expr-sql/sql-text-framing-forms call 287: <c>((SELECT 1 AS v FROM One))</c>).</summary>
         private SqlFailure? Arm(SelectSyntax statement, bool allowInto = false, bool allowWith = false)
         {
             Skip();
             int save = _p;
             statement.ArmStart = save;
-            if (TakeSymbol('(') && IsWord("SELECT"))
+            int parens = 0;
+            while (TakeSymbol('('))
+            {
+                parens++;
+            }
+            if (parens > 0 && IsWord("SELECT"))
             {
                 statement.ParenthesizedArm = true;
-                _armDepth++;
+                _armDepth += parens;
                 SqlFailure? inner = ArmBody(statement, allowNoFrom: false, allowWith, out _, allowInto, allowPivot: false, allowTableArm: false);
-                _armDepth--;
+                _armDepth -= parens;
                 if (inner is not null)
                 {
                     return inner;
                 }
-                if (!TakeSymbol(')'))
+                for (int i = 0; i < parens; i++)
                 {
-                    return Open("NotModelled.SqlSyntax", $"an unclosed parenthesized SELECT at {_p} (ACE's answer not recorded)");
+                    if (!TakeSymbol(')'))
+                    {
+                        return Open("NotModelled.SqlSyntax", $"an unclosed parenthesized SELECT at {_p} (ACE's answer not recorded)");
+                    }
                 }
                 statement.ArmEnd = _p;
                 return null;
@@ -1883,6 +1909,13 @@ public static class SqlParser
             if (!TakeWord("SELECT"))
             {
                 string? word = PeekWord();
+                if (word is not null && word.Equals("SELECT", StringComparison.OrdinalIgnoreCase)
+                    && _p + 6 < s.Length && IsNonAsciiWhiteSpace(s[_p + 6]))
+                {
+                    // r-def-expr-sql/sql-text-framing-forms calls 112, 126, 133 (SELECT\u00A01, SELECT\u30001, SELECT\u2003 1):
+                    // non-ASCII whitespace is not a token separator in ACE SQL -> 3129 InvalidStatement.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3129, InvalidStatement);
+                }
                 return Open("NotModelled.Statement", $"a statement starting {word ?? "with punctuation"}: only SELECT is parsed in W-06/parser-binder-scan");
             }
             if (TakeWord("DISTINCTROW"))
@@ -1906,7 +1939,7 @@ public static class SqlParser
             }
             do
             {
-                if (Item(statement, allowWith, allowInto) is { } itemFailure)
+                if (Item(statement, allowWith, allowInto, allowForeignParameterMarkers: !allowPivot) is { } itemFailure)
                 {
                     return itemFailure;
                 }
@@ -1956,6 +1989,12 @@ public static class SqlParser
                 }
                 if (AtEnd() || (_armDepth == 0 && IsSymbol(';')) || (_armDepth > 0 && IsSymbol(')')))
                 {
+                    if (statement.Predicate == SelectPredicate.All && statement.Top is null && statement.IntoTarget is null
+                        && statement.Items is [{ Star: true, StarSource: null }])
+                    {
+                        // r-def-expr-sql/sql-text-framing-forms call 224: "SELECT *" -> 3066.
+                        return SqlFailure.Ace(SqlPhase.Parse, 3066, "Query must have at least one destination field.");
+                    }
                     return Open("NotModelled.NoFrom", "a SELECT without FROM");
                 }
                 return MissingOperator(statement.Items[^1].Offset);
@@ -1985,7 +2024,12 @@ public static class SqlParser
             if (TakeWord("WHERE"))
             {
                 string[] whereFollowers = allowPivot ? ["GROUP", "HAVING", "ORDER", "PIVOT"] : allowWith ? ["GROUP", "HAVING", "ORDER", "WITH"] : ["GROUP", "HAVING", "ORDER"];
-                if (Clause(statement, out Fragment? where, whereFollowers) is { } f)
+                if (AtEnd() || IsSymbol(';') || (_armDepth > 0 && IsSymbol(')')) || whereFollowers.Any(IsWord))
+                {
+                    // r-def-expr-sql/sql-text-framing-forms call 147: "SELECT 1 AS v FROM ONE WHERE" -> 3145.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3145, "Syntax error in WHERE clause.");
+                }
+                if (Clause(statement, out Fragment? where, allowForeignParameterMarkers: !allowPivot, whereFollowers) is { } f)
                 {
                     return f;
                 }
@@ -2002,6 +2046,11 @@ public static class SqlParser
                     : allowWith
                         ? ["HAVING", "ORDER", "WITH", "PIVOT"]
                         : ["HAVING", "ORDER", "PIVOT"];
+                if (AtEnd() || IsSymbol(';') || (_armDepth > 0 && IsSymbol(')')) || groupFollowers.Any(IsWord))
+                {
+                    // r-def-expr-sql/sql-text-framing-forms call 364: "SELECT 1 AS v FROM One GROUP BY" -> 3132.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3132, "Syntax error in GROUP BY clause.");
+                }
                 do
                 {
                     if (Clause(statement, out Fragment? key, groupFollowers) is { } f)
@@ -2030,6 +2079,11 @@ public static class SqlParser
                     return Open("NotModelled.SqlSyntax", "ORDER without BY (ACE's answer not recorded)");
                 }
                 string[] orderFollowers = allowPivot ? ["ASC", "DESC", "PIVOT"] : allowWith ? ["ASC", "DESC", "WITH"] : ["ASC", "DESC"];
+                if (AtEnd() || IsSymbol(';') || (_armDepth > 0 && IsSymbol(')')) || orderFollowers.Any(IsWord))
+                {
+                    // r-def-expr-sql/sql-text-framing-forms call 357: "SELECT 1 AS v FROM One ORDER BY" -> 3138.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3138, "Syntax error in ORDER BY clause.");
+                }
                 do
                 {
                     if (Clause(statement, out Fragment? key, orderFollowers) is { } f)
@@ -2142,17 +2196,108 @@ public static class SqlParser
             {
                 return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
             }
+            if (IsWord("WITH"))
+            {
+                // r-def-expr-sql/sql-select-modifier-order call 140: SELECT TOP 1 WITH TIES G FROM Dm ORDER BY G -> 3141.
+                return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
+            }
             statement.Top = new TopClause(value, percent, text);
             return null;
         }
 
-        private SqlFailure? Item(SelectSyntax statement, bool allowWith = false, bool allowInto = false)
+        private string? ReadAliasName(WordRole disallowed, bool allowQuoted, out SqlFailure? aliasFailure)
+        {
+            aliasFailure = null;
+            Skip();
+            if (_p < s.Length && s[_p] is '[' or '`')
+            {
+                char closing = s[_p] == '[' ? ']' : '`';
+                int close = s.IndexOf(closing, _p + 1);
+                if (close < 0)
+                {
+                    return null;
+                }
+                string inner = s[(_p + 1)..close];
+                _p = close + 1;
+                if (closing == ']' && _p < s.Length && s[_p] == ']')
+                {
+                    BadName = true;
+                }
+                if (closing == ']' && allowQuoted)
+                {
+                    if (inner.Length == 0)
+                    {
+                        // r-def-expr-sql/sql-foreign-identifier-quoting call 266: SELECT ID AS [] FROM Dm -> 3068.
+                        aliasFailure = SqlFailure.Ace(SqlPhase.Parse, 3068, "Not a valid alias name.");
+                        return null;
+                    }
+                    if (inner.Trim(' ').Length == 0)
+                    {
+                        // r-def-expr-sql/sql-foreign-identifier-quoting call 273: SELECT ID AS [ ] FROM Dm -> 3126.
+                        aliasFailure = SqlFailure.Ace(SqlPhase.Parse, 3126, $"Invalid bracketing of name '{inner}'.");
+                        return null;
+                    }
+                }
+                return inner;
+            }
+            if (allowQuoted && _p < s.Length && s[_p] is '\'' or '"')
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 224, 231: SELECT ID AS 'x' / AS "x" keep quotes in Field.Name.
+                char q = s[_p];
+                int close = s.IndexOf(q, _p + 1);
+                if (close < 0)
+                {
+                    return null;
+                }
+                if (close == _p + 1 || (close + 1 < s.Length && s[close + 1] == q))
+                {
+                    // Empty ('' / "") or escaped ('a''b') quoted aliases have no retained ACE record.
+                    aliasFailure = Open("NotModelled.AliasName", $"quoted alias at {_p}: empty or escaped quoted alias is not recorded");
+                    return null;
+                }
+                string quoted = s[_p..(close + 1)];
+                _p = close + 1;
+                return quoted;
+            }
+            if (_p < s.Length && char.IsAsciiDigit(s[_p]))
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 168, 175: FROM Dm AS 1x / SELECT ID AS 1x -> "1x".
+                // Pure numeric aliases (e.g. AS 5 in r-q25-nz-3141/alias-precedence-forms) stay refused.
+                int start = _p;
+                int q = _p;
+                bool hasLetterOrUnderscore = false;
+                while (q < s.Length && IsWordPart(s[q]))
+                {
+                    if (IsWordStart(s[q]))
+                    {
+                        hasLetterOrUnderscore = true;
+                    }
+                    q++;
+                }
+                if (!hasLetterOrUnderscore)
+                {
+                    return null;
+                }
+                _p = q;
+                return s[start..q];
+            }
+            string? word = PeekWord();
+            if (word is null || HasRole(word, disallowed))
+            {
+                return null;
+            }
+            _p += word.Length;
+            return word;
+        }
+
+        private SqlFailure? Item(SelectSyntax statement, bool allowWith = false, bool allowInto = false, bool allowForeignParameterMarkers = false)
         {
             Skip();
             int offset = _p;
-            if (IsWord("FROM"))
+            if (IsWord("FROM") || AtEnd() || IsSymbol(';') || (statement.Items.Count == 0 && IsSymbol(',')) || (_armDepth > 0 && IsSymbol(')')))
             {
-                // r-str-ado-act/ado-errors #24: "SELECT FROM WHERE" fails ACE 3141 (SelectSyntaxError).
+                // r-str-ado-act/ado-errors #24 ("SELECT FROM WHERE"),
+                // r-def-expr-sql/sql-text-framing-forms #217 ("SELECT"), #315 ("SELECT 1 AS v,  FROM One"), #322 ("SELECT , 1 AS v FROM One"):
                 return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
             }
             if (TakeSymbol('*'))
@@ -2172,7 +2317,7 @@ public static class SqlParser
                 return null;
             }
             _p = save;
-            if (Expression(statement, out Fragment? expression) is { } f)
+            if (Expression(statement, out Fragment? expression, allowForeignParameterMarkers: allowForeignParameterMarkers) is { } f)
             {
                 return HasInvalidTopLevelAlias(offset, allowWith)
                     ? SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError)
@@ -2181,7 +2326,11 @@ public static class SqlParser
             string? alias = null;
             if (TakeWord("AS"))
             {
-                alias = Name(WordRole.ReservedAlias);
+                alias = ReadAliasName(WordRole.ReservedAlias, allowQuoted: true, out SqlFailure? aliasFailure);
+                if (aliasFailure is not null)
+                {
+                    return aliasFailure;
+                }
                 if (alias is null || BadName)
                 {
                     return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
@@ -2195,6 +2344,27 @@ public static class SqlParser
             statement.Items.Add(new SelectItem(expression, false, null, alias, offset));
             if (!IsSymbol(',') && !IsWord("FROM") && !(allowInto && IsWord("INTO")) && !AtEnd() && !(_armDepth == 0 && IsSymbol(';')) && !(_armDepth > 0 && IsSymbol(')')) && !(allowWith && (IsSymbol(';') || IsWord("WITH"))))
             {
+                if (alias is not null)
+                {
+                    // r-def-expr-sql/sql-text-framing-forms calls 119 ("SELECT 1 AS v FROM\u00A0One") and 168 ("SELECT 1 AS v /* c */ FROM One"):
+                    // unexpected tokens after an aliased SELECT item fail 3141.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3141, SelectSyntaxError);
+                }
+                if (expression!.Syntax.Root is { Kind: SyntaxKind.Name } && IsSymbol('.'))
+                {
+                    // r-def-expr-sql/sql-foreign-identifier-quoting calls 147, 154, 161 ("Dm . ID", "Dm. ID", "[Dm] . [ID]"):
+                    // whitespace around '.' in a qualified name fails 3075 "Invalid use of '.', '!', or '()'." with the final char trimmed.
+                    int dotStop = ScanClauseExpressionEnd(_p, skipFirstKeyword: true);
+                    while (dotStop > offset && IsSqlWhiteSpace(s[dotStop - 1]))
+                    {
+                        dotStop--;
+                    }
+                    if (dotStop > offset + 1)
+                    {
+                        dotStop--;
+                    }
+                    return new SqlFailure(SqlPhase.Parse, 3075, $"Invalid use of '.', '!', or '()'.{SqlFailure.QueryExpression}{s[offset..dotStop]}'.") { ExcerptExact = true };
+                }
                 return MissingOperator(offset);
             }
             return null;
@@ -2342,11 +2512,14 @@ public static class SqlParser
         }
 
         /// <summary>A clause expression that one of <paramref name="followers"/>, a comma, <c>;</c> or the end must follow.</summary>
-        private SqlFailure? Clause(SelectSyntax statement, out Fragment? fragment, params string[] followers)
+        private SqlFailure? Clause(SelectSyntax statement, out Fragment? fragment, params string[] followers) =>
+            Clause(statement, out fragment, allowForeignParameterMarkers: false, followers);
+
+        private SqlFailure? Clause(SelectSyntax statement, out Fragment? fragment, bool allowForeignParameterMarkers, params string[] followers)
         {
             Skip();
             int start = _p;
-            if (Expression(statement, out fragment) is { } f)
+            if (Expression(statement, out fragment, allowForeignParameterMarkers: allowForeignParameterMarkers) is { } f)
             {
                 return f;
             }
@@ -2354,7 +2527,17 @@ public static class SqlParser
             {
                 return null;
             }
-            return MissingOperator(start);
+            if (IsSymbol(')'))
+            {
+                // r-def-expr-sql/sql-text-framing-forms call 350: WHERE ID = 1) -> 3075 "Extra ) in query expression 'ID = 1)'."
+                int stop = ScanClauseExpressionEnd(_p + 1, skipFirstKeyword: true, stopAtFrom: false);
+                while (stop > start && IsSqlWhiteSpace(s[stop - 1]))
+                {
+                    stop--;
+                }
+                return new SqlFailure(SqlPhase.Parse, 3075, $"Extra ){SqlFailure.QueryExpression}{s[start..stop]}'.") { ExcerptExact = true };
+            }
+            return MissingOperator(start, stopAtFrom: false);
         }
 
         /// <summary>A FROM source: a primary, then joins; a chain of two joins needs parentheses around the first.</summary>
@@ -2476,6 +2659,11 @@ public static class SqlParser
                 }
                 return null;
             }
+            if (_p < s.Length && s[_p] is '"' or '\'')
+            {
+                // r-def-expr-sql/sql-foreign-identifier-quoting calls 21, 28: FROM "Dm" / FROM 'Dm' -> 3450.
+                return SqlFailure.Ace(SqlPhase.Parse, 3450, IncompleteQueryClause);
+            }
             bool bracketed = _p < s.Length && s[_p] == '[';
             string? name = Name();
             if (name is null)
@@ -2500,14 +2688,16 @@ public static class SqlParser
             {
                 ReadOnlySpan<char> trimmed = name.AsSpan().TrimStart();
                 if (trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
-                    && (trimmed.Length == 6 || char.IsWhiteSpace(trimmed[6]) || trimmed[6] is '(' or '*'))
+                    && (trimmed.Length == 6 || IsSqlWhiteSpace(trimmed[6]) || trimmed[6] is '(' or '*'))
                 {
-                    // r-sql-13b/sub-derived-table-forms #35: Jet bracket-dot derived table [SELECT ...]. [AS] alias.
+                    // r-sql-13b/sub-derived-table-forms #35, r-def-expr-sql/sql-nonstandard-clauses-select #154/#161:
+                    // Jet bracket-dot derived table [SELECT ...[;]]. [AS] alias (optional inner ';', alias required; missing alias -> 3450).
                     var subParser = new Parser(name) { _armDepth = _armDepth + 1 };
                     var inner = new SelectSyntax(name);
                     SqlFailure? subFailure = subParser.QueryBody(inner);
                     if (subFailure is null)
                     {
+                        subParser.TakeSymbol(';');
                         subParser.Skip();
                         if (subParser._p < name.Length)
                         {
@@ -2524,10 +2714,24 @@ public static class SqlParser
                         inner.Dispose();
                         return subAliasFailure;
                     }
+                    if (subAlias is null)
+                    {
+                        inner.Dispose();
+                        return SqlFailure.Ace(SqlPhase.Parse, 3450, IncompleteQueryClause);
+                    }
                     source = new SubquerySource(inner, subAlias, offset, IsBracketDot: true);
                     return null;
                 }
                 return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);
+            }
+            if (!bracketed && TakeSymbol('.'))
+            {
+                if (AtEnd() || IsSymbol(';') || (_armDepth > 0 && IsSymbol(')')))
+                {
+                    // r-def-expr-sql/sql-text-framing-forms call 266: SELECT * FROM One. -> 3450.
+                    return SqlFailure.Ace(SqlPhase.Parse, 3450, IncompleteQueryClause);
+                }
+                return Open("NotModelled.SqlSyntax", $"dot-qualified source '{name}.' in FROM (ACE's answer not recorded)");
             }
             if (IsWord("IN"))
             {
@@ -2551,7 +2755,7 @@ public static class SqlParser
                     // r-q25-nz-3141/alias-from-words #107: FROM Mx AS UNION fails 3450 (the 65 other reserved words fail 3131).
                     return SqlFailure.Ace(SqlPhase.Parse, 3450, IncompleteQueryClause);
                 }
-                alias = Name(WordRole.ReservedAlias);
+                alias = ReadAliasName(WordRole.ReservedAlias, allowQuoted: false, out _);
                 if (alias is null)
                 {
                     return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);

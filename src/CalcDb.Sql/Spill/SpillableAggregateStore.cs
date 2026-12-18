@@ -21,6 +21,7 @@ public struct SqlAggregateAccumulator : IDisposable
     public decimal DecimalSumSquares { get; set; }
     public NativeVariant Value { get; set; }
     public bool Seen { get; set; }
+    public bool SpellingAmbiguous { get; set; }
 
     public SqlAggregateAccumulator Clone() => new()
     {
@@ -33,6 +34,7 @@ public struct SqlAggregateAccumulator : IDisposable
         DecimalSumSquares = DecimalSumSquares,
         Value = SelectValues.Copy(Value),
         Seen = Seen,
+        SpellingAmbiguous = SpellingAmbiguous,
     };
 
     public void Dispose()
@@ -162,7 +164,7 @@ public static class AggregateStateCodec
                 BinaryPrimitives.WriteInt64LittleEndian(slot[32..], acc.MoneySquares);
                 WriteDecimal(slot[40..], acc.DecimalSum);
                 WriteDecimal(slot[54..], acc.DecimalSumSquares);
-                slot[68] = acc.Seen ? (byte)1 : (byte)0;
+                slot[68] = (byte)((acc.Seen ? 1 : 0) | (acc.SpellingAmbiguous ? 2 : 0));
             }
         }
 
@@ -331,7 +333,8 @@ public static class AggregateStateCodec
                 DecimalSum = ReadDecimal(slot[40..]),
                 DecimalSumSquares = ReadDecimal(slot[54..]),
                 Value = variants[keyCount + a],
-                Seen = slot[68] == 1,
+                Seen = (slot[68] & 1) != 0,
+                SpellingAmbiguous = (slot[68] & 2) != 0,
             };
         }
 
