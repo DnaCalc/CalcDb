@@ -172,16 +172,27 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
             Assert.Equal(["10|1234.5", "20|5678"], ReadRows(cur!));
         }
 
-        // Calls 74..78: execute qTableStarPlusStar -> Fields.Count = 2 (DoctorId, FullName), NOT 4.
+        // Calls 74..78: execute qTableStarPlusStar -> Fields.Count = 2 (DoctorId, FullName), NOT 4, with ORDER BY bound.
         using (BoundSelect? plan = BoundSelect.Prepare(renderedByName["qTableStarPlusStar"], db, out SqlFailure? bindFail))
         {
             Assert.Null(bindFail);
+            Assert.Single(plan!.Order);
             Assert.Equal(
                 [("DoctorId", 4, (int?)4), ("FullName", 10, (int?)30)],
-                plan!.Columns.Select(c => (c.Name, c.FieldType, c.Size)).ToArray());
+                plan.Columns.Select(c => (c.Name, c.FieldType, c.Size)).ToArray());
             using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
             Assert.Null(openFail);
             Assert.Equal(["1|Dr. Adams", "2|Dr. Baker", "3|Dr. Clark"], ReadRows(cur!));
+        }
+
+        // Verify ORDER BY DESC actually sorts on SELECT T.*, * (Gate 4 Finding 1 regression test).
+        using (BoundSelect? descPlan = BoundSelect.Prepare("SELECT Doctors.*, * FROM Doctors ORDER BY Doctors.DoctorId DESC", db, out SqlFailure? descFail))
+        {
+            Assert.Null(descFail);
+            Assert.Single(descPlan!.Order);
+            using SelectCursor? cur = SelectCursor.Open(descPlan, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.Null(openFail);
+            Assert.Equal(["3|Dr. Clark", "2|Dr. Baker", "1|Dr. Adams"], ReadRows(cur!));
         }
 
         // Calls 81..84: execute qUpdDistinctRow -> RecordsAffected = 2, Appointments: (10,2),(11,2),(12,0).
@@ -239,6 +250,7 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
     [InlineData("SELECT Heats.Heat FROM Heats RIGHT JOIN CompEvents ON (Heats.Heat = CompEvents.Heat) AND (Heats.F_Lev = CompEvents.F_Lev)", false, "NotModelled.QueryDefJoin")]
     [InlineData("SELECT h.Heat FROM Heats AS h INNER JOIN CompEvents AS c ON (h.Heat = c.Heat) AND (h.F_Lev = c.F_Lev)", false, "NotModelled.QueryDefJoin")]
     [InlineData("SELECT Heats.Heat FROM Heats INNER JOIN CompEvents ON (CompEvents.Heat = Heats.Heat) AND (Heats.F_Lev = CompEvents.F_Lev)", false, "NotModelled.QueryDefJoin")]
+    [InlineData("SELECT Heats.Heat FROM Heats INNER JOIN CompEvents ON (Heats.Tags.Value = CompEvents.Heat) AND (Heats.F_Lev = CompEvents.F_Lev)", false, "NotModelled.QueryDefJoin")]
     [InlineData("SELECT Heats.Heat FROM Heats INNER JOIN CompEvents ON (Heats.Heat = CompEvents.Heat) AND (Heats.F_Lev = CompEvents.F_Lev)", true, "NotModelled.QueryDefJoin")]
     // Unrecorded mixed-star CreateQueryDef boundaries
     [InlineData("SELECT *, Doctors.* FROM Doctors", false, "NotModelled.QueryDefMixedStar")]
@@ -285,6 +297,8 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
             "SELECT Doctors.DoctorId, * FROM Doctors",
             "SELECT Doctors.*, * FROM Doctors INNER JOIN Appointments ON Doctors.DoctorId = Appointments.DoctorId",
             "SELECT DISTINCT Doctors.*, * FROM Doctors",
+            "SELECT d.*, * FROM Doctors AS d",
+            "SELECT Doctors.*, * FROM Doctors WHERE Doctors.DoctorId > 0",
         })
         {
             using BoundSelect? bad = BoundSelect.Prepare(unrecordedSql, db, out SqlFailure? badFail);
@@ -341,6 +355,16 @@ public sealed class Wave141R84QueryDefGroupByUpdDiamondStarTests
             Row(QueryAttributes.Start, flag: 0),
             Row(QueryAttributes.End),
             Row(QueryAttributes.Output, flag: 0, expression: "Doctors.DoctorId"),
+            Row(QueryAttributes.Source, name1: "Doctors"),
+            Row(QueryAttributes.Options, flag: 1),
+        ]);
+
+        // 3b. SELECT with Star + mismatched table.* qualifier -> refused (Gate 4 Finding 3).
+        AssertQuerySqlRefused(db, ts, "qBadStarOtherTable", QueryFamily.Select,
+        [
+            Row(QueryAttributes.Start, flag: 0),
+            Row(QueryAttributes.End),
+            Row(QueryAttributes.Output, flag: 0, expression: "Other.*"),
             Row(QueryAttributes.Source, name1: "Doctors"),
             Row(QueryAttributes.Options, flag: 1),
         ]);

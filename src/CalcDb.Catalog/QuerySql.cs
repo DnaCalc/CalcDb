@@ -155,14 +155,16 @@ public static class QuerySql
                     {
                         return RenderedSql.Refuse("a SELECT output row with flags or a target");
                     }
-                    bool allowTableStarPlusStar = family == QueryFamily.Select
-                    && !q.Role(QueryAttributes.Parameter).Any()
-                    && !q.Role(QueryAttributes.Join).Any()
-                    && !q.Role(QueryAttributes.Where).Any()
-                    && !q.Role(QueryAttributes.GroupBy).Any()
-                    && !q.Role(QueryAttributes.Having).Any()
-                    && q.Role(QueryAttributes.Source).ToArray() is [{ Name1: not null, Name2: null, Expression: null }];
-                    if (Select(sql, selectOptions, TopCount(q), projected, allowTableStarPlusStar) is { } selectFailure)
+                    string? tableStarSource = family == QueryFamily.Select
+                        && !q.Role(QueryAttributes.Parameter).Any()
+                        && !q.Role(QueryAttributes.Join).Any()
+                        && !q.Role(QueryAttributes.Where).Any()
+                        && !q.Role(QueryAttributes.GroupBy).Any()
+                        && !q.Role(QueryAttributes.Having).Any()
+                        && q.Role(QueryAttributes.Source).ToArray() is [{ Name1: { } singleSourceName, Name2: null, Expression: null }]
+                        ? singleSourceName
+                        : null;
+                    if (Select(sql, selectOptions, TopCount(q), projected, tableStarSource) is { } selectFailure)
                     {
                         return RenderedSql.Refuse(selectFailure);
                     }
@@ -348,7 +350,7 @@ public static class QuerySql
     /// <summary>The TOP count, stored as text in the options row's Name1 (r-cat-1 query fixture: "2", "50").</summary>
     private static string? TopCount(SavedQuery q) => q.Role(QueryAttributes.Options).FirstOrDefault()?.Name1;
 
-    private static string? Select(StringBuilder sql, short options, string? topCount, QueryRow[] outputs, bool allowTableStarPlusStar = false)
+    private static string? Select(StringBuilder sql, short options, string? topCount, QueryRow[] outputs, string? tableStarSource = null)
     {
         if ((options & ~(Star | Distinct | DistinctRow | Top | Percent)) != 0 || ((options & Percent) != 0 && (options & Top) == 0)
             || ((options & Distinct) != 0 && (options & (DistinctRow | Top)) != 0))
@@ -379,11 +381,12 @@ public static class QuerySql
                 // evidence/r-q84-ready-gate/createquerydef-multi-groupby-update-distinctrow-and-diamond-join-accdb
                 // (b7e897c326.a1 call 51[3].2 qTableStarPlusStar): Attribute=6 Output("Doctors.*") + Attribute=3 Options(Flag=1)
                 // renders as "SELECT Doctors.*, *".
-                if (allowTableStarPlusStar
+                if (tableStarSource is not null
                     && options == Star
                     && outputs is [{ Expression: { } starExpr, Name1: null, Name2: null }]
                     && starExpr.Length > 2
-                    && starExpr.EndsWith(".*", StringComparison.Ordinal))
+                    && starExpr.EndsWith(".*", StringComparison.Ordinal)
+                    && string.Equals(starExpr[..^2], tableStarSource, StringComparison.OrdinalIgnoreCase))
                 {
                     sql.Append(starExpr).Append(", *");
                     return null;

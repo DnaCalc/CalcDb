@@ -667,8 +667,30 @@ public static class QueryDefinitionCompiler
 
     private static bool HasQualifier(string qualifiedName, string expectedQualifier)
     {
-        int dot = qualifiedName.IndexOf('.');
-        if (dot <= 0)
+        int dot = -1;
+        bool inBracket = false;
+        for (int i = 0; i < qualifiedName.Length; i++)
+        {
+            char c = qualifiedName[i];
+            if (c == '[' && !inBracket)
+            {
+                inBracket = true;
+            }
+            else if (c == ']' && inBracket)
+            {
+                inBracket = false;
+            }
+            else if (c == '.' && !inBracket)
+            {
+                if (dot >= 0)
+                {
+                    // Reject 3+ part names such as MVF Table.Column.Value.
+                    return false;
+                }
+                dot = i;
+            }
+        }
+        if (dot <= 0 || dot >= qualifiedName.Length - 1)
         {
             return false;
         }
