@@ -34,8 +34,8 @@ public sealed record NamedSource(string Name, string? Alias, int Offset, string?
     public string ScopeName => Alias ?? Name;
 }
 
-/// <summary><c>(SELECT …) [AS alias]</c>, a derived table in FROM (r-sort-3/equality-accdb, r-sort-3b/memo-equality-sql).</summary>
-public sealed record SubquerySource(SelectSyntax Query, string? Alias, int Offset) : SourceSyntax(Offset)
+/// <summary><c>(SELECT …) [AS alias]</c>, a derived table in FROM (r-sort-3/equality-accdb, r-sort-3b/memo-equality-sql, r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb).</summary>
+public sealed record SubquerySource(SelectSyntax Query, string? Alias, int Offset, int InnerStart = 0, int InnerEnd = 0, bool IsBracketDot = false) : SourceSyntax(Offset)
 {
     public string ScopeName => Alias ?? "";
 }
@@ -2426,6 +2426,8 @@ public static class SqlParser
             {
                 if (IsWord("SELECT"))
                 {
+                    Skip();
+                    int innerStart = _p;
                     var inner = new SelectSyntax(s);
                     _armDepth++;
                     SqlFailure? subFailure = QueryBody(inner);
@@ -2435,6 +2437,7 @@ public static class SqlParser
                         inner.Dispose();
                         return subFailure;
                     }
+                    int innerEnd = _p;
                     if (!TakeSymbol(')'))
                     {
                         inner.Dispose();
@@ -2445,7 +2448,7 @@ public static class SqlParser
                         inner.Dispose();
                         return aliasFailure;
                     }
-                    source = new SubquerySource(inner, subAlias, offset);
+                    source = new SubquerySource(inner, subAlias, offset, InnerStart: innerStart, InnerEnd: innerEnd);
                     return null;
                 }
                 if (Source(statement, out source) is { } f)
@@ -2510,7 +2513,7 @@ public static class SqlParser
                         inner.Dispose();
                         return subAliasFailure;
                     }
-                    source = new SubquerySource(inner, subAlias, offset);
+                    source = new SubquerySource(inner, subAlias, offset, IsBracketDot: true);
                     return null;
                 }
                 return SqlFailure.Ace(SqlPhase.Parse, 3131, FromSyntaxError);

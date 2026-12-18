@@ -3232,9 +3232,19 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private SqlFailure? Sources()
         {
-            if (syntax.From.Count > 1 && syntax.From.Any(s => s is JoinSource))
+            if (syntax.From.Count > 1 && syntax.From.Any(static s => s is JoinSource))
             {
-                return Open("NotModelled.MixedFrom", "a comma list with a JOIN in it (ACE's answer not recorded)");
+                // evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb (356242f726.a1):
+                // calls 26, 30, 37 admit INNER JOIN mixed with comma cross-join (parenthesized or unparenthesized, either order);
+                // calls 34, 35, 36 refuse LEFT JOIN mixed with comma cross-join with DAO 3296 ("JOIN expression not supported.").
+                if (syntax.From.Any(static s => ContainsJoinKind(s, JoinKind.Left)))
+                {
+                    return SqlFailure.Ace(SqlPhase.Bind, 3296, "JOIN expression not supported.");
+                }
+                if (syntax.From.Any(static s => ContainsJoinKind(s, JoinKind.Right)))
+                {
+                    return Open("NotModelled.MixedFrom", "a comma list with a RIGHT JOIN in it (only INNER JOIN and LEFT JOIN mixed with comma cross-join are recorded in evidence/r-q81-ready-gate/mixed-from-join-and-comma-accdb)");
+                }
             }
             var items = new List<SourceNode>();
             foreach (SourceSyntax s in syntax.From)
@@ -7345,6 +7355,12 @@ public sealed class BoundSelect : IDisposable
             }
             return false;
         }
+
+        private static bool ContainsJoinKind(SourceSyntax source, JoinKind kind) => source switch
+        {
+            JoinSource j => j.Kind == kind || ContainsJoinKind(j.Left, kind) || ContainsJoinKind(j.Right, kind),
+            _ => false,
+        };
     }
 
     internal static bool IsDomainFunctionName(string name) =>

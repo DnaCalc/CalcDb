@@ -2322,12 +2322,14 @@ public sealed partial class SchemaWriterTests
                 2, 2);
             Assert.False(selfOneToOneCreate.Succeeded);
             Assert.Contains("1-to-1", selfOneToOneCreate.Refused?.NotWritten);
+            // Plain ADO ALTER FK (without ON DELETE CASCADE) remains unrecorded; ADO ALTER FK with ON DELETE/UPDATE CASCADE on ACCDB TEXT
+            // is recorded in evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 44-45).
             SchemaOutcome adoAlterFk = session.Writer().AddForeignKey(
                 session.Workspace,
                 new("T", new NewForeignKey("FK_ADO", ["K"], "P", ["ID"]), SchemaRoute.Ado),
                 2, 2);
             Assert.False(adoAlterFk.Succeeded);
-            Assert.Contains("DAO/SQL", adoAlterFk.Refused?.NotWritten);
+            Assert.Contains("ON DELETE CASCADE", adoAlterFk.Refused?.NotWritten);
 
             // Inside BeginTrans refuses without writing.
             Assert.Null(session.Workspace.BeginTrans());

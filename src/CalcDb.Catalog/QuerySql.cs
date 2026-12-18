@@ -428,7 +428,9 @@ public static class QuerySql
     {
         QueryRow[] sources = [.. q.Role(QueryAttributes.Source)];
         QueryRow[] joins = [.. q.Role(QueryAttributes.Join)];
-        if (sources.Length == 0 || sources.Any(s => s.Name1 is null || s.Expression is not null))
+        if (sources.Length == 0
+            || sources.Any(s => (s.Name1 is null && (s.Expression is null || s.Name2 is null))
+                || (s.Name1 is not null && s.Expression is not null)))
         {
             return "a source with an expression or no name (not observed)";
         }
@@ -437,10 +439,21 @@ public static class QuerySql
         {
             if (sources.Length > 1)
             {
-                return "several sources without a join (not observed)";
+                if (sources.Any(s => s.Name1 is null))
+                {
+                    return "several sources without a join including a derived table (not observed)";
+                }
+                // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 call 56[0].2 qCommaReserved):
+                // comma-joined named sources render in encounter order separated by ", ".
+                sql.AppendJoin(", ", sources.Select(FormatSourceLeaf));
+                return null;
             }
             sql.Append(FormatSourceLeaf(sources[0]));
             return null;
+        }
+        if (sources.Any(s => s.Name1 is null))
+        {
+            return "a derived-table source inside a JOIN (not observed)";
         }
         var nodes = new List<FromNode>(sources.Length);
         foreach (QueryRow s in sources)
@@ -484,7 +497,13 @@ public static class QuerySql
     private sealed record FromNode(string Sql, HashSet<string> Keys, bool IsJoin);
 
     private static string FormatSourceLeaf(QueryRow s) =>
-        s.Name2 is { } alias ? $"{QuoteIdentifier(s.Name1!)} AS {QuoteIdentifier(alias)}" : QuoteIdentifier(s.Name1!);
+        s.Name1 is null
+            // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 call 56[2].2 qDerivedUnion):
+            // derived-table Source (Name1=null, Expression=sql, Name2=alias) renders with two spaces before AS: "(<sql>)  AS <alias>".
+            ? $"({s.Expression})  AS {QuoteIdentifier(s.Name2!)}"
+            : s.Name2 is { } alias
+                ? $"{QuoteIdentifier(s.Name1)} AS {QuoteIdentifier(alias)}"
+                : QuoteIdentifier(s.Name1);
 
     private static string QuoteColumnTarget(string name)
     {
@@ -551,6 +570,9 @@ public static class QuerySql
         "UNION", "ALL", "DISTINCT", "DISTINCTROW", "TOP", "PARAMETERS", "TRANSFORM", "PIVOT", "IN",
         "ON", "JOIN", "INNER", "LEFT", "RIGHT", "UPDATE", "DELETE", "INSERT", "CREATE", "ALTER",
         "DROP", "TABLE", "WITH", "AND", "OR", "NOT", "IS", "NULL", "LIKE", "BETWEEN", "TRUE", "FALSE",
+        // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 calls 56[0].2 qCommaReserved, 56[4].2 qSectionAlias):
+        // SECTION is bracketed as [Section] in QueryDef.SQL readback.
+        "SECTION",
     };
 
     private static string? OrderBy(SavedQuery q, StringBuilder sql)

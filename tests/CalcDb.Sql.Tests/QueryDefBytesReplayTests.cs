@@ -478,7 +478,10 @@ public sealed class QueryDefBytesReplayTests
     // are now admitted per evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1).
     [Theory]
     [InlineData("SELECT ID FROM T HAVING Count(ID) > 1", "NotModelled.QueryDefHaving")]
-    [InlineData("SELECT ID FROM T, U", "NotModelled.QueryDefMultipleSources")]
+    // Comma-joined multi-table FROM and aliased parenthesized derived-table FROM are now admitted per
+    // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1);
+    // mixed comma+JOIN and unaliased derived-table FROM remain refused by name.
+    [InlineData("SELECT ID FROM (T INNER JOIN U ON T.ID = U.ID), V", "NotModelled.QueryDefMultipleSources")]
     [InlineData("SELECT ID FROM (SELECT ID FROM T)", "NotModelled.QueryDefSubquery")]
     // Plain SELECT ... WITH OWNERACCESS OPTION is admitted per r-q-expr-sql/act-owneraccess-routes (#41 ACCDB, #181 MDB);
     // combining WITH OWNERACCESS OPTION with WHERE/clauses stays refused as NotModelled.QueryDefOwnerAccess.

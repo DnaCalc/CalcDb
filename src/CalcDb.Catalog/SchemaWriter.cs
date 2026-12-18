@@ -4643,9 +4643,13 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, "AddForeignKey while deferred RenameIndex/SetTableAttributes/SetFieldOrdinalPosition Close edits are pending is not recorded"), _pageCount);
         }
-        if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Dao))
+        if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Dao or SchemaRoute.Ado))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"AddForeignKey on {request.Route} route is not recorded (only DAO/SQL routes are recorded)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"AddForeignKey on {request.Route} route is not recorded (only DAO/SQL/ADO routes are recorded)"), default, _pageCount);
+        }
+        if (request.Route == SchemaRoute.Ado && isJet4Mdb)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "ALTER TABLE ADD CONSTRAINT FOREIGN KEY on ADO route is recorded for ACCDB only (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)"), default, _pageCount);
         }
         NewForeignKey fk = request.ForeignKey;
         bool isDao = request.Route == SchemaRoute.Dao;
@@ -14215,9 +14219,10 @@ public sealed partial class SchemaWriter
     {
         prepared = null;
         bool isDao = route == SchemaRoute.Dao;
-        if (!isDao && (fk.Unique || fk.DontEnforce || (fk.OnUpdateCascade && (route != SchemaRoute.Ado || isAlterTable))))
+        bool isJet4Mdb = IsJet4Mdb(PinCopy(0) ?? []);
+        if (!isDao && (fk.Unique || fk.DontEnforce || (fk.OnUpdateCascade && route != SchemaRoute.Ado)))
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' with UpdateCascade/Unique/DontEnforce on {route} route is not recorded (UpdateCascade on CREATE TABLE is recorded on DAO and ADO; Unique/DontEnforce on DAO only)");
+            return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' with UpdateCascade/Unique/DontEnforce on {route} route is not recorded (UpdateCascade is recorded on DAO and ADO; Unique/DontEnforce on DAO only)");
         }
         if (fk.DontEnforce && (fk.Unique || fk.OnUpdateCascade || fk.OnDeleteCascade))
         {
@@ -14229,14 +14234,14 @@ public sealed partial class SchemaWriter
         }
         if (fk.OnDeleteCascade && !isDao)
         {
-            if (isAlterTable)
-            {
-                return new SchemaRefusal(null, "ALTER TABLE ADD CONSTRAINT FOREIGN KEY ... ON DELETE CASCADE is not recorded (evidence/r-q34-ddl-sweep/fk-cascade-* records CREATE TABLE via ADO only)");
-            }
             if (route != SchemaRoute.Ado)
             {
-                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' with ON DELETE CASCADE on {route} route is not written (DAO fails 3289 without writing; ADO is recorded in evidence/r-q34-ddl-sweep/fk-cascade-*-ado)");
+                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' with ON DELETE CASCADE on {route} route is not written (DAO fails 3289 without writing; ADO is recorded in evidence/r-q34-ddl-sweep/fk-cascade-*-ado and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
             }
+        }
+        if (isAlterTable && route == SchemaRoute.Ado && (!fk.OnDeleteCascade || isJet4Mdb))
+        {
+            return new SchemaRefusal(null, $"ALTER TABLE ADD CONSTRAINT FOREIGN KEY '{fk.Name}' on ADO route without ON DELETE CASCADE or on Jet 4 MDB is not recorded (evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
         }
         if (!IsValidName(fk.Name))
         {
@@ -14290,9 +14295,17 @@ public sealed partial class SchemaWriter
             if (!isDao)
             {
                 byte tc = childColumns[matchedIdx].TypeCode;
-                if (tc != NativeTypes.Long || childColumns[matchedIdx].IsAutoNumber)
+                bool isRecordedAlterType = isAlterTable
+                    && fk.Fields.Count == 1
+                    && !isJet4Mdb
+                    && (route == SchemaRoute.Ado
+                        ? tc == NativeTypes.Text
+                        : tc is NativeTypes.Text or NativeTypes.Integer or NativeTypes.Guid);
+                if (childColumns[matchedIdx].IsAutoNumber
+                    || (tc != NativeTypes.Long && !isRecordedAlterType)
+                    || (isAlterTable && route == SchemaRoute.Ado && tc != NativeTypes.Text))
                 {
-                    return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {(childColumns[matchedIdx].IsAutoNumber ? "Counter" : $"native type 0x{tc:X2}")} column '{childColumns[matchedIdx].Name}' is not recorded (evidence/r-q34-ddl-sweep/fk-*, alt-fk-* record Long columns only)");
+                    return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on {(childColumns[matchedIdx].IsAutoNumber ? "Counter" : $"native type 0x{tc:X2}")} column '{childColumns[matchedIdx].Name}' on {route} route is not recorded (evidence/r-q34-ddl-sweep/fk-*, alt-fk-* and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb)");
                 }
             }
             canonicalChildCols.Add(childColumns[matchedIdx].Name);
@@ -14647,9 +14660,16 @@ public sealed partial class SchemaWriter
                 }
                 return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' parent column '{pCol.Name}' (0x{pCol.TypeCode:X2}) does not match child column '{cCol.Name}' (0x{cCol.TypeCode:X2})");
             }
-            if (pCol.TypeCode != NativeTypes.Long && (!isDao || pCol.TypeCode != NativeTypes.Text))
+            bool isRecordedNonDaoAlterType = !isDao
+                && isAlterTable
+                && fk.Fields.Count == 1
+                && !isJet4Mdb
+                && (route == SchemaRoute.Ado
+                    ? pCol.TypeCode == NativeTypes.Text
+                    : pCol.TypeCode is NativeTypes.Text or NativeTypes.Integer or NativeTypes.Guid);
+            if (pCol.TypeCode != NativeTypes.Long && !isRecordedNonDaoAlterType && (!isDao || pCol.TypeCode != NativeTypes.Text))
             {
-                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on column '{pCol.Name}' of native type 0x{pCol.TypeCode:X2} is not recorded (Long{(isDao ? " and Text" : "")} columns are recorded)");
+                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on column '{pCol.Name}' of native type 0x{pCol.TypeCode:X2} is not recorded (Long{(isDao ? " and Text" : ", or single-column ACCDB ALTER TABLE Text/Short/Guid")} columns are recorded)");
             }
             if (cCol.IsAutoNumber)
             {
@@ -14995,7 +15015,7 @@ public sealed partial class SchemaWriter
                         anyNull = true;
                         break;
                     }
-                    if (v.Kind is not (NativeKind.Long or NativeKind.Text) || EntryKeys.ValueOf(v) is not { } kv)
+                    if (v.Kind is not (NativeKind.Long or NativeKind.Text or NativeKind.Integer or NativeKind.Guid) || EntryKeys.ValueOf(v) is not { } kv)
                     {
                         return new SchemaRefusal(null, $"FOREIGN KEY '{fkName}' child row {row.Root} column '{childCols[i].Name}' has unexpected value kind {v.Kind}");
                     }

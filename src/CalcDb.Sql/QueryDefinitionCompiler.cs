@@ -255,11 +255,12 @@ public static class QueryDefinitionCompiler
                 || select.GroupBy.Count > 0
                 || select.Having is not null
                 || select.OrderBy.Count > 0
-                || select.From.Any(static f => f is JoinSource)))
+                || select.From.Count != 1
+                || select.From[0] is not NamedSource))
         {
-            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
+            return Open("NotModelled.QueryDefOwnerAccess", "CreateQueryDef combining WITH OWNERACCESS OPTION with other clauses, multiple sources, derived table, or JOIN (only plain SELECT WITH OWNERACCESS OPTION is observed in r-q50-jk44-ddl-vis/ddl-view-create-drop-*)");
         }
-        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins) is { } fromRefusal)
+        if (ValidateFrom(select, out List<QuerySourceSpec> sources, out List<QueryJoinSpec> joins, allowCommaAndDerived: true) is { } fromRefusal)
         {
             return fromRefusal;
         }
@@ -332,22 +333,40 @@ public static class QueryDefinitionCompiler
         return QueryDefinitionCompilation.Ok(QueryFamily.Select, b.Build());
     }
 
-    private readonly record struct QuerySourceSpec(string Name, string? Alias);
+    private readonly record struct QuerySourceSpec(string? Name, string? Alias, string? Expression = null);
 
     private readonly record struct QueryJoinSpec(short Flag, string LeftKey, string RightKey, string On);
 
     private static QueryDefinitionCompilation? ValidateFrom(
         SelectSyntax select,
         out List<QuerySourceSpec> sources,
-        out List<QueryJoinSpec> joins)
+        out List<QueryJoinSpec> joins,
+        bool allowCommaAndDerived = false)
     {
         sources = [];
         joins = [];
-        if (select.From.Count != 1)
+        if (select.From.Count == 0)
         {
-            return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source or JOIN tree is modelled)");
+            return Open("NotModelled.QueryDefMultipleSources", "CreateQueryDef with 0 FROM sources");
         }
-        return CollectFromNode(select.From[0], select.Source, sources, joins, out _);
+        if (select.From.Count > 1)
+        {
+            if (allowCommaAndDerived && select.From.All(static s => s is NamedSource))
+            {
+                // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 qCommaReserved):
+                // comma-joined named FROM sources emit Attribute=5 (Source) rows in encounter order with no Attribute=7 (Join) rows.
+                foreach (SourceSyntax s in select.From)
+                {
+                    if (CollectFromNode(s, select.Source, sources, joins, out _, allowDerived: false) is { } itemRefusal)
+                    {
+                        return itemRefusal;
+                    }
+                }
+                return null;
+            }
+            return Open("NotModelled.QueryDefMultipleSources", $"CreateQueryDef with {select.From.Count} FROM sources (only one source, JOIN tree, or comma list of named tables is modelled)");
+        }
+        return CollectFromNode(select.From[0], select.Source, sources, joins, out _, allowDerived: allowCommaAndDerived);
     }
 
     private static QueryDefinitionCompilation? CollectFromNode(
@@ -355,7 +374,8 @@ public static class QueryDefinitionCompiler
         string sourceText,
         List<QuerySourceSpec> sources,
         List<QueryJoinSpec> joins,
-        out List<string> keys)
+        out List<string> keys,
+        bool allowDerived = false)
     {
         keys = [];
         switch (node)
@@ -378,11 +398,11 @@ public static class QueryDefinitionCompiler
                 return null;
 
             case JoinSource join:
-                if (CollectFromNode(join.Left, sourceText, sources, joins, out List<string> leftKeys) is { } leftFailure)
+                if (CollectFromNode(join.Left, sourceText, sources, joins, out List<string> leftKeys, allowDerived: false) is { } leftFailure)
                 {
                     return leftFailure;
                 }
-                if (CollectFromNode(join.Right, sourceText, sources, joins, out List<string> rightKeys) is { } rightFailure)
+                if (CollectFromNode(join.Right, sourceText, sources, joins, out List<string> rightKeys, allowDerived: false) is { } rightFailure)
                 {
                     return rightFailure;
                 }
@@ -403,8 +423,21 @@ public static class QueryDefinitionCompiler
                 keys.AddRange(rightKeys);
                 return null;
 
-            case SubquerySource:
-                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with a subquery in FROM (undecided in r-q39)");
+            case SubquerySource sub:
+                if (allowDerived && !sub.IsBracketDot && sub.Alias is { } subAlias && sub.InnerStart < sub.InnerEnd)
+                {
+                    if (ValidatePlainIdentifier(subAlias, "FROM alias") is { } subAliasRefusal)
+                    {
+                        return subAliasRefusal;
+                    }
+                    // evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb (f35ce21199.a1 qDerivedUnion):
+                    // aliased parenthesized derived-table FROM stores Attribute=5 (Source) with Name1=null, Name2=alias, Expression=inner SQL.
+                    string innerSql = sourceText[sub.InnerStart..sub.InnerEnd].Trim();
+                    sources.Add(new QuerySourceSpec(Name: null, Alias: subAlias, Expression: innerSql));
+                    keys.Add(subAlias);
+                    return null;
+                }
+                return Open("NotModelled.QueryDefSubquery", "CreateQueryDef with an unaliased, bracket-dot, or joined subquery in FROM (only aliased parenthesized derived-table FROM is recorded in evidence/r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb)");
 
             default:
                 return Open("NotModelled.QueryDefSource", "CreateQueryDef with an unrecorded FROM source shape");
@@ -450,7 +483,7 @@ public static class QueryDefinitionCompiler
         }
         foreach (QuerySourceSpec s in sources)
         {
-            b.Add(QueryAttributes.Source, name1: s.Name, name2: s.Alias);
+            b.Add(QueryAttributes.Source, name1: s.Name, name2: s.Alias, expression: s.Expression);
         }
     }
 

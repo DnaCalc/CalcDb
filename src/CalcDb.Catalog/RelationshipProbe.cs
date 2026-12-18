@@ -184,9 +184,9 @@ internal sealed class CatalogRelationshipProbe(
             {
                 continue;
             }
-            if (!AllLongColumns(fkCols!, out ColumnDescriptor? nonLongFk))
+            if (!IsSupportedRelationKeyColumns(fkCols!, out ColumnDescriptor? unsupportedFk))
             {
-                openDetail ??= $"relationship '{r.Name}' foreign-key column '{tableName}.{nonLongFk!.Name}' (type {nonLongFk.TypeCode}) is not LONG and is not recorded";
+                openDetail ??= $"relationship '{r.Name}' foreign-key column '{tableName}.{unsupportedFk!.Name}' (type {unsupportedFk.TypeCode}) is not recorded";
                 continue;
             }
 
@@ -225,9 +225,9 @@ internal sealed class CatalogRelationshipProbe(
                 AddDistinctChildFailure(childFailures, r, isPartialNull: true);
                 continue;
             }
-            if (!AllLongValues(fkValues, out NativeKind badFkKind))
+            if (!IsSupportedRelationKeyValues(fkCols!, fkValues, out NativeKind badFkKind))
             {
-                openDetail ??= $"relationship '{r.Name}' foreign-key value kind {badFkKind} is not LONG and is not recorded";
+                openDetail ??= $"relationship '{r.Name}' foreign-key value kind {badFkKind} is not recorded";
                 continue;
             }
 
@@ -244,9 +244,9 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail ??= $"parent table '{r.Table}' has no matching primary-key index in relationship column order for '{r.Name}' (non-PK unique targets and permuted compound orders are not recorded)";
                 continue;
             }
-            if (!AllLongColumns(parentIndexCols!, out ColumnDescriptor? nonLongRef))
+            if (!IsSupportedRelationKeyColumns(parentIndexCols!, out ColumnDescriptor? unsupportedRef))
             {
-                openDetail ??= $"relationship '{r.Name}' referenced column '{r.Table}.{nonLongRef!.Name}' (type {nonLongRef.TypeCode}) is not LONG and is not recorded";
+                openDetail ??= $"relationship '{r.Name}' referenced column '{r.Table}.{unsupportedRef!.Name}' (type {unsupportedRef.TypeCode}) is not recorded";
                 continue;
             }
 
@@ -320,9 +320,9 @@ internal sealed class CatalogRelationshipProbe(
                 {
                     continue;
                 }
-                if (!AllLongColumns(refCols!, out ColumnDescriptor? nonLongRef))
+                if (!IsSupportedRelationKeyColumns(refCols!, out ColumnDescriptor? unsupportedRef))
                 {
-                    openDetail ??= $"relationship '{r.Name}' referenced column '{tableName}.{nonLongRef!.Name}' (type {nonLongRef.TypeCode}) is not LONG and is not recorded";
+                    openDetail ??= $"relationship '{r.Name}' referenced column '{tableName}.{unsupportedRef!.Name}' (type {unsupportedRef.TypeCode}) is not recorded";
                     continue;
                 }
                 string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
@@ -346,9 +346,9 @@ internal sealed class CatalogRelationshipProbe(
                     openDetail ??= $"updating a parent row with Null in referenced column of relationship '{r.Name}' is not recorded";
                     continue;
                 }
-                if (!AllLongValues(oldValues, out NativeKind badOldKind))
+                if (!IsSupportedRelationKeyValues(refCols!, oldValues, out NativeKind badOldKind))
                 {
-                    openDetail ??= $"relationship '{r.Name}' referenced key value kind {badOldKind} is not LONG and is not recorded";
+                    openDetail ??= $"relationship '{r.Name}' referenced key value kind {badOldKind} is not recorded";
                     continue;
                 }
 
@@ -366,9 +366,9 @@ internal sealed class CatalogRelationshipProbe(
                     openDetail ??= $"child table '{r.ForeignTable}' has no matching index in relationship column order for '{r.Name}'";
                     continue;
                 }
-                if (!AllLongColumns(childIndexCols!, out ColumnDescriptor? nonLongFk))
+                if (!IsSupportedRelationKeyColumns(childIndexCols!, out ColumnDescriptor? unsupportedChildFk))
                 {
-                    openDetail ??= $"relationship '{r.Name}' foreign-key column '{r.ForeignTable}.{nonLongFk!.Name}' (type {nonLongFk.TypeCode}) is not LONG and is not recorded";
+                    openDetail ??= $"relationship '{r.Name}' foreign-key column '{r.ForeignTable}.{unsupportedChildFk!.Name}' (type {unsupportedChildFk.TypeCode}) is not recorded";
                     continue;
                 }
                 if (!TryFindMatchingRows(childTable, childIndex!, childIndexCols!, oldValues, workspace, excludeSelf: null, stopAfterFirst: !isUpdateCascade, out List<RowId> childMatches, out _, out string? probeFail))
@@ -443,9 +443,9 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail ??= $"relationship '{r.Name}' references missing primary column on '{tableName}'";
                 continue;
             }
-            if (!AllLongColumns(refCols!, out ColumnDescriptor? nonLongRef))
+            if (!IsSupportedRelationKeyColumns(refCols!, out ColumnDescriptor? unsupportedRef))
             {
-                openDetail ??= $"relationship '{r.Name}' referenced column '{tableName}.{nonLongRef!.Name}' (type {nonLongRef.TypeCode}) is not LONG and is not recorded";
+                openDetail ??= $"relationship '{r.Name}' referenced column '{tableName}.{unsupportedRef!.Name}' (type {unsupportedRef.TypeCode}) is not recorded";
                 continue;
             }
             string[] refColNames = [.. r.Columns.Select(c => c.Referenced)];
@@ -467,9 +467,9 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail ??= $"deleting a parent row with Null in referenced column of relationship '{r.Name}' is not recorded";
                 continue;
             }
-            if (!AllLongValues(oldValues, out NativeKind badOldKind))
+            if (!IsSupportedRelationKeyValues(refCols!, oldValues, out NativeKind badOldKind))
             {
-                openDetail ??= $"relationship '{r.Name}' referenced key value kind {badOldKind} is not LONG and is not recorded";
+                openDetail ??= $"relationship '{r.Name}' referenced key value kind {badOldKind} is not recorded";
                 continue;
             }
 
@@ -488,9 +488,9 @@ internal sealed class CatalogRelationshipProbe(
                 openDetail ??= $"child table '{r.ForeignTable}' has no matching index in relationship column order for '{r.Name}'";
                 continue;
             }
-            if (!AllLongColumns(childIndexCols!, out ColumnDescriptor? nonLongFk))
+            if (!IsSupportedRelationKeyColumns(childIndexCols!, out ColumnDescriptor? unsupportedFk))
             {
-                openDetail ??= $"relationship '{r.Name}' foreign-key column '{r.ForeignTable}.{nonLongFk!.Name}' (type {nonLongFk.TypeCode}) is not LONG and is not recorded";
+                openDetail ??= $"relationship '{r.Name}' foreign-key column '{r.ForeignTable}.{unsupportedFk!.Name}' (type {unsupportedFk.TypeCode}) is not recorded";
                 continue;
             }
             if (!TryFindMatchingRows(childTable, childIndex!, childIndexCols!, oldValues, workspace, isSelfRef ? self : null, stopAfterFirst: !isDeleteCascade, out List<RowId> childMatches, out bool hitSelfOnly, out string? probeFail))
@@ -577,9 +577,13 @@ internal sealed class CatalogRelationshipProbe(
             openDetail = $"update cascade into AutoNumber column '{childName}.{fkCol.Name}' is not recorded";
             return false;
         }
-        if (fkCol.TypeCode != NativeTypes.Long || newValues[0].Kind != NativeKind.Long)
+        bool supportedCascadeKey = (fkCol.TypeCode == NativeTypes.Long && newValues[0].Kind == NativeKind.Long)
+            // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 call 58):
+            // UPDATE Currencies SET CcyCode = 'EUX' WHERE CcyCode = 'EUR' cascades TEXT(3) parent key to FxTrades.
+            || (fkCol.TypeCode == NativeTypes.Text && newValues[0].Kind == NativeKind.Text);
+        if (!supportedCascadeKey)
         {
-            openDetail = $"update cascade on non-LONG key '{childName}.{fkCol.Name}' (type {fkCol.TypeCode}, value {newValues[0].Kind}) is not recorded";
+            openDetail = $"update cascade on key '{childName}.{fkCol.Name}' (type {fkCol.TypeCode}, value {newValues[0].Kind}) is not recorded";
             return false;
         }
         if (context.HasOtherEnforcedChildRelationshipOnColumn(childName, r.Name, fkCol.Name))
@@ -899,8 +903,27 @@ internal sealed class CatalogRelationshipProbe(
             return true;
         }
 
+        PhysicalIndex? physicalIndex = targetTable.PhysicalOf(logicalIndex);
+        bool useEncodedKeyCompare = indexCols.Any(static c => c.TypeCode == NativeTypes.Text);
+        byte[]? targetKeyBytes = null;
+        if (useEncodedKeyCompare)
+        {
+            if (physicalIndex is null)
+            {
+                failure = $"physical index for '{logicalIndex.Name}' not found";
+                return false;
+            }
+            targetKeyBytes = IndexEntryInsert.EncodeKey(indexCols, physicalIndex.Columns, keyValues.ToArray(), out string? targetKeyFail, valuesByColumnOrdinal: false);
+            if (targetKeyBytes is null)
+            {
+                failure = $"key encoding for '{logicalIndex.Name}' failed: {targetKeyFail}";
+                return false;
+            }
+        }
+
         bool hitSelf = false;
         bool first = true;
+        NativeValue[]? rowKeyValues = useEncodedKeyCompare ? new NativeValue[indexCols.Length] : null;
         while (!cursor.Eof)
         {
             if (!first)
@@ -914,11 +937,25 @@ internal sealed class CatalogRelationshipProbe(
                         failure = $"column '{indexCols[i].Name}' could not be read during index walk: {read.Detail}";
                         return false;
                     }
-                    if (!NativeValue.SameStored(read.Value, keyValues[i]))
+                    if (useEncodedKeyCompare)
+                    {
+                        rowKeyValues![i] = read.Value;
+                    }
+                    else if (!NativeValue.SameStored(read.Value, keyValues[i]))
                     {
                         same = false;
                         break;
                     }
+                }
+                if (same && useEncodedKeyCompare)
+                {
+                    byte[]? rowKeyBytes = IndexEntryInsert.EncodeKey(indexCols, physicalIndex!.Columns, rowKeyValues!, out string? rowKeyFail, valuesByColumnOrdinal: false);
+                    if (rowKeyBytes is null)
+                    {
+                        failure = $"key encoding during index walk of '{logicalIndex.Name}' failed: {rowKeyFail}";
+                        return false;
+                    }
+                    same = rowKeyBytes.AsSpan().SequenceEqual(targetKeyBytes);
                 }
                 if (!same)
                 {
@@ -1169,5 +1206,32 @@ internal sealed class CatalogRelationshipProbe(
             return RelationshipOutcome.HasChildren(parentFailures[0]);
         }
         return RelationshipOutcome.Admit(cascades is { Count: > 0 } ? cascades : null);
+    }
+
+    private static bool IsSupportedRelationKeyColumns(ColumnDescriptor[] cols, out ColumnDescriptor? unsupported)
+    {
+        if (cols.Length == 1 && cols[0].TypeCode == NativeTypes.Text)
+        {
+            // evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb (032a4b69bb.a1 calls 53-65):
+            // single-column TEXT FK enforcement (3201, 3200, UPDATE/DELETE CASCADE).
+            unsupported = null;
+            return true;
+        }
+        return AllLongColumns(cols, out unsupported);
+    }
+
+    private static bool IsSupportedRelationKeyValues(ColumnDescriptor[] cols, ReadOnlySpan<NativeValue> values, out NativeKind badKind)
+    {
+        if (cols.Length == 1 && cols[0].TypeCode == NativeTypes.Text)
+        {
+            if (values[0].Kind == NativeKind.Text)
+            {
+                badKind = NativeKind.Null;
+                return true;
+            }
+            badKind = values[0].Kind;
+            return false;
+        }
+        return AllLongValues(values, out badKind);
     }
 }
