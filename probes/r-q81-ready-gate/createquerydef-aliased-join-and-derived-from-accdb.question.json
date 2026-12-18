@@ -1,0 +1,195 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q81-ready-gate/createquerydef-aliased-join-and-derived-from-accdb",
+  "bookRefs": ["R-CAT-1", "R-SQL-1", "R-SQL-2", "R-ADO-1"],
+  "description": "Fresh ACCDB with Employees, PayStubs, Customers, Suppliers, Instructor, Course, [Section] (reserved word table name), and Teaches. Captures full page bytes before and after CreateQueryDef for qDeptPayroll (aliased INNER JOIN + GROUP BY), qLeftAliased (aliased LEFT JOIN), qCommaReserved (comma-joined 4-table query with [Section]), qSectionAlias (SELECT Course.Code FROM [Section] AS Course), and qDerivedUnion (derived-table UNION in FROM). Reads back QueryDef.Type and .SQL, executes all 5 saved queries via DAO OpenRecordset(4), and executes qDeptPayroll via ADO Command(adCmdStoredProc).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-qd-alias-derived.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Employees (EmpID LONG CONSTRAINT PK_Emp PRIMARY KEY, EmpName TEXT(30), Dept TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE PayStubs (StubID LONG CONSTRAINT PK_Stub PRIMARY KEY, EmpID LONG, GrossPay CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Customers (CustID LONG CONSTRAINT PK_Cust PRIMARY KEY, City TEXT(20), CompanyName TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Suppliers (SuppID LONG CONSTRAINT PK_Supp PRIMARY KEY, City TEXT(20), CompanyName TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Instructor (InstID LONG CONSTRAINT PK_Inst PRIMARY KEY, InstName TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Course (CourseID LONG CONSTRAINT PK_Course PRIMARY KEY, Code TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [Section] (SecID LONG CONSTRAINT PK_Sec PRIMARY KEY, CourseID LONG, Code TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Teaches (InstID LONG, SecID LONG)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (1, 'Alice', 'Eng')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (2, 'Bob', 'Eng')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (3, 'Carol', 'Sales')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay) VALUES (10, 1, 1000)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay) VALUES (11, 1, 1200)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay) VALUES (12, 2, 1500)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (CustID, City, CompanyName) VALUES (1, 'London', 'Acme')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Customers (CustID, City, CompanyName) VALUES (2, 'Paris', 'Beta')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Suppliers (SuppID, City, CompanyName) VALUES (1, 'London', 'SupplyCo')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Suppliers (SuppID, City, CompanyName) VALUES (2, 'Berlin', 'Delta')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Instructor (InstID, InstName) VALUES (1, 'Prof A')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Instructor (InstID, InstName) VALUES (2, 'Prof B')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Course (CourseID, Code) VALUES (10, 'CS101')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Course (CourseID, Code) VALUES (20, 'MATH201')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO [Section] (SecID, CourseID, Code) VALUES (100, 10, 'SEC-A')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO [Section] (SecID, CourseID, Code) VALUES (200, 20, 'SEC-B')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Teaches (InstID, SecID) VALUES (1, 100)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Teaches (InstID, SecID) VALUES (2, 200)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "before-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q81-qd-alias-derived.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-qd-alias-derived.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbq"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qDeptPayroll"},
+      {"type": "bstr", "text": "SELECT e.Dept, Count(*) AS StubCnt, Sum(p.GrossPay) AS TotalGross FROM Employees AS e INNER JOIN PayStubs AS p ON e.EmpID = p.EmpID GROUP BY e.Dept ORDER BY e.Dept"}
+    ], "bind": "q1"},
+    {"op": "release", "target": "q1"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qLeftAliased"},
+      {"type": "bstr", "text": "SELECT e.EmpID, e.EmpName, p.StubID, p.GrossPay FROM Employees AS e LEFT JOIN PayStubs AS p ON e.EmpID = p.EmpID ORDER BY e.EmpID, p.StubID"}
+    ], "bind": "q2"},
+    {"op": "release", "target": "q2"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qCommaReserved"},
+      {"type": "bstr", "text": "SELECT Instructor.InstName, Course.Code AS CourseCode, [Section].Code AS SecCode FROM Instructor, Course, [Section], Teaches WHERE Instructor.InstID = Teaches.InstID AND Teaches.SecID = [Section].SecID AND [Section].CourseID = Course.CourseID ORDER BY Instructor.InstID"}
+    ], "bind": "q3"},
+    {"op": "release", "target": "q3"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qSectionAlias"},
+      {"type": "bstr", "text": "SELECT Course.Code FROM [Section] AS Course ORDER BY Course.SecID"}
+    ], "bind": "q4"},
+    {"op": "release", "target": "q4"},
+    {"op": "invoke", "target": "dbq", "member": "CreateQueryDef", "kind": "method", "args": [
+      {"type": "bstr", "text": "qDerivedUnion"},
+      {"type": "bstr", "text": "SELECT u.City, u.CompanyName, u.Relationship FROM (SELECT City, CompanyName, 'Customers' AS Relationship FROM Customers UNION SELECT City, CompanyName, 'Suppliers' AS Relationship FROM Suppliers) AS u ORDER BY u.City, u.CompanyName"}
+    ], "bind": "q5"},
+    {"op": "release", "target": "q5"},
+    {"op": "invoke", "target": "dbq", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbq"},
+
+    {"op": "observeFiles", "label": "after-querydefs", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q81-qd-alias-derived.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-qd-alias-derived.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbr"},
+    {"op": "invoke", "target": "dbr", "member": "QueryDefs", "kind": "propertyGet", "args": [], "bind": "qds"},
+    {"op": "invoke", "target": "qds", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "qds", "bind": "qd", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "qd", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "qd", "member": "SQL", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "qds"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qDeptPayroll"}, {"type": "i4", "value": 4}], "bind": "rs1"},
+    {"op": "loopUntil", "target": "rs1", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs1", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs1"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qLeftAliased"}, {"type": "i4", "value": 4}], "bind": "rs2"},
+    {"op": "loopUntil", "target": "rs2", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs2"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qCommaReserved"}, {"type": "i4", "value": 4}], "bind": "rs3"},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs3"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qSectionAlias"}, {"type": "i4", "value": 4}], "bind": "rs4"},
+    {"op": "loopUntil", "target": "rs4", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs4"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "qDerivedUnion"}, {"type": "i4", "value": 4}], "bind": "rs5"},
+    {"op": "loopUntil", "target": "rs5", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs5", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rs5", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs5", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs5"},
+
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbr"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cds"},
+    {"op": "invoke", "target": "cds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q81-qd-alias-derived.accdb"}]},
+    {"op": "release", "target": "cds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+
+    {"op": "create", "progId": "ADODB.Command", "bind": "cmd"},
+    {"op": "invoke", "target": "cmd", "member": "ActiveConnection", "kind": "propertyPutRef", "args": [{"type": "object", "name": "cn"}]},
+    {"op": "invoke", "target": "cmd", "member": "CommandText", "kind": "propertyPut", "args": [{"type": "bstr", "text": "qDeptPayroll"}]},
+    {"op": "invoke", "target": "cmd", "member": "CommandType", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "cmd", "member": "Execute", "kind": "method", "args": [], "bind": "ars"},
+    {"op": "loopUntil", "target": "ars", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "ars", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "afs"},
+      {"op": "forEachItem", "target": "afs", "bind": "af", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "af", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "af", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "af", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "afs"},
+      {"op": "invoke", "target": "ars", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "ars", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ars"},
+    {"op": "release", "target": "cmd"},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q81-qd-alias-derived.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"}
+  ]
+}
