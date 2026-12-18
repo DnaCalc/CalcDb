@@ -1,0 +1,115 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q81-ready-gate/mixed-from-join-and-comma-accdb",
+  "bookRefs": ["R-SQL-1", "R-SQL-2"],
+  "description": "Fresh ACCDB with Employees, PayStubs, and TaxBrackets (including boundary rows where GrossPay == MinGross and GrossPay == MaxGross, plus an employee with no paystub). Records field metadata and all rows for (a) FROM (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID), TaxBrackets AS b, (b) reversed comma order FROM TaxBrackets AS b, (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID), (c) three LEFT JOIN + comma cross-join variants (parenthesized with p in WHERE, parenthesized without p in WHERE, unparenthesized — all returning DAO 3296), and (d) unparenthesized FROM PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID, TaxBrackets AS b.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-mixed-from.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Employees (EmpID LONG CONSTRAINT PK_Emp PRIMARY KEY, EmpName TEXT(30), Dept TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE PayStubs (StubID LONG CONSTRAINT PK_Stub PRIMARY KEY, EmpID LONG, GrossPay CURRENCY, TaxWithheld CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TaxBrackets (BracketID LONG CONSTRAINT PK_Bracket PRIMARY KEY, TierName TEXT(20), MinGross CURRENCY, MaxGross CURRENCY, TaxRate DOUBLE)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (1, 'Alice', 'Eng')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (2, 'Bob', 'Eng')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (3, 'Carol', 'Sales')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Employees (EmpID, EmpName, Dept) VALUES (4, 'Dave', 'Ops')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TaxBrackets (BracketID, TierName, MinGross, MaxGross, TaxRate) VALUES (1, 'Low', 0, 1000, 0.1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TaxBrackets (BracketID, TierName, MinGross, MaxGross, TaxRate) VALUES (2, 'Mid', 1000, 5000, 0.2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TaxBrackets (BracketID, TierName, MinGross, MaxGross, TaxRate) VALUES (3, 'High', 5000, 99999, 0.3)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay, TaxWithheld) VALUES (10, 1, 0, 0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay, TaxWithheld) VALUES (11, 1, 1000, 200)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay, TaxWithheld) VALUES (12, 2, 2500.50, 500.10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay, TaxWithheld) VALUES (13, 3, 5000, 1500)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO PayStubs (StubID, EmpID, GrossPay, TaxWithheld) VALUES (14, 3, 99999, 30000)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "after-seed", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q81-mixed-from.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-mixed-from.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "dbr"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT p.StubID, e.EmpName, p.GrossPay, b.TierName, Round(p.GrossPay * b.TaxRate, 2) AS ExpectedTax, p.TaxWithheld, p.GrossPay - p.TaxWithheld AS CalcNet FROM (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID), TaxBrackets AS b WHERE p.GrossPay >= b.MinGross AND p.GrossPay < b.MaxGross ORDER BY p.StubID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsa"},
+    {"op": "loopUntil", "target": "rsa", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsa", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsa", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsa", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsa"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT p.StubID, e.EmpName, p.GrossPay, b.TierName, Round(p.GrossPay * b.TaxRate, 2) AS ExpectedTax, p.TaxWithheld, p.GrossPay - p.TaxWithheld AS CalcNet FROM TaxBrackets AS b, (PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID) WHERE p.GrossPay >= b.MinGross AND p.GrossPay < b.MaxGross ORDER BY p.StubID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsb"},
+    {"op": "loopUntil", "target": "rsb", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsb", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsb", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsb", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsb"},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT e.EmpID, e.EmpName, p.StubID, p.GrossPay, b.TierName FROM (Employees AS e LEFT JOIN PayStubs AS p ON e.EmpID = p.EmpID), TaxBrackets AS b WHERE (p.GrossPay IS NULL AND b.BracketID = 1) OR (p.GrossPay >= b.MinGross AND p.GrossPay < b.MaxGross) ORDER BY e.EmpID, p.StubID"},
+      {"type": "i4", "value": 4}
+    ]},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT e.EmpID, e.EmpName, p.StubID, p.GrossPay, b.TierName FROM (Employees AS e LEFT JOIN PayStubs AS p ON e.EmpID = p.EmpID), TaxBrackets AS b WHERE b.BracketID = 1 ORDER BY e.EmpID, p.StubID"},
+      {"type": "i4", "value": 4}
+    ]},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT e.EmpID, e.EmpName, p.StubID, b.TierName FROM Employees AS e LEFT JOIN PayStubs AS p ON e.EmpID = p.EmpID, TaxBrackets AS b WHERE b.BracketID = 1 ORDER BY e.EmpID, p.StubID"},
+      {"type": "i4", "value": 4}
+    ]},
+
+    {"op": "invoke", "target": "dbr", "member": "OpenRecordset", "kind": "method", "args": [
+      {"type": "bstr", "text": "SELECT p.StubID, e.EmpName, b.TierName FROM PayStubs AS p INNER JOIN Employees AS e ON p.EmpID = e.EmpID, TaxBrackets AS b WHERE p.GrossPay >= b.MinGross AND p.GrossPay < b.MaxGross ORDER BY p.StubID"},
+      {"type": "i4", "value": 4}
+    ], "bind": "rsd"},
+    {"op": "loopUntil", "target": "rsd", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rsd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fs"},
+      {"op": "forEachItem", "target": "fs", "bind": "f", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fs"},
+      {"op": "invoke", "target": "rsd", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rsd", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rsd"},
+
+    {"op": "invoke", "target": "dbr", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbr"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

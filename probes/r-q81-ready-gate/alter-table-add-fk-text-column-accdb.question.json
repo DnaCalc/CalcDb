@@ -1,0 +1,116 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q81-ready-gate/alter-table-add-fk-text-column-accdb",
+  "bookRefs": ["R-CAT-1", "R-DDL-1", "R-SQL-2"],
+  "description": "Fresh ACCDB with Currencies(CcyCode TEXT(3) PK), FxRates, FxTrades, FxAudit, FxWide(TEXT(5)), ShortParent/ShortChild(SHORT), and GuidParent/GuidChild(GUID). Captures full page bytes before and after ALTER TABLE ADD CONSTRAINT FOREIGN KEY on TEXT(3) via DAO (plain succeeds; ON UPDATE CASCADE ON DELETE CASCADE returns DAO 3289) and via ADO ANSI-92 (ON UPDATE CASCADE ON DELETE CASCADE and ON DELETE CASCADE both succeed), tests valid insert, invalid FK insert (3201), parent update/delete refusal (3200) vs cascade, tests TEXT(5)->TEXT(3), SHORT->SHORT, and GUID->GUID FK creation, and reads back db.Relations metadata.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-alter-fk-text.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Currencies (CcyCode TEXT(3) CONSTRAINT PK_Ccy PRIMARY KEY, CcyName TEXT(30))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE FxRates (RateID COUNTER CONSTRAINT PK_FxR PRIMARY KEY, CcyCode TEXT(3), Rate DOUBLE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE FxTrades (TradeID COUNTER CONSTRAINT PK_FxT PRIMARY KEY, CcyCode TEXT(3), Amount CURRENCY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE FxAudit (AuditID COUNTER CONSTRAINT PK_FxA PRIMARY KEY, CcyCode TEXT(3), [Note] TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE FxWide (WideID COUNTER CONSTRAINT PK_FxW PRIMARY KEY, CcyCode TEXT(5))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ShortParent (SID SHORT CONSTRAINT PK_SP PRIMARY KEY, Label TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE ShortChild (CID COUNTER CONSTRAINT PK_SC PRIMARY KEY, SID SHORT)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE GuidParent (GID GUID CONSTRAINT PK_GP PRIMARY KEY, Label TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE GuidChild (CID COUNTER CONSTRAINT PK_GC PRIMARY KEY, GID GUID)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Currencies (CcyCode, CcyName) VALUES ('USD', 'US Dollar')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Currencies (CcyCode, CcyName) VALUES ('EUR', 'Euro')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Currencies (CcyCode, CcyName) VALUES ('GBP', 'British Pound')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO ShortParent (SID, Label) VALUES (1, 'one')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO GuidParent (GID, Label) VALUES ({guid {11111111-2222-3333-4444-555555555555}}, 'g1')"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+    {"op": "observeFiles", "label": "before-alter-1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q81-alter-fk-text.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-alter-fk-text.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE FxRates ADD CONSTRAINT FK_FxR_Ccy FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db1"},
+
+    {"op": "observeFiles", "label": "after-alter-fxrates", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p1", "file": "work:q81-alter-fk-text.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-alter-fk-text.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db2"},
+    {"op": "invoke", "target": "db2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE FxTrades ADD CONSTRAINT FK_FxT_Ccy FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode) ON UPDATE CASCADE ON DELETE CASCADE"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db2"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "cn"},
+    {"op": "invoke", "target": "cn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "cn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "cnp"},
+    {"op": "invoke", "target": "cnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "cds"},
+    {"op": "invoke", "target": "cds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q81-alter-fk-text.accdb"}]},
+    {"op": "release", "target": "cds"}, {"op": "release", "target": "cnp"},
+    {"op": "invoke", "target": "cn", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE FxTrades ADD CONSTRAINT FK_FxT_Ccy FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode) ON UPDATE CASCADE ON DELETE CASCADE"}]},
+    {"op": "invoke", "target": "cn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE FxAudit ADD CONSTRAINT FK_FxA_Ccy FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode) ON DELETE CASCADE"}]},
+    {"op": "invoke", "target": "cn", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "cn"},
+
+    {"op": "observeFiles", "label": "after-alter-fxtrades", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p2", "file": "work:q81-alter-fk-text.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q81-alter-fk-text.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db3"},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FxRates (CcyCode, Rate) VALUES ('USD', 1.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FxTrades (CcyCode, Amount) VALUES ('EUR', 250.00)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO FxRates (CcyCode, Rate) VALUES ('JPY', 150.0)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE Currencies SET CcyCode = 'USX' WHERE CcyCode = 'USD'"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM Currencies WHERE CcyCode = 'USD'"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE Currencies SET CcyCode = 'EUX' WHERE CcyCode = 'EUR'"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TradeID, CcyCode, Amount FROM FxTrades ORDER BY TradeID"}, {"type": "i4", "value": 4}], "bind": "rst1"},
+    {"op": "invoke", "target": "rst1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "rst1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rst1"},
+
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DELETE FROM Currencies WHERE CcyCode = 'EUX'"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TradeID, CcyCode, Amount FROM FxTrades ORDER BY TradeID"}, {"type": "i4", "value": 4}], "bind": "rst2"},
+    {"op": "invoke", "target": "rst2", "member": "EOF", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rst2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rst2"},
+
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE FxWide ADD CONSTRAINT FK_FxW_Ccy FOREIGN KEY (CcyCode) REFERENCES Currencies (CcyCode)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE ShortChild ADD CONSTRAINT FK_SC_SP FOREIGN KEY (SID) REFERENCES ShortParent (SID)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE GuidChild ADD CONSTRAINT FK_GC_GP FOREIGN KEY (GID) REFERENCES GuidParent (GID)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db3", "member": "Relations", "kind": "propertyGet", "args": [], "bind": "rels"},
+    {"op": "invoke", "target": "rels", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rels", "member": "Count", "kind": "propertyGet", "args": []},
+    {"op": "forEachItem", "target": "rels", "bind": "rel", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rel", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Table", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "ForeignTable", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Attributes", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rel", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rfs"},
+      {"op": "forEachItem", "target": "rfs", "bind": "rf", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "rf", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "rf", "member": "ForeignName", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "rfs"}
+    ]},
+    {"op": "release", "target": "rels"},
+
+    {"op": "invoke", "target": "db3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db3"},
+    {"op": "observeFiles", "label": "after-all", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p3", "file": "work:q81-alter-fk-text.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p3"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
