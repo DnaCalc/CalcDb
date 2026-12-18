@@ -200,6 +200,21 @@ public sealed class Wave133IsamCatComplexAutoNumRevTests
 
             int? docsId = frame.EnsureComplexColumnId(docs);
             Assert.Equal(1, docsId);
+
+            // Gate 4 Finding 1: a 0-valued complex cell must not short-circuit and return 0;
+            // it must reuse the positive sibling complex ID (1) or allocate >= 1.
+            Assert.True(frame.AssignNative(docs, new NativeValue(NativeKind.Long) { Integer = 0, Bits = 0 }).Succeeded);
+            Assert.Equal(1, frame.EnsureComplexColumnId(docs));
+
+            // If both complex cells hold 0, EnsureComplexColumnId allocates nextId >= 1 (2) and shares it.
+            Assert.True(frame.AssignNative(tags, new NativeValue(NativeKind.Long) { Integer = 0, Bits = 0 }).Succeeded);
+            Assert.True(frame.AssignNative(docs, new NativeValue(NativeKind.Long) { Integer = 0, Bits = 0 }).Succeeded);
+            Assert.Equal(2, frame.EnsureComplexColumnId(tags));
+            Assert.Equal(2, frame.EnsureComplexColumnId(docs));
+
+            // Restore shared ID 1 before committing to verify TDEF+28 stays 1 on reuse.
+            Assert.True(frame.AssignNative(tags, new NativeValue(NativeKind.Long) { Integer = 1, Bits = 1 }).Succeeded);
+            Assert.True(frame.AssignNative(docs, new NativeValue(NativeKind.Long) { Integer = 1, Bits = 1 }).Succeeded);
             UpdateOutcome upd = frame.Update();
             Assert.True(upd.Succeeded, upd.Detail ?? upd.Error?.ToString());
         }
@@ -333,11 +348,17 @@ public sealed class Wave133IsamCatComplexAutoNumRevTests
                 [new NewField("ID", NewFieldType.Long), new NewField("Code", NewFieldType.Text, Size: 10)],
                 SchemaRoute.Ado,
                 [new NewIndex("PK_GoodTextChk", ["ID"], PrimaryKey: true)],
-                CheckConstraint: new NewCheckConstraint("CK_GoodText", "Code", "Code <> 'bad'")),
+                CheckConstraint: new NewCheckConstraint("CK_GoodText", "Code", "  Code <> 'bad'  ")),
             FixedTsBits,
             FixedTsBits);
         Assert.True(goodText.Succeeded, goodText.Refused?.NotWritten ?? goodText.Accepted.Detail);
         s.Close();
+
+        // Gate 4 Finding 2: persisted Type = 9 Connect expression is trimmed, matching AddCheckConstraint.
+        CatalogSnapshot catAfterGood = CatalogBootstrap.Open(s.Cache, D, s.Pages, out _, readProperties: true)!;
+        IReadOnlyList<CheckConstraintCatalogEntry>? savedChecks = CheckConstraintCatalog.Read(s.Cache, D, catAfterGood, s.Pages, out string? savedFail);
+        Assert.Null(savedFail);
+        Assert.Contains(savedChecks!, c => c.Name == "CK_GoodText" && c.Expression == "Code <> 'bad'");
     }
 
     // -------------------------------------------------------------------------

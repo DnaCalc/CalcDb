@@ -819,7 +819,7 @@ public sealed class EditFrame : IDisposable
             return null;
         }
         ref EditCell cell = ref _cells[column.Ordinal];
-        if (cell.State != CellState.Unset && cell.Value.Kind == NativeKind.Long)
+        if (cell.State != CellState.Unset && cell.Value.Kind == NativeKind.Long && cell.Value.Integer > 0)
         {
             return (int)cell.Value.Integer;
         }

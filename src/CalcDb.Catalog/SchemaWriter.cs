@@ -1448,19 +1448,16 @@ public sealed partial class SchemaWriter
                     {
                         return new SchemaRefusal(null, $"CREATE TABLE index '{existingIdx.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
                     }
-                    if (request.Route != SchemaRoute.Dao)
+                    foreach (string fkField in fk.Fields)
                     {
-                        foreach (string fkField in fk.Fields)
+                        foreach (string idxField in existingIdx.Fields)
                         {
-                            foreach (string idxField in existingIdx.Fields)
+                            switch (FieldNameLookupClashOf(fkField, idxField, _sortOrder, out string? overlapUndecided))
                             {
-                                switch (FieldNameLookupClashOf(fkField, idxField, _sortOrder, out string? overlapUndecided))
-                                {
-                                    case FieldNameClash.Duplicate:
-                                        return new SchemaRefusal(null, $"CREATE TABLE 1-to-1 FOREIGN KEY '{fk.Name}' overlapping constraint '{existingIdx.Name}' on '{fkField}' is not recorded (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records ALTER TABLE PK-overlapping 1-to-1 FK only)");
-                                    case FieldNameClash.Undecided:
-                                        return new SchemaRefusal(null, overlapUndecided);
-                                }
+                                case FieldNameClash.Duplicate:
+                                    return new SchemaRefusal(null, $"CREATE TABLE 1-to-1 FOREIGN KEY '{fk.Name}' overlapping constraint '{existingIdx.Name}' on '{fkField}' is not recorded (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 records ALTER TABLE PK-overlapping 1-to-1 FK only)");
+                                case FieldNameClash.Undecided:
+                                    return new SchemaRefusal(null, overlapUndecided);
                             }
                         }
                     }
@@ -1529,7 +1526,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}' Database field: {chkDbFail ?? "exceeds inline LVAL limit"}");
             }
-            if (!TryEncodeCompressedLatin1Text(chk.Expression, out byte[]? chkConnPayload, out string? chkConnFail)
+            if (!TryEncodeCompressedLatin1Text(parsedChk.Expression, out byte[]? chkConnPayload, out string? chkConnFail)
                 || chkConnPayload!.Length > LongValuePlan.InlinePayloadMax)
             {
                 return new SchemaRefusal(null, $"CHECK constraint '{chk.Name}' Connect field: {chkConnFail ?? "exceeds inline LVAL limit"}");
@@ -2289,7 +2286,7 @@ public sealed partial class SchemaWriter
             {
                 names.Add(CheckPropName);
             }
-            byte[] chkBytes = System.Text.Encoding.Unicode.GetBytes(checkConstraint.Name + "\0" + checkConstraint.Expression + "\0\0");
+            byte[] chkBytes = System.Text.Encoding.Unicode.GetBytes(checkConstraint.Name + "\0" + checkConstraint.Expression.Trim() + "\0\0");
             var chkProp = new StoredProperty(CheckPropName, 1, NativeTypes.Memo, chkBytes);
             int objIdx = maps.FindIndex(m => m.Kind == PropertySectionKind.ObjectValues && m.MapName.Length == 0);
             if (objIdx >= 0)
@@ -12263,7 +12260,7 @@ public sealed partial class SchemaWriter
             string dbText = $"\u0001{(char)request.Name.Length}{request.Name}\u0001{(char)canonicalChkCol.Length}{canonicalChkCol}";
             string? connFail = null;
             if (!TryEncodeCompressedLatin1Text(dbText, out byte[]? dbPayload, out string? dbFail)
-                || !TryEncodeCompressedLatin1Text(chk.Expression, out byte[]? connPayload, out connFail))
+                || !TryEncodeCompressedLatin1Text(chk.Expression.Trim(), out byte[]? connPayload, out connFail))
             {
                 work.Fail($"CHECK constraint '{chk.Name}': {dbFail ?? connFail}");
                 return work.NotWritten();
