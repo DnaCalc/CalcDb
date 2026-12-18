@@ -188,10 +188,14 @@ internal static class UnionTypes
             3 => 2,
             4 or 6 => 4,
             5 or 7 or 8 => 8,
+            10 when types.Any(t => t != 10) => 255,
+            10 when arms.All(a => a.ColumnList[column].Size is 255 or null) && arms.Any(a => a.ColumnList[column].Size is 255) => 255,
+            // r-sql-13b/union-dedup-cross-type #75, #85, #95: all-expression Text/Null UNIONs report Field.Size 255.
+            10 when arms.All(a => a.ColumnList[column].Size is null && a.ColumnList[column].Origin == ColumnOrigin.Expression) => 255,
             // r-sql-1/union-binding (968666d2bf.a1 #58[1].2, #68[1].2, #78[1].2), r-sql-1/union-types & union-types-mdb
-            // (319d8d2279.a1 & 63df53cfcd.a1 #48[0].2), and r-sql-13b/union-dedup-cross-type (#75, #85, #95):
-            // Text (10) UNION columns uniformly report Field.Size = 255 across stored Text, mixed, and expression arms.
-            10 => 255,
+            // (319d8d2279.a1 & 63df53cfcd.a1 #48[0].2), and r-q-expr-sql/union-null-first (79a485d401.a1 #223[0].2):
+            // pure distinct UNION over Text arms reports Field.Size 255 (stored Text UNION ALL Text < 255 stays null).
+            10 when armAll.All(static all => !all) => 255,
             // r-sql-13b/union-all-numeric-ladder #267 (yn -> 1), #277 (l -> 4) and r-sql-1/union-types, union-types-mdb #499
             // (TEXT(60) t -> 120 UTF-16 bytes): pure UNION ALL widened to Memo reports the first arm's raw byte width.
             // r-sql-1/union-types, union-types-mdb #370 (t UNION m -> 0): pure distinct UNION widened to Memo reports 0.

@@ -769,9 +769,12 @@ internal static class CrosstabHeading
                 return new BoundPivotInEntry("<>", PivotInMatchKind.Null, null, false, 0, 0);
             }
             // evidence/r-sql-2-3/pivot-headings (68d1c68c44.a1 calls 53..58):
-            // PIVOT PN IN (1, '2', 3.0) over a Long (4) pivot column coerces an integer text literal ('2') to Long (2)
-            // while publishing its sanitized text heading ("2"). Non-Long pivot types and non-integer text literals stay Text.
-            if (pivotDaoType == 4 && int.TryParse(inner, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int parsedLong))
+            // PIVOT PN IN (1, '2', 3.0) over a Long (4) pivot column coerces a canonical unsigned integer text literal ('2')
+            // to Long (2) while publishing its sanitized text heading ("2"). Non-Long pivot types and signed/zero-padded/non-integer
+            // text literals stay Text.
+            if (pivotDaoType == 4
+                && (inner.Length == 1 || inner[0] != '0')
+                && int.TryParse(inner, NumberStyles.None, CultureInfo.InvariantCulture, out int parsedLong))
             {
                 return new BoundPivotInEntry(Sanitize(inner, trimTrailing: false), PivotInMatchKind.Number, inner, parsedLong != 0, parsedLong, 0, parsedLong);
             }

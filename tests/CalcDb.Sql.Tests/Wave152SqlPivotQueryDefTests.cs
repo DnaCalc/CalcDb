@@ -173,16 +173,17 @@ public sealed class Wave152SqlPivotQueryDefTests
             expectedSizes: [10, 8, 8],
             expectedRows: ["g1|20|10"]);
 
-        // Padded or fractional quoted text on Long does not match PN = 2.
+        // Scoping boundary (unprobed neighbours stay Text rather than coercing to Long):
+        // padded, fractional, signed, or zero-padded quoted text on Long does not coerce to PN = 2.
         AssertCrosstab(
             db,
-            "TRANSFORM Sum(Amt) SELECT Grp FROM P GROUP BY Grp PIVOT PN IN (' 2 ', '2.0')",
-            expectedNames: ["Grp", "2 ", "2_0"],
-            expectedTypes: [10, 7, 7],
-            expectedSizes: [10, 8, 8],
-            expectedRows: ["g1|NULL|NULL"]);
+            "TRANSFORM Sum(Amt) SELECT Grp FROM P GROUP BY Grp PIVOT PN IN (' 2 ', '2.0', '+2', '02')",
+            expectedNames: ["Grp", "2 ", "2_0", "+2", "02"],
+            expectedTypes: [10, 7, 7, 7, 7],
+            expectedSizes: [10, 8, 8, 8, 8],
+            expectedRows: ["g1|NULL|NULL|NULL|NULL"]);
 
-        // Double pivot column does not coerce quoted '2' (only Long is recorded).
+        // Scoping boundary: Double pivot column does not coerce quoted '2' (only Long is recorded).
         AssertCrosstab(
             db,
             "TRANSFORM Sum(Amt) SELECT Grp FROM P GROUP BY Grp PIVOT PD IN ('2')",
@@ -312,6 +313,9 @@ public sealed class Wave152SqlPivotQueryDefTests
     [InlineData("PARAMETERS pMin Long; TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S WHERE Amt >= pMin GROUP BY Grp PIVOT Piv;", true, "NotModelled.QueryDefCrosstabParameters")]
     [InlineData("TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv IN ('b', \"a\");", false, "NotModelled.QueryDefPivotIn")]
     [InlineData("TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv IN ('');", false, "NotModelled.QueryDefPivotIn")]
+    [InlineData("TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv IN (' ');", false, "NotModelled.QueryDefPivotIn")]
+    [InlineData("TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv IN ('a''b');", false, "NotModelled.QueryDefPivotIn")]
+    [InlineData("TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv IN (\"a\"\"b\");", false, "NotModelled.QueryDefPivotIn")]
     [InlineData("TRANSFORM Sum(Amt) AS SA SELECT Grp FROM S GROUP BY Grp PIVOT Piv IN ('b', 'a', 'zz');", true, "NotModelled.QueryDefPivotIn")]
     public void Create_sel_accdb_unrecorded_crosstab_querydef_neighbours_stay_refused(string sql, bool isAdoDdl, string expectedNotModelled)
     {
@@ -407,6 +411,14 @@ public sealed class Wave152SqlPivotQueryDefTests
             Assert.Equal(10, p5Small!.Columns[0].FieldType);
             Assert.Equal(255, p5Small.Columns[0].Size);
             Assert.Equal(["NULL", "", "a", "abc", "b", "c"], ExecuteRows(db, p5Small));
+        }
+
+        // Unrecorded neighbour: stored Text(<255) UNION ALL stored Text(<255) keeps Size null (not widened beyond pure distinct UNION).
+        using (BoundSelect? p5All = BoundSelect.Prepare("SELECT name AS v FROM L UNION ALL SELECT t FROM S", db, out SqlFailure? f5All))
+        {
+            Assert.Null(f5All);
+            Assert.Equal(10, p5All!.Columns[0].FieldType);
+            Assert.Null(p5All.Columns[0].Size);
         }
 
         // ut6 (call 56): Text UNION Memo binds as Type 12, Size 0 (#58[0].1, #58[0].2) and refuses 32-row Memo differing spellings.

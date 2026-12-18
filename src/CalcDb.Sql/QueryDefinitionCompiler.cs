@@ -1201,18 +1201,22 @@ public static class QueryDefinitionCompiler
             // and evidence/r-sql-2-3/create-sel-accdb (4f8e6789fe.a1 call 91 QXFixed; sealed fixture r-sql-2-3-sel-accdb.accdb):
             // DAO CreateQueryDef of TRANSFORM ... PIVOT expr In ("Q1","Q2",...) or PIVOT expr IN ('b', 'a', 'zz')
             // stores Attribute=9 Flag=1 Expression=pivotExpr and Attribute=6 Flag=1 Expression=full pivot clause text.
-            // Mixed quote styles, empty text literals, non-text literals, PARAMETERS+PIVOT IN, and ADO-DDL stay refused.
+            // Mixed quote styles, empty/whitespace-only or embedded-quote text literals, non-text literals, PARAMETERS+PIVOT IN, and ADO-DDL stay refused.
             bool admittedPivotIn = startFlag == 0
                 && select.Parameters.Count == 0
                 && !string.IsNullOrWhiteSpace(xtab.PivotClauseText)
                 && xtab.PivotIn is { Count: > 0 } pivotIn
                 && (pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
-                        && item.UnescapedText is { Length: > 0 }
+                        && !string.IsNullOrWhiteSpace(item.UnescapedText)
+                        && !item.UnescapedText.Contains('\'')
+                        && !item.UnescapedText.Contains('"')
                         && item.RawText.Length >= 2
                         && item.RawText[0] == '"'
                         && item.RawText[^1] == '"')
                     || pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
-                        && item.UnescapedText is { Length: > 0 }
+                        && !string.IsNullOrWhiteSpace(item.UnescapedText)
+                        && !item.UnescapedText.Contains('\'')
+                        && !item.UnescapedText.Contains('"')
                         && item.RawText.Length >= 2
                         && item.RawText[0] == '\''
                         && item.RawText[^1] == '\''));
