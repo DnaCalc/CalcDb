@@ -510,14 +510,22 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
             Assert.True(ReferenceEquals(td2, t2h));
             Assert.Equal("T2", TextOf(Get(t2h, "Name")));
 
-            // Calls 102-116: rename T2 -> T2Ren via t2h; old name 3265, new name returns SAME COM identity!
+            // Calls 102-116: rename T2 -> T2Ren via t2h; old name 3265, new name returns SAME COM identity, and C# Name reflects rename!
             Assert.Null(Put(t2h, "Name", "T2Ren").Failure);
+            Assert.Equal("T2Ren", td2.Name);
             Assert.Equal(baseSystemTableCount + 1, IntOf(Get(tds, "Count")));
             Assert.Equal(3265, Get(tds, "Item", "T2").Failure?.Number);
             (DispatchObject t2new, nint t2newPtr) = Take<DispatchObject>(Get(tds, "Item", "T2Ren"));
             Assert.Equal(td2Ptr, t2newPtr);
             Assert.True(ReferenceEquals(td2, t2new));
             Marshal.Release(t2newPtr);
+
+            // Gate 4 Finding #1 guardrail: re-appending a live attached TableDef (even after rename) fails 3010
+            // using the renamed name without creating a duplicate table or leaking the attached TableDefObject.
+            Failure? reappendFail = Method(tds, "Append", new DispatchArg(t2hPtr)).Failure;
+            Assert.Equal(3010, reappendFail?.Number);
+            Assert.Equal("DAO.TableDefs", reappendFail?.Source);
+            Assert.Equal(baseSystemTableCount + 1, IntOf(Get(tds, "Count")));
 
             // Calls 117-128: tds.Refresh() preserves exact COM identity under "T2Ren".
             Assert.Null(Method(tds, "Refresh").Failure);
@@ -561,6 +569,20 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
             Assert.Null(Method(db, "Execute", "INSERT INTO T VALUES (1, 0)", DbFailOnError).Failure);
             Assert.Null(Method(db, "Execute", "INSERT INTO T VALUES (2, 100)", DbFailOnError).Failure);
 
+            // Linked backend table prepared before CreateQueryDef so no deferred QueryDef commit is pending.
+            string backendPath = Path.Combine(_dir, "bi-neg-backend.accdb");
+            DatabaseObject beCreated = Recover<DatabaseObject>(Method(eng, "CreateDatabase", backendPath, DbLangGeneral, DbVersion120));
+            Assert.Null(Method(beCreated, "Execute", "CREATE TABLE TB (ID LONG CONSTRAINT PK_TB PRIMARY KEY, B BIGINT)", DbFailOnError).Failure);
+            Assert.Null(Method(beCreated, "Execute", "INSERT INTO TB VALUES (1, 0)", DbFailOnError).Failure);
+            Assert.Null(Method(beCreated, "Close").Failure);
+
+            (NewTableDefObject lk, nint lkPtr) = Take<NewTableDefObject>(Method(db, "CreateTableDef", "TLk"));
+            Assert.Null(Put(lk, "Connect", ";DATABASE=" + backendPath).Failure);
+            Assert.Null(Put(lk, "SourceTableName", "TB").Failure);
+            DefinitionCollection tds = Recover<DefinitionCollection>(Get(db, "TableDefs"));
+            Assert.Null(Method(tds, "Append", new DispatchArg(lkPtr)).Failure);
+            Marshal.Release(lkPtr);
+
             // 1. Temporary QueryDef (not saved) stays refused.
             QueryDefObject qTemp = Recover<QueryDefObject>(Method(db, "CreateQueryDef", "", "PARAMETERS p BigInt; SELECT ID, B FROM T WHERE B = p ORDER BY ID;"));
             Assert.Null(Put(Recover<ParameterObject>(Get(Recover<DefinitionCollection>(Get(qTemp, "Parameters")), "Item", "p")), "Value", 100).Failure);
@@ -592,6 +614,7 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
                 ("QDistinct", "PARAMETERS p BigInt; SELECT DISTINCT ID, B FROM T WHERE B = p ORDER BY ID;"),
                 ("QTop", "PARAMETERS p BigInt; SELECT TOP 1 ID, B FROM T WHERE B = p ORDER BY ID;"),
                 ("QOrderParam", "PARAMETERS p BigInt; SELECT ID, B FROM T WHERE B = p ORDER BY p;"),
+                ("QUnusedParam", "PARAMETERS p BigInt; SELECT ID, B FROM T ORDER BY ID;"),
             ];
             foreach ((string qName, string sql) in refusedSingleParamQueries)
             {
@@ -608,11 +631,15 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
             Assert.Null(Put(Recover<ParameterObject>(Get(mixPs, "Item", "q")), "Value", 1).Failure);
             AssertRefusedBigInt(Method(qMix, "OpenRecordset", DbOpenSnapshot));
 
-            // 6. QBiRange neighbours: non-positive lower bound (0, 0), inverted bounds (10, 5), Null bound, NOT BETWEEN, projected param.
+            // 6. QBiRange neighbours: unrecorded positive range (1, 10), non-positive (0, 0), inverted (10, 5), Null bound, NOT BETWEEN, projected param.
             QueryDefObject qRange = Recover<QueryDefObject>(Method(db, "CreateQueryDef", "QRange", "PARAMETERS pLo BigInt, pHi BigInt; SELECT ID, B FROM T WHERE B BETWEEN pLo AND pHi ORDER BY ID;"));
             DefinitionCollection rPs = Recover<DefinitionCollection>(Get(qRange, "Parameters"));
             ParameterObject pLo = Recover<ParameterObject>(Get(rPs, "Item", "pLo"));
             ParameterObject pHi = Recover<ParameterObject>(Get(rPs, "Item", "pHi"));
+
+            Assert.Null(Put(pLo, "Value", 1).Failure);
+            Assert.Null(Put(pHi, "Value", 10).Failure);
+            AssertRefusedBigInt(Method(qRange, "OpenRecordset", DbOpenSnapshot));
 
             Assert.Null(Put(pLo, "Value", 0).Failure);
             Assert.Null(Put(pHi, "Value", 0).Failure);
@@ -628,19 +655,65 @@ public sealed unsafe class Wave145DaoBigIntDt2ParamsHeldTdefsTests : IDisposable
 
             QueryDefObject qNotBw = Recover<QueryDefObject>(Method(db, "CreateQueryDef", "QNotBw", "PARAMETERS pLo BigInt, pHi BigInt; SELECT ID, B FROM T WHERE B NOT BETWEEN pLo AND pHi ORDER BY ID;"));
             DefinitionCollection nbPs = Recover<DefinitionCollection>(Get(qNotBw, "Parameters"));
-            Assert.Null(Put(Recover<ParameterObject>(Get(nbPs, "Item", "pLo")), "Value", 10).Failure);
-            Assert.Null(Put(Recover<ParameterObject>(Get(nbPs, "Item", "pHi")), "Value", 100).Failure);
+            Assert.Null(Put(Recover<ParameterObject>(Get(nbPs, "Item", "pLo")), "Value", 2147483647).Failure);
+            Assert.Null(Put(Recover<ParameterObject>(Get(nbPs, "Item", "pHi")), "Value", "9223372036854775807").Failure);
             AssertRefusedBigInt(Method(qNotBw, "OpenRecordset", DbOpenSnapshot));
 
             QueryDefObject qRangeProj = Recover<QueryDefObject>(Method(db, "CreateQueryDef", "QRangeProj", "PARAMETERS pLo BigInt, pHi BigInt; SELECT ID, B, pLo AS lo FROM T WHERE B BETWEEN pLo AND pHi ORDER BY ID;"));
             DefinitionCollection rpPs = Recover<DefinitionCollection>(Get(qRangeProj, "Parameters"));
-            Assert.Null(Put(Recover<ParameterObject>(Get(rpPs, "Item", "pLo")), "Value", 10).Failure);
-            Assert.Null(Put(Recover<ParameterObject>(Get(rpPs, "Item", "pHi")), "Value", 100).Failure);
+            Assert.Null(Put(Recover<ParameterObject>(Get(rpPs, "Item", "pLo")), "Value", 2147483647).Failure);
+            Assert.Null(Put(Recover<ParameterObject>(Get(rpPs, "Item", "pHi")), "Value", "9223372036854775807").Failure);
             AssertRefusedBigInt(Method(qRangeProj, "OpenRecordset", DbOpenSnapshot));
+
+            // 7. Gate 4 Finding #3: linked table source stays refused.
+            QueryDefObject qLk = Recover<QueryDefObject>(Method(db, "CreateQueryDef", "QLkBi", "PARAMETERS p BigInt; SELECT ID, B FROM TLk WHERE B = p ORDER BY ID;"));
+            Assert.Null(Put(Recover<ParameterObject>(Get(Recover<DefinitionCollection>(Get(qLk, "Parameters")), "Item", "p")), "Value", 100).Failure);
+            AssertRefusedBigInt(Method(qLk, "OpenRecordset", DbOpenSnapshot));
+
+            // Close so deferred QueryDef catalog commits flush cleanly before reopening for BeginTrans & ReadOnly checks.
+            Assert.Null(Method(db, "Close").Failure);
+
+            // 8. Gate 4 Finding #3: non-zero BeginTrans depth stays refused.
+            DatabaseObject dbTxn = Recover<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));
+            try
+            {
+                QueryDefObject qTxn = Recover<QueryDefObject>(Get(Recover<DefinitionCollection>(Get(dbTxn, "QueryDefs")), "Item", "QEq"));
+                Assert.Null(Put(Recover<ParameterObject>(Get(Recover<DefinitionCollection>(Get(qTxn, "Parameters")), "Item", "p")), "Value", 100).Failure);
+                WorkspaceObject ws = Recover<WorkspaceObject>(Get(Recover<WorkspacesObject>(Get(eng, "Workspaces")), "Item", 0));
+                Assert.Null(Method(ws, "BeginTrans").Failure);
+                try
+                {
+                    AssertRefusedBigInt(Method(qTxn, "OpenRecordset", DbOpenSnapshot));
+                }
+                finally
+                {
+                    Assert.Null(Method(ws, "Rollback").Failure);
+                }
+            }
+            finally
+            {
+                Assert.Null(Method(dbTxn, "Close").Failure);
+            }
+
+            // 9. Gate 4 Finding #3: ReadOnly Database stays refused.
+            DatabaseObject dbRo = Recover<DatabaseObject>(Method(eng, "OpenDatabase", path, false, true));
+            try
+            {
+                QueryDefObject qRo = Recover<QueryDefObject>(Get(Recover<DefinitionCollection>(Get(dbRo, "QueryDefs")), "Item", "QEq"));
+                Assert.Null(Put(Recover<ParameterObject>(Get(Recover<DefinitionCollection>(Get(qRo, "Parameters")), "Item", "p")), "Value", 100).Failure);
+                AssertRefusedBigInt(Method(qRo, "OpenRecordset", DbOpenSnapshot));
+            }
+            finally
+            {
+                Assert.Null(Method(dbRo, "Close").Failure);
+            }
         }
         finally
         {
-            Assert.Null(Method(db, "Close").Failure);
+            if (!db.Closed)
+            {
+                Assert.Null(Method(db, "Close").Failure);
+            }
         }
     }
 

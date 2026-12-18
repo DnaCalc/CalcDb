@@ -22,7 +22,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => ForwardOrDraft(self, "Name", InvokeKind.PropertyGet, args, t => Text(t.Name)))
         // A draft's Name put is kept and read back (draft-tabledef-field: Name = "D1x", then "D1x"); a name is checked at Append.
-        .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, t => { t.Name = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
+        .Put("Name", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Name", InvokeKind.PropertyPut, args, t => { t._draftName = Args.Text(value) ?? ""; return CallResult.Nothing; }); })
         .Get("Attributes", (self, args) => ForwardOrDraft(self, "Attributes", InvokeKind.PropertyGet, args, t => Int32(t._draftAttributes)))
         .Put("Attributes", (self, args) => { nint value = args[^1]; return ForwardOrDraft(self, "Attributes", InvokeKind.PropertyPut, args, t => t.SetDraftAttributes(value)); })
         .Get("Connect", (self, args) => ForwardOrDraft(self, "Connect", InvokeKind.PropertyGet, args, t => Text(t._connect)))
@@ -76,6 +76,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         .Method("OpenRecordset", static (self, args) => ForwardOrDraft(self, "OpenRecordset", InvokeKind.Method, args, _ => CallResult.Fail(Failure.NotModelled("NotModelled.DraftTableDefOpenRecordset", "TableDef.OpenRecordset on a draft (unappended) TableDef is not recorded"))));
 
     private readonly DatabaseObject _database;
+    private string _draftName;
     private PropertiesObject? _properties;
     private ulong? _appendedDateBits;
     private TableDefObject? _attachedTableDef;
@@ -89,7 +90,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     public NewTableDefObject(DatabaseObject database, string name, int attributes = 0, string sourceTableName = "", string connect = "") : base(Decl, Vtable, database.Engine, "DAO.TableDef")
     {
         _database = database;
-        Name = name;
+        _draftName = name;
         _draftAttributes = attributes;
         _sourceTableName = sourceTableName;
         _connect = connect;
@@ -98,7 +99,7 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         Indexes = new NewIndexesObject(this);
     }
 
-    public string Name { get; private set; }
+    public string Name => _attachedTableDef?.Name ?? _draftName;
 
     public string Connect => _connect;
 
@@ -134,6 +135,8 @@ internal sealed unsafe class NewTableDefObject : DaoObject
     internal void Attach(TableDefObject attachedTable, DefinitionCollection? ownerCollection = null)
     {
         attachedTable.AddRef();
+        _attachedTableDefs?.Released(this);
+        _attachedTableDef?.Release();
         _attachedTableDef = attachedTable;
         _attachedTableDefs = ownerCollection;
         _properties?.SetForwardTarget(() => _attachedTableDef is { } t

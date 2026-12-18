@@ -3506,6 +3506,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("TableDefs.Append of an argument that is not a CalcDb draft TableDef"));
         }
+        if (draft.AttachedTableDef is not null)
+        {
+            if (tableDefs.ContainsName(draft.Name))
+            {
+                return tableDefs.Fail(3010, DaoErrors.TableExists(draft.Name));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.TableDefsReappendAttached",
+                $"TableDefs.Append of an already-appended deleted TableDef '{draft.Name}' is not recorded"));
+        }
         if (draft.Connect.Length > 0 || draft.SourceTableName.Length > 0)
         {
             return AppendLinkedTableDef(tableDefs, draft);

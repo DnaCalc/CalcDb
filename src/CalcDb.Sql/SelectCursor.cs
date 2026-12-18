@@ -503,7 +503,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <list type="bullet">
     ///   <item>Projection-only single BigInt param (<c>QBiProj</c>, <c>evidence/r-q79-ready-gate/querydef-bigint-dt2-sql-readback</c> <c>121853796c.a1</c> #62): non-Null <c>VT_I8</c> evaluates as <c>VT_I8 0</c>.</item>
     ///   <item>Single-table <c>WHERE &lt;BigIntCol&gt; = p</c> (<c>QBi</c> <c>121853796c.a1</c> #45/#51, <c>QBiSel</c> <c>evidence/r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb</c> <c>20a9cbf2ff.a2</c> #49..#137): non-Null <c>VT_I8</c> evaluates as <c>VT_I8 0</c> (preserving <c>VarType(p) = 20</c>, <c>TypeName(p) = "LongLong"</c>), <c>VT_NULL</c> stays <c>VT_NULL</c> (0 rows).</item>
-    ///   <item>Single-table <c>WHERE &lt;BigIntCol&gt; BETWEEN pLo AND pHi</c> (<c>QBiRange</c> <c>20a9cbf2ff.a2</c> #169): two positive <c>VT_I8</c> bounds (<c>0 &lt; pLo &lt;= pHi</c>) open empty (<c>EOF = -1</c>) with bound column metadata.</item>
+    ///   <item>Single-table <c>WHERE &lt;BigIntCol&gt; BETWEEN pLo AND pHi</c> (<c>QBiRange</c> <c>20a9cbf2ff.a2</c> #169): recorded bounds <c>(2147483647, 9223372036854775807)</c> open empty (<c>EOF = -1</c>) with bound column metadata.</item>
     /// </list>
     /// </summary>
     private static bool TryBindRecordedBigIntParameters(
@@ -590,15 +590,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     failure = Refuse($"WHERE-less BigInt parameter with variant type {(VarType)raw0.Vt} is not recorded");
                     return false;
                 }
+                bool projectsParam = false;
                 for (int i = 0; i < plan.Columns.Count; i++)
                 {
                     ResultColumn col = plan.Columns[i];
-                    if (col.Origin != ColumnOrigin.BaseColumn
-                        && !(col.Origin == ColumnOrigin.Parameter && col.Program.BareSlot == BoundSelect.ParameterSlot0))
+                    if (col.Origin == ColumnOrigin.Parameter && col.Program.BareSlot == BoundSelect.ParameterSlot0)
+                    {
+                        projectsParam = true;
+                        continue;
+                    }
+                    if (col.Origin != ColumnOrigin.BaseColumn)
                     {
                         failure = Refuse($"projection column '{col.Name}' on WHERE-less BigInt SELECT is not recorded");
                         return false;
                     }
+                }
+                if (!projectsParam)
+                {
+                    failure = Refuse("WHERE-less BigInt SELECT that does not project the BigInt parameter is not recorded");
+                    return false;
                 }
                 overriddenValues = [new NativeVariant { Vt = (ushort)VarType.I8, Int64 = 0 }];
                 return true;
@@ -662,9 +672,9 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             NativeVariant rawLo = parameters![0]!.Value;
             NativeVariant rawHi = parameters![1]!.Value;
-            if (rawLo.Vt != (ushort)VarType.I8 || rawHi.Vt != (ushort)VarType.I8 || rawLo.Int64 <= 0 || rawHi.Int64 < rawLo.Int64)
+            if (rawLo.Vt != (ushort)VarType.I8 || rawHi.Vt != (ushort)VarType.I8 || rawLo.Int64 != int.MaxValue || rawHi.Int64 != long.MaxValue)
             {
-                failure = Refuse($"BigInt BETWEEN parameter bounds ({(VarType)rawLo.Vt}:{rawLo.Int64}, {(VarType)rawHi.Vt}:{rawHi.Int64}) outside recorded positive range (0 < pLo <= pHi) are not recorded");
+                failure = Refuse($"BigInt BETWEEN parameter bounds ({(VarType)rawLo.Vt}:{rawLo.Int64}, {(VarType)rawHi.Vt}:{rawHi.Int64}) outside recorded (2147483647, 9223372036854775807) are not recorded");
                 return false;
             }
             overriddenValues =
@@ -705,7 +715,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         node.Kind == SyntaxKind.Name && node.Text is { Length: > 0 } text && parameter.Is(text);
 
     private static bool IsVarTypeOrTypeNameOfParam(SyntaxNode? root, QueryParameter parameter) =>
-        root is { Kind: SyntaxKind.Call, Text: { Length: > 0 } fn, Items.Count: 1 }
+        root is { Kind: SyntaxKind.Call, Bracketed: false, RawText: null, Text: { Length: > 0 } fn, Items.Count: 1 }
         && (fn.Equals("VarType", StringComparison.OrdinalIgnoreCase) || fn.Equals("TypeName", StringComparison.OrdinalIgnoreCase))
         && IsParameterName(root.Items[0], parameter);
 

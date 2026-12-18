@@ -1323,7 +1323,10 @@ internal static unsafe class SelectRoute
         {
             scanDatabase = database.Sql;
         }
-        SelectCursor? cursor = SelectCursor.Open(plan, scanDatabase, kind, values, out failure, derived: derived, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters);
+        bool linkedBigIntSource = plan.Sources.Count == 1
+            && plan.Sources[0].Table is { } singleTable
+            && database.Sql.IsLinkedTargetTable(singleTable);
+        SelectCursor? cursor = SelectCursor.Open(plan, scanDatabase, kind, values, out failure, derived: derived, allowRecordedDaoBigIntParameters: allowRecordedDaoBigIntParameters && !linkedBigIntSource);
         if (cursor is null)
         {
             linkedScope?.Dispose();
