@@ -186,12 +186,14 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", getRowsRefusal.Description, StringComparison.Ordinal);
         OkVoid(Method(snap3, "Close"));
 
-        // Unrecorded neighbour: SELECT Dynaset (type=2) Field.Value on non-ASCII DATETIME2 stays refused by name.
+        // Recorded neighbour (evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb 1f7121b281.a1 #283):
+        // SELECT Dynaset (type=2) Field.Value on non-ASCII DATETIME2 returns null-pointer VT_BSTR with zero DBEngine.Errors.
         SelectRecordsetObject dyn = As<SelectRecordsetObject>(Method(dbr, "OpenRecordset", "SELECT ID, D FROM T WHERE ID = 3", 2));
         DispatchObject dynD = As<DispatchObject>(Get(As<DispatchObject>(Get(dyn, "Fields")), "Item", "D"));
-        Failure dynRefusal = Fail(Get(dynD, "Value"));
-        Assert.Equal(FailureKind.NotModelled, dynRefusal.Kind);
-        Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", dynRefusal.Description, StringComparison.Ordinal);
+        CallResult dynVal = Get(dynD, "Value");
+        Assert.True(dynVal.Failure is null, dynVal.Failure?.Description);
+        AssertNullBstr(dynVal);
+        Assert.Equal(0, DaoErrorCount(eng));
         OkVoid(Method(dyn, "Close"));
 
         // Unrecorded neighbour: SELECT ForwardOnly (type=8) Field.Value on non-ASCII DATETIME2 stays refused by name.
@@ -202,7 +204,8 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", fwdRefusal.Description, StringComparison.Ordinal);
         OkVoid(Method(fwd, "Close"));
 
-        // Unrecorded neighbour: Table-direct DAO Recordset (type=1) on non-ASCII DATETIME2 stays refused by name.
+        // Recorded neighbour (evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb 1f7121b281.a1 #251):
+        // Table-direct DAO Recordset (type=1) Field.Value on non-ASCII DATETIME2 returns null-pointer VT_BSTR with zero DBEngine.Errors.
         DaoRecordsetObject tbl = As<DaoRecordsetObject>(Method(dbr, "OpenRecordset", "T", 1));
         while (!BoolOf(Get(tbl, "EOF")) && Int32Of(Get(As<DispatchObject>(Get(As<DispatchObject>(Get(tbl, "Fields")), "Item", "ID")), "Value")) != 3)
         {
@@ -210,9 +213,17 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         }
         Assert.False(BoolOf(Get(tbl, "EOF")));
         DispatchObject tblD = As<DispatchObject>(Get(As<DispatchObject>(Get(tbl, "Fields")), "Item", "D"));
-        Failure tblRefusal = Fail(Get(tblD, "Value"));
-        Assert.Equal(FailureKind.NotModelled, tblRefusal.Kind);
-        Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", tblRefusal.Description, StringComparison.Ordinal);
+        CallResult tblVal = Get(tblD, "Value");
+        Assert.True(tblVal.Failure is null, tblVal.Failure?.Description);
+        AssertNullBstr(tblVal);
+        Assert.Equal(0, DaoErrorCount(eng));
+        // Unrecorded neighbours on Table-type: Collect & GetRows stay refused by name.
+        Failure tblCollectRefusal = Fail(Get(tbl, "Collect", "D"));
+        Assert.Equal(FailureKind.NotModelled, tblCollectRefusal.Kind);
+        Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", tblCollectRefusal.Description, StringComparison.Ordinal);
+        Failure tblGetRowsRefusal = Fail(Method(tbl, "GetRows", 1));
+        Assert.Equal(FailureKind.NotModelled, tblGetRowsRefusal.Kind);
+        Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", tblGetRowsRefusal.Description, StringComparison.Ordinal);
         OkVoid(Method(tbl, "Close"));
 
         OkVoid(Method(dbr, "Close"));

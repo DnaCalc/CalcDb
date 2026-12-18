@@ -53,6 +53,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     internal bool IsFailedAddPutNumericRead => _failedAddPut && _failedAddPutRead && _failedAddPutIsNumeric;
     private bool _failedDelete;
     private HashSet<int>? _pendingDateTime2BstrColumns;
+    private HashSet<int>? _corruptDateTime2ReadOrdinals;
     private bool _hasKeysetShapeMutated;
     private int _recordStatus;
     private OwnedVariant[]? _originalSnapshot;
@@ -719,6 +720,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             return SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
         }
+        if (!isClientCursor && !editing && col.TypeCode == NativeTypes.ExtendedDateTime
+            && TryFailServerDateTime2Read(ordinal, desc, raw.Value, out failure))
+        {
+            return null;
+        }
         return AdoFieldValues.FromNative(raw.Value, desc, isClientCursor, out failure);
     }
 
@@ -779,7 +785,94 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             OwnedVariant? cx = SelectRowSource.ReadComplexFieldValue(_session, desc, raw.Value, out failure);
             return cx is null ? default : CallResult.Of(cx);
         }
+        if (!isClientCursor && !editing && col.TypeCode == NativeTypes.ExtendedDateTime
+            && TryFailServerDateTime2Read(ordinal, desc, raw.Value, out failure))
+        {
+            return default;
+        }
         return AdoFieldValues.CallResultFromNative(raw.Value, desc, isClientCursor, out failure);
+    }
+
+    private bool IsRecordedOptimisticSelectKeyset => _frame is not null && !_lockPessimistic && !_fromTable && !_fromSavedQuery;
+
+    private bool TryFailServerDateTime2Read(int ordinal, AdoFieldDescriptor desc, NativeValue rawValue, out Failure? failure)
+    {
+        failure = null;
+        if (_corruptDateTime2ReadOrdinals is { } prior && prior.Contains(ordinal))
+        {
+            // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #160-#174):
+            // the non-ASCII DATETIME2 row is the last row of the keyset; subsequent reads after 0x80040E39 on KeysetRowSource are not recorded.
+            failure = Failure.NotModelled(
+                "NotModelled.AdoKeysetCorruptDateTime2AfterError",
+                $"ADO server keyset read of DATETIME2 column '{desc.Name}' after a prior 0x80040E39 read failure is not recorded");
+            return true;
+        }
+        if (rawValue.Kind == NativeKind.Null)
+        {
+            return false;
+        }
+        if (rawValue.Kind == NativeKind.ExtendedDateTime
+            && rawValue.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
+            && !ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
+        {
+            if (IsRecordedOptimisticSelectKeyset)
+            {
+                // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #160-#169):
+                // Server Keyset (2, 1, 3) fails 0x80040E39 (ACE 3049, NativeError=-78972086, SQLState="3049", helpContext=5003049).
+                (_corruptDateTime2ReadOrdinals ??= []).Add(ordinal);
+                failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
+                return true;
+            }
+            failure = Failure.NotModelled(
+                "NotModelled.AdoCorruptDateTime2Read",
+                $"ADO server keyset read of non-ASCII DATETIME2 column '{desc.Name}' is only recorded on updatable (2, 1, 3) SQL SELECT cursors");
+            return true;
+        }
+        return false;
+    }
+
+    internal bool TryReadDateTime2ActualSize(int ordinal, out int actualSize, out Failure? failure)
+    {
+        actualSize = 0;
+        failure = null;
+        if (_corruptDateTime2ReadOrdinals is { } prior && prior.Contains(ordinal))
+        {
+            failure = Failure.NotModelled(
+                "NotModelled.AdoCorruptDateTime2ActualSize",
+                $"Field.ActualSize on server keyset DATETIME2 column '{_columns[ordinal].Name}' after a prior 0x80040E39 failure is not recorded");
+            return false;
+        }
+        ColumnDescriptor col = _columnMap[ordinal];
+        bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        FieldResult raw = editing ? _frame!.Read(col) : ReadStored(col);
+        if (!raw.Succeeded)
+        {
+            failure = MapReadFailure(raw);
+            return false;
+        }
+        if (raw.Value.Kind == NativeKind.Null)
+        {
+            actualSize = 0;
+            return true;
+        }
+        if (raw.Value.Kind == NativeKind.ExtendedDateTime
+            && raw.Value.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
+            && !ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
+        {
+            if (IsRecordedOptimisticSelectKeyset)
+            {
+                // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #159):
+                // Server Keyset (2, 1, 3) Field.ActualSize returns 42 on a non-ASCII 42-byte DBTIMESTAMP payload without error.
+                actualSize = ExtendedDateTimeCodec.PayloadBytes;
+                return true;
+            }
+            failure = Failure.NotModelled(
+                "NotModelled.AdoCorruptDateTime2ActualSize",
+                $"Field.ActualSize on non-ASCII DATETIME2 column '{_columns[ordinal].Name}' is only recorded on Forward-Only and (2, 1, 3) Keyset SQL SELECT cursors");
+            return false;
+        }
+        actualSize = ExtendedDateTimeCodec.PayloadBytes;
+        return true;
     }
 
     public OwnedVariant? ReadOriginalValue(int ordinal, bool isClientCursor, out Failure? failure)
@@ -869,17 +962,27 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Date)
         {
-            // evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb records ADO VT_DATE puts on unindexed DATETIME2 columns only.
+            // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #47-#67,
+            // after-ado-close page 49 IX_D & page 51): ADO AddNew/Update VT_DATE into a single-column non-unique ascending
+            // indexed DATETIME2 column stores the raw 42-byte DBTIMESTAMP and indexes it with the standard 55-byte chunk key.
+            // Unrecorded indexed neighbours (existing-row Edit, UNIQUE, DESC, or multi-column indexes) stay refused by name.
             foreach (PhysicalIndex idx in _table.PhysicalIndexes)
             {
                 foreach (IndexColumn ic in idx.Columns)
                 {
                     if (ic.PhysicalNumber == col.PhysicalNumber)
                     {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoIndexedDateTime2Put",
-                            $"Field.Value assignment of Date into indexed DATETIME2 column '{col.Name}' is not recorded");
-                        return false;
+                        bool recordedIndexedAddNew = _frame.Mode == EditMode.AddNew
+                            && idx.Columns.Count == 1
+                            && ic.Ascending
+                            && !idx.Unique(_session.Format.IndexDescriptor);
+                        if (!recordedIndexedAddNew)
+                        {
+                            refusal = Failure.NotModelled(
+                                "NotModelled.AdoIndexedDateTime2Put",
+                                $"Field.Value assignment of Date into indexed DATETIME2 column '{col.Name}' (mode={_frame.Mode}, cols={idx.Columns.Count}, asc={ic.Ascending}, unique={idx.Unique(_session.Format.IndexDescriptor)}) is not recorded");
+                            return false;
+                        }
                     }
                 }
             }

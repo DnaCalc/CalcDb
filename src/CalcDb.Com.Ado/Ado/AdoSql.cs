@@ -54,15 +54,50 @@ internal static class AdoSqlErrors
 
     /// <summary>
     /// Reading a non-ASCII 42-byte DATETIME2 value (written via ADO <c>VT_DATE</c>) through a forward-only server
-    /// ADO <c>Field.Value</c> (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c> 312634245f.a2
-    /// #210[2..7].1[1].1): fails <c>0x80040E39</c> (ACE 3049, helpContext=5003049) on <c>IID_IRowset</c>.
-    /// <c>Connection.Errors</c> (<c>NativeError</c>/<c>SQLState</c>) after <c>0x80040E39</c> is unprobed.
+    /// or server Keyset (2, 1, 3) ADO <c>Field.Value</c> (<c>evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb</c>
+    /// 312634245f.a2 #210[2..7].1[1].1; <c>evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb</c>
+    /// 1f7121b281.a1 #104-#113, #160-#169): fails <c>0x80040E39</c> (ACE 3049, helpContext=5003049,
+    /// NativeError=-78972086, SQLState="3049") on <c>IID_IRowset</c>.
     /// </summary>
-    public static Failure DateTime2CorruptReadFailure() => AdoObject.AceFailure(
+    public static MappedProviderError DateTime2CorruptReadFailure() => Make(
         AdoObject.HResultCorruptDateTime2,
         "Cannot open database ''. It may not be a database that your application recognizes, or the file may be corrupt.",
         5003049,
+        "3049",
+        -78972086,
         AdoObject.IidRowset);
+
+    /// <summary>
+    /// Client Static (3, 3, 1) <c>MoveNext</c> or <c>RecordCount</c> hitting a non-ASCII 42-byte DATETIME2 row
+    /// (<c>evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb</c> 1f7121b281.a1 #201-#210, #216):
+    /// Microsoft Cursor Engine <c>0x80004005</c> (<c>E_FAIL</c>), NativeError 0, SQLState "", helpContext 0, IErrorInfo guid Guid.Empty.
+    /// </summary>
+    public static MappedProviderError CursorEngineProviderEFail() => new(
+        AdoObject.CursorEngineFailure(AdoObject.HResultFail, "Data provider or other service returned an E_FAIL status."),
+        new AdoErrorEntry(
+            AdoObject.HResultFail,
+            AdoObject.CursorEngineSource,
+            "Data provider or other service returned an E_FAIL status.",
+            "",
+            0,
+            "",
+            0));
+
+    /// <summary>
+    /// Client Static (3, 3, 1) <c>Field.Value</c> on an ASCII DATETIME2 value whose ACE 0-based-month <c>DBTIMESTAMP</c>
+    /// cannot convert to OLE <c>VT_DATE</c> (<c>evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where</c>
+    /// c92cc58be8.a1 #235, #240): Microsoft Cursor Engine <c>0x80040E21</c>, NativeError 0, SQLState "", helpContext 0, IErrorInfo guid Guid.Empty.
+    /// </summary>
+    public static MappedProviderError CursorEngineDateTime2ConversionFailure() => new(
+        AdoObject.CursorEngineFailure(AdoObject.HResultErrorsOccurred, "Multiple-step operation generated errors. Check each status value."),
+        new AdoErrorEntry(
+            AdoObject.HResultErrorsOccurred,
+            AdoObject.CursorEngineSource,
+            "Multiple-step operation generated errors. Check each status value.",
+            "",
+            0,
+            "",
+            0));
 
     /// <summary>Empty command text on Recordset.Open (r-ado-1b/rs-open-by-properties #72).</summary>
     public static MappedProviderError CommandTextNotSet() => Make(
