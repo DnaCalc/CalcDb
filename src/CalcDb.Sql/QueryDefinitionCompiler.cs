@@ -406,6 +406,24 @@ public static class QueryDefinitionCompiler
                 {
                     return rightFailure;
                 }
+                if (join.Kind == JoinKind.Inner)
+                {
+                    if (HasNestedNonDirectOuterJoin(join.Left) || HasNestedNonDirectOuterJoin(join.Right))
+                    {
+                        return Open("NotModelled.QueryDefJoin", "CreateQueryDef of INNER JOIN over a non-direct outer join is not recorded");
+                    }
+                    // evidence/r-q84-ready-gate/sql-inner-over-chained-left-join-and-qdef-right-join-accdb (4cd1e8028b.a1 calls 28, 30, 31):
+                    // INNER JOIN referencing the Null-extended (right) side of a direct LEFT JOIN operand fails DAO 3296
+                    // ("JOIN expression not supported.") in CreateQueryDef; referencing the preserved (left) side is admitted.
+                    if (CheckInnerOverDirectOuterOperand(join.Left, join.On.Syntax.Root) is { } leftInnerCheck)
+                    {
+                        return leftInnerCheck;
+                    }
+                    if (CheckInnerOverDirectOuterOperand(join.Right, join.On.Syntax.Root) is { } rightInnerCheck)
+                    {
+                        return rightInnerCheck;
+                    }
+                }
                 string? leftKey = join.Left is NamedSource lNamed ? lNamed.ScopeName : FindEndpointKey(join.On.Syntax.Root, leftKeys);
                 string? rightKey = join.Right is NamedSource rNamed ? rNamed.ScopeName : FindEndpointKey(join.On.Syntax.Root, rightKeys);
                 if (leftKey is null || rightKey is null)
@@ -449,6 +467,49 @@ public static class QueryDefinitionCompiler
                 return Open("NotModelled.QueryDefSource", "CreateQueryDef with an unrecorded FROM source shape");
         }
     }
+
+    private static bool HasAnyOuterJoin(SourceSyntax node) =>
+        node is JoinSource j && (j.Kind != JoinKind.Inner || HasAnyOuterJoin(j.Left) || HasAnyOuterJoin(j.Right));
+
+    private static bool HasNestedNonDirectOuterJoin(SourceSyntax operand) =>
+        operand is JoinSource j && (HasAnyOuterJoin(j.Left) || HasAnyOuterJoin(j.Right));
+
+    private static QueryDefinitionCompilation? CheckInnerOverDirectOuterOperand(SourceSyntax operand, CalcDb.Expressions.SyntaxNode? onRoot)
+    {
+        if (operand is not JoinSource { Kind: not JoinKind.Inner } outer)
+        {
+            return null;
+        }
+        if (outer.Kind == JoinKind.Right)
+        {
+            return Open("NotModelled.QueryDefJoin", "CreateQueryDef of INNER JOIN over a RIGHT JOIN is not recorded");
+        }
+        var nullableKeys = new List<string>();
+        CollectScopeKeys(outer.Right, nullableKeys);
+        return OnReferencesAnyQualifier(onRoot, nullableKeys)
+            ? QueryDefinitionCompilation.Fail(SqlFailure.Ace(SqlPhase.Bind, 3296, "JOIN expression not supported."))
+            : null;
+    }
+
+    private static void CollectScopeKeys(SourceSyntax node, List<string> keys)
+    {
+        switch (node)
+        {
+            case NamedSource named:
+                keys.Add(named.ScopeName);
+                break;
+            case JoinSource join:
+                CollectScopeKeys(join.Left, keys);
+                CollectScopeKeys(join.Right, keys);
+                break;
+            case SubquerySource { Alias: { } alias }:
+                keys.Add(alias);
+                break;
+        }
+    }
+
+    private static bool OnReferencesAnyQualifier(CalcDb.Expressions.SyntaxNode? root, List<string> candidateKeys) =>
+        FindEndpointKey(root, candidateKeys) is not null;
 
     private static string? FindEndpointKey(CalcDb.Expressions.SyntaxNode? root, List<string> candidateKeys)
     {

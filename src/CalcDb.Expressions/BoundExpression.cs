@@ -3938,9 +3938,13 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     {
                         throw TooComplex(node.Text!, node.Offset, "NotModelled.SwitchArityLimit", $"Switch with {n} arguments in a criteria");
                     }
-                    if (n > 6)
+                    bool allowExpandedSwitch = Query && !calculatedColumn;
+                    int maxRecordedSwitchArgs = allowExpandedSwitch ? 12 : 6;
+                    if (n > maxRecordedSwitchArgs)
                     {
-                        throw Open("NotModelled.SwitchArityLimit", $"Switch with {n} arguments (up to 6 succeeds and 40 fails 3075 in r-expr-1b/cond-switch-choose-forms)");
+                        throw Open("NotModelled.SwitchArityLimit", allowExpandedSwitch
+                            ? $"Switch with {n} arguments (up to 12 succeeds in r-expr-1b/cond-switch-choose-forms and r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb; 40 fails 3075)"
+                            : $"Switch with {n} arguments in criteria (up to 6 succeeds in r-expr-1b/cond-switch-choose-forms)");
                     }
                     break;
                 case ExprFunction.Choose:

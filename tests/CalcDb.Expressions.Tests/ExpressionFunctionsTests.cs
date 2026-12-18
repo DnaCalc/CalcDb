@@ -542,7 +542,12 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Switch(True, 1, False, 1 / 0)", 11);
         AssertBindAce("Switch(True)", 3075);
         AssertBindAce("Switch(True, 1, 2)", 3075);
-        AssertBindOpen("Switch(False, 1, False, 2, False, 3, True, 4)", "NotModelled.SwitchArityLimit");
+        // evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb (380a351e88.a1 calls 17..28):
+        // Switch in Query admits even arity 2..12 (1..6 pairs); 14..38 in Query and >6 in Find stay NotModelled.SwitchArityLimit.
+        AssertInt32("Switch(False, 1, False, 2, False, 3, True, 4)", 4);
+        AssertBindOpen("Switch(False, 1, False, 2, False, 3, True, 4)", "NotModelled.SwitchArityLimit", FindContext);
+        string switch14 = "Switch(" + string.Join(", ", Enumerable.Range(1, 7).Select(i => $"False, {i}")) + ")";
+        AssertBindOpen(switch14, "NotModelled.SwitchArityLimit");
         string switch40 = "Switch(" + string.Join(", ", Enumerable.Range(1, 20).Select(i => $"False, {i}")) + ")";
         AssertBindAce(switch40, 3075, ExpressionMessages.ExpressionTooComplex);
 
@@ -775,11 +780,11 @@ public sealed class ExpressionFunctionsTests
         }
     }
 
-    private static void AssertBindOpen(string text, string expectedOpen)
+    private static void AssertBindOpen(string text, string expectedOpen, ExpressionContext? context = null)
     {
         using ExpressionSyntax syntax = ExpressionSyntax.Parse(text);
         Assert.Null(syntax.Failure);
-        using BoundExpression? expr = BoundExpression.Bind(syntax, Schema, QueryContext, out ExpressionFailure? failure);
+        using BoundExpression? expr = BoundExpression.Bind(syntax, Schema, context ?? QueryContext, out ExpressionFailure? failure);
         Assert.Null(expr);
         Assert.NotNull(failure);
         Assert.True(failure!.IsNotModelled);
