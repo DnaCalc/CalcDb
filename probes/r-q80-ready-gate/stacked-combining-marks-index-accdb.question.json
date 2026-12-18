@@ -1,0 +1,95 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q80-ready-gate/stacked-combining-marks-index-accdb",
+  "bookRefs": ["R-SORT-3", "II-05"],
+  "description": "Fresh ACCDB (GeneralLegacy 1033/0) table T(ID LONG PK, S TEXT(50)) with index IX_S on S. Inserts rows with stacked U+0301 combining acute accents on 'e': 0, 1, 10, 20, 21 (0x02+21*0x0C=0xFE), 22 (overflow: wrap 0x0A vs saturate 0xFF), 25 marks, plus e+21*U+0301+'a' and e+22*U+0301+'a'. Queries ORDER BY S, ID, WHERE S = 'e', and self-join S = S equality pairs, and captures full nativeRead keep: true page bytes including IX_S index leaf bytes.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q80-combining.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, S TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_S ON T (S)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "T"}, {"type": "i4", "value": 2}], "bind": "rs"},
+    {"op": "invoke", "target": "rs", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds"},
+    {"op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "ID"}], "bind": "fid"},
+    {"op": "invoke", "target": "flds", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "S"}], "bind": "fs"},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "6500"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 2}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "65000103"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 3}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "65000103010301030103010301030103010301030103"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "650001030103010301030103010301030103010301030103010301030103010301030103010301030103"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "6500010301030103010301030103010301030103010301030103010301030103010301030103010301030103"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 6}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "65000103010301030103010301030103010301030103010301030103010301030103010301030103010301030103"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 7}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "65000103010301030103010301030103010301030103010301030103010301030103010301030103010301030103010301030103"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 8}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "65000103010301030103010301030103010301030103010301030103010301030103010301030103010301036100"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "rs", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "fid", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 9}]},
+    {"op": "invoke", "target": "fs", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstrBytes", "hex": "650001030103010301030103010301030103010301030103010301030103010301030103010301030103010301036100"}]},
+    {"op": "invoke", "target": "rs", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "release", "target": "fs"}, {"op": "release", "target": "fid"}, {"op": "release", "target": "flds"},
+    {"op": "invoke", "target": "rs", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rs"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Len(S) AS L FROM T ORDER BY S, ID"}, {"type": "i4", "value": 4}], "bind": "q1"},
+    {"op": "invoke", "target": "q1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "q1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Len(S) AS L FROM T WHERE S = 'e' ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "q2"},
+    {"op": "invoke", "target": "q2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 20}]},
+    {"op": "invoke", "target": "q2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT COUNT(*) AS EqPairs FROM T AS a INNER JOIN T AS b ON a.S = b.S WHERE a.ID < b.ID"}, {"type": "i4", "value": 4}], "bind": "q3"},
+    {"op": "invoke", "target": "q3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 5}]},
+    {"op": "invoke", "target": "q3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q3"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "db"},
+
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "p0", "file": "work:q80-combining.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "p0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "p0"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"}
+  ]
+}
