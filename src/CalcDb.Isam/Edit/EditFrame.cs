@@ -705,37 +705,119 @@ public sealed class EditFrame : IDisposable
             && cs.Calculated is not null
             && column.CalculatedResultType is byte resultType)
         {
-            // r-cplx-rebuild/calc-source-data-change call 29: reading a calculated column during Edit/AddNew
-            // evaluates its expression live against the uncommitted candidate buffer before rs.Update().
-            bool allowsInlineError = resultType is not (NativeTypes.Memo or NativeTypes.Ole);
-            if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out _))
+            // r-cplx-rebuild/calc-source-data-change call 29 and evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
+            // (0ed0144840.a1): reading a calculated column during Edit/AddNew evaluates its expression (and any upstream
+            // chained calculated columns in topological order) live against the uncommitted candidate buffer before rs.Update().
+            if (_computedCalculated is null
+                && _table.Semantics.CalculatedEvaluationOrder.Count > 1
+                && ReferencesCalculatedColumn(_table.Semantics, cs))
             {
-                int? inlineError = aceError switch
+                if (TryEvaluateLiveChainedCalculated(_table.Semantics, column.Ordinal, out NativeValue liveChained))
                 {
-                    6 or 11 or 13 => aceError,
-                    3464 => 13,
-                    _ => null,
-                };
-                if (allowsInlineError && inlineError is { } errCode)
-                {
-                    return new FieldResult(NativeValue.OfCalculatedError(errCode), null);
+                    return new FieldResult(liveChained, null);
                 }
             }
-            else
+            else if (TryEvaluateSingleCalculated(cs, resultType, out NativeValue liveValue))
             {
-                ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid, out int? convError);
-                if (converted.Succeeded)
-                {
-                    return new FieldResult(converted.Value, null);
-                }
-                if (allowsInlineError && convError is 6 or 11 or 13)
-                {
-                    return new FieldResult(NativeValue.OfCalculatedError(convError.Value), null);
-                }
+                return new FieldResult(liveValue, null);
             }
         }
         ref EditCell cell = ref _cells[column.Ordinal];
         return new FieldResult(cell.State == CellState.Unset ? NativeValue.Null : cell.Value, null);
+    }
+
+    private static bool ReferencesCalculatedColumn(MutationSemantics semantics, ColumnSemantics cs)
+    {
+        if (cs.Calculated is null)
+        {
+            return false;
+        }
+        IReadOnlyList<int> refs = cs.Calculated.ReferencedColumnOrdinals;
+        for (int i = 0; i < refs.Count; i++)
+        {
+            int ord = refs[i];
+            if ((uint)ord < (uint)semantics.Columns.Count)
+            {
+                ColumnSemantics dep = semantics.Columns[ord];
+                if (dep.CalculatedExpressionText is not null || dep.Column.CalculatedResultType is not null)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private bool TryEvaluateSingleCalculated(ColumnSemantics cs, byte resultType, out NativeValue value)
+    {
+        bool allowsInlineError = resultType is not (NativeTypes.Memo or NativeTypes.Ole);
+        if (!cs.Calculated!.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out _))
+        {
+            int? inlineError = aceError switch
+            {
+                6 or 11 or 13 => aceError,
+                3464 => 13,
+                _ => null,
+            };
+            if (allowsInlineError && inlineError is { } errCode)
+            {
+                value = NativeValue.OfCalculatedError(errCode);
+                return true;
+            }
+            value = default;
+            return false;
+        }
+        ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid, out int? convError);
+        if (converted.Succeeded)
+        {
+            value = converted.Value;
+            return true;
+        }
+        if (allowsInlineError && convError is 6 or 11 or 13)
+        {
+            value = NativeValue.OfCalculatedError(convError.Value);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    private bool TryEvaluateLiveChainedCalculated(MutationSemantics semantics, int targetOrdinal, out NativeValue value)
+    {
+        NativeValue[] temp = new NativeValue[_cells.Length];
+        _computedCalculated = temp;
+        try
+        {
+            IReadOnlyList<int> order = semantics.CalculatedEvaluationOrder;
+            for (int k = 0; k < order.Count; k++)
+            {
+                int ord = order[k];
+                ColumnSemantics step = semantics.Columns[ord];
+                if (step.CalculatedStatus == CalculatedBindStatus.Admitted
+                    && step.Calculated is not null
+                    && step.Column.CalculatedResultType is byte stepResultType
+                    && TryEvaluateSingleCalculated(step, stepResultType, out NativeValue stepValue))
+                {
+                    temp[ord] = stepValue;
+                    if (ord == targetOrdinal)
+                    {
+                        value = stepValue;
+                        return true;
+                    }
+                }
+                else if (ord == targetOrdinal)
+                {
+                    value = default;
+                    return false;
+                }
+            }
+            value = default;
+            return false;
+        }
+        finally
+        {
+            _computedCalculated = null;
+        }
     }
 
     /// <summary>
@@ -991,65 +1073,79 @@ public sealed class EditFrame : IDisposable
     private UpdateOutcome? ComputeCalculatedColumns(MutationSemantics s, out NativeValue[]? calculated)
     {
         calculated = new NativeValue[_cells.Length];
-        for (int i = 0; i < s.Columns.Count; i++)
+        NativeValue[]? previous = _computedCalculated;
+        _computedCalculated = calculated;
+        try
         {
-            ColumnSemantics cs = s.Columns[i];
-            if (cs.CalculatedExpressionText is null && cs.Column.CalculatedResultType is null)
+            // Evaluate in topological dependency order (evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
+            // 0ed0144840.a1) while _computedCalculated is bound so downstream chained calculated columns read freshly
+            // computed upstream values through _candidate.
+            IReadOnlyList<int> order = s.CalculatedEvaluationOrder;
+            for (int k = 0; k < order.Count; k++)
             {
-                continue;
-            }
-            if (cs.CalculatedStatus == CalculatedBindStatus.InvalidExpression)
-            {
-                calculated = null;
-                return Fail(MutationError.InvalidCalculatedExpression);
-            }
-            if (cs.CalculatedStatus != CalculatedBindStatus.Admitted || cs.Calculated is null)
-            {
-                calculated = null;
-                return new UpdateOutcome(null, MutationOpen.ColumnType, cs.CalculatedStatusDetail ?? $"calculated column '{cs.Column.Name}' cannot be evaluated");
-            }
-            if (cs.Column.CalculatedResultType is not byte resultType)
-            {
-                calculated = null;
-                return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.CalculatedResultType: calculated column '{cs.Column.Name}' has no bound ResultType");
-            }
-            bool allowsInlineError = resultType is not (NativeTypes.Memo or NativeTypes.Ole);
-            if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out string? notModelled))
-            {
-                int? inlineError = aceError switch
+                int i = order[k];
+                ColumnSemantics cs = s.Columns[i];
+                if (cs.CalculatedExpressionText is null && cs.Column.CalculatedResultType is null)
                 {
-                    6 or 11 or 13 => aceError,
-                    3464 => 13,
-                    _ => null,
-                };
-                if (allowsInlineError && inlineError is { } errCode)
-                {
-                    calculated[i] = NativeValue.OfCalculatedError(errCode);
                     continue;
                 }
-                calculated = null;
-                return new UpdateOutcome(
-                    null,
-                    MutationOpen.ColumnType,
-                    notModelled ?? $"NotModelled.CalculatedEvaluationError: calculated column '{cs.Column.Name}' failed with ACE runtime error {aceError}");
-            }
-            ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid, out int? convError);
-            if (!converted.Succeeded)
-            {
-                if (allowsInlineError && convError is 6 or 11 or 13)
+                if (cs.CalculatedStatus == CalculatedBindStatus.InvalidExpression)
                 {
-                    calculated[i] = NativeValue.OfCalculatedError(convError.Value);
-                    continue;
+                    calculated = null;
+                    return Fail(MutationError.InvalidCalculatedExpression);
                 }
-                calculated = null;
-                return new UpdateOutcome(
-                    null,
-                    MutationOpen.ColumnType,
-                    $"NotModelled.CalculatedEvaluationError: converting {evalValue.Type} to ResultType {resultType} for '{cs.Column.Name}'");
+                if (cs.CalculatedStatus != CalculatedBindStatus.Admitted || cs.Calculated is null)
+                {
+                    calculated = null;
+                    return new UpdateOutcome(null, MutationOpen.ColumnType, cs.CalculatedStatusDetail ?? $"calculated column '{cs.Column.Name}' cannot be evaluated");
+                }
+                if (cs.Column.CalculatedResultType is not byte resultType)
+                {
+                    calculated = null;
+                    return new UpdateOutcome(null, MutationOpen.ColumnType, $"NotModelled.CalculatedResultType: calculated column '{cs.Column.Name}' has no bound ResultType");
+                }
+                bool allowsInlineError = resultType is not (NativeTypes.Memo or NativeTypes.Ole);
+                if (!cs.Calculated.TryEvaluate(_candidate, out NativeVariant evalValue, out int? aceError, out string? notModelled))
+                {
+                    int? inlineError = aceError switch
+                    {
+                        6 or 11 or 13 => aceError,
+                        3464 => 13,
+                        _ => null,
+                    };
+                    if (allowsInlineError && inlineError is { } errCode)
+                    {
+                        calculated[i] = NativeValue.OfCalculatedError(errCode);
+                        continue;
+                    }
+                    calculated = null;
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        notModelled ?? $"NotModelled.CalculatedEvaluationError: calculated column '{cs.Column.Name}' failed with ACE runtime error {aceError}");
+                }
+                ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _table.Lcid, out int? convError);
+                if (!converted.Succeeded)
+                {
+                    if (allowsInlineError && convError is 6 or 11 or 13)
+                    {
+                        calculated[i] = NativeValue.OfCalculatedError(convError.Value);
+                        continue;
+                    }
+                    calculated = null;
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.CalculatedEvaluationError: converting {evalValue.Type} to ResultType {resultType} for '{cs.Column.Name}'");
+                }
+                calculated[i] = converted.Value;
             }
-            calculated[i] = converted.Value;
+            return null;
         }
-        return null;
+        finally
+        {
+            _computedCalculated = previous;
+        }
     }
 
     private UpdateOutcome UpdateCoreWithCalculated(MutationSemantics s)

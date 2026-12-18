@@ -376,6 +376,8 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Assert.Null(selfFail.Failure.HelpFile);
         Assert.Equal(-1, selfFail.Failure.HelpContext);
 
+        // Chained calculated columns succeed (evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
+        // 0ed0144840.a1 calls 15, 19), while a 3859 failure with a calculated prefix stays cleanly NotImplemented.
         DispatchObject tdChain = Recover<DispatchObject>(Ok(Method(dbDep, "CreateTableDef", "DepChain")));
         DispatchObject chFields = Recover<DispatchObject>(Ok(Get(tdChain, "Fields")));
         DispatchObject chA = Recover<DispatchObject>(Ok(Method(tdChain, "CreateField", "A", 4)));
@@ -386,7 +388,19 @@ public sealed unsafe class Wave41CalcColsAndDdlErrorsComTests : IDisposable
         Ok(Method(chFields, "Append", chA));
         Ok(Method(chFields, "Append", chC1));
         Ok(Method(chFields, "Append", chC2));
-        Assert.Equal(FailureKind.NotImplemented, Fail(Method(tdsDep, "Append", tdChain)).Kind);
+        Ok(Method(tdsDep, "Append", tdChain));
+
+        DispatchObject tdPrefixBad = Recover<DispatchObject>(Ok(Method(dbDep, "CreateTableDef", "DepPrefixBad")));
+        DispatchObject pbFields = Recover<DispatchObject>(Ok(Get(tdPrefixBad, "Fields")));
+        DispatchObject pbA = Recover<DispatchObject>(Ok(Method(tdPrefixBad, "CreateField", "A", 4)));
+        DispatchObject pbC1 = Recover<DispatchObject>(Ok(Method(tdPrefixBad, "CreateField", "C1", 4)));
+        Ok(Put(pbC1, "Expression", "[A] + 1"));
+        DispatchObject pbC2 = Recover<DispatchObject>(Ok(Method(tdPrefixBad, "CreateField", "C2", 10, 50)));
+        Ok(Put(pbC2, "Expression", "CStr([A])"));
+        Ok(Method(pbFields, "Append", pbA));
+        Ok(Method(pbFields, "Append", pbC1));
+        Ok(Method(pbFields, "Append", pbC2));
+        Assert.Equal(FailureKind.NotImplemented, Fail(Method(tdsDep, "Append", tdPrefixBad)).Kind);
 
         Ok(Method(dbDep, "Close"));
     }

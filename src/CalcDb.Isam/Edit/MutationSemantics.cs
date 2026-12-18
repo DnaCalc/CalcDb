@@ -65,6 +65,13 @@ public interface ICalculatedExpression : IDisposable
     /// unmodelled case (<paramref name="notModelled"/>).
     /// </summary>
     bool TryEvaluate(IRecordCursor candidate, out NativeVariant value, out int? aceErrorNumber, out string? notModelled);
+
+    /// <summary>
+    /// Distinct ordinals of same-table columns referenced by this calculated expression, used to evaluate chained
+    /// calculated columns in topological order and detect circular dependencies
+    /// (<c>evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb</c> <c>0ed0144840.a1</c>).
+    /// </summary>
+    IReadOnlyList<int> ReferencedColumnOrdinals => Array.Empty<int>();
 }
 
 /// <summary>
@@ -191,6 +198,7 @@ public sealed class MutationSemantics : IDisposable
         TableDefinition table,
         string tableName,
         ColumnSemantics[] columns,
+        int[] calculatedEvaluationOrder,
         BoundRule? tableRule,
         BoundCheckConstraint[] checkConstraints,
         string? checkConstraintsNotAdmitted,
@@ -200,13 +208,14 @@ public sealed class MutationSemantics : IDisposable
         Table = table;
         TableName = tableName;
         Columns = columns;
+        CalculatedEvaluationOrder = calculatedEvaluationOrder;
         TableRule = tableRule;
         CheckConstraints = checkConstraints;
         CheckConstraintsNotAdmitted = checkConstraintsNotAdmitted;
         CheckConstraintsOrderDisagrees = checkConstraintsOrderDisagrees;
         Indexes = indexes;
         AutoNumber = Array.Find(columns, c => c.Column.IsAutoNumber)?.Column;
-        HasCalculatedColumns = Array.Exists(columns, c => c.CalculatedExpressionText is not null || c.Column.CalculatedResultType is not null);
+        HasCalculatedColumns = calculatedEvaluationOrder.Length > 0;
         HasAppendOnlyColumns = Array.Exists(columns, c => c.AppendOnly);
     }
 
@@ -216,6 +225,14 @@ public sealed class MutationSemantics : IDisposable
 
     /// <summary>Whether any column in the table is a calculated column.</summary>
     public bool HasCalculatedColumns { get; }
+
+    /// <summary>
+    /// Ordinals of calculated columns in dependency (topological) evaluation order so chained calculated columns read
+    /// freshly computed upstream values (<c>evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb</c>
+    /// <c>0ed0144840.a1</c>). Any cyclic calculated columns are marked <see cref="CalculatedBindStatus.InvalidExpression"/>
+    /// and placed at the end so evaluation refuses with ACE 3883 instead of recursing infinitely.
+    /// </summary>
+    public IReadOnlyList<int> CalculatedEvaluationOrder { get; }
 
     /// <summary>Whether any column in the table has AppendOnly = True (VersionHistory tracking).</summary>
     public bool HasAppendOnlyColumns { get; }
@@ -313,6 +330,7 @@ public sealed class MutationSemantics : IDisposable
                 CalculatedStatusDetail = calcDetail,
             };
         }
+        int[] calculatedEvaluationOrder = OrderCalculatedColumns(columns);
         PropertyMap? own = properties?.ObjectMap;
         string? tableRuleText = Text(own, "ValidationRule");
         BoundRule? tableRule = null;
@@ -346,7 +364,119 @@ public sealed class MutationSemantics : IDisposable
                 indexes.Add(new IndexCheck(logical, physical, keyColumns, unique, refusesNull));
             }
         }
-        return new MutationSemantics(table, tableName, columns, tableRule, checkConstraints, checkConstraintsNotAdmitted, checkConstraintsOrderDisagrees, [.. indexes]);
+        return new MutationSemantics(table, tableName, columns, calculatedEvaluationOrder, tableRule, checkConstraints, checkConstraintsNotAdmitted, checkConstraintsOrderDisagrees, [.. indexes]);
+    }
+
+    private static bool IsCalculatedColumn(ColumnSemantics column) =>
+        column.CalculatedExpressionText is not null || column.Column.CalculatedResultType is not null;
+
+    /// <summary>
+    /// Orders calculated columns topologically (lowest ordinal first on ties) so upstream calculated columns compute
+    /// before downstream chained calculated columns (<c>evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb</c>
+    /// <c>0ed0144840.a1</c>). Any calculated column participating in or depending on a circular reference is marked
+    /// <see cref="CalculatedBindStatus.InvalidExpression"/> (ACE 3883) and placed at the end.
+    /// </summary>
+    private static int[] OrderCalculatedColumns(ColumnSemantics[] columns)
+    {
+        int calcCount = 0;
+        bool[] isCalc = new bool[columns.Length];
+        for (int i = 0; i < columns.Length; i++)
+        {
+            if (IsCalculatedColumn(columns[i]))
+            {
+                isCalc[i] = true;
+                calcCount++;
+            }
+        }
+        if (calcCount == 0)
+        {
+            return [];
+        }
+
+        List<int>?[] dependents = new List<int>?[columns.Length];
+        int[] inDegree = new int[columns.Length];
+        for (int v = 0; v < columns.Length; v++)
+        {
+            if (!isCalc[v] || columns[v].Calculated is not { } expr)
+            {
+                continue;
+            }
+            IReadOnlyList<int> refs = expr.ReferencedColumnOrdinals;
+            for (int r = 0; r < refs.Count; r++)
+            {
+                int u = refs[r];
+                if ((uint)u >= (uint)columns.Length || !isCalc[u])
+                {
+                    continue;
+                }
+                List<int> list = dependents[u] ??= [];
+                if (!list.Contains(v))
+                {
+                    list.Add(v);
+                    inDegree[v]++;
+                }
+            }
+        }
+
+        int[] order = new int[calcCount];
+        bool[] emitted = new bool[columns.Length];
+        int emittedCount = 0;
+        while (emittedCount < calcCount)
+        {
+            int next = -1;
+            for (int i = 0; i < columns.Length; i++)
+            {
+                if (isCalc[i] && !emitted[i] && inDegree[i] == 0)
+                {
+                    next = i;
+                    break;
+                }
+            }
+            if (next < 0)
+            {
+                break;
+            }
+            emitted[next] = true;
+            order[emittedCount++] = next;
+            if (dependents[next] is { } deps)
+            {
+                for (int d = 0; d < deps.Count; d++)
+                {
+                    inDegree[deps[d]]--;
+                }
+            }
+        }
+
+        if (emittedCount < calcCount)
+        {
+            for (int i = 0; i < columns.Length; i++)
+            {
+                if (!isCalc[i] || emitted[i])
+                {
+                    continue;
+                }
+                ColumnSemantics cyclic = columns[i];
+                cyclic.Calculated?.Dispose();
+                columns[i] = new ColumnSemantics
+                {
+                    Column = cyclic.Column,
+                    QualifiedName = cyclic.QualifiedName,
+                    Required = cyclic.Required,
+                    AppendOnly = cyclic.AppendOnly,
+                    AllowZeroLength = cyclic.AllowZeroLength,
+                    DefaultText = cyclic.DefaultText,
+                    Default = cyclic.Default,
+                    DefaultNotAdmitted = cyclic.DefaultNotAdmitted,
+                    Rule = cyclic.Rule,
+                    CalculatedExpressionText = cyclic.CalculatedExpressionText,
+                    Calculated = null,
+                    CalculatedStatus = CalculatedBindStatus.InvalidExpression,
+                    CalculatedStatusDetail = "This calculated column contains an invalid expression.",
+                };
+                order[emittedCount++] = i;
+            }
+        }
+        return order;
     }
 
     private static (BoundCheckConstraint[] Constraints, string? NotAdmitted, bool OrderDisagrees) CompileCheckConstraints(
