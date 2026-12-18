@@ -47,6 +47,9 @@ public static partial class CallTraceComparison
             new(LegacyComArrayElementsNormalization, "Worker BUG-CRB-106 upgraded Dispatch.CaptureElements to capture VT_DISPATCH (9) and VT_UNKNOWN (13) SAFEARRAY elements, making new candidate captures strictly more informative than older retained 2026-11 oracle SinkCallEvent captures that recorded only elementVt, bounds, and the legacy unsupported message (evidence/r-q2-cursor-dao/errnest-ado-recordset-event-error, evidence/r-q2-wire/events-ado-recordset, evidence/r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb, evidence/r-q2-ado-misc/ado-events-recordset-edit, evidence/r-q2-ado-misc/ado-events-recordset-batch).",
                 "On matching SinkCallEvent SAFEARRAY arguments whose outer vt, elementVt (9 or 13), and bounds match exactly, when the oracle capture omitted array.elements and array.elementOrder with the exact legacy element-wise refusal and the candidate captured every element cleanly with vt == elementVt (and elementOrder absent or \"dim1-fastest\") without refusals, the extra candidate elements/elementOrder and legacy oracle unsupported marker are set aside before held-identity renumbering.",
                 "All scalar, BSTR, DECIMAL, and VARIANT SAFEARRAY element comparisons, any array whose oracle capture lacks the exact legacy refusal or already includes elements/elementOrder, any outer vt/elementVt/dimensions/bounds/elementOrder mismatch, any cross-type/non-COM or refused candidate element, and every other SinkCallEvent field remain strictly compared.", ["II-15 §12", "W-01/corpus-comparison"]),
+            new(GeneratedConstraintNamesNormalization, "ACE generates a random 64-bit hex suffix when SQL DDL creates an unnamed PRIMARY KEY, UNIQUE, or FOREIGN KEY constraint (Index_<8HEX>_<4HEX>_<4HEX> or Rel_<8HEX>_<4HEX>_<4HEX>; evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-def-expr-sql/ddl-column-clauses). This is ACE's own nondeterminism, not a CalcDb difference.",
+                "Standalone BSTR values matching the exact uppercase shape Index_<8HEX>_<4HEX>_<4HEX> (24 chars) or Rel_<8HEX>_<4HEX>_<4HEX> (22 chars) are replaced per capture by first-seen ordinal (Index_<generated#N> / Rel_<generated#N>) in bytes, byteLength, and text together.",
+                "All user-authored or named index/relation names, lowercase or malformed hex suffixes, names embedded inside longer strings, and within-capture identity consistency between an unnamed foreign index and its MSysRelationships relation remain strictly compared.", ["II-15 §12", "R-CAT-1", "R-SQL-2"]),
             new(ClockNormalization, "ACE writes its clock into a file it creates or changes, so two ACE runs of one question give files and kept pages that differ there and nowhere else (ACE 2007: r-fmt-1/create-accdb-empty a1/a3, r-q11-ddl-closure/create-one-long, r-q13-new-file-interop/ace-created a2/a3, r-q28-schema-write-open/pair-dao-Aa-aA, dao-fields-7, dao-long30-26, r-q39-querydef-bytes/action-update-accdb, pause-open-accdb, union-accdb, sql-put-type-change-accdb; Jet 4: r-fmt-1-mdb-empty/r-cat-1-mdb-empty/r-cat-1-accdb-ext-v40, r-q30-sql-check/mdb-viol-ado-exec, r-q31-sql-check-2/mdb-*, r-q34-ddl-sweep/*-mdb-* including nn-two-cols-mdb-dao, r-q38-mdb-new-image/eng-general-full, r-q38-mdb-new-image/eng-langid-only, r-q38-mdb-new-image/ws-general-full, r-q39-querydef-bytes/delete-querydef-mdb; ACE 2010: r-fmt-1/create-accdb-calculated a1/a2; ACE 2016: r-fmt-1/create-accdb-bigint a1/a2; ACE 2019: r-fmt-1/create-accdb-datetime2 a1/a2). This is ACE's own nondeterminism, not a CalcDb difference.",
                 "Revision 8 (task c4rv), revision 10 (task 4t24), revision 11 (task 6qw5), revision 12 (task q3mv), revision 13 (task tpjw), and revision 14 (task t9vc): where the SHA-256 of a file observation differs and both files' bytes are available — directly or reconstructed from the capture's kept nativeRead pages (covering the whole file directly with no base file, or overlaid onto an earlier retained file or the other side's verified full file, from an adjacent HandleEvent block or forward across only ReleaseEvents and same-file same-length same-SHA-256 FilesEvents as in r-q38-mdb-new-image/eng-general-full, eng-langid-only and ws-general-full) and verified against its recorded SHA-256 — the files are compared byte for byte outside the clock fields each file's own structure locates (AceClockFields, Jet 4 and ACE 2007/2010/2016/2019 profiles); kept page-aligned nativeRead observations are compared by the same rule from each capture's own kept pages and input. Across all five profiles, the page-0 creation DATE and live MSysObjects DateCreate and DateUpdate are set aside, and the page-0 password and 2-byte SIDs of MSysObjects.Owner and MSysACEs.SID are compared with each file's creation day and SID keystream removed. Across all five profiles (ACE 2007 dao-fields-7, r-q39-querydef-bytes/action-update-accdb, r-q45-querydef-stream-rollback/qd-put-name-accdb, r-q51-codecs-props-compact/prop-errors-accdb, r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb; Jet 4 nn-two-cols-mdb-dao, r-q39-querydef-bytes/delete-querydef-mdb, qd-put-name-mdb, prop-errors-mdb, qd-deferred-then-ddl-mdb; ACE 2010 create-accdb-calculated; ACE 2016 r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb, bi-params-ado-cmd-accdb, bi-params-dao-querydef-accdb; ACE 2019 r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb, dt2-params-ado-cmd-accdb), vacated MSysObjects prefix copies (including renamed or truncated copies down to DateCreate) — recognised by C, Id, ParentId, Type without Flags (which remains unmasked and compared) — are normalized; intact and truncated deleted MSysObjects rows are normalized on ACE 2007, Jet 4, ACE 2016, and ACE 2019 (pair-dao-Aa-aA, r-q39-querydef-bytes/delete-querydef-accdb, delete-querydef-mdb, r-q44-ddl-alter-types/dropcon-check-accdb-ado, dropcon-check-mdb-ado, r-q47-bigint-expr-edges/bi-select-into-accdb, r-q49-dt2-draftprops/dt2-select-into-accdb, draft-props-errors-accdb, draft-props-errors-mdb); for ACE 2007 and Jet 4, a chained long value's tick stamp (its definition's word and its first LVAL page's stamp, where they agree and are not zero, including freed data/LVAL page pairs left after DROP TABLE as in r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb) is set aside; and for ACE 2007, Jet 4, ACE 2016, and ACE 2019, compiled query plans in MSysObjects.Lv (Type 5 rows' descriptor length and non-zero chained stamp, and compiled-plan LVAL pages identified by their 10-byte magic header as in r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb, r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb, ado-cmd-exec-noparam-mdb, r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, and r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb) are set aside. Each kind of field whose bytes differed is a note; refused or mismatched profiles stay strict, named in the comparison note.",
                 "Any other byte (including Flags in vacated or live MSysObjects rows, uninitialized DAO trailing bytes such as r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb page 46 offset 0x289, Lv flags/(slot, page) pointers, and compiled-plan LVAL page kind/marker/rowCount), a different list of clock fields, a different length, a cross-profile mismatch, deleted MSysObjects rows or compiled-plan LVALs on ACE 2010, chained long-value stamps on ACE 2010, ACE 2016 or ACE 2019, any unrecognized/refused profile, a non-page-aligned or non-MSysObjects/non-compiled-plan kept read difference, kept nativeRead pages separated from the observation by an InvokeEvent/CreateEvent/other non-release step or a FilesEvent whose file changed or is absent, kept nativeRead pages that do not cover the whole file when no base file verifies, and a file whose bytes are not available or do not hash to its recorded SHA-256 (compared by SHA-256, with a note) still differ.",
@@ -65,6 +68,9 @@ public static partial class CallTraceComparison
 
     /// <summary>The normalization accepting candidate VT_DISPATCH/VT_UNKNOWN SAFEARRAY element capture against legacy element-omitted SinkCallEvent captures (W-01/corpus-comparison).</summary>
     public const string LegacyComArrayElementsNormalization = "legacy-com-array-elements";
+
+    /// <summary>The normalization canonicalizing ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c> and <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) by capture-local first-seen ordinal.</summary>
+    public const string GeneratedConstraintNamesNormalization = "generated-constraint-names";
 
     /// <summary>The SHA-256 rendering of two files equal outside ACE's clock fields.</summary>
     public const string EqualOutsideClock = "(equal outside ACE clock fields)";
@@ -234,6 +240,7 @@ public static partial class CallTraceComparison
         JsonNode[] expectedRaw = [.. expected.Select(e => Normalized(e, oracle.Environment.AttemptDirectory))];
         JsonNode[] actualRaw = [.. actual.Select(e => Normalized(e, candidate.Environment.AttemptDirectory))];
         NormalizeLegacyComArrayElements(expected, actual, expectedRaw, actualRaw, normalized);
+        CanonicalizeGeneratedConstraintNames(expectedRaw, actualRaw, normalized);
         JsonNode[] expectedNodes = HeldIdentities(expectedRaw);
         JsonNode[] actualNodes = HeldIdentities(actualRaw);
         bool truncated = false;
@@ -2955,6 +2962,168 @@ public static partial class CallTraceComparison
             }
         }
         total = hasZero ? 0 : product;
+        return true;
+    }
+
+    /// <summary>
+    /// Canonicalize ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c> and
+    /// <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) independently per capture by first-seen ordinal
+    /// (<c>Index_&lt;generated#N&gt;</c> / <c>Rel_&lt;generated#N&gt;</c>), preserving exact non-generated names
+    /// and verifying within-capture name identity (e.g. an unnamed FK index and its <c>MSysRelationships</c> relation
+    /// sharing one <c>Rel_...</c> name in <c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c>
+    /// calls <c>95[0].0</c> and <c>100[1].0</c>).
+    /// </summary>
+    private static void CanonicalizeGeneratedConstraintNames(JsonNode[] expectedNodes, JsonNode[] actualNodes, List<string> notes)
+    {
+        int expectedReplaced = CanonicalizeGeneratedConstraintNamesInCapture(expectedNodes);
+        int actualReplaced = CanonicalizeGeneratedConstraintNamesInCapture(actualNodes);
+        if (expectedReplaced > 0 || actualReplaced > 0)
+        {
+            notes.Add($"{GeneratedConstraintNamesNormalization}: canonicalized {expectedReplaced}/{actualReplaced} generated Index_/Rel_ constraint name occurrence(s) by capture-local ordinal");
+        }
+    }
+
+    private static int CanonicalizeGeneratedConstraintNamesInCapture(JsonNode[] nodes)
+    {
+        var indexOrdinals = new Dictionary<string, int>(StringComparer.Ordinal);
+        var relOrdinals = new Dictionary<string, int>(StringComparer.Ordinal);
+        int replaced = 0;
+
+        void Visit(JsonNode? node)
+        {
+            switch (node)
+            {
+                case JsonObject o:
+                    bool isBstrObject = o.ContainsKey("byteLength")
+                        || (o["vt"] is JsonValue vtVal && vtVal.TryGetValue(out int vt) && (vt & 0x0FFF) == 8);
+                    if (isBstrObject)
+                    {
+                        if (o["bytes"] is JsonValue bv && bv.TryGetValue(out string? rawHex)
+                            && TryDecodeGeneratedConstraintNameHex(rawHex, out string decodedName, out bool isRel))
+                        {
+                            string canonical = FormatCanonicalGeneratedConstraintName(decodedName, isRel, indexOrdinals, relOrdinals);
+                            byte[] canonicalBytes = Encoding.Unicode.GetBytes(canonical);
+                            o["bytes"] = Convert.ToHexStringLower(canonicalBytes);
+                            if (o.ContainsKey("byteLength"))
+                            {
+                                o["byteLength"] = canonicalBytes.Length;
+                            }
+                            if (o["text"] is JsonValue)
+                            {
+                                o["text"] = canonical;
+                            }
+                            replaced++;
+                            return;
+                        }
+                        if (o["bytes"] is null && o["text"] is JsonValue tv && tv.TryGetValue(out string? text)
+                            && TryClassifyGeneratedConstraintName(text, out bool isRelText))
+                        {
+                            string canonical = FormatCanonicalGeneratedConstraintName(text, isRelText, indexOrdinals, relOrdinals);
+                            o["text"] = canonical;
+                            if (o.ContainsKey("byteLength"))
+                            {
+                                o["byteLength"] = canonical.Length * 2;
+                            }
+                            replaced++;
+                            return;
+                        }
+                    }
+                    foreach (KeyValuePair<string, JsonNode?> p in o.ToArray())
+                    {
+                        Visit(p.Value);
+                    }
+                    break;
+                case JsonArray a:
+                    for (int i = 0; i < a.Count; i++)
+                    {
+                        Visit(a[i]);
+                    }
+                    break;
+            }
+        }
+
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            Visit(nodes[i]);
+        }
+        return replaced;
+    }
+
+    private static string FormatCanonicalGeneratedConstraintName(
+        string rawName,
+        bool isRel,
+        Dictionary<string, int> indexOrdinals,
+        Dictionary<string, int> relOrdinals)
+    {
+        Dictionary<string, int> map = isRel ? relOrdinals : indexOrdinals;
+        if (!map.TryGetValue(rawName, out int ordinal))
+        {
+            ordinal = map.Count + 1;
+            map[rawName] = ordinal;
+        }
+        return string.Create(
+            System.Globalization.CultureInfo.InvariantCulture,
+            $"{(isRel ? "Rel" : "Index")}_<generated#{ordinal}>");
+    }
+
+    private static bool TryDecodeGeneratedConstraintNameHex(string rawHex, out string name, out bool isRel)
+    {
+        name = "";
+        isRel = false;
+        // 24 UTF-16LE chars (48 bytes = 96 hex chars) for Index_<8HEX>_<4HEX>_<4HEX>,
+        // or 22 UTF-16LE chars (44 bytes = 88 hex chars) for Rel_<8HEX>_<4HEX>_<4HEX>.
+        if (rawHex.Length is not (96 or 88))
+        {
+            return false;
+        }
+        byte[] bytes;
+        try
+        {
+            bytes = Convert.FromHexString(rawHex);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+        string decoded = Encoding.Unicode.GetString(bytes);
+        if (!TryClassifyGeneratedConstraintName(decoded, out isRel))
+        {
+            return false;
+        }
+        name = decoded;
+        return true;
+    }
+
+    private static bool TryClassifyGeneratedConstraintName(string name, out bool isRel)
+    {
+        if (NativeImageComparison.IsGeneratedUnnamedPrimaryKeyName(name) && HasOnlyUppercaseHex(name, 6, 14, 19))
+        {
+            isRel = false;
+            return true;
+        }
+        if (NativeImageComparison.IsGeneratedUnnamedForeignKeyName(name) && HasOnlyUppercaseHex(name, 4, 12, 17))
+        {
+            isRel = true;
+            return true;
+        }
+        isRel = false;
+        return false;
+    }
+
+    private static bool HasOnlyUppercaseHex(string name, int start, int sep1, int sep2)
+    {
+        for (int i = start; i < name.Length; i++)
+        {
+            if (i == sep1 || i == sep2)
+            {
+                continue;
+            }
+            char c = name[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')))
+            {
+                return false;
+            }
+        }
         return true;
     }
 

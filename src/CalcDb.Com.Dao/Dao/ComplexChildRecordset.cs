@@ -80,6 +80,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private StagedComplexRowSlot? _stagedEditSlot;
     private int? _stagedEditFkId;
     private bool _suppressAttachmentAddNewUpdate;
+    private bool _stagedAddNewUpdateFailed;
     private bool _directlyClosed;
     private bool _closedFromDatabase;
     private ComplexChildFieldsObject? _fields;
@@ -539,6 +540,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     private void DiscardEdit()
     {
         _suppressAttachmentAddNewUpdate = false;
+        _stagedAddNewUpdateFailed = false;
         _stagedEditMode = EditMode.None;
         _stagedEditValues = null;
         _stagedEditSlot = null;
@@ -796,11 +798,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         {
             return ParentNotInEditModeFailure();
         }
-        if (_stagedEditMode == EditMode.AddNew)
+        if (_stagedEditMode == EditMode.AddNew && !_stagedAddNewUpdateFailed)
         {
-            // evidence/r-fix-cat-txn/create-cx-types-accdb (d4240bae17.a1 call 258) &
-            // evidence/r-cplx-rebuild/att-load-variants (c481913d20.a1 call 94):
-            // repeated AddNew while already in EditMode.AddNew on an AutoNumber flat table stays refused by name.
+            // Direct repeated AddNew while already in EditMode.AddNew without an intervening failed Update()
+            // stays honestly refused by name (NotModelled.Edit.RepeatedAddNew); after a recorded failed AddNew
+            // Update() (evidence/r-cplx-rebuild/att-load-variants c481913d20.a1 calls 90->94, 102->106, 114->118
+            // duplicate 3820 on Attachment; evidence/r-fix-cat-txn/create-cx-types-accdb d4240bae17.a1 calls
+            // 257->258 NullInIndex 3058 on scalar MVF), AddNew() resets the staged buffer and succeeds.
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.Edit.RepeatedAddNew",
                 "AddNew during AddNew: whether the first ticket is consumed and the defaults sampled again is not recorded"));
@@ -912,6 +916,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             // Update() on a multi-valued scalar field whose Value is Null or unset fails DAO 3058 (0x800A0BF2).
             if (_stagedEditValues[_visibleColumns[0].Ordinal].Kind == NativeKind.Null)
             {
+                if (wasAdd)
+                {
+                    // evidence/r-fix-cat-txn/create-cx-types-accdb (d4240bae17.a1 calls 257->258):
+                    // subsequent AddNew() after a failed scalar MVF AddNew Update() (3058) resets the staged buffer.
+                    _stagedAddNewUpdateFailed = true;
+                }
                 return Fail(MutationError.NullInIndex, "Index or primary key cannot contain a Null value.");
             }
         }
@@ -947,6 +957,12 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         }
         if (HasDuplicateKeyInStagedRows(_stagedEditValues, excludeSlot: wasAdd ? null : _stagedEditSlot))
         {
+            if (wasAdd && _info.DaoComplexType == 101)
+            {
+                // evidence/r-cplx-rebuild/att-load-variants (c481913d20.a1 calls 90->94, 102->106, 114->118):
+                // subsequent AddNew() after a duplicate-FileName Attachment AddNew Update() (3820) resets the staged buffer.
+                _stagedAddNewUpdateFailed = true;
+            }
             return DuplicateComplexValueFailure();
         }
         bool wasAtEof = Eof;
@@ -1274,6 +1290,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         if (_stagedEditMode == EditMode.AddNew)
         {
             _suppressAttachmentAddNewUpdate = false;
+            _stagedAddNewUpdateFailed = false;
         }
         if (_info.DaoComplexType == 101 && string.Equals(col.Name, "FileName", StringComparison.OrdinalIgnoreCase))
         {
@@ -1378,6 +1395,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         if (_stagedEditMode == EditMode.AddNew)
         {
             _suppressAttachmentAddNewUpdate = false;
+            _stagedAddNewUpdateFailed = false;
         }
         _stagedEditValues[col.Ordinal] = new NativeValue(NativeKind.LongBinary) { Bytes = encoded };
         ColumnDescriptor? nameCol = _visibleColumns.FirstOrDefault(c => string.Equals(c.Name, "FileName", StringComparison.OrdinalIgnoreCase));

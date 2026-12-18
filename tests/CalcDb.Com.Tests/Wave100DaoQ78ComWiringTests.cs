@@ -332,11 +332,10 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
     [Fact]
     public void Target4_ComplexChildRepeatedAddNew_StaysHonestlyRefusedByIsamEditFrame()
     {
-        // evidence/r-fix-cat-txn/create-cx-types-accdb (d4240bae17.a1 call 258) and
-        // evidence/r-cplx-rebuild/att-load-variants (c481913d20.a1 call 94):
-        // calling AddNew() while already in EditMode.AddNew on an AutoNumber complex flat table f_*
-        // stays honestly refused by CalcDb.Isam EditFrame (NotModelled.Edit.RepeatedAddNew) rather than
-        // inventing counter/page side effects in the COM layer.
+        // evidence/r-fix-cat-txn/create-cx-types-accdb (d4240bae17.a1 calls 255-261):
+        // after AddNew -> Value (3759) -> Update (3058) on a scalar MVF child Recordset2, a subsequent AddNew()
+        // resets the staged buffer and succeeds (call 258); calling AddNew() directly during AddNew without an
+        // intervening failed Update() still refuses honestly (NotModelled.Edit.RepeatedAddNew).
         DBEngineObject eng = OpenEngine();
         string dbPath = TempPath(".accdb");
         DatabaseObject db = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", dbPath, DbLangGeneral, DbVersion120)));
@@ -351,12 +350,19 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
         Ok(Method(rs, "Edit"));
         DispatchObject ch = Recover<DispatchObject>(Ok(Get(FieldObj(rs, "V"), "Value")));
         Ok(Method(ch, "AddNew"));
+
+        // Direct repeated AddNew during AddNew (no intervening failed Update) stays refused by name.
+        Failure directRepeatedAdd = Fail(Method(ch, "AddNew"));
+        Assert.Equal(FailureKind.NotModelled, directRepeatedAdd.Kind);
+        Assert.StartsWith("NotModelled.Edit.RepeatedAddNew:", directRepeatedAdd.Description, StringComparison.Ordinal);
+
         Assert.Equal(3759, Fail(Put(FieldObj(ch, "Value"), "Value", 12345.6789m)).Number);
         Assert.Equal(3058, Fail(Method(ch, "Update")).Number);
 
-        Failure repeatedAdd = Fail(Method(ch, "AddNew"));
-        Assert.Equal(FailureKind.NotModelled, repeatedAdd.Kind);
-        Assert.StartsWith("NotModelled.Edit.RepeatedAddNew:", repeatedAdd.Description, StringComparison.Ordinal);
+        // Recorded path (d4240bae17.a1 call 258): AddNew after failed 3058 Update succeeds and resets the buffer.
+        Ok(Method(ch, "AddNew"));
+        Assert.Equal(3759, Fail(Put(FieldObj(ch, "Value"), "Value", -0.0001m)).Number);
+        Assert.Equal(3058, Fail(Method(ch, "Update")).Number);
 
         Ok(Method(ch, "CancelUpdate"));
         Ok(Method(ch, "Close"));

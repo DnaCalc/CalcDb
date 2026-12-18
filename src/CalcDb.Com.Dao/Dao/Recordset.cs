@@ -3944,6 +3944,14 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return refused;
         }
+        if (read.Value.Kind == NativeKind.ExtendedDateTime
+            && read.Value.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
+            && !ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.DaoNonAsciiDateTime2Read",
+                "Field.Value of a non-ASCII 42-byte ExtendedDateTime payload on a table-direct DAO Recordset is not recorded"));
+        }
         return Project(read.Value) is { } value ? CallResult.Of(value) : CallResult.Fail(Failure.NotImplemented($"Field.Value of a {read.Value.Kind} value"));
     }
 

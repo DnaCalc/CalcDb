@@ -8640,6 +8640,17 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 {
                     return Text(dt2.FormatDao());
                 }
+                // evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb (312634245f.a2 steps 177, 185[2].1[1].1, 185[6].1[1].1):
+                // reading a non-ASCII 42-byte ExtendedDateTime payload (stored by ADO VT_DATE as a raw OLE DB DBTIMESTAMP)
+                // via DAO Snapshot (type 4) Field.Value on ACCDB returns VT_BSTR "" with zero Errors.
+                // Unrecorded neighbours (Collect, MDB, non-Snapshot SELECT cursor types) stay refused by name until probed.
+                if (!fromCollect && !recordset.IsMdb && recordset.RecordsetType == 4)
+                {
+                    return Text("");
+                }
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.DaoNonAsciiDateTime2Read",
+                    $"{(fromCollect ? "Recordset.Collect" : "Field.Value")} of a non-ASCII 42-byte ExtendedDateTime payload on {(recordset.IsMdb ? "MDB" : "ACCDB")} type {recordset.RecordsetType} SELECT recordset is not recorded"));
             }
         }
         bool isBinaryOrOleBaseColumn = readColumn.Origin == ColumnOrigin.BaseColumn
