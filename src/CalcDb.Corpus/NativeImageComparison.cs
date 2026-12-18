@@ -537,7 +537,8 @@ public static partial class NativeImageComparison
         InspectedTable FlatTable,
         int FlatIdColIndex,
         int FlatFkColIndex,
-        int[] FlatPayloadColIndices);
+        int[] FlatPayloadColIndices,
+        int AttachmentFileDataColIndex = -1);
 
     private sealed class ComplexCatalogMap
     {
@@ -630,12 +631,17 @@ public static partial class NativeImageComparison
     {
         var map = new ComplexCatalogMap();
         InspectedTable? cc = null;
+        int attachmentTypeObjectId = -1;
         for (int i = 0; i < report.SystemTables.Count; i++)
         {
-            if (string.Equals(report.SystemTables[i].Entry.Name, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase))
+            string sysName = report.SystemTables[i].Entry.Name;
+            if (string.Equals(sysName, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase))
             {
                 cc = report.SystemTables[i];
-                break;
+            }
+            else if (string.Equals(sysName, "MSysComplexType_Attachment", StringComparison.OrdinalIgnoreCase))
+            {
+                attachmentTypeObjectId = report.SystemTables[i].Entry.Id;
             }
         }
         if (cc is null)
@@ -745,7 +751,26 @@ public static partial class NativeImageComparison
             }
             if (TryFindFlatKeyColumns(flatTable.Definition, out int flatIdCol, out int flatFkCol, out int[] flatPayloadCols))
             {
-                var binding = new ComplexTableBinding(parentTable, colName, complexColIndex, flatTable, flatIdCol, flatFkCol, flatPayloadCols);
+                int attachmentFileDataCol = -1;
+                if (attachmentTypeObjectId > 0 && complexTypeId == attachmentTypeObjectId)
+                {
+                    int fdIdx = FindColumnValueIndex(flatTable.Definition, "FileData");
+                    if (fdIdx >= 0
+                        && flatTable.Definition.Columns[fdIdx].TypeCode == NativeTypes.Ole
+                        && flatPayloadCols.Contains(fdIdx))
+                    {
+                        attachmentFileDataCol = fdIdx;
+                    }
+                }
+                var binding = new ComplexTableBinding(
+                    parentTable,
+                    colName,
+                    complexColIndex,
+                    flatTable,
+                    flatIdCol,
+                    flatFkCol,
+                    flatPayloadCols,
+                    attachmentFileDataCol);
                 map.BindingsByFlatId[flatId] = binding;
                 if (!map.BindingsByParentId.TryGetValue(conceptualId, out List<ComplexTableBinding>? parentList))
                 {
@@ -1616,8 +1641,8 @@ public static partial class NativeImageComparison
                 // so internal ComplexID and flat-table surrogate PK numbering differences never cause false mismatches.
                 CheckComplexFlatOrphans(oFlat, isOracle: true, addFinding);
                 CheckComplexFlatOrphans(cFlat, isOracle: false, addFinding);
-                left = BuildSortedFlatPayloadRowKeys(ot.Rows, oFlat.FlatPayloadColIndices, digest);
-                right = BuildSortedFlatPayloadRowKeys(ct.Rows, cFlat.FlatPayloadColIndices, digest);
+                left = BuildSortedFlatPayloadRowKeys(ot.Rows, oFlat.FlatPayloadColIndices, oFlat.AttachmentFileDataColIndex, digest);
+                right = BuildSortedFlatPayloadRowKeys(ct.Rows, cFlat.FlatPayloadColIndices, cFlat.AttachmentFileDataColIndex, digest);
             }
             else if (oracleComplex.BindingsByParentId.TryGetValue(ot.Entry.Id, out List<ComplexTableBinding>? oParentBindings)
                 && candidateComplex.BindingsByParentId.TryGetValue(ct.Entry.Id, out List<ComplexTableBinding>? cParentBindings)
@@ -1714,25 +1739,31 @@ public static partial class NativeImageComparison
         }
     }
 
-    private static byte[] EncodeProjectedRow(NativeValue[] values, int[] indices)
+    private static byte[] EncodeProjectedRow(NativeValue[] values, int[] indices, int attachmentFileDataColIndex = -1)
     {
         NativeValue[] projected = new NativeValue[indices.Length];
+        int projectedFileDataIdx = -1;
         for (int i = 0; i < indices.Length; i++)
         {
             projected[i] = values[indices[i]];
+            if (indices[i] == attachmentFileDataColIndex)
+            {
+                projectedFileDataIdx = i;
+            }
         }
-        return EncodeCanonicalRow(projected);
+        return EncodeCanonicalRowCore(projected, projectedFileDataIdx);
     }
 
     private static List<(ulong Digest, byte[] Bytes, InspectedRow Row)> BuildSortedFlatPayloadRowKeys(
         IReadOnlyList<InspectedRow> rows,
         int[] payloadIndices,
+        int attachmentFileDataColIndex,
         RowDigest digest)
     {
         var list = new List<(ulong, byte[], InspectedRow)>(rows.Count);
         foreach (InspectedRow r in rows)
         {
-            byte[] encoded = EncodeProjectedRow(r.Values, payloadIndices);
+            byte[] encoded = EncodeProjectedRow(r.Values, payloadIndices, attachmentFileDataColIndex);
             list.Add((digest(encoded), encoded, r));
         }
         list.Sort(static (x, y) => CompareKeys(x, y));
@@ -1759,7 +1790,7 @@ public static partial class NativeImageComparison
                 {
                     byId[idVal.Integer] = payloads = [];
                 }
-                payloads.Add(EncodeProjectedRow(flatRow.Values, b.FlatPayloadColIndices));
+                payloads.Add(EncodeProjectedRow(flatRow.Values, b.FlatPayloadColIndices, b.AttachmentFileDataColIndex));
             }
             foreach (List<byte[]> payloads in byId.Values)
             {
@@ -1831,15 +1862,39 @@ public static partial class NativeImageComparison
     /// Self-delimiting canonical encoding of a decoded logical row (II-15 §13): preserves exact <see cref="NativeKind"/>
     /// tags, exact float/date bits, Decimal sign/magnitude/scale, exact UTF-16 code units, and exact binary payloads.
     /// </summary>
-    public static byte[] EncodeCanonicalRow(IReadOnlyList<NativeValue> values)
+    public static byte[] EncodeCanonicalRow(IReadOnlyList<NativeValue> values) =>
+        EncodeCanonicalRowCore(values, attachmentFileDataIndex: -1);
+
+    private static byte[] EncodeCanonicalRowCore(IReadOnlyList<NativeValue> values, int attachmentFileDataIndex)
     {
         using var stream = new MemoryStream();
         Span<byte> buf = stackalloc byte[8];
         BinaryPrimitives.WriteInt32BigEndian(buf, values.Count);
         stream.Write(buf[..4]);
 
-        foreach (NativeValue v in values)
+        for (int idx = 0; idx < values.Count; idx++)
         {
+            NativeValue v = values[idx];
+            if (idx == attachmentFileDataIndex
+                && TryCanonicalizeCompressedAttachmentFileData(v, out uint uncompressedLen, out byte[]? decompressed))
+            {
+                // Canonical tag 0xFC (distinct from all NativeKind tags, 0xFD, and 0xFE) for a valid compressedFlag==1
+                // Attachment FileData blob decoded through AttachmentBlobCodec (R-COMPLEX-1, II-15 §14;
+                // evidence/r-q79-ready-gate/complex-child-delete-and-attachment-put f910b433a2.a1,
+                // evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1).
+                // Normalizes zlib encoder stream differences while strictly enforcing compressedFlag==1, valid ZLib
+                // decompression, exact uncompressedLength match, and exact decompressed Access wrapper header + raw
+                // file bytes. Any compressedFlag!=1, truncated, oversized, or corrupt blob falls through to exact
+                // raw NativeKind.LongBinary encoding so corruption or flag differences are never hidden.
+                stream.WriteByte(0xFC);
+                BinaryPrimitives.WriteUInt32BigEndian(buf, 1u);
+                stream.Write(buf[..4]);
+                BinaryPrimitives.WriteUInt32BigEndian(buf, uncompressedLen);
+                stream.Write(buf[..4]);
+                WriteBytes(stream, decompressed, buf);
+                continue;
+            }
+
             stream.WriteByte((byte)v.Kind);
             switch (v.Kind)
             {
@@ -1920,6 +1975,20 @@ public static partial class NativeImageComparison
             }
         }
         return stream.ToArray();
+    }
+
+    private static bool TryCanonicalizeCompressedAttachmentFileData(
+        NativeValue v,
+        out uint uncompressedLength,
+        out byte[]? decompressed)
+    {
+        uncompressedLength = 0;
+        decompressed = null;
+        if (v.Kind != NativeKind.LongBinary || v.Bytes is not { Length: >= 14 } raw)
+        {
+            return false;
+        }
+        return AttachmentBlobCodec.TryDecodeCompressedExact(raw, out uncompressedLength, out decompressed);
     }
 
     private static void WriteBytes(MemoryStream stream, byte[]? bytes, Span<byte> buf)
