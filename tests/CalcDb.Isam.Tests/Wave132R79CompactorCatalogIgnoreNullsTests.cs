@@ -22,8 +22,10 @@ namespace CalcDb.Isam.Tests;
 /// (<c>evidence/r-q79-ready-gate/ignorenulls-update-null-to-nonnull-word1</c>, <c>ae1379f896.a1</c>).</item>
 /// <item><c>R-REBUILD-1</c>, <c>R-COMPLEX-1</c>, <c>II-06</c>, <c>BUG-REV-021</c>:
 /// <see cref="DatabaseCompactor"/> <c>ComplexAutoNumber</c> (<c>TDEF+28</c>) matching
-/// <c>evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator</c> (<c>c152f0be3f.a1</c>),
-/// <c>NotModelled.CompactExistingMSysCompactError</c> on MDB-&gt;ACCDB with pre-existing <c>MSysCompactError</c>,
+/// <c>evidence/r-q79-ready-gate/compact-complex-autonumber-discriminator</c> (<c>c152f0be3f.a1</c>) and
+/// <c>evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb</c> (<c>d1d4396056.a1</c>),
+/// MDB-&gt;ACCDB pre-existing <c>MSysCompactError</c> replacement matching
+/// <c>evidence/r-q80-ready-gate/compact-mdb-existing-msyscompacterror-to-accdb</c> (<c>0d3919486e.a1</c>),
 /// checked source system-table column lookup returning <see cref="CompactFailureKind.Malformed"/>, and
 /// <see cref="CatalogBootstrap"/> reporting <see cref="CatalogFailureKind.Malformed"/> on truncated plaintext files.</item>
 /// </list>
@@ -125,7 +127,8 @@ public sealed class Wave132R79CompactorCatalogIgnoreNullsTests
             Assert.Equal(aceTable.ComplexAutoNumber, ourTable.ComplexAutoNumber);
         }
 
-        // Unrecorded empty-used complex table (ComplexAutoNumber > 0 with 0 live rows) stays refused cleanly.
+        // Empty-used complex table (ComplexAutoNumber > 0 with 0 live rows) resets ComplexAutoNumber to 0 on
+        // ACCDB -> ACCDB, matching evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb (d1d4396056.a1).
         byte[] emptyUsedComplex = (byte[])srcBytes.Clone();
         TableDefinition t0Def = ReadTableDef(emptyUsedComplex, "T0");
         D.TableDef.ComplexAutoNumber.Write(emptyUsedComplex.AsSpan((int)(t0Def.FirstPage * D.PageSize), D.PageSize), 5u);
@@ -133,9 +136,9 @@ public sealed class Wave132R79CompactorCatalogIgnoreNullsTests
             emptyUsedComplex,
             new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits),
             D);
-        Assert.False(emptyUsedRes.Succeeded);
-        Assert.Equal(CompactFailureKind.NotModelled, emptyUsedRes.FailureKind);
-        Assert.Equal("NotModelled.CompactEmptyUsedComplexAutoNumber", emptyUsedRes.NotModelledTag);
+        Assert.True(emptyUsedRes.Succeeded, $"{emptyUsedRes.FailureKind} {emptyUsedRes.NotModelledTag} {emptyUsedRes.Detail}");
+        Assert.Empty(Inspector.Inspect(emptyUsedRes.Image!, D).Problems);
+        Assert.Equal(0u, ReadTableDef(emptyUsedRes.Image!, "T0").ComplexAutoNumber);
 
         // Unrecorded non-zero ComplexAutoNumber compacted to Jet 4 MDB stays refused cleanly (Gate 4 Finding #1).
         byte[] jet4WithComplexCounter = NewDatabaseSynthesizer.SynthesizeImage(
@@ -164,31 +167,113 @@ public sealed class Wave132R79CompactorCatalogIgnoreNullsTests
     }
 
     [Fact]
-    public void BUG_REV_021_Compact_refuses_existing_MSysCompactError_on_mdb_to_accdb()
+    public void CompactDatabase_empty_all_deleted_complex_tables_reset_ComplexAutoNumber_to_zero_matching_d1d4396056()
     {
-        // Create a Jet 4 MDB that already contains a user table named MSysCompactError.
-        byte[] mdb = NewDatabaseSynthesizer.SynthesizeImage(
-            new NewDatabaseRequest(FileFormat.Jet4, NewDatabaseRequest.GeneralLegacySort, NewDatabaseRequest.WesternCodePage, FixedDateBits),
+        // evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb (d1d4396056.a1):
+        // Source ACCDB has TAllDel (Auto=3, Cplx=3, Rows=0), TAllDelWhere (Auto=3, Cplx=3, Rows=0),
+        // and TEmptyAfterEmptyInsert (Auto=2, Cplx=2, Rows=0). After ACCDB -> ACCDB compact, ACE 16 resets
+        // both AutoNumber (TDEF+20) and ComplexAutoNumber (TDEF+28) to 0 on all three tables.
+        string recordPath = Path.Combine(
+            RepoRoot(),
+            "evidence",
+            "r-q80-ready-gate",
+            "compact-complex-all-deleted-rows-accdb",
+            "r-q80-ready-gate.compact-complex-all-deleted-rows-accdb.d1d4396056.a1.json");
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(recordPath);
+        Assert.NotNull(record.Capture);
+
+        HandleEvent[] reads = [.. record.Capture.Events.OfType<HandleEvent>().Where(static e => e.Op == "read" && e.Bytes is { Length: > 0 })];
+        Assert.Equal(2, reads.Length);
+        byte[] srcBytes = Convert.FromHexString(reads[0].Bytes!);
+        byte[] aceDstBytes = Convert.FromHexString(reads[1].Bytes!);
+
+        // Confirm source preconditions match the sealed record.
+        Assert.Equal((0u, 3u, 3u), ReadCounts(srcBytes, "TAllDel"));
+        Assert.Equal((0u, 3u, 3u), ReadCounts(srcBytes, "TAllDelWhere"));
+        Assert.Equal((0u, 2u, 2u), ReadCounts(srcBytes, "TEmptyAfterEmptyInsert"));
+
+        byte[] decodedDstPage0 = HeaderMask.Decode(aceDstBytes.AsSpan(0, D.PageSize), D);
+        ulong dstDateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedDstPage0.AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8));
+
+        CompactResult result = DatabaseCompactor.Compact(
+            srcBytes,
+            new CompactRequest(FileFormat.Ace2007, CreationDateBits: dstDateBits),
             D);
-        using (var session = new MemorySession(mdb))
+        Assert.True(result.Succeeded, $"{result.FailureKind} {result.NotModelledTag} {result.Detail}");
+        Assert.NotNull(result.Image);
+
+        InspectionReport inspection = Inspector.Inspect(result.Image!, D);
+        Assert.Equal(ProfileRefusal.None, inspection.Refusal);
+        Assert.Empty(inspection.Problems);
+
+        foreach (string tableName in new[] { "TAllDel", "TAllDelWhere", "TEmptyAfterEmptyInsert" })
         {
-            SchemaOutcome created = session.Writer().CreateTable(
-                session.Workspace,
-                new CreateTableRequest("MSysCompactError", [new NewField("ErrorCode", NewFieldType.Long)], SchemaRoute.Sql),
-                FixedDateBits,
-                FixedDateBits);
-            Assert.True(created.Succeeded, $"{created.Refused} {created.Accepted}");
-            session.Close();
-            mdb = session.Snapshot();
+            Assert.Equal((0u, 0u, 0u), ReadCounts(aceDstBytes, tableName));
+            Assert.Equal((0u, 0u, 0u), ReadCounts(result.Image!, tableName));
         }
+    }
+
+    [Fact]
+    public void BUG_REV_021_Compact_replaces_existing_MSysCompactError_on_mdb_to_accdb_matching_0d3919486e()
+    {
+        // evidence/r-q80-ready-gate/compact-mdb-existing-msyscompacterror-to-accdb (0d3919486e.a1):
+        // On MDB -> ACCDB when the source MDB already contains a user table named MSysCompactError (holding row
+        // (-1001, 'existing-error', 'U')), ACE 16 discards the source MSysCompactError table and synthesizes a fresh
+        // built-in MSysCompactError containing only the single (-3831, ..., 'MSysACEs') row.
+        string recordPath = Path.Combine(
+            RepoRoot(),
+            "evidence",
+            "r-q80-ready-gate",
+            "compact-mdb-existing-msyscompacterror-to-accdb",
+            "r-q80-ready-gate.compact-mdb-existing-msyscompacterror-to-accdb.0d3919486e.a1.json");
+        EvidenceRecord record = EvidenceJson.Read<EvidenceRecord>(recordPath);
+        Assert.NotNull(record.Capture);
+
+        HandleEvent[] reads = [.. record.Capture.Events.OfType<HandleEvent>().Where(static e => e.Op == "read" && e.Bytes is { Length: > 0 })];
+        Assert.Equal(2, reads.Length);
+        byte[] srcMdb = Convert.FromHexString(reads[0].Bytes!);
+        byte[] aceDstAccdb = Convert.FromHexString(reads[1].Bytes!);
+
+        byte[] decodedDstPage0 = HeaderMask.Decode(aceDstAccdb.AsSpan(0, D.PageSize), D);
+        ulong dstDateBits = BinaryPrimitives.ReadUInt64LittleEndian(decodedDstPage0.AsSpan(DatabaseHeaderEncoder.CreationDateOffset, 8));
 
         CompactResult res = DatabaseCompactor.Compact(
-            mdb,
-            new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits),
+            srcMdb,
+            new CompactRequest(FileFormat.Ace2007, CreationDateBits: dstDateBits),
             D);
-        Assert.False(res.Succeeded);
-        Assert.Equal(CompactFailureKind.NotModelled, res.FailureKind);
-        Assert.Equal("NotModelled.CompactExistingMSysCompactError", res.NotModelledTag);
+        Assert.True(res.Succeeded, $"{res.FailureKind} {res.NotModelledTag} {res.Detail}");
+        Assert.NotNull(res.Image);
+
+        InspectionReport inspection = Inspector.Inspect(res.Image!, D);
+        Assert.Equal(ProfileRefusal.None, inspection.Refusal);
+        Assert.Empty(inspection.Problems);
+
+        using var file = new MemoryDatabaseFile(res.Image!, D.PageSize);
+        var cache = new PageCache(file, file.Incarnation, D.PageSize, 128);
+        CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, file.PageCount, out CatalogFailure? catFail)!;
+        Assert.Null(catFail);
+
+        // Exactly one MSysCompactError entry under TablesContainer, alongside user table U.
+        CatalogEntry errEntry = Assert.Single(cat.Entries, e => e.ParentId == cat.TablesContainer && e.Name.Equals("MSysCompactError", StringComparison.OrdinalIgnoreCase));
+        Assert.Single(cat.Entries, e => e.ParentId == cat.TablesContainer && e.Name.Equals("U", StringComparison.OrdinalIgnoreCase));
+
+        // MSysCompactError has exactly 1 row: (-3831, user-level security message, "MSysACEs"); old -1001 row is discarded.
+        TableDefinition errDef = DecodeTableDef(res.Image!, (uint)errEntry.Id);
+        Assert.Equal(1u, errDef.RowCount);
+        using TableCursor cur = TableCursor.Open(new PageSource(cache), D, errDef, file.PageCount, 0, out _)!;
+        Assert.Equal(MoveOutcome.Moved, cur.MoveFirst());
+        Assert.Equal(-3831L, cur.Read(errDef.FindColumn("ErrorCode")!).Value.Integer);
+        Assert.Equal("MSysACEs", cur.Read(errDef.FindColumn("ErrorTable")!).Value.Text);
+        Assert.Contains("user-level security", cur.Read(errDef.FindColumn("ErrorDescription")!).Value.Text, StringComparison.Ordinal);
+        Assert.Equal(MoveOutcome.ReachedBoundary, cur.MoveNext());
+
+        // User table U retains its row (ID = 1).
+        TableDefinition uDef = ReadTableDef(res.Image!, "U");
+        Assert.Equal(1u, uDef.RowCount);
+        using TableCursor uCur = TableCursor.Open(new PageSource(cache), D, uDef, file.PageCount, 0, out _)!;
+        Assert.Equal(MoveOutcome.Moved, uCur.MoveFirst());
+        Assert.Equal(1L, uCur.Read(uDef.FindColumn("ID")!).Value.Integer);
+        Assert.Equal(MoveOutcome.ReachedBoundary, uCur.MoveNext());
     }
 
     [Fact]
@@ -297,6 +382,12 @@ public sealed class Wave132R79CompactorCatalogIgnoreNullsTests
         Assert.True(frame.Assign(table.FindColumn("K")!, newK).Succeeded);
         UpdateOutcome upd = frame.Update();
         Assert.True(upd.Succeeded, upd.Detail ?? upd.Change?.NotWritten);
+    }
+
+    private static (uint RowCount, uint AutoNumber, uint ComplexAutoNumber) ReadCounts(byte[] image, string tableName)
+    {
+        TableDefinition td = ReadTableDef(image, tableName);
+        return (td.RowCount, td.AutoNumber, td.ComplexAutoNumber);
     }
 
     private static TableDefinition ReadTableDef(byte[] image, string tableName)

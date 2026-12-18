@@ -205,9 +205,39 @@ public sealed class EditFrame : IDisposable
     [ThreadStatic]
     private static ActiveCompanionBatch? t_activeCompanionBatch;
 
+    private static bool HasComplexColumns(MutationSemantics semantics) =>
+        semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
+
     private static bool HasComplexOrAppendOnlyBacking(MutationSemantics semantics) =>
-        semantics.HasAppendOnlyColumns
-        || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
+        semantics.HasAppendOnlyColumns || HasComplexColumns(semantics);
+
+    private sealed class EmptyRuleBinder : IMutationRuleBinder
+    {
+        public static readonly EmptyRuleBinder Instance = new();
+
+        public IFieldDefault? BindDefault(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)
+        {
+            notAdmitted = null;
+            return null;
+        }
+
+        public IMutationRule? BindFieldRule(TableDefinition table, ColumnDescriptor column, string text, out string? notAdmitted)
+        {
+            notAdmitted = null;
+            return null;
+        }
+
+        public IMutationRule? BindTableRule(TableDefinition table, string text, out string? notAdmitted)
+        {
+            notAdmitted = null;
+            return null;
+        }
+    }
+
+    private sealed record ComplexBackingDeleteTarget(
+        MutationSemantics Semantics,
+        SameWidthWriter Writer,
+        List<RowId> Rows);
 
     private static bool HasCalculatedColumns(MutationSemantics semantics) =>
         semantics.HasCalculatedColumns
@@ -1676,16 +1706,24 @@ public sealed class EditFrame : IDisposable
                         && refusedWriter.IsAccdb(null)
                         && s.Columns.Any(c => c.Column.TypeCode == NativeTypes.Memo
                             && string.Equals(c.QualifiedName, failure.Error?.Argument, StringComparison.OrdinalIgnoreCase)))
+                    || (failure.Error?.Number == MutationError.Required
+                        && !s.HasCheckConstraints
+                        && !_cells[refusedAuto.Ordinal].Assigned
+                        && refusedWriter.IsVerifiedAccdb(null))
                     || (winningStage == CheckStage
                         && failure.Error?.Number == MutationError.RuleWithoutText
                         && (!_cells[refusedAuto.Ordinal].Assigned || AllowDaoExplicitAutoNumberCheckViolation)
                         && refusedWriter.IsVerifiedAccdb(null))))
             {
                 // R-TXN-1 TXN-STMT, R-FMT-2 Generated values (memo-zerolength-false-fail, memo-zerolength-unset-fail;
+                // evidence/r-q66-ready-gate/create-props-rich-and-parameter-values-accdb 412ece7940.a1 Typed TDEF p42+20
+                // advancing 1->2 on single-row INSERT VALUES 3314 Required;
                 // evidence/r-q30-sql-check/autonum-viol-ado-exec, autonum-viol-dao-exec;
                 // evidence/r-q31-sql-check-2/autonum-viol-dao-nofail, autonum-viol-dao-nofail-identity,
                 // autonum-explicit-viol-dao, autonum-explicit-below-viol-dao):
-                // - 3315 on a Memo column in a single-row autocommit ACCDB SQL INSERT, or
+                // - 3315 on a Memo column in a single-row autocommit ACCDB SQL INSERT,
+                // - 3314 (Required) on a non-CHECK ACCDB table with a generated unit-increment AutoNumber in a
+                //   single-row autocommit SQL INSERT, or
                 // - 3317 won by CheckStage in a single-row autocommit ACCDB SQL INSERT (generated AutoNumber, or
                 //   explicit AutoNumber through DAO dbFailOnError, where ACE advances offset 20 by the drawn +1 ticket
                 //   and never reseeds to the explicit value)
@@ -2271,13 +2309,14 @@ public sealed class EditFrame : IDisposable
         {
             return new UpdateOutcome(null, MutationOpen.Rule, $"CHECK constraint {DescribeCheckConstraints(s)} on {s.TableName}: DELETE on a table with a CHECK constraint is not recorded");
         }
-        if (HasComplexOrAppendOnlyBacking(s))
+        if (s.HasAppendOnlyColumns)
         {
             return new UpdateOutcome(
                 null,
                 MutationOpen.ColumnType,
-                $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
+                $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
         }
+        bool hasComplexColumns = HasComplexColumns(s);
         if (_workspace.HasAcceptedChange(s, row)
             && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && !_workspace.InStatement && !_table.HasRelationships && _table.Relationships is null))
         {
@@ -2314,88 +2353,144 @@ public sealed class EditFrame : IDisposable
             }
             cascades = rel.Cascades;
         }
+        if (hasComplexColumns && cascades is { Count: > 0 })
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.Relationship,
+                $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' with cascading relationship(s) is not recorded (BUG-CRB-038)");
+        }
         if (_workspace.Depth > TransactionCoordinator.MaxWriteDepth)
         {
             return Fail(MutationError.TooManyTransactions);
         }
-        LockLifetime held = _workspace.ChangeLifetime;
-        LockResource[] footprint = [];
-        if (_table.Footprints is { } fp)
+        List<ComplexBackingDeleteTarget>? complexTargets = null;
+        if (hasComplexColumns)
         {
-            LockResource page = TableFootprints.Row(row);
-            LockAcquisition got = _workspace.Lock(fp.File, [page], held);
-            if (got.Conflict is { } conflict)
+            UpdateOutcome? planFail = TryPlanComplexBackingDeletes(s, out complexTargets);
+            if (planFail is not null)
             {
-                return ConflictOutcome(conflict, reportLockedBySession: true);
+                return planFail.Value;
             }
-            footprint = [page];
         }
-        if (s.Table.Columns.Count > 0 && _cursor.Read(s.Table.Columns[0]).Failure == CursorFailure.DeletedRecord)
+        try
         {
-            UnlockFootprint(footprint, held);
-            return Fail(MutationError.RecordDeleted);
-        }
-        // A dynaset's own Delete, outside every level and statement, leaves the TableDef's counts to the recordset's Close
-        // (evidence/r-q17-growth/retire-rs-delete-au1; evidence/r-q20-delete-pages/dynaset-empty-all-asc, -desc); a SQL
-        // statement's delete writes them with the row. A table-type recordset (TableCursor) writes them at once, and
-        // emptying a data page of a multi-page table via a table-type recordset Delete is open and refused by name.
-        bool deferCounts = _cursor is PopulationCursor && _workspace.Depth == 0 && !_workspace.InStatement && _workspace.Publisher is not null;
-        bool tableCursorDelete = _cursor is TableCursor && !_workspace.InStatement;
-        CompiledChange physical = _table.Writer is { } writer
-            ? writer.CompileDelete(s, row, _workspace.OverlayOf(writer.File), deferCounts, tableCursorDelete)
-            : new CompiledChange(null, "no physical compiler for this table");
-        if (physical.Change is null && _table.Writer is not null)
-        {
-            // Refused by name and withdrawn (task sjws): the row stays, and the cursor stays on it.
-            UnlockFootprint(footprint, held);
-            return new UpdateOutcome(null, MutationOpen.Publication, physical.NotWritten);
-        }
-        if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held, reportLockedBySession: true) is { } refusedClosure)
-        {
-            return refusedClosure;
-        }
-        AcceptedRowChange change;
-        AcceptOutcome accepted;
-        if (cascades is { Count: > 0 })
-        {
-            UpdateOutcome cascadeOutcome = AcceptWithCascades(
-                s,
-                RowChangeKind.Delete,
-                row,
-                [],
-                [],
-                null,
-                physical,
-                cascades,
-                ref footprint,
-                held,
-                out accepted);
-            if (!accepted.Accepted)
+            LockLifetime held = _workspace.ChangeLifetime;
+            LockResource[] footprint = [];
+            if (_table.Footprints is { } fp)
             {
-                return cascadeOutcome;
+                List<LockResource> initialLocks = [TableFootprints.Row(row)];
+                if (complexTargets is not null)
+                {
+                    foreach (ComplexBackingDeleteTarget target in complexTargets)
+                    {
+                        foreach (RowId childRow in target.Rows)
+                        {
+                            LockResource childLock = TableFootprints.Row(childRow);
+                            if (!initialLocks.Contains(childLock))
+                            {
+                                initialLocks.Add(childLock);
+                            }
+                        }
+                    }
+                }
+                LockResource[] lockArr = [.. initialLocks];
+                LockAcquisition got = _workspace.Lock(fp.File, lockArr, held);
+                if (got.Conflict is { } conflict)
+                {
+                    return ConflictOutcome(conflict, reportLockedBySession: true);
+                }
+                footprint = lockArr;
             }
-            change = cascadeOutcome.Change!;
-        }
-        else
-        {
-            change = new AcceptedRowChange(s, RowChangeKind.Delete, row, [], [], null, physical);
-            accepted = _workspace.Accept(change);
-            if (!accepted.Accepted)
+            if (s.Table.Columns.Count > 0 && _cursor.Read(s.Table.Columns[0]).Failure == CursorFailure.DeletedRecord)
             {
                 UnlockFootprint(footprint, held);
-                return new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+                return Fail(MutationError.RecordDeleted);
             }
+            // A dynaset's own Delete, outside every level and statement, leaves the TableDef's counts to the recordset's Close
+            // (evidence/r-q17-growth/retire-rs-delete-au1; evidence/r-q20-delete-pages/dynaset-empty-all-asc, -desc); a SQL
+            // statement's delete writes them with the row. A table-type recordset (TableCursor) writes them at once, and
+            // emptying a data page of a multi-page table via a table-type recordset Delete is open and refused by name.
+            // On ACCDB tables with complex columns (R-COMPLEX-1, R-SQL-2; evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb
+            // c83dc94e25.a1), parent and f_* backing deletes publish atomically with updated TDEF RowCounts.
+            bool deferCounts = !hasComplexColumns && _cursor is PopulationCursor && _workspace.Depth == 0 && !_workspace.InStatement && _workspace.Publisher is not null;
+            bool tableCursorDelete = _cursor is TableCursor && !_workspace.InStatement;
+            CompiledChange physical = _table.Writer is { } writer
+                ? writer.CompileDelete(s, row, _workspace.OverlayOf(writer.File), deferCounts, tableCursorDelete, allowComplexParentDelete: hasComplexColumns)
+                : new CompiledChange(null, "no physical compiler for this table");
+            if (physical.Change is null && _table.Writer is not null)
+            {
+                // Refused by name and withdrawn (task sjws): the row stays, and the cursor stays on it.
+                UnlockFootprint(footprint, held);
+                return new UpdateOutcome(null, MutationOpen.Publication, physical.NotWritten);
+            }
+            if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held, reportLockedBySession: true) is { } refusedClosure)
+            {
+                return refusedClosure;
+            }
+            AcceptedRowChange change;
+            AcceptOutcome accepted;
+            if (cascades is { Count: > 0 })
+            {
+                UpdateOutcome cascadeOutcome = AcceptWithCascades(
+                    s,
+                    RowChangeKind.Delete,
+                    row,
+                    [],
+                    [],
+                    null,
+                    physical,
+                    cascades,
+                    ref footprint,
+                    held,
+                    out accepted);
+                if (!accepted.Accepted)
+                {
+                    return cascadeOutcome;
+                }
+                change = cascadeOutcome.Change!;
+            }
+            else if (complexTargets is { Count: > 0 })
+            {
+                UpdateOutcome complexOutcome = AcceptWithComplexBackingDeletes(
+                    s,
+                    row,
+                    physical,
+                    complexTargets,
+                    ref footprint,
+                    held,
+                    out accepted);
+                if (!accepted.Accepted)
+                {
+                    return complexOutcome;
+                }
+                change = complexOutcome.Change!;
+            }
+            else
+            {
+                change = new AcceptedRowChange(s, RowChangeKind.Delete, row, [], [], null, physical);
+                accepted = _workspace.Accept(change);
+                if (!accepted.Accepted)
+                {
+                    UnlockFootprint(footprint, held);
+                    return new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+                }
+            }
+            if (physical.Change?.DeferredEntryDecrements is { } decrements)
+            {
+                _deferredRowCount--;
+                _deferredDecrements.AddRange(decrements);
+            }
+            if (physical.Change is not null && _cursor is IMutableCursor mutable)
+            {
+                mutable.OnRowDeleted();
+            }
+            return new UpdateOutcome(null, accepted.Open, accepted.Detail, change);
         }
-        if (physical.Change?.DeferredEntryDecrements is { } decrements)
+        finally
         {
-            _deferredRowCount--;
-            _deferredDecrements.AddRange(decrements);
+            DisposeComplexTargets(complexTargets);
         }
-        if (physical.Change is not null && _cursor is IMutableCursor mutable)
-        {
-            mutable.OnRowDeleted();
-        }
-        return new UpdateOutcome(null, accepted.Open, accepted.Detail, change);
     }
 
     /// <summary>
@@ -3589,6 +3684,313 @@ public sealed class EditFrame : IDisposable
     /// cascaded child row atomically (and rolls back or commits together inside an explicit BeginTrans:
     /// <c>r-def-cat-txn/txn-cascade-delete-rollback-and-commit</c>).
     /// </summary>
+    private UpdateOutcome? TryPlanComplexBackingDeletes(
+        MutationSemantics s,
+        out List<ComplexBackingDeleteTarget>? targets)
+    {
+        targets = null;
+        if (_table.Footprints is not { } fp
+            || _table.Writer is not { } writer
+            || !writer.IsVerifiedAccdb(_workspace.OverlayOf(writer.File)))
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' requires an ACCDB file with a physical compiler (BUG-CRB-038)");
+        }
+
+        // 1. Read every NativeTypes.Complex column value from the current parent row.
+        List<(ColumnDescriptor Column, int? ComplexId)> complexCols = [];
+        foreach (ColumnDescriptor col in s.Table.Columns)
+        {
+            if (col.TypeCode != NativeTypes.Complex)
+            {
+                continue;
+            }
+            FieldResult read = _cursor.Read(col);
+            if (!read.Succeeded)
+            {
+                return read.Failure switch
+                {
+                    CursorFailure.NoCurrentRecord => Fail(MutationError.NoCurrentRecord),
+                    CursorFailure.DeletedRecord => Fail(MutationError.RecordDeleted),
+                    _ => new UpdateOutcome(null, MutationOpen.ColumnType, $"field {col.Name} cannot be read: {read.Detail}"),
+                };
+            }
+            int? cid = read.Value.Kind == NativeKind.Long && read.Value.Integer > 0
+                ? (int)read.Value.Integer
+                : null;
+            complexCols.Add((col, cid));
+        }
+
+        // 2. Read MSysComplexColumns (fixed ACCDB page 18) for ConceptualTableID == s.Table.FirstPage.
+        PrivateOverlay? overlay = _workspace.OverlayOf(fp.File);
+        var source = new PageSource(fp.File, overlay);
+        FormatDescriptor d = fp.Format;
+        ulong extent = PageAllocator.ExtentOf(fp.File, fp.PageCount, overlay);
+
+        ReadOnlyMemory<byte>? ReadPage(uint page)
+        {
+            using PagePin? pin = source.Pin(page).Pin;
+            return pin is null ? null : pin.Bytes.ToArray();
+        }
+
+        TableDefSegmentView? ccView = TableDefSegmentView.Open(18u, ReadPage, d, 64, out string? ccViewFail);
+        TableDefinition? ccDef = ccView is null ? null : TableDefDecoder.Decode(ccView, 18u, d, out ccViewFail);
+        if (ccDef is null)
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: MSysComplexColumns (page 18) could not be read for '{s.TableName}': {ccViewFail} (BUG-CRB-038)");
+        }
+        ColumnDescriptor? conceptualCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "ConceptualTableID", StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? colNameCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "ColumnName", StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? flatIdCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "FlatTableID", StringComparison.OrdinalIgnoreCase));
+        ColumnDescriptor? typeObjCol = ccDef.Columns.FirstOrDefault(static c => string.Equals(c.Name, "ComplexTypeObjectID", StringComparison.OrdinalIgnoreCase));
+        if (conceptualCol is null || colNameCol is null || flatIdCol is null || typeObjCol is null)
+        {
+            return new UpdateOutcome(
+                null,
+                MutationOpen.ColumnType,
+                $"NotModelled.Edit.ComplexRowDelete: MSysComplexColumns (page 18) is missing required column metadata for '{s.TableName}' (BUG-CRB-038)");
+        }
+
+        var flatByColumn = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        using (TableCursor? ccCursor = TableCursor.Open(source, d, ccDef, extent, 0, out TraversalFailure? ccOpenFail))
+        {
+            if (ccCursor is null)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: MSysComplexColumns scan failed for '{s.TableName}': {ccOpenFail?.Predicate} (BUG-CRB-038)");
+            }
+            for (MoveOutcome move = ccCursor.MoveFirst(); move == MoveOutcome.Moved; move = ccCursor.MoveNext())
+            {
+                FieldResult concRead = ccCursor.Read(conceptualCol);
+                if (!concRead.Succeeded || concRead.Value.Kind != NativeKind.Long || (int)concRead.Value.Integer != (int)s.Table.FirstPage)
+                {
+                    continue;
+                }
+                FieldResult typeRead = ccCursor.Read(typeObjCol);
+                int typeObjId = typeRead.Succeeded && typeRead.Value.Kind == NativeKind.Long ? (int)typeRead.Value.Integer : 0;
+                // Only recorded built-in scalar/text (23..37) and Attachment (39) complex types are admitted;
+                // dynamic VersionHistory (AppendOnly) MSysComplexTypeVH_* entries stay refused by name.
+                if (typeObjId is not (23 or 25 or 27 or 29 or 31 or 33 or 35 or 37 or 39))
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with AppendOnly VersionHistory or unknown complex backing type {typeObjId} is not recorded (BUG-CRB-038)");
+                }
+                FieldResult nameRead = ccCursor.Read(colNameCol);
+                FieldResult flatRead = ccCursor.Read(flatIdCol);
+                if (!nameRead.Succeeded || nameRead.Value.Kind != NativeKind.Text || string.IsNullOrEmpty(nameRead.Value.Text)
+                    || !flatRead.Succeeded || flatRead.Value.Kind != NativeKind.Long || flatRead.Value.Integer <= 0)
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: malformed MSysComplexColumns entry for '{s.TableName}' (BUG-CRB-038)");
+                }
+                if (!flatByColumn.TryAdd(nameRead.Value.Text, (int)flatRead.Value.Integer))
+                {
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: duplicate MSysComplexColumns entry for '{s.TableName}.{nameRead.Value.Text}' (BUG-CRB-038)");
+                }
+            }
+        }
+
+        // 3. Validate each complex column's backing table and collect matching backing RowIds for non-empty ComplexIDs.
+        var planned = new List<ComplexBackingDeleteTarget>();
+        try
+        {
+            foreach ((ColumnDescriptor col, int? cid) in complexCols)
+            {
+                if (!flatByColumn.TryGetValue(col.Name, out int flatTableId))
+                {
+                    DisposeComplexTargets(planned);
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: complex column '{s.TableName}.{col.Name}' has no MSysComplexColumns backing table entry (BUG-CRB-038)");
+                }
+                if (cid is not { } complexId)
+                {
+                    continue;
+                }
+                TableDefSegmentView? flatView = TableDefSegmentView.Open((uint)flatTableId, ReadPage, d, 64, out string? flatFail);
+                TableDefinition? flatDef = flatView is null ? null : TableDefDecoder.Decode(flatView, (uint)flatTableId, d, out flatFail);
+                if (flatDef is null)
+                {
+                    DisposeComplexTargets(planned);
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: complex backing table {flatTableId} for '{s.TableName}.{col.Name}' could not be decoded: {flatFail} (BUG-CRB-038)");
+                }
+                if (flatDef.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))
+                {
+                    DisposeComplexTargets(planned);
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: nested complex column in backing table {flatTableId} is not recorded (BUG-CRB-038)");
+                }
+                ColumnDescriptor[] fkCols = [.. flatDef.Columns.Where(static c => c.TypeCode == NativeTypes.Long && (c.ExtendedFlags & 0x08) != 0)];
+                if (fkCols.Length != 1)
+                {
+                    DisposeComplexTargets(planned);
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.Edit.ComplexRowDelete: complex backing table {flatTableId} for '{s.TableName}.{col.Name}' lacks a unique complex FK column (BUG-CRB-038)");
+                }
+                ColumnDescriptor fkCol = fkCols[0];
+                List<RowId> matchingRows = [];
+                using (TableCursor? flatCursor = TableCursor.Open(source, d, flatDef, extent, 0, out TraversalFailure? flatOpenFail))
+                {
+                    if (flatCursor is null)
+                    {
+                        DisposeComplexTargets(planned);
+                        return new UpdateOutcome(
+                            null,
+                            MutationOpen.ColumnType,
+                            $"NotModelled.Edit.ComplexRowDelete: complex backing table {flatTableId} scan failed: {flatOpenFail?.Predicate} (BUG-CRB-038)");
+                    }
+                    for (MoveOutcome move = flatCursor.MoveFirst(); move == MoveOutcome.Moved; move = flatCursor.MoveNext())
+                    {
+                        FieldResult fkRead = flatCursor.Read(fkCol);
+                        if (!fkRead.Succeeded)
+                        {
+                            DisposeComplexTargets(planned);
+                            return new UpdateOutcome(
+                                null,
+                                MutationOpen.ColumnType,
+                                $"NotModelled.Edit.ComplexRowDelete: complex backing table {flatTableId} read failed: {fkRead.Detail} (BUG-CRB-038)");
+                        }
+                        if (fkRead.Value.Kind == NativeKind.Long && (int)fkRead.Value.Integer == complexId && flatCursor.CurrentRow is { } childRow)
+                        {
+                            matchingRows.Add(childRow);
+                        }
+                    }
+                }
+                if (matchingRows.Count > 0)
+                {
+                    MutationSemantics flatSem = MutationSemantics.Compile($"f_{flatTableId}_{col.Name}", flatDef, null, EmptyRuleBinder.Instance, d.IndexDescriptor);
+                    var flatFp = new TableFootprints(fp.File, d, flatDef, extent) { LongValueTicks = fp.LongValueTicks };
+                    var flatWriter = new SameWidthWriter(flatFp);
+                    planned.Add(new ComplexBackingDeleteTarget(flatSem, flatWriter, matchingRows));
+                }
+            }
+            targets = planned;
+            return null;
+        }
+        catch
+        {
+            DisposeComplexTargets(planned);
+            throw;
+        }
+    }
+
+    private static void DisposeComplexTargets(List<ComplexBackingDeleteTarget>? targets)
+    {
+        if (targets is null)
+        {
+            return;
+        }
+        for (int i = 0; i < targets.Count; i++)
+        {
+            targets[i].Semantics.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Atomically delete a parent ACCDB complex row together with all matching rows across every <c>f_*</c> complex
+    /// backing table (and any single-row attachment LVAL slots, retiring emptied LVAL pages <c>0x01 -&gt; 0x09</c>
+    /// and queueing them for <c>Close</c>; R-COMPLEX-1, R-SQL-2, BUG-CRB-038;
+    /// <c>evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb</c> <c>c83dc94e25.a1</c>).
+    /// </summary>
+    private UpdateOutcome AcceptWithComplexBackingDeletes(
+        MutationSemantics parentSemantics,
+        RowId parentRow,
+        CompiledChange parentCompiled,
+        IReadOnlyList<ComplexBackingDeleteTarget> targets,
+        ref LockResource[] footprint,
+        LockLifetime held,
+        out AcceptOutcome accepted)
+    {
+        accepted = default;
+        if (parentCompiled.Change is not { } parentPhysical)
+        {
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            return new UpdateOutcome(null, MutationOpen.Publication, parentCompiled.NotWritten ?? "complex row delete requires a physical compiler");
+        }
+        PageCache file = parentPhysical.File;
+        var parentChange = new AcceptedRowChange(parentSemantics, RowChangeKind.Delete, parentRow, [], [], null, parentCompiled);
+        List<LockResource> batchFootprint = [.. footprint];
+        UpdateOutcome? failureOutcome = null;
+
+        accepted = _workspace.AcceptBatch(apply =>
+        {
+            AcceptOutcome parentResult = apply(parentChange);
+            if (!parentResult.Accepted)
+            {
+                return parentResult;
+            }
+            for (int ti = 0; ti < targets.Count; ti++)
+            {
+                ComplexBackingDeleteTarget target = targets[ti];
+                for (int ri = 0; ri < target.Rows.Count; ri++)
+                {
+                    RowId childRow = target.Rows[ri];
+                    CompiledChange childCompiled = target.Writer.CompileDelete(
+                        target.Semantics,
+                        childRow,
+                        _workspace.OverlayOf(file),
+                        deferTableDefCounts: false,
+                        tableCursorDelete: false,
+                        allowEmptySingleLvalReleaseAtClose: true);
+                    if (childCompiled.Change is not { } childPhysical)
+                    {
+                        return new AcceptOutcome(false, null, MutationOpen.Publication, childCompiled.NotWritten);
+                    }
+                    LockResource[] extra = [.. childPhysical.Footprint.Where(r => !batchFootprint.Contains(r))];
+                    if (extra.Length > 0)
+                    {
+                        LockAcquisition got = _workspace.Lock(file, extra, held);
+                        if (got.Conflict is { } conflict)
+                        {
+                            failureOutcome = ConflictOutcome(conflict, reportLockedBySession: true);
+                            return new AcceptOutcome(false, failureOutcome.Value.Error, failureOutcome.Value.Open, failureOutcome.Value.Detail);
+                        }
+                        batchFootprint.AddRange(extra);
+                    }
+                    var childChange = new AcceptedRowChange(target.Semantics, RowChangeKind.Delete, childRow, [], [], null, childCompiled);
+                    AcceptOutcome childResult = apply(childChange);
+                    if (!childResult.Accepted)
+                    {
+                        return childResult;
+                    }
+                }
+            }
+            return new AcceptOutcome(true);
+        });
+
+        footprint = [.. batchFootprint];
+        if (!accepted.Accepted)
+        {
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            return failureOutcome ?? new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
+        }
+        return new UpdateOutcome(null, accepted.Open, accepted.Detail, parentChange);
+    }
+
     private UpdateOutcome AcceptWithCascades(
         MutationSemantics parentSemantics,
         RowChangeKind parentKind,

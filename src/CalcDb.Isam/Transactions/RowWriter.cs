@@ -1417,9 +1417,19 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         || table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex)
         || semantics.Table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex);
 
-    public CompiledChange CompileDelete(MutationSemantics semantics, RowId root, PrivateOverlay? seen = null, bool deferTableDefCounts = false, bool tableCursorDelete = false, bool catalogDelete = false, bool allowChainedCatalogOleReleaseAtClose = false)
+    public CompiledChange CompileDelete(
+        MutationSemantics semantics,
+        RowId root,
+        PrivateOverlay? seen = null,
+        bool deferTableDefCounts = false,
+        bool tableCursorDelete = false,
+        bool catalogDelete = false,
+        bool allowChainedCatalogOleReleaseAtClose = false,
+        bool allowComplexParentDelete = false,
+        bool allowEmptySingleLvalReleaseAtClose = false)
     {
-        if (!catalogDelete && HasComplexOrAppendOnlyBacking(semantics, _table))
+        bool allowComplexParent = allowComplexParentDelete && !semantics.HasAppendOnlyColumns;
+        if (!catalogDelete && !allowComplexParent && HasComplexOrAppendOnlyBacking(semantics, _table))
         {
             return NotWritten($"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{semantics.TableName}' with complex, Attachment, or AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038)");
         }
@@ -1482,7 +1492,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 // lv-op-delete-row-chain; evidence/r-q22-lv-open/lv-free-timing-delete-chain) and R-CAT-1 CAT-Q r-q39
                 // (evidence/r-q39-querydef-bytes/delete-querydef-*, sql-put-*): DELETE removes a single LVAL row from its
                 // page (or retires an emptied catalog LVAL page to Close), or clears a chain's pages from the LV owned map.
-                if (!RemoveLongValue(c, row.Body[lvRead.Start..lvRead.End], allocator, seen, lvEdits, clearedFreeLvalPages: null, out string? lvFailure, catalogDelete: catalogDelete, releasedAtClose: lvReleasedAtClose, allowChainedCatalogOleReleaseAtClose: allowChainedCatalogOleReleaseAtClose))
+                if (!RemoveLongValue(c, row.Body[lvRead.Start..lvRead.End], allocator, seen, lvEdits, clearedFreeLvalPages: null, out string? lvFailure, catalogDelete: catalogDelete, releasedAtClose: lvReleasedAtClose, allowChainedCatalogOleReleaseAtClose: allowChainedCatalogOleReleaseAtClose, allowEmptySingleLvalReleaseAtClose: allowEmptySingleLvalReleaseAtClose))
                 {
                     return NotWritten($"field {c.Name} of row {root}: {lvFailure}");
                 }
@@ -3365,7 +3375,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         out string? failure,
         bool catalogDelete = false,
         List<uint>? releasedAtClose = null,
-        bool allowChainedCatalogOleReleaseAtClose = false)
+        bool allowChainedCatalogOleReleaseAtClose = false,
+        bool allowEmptySingleLvalReleaseAtClose = false)
     {
         if (LongValuePlan.Inspect(storedField, out failure) is not { } plan)
         {
@@ -3427,7 +3438,12 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             if (DataPages.IsEmpty(copy, _d, lval: true))
             {
-                if (!catalogDelete || releasedAtClose is null)
+                // R-CAT-1 CAT-Q r-q39 (evidence/r-q39-querydef-bytes/delete-querydef-accdb, delete-querydef-mdb) and
+                // R-COMPLEX-1 / R-SQL-2 (evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1
+                // page 53/60/1 after-dao-delete): an emptied catalog LVAL page or ACCDB complex attachment LVAL page
+                // becomes kind 0x09 (slot 0 0xD000), leaves its owned and free maps immediately, and returns its bit
+                // in page 1 at Database.Close.
+                if (releasedAtClose is null || !(catalogDelete || (allowEmptySingleLvalReleaseAtClose && isAccdb)))
                 {
                     failure = $"removing single-row LVAL slot {loc.Row} empties LVAL page {loc.Page}: retiring an emptied LVAL page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                     return false;
@@ -3437,13 +3453,10 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     return false;
                 }
                 if (!TryApplyMapBit(maps.OwnedMap, loc.Page, seen, edits, allocator: null, out failure, member: false)
-                    || !TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: false))
+                    || (inFreeMap && !TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: false)))
                 {
                     return false;
                 }
-                // R-CAT-1 CAT-Q r-q39 (evidence/r-q39-querydef-bytes/delete-querydef-accdb, delete-querydef-mdb):
-                // an emptied MSysObjects.LvProp LVAL page becomes kind 0x09 (slot 0 0xD000), leaves its owned and free
-                // maps on page 6 immediately, and returns its bit in page 1 at Database.Close.
                 edits.Add(new PageEdit(loc.Page, new LvalDeleteDelta(loc.Row, _d, release: true), PageRole.Data));
                 releasedAtClose.Add(loc.Page);
                 failure = null;
