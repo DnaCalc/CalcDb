@@ -199,6 +199,40 @@ public sealed class Wave134R80ComplexDeleteAndAutoNumberTests
             Assert.Equal(MutationOpen.ColumnType, delAll.Open);
             Assert.Contains("NotModelled.Edit.ComplexRowDelete", delAll.Detail, StringComparison.Ordinal);
 
+            // Table-type recordset (TableCursor) Delete outside SQL statement stays refused (Gate 4 Finding #2).
+            UpdateOutcome tableCurDel = frame.Delete();
+            Assert.False(tableCurDel.Succeeded);
+            Assert.Equal(MutationOpen.ColumnType, tableCurDel.Open);
+            Assert.Contains("NotModelled.Edit.ComplexRowDelete", tableCurDel.Detail, StringComparison.Ordinal);
+
+            // Delete inside BeginTrans (Depth > 0) stays refused (Gate 4 Finding #2).
+            Assert.Null(session.Workspace.BeginTrans());
+            try
+            {
+                using StatementScope stmtInTxn = session.Workspace.BeginStatement();
+                UpdateOutcome txnDel = frame.Delete();
+                Assert.False(txnDel.Succeeded);
+                Assert.Equal(MutationOpen.ColumnType, txnDel.Open);
+                Assert.Contains("NotModelled.Edit.ComplexRowDelete", txnDel.Detail, StringComparison.Ordinal);
+                stmtInTxn.Abort();
+            }
+            finally
+            {
+                session.Workspace.Rollback();
+            }
+
+            // Complex table participating in a wired relationship (even with 0 cascades) stays refused (Gate 4 Finding #2).
+            var relCtx = new TableEditContext(tSem, tCtx.Probe, tCtx.Lcid, hasRelationships: true, footprints: tCtx.Footprints, relationships: new AdmitAllRelationshipProbe());
+            using (var relFrame = new EditFrame(relCtx, cur, session.Workspace))
+            {
+                using StatementScope relStmt = session.Workspace.BeginStatement();
+                UpdateOutcome relDel = relFrame.Delete();
+                Assert.False(relDel.Succeeded);
+                Assert.Equal(MutationOpen.ColumnType, relDel.Open);
+                Assert.Contains("NotModelled.Edit.ComplexRowDelete", relDel.Detail, StringComparison.Ordinal);
+                relStmt.Abort();
+            }
+
             // Direct RowWriter.CompileDelete without allowComplexParentDelete stays refused (defense-in-depth).
             CompiledChange directDel = tCtx.Writer!.CompileDelete(tSem, firstRow);
             Assert.Null(directDel.Change);
@@ -333,6 +367,14 @@ public sealed class Wave134R80ComplexDeleteAndAutoNumberTests
         TableDefinition def = TableDefDecoder.Decode(seg!, tdefPage, D, out string? defFail)!;
         Assert.True(def is not null, defFail);
         return def;
+    }
+
+    private sealed class AdmitAllRelationshipProbe : IRelationshipProbe
+    {
+        public bool HasEnforcedParentRelations => true;
+        public string? CheckDeleteAttributes() => null;
+        public RelationshipOutcome CheckUpdate(ReadOnlySpan<NativeValue> candidate, ReadOnlySpan<NativeValue> originals, bool isEdit, RowId? self, TransactionCoordinator workspace) => new(RelationshipVerdict.Admit);
+        public RelationshipOutcome CheckDelete(ReadOnlySpan<NativeValue> originals, RowId self, TransactionCoordinator workspace) => new(RelationshipVerdict.Admit);
     }
 
     private sealed class MemorySession : IPublicationTarget, IDisposable

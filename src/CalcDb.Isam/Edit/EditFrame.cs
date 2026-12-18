@@ -1708,6 +1708,7 @@ public sealed class EditFrame : IDisposable
                             && string.Equals(c.QualifiedName, failure.Error?.Argument, StringComparison.OrdinalIgnoreCase)))
                     || (failure.Error?.Number == MutationError.Required
                         && !s.HasCheckConstraints
+                        && !_workspace.InInsertSelect
                         && !_cells[refusedAuto.Ordinal].Assigned
                         && refusedWriter.IsVerifiedAccdb(null))
                     || (winningStage == CheckStage
@@ -2317,6 +2318,33 @@ public sealed class EditFrame : IDisposable
                 $"NotModelled.Edit.ComplexRowDelete: deleting a row from table '{s.TableName}' with AppendOnly VersionHistory backing table(s) is not recorded; refusing before mutation to prevent orphaned backing rows/LVAL chains (BUG-CRB-038; qualified.md R-COMPLEX-1 CX-HISTORY Open)");
         }
         bool hasComplexColumns = HasComplexColumns(s);
+        if (hasComplexColumns)
+        {
+            // R-COMPLEX-1, R-SQL-2 (evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb c83dc94e25.a1):
+            // recorded only for autocommit (Depth == 0) filtered SQL DELETE (InStatement) and DAO dynaset Delete
+            // (PopulationCursor) on ACCDB complex tables without relationships.
+            if (_table.HasRelationships || _table.Relationships is not null)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' participating in a relationship is not recorded (BUG-CRB-038)");
+            }
+            if (_workspace.Depth > 0)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' inside a transaction (depth {_workspace.Depth}) is not recorded (BUG-CRB-038)");
+            }
+            if (_cursor is TableCursor && !_workspace.InStatement)
+            {
+                return new UpdateOutcome(
+                    null,
+                    MutationOpen.ColumnType,
+                    $"NotModelled.Edit.ComplexRowDelete: table-type recordset Delete on complex table '{s.TableName}' is not recorded (BUG-CRB-038)");
+            }
+        }
         if (_workspace.HasAcceptedChange(s, row)
             && !(AllowExplicitTxnReedit && _workspace.Depth > 0 && !_workspace.InStatement && !_table.HasRelationships && _table.Relationships is null))
         {
@@ -2353,66 +2381,75 @@ public sealed class EditFrame : IDisposable
             }
             cascades = rel.Cascades;
         }
-        if (hasComplexColumns && cascades is { Count: > 0 })
-        {
-            return new UpdateOutcome(
-                null,
-                MutationOpen.Relationship,
-                $"NotModelled.Edit.ComplexRowDelete: deleting a row from complex table '{s.TableName}' with cascading relationship(s) is not recorded (BUG-CRB-038)");
-        }
         if (_workspace.Depth > TransactionCoordinator.MaxWriteDepth)
         {
             return Fail(MutationError.TooManyTransactions);
         }
+        LockLifetime held = _workspace.ChangeLifetime;
+        LockResource[] footprint = [];
         List<ComplexBackingDeleteTarget>? complexTargets = null;
-        if (hasComplexColumns)
-        {
-            UpdateOutcome? planFail = TryPlanComplexBackingDeletes(s, out complexTargets);
-            if (planFail is not null)
-            {
-                return planFail.Value;
-            }
-        }
         try
         {
-            LockLifetime held = _workspace.ChangeLifetime;
-            LockResource[] footprint = [];
             if (_table.Footprints is { } fp)
             {
-                List<LockResource> initialLocks = [TableFootprints.Row(row)];
-                if (complexTargets is not null)
+                LockResource parentPage = TableFootprints.Row(row);
+                LockAcquisition got = _workspace.Lock(fp.File, [parentPage], held);
+                if (got.Conflict is { } conflict)
                 {
+                    return ConflictOutcome(conflict, reportLockedBySession: true);
+                }
+                footprint = [parentPage];
+            }
+            if (s.Table.Columns.Count > 0 && _cursor.Read(s.Table.Columns[0]).Failure == CursorFailure.DeletedRecord)
+            {
+                UnlockFootprint(footprint, held);
+                footprint = [];
+                return Fail(MutationError.RecordDeleted);
+            }
+            if (hasComplexColumns)
+            {
+                UpdateOutcome? planFail = TryPlanComplexBackingDeletes(s, out complexTargets);
+                if (planFail is not null)
+                {
+                    UnlockFootprint(footprint, held);
+                    footprint = [];
+                    return planFail.Value;
+                }
+                if (_table.Footprints is { } cfp && complexTargets is { Count: > 0 })
+                {
+                    List<LockResource> childLocks = [];
                     foreach (ComplexBackingDeleteTarget target in complexTargets)
                     {
                         foreach (RowId childRow in target.Rows)
                         {
                             LockResource childLock = TableFootprints.Row(childRow);
-                            if (!initialLocks.Contains(childLock))
+                            if (!footprint.Contains(childLock) && !childLocks.Contains(childLock))
                             {
-                                initialLocks.Add(childLock);
+                                childLocks.Add(childLock);
                             }
                         }
                     }
+                    if (childLocks.Count > 0)
+                    {
+                        LockResource[] childArr = [.. childLocks];
+                        LockAcquisition gotChild = _workspace.Lock(cfp.File, childArr, held);
+                        if (gotChild.Conflict is { } childConflict)
+                        {
+                            UnlockFootprint(footprint, held);
+                            footprint = [];
+                            return ConflictOutcome(childConflict, reportLockedBySession: true);
+                        }
+                        footprint = [.. footprint, .. childArr];
+                    }
                 }
-                LockResource[] lockArr = [.. initialLocks];
-                LockAcquisition got = _workspace.Lock(fp.File, lockArr, held);
-                if (got.Conflict is { } conflict)
-                {
-                    return ConflictOutcome(conflict, reportLockedBySession: true);
-                }
-                footprint = lockArr;
-            }
-            if (s.Table.Columns.Count > 0 && _cursor.Read(s.Table.Columns[0]).Failure == CursorFailure.DeletedRecord)
-            {
-                UnlockFootprint(footprint, held);
-                return Fail(MutationError.RecordDeleted);
             }
             // A dynaset's own Delete, outside every level and statement, leaves the TableDef's counts to the recordset's Close
             // (evidence/r-q17-growth/retire-rs-delete-au1; evidence/r-q20-delete-pages/dynaset-empty-all-asc, -desc); a SQL
             // statement's delete writes them with the row. A table-type recordset (TableCursor) writes them at once, and
             // emptying a data page of a multi-page table via a table-type recordset Delete is open and refused by name.
             // On ACCDB tables with complex columns (R-COMPLEX-1, R-SQL-2; evidence/r-q80-ready-gate/complex-row-sql-delete-pages-accdb
-            // c83dc94e25.a1), parent and f_* backing deletes publish atomically with updated TDEF RowCounts.
+            // c83dc94e25.a1, which captured after-dao-delete post-Close), parent and f_* backing deletes publish atomically
+            // with updated TDEF RowCounts.
             bool deferCounts = !hasComplexColumns && _cursor is PopulationCursor && _workspace.Depth == 0 && !_workspace.InStatement && _workspace.Publisher is not null;
             bool tableCursorDelete = _cursor is TableCursor && !_workspace.InStatement;
             CompiledChange physical = _table.Writer is { } writer
@@ -2422,6 +2459,7 @@ public sealed class EditFrame : IDisposable
             {
                 // Refused by name and withdrawn (task sjws): the row stays, and the cursor stays on it.
                 UnlockFootprint(footprint, held);
+                footprint = [];
                 return new UpdateOutcome(null, MutationOpen.Publication, physical.NotWritten);
             }
             if (physical.Change is { } compiled && LockClosure(compiled, ref footprint, held, reportLockedBySession: true) is { } refusedClosure)
@@ -2473,6 +2511,7 @@ public sealed class EditFrame : IDisposable
                 if (!accepted.Accepted)
                 {
                     UnlockFootprint(footprint, held);
+                    footprint = [];
                     return new UpdateOutcome(accepted.Error, accepted.Open, accepted.Detail);
                 }
             }
@@ -2486,6 +2525,12 @@ public sealed class EditFrame : IDisposable
                 mutable.OnRowDeleted();
             }
             return new UpdateOutcome(null, accepted.Open, accepted.Detail, change);
+        }
+        catch
+        {
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            throw;
         }
         finally
         {
@@ -3935,51 +3980,61 @@ public sealed class EditFrame : IDisposable
         List<LockResource> batchFootprint = [.. footprint];
         UpdateOutcome? failureOutcome = null;
 
-        accepted = _workspace.AcceptBatch(apply =>
+        try
         {
-            AcceptOutcome parentResult = apply(parentChange);
-            if (!parentResult.Accepted)
+            accepted = _workspace.AcceptBatch(apply =>
             {
-                return parentResult;
-            }
-            for (int ti = 0; ti < targets.Count; ti++)
-            {
-                ComplexBackingDeleteTarget target = targets[ti];
-                for (int ri = 0; ri < target.Rows.Count; ri++)
+                AcceptOutcome parentResult = apply(parentChange);
+                if (!parentResult.Accepted)
                 {
-                    RowId childRow = target.Rows[ri];
-                    CompiledChange childCompiled = target.Writer.CompileDelete(
-                        target.Semantics,
-                        childRow,
-                        _workspace.OverlayOf(file),
-                        deferTableDefCounts: false,
-                        tableCursorDelete: false,
-                        allowEmptySingleLvalReleaseAtClose: true);
-                    if (childCompiled.Change is not { } childPhysical)
+                    return parentResult;
+                }
+                for (int ti = 0; ti < targets.Count; ti++)
+                {
+                    ComplexBackingDeleteTarget target = targets[ti];
+                    for (int ri = 0; ri < target.Rows.Count; ri++)
                     {
-                        return new AcceptOutcome(false, null, MutationOpen.Publication, childCompiled.NotWritten);
-                    }
-                    LockResource[] extra = [.. childPhysical.Footprint.Where(r => !batchFootprint.Contains(r))];
-                    if (extra.Length > 0)
-                    {
-                        LockAcquisition got = _workspace.Lock(file, extra, held);
-                        if (got.Conflict is { } conflict)
+                        RowId childRow = target.Rows[ri];
+                        CompiledChange childCompiled = target.Writer.CompileDelete(
+                            target.Semantics,
+                            childRow,
+                            _workspace.OverlayOf(file),
+                            deferTableDefCounts: false,
+                            tableCursorDelete: false,
+                            allowEmptySingleLvalReleaseAtClose: true);
+                        if (childCompiled.Change is not { } childPhysical)
                         {
-                            failureOutcome = ConflictOutcome(conflict, reportLockedBySession: true);
-                            return new AcceptOutcome(false, failureOutcome.Value.Error, failureOutcome.Value.Open, failureOutcome.Value.Detail);
+                            return new AcceptOutcome(false, null, MutationOpen.Publication, childCompiled.NotWritten);
                         }
-                        batchFootprint.AddRange(extra);
-                    }
-                    var childChange = new AcceptedRowChange(target.Semantics, RowChangeKind.Delete, childRow, [], [], null, childCompiled);
-                    AcceptOutcome childResult = apply(childChange);
-                    if (!childResult.Accepted)
-                    {
-                        return childResult;
+                        LockResource[] extra = [.. childPhysical.Footprint.Where(r => !batchFootprint.Contains(r))];
+                        if (extra.Length > 0)
+                        {
+                            LockAcquisition got = _workspace.Lock(file, extra, held);
+                            if (got.Conflict is { } conflict)
+                            {
+                                failureOutcome = ConflictOutcome(conflict, reportLockedBySession: true);
+                                return new AcceptOutcome(false, failureOutcome.Value.Error, failureOutcome.Value.Open, failureOutcome.Value.Detail);
+                            }
+                            batchFootprint.AddRange(extra);
+                        }
+                        var childChange = new AcceptedRowChange(target.Semantics, RowChangeKind.Delete, childRow, [], [], null, childCompiled);
+                        AcceptOutcome childResult = apply(childChange);
+                        if (!childResult.Accepted)
+                        {
+                            return childResult;
+                        }
                     }
                 }
-            }
-            return new AcceptOutcome(true);
-        });
+                return new AcceptOutcome(true);
+            });
+        }
+        catch
+        {
+            footprint = [.. batchFootprint];
+            UnlockFootprint(footprint, held);
+            footprint = [];
+            throw;
+        }
 
         footprint = [.. batchFootprint];
         if (!accepted.Accepted)

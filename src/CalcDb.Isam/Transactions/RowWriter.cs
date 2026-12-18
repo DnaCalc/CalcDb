@@ -3448,12 +3448,17 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                     failure = $"removing single-row LVAL slot {loc.Row} empties LVAL page {loc.Page}: retiring an emptied LVAL page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                     return false;
                 }
+                if (!catalogDelete && !inFreeMap)
+                {
+                    failure = $"removing single-row LVAL slot {loc.Row} empties full LVAL page {loc.Page} outside the long-value free map: retiring an emptied non-free LVAL page is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
+                    return false;
+                }
                 if (!allocator.CanFree(seen, loc.Page, out failure))
                 {
                     return false;
                 }
                 if (!TryApplyMapBit(maps.OwnedMap, loc.Page, seen, edits, allocator: null, out failure, member: false)
-                    || (inFreeMap && !TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: false)))
+                    || !TryApplyMapBit(maps.FreeMap, loc.Page, seen, edits, allocator: null, out failure, member: false))
                 {
                     return false;
                 }

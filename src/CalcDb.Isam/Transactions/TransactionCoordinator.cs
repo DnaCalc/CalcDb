@@ -1069,6 +1069,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private bool _statementHasSideEffect;
     private int _statementExternalDepth;
     private bool _statementHasOwnLevel;
+    private bool _statementIsInsertSelect;
     private int? _statementRefusal;
     private bool _statementRefusalIsCheckConstraint;
     private bool _statementRefusalIsFieldRule;
@@ -1090,6 +1091,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
 
     /// <summary>Whether a SQL action statement is open (<see cref="BeginStatement"/>): its changes publish at its end.</summary>
     public bool InStatement => _statement is not null;
+
+    /// <summary>Whether the open SQL action statement is a multi-row <c>INSERT ... SELECT</c> (<see cref="BeginStatement"/>).</summary>
+    internal bool InInsertSelect => _statement is not null && _statementIsInsertSelect;
 
     /// <summary>Whether an explicit user <c>BeginTrans</c> level is active (excluding a statement's own <c>dbFailOnError</c> level).</summary>
     internal bool InExplicitTransaction => _statement is not null ? _statementExternalDepth > 0 : _frames.Count > 0;
@@ -6596,6 +6600,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementHasSideEffect = false;
         _statementExternalDepth = 0;
         _statementHasOwnLevel = false;
+        _statementIsInsertSelect = false;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
         _statementRefusalIsFieldRule = false;
@@ -6671,6 +6676,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementHasSideEffect = false;
         _statementExternalDepth = _frames.Count;
         _statementHasOwnLevel = false;
+        _statementIsInsertSelect = isInsertSelect;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
         _statementRefusalIsFieldRule = false;
@@ -6713,6 +6719,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementHasSideEffect = false;
         _statementExternalDepth = 0;
         _statementHasOwnLevel = false;
+        _statementIsInsertSelect = false;
         ResolutionOutcome? stmtFailure = _statementFailure;
         _statementFailure = null;
         _statementRefusal = null;
@@ -6785,6 +6792,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _statementExternalDepth = 0;
         bool hasOwnLevel = _statementHasOwnLevel;
         _statementHasOwnLevel = false;
+        _statementIsInsertSelect = false;
         _statementFailure = null;
         _statementRefusal = null;
         _statementRefusalIsCheckConstraint = false;
