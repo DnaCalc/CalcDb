@@ -1196,9 +1196,31 @@ internal static class AdoSqlText
         return false;
     }
 
-    /// <summary>True when <paramref name="sql"/> is the standalone <c>SELECT @@IDENTITY</c> statement (r-str-ado-act/ado-execute-action #25-30).</summary>
-    public static bool IsSelectIdentity(string sql)
+    /// <summary>
+    /// True when <paramref name="sql"/> is standalone <c>SELECT @@IDENTITY</c> (r-str-ado-act/ado-execute-action #25-30)
+    /// or bare-identifier aliased <c>SELECT @@IDENTITY AS &lt;alias&gt;</c>
+    /// (evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb 30b822f478.a1 calls 65, 73, 81, 88, 96, 104).
+    /// </summary>
+    public static bool IsSelectIdentity(string sql) => TryParseSelectIdentity(sql, out _, out _);
+
+    private static readonly HashSet<string> ReservedIdentityAliases = new(StringComparer.OrdinalIgnoreCase)
     {
+        "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "UNION", "AS", "INTO",
+        "INNER", "LEFT", "RIGHT", "JOIN", "ON", "PIVOT", "TRANSFORM", "PARAMETERS", "WITH",
+        "DISTINCT", "DISTINCTROW", "TOP", "ALL", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
+        "BETWEEN", "IN", "EXISTS", "TRUE", "FALSE", "YES", "NO", "OFF", "SET", "VALUES",
+        "UPDATE", "DELETE", "INSERT", "CREATE", "ALTER", "DROP", "TABLE",
+    };
+
+    /// <summary>
+    /// Parse standalone <c>SELECT @@IDENTITY</c> (returns <c>"Expr1000"</c>, <paramref name="hasAlias"/> = false)
+    /// or bare-identifier <c>SELECT @@IDENTITY AS &lt;alias&gt;</c> (returns the alias, <paramref name="hasAlias"/> = true).
+    /// Rejects reserved SQL keywords and aliases longer than 64 characters.
+    /// </summary>
+    public static bool TryParseSelectIdentity(string sql, out string columnName, out bool hasAlias)
+    {
+        columnName = "Expr1000";
+        hasAlias = false;
         ReadOnlySpan<char> s = sql.AsSpan().Trim();
         if (s.EndsWith(';'))
         {
@@ -1208,8 +1230,47 @@ internal static class AdoSqlText
         {
             return false;
         }
-        ReadOnlySpan<char> rest = s[6..].Trim();
-        return rest.Equals("@@IDENTITY", StringComparison.OrdinalIgnoreCase);
+        ReadOnlySpan<char> rest = s[6..].TrimStart();
+        const string marker = "@@IDENTITY";
+        if (!rest.StartsWith(marker, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        rest = rest[marker.Length..];
+        if (rest.IsEmpty)
+        {
+            return true;
+        }
+        if (!char.IsWhiteSpace(rest[0]))
+        {
+            return false;
+        }
+        rest = rest.TrimStart();
+        if (!rest.StartsWith("AS", StringComparison.OrdinalIgnoreCase) || rest.Length <= 2 || !char.IsWhiteSpace(rest[2]))
+        {
+            return false;
+        }
+        ReadOnlySpan<char> alias = rest[2..].Trim();
+        if (alias.IsEmpty || alias.Length > 64 || !(char.IsLetter(alias[0]) || alias[0] == '_'))
+        {
+            return false;
+        }
+        for (int i = 1; i < alias.Length; i++)
+        {
+            char ch = alias[i];
+            if (!(char.IsLetterOrDigit(ch) || ch == '_'))
+            {
+                return false;
+            }
+        }
+        string aliasText = alias.ToString();
+        if (ReservedIdentityAliases.Contains(aliasText))
+        {
+            return false;
+        }
+        columnName = aliasText;
+        hasAlias = true;
+        return true;
     }
 
     /// <summary>

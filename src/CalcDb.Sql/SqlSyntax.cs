@@ -187,7 +187,8 @@ internal sealed class CrosstabClause(
     Fragment transform,
     string? transformAlias,
     Fragment pivot,
-    IReadOnlyList<PivotInItem>? pivotIn)
+    IReadOnlyList<PivotInItem>? pivotIn,
+    string? pivotClauseText = null)
 {
     public Fragment Transform { get; } = transform;
 
@@ -196,6 +197,8 @@ internal sealed class CrosstabClause(
     public Fragment Pivot { get; } = pivot;
 
     public IReadOnlyList<PivotInItem>? PivotIn { get; } = pivotIn;
+
+    public string? PivotClauseText { get; } = pivotClauseText;
 }
 
 /// <summary>
@@ -213,6 +216,10 @@ internal sealed class CrosstabSyntax(Fragment transform, string? transformAlias,
     public Fragment Pivot { get; } = pivot;
 
     public bool HasPivotIn { get; } = hasPivotIn;
+
+    public IReadOnlyList<PivotInItem>? PivotIn => Select.Crosstab?.PivotIn;
+
+    public string? PivotClauseText => Select.Crosstab?.PivotClauseText;
 
     public void Dispose() => Select.Dispose();
 }
@@ -1267,12 +1274,12 @@ public static class SqlParser
             {
                 return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
             }
-            if (ParsePivotClause(statement, out pivot, out List<PivotInItem>? pivotIn) is { } pivotFailure)
+            if (ParsePivotClause(statement, out pivot, out List<PivotInItem>? pivotIn, out string? pivotClauseText) is { } pivotFailure)
             {
                 return pivotFailure;
             }
             hasPivotIn = pivotIn is not null;
-            statement.Crosstab = new CrosstabClause(transform!, transformAlias, pivot!, pivotIn);
+            statement.Crosstab = new CrosstabClause(transform!, transformAlias, pivot!, pivotIn, pivotClauseText);
             if (_armDepth > 0)
             {
                 return null;
@@ -1300,10 +1307,11 @@ public static class SqlParser
             return null;
         }
 
-        private SqlFailure? ParsePivotClause(SelectSyntax statement, out Fragment? pivot, out List<PivotInItem>? pivotIn)
+        private SqlFailure? ParsePivotClause(SelectSyntax statement, out Fragment? pivot, out List<PivotInItem>? pivotIn, out string? pivotClauseText)
         {
             pivot = null;
             pivotIn = null;
+            pivotClauseText = null;
             Skip();
             int pivotStart = _p;
             int inOffset = FindPivotInKeyword(pivotStart);
@@ -1386,6 +1394,7 @@ public static class SqlParser
             {
                 return itemsFailure;
             }
+            pivotClauseText = s[pivotStart.._p].Trim();
             if (IsWord("IN"))
             {
                 return SqlFailure.Ace(SqlPhase.Parse, 3143, TransformSyntaxError);
@@ -1774,24 +1783,25 @@ public static class SqlParser
         }
 
         /// <summary>
-        /// A parameter's name as written, brackets kept (r-sql-13b/params-declaration-syntax: <c>[p 1]</c> is named "[p 1]"):
-        /// a bracketed name, or words joined by dots, keywords included.
+        /// A parameter's name as written, brackets kept (r-sql-13b/params-declaration-syntax: <c>[p 1]</c> is named "[p 1]";
+        /// evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb 8117ccb851.a1 calls 18, 20:
+        /// <c>Forms![Sales Dialog]!StartDate</c> and <c>[__Subform1].Form!OrderID</c> preserve per-segment brackets across '.' and '!').
         /// </summary>
         private string? ParameterName()
         {
             Skip();
             int start = _p;
-            if (_p < s.Length && s[_p] == '[')
-            {
-                return Name(WordRole.None) is null ? null : s[start.._p];
-            }
             if (Name(WordRole.None) is null)
             {
                 return null;
             }
-            while (_p < s.Length && s[_p] == '.')
+            while (_p < s.Length && s[_p] is '.' or '!')
             {
                 _p++;
+                if (_p >= s.Length || char.IsWhiteSpace(s[_p]))
+                {
+                    return null;
+                }
                 if (Name(WordRole.None) is null)
                 {
                     return null;

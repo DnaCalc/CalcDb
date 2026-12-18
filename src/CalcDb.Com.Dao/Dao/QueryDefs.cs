@@ -1597,8 +1597,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
         return _parameters;
     }
 
-    /// <summary>The name a parameter is looked up by: without the brackets it was declared with (the binder's QueryParameter key).</summary>
-    private static string Unbracketed(string name) => name is ['[', .., ']'] ? name[1..^1] : name;
+    /// <summary>The name a parameter is looked up by: without outer brackets on a single bracketed segment (multi-segment bracketed paths stay intact).</summary>
+    private static string Unbracketed(string name) =>
+        name is ['[', .., ']'] && name.IndexOf(']', 1) == name.Length - 1 ? name[1..^1] : name;
 
     /// <summary>
     /// The 14 built-ins, then the stored ones (r-cat-1/querydefs QProp: Description, Text, after Prepare). A row-returning

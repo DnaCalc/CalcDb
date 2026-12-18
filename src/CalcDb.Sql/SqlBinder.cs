@@ -287,7 +287,42 @@ public sealed record QueryParameter(string Name, int DaoType, bool Declared, int
     internal bool Used { get; set; }
 
     /// <summary>The name a reference spells: <see cref="Name"/> without the brackets it was written with.</summary>
-    internal string Key => Name is ['[', .., ']'] ? Name[1..^1] : Name;
+    internal string Key => NormalizeParameterKey(Name);
+
+    /// <summary>
+    /// Strip enclosing brackets around each '.' / '!' segment so declared form-path parameters such as
+    /// <c>Forms![Sales Dialog]!StartDate</c> and <c>[__Subform1].Form!OrderID</c> match expression Name nodes
+    /// (evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb 8117ccb851.a1 calls 18, 20, 33[1], 33[2]).
+    /// </summary>
+    internal static string NormalizeParameterKey(string name)
+    {
+        if (!name.Contains('['))
+        {
+            return name;
+        }
+        if (name is ['[', .., ']'] && name.IndexOf(']', 1) == name.Length - 1)
+        {
+            return name[1..^1];
+        }
+        var sb = new System.Text.StringBuilder(name.Length);
+        int i = 0;
+        while (i < name.Length)
+        {
+            if (name[i] == '[')
+            {
+                int close = name.IndexOf(']', i + 1);
+                if (close > i)
+                {
+                    sb.Append(name, i + 1, close - i - 1);
+                    i = close + 1;
+                    continue;
+                }
+            }
+            sb.Append(name[i]);
+            i++;
+        }
+        return sb.ToString();
+    }
 
     /// <summary>Whether a name node's text refers to this parameter.</summary>
     internal bool Is(string name) => string.Equals(Key, name, StringComparison.OrdinalIgnoreCase);

@@ -197,13 +197,13 @@ public static class QueryDefinitionCompiler
         {
             return Open("NotModelled.QueryDefHaving", "CreateQueryDef with HAVING without GROUP BY (undecided in r-q39 / r-cat-1)");
         }
-        if (ValidateParameters(select.Parameters, allowBigIntAndDateTime2: startFlag == 0) is { } paramRefusal)
+        bool isBareStar = select.Items is [{ Star: true, StarSource: null }];
+        if (ValidateParameters(select.Parameters, allowBigIntAndDateTime2: startFlag == 0, allowValue: startFlag == 0 && !isBareStar, allowFormPath: startFlag == 0 && !isBareStar) is { } paramRefusal)
         {
             return paramRefusal;
         }
 
         string src = select.Source;
-        bool isBareStar = select.Items is [{ Star: true, StarSource: null }];
         if (isBareStar)
         {
             bool hasUnrecordedStarParams = select.Parameters.Count > 0
@@ -798,7 +798,20 @@ public static class QueryDefinitionCompiler
         SelectSyntax select = xtab.Select;
         if (xtab.HasPivotIn)
         {
-            return Open("NotModelled.QueryDefPivotIn", "CreateQueryDef of a crosstab with PIVOT ... IN (...) (undecided in r-q39)");
+            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 call 22, page 46 & page 47 slot 3):
+            // DAO CreateQueryDef of TRANSFORM ... PIVOT expr In ("Q1","Q2",...) stores Attribute=9 Flag=1 Expression=pivotExpr
+            // and Attribute=6 Flag=1 Expression=full pivot clause text. Single-quoted/non-text/ADO-DDL PIVOT IN stays refused.
+            bool admittedPivotIn = startFlag == 0
+                && !string.IsNullOrWhiteSpace(xtab.PivotClauseText)
+                && xtab.PivotIn is { Count: > 0 } pivotIn
+                && pivotIn.All(static item => item.Kind == PivotInItemKind.TextLiteral
+                    && item.RawText.Length >= 2
+                    && item.RawText[0] == '"'
+                    && item.RawText[^1] == '"');
+            if (!admittedPivotIn)
+            {
+                return Open("NotModelled.QueryDefPivotIn", "CreateQueryDef of a crosstab with PIVOT ... IN (...) other than DAO double-quoted text literals (only double-quoted text PIVOT ... In (...) is recorded in evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb)");
+            }
         }
         if (select.Parameters.Count > 0)
         {
@@ -849,8 +862,9 @@ public static class QueryDefinitionCompiler
             b.Add(QueryAttributes.GroupBy, flag: CrosstabGroupFlag, expression: g.Text(src));
         }
         string pivotText = xtab.Pivot.Text(src);
+        string pivotOutputText = xtab.HasPivotIn ? xtab.PivotClauseText! : pivotText;
         b.Add(QueryAttributes.GroupBy, flag: CrosstabPivotFlag, expression: pivotText);
-        b.Add(QueryAttributes.Output, flag: CrosstabPivotFlag, expression: pivotText);
+        b.Add(QueryAttributes.Output, flag: CrosstabPivotFlag, expression: pivotOutputText);
         return QueryDefinitionCompilation.Ok(QueryFamily.Crosstab, b.Build());
     }
 
@@ -902,11 +916,13 @@ public static class QueryDefinitionCompiler
 
     private static QueryDefinitionCompilation? ValidateParameters(
         IReadOnlyList<ParameterDeclaration> parameters,
-        bool allowBigIntAndDateTime2 = false)
+        bool allowBigIntAndDateTime2 = false,
+        bool allowValue = false,
+        bool allowFormPath = false)
     {
         foreach (ParameterDeclaration p in parameters)
         {
-            if (ValidateParameterName(p.Name) is { } nameRefusal)
+            if (ValidateParameterName(p.Name, allowFormPath) is { } nameRefusal)
             {
                 return nameRefusal;
             }
@@ -917,6 +933,12 @@ public static class QueryDefinitionCompiler
                 continue;
             }
             if (p.DaoType == NativeTypes.Text && p.FieldType == NativeTypes.Text && p.TextSize is > 0)
+            {
+                continue;
+            }
+            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 call 20, page 46 row 0cc0):
+            // DAO CreateQueryDef PARAMETERS ... Value (DaoType=10=dbText, FieldType=0) stores Attribute=0x02, Flag=0, LvExtra=Null.
+            if (allowValue && p.DaoType == NativeTypes.Text && p.FieldType == 0 && p.TextSize is null)
             {
                 continue;
             }
@@ -931,30 +953,102 @@ public static class QueryDefinitionCompiler
             {
                 continue;
             }
-            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (field {p.FieldType?.ToString() ?? "null"}, size {p.TextSize?.ToString() ?? "none"}): not recorded in r-q39/r-q47/r-q49/r-q75");
+            return Open("NotModelled.QueryDefParameterType", $"CreateQueryDef PARAMETERS type {p.DaoType} (field {p.FieldType?.ToString() ?? "null"}, size {p.TextSize?.ToString() ?? "none"}): not recorded in r-q39/r-q47/r-q49/r-q75/r-q82");
         }
         return null;
     }
 
-    private static QueryDefinitionCompilation? ValidateParameterName(string name)
+    private static QueryDefinitionCompilation? ValidateParameterName(string name, bool allowFormPath)
     {
-        if (name.Length >= 3 && name[0] == '[' && name[^1] == ']')
+        if (allowFormPath && ContainsBangOutsideBrackets(name))
         {
-            ReadOnlySpan<char> inner = name.AsSpan(1, name.Length - 2);
-            if (inner.IsWhiteSpace())
+            // evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb (8117ccb851.a1 calls 18, 20, page 46):
+            // form-path parameter names such as Forms![Sales Dialog]!StartDate and [__Subform1].Form!OrderID keep per-segment bracketing in MSysQueries.Name1.
+            int segStart = 0;
+            bool inBracket = false;
+            for (int i = 0; i <= name.Length; i++)
             {
-                return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{name}' is whitespace-only");
-            }
-            foreach (char c in inner)
-            {
-                if (c is '[' or ']' || char.IsControl(c))
+                bool atEnd = i == name.Length;
+                char c = atEnd ? '\0' : name[i];
+                if (!atEnd && c == '[' && !inBracket)
                 {
-                    return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{name}' contains disallowed control/bracket characters");
+                    inBracket = true;
+                    continue;
+                }
+                if (!atEnd && c == ']' && inBracket)
+                {
+                    inBracket = false;
+                    continue;
+                }
+                if (atEnd || (!inBracket && c is '.' or '!'))
+                {
+                    if (i == segStart)
+                    {
+                        return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter path '{name}' has an empty segment");
+                    }
+                    string seg = name[segStart..i];
+                    QueryDefinitionCompilation? segRefusal = seg[0] == '['
+                        ? ValidateBracketedSegment(seg, name)
+                        : ValidatePlainIdentifier(seg, "parameter path segment");
+                    if (segRefusal is not null)
+                    {
+                        return segRefusal;
+                    }
+                    segStart = i + 1;
                 }
             }
-            return null;
+            return inBracket
+                ? Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter path '{name}' has an unclosed bracket")
+                : null;
+        }
+        if (name.Length >= 3 && name[0] == '[' && name[^1] == ']')
+        {
+            return ValidateBracketedSegment(name, name);
         }
         return ValidatePlainIdentifier(name, "parameter name");
+    }
+
+    private static bool ContainsBangOutsideBrackets(string name)
+    {
+        bool inBracket = false;
+        for (int i = 0; i < name.Length; i++)
+        {
+            char c = name[i];
+            if (c == '[' && !inBracket)
+            {
+                inBracket = true;
+            }
+            else if (c == ']' && inBracket)
+            {
+                inBracket = false;
+            }
+            else if (c == '!' && !inBracket)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static QueryDefinitionCompilation? ValidateBracketedSegment(string segment, string fullName)
+    {
+        if (segment.Length < 3 || segment[0] != '[' || segment[^1] != ']')
+        {
+            return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{fullName}' has malformed bracket delimiters");
+        }
+        ReadOnlySpan<char> inner = segment.AsSpan(1, segment.Length - 2);
+        if (inner.IsWhiteSpace())
+        {
+            return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{fullName}' is whitespace-only");
+        }
+        foreach (char c in inner)
+        {
+            if (c is '[' or ']' || char.IsControl(c))
+            {
+                return Open("NotModelled.QueryDefDelimitedIdentifier", $"CreateQueryDef parameter name '{fullName}' contains disallowed control/bracket characters");
+            }
+        }
+        return null;
     }
 
     private static readonly HashSet<string> ReservedSqlKeywords = new(StringComparer.OrdinalIgnoreCase)
@@ -994,7 +1088,8 @@ public static class QueryDefinitionCompiler
     {
         foreach (ParameterDeclaration p in parameters)
         {
-            b.AddParameter(p.Name, (short)p.DaoType, p.TextSize);
+            short storedFlag = p.FieldType == 0 ? (short)0 : (short)p.DaoType;
+            b.AddParameter(p.Name, storedFlag, p.TextSize);
         }
     }
 

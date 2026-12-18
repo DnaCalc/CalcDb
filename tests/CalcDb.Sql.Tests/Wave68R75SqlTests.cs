@@ -342,10 +342,14 @@ public sealed class Wave68R75SqlTests
             db.OnSchemaPublished(createOutcome.ExtentPages);
         }
 
-        // Value parameter querydef (temp querydef in 0d71580177.a1 calls 88-98: executes via SelectCursor without MSysQueries persistence; saved Compile remains refused):
+        // Value parameter querydef (temp querydef in 0d71580177.a1 calls 88-98; saved DAO CreateQueryDef now admitted with Flag=0
+        // per evidence/r-q82-ready-gate/querydef-bracketed-params-form-path-and-pivot-in-accdb 8117ccb851.a1 page 46 row 0cc0):
         QueryDefinitionCompilation valCompiled = QueryDefinitionCompiler.Compile("PARAMETERS pVal Value; SELECT pVal AS OutVal FROM A WHERE Id = 1");
-        Assert.False(valCompiled.Succeeded);
-        Assert.Equal("NotModelled.QueryDefParameterType", valCompiled.Failure?.NotModelled);
+        Assert.True(valCompiled.Succeeded, valCompiled.Failure?.ToString());
+        QueryRow valParamRow = Assert.Single(valCompiled.Rows!, r => r.Attribute == QueryAttributes.Parameter);
+        Assert.Equal("pVal", valParamRow.Name1);
+        Assert.Equal((short)0, valParamRow.Flag);
+        Assert.Null(valParamRow.LvExtra);
         nint bstrAnyVal = Marshal.StringToBSTR("AnyVal");
         try
         {

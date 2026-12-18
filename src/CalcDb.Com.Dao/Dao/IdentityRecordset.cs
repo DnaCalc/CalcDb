@@ -1,5 +1,6 @@
 using CalcDb.Com.Com;
 using CalcDb.Com.Declarations;
+using CalcDb.Format;
 using CalcDb.Isam.Transactions;
 
 namespace CalcDb.Com.Dao;
@@ -203,6 +204,25 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
         return rs.Closed ? rs.Fail(3420, DaoErrors.ObjectInvalid) : op(rs);
     }
 
+    internal bool IsUnrecordedUnaliasedNameLookup(nint index)
+    {
+        if (HasAlias || index == 0)
+        {
+            return false;
+        }
+        Values.NativeVariant* raw = Args.Cell(index);
+        if (((Foundation.VarType)raw->Vt & Foundation.VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return false;
+        }
+        Values.NativeVariant deref = ByRefValues.Dereference(raw);
+        if ((Foundation.VarType)deref.Vt != Foundation.VarType.Bstr)
+        {
+            return false;
+        }
+        return !Values.Bstrs.Chars(deref.Pointer).IsEmpty;
+    }
+
     internal int? FindField(nint index, out bool objectIndex)
     {
         objectIndex = false;
@@ -309,6 +329,12 @@ internal sealed unsafe class IdentityFieldsObject : DaoObject
 
     private CallResult Item(nint index)
     {
+        if (Recordset.IsUnrecordedUnaliasedNameLookup(index))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.IdentityFieldLookupByName",
+                "Fields.Item with a non-empty string name on unaliased DAO SELECT @@IDENTITY is not recorded"));
+        }
         int? ordinal = Recordset.FindField(index, out bool objectIndex);
         if (objectIndex)
         {
@@ -343,12 +369,19 @@ internal sealed unsafe class IdentityFieldObject : DaoObject
     private static readonly InterfaceDecl Decl = DaoTypes.Field3;
     private static readonly nint Vtable = DualEntries.Build(Decl);
     private static readonly OperationTable Operations = new OperationTable(Decl)
+        // evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb (30b822f478.a1 calls 14[0].0, 14[0].2, 20[0].2, 27[0].0, 27[0].2, 33[0].2, 40[0].0, 40[0].2, 46[0].2):
+        // ACCDB unaliased DAO SELECT @@IDENTITY reports Field.Name = "Expr1000"; ACCDB unaliased and aliased report Field.Size = 4 (VT_I4).
+        // Jet 4 MDB unaliased Name and Size remain refused by name (no MDB record).
         .Get("Name", (self, args) => Live(self, f => f._fields.Recordset.HasAlias
             ? Text(f._fields.Recordset.ColumnName)
-            : CallResult.Fail(Failure.NotModelled("NotModelled.IdentityFieldName", "Field.Name on unaliased DAO SELECT @@IDENTITY is not recorded"))))
+            : f._fields.Recordset.Database.Profile.Format == FileFormat.Jet4
+                ? CallResult.Fail(Failure.NotModelled("NotModelled.IdentityFieldNameMdb", "Field.Name on unaliased Jet 4 MDB DAO SELECT @@IDENTITY is not recorded"))
+                : Text("Expr1000")))
         .Get("Type", (self, args) => Live(self, _ => Int16(4)))
         .Get("Value", (self, args) => Live(self, f => f._fields.Recordset.ReadFieldValue()))
-        .Get("Size", (self, args) => Live(self, _ => Unrecorded("Size")))
+        .Get("Size", (self, args) => Live(self, f => f._fields.Recordset.Database.Profile.Format == FileFormat.Jet4
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.IdentityFieldMemberMdb", "Field.Size on Jet 4 MDB DAO SELECT @@IDENTITY is not recorded"))
+            : Int32(4)))
         .Get("Attributes", (self, args) => Live(self, _ => Unrecorded("Attributes")))
         .Get("SourceTable", (self, args) => Live(self, _ => Unrecorded("SourceTable")))
         .Get("SourceField", (self, args) => Live(self, _ => Unrecorded("SourceField")))
