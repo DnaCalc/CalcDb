@@ -330,7 +330,7 @@ public sealed unsafe class Wave100DaoQ78ComWiringTests : IDisposable
     }
 
     [Fact]
-    public void Target4_ComplexChildRepeatedAddNew_StaysHonestlyRefusedByIsamEditFrame()
+    public void Target4_ComplexChildRepeatedAddNew_AdmitsPostFailedUpdateAndRefusesDirectRepeat()
     {
         // evidence/r-fix-cat-txn/create-cx-types-accdb (d4240bae17.a1 calls 255-261):
         // after AddNew -> Value (3759) -> Update (3058) on a scalar MVF child Recordset2, a subsequent AddNew()

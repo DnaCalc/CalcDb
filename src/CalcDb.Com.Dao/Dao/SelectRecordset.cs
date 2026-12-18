@@ -4240,7 +4240,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 bool skipDeletedRow = false;
                 for (int c = 0; c < colCount; c++)
                 {
-                    CallResult cell = SelectFieldObject.ReadValue(this, c);
+                    CallResult cell = SelectFieldObject.ReadValue(this, c, fromGetRows: true);
                     if (cell.Failure is { } failure)
                     {
                         if (failure.Kind == FailureKind.NotModelled)
@@ -8390,7 +8390,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     }
 
     /// <summary>The current row's value of column <paramref name="ordinal"/> of an open query recordset (Field.Value, Recordset.Collect, Recordset.GetRows).</summary>
-    public static CallResult ReadValue(SelectRecordsetObject recordset, int ordinal, bool fromCollect = false)
+    public static CallResult ReadValue(SelectRecordsetObject recordset, int ordinal, bool fromCollect = false, bool fromGetRows = false)
     {
         if (recordset.AfterRollbackState == SelectRecordsetObject.SelectAfterRollback.Invalid)
         {
@@ -8642,15 +8642,16 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                 }
                 // evidence/r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb (312634245f.a2 steps 177, 185[2].1[1].1, 185[6].1[1].1):
                 // reading a non-ASCII 42-byte ExtendedDateTime payload (stored by ADO VT_DATE as a raw OLE DB DBTIMESTAMP)
-                // via DAO Snapshot (type 4) Field.Value on ACCDB returns VT_BSTR "" with zero Errors.
-                // Unrecorded neighbours (Collect, MDB, non-Snapshot SELECT cursor types) stay refused by name until probed.
-                if (!fromCollect && !recordset.IsMdb && recordset.RecordsetType == 4)
+                // via DAO Snapshot (type 4) Field.Value on ACCDB returns a null-pointer VT_BSTR (display "null BSTR pointer")
+                // with zero Errors. Unrecorded neighbours (Collect, GetRows, MDB, non-Snapshot SELECT cursor types) stay refused by name.
+                if (!fromCollect && !fromGetRows && !recordset.IsMdb && recordset.RecordsetType == 4)
                 {
-                    return Text("");
+                    return CallResult.Of(OwnedVariant.NullBstr());
                 }
+                string route = fromCollect ? "Recordset.Collect" : fromGetRows ? "Recordset.GetRows" : "Field.Value";
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.DaoNonAsciiDateTime2Read",
-                    $"{(fromCollect ? "Recordset.Collect" : "Field.Value")} of a non-ASCII 42-byte ExtendedDateTime payload on {(recordset.IsMdb ? "MDB" : "ACCDB")} type {recordset.RecordsetType} SELECT recordset is not recorded"));
+                    $"{route} of a non-ASCII 42-byte ExtendedDateTime payload on {(recordset.IsMdb ? "MDB" : "ACCDB")} type {recordset.RecordsetType} SELECT recordset is not recorded"));
             }
         }
         bool isBinaryOrOleBaseColumn = readColumn.Origin == ColumnOrigin.BaseColumn

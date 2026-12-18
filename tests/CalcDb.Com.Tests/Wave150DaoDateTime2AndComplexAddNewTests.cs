@@ -135,13 +135,13 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         // Recorded DAO Snapshot (type=4) readback: steps 176..189 of 312634245f.a2.
         DaoDatabaseObject dbr = As<DaoDatabaseObject>(Method(eng, "OpenDatabase", dbPath, false, true));
         SelectRecordsetObject drs = As<SelectRecordsetObject>(Method(dbr, "OpenRecordset", "SELECT ID, D FROM T ORDER BY ID", 4));
-        (int Id, bool IsNull, string? Text)[] expectedRows =
+        (int Id, bool IsNull, bool ExpectNullBstr, string? Text)[] expectedRows =
         [
-            (1, false, "12/30/1899 00:00:00.0000000"),
-            (2, true, null),
-            (3, false, ""),
-            (13, false, ""),
-            (14, true, null),
+            (1, false, false, "12/30/1899 00:00:00.0000000"),
+            (2, true, false, null),
+            (3, false, true, ""),
+            (13, false, true, ""),
+            (14, true, false, null),
         ];
 
         int rowIndex = 0;
@@ -160,6 +160,11 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
             {
                 AssertNull(dVal);
             }
+            else if (expectedRows[rowIndex].ExpectNullBstr)
+            {
+                // 312634245f.a2 steps 185[2].1[1].1 & 185[6].1[1].1: {"vt":8,"byteLength":0,"text":"","display":"null BSTR pointer"}.
+                AssertNullBstr(dVal);
+            }
             else
             {
                 Assert.Equal(expectedRows[rowIndex].Text, TextOf(dVal));
@@ -171,11 +176,14 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         Assert.Equal(expectedRows.Length, rowIndex);
         OkVoid(Method(drs, "Close"));
 
-        // Unrecorded neighbour: Snapshot Collect on non-ASCII 42-byte DATETIME2 stays refused by name.
+        // Unrecorded neighbours: Snapshot Collect & GetRows on non-ASCII 42-byte DATETIME2 stay refused by name.
         SelectRecordsetObject snap3 = As<SelectRecordsetObject>(Method(dbr, "OpenRecordset", "SELECT ID, D FROM T WHERE ID = 3", 4));
         Failure collectRefusal = Fail(Get(snap3, "Collect", "D"));
         Assert.Equal(FailureKind.NotModelled, collectRefusal.Kind);
         Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", collectRefusal.Description, StringComparison.Ordinal);
+        Failure getRowsRefusal = Fail(Method(snap3, "GetRows", 1));
+        Assert.Equal(FailureKind.NotModelled, getRowsRefusal.Kind);
+        Assert.StartsWith("NotModelled.DaoNonAsciiDateTime2Read:", getRowsRefusal.Description, StringComparison.Ordinal);
         OkVoid(Method(snap3, "Close"));
 
         // Unrecorded neighbour: SELECT Dynaset (type=2) Field.Value on non-ASCII DATETIME2 stays refused by name.
@@ -397,6 +405,16 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         Failure afterMutation = Fail(Method(ch, "AddNew"));
         Assert.Equal(FailureKind.NotModelled, afterMutation.Kind);
         Assert.StartsWith("NotModelled.Edit.RepeatedAddNew:", afterMutation.Description, StringComparison.Ordinal);
+        OkVoid(Method(ch, "CancelUpdate"));
+
+        // Neighbour 4: AddNew -> LoadFromFile(dup) -> Update(3820) -> LoadFromFile(missing) (3024) -> AddNew refuses NotModelled.Edit.RepeatedAddNew.
+        OkVoid(Method(ch, "AddNew"));
+        OkVoid(Method(fd, "LoadFromFile", p1Upper));
+        Assert.Equal(3820, Fail(Method(ch, "Update")).Number);
+        Assert.Equal(3024, Fail(Method(fd, "LoadFromFile", Path.Combine(workDir, "no-such-file.bin"))).Number);
+        Failure afterFailedLoad = Fail(Method(ch, "AddNew"));
+        Assert.Equal(FailureKind.NotModelled, afterFailedLoad.Kind);
+        Assert.StartsWith("NotModelled.Edit.RepeatedAddNew:", afterFailedLoad.Description, StringComparison.Ordinal);
 
         OkVoid(Method(ch, "CancelUpdate"));
         OkVoid(Method(ch, "Close"));
@@ -567,6 +585,16 @@ public sealed unsafe class Wave150DaoDateTime2AndComplexAddNewTests : IDisposabl
         Assert.True(r.Failure is null, r.Failure?.Description);
         NativeVariant v = r.HasScalar ? r.Scalar : *r.Value!.Pointer;
         Assert.Equal(VarType.Null, v.Type);
+        r.ReleaseUntaken();
+        r.Value?.Dispose();
+    }
+
+    private static void AssertNullBstr(CallResult r)
+    {
+        Assert.True(r.Failure is null, r.Failure?.Description);
+        NativeVariant v = r.HasScalar ? r.Scalar : *r.Value!.Pointer;
+        Assert.Equal(VarType.Bstr, v.Type);
+        Assert.Equal(0, v.Pointer);
         r.ReleaseUntaken();
         r.Value?.Dispose();
     }

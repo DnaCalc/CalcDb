@@ -3950,7 +3950,7 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.DaoNonAsciiDateTime2Read",
-                "Field.Value of a non-ASCII 42-byte ExtendedDateTime payload on a table-direct DAO Recordset is not recorded"));
+                "Reading a non-ASCII 42-byte ExtendedDateTime payload via this DAO Recordset path is not recorded"));
         }
         return Project(read.Value) is { } value ? CallResult.Of(value) : CallResult.Fail(Failure.NotImplemented($"Field.Value of a {read.Value.Kind} value"));
     }

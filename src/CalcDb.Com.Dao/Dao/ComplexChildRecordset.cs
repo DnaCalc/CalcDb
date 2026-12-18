@@ -1345,6 +1345,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             if (_stagedEditMode == EditMode.AddNew)
             {
                 _suppressAttachmentAddNewUpdate = true;
+                _stagedAddNewUpdateFailed = false;
             }
             return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
         }
@@ -1358,6 +1359,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             if (_stagedEditMode == EditMode.AddNew)
             {
                 _suppressAttachmentAddNewUpdate = false;
+                _stagedAddNewUpdateFailed = false;
             }
             return AttachmentLockedFileFailure();
         }
@@ -1377,6 +1379,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             if (_stagedEditMode == EditMode.AddNew)
             {
                 _suppressAttachmentAddNewUpdate = false;
+                _stagedAddNewUpdateFailed = false;
             }
             return AttachmentLockedFileFailure();
         }
@@ -1385,6 +1388,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
             if (_stagedEditMode == EditMode.AddNew)
             {
                 _suppressAttachmentAddNewUpdate = true;
+                _stagedAddNewUpdateFailed = false;
             }
             return CallResult.Fail(Failure.Dao(3024, "DAO.Field", DaoErrors.FileNotFound(displayPath)));
         }
