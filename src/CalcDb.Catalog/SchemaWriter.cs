@@ -1260,7 +1260,7 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 (FCMin*Ver LvProp) with NOT NULL column LvProp is not recorded");
             }
-            if (request.AllIndexes.Count > 1 || request.ForeignKey is not null)
+            if (request.AllIndexes.Count > 1 || (request.AllIndexes.Count == 1 && !request.AllIndexes[0].PrimaryKey) || request.ForeignKey is not null)
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 with UNIQUE or FOREIGN KEY constraints is not recorded (r-q44-ddl-alter-types/ext-* and r-q36-publication-bytes/create-nullfix-ext-accdb record optional PRIMARY KEY only)");
             }
@@ -1301,6 +1301,7 @@ public sealed partial class SchemaWriter
                 && request.ForeignKey is null
                 && request.CheckConstraint is null
                 && firstLvalIdx < 0
+                && requiredFields.Count == 0
                 && !pk.PrimaryKey
                 && pk.Unique
                 && !pk.DisallowNull
@@ -9568,14 +9569,27 @@ public sealed partial class SchemaWriter
         {
             return new SchemaRefusal(null, "multi-table DROP TABLE while deferred catalog Close edits are pending is not recorded");
         }
-        if (requests.Count < 2)
+        if (requests.Count != 2)
         {
-            return new SchemaRefusal(null, "multi-table DROP TABLE requires at least 2 tables");
+            return new SchemaRefusal(null, $"multi-table DROP TABLE with {requests.Count} table(s) is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb p6 and evidence/r-def-expr-sql/ddl-drop-and-missing-objects call 87 record 2 tables)");
         }
         IReadOnlyList<Relationship>? existingRels = RelationshipCatalog.Read(_cache, _d, _catalog, _pageCount, out _, _overlay);
         if (existingRels is null)
         {
             return new SchemaRefusal(null, "multi-table DROP TABLE: MSysRelationships could not be read");
+        }
+        IReadOnlyList<SystemRow>? complexColRows = SystemTables.Read(
+            _cache,
+            _d,
+            _catalog,
+            _pageCount,
+            "MSysComplexColumns",
+            [("ConceptualTableID", NativeTypes.Long), ("FlatTableID", NativeTypes.Long)],
+            out string? ccMultiFail,
+            _overlay);
+        if (complexColRows is null && ccMultiFail is not null)
+        {
+            return new SchemaRefusal(null, $"multi-table DROP TABLE: MSysComplexColumns could not be read: {ccMultiFail}");
         }
         List<string> seen = new(requests.Count);
         foreach (DropTableRequest req in requests)
@@ -9597,6 +9611,12 @@ public sealed partial class SchemaWriter
                 return new SchemaRefusal(null, $"multi-table DROP TABLE repeats table '{entry.Name}'");
             }
             seen.Add(entry.Name);
+            if (complexColRows is not null && complexColRows.Any(r =>
+                (r[0].Kind == NativeKind.Long && r[0].Integer == entry.Id)
+                || (r[1].Kind == NativeKind.Long && r[1].Integer == entry.Id)))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on complex/backing table '{entry.Name}' in MSysComplexColumns is not recorded");
+            }
             if (Table(entry, out string? tblFail) is not { } table)
             {
                 return new SchemaRefusal(null, tblFail ?? $"multi-table DROP TABLE: table '{entry.Name}' could not be read");
@@ -9604,6 +9624,10 @@ public sealed partial class SchemaWriter
             if (table.Columns.Any(static c => c.TypeCode == NativeTypes.Complex))
             {
                 return new SchemaRefusal(null, $"multi-table DROP TABLE on complex table '{entry.Name}' is not recorded");
+            }
+            if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
+            {
+                return new SchemaRefusal(null, $"multi-table DROP TABLE on table '{entry.Name}' with relationship index in TableDef is not recorded");
             }
             foreach (Relationship rel in existingRels)
             {

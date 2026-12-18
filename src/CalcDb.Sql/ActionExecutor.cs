@@ -854,6 +854,16 @@ public static unsafe class ActionExecutor
             && failOnError
             && !abortOnSuccess
             && errorSource == ActionErrorSource.Database;
+        bool allowSingleRowDaoUnindexedAccdbAutoNumber = isInsertValues
+            && failOnError
+            && !abortOnSuccess
+            && errorSource == ActionErrorSource.Database
+            && database.Workspace.Depth == 0
+            && plan.TargetTable.LogicalIndexes.Count == 0
+            && !editContext!.Semantics.HasCheckConstraints
+            && editContext.Writer is { } singleRowAnWriter
+            && singleRowAnWriter.IsAccdb(null)
+            && !database.Workspace.IsExclusiveSession(singleRowAnWriter.File);
         using (cursor!)
         using (var frame = new EditFrame(editContext!, cursor!, database.Workspace)
         {
@@ -861,6 +871,8 @@ public static unsafe class ActionExecutor
             AllowMdbCheckInsert = allowMdbCheckInsert,
             AllowDaoExplicitAutoNumberCheckViolation = allowDaoExplicitAutoCheckViol,
             AllowSingleRowDaoFkAutoNumberBurn = allowSingleRowDaoFkAutoNumberBurn,
+            AllowNonUnitExplicitAutoNumber = allowSingleRowDaoUnindexedAccdbAutoNumber,
+            AllowPositiveUnitAutoNumberWrap = allowSingleRowDaoUnindexedAccdbAutoNumber,
         })
         {
             var evalRow = new ActionRowContext(null, paramValues, plan.Subqueries, database, plan.HostContext);
@@ -904,13 +916,7 @@ public static unsafe class ActionExecutor
                     }
                 }
 
-                bool allowNonUnitExplicit = isInsertValues
-                    && database.Workspace.Depth == 0
-                    && errorSource == ActionErrorSource.Database
-                    && plan.TargetTable.LogicalIndexes.Count == 0
-                    && editContext!.Writer is { } expAnWriter
-                    && expAnWriter.IsAccdb(null);
-                if (CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!, allowNonUnitExplicit) is { } reseedOpen)
+                if (CheckExplicitAutoNumberIncrement(plan.InsertColumns, editContext!, allowSingleRowDaoUnindexedAccdbAutoNumber) is { } reseedOpen)
                 {
                     return ActionOutcome.Fail(reseedOpen);
                 }
@@ -919,20 +925,20 @@ public static unsafe class ActionExecutor
                 SqlFailure? rowFail = InsertOneRow(frame, plan.InsertColumns, converted, failOnError, out bool inserted, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand);
                 if (abortOnSuccess
                     && beforeCounter.HasValue
-                    && editContext.Counter is { Increment: 1 } abortCtr
+                    && editContext.Counter is { Increment: not 0 } abortCtr
                     && abortCtr.Last != beforeCounter.Value)
                 {
-                    abortCtr.Reseed(beforeCounter.Value);
+                    abortCtr.Reseed(beforeCounter.Value, allowNonUnit: abortCtr.Increment != 1);
                 }
                 if (rowFail is not null)
                 {
-                    if (rowFail.IsNotModelled
-                        && rowFail.NotModelled == "NotModelled.Edit.Rule"
-                        && beforeCounter.HasValue
-                        && editContext.Counter is { Increment: 1 } ctr
-                        && ctr.Last != beforeCounter.Value)
+                    if (beforeCounter.HasValue
+                        && editContext.Counter is { Increment: not 0 } ctr
+                        && ctr.Last != beforeCounter.Value
+                        && ((rowFail.IsNotModelled && rowFail.NotModelled == "NotModelled.Edit.Rule" && ctr.Increment == 1)
+                            || (ctr.Increment != 1 && !inserted)))
                     {
-                        ctr.Reseed(beforeCounter.Value);
+                        ctr.Reseed(beforeCounter.Value, allowNonUnit: ctr.Increment != 1);
                     }
                     return ActionOutcome.Fail(rowFail);
                 }

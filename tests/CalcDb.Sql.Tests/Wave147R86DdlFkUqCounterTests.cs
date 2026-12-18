@@ -304,8 +304,21 @@ public sealed class Wave147R86DdlFkUqCounterTests
                 ActionExecutor.Execute("CREATE TABLE FkAnonWithPk (ID LONG CONSTRAINT PK_FkW PRIMARY KEY, B LONG REFERENCES P1 (A))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlColumnNotNull",
                 ActionExecutor.Execute("CREATE TABLE UqNnNoPk (A LONG NOT NULL UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+            // Gate 4 Finding 4: sibling NOT NULL and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.
+            Assert.Equal("NotModelled.DdlColumnNotNull",
+                ActionExecutor.Execute("CREATE TABLE UqSibNnNoPk (A LONG UNIQUE, B LONG NOT NULL)", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("CREATE TABLE UqBigIntNoPk (A LONG UNIQUE, B BIGINT)", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("CREATE TABLE UqDt2NoPk (A LONG UNIQUE, B DATETIME2)", db, DbFailOnError).Failure?.NotModelled);
 
-            // Multi-table DROP TABLE partial/duplicate/related stays refused without dropping T1!
+            // Multi-table DROP TABLE partial/duplicate/related/3-table stays refused without dropping T1!
+            Assert.True(ActionExecutor.Execute("CREATE TABLE T3 (X LONG)", db, DbFailOnError).Succeeded);
+            Assert.Equal("NotModelled.DdlMultiDropTable",
+                ActionExecutor.Execute("DROP TABLE T1, T2, T3", db, DbFailOnError).Failure?.NotModelled);
+            Assert.NotNull(db.Table("T1"));
+            Assert.NotNull(db.Table("T2"));
+            Assert.NotNull(db.Table("T3"));
             Assert.Equal("NotModelled.DdlMultiDropTable",
                 ActionExecutor.Execute("DROP TABLE T1, MissingTbl", db, DbFailOnError).Failure?.NotModelled);
             Assert.NotNull(db.Table("T1"));
@@ -340,6 +353,35 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.Equal("NotModelled.Edit.AutoNumberIncrement",
                 ActionExecutor.Execute("INSERT INTO CIncSel (ID, V) SELECT ID, V FROM Src", db, DbFailOnError).Failure?.NotModelled);
 
+            // Gate 4 Findings 1 & 2: options: 0, ADO route, INSERT...SELECT, indexed table wrap, and failed Update counter restore.
+            Assert.Equal("NotModelled.Edit.AutoNumberIncrement",
+                ActionExecutor.Execute("INSERT INTO CIncSel (ID, V) VALUES (150, 2)", db, options: 0).Failure?.NotModelled);
+            Assert.Equal("NotModelled.Edit.AutoNumberIncrement",
+                ActionExecutor.Execute("INSERT INTO CIncSel (ID, V) VALUES (150, 2)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE CIncReq (ID COUNTER(100, 5), V LONG NOT NULL)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO CIncReq (V) VALUES (1)", db, DbFailOnError).Succeeded);
+            TableEditContext reqCtx = db.EditContext("CIncReq", out _)!;
+            Assert.Equal(100, reqCtx.Counter!.Last);
+            ActionOutcome reqFail = ActionExecutor.Execute("INSERT INTO CIncReq (ID, V) VALUES (150, NULL)", db, DbFailOnError);
+            Assert.False(reqFail.Succeeded);
+            Assert.Equal(3314, reqFail.Failure?.Number);
+            Assert.Equal(100, reqCtx.Counter!.Last); // Failed non-1 explicit insert must NOT corrupt in-memory counter.
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE COvfBound (ID COUNTER(2147483647, 1), V LONG)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO COvfBound (V) VALUES (1)", db, DbFailOnError).Succeeded);
+            Assert.Equal("NotModelled.Edit.AutoNumberOverflow",
+                ActionExecutor.Execute("INSERT INTO COvfBound (V) VALUES (2)", db, options: 0).Failure?.NotModelled);
+            Assert.Equal("NotModelled.Edit.AutoNumberOverflow",
+                ActionExecutor.Execute("INSERT INTO COvfBound (V) VALUES (2)", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
+            Assert.Equal("NotModelled.Edit.AutoNumberOverflow",
+                ActionExecutor.Execute("INSERT INTO COvfBound (V) SELECT V FROM Src", db, DbFailOnError).Failure?.NotModelled);
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE COvfPk (ID COUNTER(2147483647, 1) CONSTRAINT PK_COvfPk PRIMARY KEY, V LONG)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO COvfPk (V) VALUES (1)", db, DbFailOnError).Succeeded);
+            Assert.Equal("NotModelled.Edit.AutoNumberOverflow",
+                ActionExecutor.Execute("INSERT INTO COvfPk (V) VALUES (2)", db, DbFailOnError).Failure?.NotModelled);
+
             // BeginTrans boundaries: UNIQUE no-PK, FK no-PK, multi-drop, non-1 explicit AutoNumber, COvf wrap.
             Assert.True(ActionExecutor.Execute("CREATE TABLE COvfTxn (ID COUNTER(2147483647, 1), V LONG)", db, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("INSERT INTO COvfTxn (V) VALUES (1)", db, DbFailOnError).Succeeded);
@@ -364,6 +406,9 @@ public sealed class Wave147R86DdlFkUqCounterTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE P1 (A LONG CONSTRAINT PK_P1 PRIMARY KEY)", setup, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE T1 (X LONG)", setup, DbFailOnError).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE T2 (X LONG)", setup, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE CIncExcl (ID COUNTER(100, 5), V LONG)", setup, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE COvfExcl (ID COUNTER(2147483647, 1), V LONG)", setup, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO COvfExcl (V) VALUES (1)", setup, DbFailOnError).Succeeded);
             Assert.Equal(MutationOpen.None, setup.Workspace.PublishCloseCommit(setup.Cache).Open);
             exclSeed = setup.Image.Snapshot();
         }
@@ -375,6 +420,10 @@ public sealed class Wave147R86DdlFkUqCounterTests
                 ActionExecutor.Execute("CREATE TABLE FkExcl (B LONG REFERENCES P1 (A))", excl, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlMultiDropTable",
                 ActionExecutor.Execute("DROP TABLE T1, T2", excl, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.Edit.AutoNumberIncrement",
+                ActionExecutor.Execute("INSERT INTO CIncExcl (ID, V) VALUES (150, 2)", excl, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.Edit.AutoNumberOverflow",
+                ActionExecutor.Execute("INSERT INTO COvfExcl (V) VALUES (2)", excl, DbFailOnError).Failure?.NotModelled);
         }
 
         // 3. Jet 4 MDB boundaries stay refused by name.

@@ -283,9 +283,9 @@ public sealed class DdlTests
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cs1 (A COUNTER(100, 5), B LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (1)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (2)", db).Succeeded);
-        ActionOutcome explicitInc5 = ActionExecutor.Execute("INSERT INTO Cs1 (A, B) VALUES (50, 3)", db);
+        ActionOutcome explicitInc5 = ActionExecutor.Execute("INSERT INTO Cs1 (A, B) VALUES (50, 3)", db, options: 128);
         Assert.True(explicitInc5.Succeeded, explicitInc5.Failure?.ToString());
-        Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (4)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Cs1 (B) VALUES (4)", db, options: 128).Succeeded);
         Assert.Equal([100L, 105L, 50L, 55L], ReadColumnA(db, "Cs1"));
 
         // r-q23-counter-step/sql-10-neg2-ins1, sql-10-neg2-ins2; r-def-expr-sql/ddl-counter-seed-increment Cs5;
@@ -296,9 +296,9 @@ public sealed class DdlTests
         {
             Assert.True(ActionExecutor.Execute($"INSERT INTO CsNeg (B) VALUES ({b})", db).Succeeded);
         }
-        ActionOutcome explicitNeg = ActionExecutor.Execute("INSERT INTO CsNeg (A, B) VALUES (50, 8)", db);
+        ActionOutcome explicitNeg = ActionExecutor.Execute("INSERT INTO CsNeg (A, B) VALUES (50, 8)", db, options: 128);
         Assert.True(explicitNeg.Succeeded, explicitNeg.Failure?.ToString());
-        Assert.True(ActionExecutor.Execute("INSERT INTO CsNeg (B) VALUES (9)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO CsNeg (B) VALUES (9)", db, options: 128).Succeeded);
         Assert.Equal([10L, 8L, 6L, 4L, 2L, 0L, -2L, 50L, 48L], ReadColumnA(db, "CsNeg"));
 
         // Negative initial TDEF 0x14 with unit increment (Cs3 COUNTER(0, 1) -> -1, 1) and positive increment (Cs6 COUNTER(-5, 2) -> -7, 2).
@@ -318,8 +318,8 @@ public sealed class DdlTests
         // (evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb COvf p4, r-def-expr-sql/ddl-counter-seed-increment Cs7);
         // negative underflow below int.MinValue remains refused by name.
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cs7 (A COUNTER(2147483647, 1), B LONG)", db).Succeeded);
-        Assert.True(ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (1)", db).Succeeded);
-        ActionOutcome ovfInsert = ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (2)", db);
+        Assert.True(ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (1)", db, options: 128).Succeeded);
+        ActionOutcome ovfInsert = ActionExecutor.Execute("INSERT INTO Cs7 (B) VALUES (2)", db, options: 128);
         Assert.True(ovfInsert.Succeeded, ovfInsert.Failure?.ToString());
         Assert.Equal([2147483647L, -2147483648L], ReadColumnA(db, "Cs7"));
 

@@ -349,6 +349,24 @@ public sealed class EditFrame : IDisposable
     public bool AllowSingleRowDaoFkAutoNumberBurn { get; init; }
 
     /// <summary>
+    /// Whether a shared-session autocommit DAO <c>Database.Execute(..., dbFailOnError)</c> single-row
+    /// <c>INSERT ... VALUES</c> into an unindexed, CHECK-less ACCDB table may supply an explicit AutoNumber value under
+    /// a non-1 non-zero increment (<c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c>
+    /// <c>fa4b19c855.a1</c> <c>p2 CInc</c>/<c>p3 CNeg</c>, <c>evidence/r-def-expr-sql/ddl-counter-seed-increment</c>
+    /// <c>Cs1</c>/<c>Cs5</c>/<c>Cs6</c>).
+    /// </summary>
+    public bool AllowNonUnitExplicitAutoNumber { get; init; }
+
+    /// <summary>
+    /// Whether a shared-session autocommit DAO <c>Database.Execute(..., dbFailOnError)</c> single-row
+    /// <c>INSERT ... VALUES</c> into an unindexed, CHECK-less ACCDB table with unit-increment AutoNumber may wrap
+    /// unchecked across <see cref="int.MaxValue"/> to <see cref="int.MinValue"/>
+    /// (<c>evidence/r-q86-ready-gate/ddl-counter-seed-inc-and-overflow-accdb</c> <c>fa4b19c855.a1</c> <c>p4 COvf</c>,
+    /// <c>evidence/r-def-expr-sql/ddl-counter-seed-increment</c> <c>Cs7</c>).
+    /// </summary>
+    public bool AllowPositiveUnitAutoNumberWrap { get; init; }
+
+    /// <summary>
     /// Whether the most recent <see cref="Update"/> persisted a CHECK-refused (3317) AutoNumber advance via
     /// <see cref="TransactionCoordinator.RecordStatementSideEffect"/> (used by <c>ActionExecutor</c> to expose
     /// <c>LastIdentity</c> only when CheckStage actually consumed and persisted the ticket under <c>options: 0</c>).
@@ -545,11 +563,15 @@ public sealed class EditFrame : IDisposable
             {
                 _workspace.SaveStatementCounterBefore(counter, counterBeforeAddNew.Value);
             }
-            bool allowPositiveUnitWrap = _workspace.InStatement
+            bool allowPositiveUnitWrap = AllowPositiveUnitAutoNumberWrap
+                && _workspace.InStatement
                 && _workspace.Depth == 0
                 && counter.Increment == 1
+                && s.Table.LogicalIndexes.Count == 0
+                && !s.HasCheckConstraints
                 && _table.Writer is { } wrapWriter
-                && wrapWriter.IsAccdb(_workspace.OverlayOf(wrapWriter.File));
+                && wrapWriter.IsAccdb(_workspace.OverlayOf(wrapWriter.File))
+                && !_workspace.IsExclusiveSession(wrapWriter.File);
             if (!counter.TryIssue(out newTicket, out MutationOpen counterOpen, out string? counterDetail, allowPositiveUnitWrap))
             {
                 return EditOutcome.NotModelled(counterOpen, counterDetail);
@@ -911,12 +933,15 @@ public sealed class EditFrame : IDisposable
         }
         if (column.IsAutoNumber && Mode == EditMode.AddNew && _table.Counter is { Increment: not 1 } c)
         {
-            bool allowNonUnitSqlAutocommitAccdb = _workspace.InStatement
+            bool allowNonUnitSqlAutocommitAccdb = AllowNonUnitExplicitAutoNumber
+                && _workspace.InStatement
                 && _workspace.Depth == 0
                 && c.Increment != 0
                 && _table.Semantics.Table.LogicalIndexes.Count == 0
+                && !_table.Semantics.HasCheckConstraints
                 && _table.Writer is { } expWriter
-                && expWriter.IsAccdb(_workspace.OverlayOf(expWriter.File));
+                && expWriter.IsAccdb(_workspace.OverlayOf(expWriter.File))
+                && !_workspace.IsExclusiveSession(expWriter.File);
             if (!allowNonUnitSqlAutocommitAccdb)
             {
                 _hadNotModelledRefusal = true;
@@ -2209,9 +2234,12 @@ public sealed class EditFrame : IDisposable
             if (s.AutoNumber is { } autoCol && values[autoCol.Ordinal].Kind == NativeKind.Long)
             {
                 long autoVal = values[autoCol.Ordinal].Integer;
-                bool nonUnitExplicitReseed = allowDownwardReseedSingleRow
+                bool nonUnitExplicitReseed = AllowNonUnitExplicitAutoNumber
+                    && allowDownwardReseedSingleRow
                     && assigned[autoCol.Ordinal]
                     && s.Table.LogicalIndexes.Count == 0
+                    && !s.HasCheckConstraints
+                    && !_workspace.IsExclusiveSession(insertWriter.File)
                     && _table.Counter is { Increment: not 1 and not 0 };
                 reseedAcceptedAuto = _wrappedAutoNumber
                     || nonUnitExplicitReseed
@@ -4644,13 +4672,13 @@ public sealed class EditFrame : IDisposable
     {
         if (_hadNotModelledRefusal
             && !_autoNumberPersisted
-            && (_table.Semantics.HasCheckConstraints || _deferredNonEmptyAttachmentAutoNumber)
             && _counterBeforeAddNew is long savedBefore
             && _ticket is not null
-            && _table.Counter is { Increment: 1 } ctr
-            && ctr.Last == _ticket.Value)
+            && _table.Counter is { Increment: not 0 } ctr
+            && ctr.Last == _ticket.Value
+            && (_table.Semantics.HasCheckConstraints || _deferredNonEmptyAttachmentAutoNumber || ctr.Increment != 1))
         {
-            ctr.Reseed(savedBefore);
+            ctr.Reseed(savedBefore, allowNonUnit: ctr.Increment != 1);
         }
     }
 

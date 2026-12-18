@@ -211,7 +211,7 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.Equal(3295, ActionExecutor.Execute("DROP PROCEDURE Nope", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3755, ActionExecutor.Execute("ALTER TABLE Dp1 DROP CONSTRAINT Nope", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3381, ActionExecutor.Execute("ALTER TABLE Dp1 DROP COLUMN Nope", db, DbFailOnError).Failure?.Number);
-        // Call 87: multi-table DROP TABLE has no kept-page record -> refused by name.
+        // Multi-table DROP TABLE with a missing table (partial rollback unrecorded) stays refused by name.
         Assert.Equal("NotModelled.DdlMultiDropTable",
             ActionExecutor.Execute("DROP TABLE Dp1, Nope", db, DbFailOnError).Failure?.NotModelled);
 
@@ -236,7 +236,7 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc6 (A LONG PRIMARY KEY)", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE Cc7 (A LONG, B LONG, CONSTRAINT PK_Cc7 PRIMARY KEY (A, B))", db, DbFailOnError).Succeeded);
         Assert.Equal(3289, ActionExecutor.Execute("CREATE TABLE Cc8 (A LONG, B LONG, CONSTRAINT PK_Cc8 PRIMARY KEY (A DESC, B ASC))", db, DbFailOnError).Failure?.Number);
-        // Call 52, 57, 62: unnamed UNIQUE without PK -> refused by name.
+        // Call 52 (Cc9): 2-column unnamed UNIQUE without PK stays refused by name (r-q86 records 1-column only).
         Assert.Equal("NotModelled.DdlUniqueConstraint",
             ActionExecutor.Execute("CREATE TABLE Cc9 (A LONG, B LONG, UNIQUE (A, B))", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal(3283, ActionExecutor.Execute("CREATE TABLE Cc12 (A LONG PRIMARY KEY, B LONG PRIMARY KEY)", db, DbFailOnError).Failure?.Number);

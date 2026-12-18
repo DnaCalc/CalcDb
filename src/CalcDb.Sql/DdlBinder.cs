@@ -841,9 +841,9 @@ public static class DdlBinder
             {
                 return Fail(BindOpen("NotModelled.DdlUniqueConstraint", $"UNIQUE without PRIMARY KEY on {uqCol.DataType.Kind} column '{uqCol.Name}' is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb records Long only)"), out failure);
             }
-            if (uqCol.Nullability == DdlNullability.NotNull)
+            if (stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull))
             {
-                return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"NOT NULL on UNIQUE column '{uqCol.Name}' on {route} route is not recorded"), out failure);
+                return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"CREATE TABLE combining UNIQUE without PRIMARY KEY with NOT NULL column on {route} route is not recorded"), out failure);
             }
             if (uqCol.WithCompression)
             {
@@ -1808,9 +1808,9 @@ public static class DdlBinder
             // multi-table DROP TABLE is recorded only on SQL route when every named table is a distinct existing local
             // table outside relationships and not in use. Any missing/duplicate/linked/related/in-use/ADO multi-drop
             // refuses by name (NotModelled.DdlMultiDropTable) so partial rollback/commit semantics are never guessed.
-            if (route != SchemaRoute.Sql)
+            if (route != SchemaRoute.Sql || stmt.TableNames.Count != 2)
             {
-                return Fail(BindOpen("NotModelled.DdlMultiDropTable", $"multi-table DROP TABLE on {route} route is not modelled"), out failure);
+                return Fail(BindOpen("NotModelled.DdlMultiDropTable", $"multi-table DROP TABLE ({stmt.TableNames.Count} tables on {route} route) is not modelled"), out failure);
             }
             var requests = new List<DropTableRequest>(stmt.TableNames.Count);
             var seenNames = new List<string>(stmt.TableNames.Count);
