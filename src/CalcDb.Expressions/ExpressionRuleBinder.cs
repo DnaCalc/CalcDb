@@ -326,9 +326,14 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
     }
 
     /// <summary>
-    /// Table-column scope for calculated columns (r-q59, calc-dependency-accdb): admits non-calculated columns of the
-    /// same table by unqualified name; refuses self-references, other calculated columns, table-qualified names, and
-    /// unresolved names with 3859 at admission time or 3883 when loading an already-stored table.
+    /// Table-column scope for calculated columns (evidence/r-q59-ready-gate/calc-field-expression-accdb,
+    /// evidence/r-q-fmt-sort/calc-dependency-accdb, evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb
+    /// 0ed0144840.a1): admits ordinary columns and other calculated columns of the same table by unqualified name;
+    /// refuses self-references, table-qualified names, and unresolved names with 3859 at admission time (mapped to
+    /// 3866/3867 by attached-field DDL) or 3883 when loading an already-stored table. At admission time, forward
+    /// references to a later-ordinal calculated column (only possible in draft <c>CreateTableDef</c>) are refused as
+    /// <c>NotModelled.ForwardCalculatedColumnReference</c> so draft <c>TableDefs.Append</c> cannot admit a circular
+    /// calculated-column graph without catalog-level cycle validation.
     /// </summary>
     private sealed class CalculatedColumnSchema(TableDefinition table, ColumnDescriptor target, bool admissionOnly)
         : ExpressionSchema(table)
@@ -349,13 +354,21 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 return null;
             }
             bool isTarget = col.Ordinal == target.Ordinal || string.Equals(col.Name, target.Name, StringComparison.OrdinalIgnoreCase);
-            bool isCalculated = col.CalculatedResultType is not null
-                || (col.ExtendedFlags & 0xC0) != 0;
-            if (isTarget || isCalculated)
+            if (isTarget)
             {
                 failure = admissionOnly
                     ? ExpressionFailure.Ace(ExpressionPhase.Bind, 3859, $"Calculated column '{col.Name}' cannot be referenced in a calculated column.")
                     : ExpressionFailure.Ace(ExpressionPhase.Bind, 3883, "This calculated column contains an invalid expression.");
+                return null;
+            }
+            bool isCalculated = col.CalculatedResultType is not null
+                || (col.ExtendedFlags & 0xC0) != 0;
+            if (admissionOnly && isCalculated && col.Ordinal > target.Ordinal)
+            {
+                failure = ExpressionFailure.Open(
+                    ExpressionPhase.Bind,
+                    "NotModelled.ForwardCalculatedColumnReference",
+                    $"forward reference from calculated column '{target.Name}' to later calculated column '{col.Name}' is not recorded");
                 return null;
             }
             failure = null;
@@ -363,25 +376,52 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
         }
     }
 
-    private sealed class CalculatedExpression(BoundExpression bound) : ICalculatedExpression
+    private sealed class CalculatedExpression : ICalculatedExpression
     {
+        private readonly BoundExpression _bound;
         private readonly CandidateSource _row = new();
+        private readonly int[] _referencedColumnOrdinals;
+
+        public CalculatedExpression(BoundExpression bound)
+        {
+            _bound = bound;
+            IReadOnlyList<ColumnBinding> fields = bound.Fields;
+            if (fields.Count == 0)
+            {
+                _referencedColumnOrdinals = [];
+            }
+            else
+            {
+                var ordinals = new List<int>(fields.Count);
+                for (int i = 0; i < fields.Count; i++)
+                {
+                    int ord = fields[i].Column.Ordinal;
+                    if (!ordinals.Contains(ord))
+                    {
+                        ordinals.Add(ord);
+                    }
+                }
+                _referencedColumnOrdinals = [.. ordinals];
+            }
+        }
+
+        public IReadOnlyList<int> ReferencedColumnOrdinals => _referencedColumnOrdinals;
 
         public bool TryEvaluate(IRecordCursor candidate, out NativeVariant value, out int? aceErrorNumber, out string? notModelled)
         {
             _row.Cursor = candidate;
-            if (!bound.Evaluate(_row))
+            if (!_bound.Evaluate(_row))
             {
                 value = default;
-                if (bound.LastFailure is { IsNotModelled: true } open)
+                if (_bound.LastFailure is { IsNotModelled: true } open)
                 {
                     aceErrorNumber = null;
                     notModelled = open.ToString();
                 }
-                else if (bound.LastFailure is { Number: { } number })
+                else if (_bound.LastFailure is { Number: { } number })
                 {
                     aceErrorNumber = number;
-                    notModelled = $"NotModelled.CalculatedEvaluationError: {bound.LastFailure.Message} (ACE {number})";
+                    notModelled = $"NotModelled.CalculatedEvaluationError: {_bound.LastFailure.Message} (ACE {number})";
                 }
                 else
                 {
@@ -390,13 +430,13 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                 }
                 return false;
             }
-            value = bound.Value;
+            value = _bound.Value;
             aceErrorNumber = null;
             notModelled = null;
             return true;
         }
 
-        public void Dispose() => bound.Dispose();
+        public void Dispose() => _bound.Dispose();
     }
 
     private sealed class Default(BoundExpression bound, byte columnType, uint lcid) : IFieldDefault

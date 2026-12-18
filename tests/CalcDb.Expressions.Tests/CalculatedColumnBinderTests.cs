@@ -90,7 +90,6 @@ public sealed class CalculatedColumnBinderTests
     [InlineData("DLookup('A', 'T')")]
     [InlineData("Eval('1 + 1')")]
     [InlineData("[C]")]
-    [InlineData("[D] + 1")]
     [InlineData("[T].[A]")]
     [InlineData("[Missing]")]
     [InlineData("Input(1)")]
@@ -102,6 +101,66 @@ public sealed class CalculatedColumnBinderTests
         using ICalculatedExpression? bound = binder.BindCalculated(table, calcC, expression, admissionOnly: true, out CalculatedBindStatus status, out _);
         Assert.Null(bound);
         Assert.Equal(CalculatedBindStatus.Disallowed, status);
+    }
+
+    [Fact]
+    public void Admits_chained_calculated_column_reference_and_reports_referenced_ordinals()
+    {
+        // evidence/r-q81-ready-gate/chained-calc-column-and-zero-len-ole-accdb (0ed0144840.a1 calls 15, 19):
+        // ACE 16 admits calculated columns referencing earlier calculated columns of the same table (2-deep and 3-deep),
+        // while refusing self-references (call 23 -> 3866). At admission time, forward references to a later-ordinal
+        // calculated column stay NotModelled so draft TableDefs.Append cannot admit circular graphs without catalog validation.
+        var binder = new ExpressionRuleBinder(Context);
+        (TableDefinition table, ColumnDescriptor a, ColumnDescriptor b, ColumnDescriptor calcC, ColumnDescriptor calcD, _) = BuildTable();
+
+        // Backward chained reference (calcD ordinal 4 -> calcC ordinal 3): admitted at both admission and open time.
+        using ICalculatedExpression? chained = binder.BindCalculated(table, calcD, "Len([C]) + [A]", admissionOnly: true, out CalculatedBindStatus chainStatus, out string? chainDetail);
+        Assert.Equal(CalculatedBindStatus.Admitted, chainStatus);
+        Assert.Null(chainDetail);
+        Assert.NotNull(chained);
+        Assert.Equal([calcC.Ordinal, a.Ordinal], chained!.ReferencedColumnOrdinals);
+
+        // Runtime evaluation against a candidate row reads the upstream calculated column's value cleanly.
+        var row = new ArrayCursor(table);
+        row.Set(a.Ordinal, new NativeValue(NativeKind.Long) { Integer = 10, Bits = 10 });
+        row.Set(calcC.Ordinal, new NativeValue(NativeKind.Text) { Text = "ada" });
+        Assert.True(chained.TryEvaluate(row, out NativeVariant v, out int? aceErr, out string? open));
+        Assert.Null(aceErr);
+        Assert.Null(open);
+        Assert.Equal((ushort)VarType.I4, v.Vt);
+        Assert.Equal(13, (int)v.Int64);
+
+        // Forward reference (calcC ordinal 3 -> calcD ordinal 4): NotModelled at admission, admitted when opening on disk.
+        using ICalculatedExpression? fwdAdm = binder.BindCalculated(table, calcC, "[B] & '=' & [D]", admissionOnly: true, out CalculatedBindStatus fwdAdmStatus, out string? fwdAdmDetail);
+        Assert.Null(fwdAdm);
+        Assert.Equal(CalculatedBindStatus.NotModelled, fwdAdmStatus);
+        Assert.Contains("NotModelled.ForwardCalculatedColumnReference", fwdAdmDetail);
+
+        using ICalculatedExpression? fwdOpen = binder.BindCalculated(table, calcC, "[B] & '=' & [D]", admissionOnly: false, out CalculatedBindStatus fwdOpenStatus, out string? fwdOpenDetail);
+        Assert.Equal(CalculatedBindStatus.Admitted, fwdOpenStatus);
+        Assert.Null(fwdOpenDetail);
+        Assert.NotNull(fwdOpen);
+        Assert.Equal([b.Ordinal, calcD.Ordinal], fwdOpen!.ReferencedColumnOrdinals);
+        row.Set(b.Ordinal, new NativeValue(NativeKind.Text) { Text = "ada" });
+        row.Set(calcD.Ordinal, new NativeValue(NativeKind.Long) { Integer = 42, Bits = 42 });
+        Assert.True(fwdOpen.TryEvaluate(row, out NativeVariant vFwd, out _, out _));
+        Assert.Equal((ushort)VarType.Bstr, vFwd.Vt);
+        Assert.Equal("ada=42", new string(Bstrs.Chars(vFwd.Pointer)));
+
+        // Self-reference stays Disallowed (3859 -> 3866 on attached Fields.Append) at admission and InvalidExpression (3883) on open.
+        using ICalculatedExpression? selfAdm = binder.BindCalculated(table, calcC, "[C] & 'x'", admissionOnly: true, out CalculatedBindStatus selfAdmStatus, out string? selfAdmDetail);
+        Assert.Null(selfAdm);
+        Assert.Equal(CalculatedBindStatus.Disallowed, selfAdmStatus);
+        Assert.Equal("Calculated column 'C' cannot be referenced in a calculated column.", selfAdmDetail);
+
+        using ICalculatedExpression? selfOpen = binder.BindCalculated(table, calcC, "[C] & 'x'", admissionOnly: false, out CalculatedBindStatus selfOpenStatus, out _);
+        Assert.Null(selfOpen);
+        Assert.Equal(CalculatedBindStatus.InvalidExpression, selfOpenStatus);
+
+        // Deduplicated referenced ordinals when a column appears more than once.
+        using ICalculatedExpression? multi = binder.BindCalculated(table, calcD, "[A] + [A]", admissionOnly: false, out CalculatedBindStatus multiStatus, out _);
+        Assert.Equal(CalculatedBindStatus.Admitted, multiStatus);
+        Assert.Equal([a.Ordinal], multi!.ReferencedColumnOrdinals);
     }
 
     [Fact]
