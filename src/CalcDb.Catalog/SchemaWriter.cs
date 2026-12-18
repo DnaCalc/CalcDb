@@ -258,7 +258,8 @@ public sealed record AlterModifyColumnRequest(
     string? DefaultValue = null,
     int? CounterSeed = null,
     int? CounterIncrement = null,
-    bool SetRequired = false);
+    bool SetRequired = false,
+    IMutationRuleBinder? RuleBinder = null);
 
 /// <summary>
 /// A typed SQL/ADO <c>ALTER TABLE ... DROP COLUMN ...</c> request (W-07 / R-CAT-1;
@@ -6125,6 +6126,53 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlCalculatedColumn: ALTER TABLE ALTER COLUMN on calculated column '{col.Name}' is not recorded"), default, _pageCount);
         }
+        if (table.Columns.Any(c => ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null))
+        {
+            // evidence/r-cplx-rebuild/calc-schema-change (c1a2d8eff3.a1 calls 77..80, 84): shared ACCDB SQL
+            // ALTER TABLE ... ALTER COLUMN B TEXT(10) on a table whose calculated column(s) reference a missing/renamed
+            // field fails DAO 3799 ("Could not find field 'A'.") with 0 bytes written. All other ALTER COLUMN shapes
+            // on tables containing calculated columns (valid calculated expressions, ADO/exclusive routes, NOT NULL,
+            // SET/DROP DEFAULT, COUNTER, indexed/AutoNumber targets) are unrecorded and refuse by name.
+            if (!isJet4Mdb
+                && !workspace.IsExclusiveSession(_cache)
+                && request.Route == SchemaRoute.Sql
+                && request.Kind == AlterColumnKind.ModifyTypeOrSize
+                && !request.SetRequired
+                && request.DefaultValue is null
+                && request.TargetType is { } calcTargetType
+                && (calcTargetType != NewFieldType.Text || request.TargetSize is >= 1 and <= 255)
+                && !col.IsAutoNumber
+                && !ColumnIsIndexed(table, col)
+                && request.RuleBinder is { } calcBinder)
+            {
+                byte[]? calcRawLvProp = TryReadTableLvPropRaw(entry, EffectiveOverlay(workspace));
+                PropertyBlob? calcBlob = calcRawLvProp is { Length: > 0 } ? PropertyBlob.Read(calcRawLvProp, out _) : null;
+                if (calcBlob is not null)
+                {
+                    foreach (ColumnDescriptor calcCol in table.Columns)
+                    {
+                        if (calcCol.CalculatedResultType is null && !ScalarCodecs.IsCalculated(calcCol, _d.Payload))
+                        {
+                            continue;
+                        }
+                        PropertyMap? calcMap = calcBlob.Map(PropertySectionKind.ColumnValues, calcCol.Name);
+                        StoredProperty? exprProp = calcMap?.Properties.FirstOrDefault(static p => string.Equals(p.Name, "Expression", StringComparison.OrdinalIgnoreCase));
+                        if (exprProp is null)
+                        {
+                            continue;
+                        }
+                        PropertyValue decoded = PropertyBlob.Decode(exprProp);
+                        string? exprText = decoded.Failure is null ? decoded.Text?.TrimEnd('\0') : null;
+                        if (!string.IsNullOrWhiteSpace(exprText)
+                            && calcBinder.FindMissingCalculatedField(table, calcCol, exprText) is { } missingField)
+                        {
+                            return new SchemaOutcome(new SchemaRefusal(3799, null, $"Could not find field '{missingField}'."), default, _pageCount);
+                        }
+                    }
+                }
+            }
+            return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlAlterColumnOnCalculatedTable: ALTER TABLE ALTER COLUMN '{col.Name}' ({request.Kind}) on table '{entry.Name}' with calculated columns is not recorded"), default, _pageCount);
+        }
         if (request.Kind == AlterColumnKind.ReseedCounter)
         {
             if (!col.IsAutoNumber)
@@ -6874,15 +6922,18 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(isDao ? 3265 : 3381, null), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
         ColumnDescriptor col = table.Columns[colIdx];
+        if (col.TypeCode == NativeTypes.Complex)
+        {
+            // evidence/r-cplx-rebuild/desc-rename-drop (3644cd1ae0.a1 calls 99, 111) and
+            // evidence/r-fix-cat-txn/cx-drop-complex-column-refreshed (fbd01cceae.a1): check Complex (0x12) BEFORE
+            // ColumnIsIndexed so its internal complex index never triggers a false ACE 3280 (BUG-CRB-061).
+            return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlDropComplexColumn: ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
         if (ColumnIsIndexed(table, col))
         {
             // evidence/r-q44-ddl-alter-types/dropcol-indexed-err-accdb-dao, r-q57-ready-gate/dao-fields-delete-unindexed-accdb:
             // ACE 3280, 0 extra bytes written after any prior deferred delete flush.
             return new SchemaOutcome(new SchemaRefusal(3280, null), default, _pageCount, PublishedAny: flushedPriorDeferred);
-        }
-        if (col.TypeCode == NativeTypes.Complex)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
         if (col.IsAutoNumber)
         {
@@ -9844,7 +9895,7 @@ public sealed partial class SchemaWriter
                     // (calls 20, 60), r-def-expr-sql/ddl-drop-and-missing-objects (calls 62, 67),
                     // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb (call 206):
                     // dropping the primary/parent table of a relationship (including self-ref) fails 3281.
-                    return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which is the primary table in relationship '{rel.Name}' in MSysRelationships"), default, _pageCount);
+                    return new SchemaOutcome(new SchemaRefusal(3281, null), default, _pageCount);
                 }
                 if (CatalogRelationshipContext.NamesEqual(rel.ForeignTable, entry.Name))
                 {
@@ -9861,18 +9912,22 @@ public sealed partial class SchemaWriter
         {
             if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType || li.RelatedTable != 0))
             {
-                return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which participates in a relationship"), default, _pageCount);
+                // Table participates in a relationship via its TableDef foreign-key index.
+                return new SchemaOutcome(new SchemaRefusal(3281, null), default, _pageCount);
             }
         }
         else
         {
             if (table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.ForeignKeyType && li.RelatedTableType == ParentRelatedTableType))
             {
-                return new SchemaOutcome(new SchemaRefusal(3281, null, $"DROP TABLE of '{entry.Name}', which has a parent relationship index in its TableDef"), default, _pageCount);
+                // Table has a parent relationship index in its TableDef.
+                return new SchemaOutcome(new SchemaRefusal(3281, null), default, _pageCount);
             }
             if (request.Route != SchemaRoute.Sql)
             {
-                return new SchemaOutcome(new SchemaRefusal(3281, null, $"DAO TableDefs.Delete of foreign/child table '{entry.Name}' participating in a relationship refuses 3281 (only SQL DROP TABLE removes child-side relationships: r-fix-cat-txn/cat-drop-table-in-relation)"), default, _pageCount);
+                // DAO TableDefs.Delete of foreign/child table participating in a relationship refuses 3281
+                // (only SQL DROP TABLE removes child-side relationships: r-fix-cat-txn/cat-drop-table-in-relation).
+                return new SchemaOutcome(new SchemaRefusal(3281, null), default, _pageCount);
             }
             if (isJet4Mdb)
             {

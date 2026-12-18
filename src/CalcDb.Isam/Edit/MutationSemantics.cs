@@ -104,6 +104,13 @@ public interface IMutationRuleBinder
         detail = "NotModelled.CalculatedColumnBinder: IMutationRuleBinder does not implement BindCalculated";
         return null;
     }
+
+    /// <summary>
+    /// Returns the first unqualified missing field name referenced by a calculated-column expression against
+    /// <paramref name="table"/> (<c>r-q61-ready-gate/calc-excl-and-eval-errors-accdb</c> calls 161..176;
+    /// <c>r-cplx-rebuild/calc-schema-change</c> call 77), or null when none is missing or unimplemented.
+    /// </summary>
+    string? FindMissingCalculatedField(TableDefinition table, ColumnDescriptor column, string expressionText) => null;
 }
 
 /// <summary>A rule with its stored text (kept unchanged, trailing NUL included, II-10 §21) and its ValidationText.</summary>

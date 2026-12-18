@@ -154,6 +154,9 @@ public sealed class Wave137ChainedCalcAndZeroLenOleTests
 
         public ICalculatedExpression? BindCalculated(TableDefinition table, ColumnDescriptor column, string expressionText, bool admissionOnly, out CalculatedBindStatus status, out string? detail) =>
             inner.BindCalculated(table, column, expressionText, admissionOnly: false, out status, out detail);
+
+        public string? FindMissingCalculatedField(TableDefinition table, ColumnDescriptor column, string expressionText) =>
+            inner.FindMissingCalculatedField(table, column, expressionText);
     }
 
     [Fact]

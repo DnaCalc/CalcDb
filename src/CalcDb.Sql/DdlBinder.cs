@@ -1,6 +1,7 @@
 using System.Text;
 
 using CalcDb.Catalog;
+using CalcDb.Expressions;
 using CalcDb.Format;
 using CalcDb.Isam;
 using CalcDb.Isam.Edit;
@@ -2609,6 +2610,14 @@ public static class DdlBinder
                         // r-def-cat-txn/cat-drop-column-in-relation -> 3383.
                         return BindAce(3383, SqlMessages.CannotDeleteRelatedField(name));
                     }
+                    if (existing.TypeCode == NativeTypes.Complex)
+                    {
+                        // r-cplx-rebuild/desc-rename-drop (3644cd1ae0.a1 calls 99, 111) and
+                        // r-fix-cat-txn/cx-drop-complex-column-refreshed (fbd01cceae.a1): ACE accepts ALTER TABLE DROP COLUMN
+                        // on a complex (0x12) column (never 3280 despite its internal complex index), but kept-page bytes
+                        // for dropping a complex column and its hidden f_* backing table are not yet recorded (BUG-CRB-061).
+                        return BindOpen("NotModelled.DdlDropComplexColumn", $"ALTER TABLE DROP COLUMN on Complex (0x12) column '{existing.Name}' is not recorded (BUG-CRB-061)");
+                    }
                     bool inIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Any(ic => ic.PhysicalNumber == existing.PhysicalNumber));
                     if (inIndex)
                     {
@@ -2980,7 +2989,10 @@ public static class DdlExecutor
             BoundDdlKind.AddCheckConstraint => writer.AddCheckConstraint(database.Workspace, plan.AddCheckConstraint!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
             BoundDdlKind.AddForeignKey => writer.AddForeignKey(database.Workspace, plan.AddForeignKey!, schemaDb.NowDateBits(), schemaDb.NowDateBits()),
             BoundDdlKind.AlterAddColumn => writer.AlterAddColumn(database.Workspace, plan.AlterAddColumn!, schemaDb.NowDateBits(), acceptsError),
-            BoundDdlKind.AlterModifyColumn => writer.AlterModifyColumn(database.Workspace, plan.AlterModifyColumn!, schemaDb.NowDateBits()),
+            BoundDdlKind.AlterModifyColumn => writer.AlterModifyColumn(
+                database.Workspace,
+                plan.AlterModifyColumn! with { RuleBinder = new ExpressionRuleBinder(database.Context) },
+                schemaDb.NowDateBits()),
             BoundDdlKind.AlterDropColumn => writer.AlterDropColumn(database.Workspace, plan.AlterDropColumn!, schemaDb.NowDateBits()),
             BoundDdlKind.DropIndex => writer.DropIndex(database.Workspace, plan.DropIndex!, schemaDb.NowDateBits()),
             BoundDdlKind.DropForeignKey => writer.DeleteRelation(database.Workspace, plan.DropForeignKey!, schemaDb.NowDateBits()),
@@ -3005,7 +3017,7 @@ public static class DdlExecutor
         {
             if (refused.Error is int errNum)
             {
-                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, errNum, FormatSchemaErrorMessage(errNum, plan)));
+                return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, errNum, refused.Message ?? FormatSchemaErrorMessage(errNum, plan)));
             }
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", refused.NotWritten ?? "SchemaWriter refused request"));
         }
