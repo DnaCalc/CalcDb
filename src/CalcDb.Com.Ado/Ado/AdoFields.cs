@@ -355,11 +355,12 @@ internal sealed record AdoFieldDescriptor(
     }
 
     /// <summary>
-    /// Exact recorded ADO metadata for bare SQL aggregates (r-ado-1b/fields-meta-expressions #495-567,
-    /// r-fix-wire-ado/fields-meta-decimal-expressions #436-670, r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-*):
-    /// Count/Sum/Min/Max/First carry adFldUnknownUpdatable (122/106/234), Avg carries 114, Min(Text) is adVarWChar(255)
-    /// with Attr=106, First(Memo) is adLongVarWChar with Attr=234, and Decimal aggregates report adNumeric(131),
-    /// DefinedSize=19 with Sum (28,s), Avg (28,10) for (18,4), and Min/Max/First/Last (p,s).
+    /// Exact recorded ADO metadata for bare SQL aggregates (r-ado-1b/fields-meta-expressions calls 495-567,
+    /// r-fix-wire-ado/fields-meta-decimal-expressions calls 436-670, r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-accdb,
+    /// evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 calls 24, 32, 40, 49):
+    /// Count/Sum/Min/Max/First carry adFldUnknownUpdatable (122/106/234), Avg/StDev/Var/StDevP/VarP carry 114,
+    /// Min(Text) is adVarWChar(255) with Attr=106, First(Memo) is adLongVarWChar with Attr=234, and Decimal aggregates
+    /// report adNumeric(131), DefinedSize=19 with Sum (28,s), Avg (28,10) for (18,4), and Min/Max/First/Last (p,s).
     /// </summary>
     private static AdoFieldDescriptor FromAggregateColumn(ResultColumn col, int? daoType, string? typeOpen)
     {
@@ -374,9 +375,19 @@ internal sealed record AdoFieldDescriptor(
         {
             (ResultAggregateKind.CountRows or ResultAggregateKind.Count, 4) =>
                 new(col.Name, 3, 4, 10, 255, AttrBaseFixedNullable, false, null, -1),
-            // r-q-wire/thread-ado-data-read-main-sta & -new-mta (#N/#MX): MAX(ID) on Long (4) -> VT_I4; fixed Long metadata matches Count(4) (r-ado-1b/fields-meta-expressions).
+            // r-q-wire/thread-ado-data-read-main-sta & -new-mta (#N/#MX) and
+            // evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 calls 24[7], 32[7]:
+            // Max(LngVal) on Long (4) -> adInteger(3), DefinedSize=4, Prec=10, Scale=255, Attr=122.
             (ResultAggregateKind.Min or ResultAggregateKind.Max, 4) =>
                 new(col.Name, 3, 4, 10, 255, AttrBaseFixedNullable, false, null, -1),
+            // evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 calls 24[6], 32[6]:
+            // Min(CurVal) on Currency (5) -> adCurrency(6), DefinedSize=8, Prec=19, Scale=255, Attr=122.
+            (ResultAggregateKind.Min, 5) =>
+                new(col.Name, 6, 8, 19, 255, AttrBaseFixedNullable, false, null, -1),
+            // evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 calls 24[0], 24[1], 32[0], 32[1], 40[1], 40[2], 49[1], 49[2]:
+            // Min/Max(DblVal) on Double (7) -> adDouble(5), DefinedSize=8, Prec=15, Scale=255, Attr=122.
+            (ResultAggregateKind.Min or ResultAggregateKind.Max, 7) =>
+                new(col.Name, 5, 8, 15, 255, AttrBaseFixedNullable, false, null, -1),
             (ResultAggregateKind.Sum, 7) =>
                 new(col.Name, 5, 8, 15, 255, AttrBaseFixedNullable, false, null, -1),
             (ResultAggregateKind.Sum, 5) =>
@@ -387,6 +398,10 @@ internal sealed record AdoFieldDescriptor(
                 new(col.Name, 5, 8, 15, 255, AttrExprFixed, false, null, -1),
             (ResultAggregateKind.Avg, 20) when col.DecimalPrecision is byte ap && col.DecimalScale is byte aScale =>
                 new(col.Name, 131, 19, ap, aScale, AttrExprFixed, false, null, -1, DecimalActualSize19OnServer: false),
+            // evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 calls 24[2], 24[3], 24[4], 24[5], 32[2], 32[3], 32[4], 32[5], 40[3], 40[4], 49[3], 49[4]:
+            // StDev/Var/StDevP/VarP(DblVal) on Double (7) -> adDouble(5), DefinedSize=8, Prec=15, Scale=255, Attr=114.
+            (ResultAggregateKind.StDev or ResultAggregateKind.Var or ResultAggregateKind.StDevP or ResultAggregateKind.VarP, 7) =>
+                new(col.Name, 5, 8, 15, 255, AttrExprFixed, false, null, -1),
             (ResultAggregateKind.Min or ResultAggregateKind.Max, 10) =>
                 new(col.Name, 202, 255, 255, 255, AttrBaseVarNullable, false, null, -1),
             (ResultAggregateKind.Min or ResultAggregateKind.Max, 8) =>

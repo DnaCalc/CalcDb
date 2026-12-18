@@ -4979,8 +4979,11 @@ internal static class AdoValues
         17 => VarType.UI1, // adUnsignedTinyInt
         20 => VarType.I8, // adBigInt
         72 => VarType.Bstr, // adGUID
+        // evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 calls 58, 86, 100, 114, 128:
+        // adChar(129), adWChar(130), and adVarChar(200) convert Parameter.Value to VT_BSTR alongside adVarWChar(202)/adLongVarWChar(203).
+        129 or 130 => VarType.Bstr, // adChar, adWChar
         135 => VarType.Date, // adDBTimeStamp (r-q49-dt2-draftprops/dt2-params-ado-cmd-accdb #189/#209/#215)
-        202 or 203 => VarType.Bstr, // adVarWChar, adLongVarWChar
+        200 or 202 or 203 => VarType.Bstr, // adVarChar, adVarWChar, adLongVarWChar
         _ => null,
     };
 }

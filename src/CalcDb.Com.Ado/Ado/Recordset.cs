@@ -4396,7 +4396,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             bool wasNew = curRow.State == ClientRowState.New;
             int slot = _position;
-            cb.Buffer.CancelRow(curRow);
+            cb.Buffer.CancelBatchRows([curRow], affectScope: 1);
             if (wasNew)
             {
                 // r-q48-ado-batch-edits/batch-cancel-scopes-accdb: CancelBatch(1) on pending AddNew sets Status=262144 (adRecDBDeleted).
@@ -4429,10 +4429,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             ClientRow? activeBeforeGroupCancel = !_bof && !_eof && !cb.IsDeletedCurrent ? cb.ActiveRow : null;
             ClientRow[] groupRows = [.. cb.View];
-            foreach (ClientRow row in groupRows)
-            {
-                cb.Buffer.CancelRow(row);
-            }
+            cb.Buffer.CancelBatchRows(groupRows, affectScope: 2);
             cb.ClearTransientRowState();
             SyncClientBatchPosition(preferredRow: activeBeforeGroupCancel, resetFromEmptyOnReappear: true);
             ClearConnectionErrors();
@@ -4444,10 +4441,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         bool currentWasNew = activeBeforeCancel is { State: ClientRowState.New };
         int slotBeforeCancel = _position;
         ClientRow[] allRows = [.. cb.Buffer.Rows];
-        foreach (ClientRow row in allRows)
-        {
-            cb.Buffer.CancelRow(row);
-        }
+        cb.Buffer.CancelBatchRows(allRows, affectScope: 3);
         if (currentWasNew && activeBeforeCancel is not null)
         {
             // r-q48-ado-batch-edits/client-batch-pending-ops-accdb #576: CancelBatch(3) while on a pending AddNew

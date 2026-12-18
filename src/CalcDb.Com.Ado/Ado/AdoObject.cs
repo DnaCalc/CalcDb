@@ -82,7 +82,7 @@ internal static class AdoErrors
     /// <summary>0x800A0E7B (Recordset.Open passing both a Command Source and an ActiveConnection; r-ado-1b/rs-source-kinds #270).</summary>
     public static readonly AdoError BoundToCommand = new(0x0E7B, 1240656, "Cannot change the ActiveConnection property of a Recordset object which has a Command object as its source.");
 
-    /// <summary>0x800A0E7C (Parameters.Append of an untyped parameter, or of adVarWChar with Size 0).</summary>
+    /// <summary>0x800A0E7C (Parameters.Append of an untyped parameter, or of adVarChar/adVarWChar with Size 0).</summary>
     public static readonly AdoError ParameterImproperlyDefined = new(0x0E7C, 1240657, "Parameter object is improperly defined. Inconsistent or incomplete information was provided.");
 
     /// <summary>0x800A0E7D: Command.Execute or Recordset.Open with no open connection (r-ado-1b/cmd-before-connection, rs-open-by-properties).</summary>
