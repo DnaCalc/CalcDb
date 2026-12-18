@@ -153,7 +153,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetEditCollectPut", "Collect put on a non-base or joined column while an edit is pending on a SELECT recordset (not recorded)"));
             }
             NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
-            EditOutcome outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+            EditOutcome outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
             if (!outcome.Succeeded)
             {
                 return CallResult.Fail(Failure.NotModelled(
@@ -4905,12 +4905,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 using (binaryWrapped)
                 {
-                    _ = jf0.Assign(col, *binaryWrapped!.Pointer, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+                    _ = jf0.Assign(col, *binaryWrapped!.Pointer, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
                 }
             }
             else
             {
-                _ = jf0.Assign(col, val, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+                _ = jf0.Assign(col, val, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
             }
         }
     }
@@ -7568,6 +7568,28 @@ internal sealed unsafe class SelectFieldObject : DaoObject
                     decCol.NumericPrecision == 38 ? "NotModelled.FieldSize.Decimal38CursorType" : "NotModelled.FieldSize.DecimalCursorType",
                     $"Field.Size of Decimal({decCol.NumericPrecision}) base column {Column.Name} on cursor type {Recordset.RecordsetType} (only dynaset 2, snapshot 4 and forward-only 8 are recorded)"));
         }
+        if (Column.Origin == ColumnOrigin.BaseColumn
+            && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Complex, CalculatedResultType: null } complexCol
+            && ColumnFacts.Size(complexCol) is int complexSize)
+        {
+            // BUG-HRV-092 (R-COMPLEX-1): complex / MVF / Attachment base columns (101 through 109) store a 4-byte complex FK
+            // (evidence/r-cplx-rebuild/read-cx-attach 5350cdaed9.a1 #18[2].2: 101->4;
+            // evidence/r-cplx-rebuild/read-cx-types 2adde0682f.a1 #18[2].2: 102->4;
+            // evidence/r-cplx-rebuild/read-cx-mv-text 833023e918.a1 #18[8].2: 109->4;
+            // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb a1 #53[2].2, #53[3].2: 4;
+            // evidence/r-fix-cat-txn/create-cx-types-accdb d4240bae17.a1 #8, #46, #84, #122, #160, #198, #236, #274: 102 through 109 share 0x12 4-byte FK).
+            if (Recordset.Cursor.FieldType(_ordinal, out string? open) is not int complexType)
+            {
+                return CallResult.Fail(Failure.NotModelled(open ?? "NotModelled.FieldSize", $"Field.Size of complex column {Column.Name}, whose complex type is not identified"));
+            }
+            if (complexType is >= 101 and <= 109)
+            {
+                return Int32(complexSize);
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldSize.ComplexType",
+                $"Field.Size of complex column {Column.Name} with unrecorded DAO type {complexType}"));
+        }
         if (Column.Origin == ColumnOrigin.GroupKey
             && !Column.IsGroupExpressionKey
             && Column.SourceColumn?.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: >= 1 and <= 28 } grpCol
@@ -8266,19 +8288,27 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             using (binaryWrapped)
             {
-                outcome = frame.Assign(sc.Column, *binaryWrapped!.Pointer, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
+                outcome = frame.Assign(sc.Column, *binaryWrapped!.Pointer, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
             }
         }
         else
         {
-            // r-err-1b/asg-integer-from-text calls 11, 20: assigning non-numeric VT_BSTR ("abc") to an Integer
-            // field on a SELECT dynaset fails DAO 3421 ("Data type conversion error.") from DAO.Field with IErrorInfo.
-            bool allowDaoIntegerTextConversion = incoming.Type == VarType.Bstr && sc.Column.TypeCode == NativeTypes.Integer;
-            outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowDaoConversions: allowDaoIntegerTextConversion);
+            // BUG-SMP-049 (R-FMT-2, R-DAO-1): SQL SELECT DAO dynaset Field.Value puts apply the same DAO assignment
+            // conversions as table-opened DAO recordsets (evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb
+            // 542d439fda.a1 #88, #171, #230, #247-#361, #471, #567; evidence/r-wire/put-tags-text 662c462ba7.a1
+            // #10, #22, #26, #30, #34, #66; evidence/r-err-1b/asg-integer-from-text #11, #20).
+            outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
         }
         if (outcome.Error is { Number: MutationError.ExtendedDateTimeInvalid })
         {
             return FieldObject.PublishExtendedDateTimeInvalid(Engine);
+        }
+        if (outcome.Error is { Number: MutationError.MissingArgument })
+        {
+            // evidence/r-q53-conv-abspos-subq-loc/conv-dao-scalars-accdb, conv-dao-scalars-mdb (#471, #567):
+            // Missing (VT_ERROR DISP_E_PARAMNOTFOUND) returns 0x80020004 with null EXCEPINFO strings, no IErrorInfo,
+            // and leaves DBEngine.Errors untouched.
+            return CallResult.Fail(new Failure(FailureKind.Ado, MutationError.MissingArgument, "", "", null, 0) { NullExcepStrings = true });
         }
         if (outcome.Succeeded)
         {
