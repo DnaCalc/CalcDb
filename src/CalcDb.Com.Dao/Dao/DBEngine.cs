@@ -106,8 +106,34 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
         return candidate;
     }
 
+    /// <summary>True when any open Database on this engine holds another open <see cref="SelectRecordsetObject"/>.</summary>
+    public bool HasOtherOpenSelectRecordsets(SelectRecordsetObject self)
+    {
+        foreach (DatabaseObject session in Sessions)
+        {
+            foreach (IDatabaseRecordset rs in session.OpenRecordsets)
+            {
+                if (rs is SelectRecordsetObject other && !ReferenceEquals(other, self) && !other.Closed)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /// <summary>Claim <paramref name="startPage"/> for the table-opened dynaset or snapshot family rooted at <paramref name="familyRoot"/>.</summary>
-    public void OccupyTempPages(uint startPage, RecordsetObject familyRoot) => _tempAllocations[startPage] = familyRoot;
+    public void OccupyTempPages(uint startPage, RecordsetObject familyRoot)
+    {
+        foreach ((uint existingStart, RecordsetObject holder) in _tempAllocations)
+        {
+            if (!ReferenceEquals(holder, familyRoot) && existingStart < startPage && !holder.IsFullyPopulated())
+            {
+                holder.MarkHigherAllocationOpenedWhileUnpopulated();
+            }
+        }
+        _tempAllocations[startPage] = familyRoot;
+    }
 
     /// <summary>Release <paramref name="startPage"/> if still held by <paramref name="familyRoot"/>.</summary>
     public void ReleaseTempPages(uint startPage, RecordsetObject familyRoot)
@@ -119,8 +145,8 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     }
 
     /// <summary>
-    /// True when any other open family's temp allocation intersects <c>[startPage, startPage + pageCount - 1]</c>,
-    /// indicating non-contiguous interleaved multi-page growth (unrecorded).
+    /// True when any other open family has an unrecorded multi-page span or intersects
+    /// <c>[startPage, startPage + pageCount - 1]</c>, indicating potentially non-contiguous interleaved growth (unrecorded).
     /// </summary>
     public bool HasInterleavedTempPages(uint startPage, uint pageCount, RecordsetObject familyRoot)
     {
@@ -131,9 +157,11 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
             {
                 continue;
             }
-            uint otherEnd = holder.TryGetOccupiedTempPageCount(otherStart, out uint otherCount)
-                ? otherStart + otherCount - 1
-                : otherStart + 2;
+            if (!holder.TryGetOccupiedTempPageCount(otherStart, out uint otherCount))
+            {
+                return true;
+            }
+            uint otherEnd = otherStart + otherCount - 1;
             if (otherStart <= endPage && otherEnd >= startPage)
             {
                 return true;

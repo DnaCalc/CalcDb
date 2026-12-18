@@ -115,10 +115,18 @@ public sealed unsafe class Wave152DaoBookmarksRoutesTests : IDisposable
         DispatchObject fields = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
         DispatchObject f0 = Recover<DispatchObject>(Ok(Get(fields, "Item", 0)));
 
-        CallResult precResult = Get(f0, "Precision");
-        Assert.True(precResult.Failure is { Kind: FailureKind.NotModelled } && precResult.Failure.Description.StartsWith("NotModelled.FieldProperties.TempQueryDefPrecisionScale:", StringComparison.Ordinal), precResult.Failure?.Description);
-        CallResult scaleResult = Get(f0, "Scale");
-        Assert.True(scaleResult.Failure is { Kind: FailureKind.NotModelled } && scaleResult.Failure.Description.StartsWith("NotModelled.FieldProperties.TempQueryDefPrecisionScale:", StringComparison.Ordinal), scaleResult.Failure?.Description);
+        CallResult directPrec = Get(f0, "Precision");
+        Assert.True(directPrec.Failure is { Kind: FailureKind.NotModelled } && directPrec.Failure.Description.StartsWith("NotModelled.FieldProperties.TempQueryDefPrecisionScale:", StringComparison.Ordinal), directPrec.Failure?.Description);
+        CallResult directScale = Get(f0, "Scale");
+        Assert.True(directScale.Failure is { Kind: FailureKind.NotModelled } && directScale.Failure.Description.StartsWith("NotModelled.FieldProperties.TempQueryDefPrecisionScale:", StringComparison.Ordinal), directScale.Failure?.Description);
+
+        DispatchObject props = Recover<DispatchObject>(Ok(Get(f0, "Properties")));
+        DispatchObject prec = Recover<DispatchObject>(Ok(Get(props, "Item", "Precision")));
+        DispatchObject scale = Recover<DispatchObject>(Ok(Get(props, "Item", "Scale")));
+        CallResult propPrec = Get(prec, "Value");
+        Assert.True(propPrec.Failure is { Kind: FailureKind.NotModelled } && propPrec.Failure.Description.StartsWith("NotModelled.FieldProperties.TempQueryDefPrecisionScale:", StringComparison.Ordinal), propPrec.Failure?.Description);
+        CallResult propScale = Get(scale, "Value");
+        Assert.True(propScale.Failure is { Kind: FailureKind.NotModelled } && propScale.Failure.Description.StartsWith("NotModelled.FieldProperties.TempQueryDefPrecisionScale:", StringComparison.Ordinal), propScale.Failure?.Description);
 
         Ok(Method(rs, "Close"));
         Ok(Method(db, "Close"));

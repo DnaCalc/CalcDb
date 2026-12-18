@@ -2400,9 +2400,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && Plan.Predicate == SelectPredicate.All && Plan.Parameters.Count == 0
             && RecordsetType == 4 && _options == 0 && !_appendOnly
             && _queryEntry is null && !FromTempQueryDef && _selectFamily is null
+            && ReferenceEquals(PrimarySession, Database.Session)
             && Plan.Sources.Count == 1 && Plan.Sources[0].Table is { } snapTable
+            && DatabaseObject.IsRecordedSnapshotSchema(snapTable)
             && !DatabaseObject.IsLong1Or2Snapshot(snapTable)
-            && !Database.Engine.HasOpenTempAllocations)
+            && Plan.Columns.Count > 0 && Plan.Columns.All(static c => c.Origin == ColumnOrigin.BaseColumn)
+            && !(Plan.Columns.Count is 1 or 2 && Plan.Columns.All(static c => c.SourceColumn?.Column.TypeCode == NativeTypes.Long))
+            && !Database.Engine.HasOpenTempAllocations
+            && !Database.Engine.HasOtherOpenSelectRecordsets(this))
         {
             if (_deletedCurrent || IsAtBof || IsAtEof || _selectOrdinal < 0)
             {
@@ -8103,6 +8108,23 @@ internal sealed unsafe class SelectFieldObject : DaoObject
 
     private CallResult PropertyPrecision(short fieldType)
     {
+        if (Recordset.FromTempQueryDef)
+        {
+            // evidence/r-sql-1/agg-arg-kinds call 63 (akqrs, ungrouped aggregate) and
+            // evidence/r-sql-1/b-routes call 22 (rtrs, grouped LEFT JOIN GroupKey + Aggregate):
+            // on a non-crosstab ACCDB snapshot opened from a temporary QueryDef, Field.Properties("Precision").Value
+            // fails DAO 3078 naming '#Temporary QueryDef#' from DAO.Field without IErrorInfo.
+            if (!Recordset.IsMdb
+                && Recordset.RecordsetType == 4
+                && !Recordset.Plan.IsCrosstab
+                && (Recordset.HasGroupBy || Column.Origin == ColumnOrigin.Aggregate))
+            {
+                return Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.TempQueryDefPrecisionScale",
+                $"Field.Properties(\"Precision\") on a temporary QueryDef {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} column {Column.Name} (not recorded)"));
+        }
         if (Column.IsCrosstabPivot && Recordset.RecordsetType == 4)
         {
             if (!Recordset.HasFixedCrosstabPivotIn)
@@ -8116,22 +8138,6 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             {
                 return Int16(1033);
             }
-        }
-        if (Recordset.FromTempQueryDef)
-        {
-            // evidence/r-sql-1/agg-arg-kinds call 63 (akqrs, ungrouped aggregate) and
-            // evidence/r-sql-1/b-routes call 22 (rtrs, grouped LEFT JOIN GroupKey + Aggregate):
-            // on an ACCDB snapshot opened from a temporary QueryDef, Field.Properties("Precision").Value
-            // fails DAO 3078 naming '#Temporary QueryDef#' from DAO.Field without IErrorInfo.
-            if (!Recordset.IsMdb
-                && Recordset.RecordsetType == 4
-                && (Recordset.HasGroupBy || Column.Origin == ColumnOrigin.Aggregate))
-            {
-                return Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"));
-            }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.FieldProperties.TempQueryDefPrecisionScale",
-                $"Field.Properties(\"Precision\") on a temporary QueryDef {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} column {Column.Name} (not recorded)"));
         }
         if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
         {
@@ -8181,6 +8187,23 @@ internal sealed unsafe class SelectFieldObject : DaoObject
 
     private CallResult PropertyScale(short fieldType)
     {
+        if (Recordset.FromTempQueryDef)
+        {
+            // evidence/r-sql-1/agg-arg-kinds call 63 (akqrs, ungrouped aggregate) and
+            // evidence/r-sql-1/b-routes call 22 (rtrs, grouped LEFT JOIN GroupKey + Aggregate):
+            // on a non-crosstab ACCDB snapshot opened from a temporary QueryDef, Field.Properties("Scale").Value
+            // fails DAO 3078 naming '#Temporary QueryDef#' from DAO.Field without IErrorInfo.
+            if (!Recordset.IsMdb
+                && Recordset.RecordsetType == 4
+                && !Recordset.Plan.IsCrosstab
+                && (Recordset.HasGroupBy || Column.Origin == ColumnOrigin.Aggregate))
+            {
+                return Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.FieldProperties.TempQueryDefPrecisionScale",
+                $"Field.Properties(\"Scale\") on a temporary QueryDef {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} column {Column.Name} (not recorded)"));
+        }
         if (Column.IsCrosstabPivot && Recordset.RecordsetType == 4)
         {
             if (!Recordset.HasFixedCrosstabPivotIn)
@@ -8193,22 +8216,6 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             {
                 return Int16(0);
             }
-        }
-        if (Recordset.FromTempQueryDef)
-        {
-            // evidence/r-sql-1/agg-arg-kinds call 63 (akqrs, ungrouped aggregate) and
-            // evidence/r-sql-1/b-routes call 22 (rtrs, grouped LEFT JOIN GroupKey + Aggregate):
-            // on an ACCDB snapshot opened from a temporary QueryDef, Field.Properties("Scale").Value
-            // fails DAO 3078 naming '#Temporary QueryDef#' from DAO.Field without IErrorInfo.
-            if (!Recordset.IsMdb
-                && Recordset.RecordsetType == 4
-                && (Recordset.HasGroupBy || Column.Origin == ColumnOrigin.Aggregate))
-            {
-                return Fail(3078, SqlMessages.NoInputTable("#Temporary QueryDef#"));
-            }
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.FieldProperties.TempQueryDefPrecisionScale",
-                $"Field.Properties(\"Scale\") on a temporary QueryDef {(Recordset.IsMdb ? "MDB" : "ACCDB")} type {Recordset.RecordsetType} column {Column.Name} (not recorded)"));
         }
         if (!Recordset.HasGroupBy && Column.Origin == ColumnOrigin.Aggregate)
         {

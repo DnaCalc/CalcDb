@@ -117,6 +117,12 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
         public uint? TempStartPage { get; private set; }
 
+        /// <summary>
+        /// True when another temp-page family opened at a higher start page while this family had not finished
+        /// populating, so later multi-page growth may be non-contiguous around that allocation (unrecorded).
+        /// </summary>
+        public bool HigherAllocationOpenedWhileUnpopulated { get; set; }
+
         public (string Name, string Detail)? BookmarkBaseRefusal { get; set; }
 
         /// <summary>Outermost explicit transaction frame in which this family executed an AddNew+Update.</summary>
@@ -204,6 +210,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 Root.Database.Engine.ReleaseTempPages(oldStartPage, Root);
             }
             TempStartPage = newStartPage;
+            HigherAllocationOpenedWhileUnpopulated = false;
             Root.Database.Engine.OccupyTempPages(newStartPage, Root);
         }
     }
@@ -316,10 +323,19 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         return false;
     }
 
+    internal bool IsFullyPopulated()
+    {
+        RecordsetObject live = _family.Live.Count > 0 ? _family.Live[0] : this;
+        return live.Cursor is PopulationCursor pop && pop.IsFullyPopulated;
+    }
+
+    internal void MarkHigherAllocationOpenedWhileUnpopulated() =>
+        _family.HigherAllocationOpenedWhileUnpopulated = true;
+
     /// <summary>
     /// Total temp-DB pages currently occupied by this dynaset or snapshot family (2 overhead + data pages).
     /// Returns false when the family is past its first temp page in an unrecorded configuration (partially populated,
-    /// Jet 4 MDB, multi-page 0x0200-class snapshot, or LVAL/dropped-column snapshot).
+    /// Jet 4 MDB, multi-page 0x0200-class snapshot, LVAL/dropped-column snapshot, or interleaved growth).
     /// </summary>
     internal bool TryGetOccupiedTempPageCount(uint startPage, out uint pageCount)
     {
@@ -334,7 +350,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             pageCount = 3;
             return true;
         }
-        if (!Database.Profile.IsAce || !pop.IsFullyPopulated)
+        if (!Database.Profile.IsAce || !pop.IsFullyPopulated || _family.HigherAllocationOpenedWhileUnpopulated)
         {
             pageCount = 0;
             return false;
@@ -3016,6 +3032,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             if (Database.Profile.IsAce
                 && _family.BookmarkBaseRefusal is null
                 && _family.TempStartPage is uint startPage
+                && startPage == 1
+                && !_family.HigherAllocationOpenedWhileUnpopulated
                 && snapPop.BookmarkBase is uint snapBase
                 && snapPop.IsFullyPopulated
                 && snapPop.TryComputeSnapshotTempPageLayout(snapBase >> 8, out int dataPages, out RowId? tempLocator)

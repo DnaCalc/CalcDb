@@ -364,6 +364,26 @@ public sealed unsafe class DaoBookmarkTests : IDisposable
         Ok(Method(partialSnap, "Move", 500));
         AssertNotModelled(Get(partialSnap, "Bookmark"), "NotModelled.SnapshotBookmarkPastFirstPage");
         Ok(Method(partialSnap, "Close"));
+
+        // Interleaved growth (Gate 4 Finding 1): opening a higher allocation before sbig finishes populating
+        // marks interleaved growth sticky even after the neighbour closes, and non-slot-0 / partial neighbours refuse.
+        RecordsetObject sInterleaved = OpenRecordset(db, "Big", 4);
+        RecordsetObject dHigher = OpenRecordset(db, "T", 2);
+        Ok(Method(sInterleaved, "MoveLast"));
+        Ok(Method(dHigher, "Close"));
+        AssertNotModelled(Get(sInterleaved, "Bookmark"), "NotModelled.SnapshotBookmarkPastFirstPage");
+        RecordsetObject stAfterInterleaved = OpenRecordset(db, "T", 4);
+        AssertNotModelled(Get(stAfterInterleaved, "Bookmark"), "NotModelled.SnapshotBookmarkBaseWithMultiPageNeighbour");
+        Ok(Method(stAfterInterleaved, "Close"));
+        Ok(Method(sInterleaved, "Close"));
+
+        RecordsetObject dLow = OpenRecordset(db, "Big", 2);
+        RecordsetObject sHigh = OpenRecordset(db, "Big", 4);
+        Ok(Method(dLow, "Move", 500));
+        Ok(Method(sHigh, "MoveLast"));
+        AssertNotModelled(Get(sHigh, "Bookmark"), "NotModelled.SnapshotBookmarkPastFirstPage");
+        Ok(Method(sHigh, "Close"));
+        Ok(Method(dLow, "Close"));
     }
 
     [Fact]
@@ -400,6 +420,21 @@ public sealed unsafe class DaoBookmarkTests : IDisposable
         DispatchObject qsWhere = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W WHERE n = 1", 4)));
         AssertNotModelled(Get(qsWhere, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
         Ok(Method(qsWhere, "Close"));
+
+        // Gate 4 Finding 2 negative boundaries: 1-LONG narrowed projection, expression projection, and concurrent SELECT refuse.
+        DispatchObject qsLong1 = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n FROM W", 4)));
+        AssertNotModelled(Get(qsLong1, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
+        Ok(Method(qsLong1, "Close"));
+
+        DispatchObject qsExpr = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, n + 1 AS m FROM W", 4)));
+        AssertNotModelled(Get(qsExpr, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
+        Ok(Method(qsExpr, "Close"));
+
+        DispatchObject qsA = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W", 4)));
+        DispatchObject qsB = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W", 4)));
+        AssertNotModelled(Get(qsB, "Bookmark"), "NotModelled.QueryRecordsetBookmark");
+        Ok(Method(qsB, "Close"));
+        Ok(Method(qsA, "Close"));
 
         DispatchObject qs2 = Recover<DispatchObject>(Ok(Method(db, "OpenRecordset", "SELECT n, t FROM W ORDER BY n", 4)));
         Assert.Equal("01000000", Hex(BytesValue(Ok(Get(qs2, "Bookmark")))));

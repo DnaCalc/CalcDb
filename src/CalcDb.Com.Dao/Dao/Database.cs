@@ -2056,7 +2056,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// True when every column type of <paramref name="table"/> was probed in r-q6-bookmarks or r-q24-bookmarks
     /// (excludes DECIMAL / NativeTypes.Numeric, VARBINARY / non-fixed NativeTypes.Binary, and ExtendedDateTime).
     /// </summary>
-    private static bool IsRecordedSnapshotSchema(TableDefinition table) =>
+    internal static bool IsRecordedSnapshotSchema(TableDefinition table) =>
         table.Columns.Count > 0 && table.Columns.All(static c => c.TypeCode switch
         {
             NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
