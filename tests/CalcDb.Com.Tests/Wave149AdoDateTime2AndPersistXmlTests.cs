@@ -334,10 +334,19 @@ public sealed unsafe class Wave149AdoDateTime2AndPersistXmlTests : IDisposable
             }
             else
             {
-                // Field.ActualSize on a non-ASCII (or poisoned) DATETIME2 cell refuses honestly without mutating state.
-                Failure fSize = Fail(Get(fD, "ActualSize"));
-                Assert.Equal(FailureKind.NotModelled, fSize.Kind);
-                Assert.StartsWith("NotModelled.AdoCorruptDateTime2ActualSize", fSize.Description, StringComparison.Ordinal);
+                if (idx == 2)
+                {
+                    // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #103):
+                    // Forward-only Field.ActualSize on an unpoisoned non-ASCII 42-byte DATETIME2 cell returns 42.
+                    Assert.Equal(42, Int32Val(Get(fD, "ActualSize")));
+                }
+                else
+                {
+                    // Field.ActualSize on a poisoned DATETIME2 column after a prior 0x80040E39 stays refused honestly.
+                    Failure fSize = Fail(Get(fD, "ActualSize"));
+                    Assert.Equal(FailureKind.NotModelled, fSize.Kind);
+                    Assert.StartsWith("NotModelled.AdoCorruptDateTime2ActualSize", fSize.Description, StringComparison.Ordinal);
+                }
 
                 Failure f = Fail(Get(fD, "Value"));
                 Assert.Equal(unchecked((int)0x80040E39), f.Scode);

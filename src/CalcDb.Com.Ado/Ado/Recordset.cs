@@ -726,6 +726,10 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return null;
         }
 
+        if (isClientCursor && desc.AdoType == 135)
+        {
+            return ReadClientDateTime2Value(in sqlVal, out failure);
+        }
         if (TryFailServerDateTime2Read(ordinal, desc, in sqlVal, isClientCursor, out failure))
         {
             return null;
@@ -819,6 +823,11 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             failure = mapped?.ComFailure ?? unmodelled;
             return default;
         }
+        if (isClientCursor && desc.AdoType == 135)
+        {
+            OwnedVariant? clientDt2 = ReadClientDateTime2Value(in sqlVal, out failure);
+            return clientDt2 is null ? default : CallResult.Of(clientDt2);
+        }
         if (TryFailServerDateTime2Read(ordinal, desc, in sqlVal, isClientCursor, out failure))
         {
             return default;
@@ -831,6 +840,56 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             return default;
         }
         return AdoFieldValues.CallResultFromSqlVariant(sqlVal, desc, isClientCursor, out failure);
+    }
+
+    /// <summary>
+    /// Client Static (3, 3, 1) <c>DATETIME2</c> (<c>adDBTimeStamp = 135</c>) conversion matching ACE 16's
+    /// <c>ACEOLEDB.DLL</c> + Microsoft Cursor Engine (<c>evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where</c>
+    /// c92cc58be8.a1 #224-#255; <c>evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb</c>
+    /// 1f7121b281.a1 #194-#201): ACE populates <c>DBTIMESTAMP</c> with a 0-based month (<c>month - 1</c>) and places
+    /// the 7-digit 100ns fractional field directly into <c>DBTIMESTAMP.fraction</c> nanoseconds (truncating to
+    /// <c>frac7 / 1_000_000</c> ms). Valid resulting OLE dates return <c>VT_DATE</c>; invalid dates (e.g. Jan -> month 0,
+    /// Dec 31 -> Nov 31, year &lt; 100) fail Cursor Engine <c>0x80040E21</c>; raw non-ASCII 42-byte payloads fail
+    /// Cursor Engine <c>0x80004005</c> (<c>E_FAIL</c>).
+    /// </summary>
+    private static OwnedVariant? ReadClientDateTime2Value(in NativeVariant sqlVal, out Failure? failure)
+    {
+        failure = null;
+        if ((VarType)sqlVal.Vt is VarType.Null or VarType.Empty)
+        {
+            return OwnedVariant.Null();
+        }
+        if ((VarType)sqlVal.Vt == (VarType.Array | VarType.UI1) && sqlVal.Pointer != 0)
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(sqlVal.Pointer);
+            if (shape.Length == 1 && shape[0].Count == ExtendedDateTimeCodec.PayloadBytes)
+            {
+                ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
+                if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out ExtendedDateTimeValue dt2))
+                {
+                    failure = AdoSqlErrors.CursorEngineProviderEFail().ComFailure;
+                    return null;
+                }
+                dt2.ToComponents(out int year, out int month, out int day, out int hour, out int minute, out int second, out int frac7);
+                int aceMonth = month - 1;
+                if (year >= 100
+                    && year <= 9999
+                    && aceMonth >= 1
+                    && aceMonth <= 12
+                    && day >= 1
+                    && day <= DateTime.DaysInMonth(year, aceMonth)
+                    && dt2.Ticks100ns < ExtendedDateTimeValue.TicksPerDay)
+                {
+                    int ms = frac7 / 1_000_000;
+                    double oaDate = new DateTime(year, aceMonth, day, hour, minute, second, ms).ToOADate();
+                    return OwnedVariant.FromDate(oaDate);
+                }
+                failure = AdoSqlErrors.CursorEngineDateTime2ConversionFailure().ComFailure;
+                return null;
+            }
+        }
+        failure = AdoSqlErrors.CursorEngineDateTime2ConversionFailure().ComFailure;
+        return null;
     }
 
     private bool TryFailServerDateTime2Read(
@@ -850,7 +909,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         // that row and stays poisoned across subsequent rows (including NULL rows).
         if (!isClientCursor && _corruptDateTime2Columns is { } poisoned && poisoned.Contains(ordinal))
         {
-            failure = AdoSqlErrors.DateTime2CorruptReadFailure();
+            failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
             return true;
         }
         if ((VarType)sqlVal.Vt is VarType.Null or VarType.Empty)
@@ -867,15 +926,15 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
                 if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
                 {
-                    if (_context.CursorType != 0)
+                    if (!IsRecordedForwardOnlyCorruptDateTime2Context)
                     {
                         failure = Failure.NotModelled(
                             "NotModelled.AdoCorruptDateTime2Read",
-                            $"ADO server cursor (type={_context.CursorType}) read of non-ASCII DATETIME2 column '{desc.Name}' is not recorded");
+                            $"ADO server cursor (route={_context.Route}, type={_context.CursorType}, lock={_context.LockType}) read of non-ASCII DATETIME2 column '{desc.Name}' is not recorded");
                         return true;
                     }
                     (_corruptDateTime2Columns ??= []).Add(ordinal);
-                    failure = AdoSqlErrors.DateTime2CorruptReadFailure();
+                    failure = AdoSqlErrors.DateTime2CorruptReadFailure().ComFailure;
                     return true;
                 }
             }
@@ -1045,6 +1104,12 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         _plan.Dispose();
     }
 
+    private bool IsRecordedForwardOnlyCorruptDateTime2Context =>
+        !_context.IsMdb
+        && _context.CursorType == 0
+        && _context.LockType == 1
+        && _context.Route is AdoSelectRoute.ConnectionExecuteSql or AdoSelectRoute.RecordsetOpenSql;
+
     internal bool TryReadDateTime2ActualSize(int ordinal, out int actualSize, out Failure? failure)
     {
         actualSize = 0;
@@ -1074,6 +1139,13 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 ReadOnlySpan<byte> dt2Bytes = new(SafeArrays.ElementPointer(sqlVal.Pointer, shape[0].Lower), ExtendedDateTimeCodec.PayloadBytes);
                 if (!ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
                 {
+                    if (IsRecordedForwardOnlyCorruptDateTime2Context)
+                    {
+                        // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #103):
+                        // Forward-only server cursor Field.ActualSize returns 42 on an unpoisoned non-ASCII 42-byte DATETIME2 cell.
+                        actualSize = ExtendedDateTimeCodec.PayloadBytes;
+                        return true;
+                    }
                     failure = Failure.NotModelled(
                         "NotModelled.AdoCorruptDateTime2ActualSize",
                         $"Field.ActualSize on non-ASCII DATETIME2 column '{_columns[ordinal].Name}' is not recorded");
@@ -1335,6 +1407,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
     private readonly AdoFieldDescriptor[] _columns;
     private readonly List<MemoryCell[]> _rows;
     private readonly Dictionary<int, MappedProviderError>? _deferredSeekErrors;
+    private readonly MappedProviderError? _clientDeferredFetchError;
     private bool _consumedDeferredSeekError;
     private List<MemoryCell[]>? _pendingRows;
     private CancellationTokenSource? _fetchCts;
@@ -1345,6 +1418,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
     private int _current = -1;
 
     public MappedProviderError? LastSeekProviderError { get; private set; }
+
+    public MappedProviderError? ClientDeferredFetchError => _clientDeferredFetchError;
 
     public bool HasDeferredSeekErrors
     {
@@ -1364,11 +1439,13 @@ internal sealed class MemoryRowSource : IAdoRowSource
         PersistedColumn[]? persistColumns = null,
         List<MemoryCell[]>? pendingAsyncRows = null,
         Dictionary<int, MappedProviderError>? deferredSeekErrors = null,
-        bool consumedDeferredSeekError = false)
+        bool consumedDeferredSeekError = false,
+        MappedProviderError? clientDeferredFetchError = null)
     {
         _columns = columns;
         _rows = rows;
         _deferredSeekErrors = deferredSeekErrors is { Count: > 0 } ? deferredSeekErrors : null;
+        _clientDeferredFetchError = clientDeferredFetchError;
         _consumedDeferredSeekError = consumedDeferredSeekError;
         _heldTables = heldTables ?? [];
         _persistColumns = persistColumns;
@@ -1458,20 +1535,28 @@ internal sealed class MemoryRowSource : IAdoRowSource
         int cols = columns.Length;
         if (isClientCursor)
         {
-            for (int c = 0; c < cols; c++)
+            bool recordedClientDateTime2 = inner is SelectRowSource srsDt2
+                && !srsDt2.Context.IsMdb
+                && srsDt2.Context.Route == AdoSelectRoute.RecordsetOpenSql
+                && (srsDt2.Context.CursorLocation, srsDt2.Context.CursorType, srsDt2.Context.LockType) == (3, 3, 1);
+            if (!recordedClientDateTime2)
             {
-                if (columns[c].AdoType == 135)
+                for (int c = 0; c < cols; c++)
                 {
-                    failure = Failure.NotModelled(
-                        "NotModelled.AdoClientCursorDateTime2",
-                        $"Opening a client-cursor ADO Recordset over DATETIME2 column '{columns[c].Name}' has no retained ACE record");
-                    return null;
+                    if (columns[c].AdoType == 135)
+                    {
+                        failure = Failure.NotModelled(
+                            "NotModelled.AdoClientCursorDateTime2",
+                            $"Opening a client-cursor ADO Recordset over DATETIME2 column '{columns[c].Name}' is only recorded on ACCDB Client Static (3, 3, 1) Recordset.Open SQL SELECT");
+                        return null;
+                    }
                 }
             }
         }
         try
         {
             Dictionary<int, MappedProviderError>? deferredSeekErrors = null;
+            MappedProviderError? clientDeferredFetchError = null;
             for (int rowIndex = 0; ;)
             {
                 if (!inner.TrySeek(rowIndex, out failure))
@@ -1508,6 +1593,7 @@ internal sealed class MemoryRowSource : IAdoRowSource
                     break;
                 }
                 var cells = new MemoryCell[cols];
+                bool stoppedOnClientDeferredFetchError = false;
                 for (int c = 0; c < cols; c++)
                 {
                     OwnedVariant? val = inner.ReadValue(c, isClientCursor, out Failure? cellFail);
@@ -1523,6 +1609,42 @@ internal sealed class MemoryRowSource : IAdoRowSource
                             cells[c] = new MemoryCell(null, cellFail);
                             continue;
                         }
+                        if (isClientCursor
+                            && columns[c].AdoType == 135
+                            && cellFail is { Scode: AdoObject.HResultErrorsOccurred, Source: AdoObject.CursorEngineSource })
+                        {
+                            // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 #234-#240):
+                            // Open() succeeds; ActualSize is 16 and Field.Value fails Cursor Engine 0x80040E21 on invalid DBTIMESTAMP rows.
+                            cells[c] = new MemoryCell(null, cellFail);
+                            continue;
+                        }
+                        if (isClientCursor
+                            && columns[c].AdoType == 135
+                            && cellFail is { Scode: AdoObject.HResultFail, Source: AdoObject.CursorEngineSource })
+                        {
+                            for (int k = 0; k < c; k++)
+                            {
+                                cells[k].Value?.Dispose();
+                            }
+                            if (rowIndex == 0)
+                            {
+                                DisposeRows(rows);
+                                failure = Failure.NotModelled(
+                                    "NotModelled.AdoClientCursorCorruptDateTime2AtRow0",
+                                    $"Opening a client-cursor ADO Recordset whose first row has a non-ASCII DATETIME2 value in column '{columns[c].Name}' is not recorded");
+                                return null;
+                            }
+                            // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #182-#216):
+                            // Open() succeeds on Client Static (3, 3, 1); MoveNext onto the raw DBTIMESTAMP row fails
+                            // Cursor Engine 0x80004005 staying on the prior row (EOF=0), and RecordCount fails 0x80004005.
+                            MappedProviderError eFail = AdoSqlErrors.CursorEngineProviderEFail();
+                            deferredSeekErrors ??= [];
+                            deferredSeekErrors[rows.Count] = eFail;
+                            clientDeferredFetchError = eFail;
+                            rows.Add([]);
+                            stoppedOnClientDeferredFetchError = true;
+                            break;
+                        }
                         for (int k = 0; k < c; k++)
                         {
                             cells[k].Value?.Dispose();
@@ -1533,6 +1655,10 @@ internal sealed class MemoryRowSource : IAdoRowSource
                     }
                     cells[c] = new MemoryCell(val, null);
                 }
+                if (stoppedOnClientDeferredFetchError)
+                {
+                    break;
+                }
                 rows.Add(cells);
                 rowIndex++;
             }
@@ -1541,9 +1667,9 @@ internal sealed class MemoryRowSource : IAdoRowSource
                 int initialCount = Math.Min(1000, Math.Max(1, rows.Count / 4));
                 List<MemoryCell[]> initialRows = rows.GetRange(0, initialCount);
                 List<MemoryCell[]> remainingRows = rows.GetRange(initialCount, rows.Count - initialCount);
-                return new MemoryRowSource(columns, initialRows, heldTables, persistColumns, remainingRows, deferredSeekErrors);
+                return new MemoryRowSource(columns, initialRows, heldTables, persistColumns, remainingRows, deferredSeekErrors, clientDeferredFetchError: clientDeferredFetchError);
             }
-            return new MemoryRowSource(columns, rows, heldTables, persistColumns, deferredSeekErrors: deferredSeekErrors);
+            return new MemoryRowSource(columns, rows, heldTables, persistColumns, deferredSeekErrors: deferredSeekErrors, clientDeferredFetchError: clientDeferredFetchError);
         }
         catch
         {
@@ -1681,6 +1807,12 @@ internal sealed class MemoryRowSource : IAdoRowSource
             }
             if (_deferredSeekErrors is not null && _deferredSeekErrors.TryGetValue(index, out MappedProviderError seekErr))
             {
+                if (_clientDeferredFetchError is not null)
+                {
+                    LastSeekProviderError = seekErr;
+                    failure = seekErr.ComFailure;
+                    return false;
+                }
                 RemoveDeferredSeekRowLocked(index);
                 LastSeekProviderError = seekErr;
                 failure = seekErr.ComFailure;
@@ -1814,7 +1946,8 @@ internal sealed class MemoryRowSource : IAdoRowSource
                 _heldTables,
                 _persistColumns,
                 deferredSeekErrors: clonedErrors,
-                consumedDeferredSeekError: _consumedDeferredSeekError);
+                consumedDeferredSeekError: _consumedDeferredSeekError,
+                clientDeferredFetchError: _clientDeferredFetchError);
         }
     }
 
@@ -1990,9 +2123,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Put("CacheSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutCacheSize(args[0]))
         .Get("PageSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._pageSize))
         .Put("PageSize", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutPageSize(args[0]))
-        .Get("PageCount", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetPageCount())
-        .Get("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetAbsolutePage())
-        .Put("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutAbsolutePage(args[0]))
+        .Get("PageCount", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("PageCount") ?? ((RecordsetObject)self).GetPageCount())
+        .Get("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("AbsolutePage") ?? ((RecordsetObject)self).GetAbsolutePage())
+        .Put("AbsolutePage", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("AbsolutePage") ?? ((RecordsetObject)self).PutAbsolutePage(args[0]))
         .Get("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetSource())
         .Put("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSource(args[0]))
         .PutRef("Source", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSourceRef(args[0]))
@@ -2005,9 +2138,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Get("EOF", (self, args) => ((RecordsetObject)self).GetEof())
         .Get("RecordCount", (self, args) => ((RecordsetObject)self).GetRecordCount())
         .Get("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetAbsolutePosition())
-        .Put("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutAbsolutePosition(args[0]))
-        .Get("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetBookmark())
-        .Put("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutBookmark(args[0]))
+        .Put("AbsolutePosition", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("AbsolutePosition") ?? ((RecordsetObject)self).PutAbsolutePosition(args[0]))
+        .Get("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Bookmark") ?? ((RecordsetObject)self).GetBookmark())
+        .Put("Bookmark", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Bookmark") ?? ((RecordsetObject)self).PutBookmark(args[0]))
         .Method("CompareBookmarks", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).CompareBookmarks(args[0], args[1]))
         .Get("EditMode", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetEditMode())
         .Get("Status", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetStatus())
@@ -2019,11 +2152,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Method("Open", (self, args) => ((RecordsetObject)self).Open(args))
         .Method("Close", (self, args) => ((RecordsetObject)self).Close())
         .Method("Cancel", (self, args) => ((RecordsetObject)self).Cancel())
-        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveFirst())
-        .Method("MoveLast", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveLast())
+        .Method("MoveFirst", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("MoveFirst") ?? ((RecordsetObject)self).MoveFirst())
+        .Method("MoveLast", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("MoveLast") ?? ((RecordsetObject)self).MoveLast())
         .Method("MoveNext", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MoveNext())
-        .Method("MovePrevious", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).MovePrevious())
-        .Method("Move", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Move(args[0], args.Length > 1 ? args[1] : 0))
+        .Method("MovePrevious", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("MovePrevious") ?? ((RecordsetObject)self).MovePrevious())
+        .Method("Move", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Move") ?? ((RecordsetObject)self).Move(args[0], args.Length > 1 ? args[1] : 0))
         .Method("NextRecordset", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).NextRecordset())
         // Server keyset immediate editing (W-09/immediate-edit) and client batch/optimistic editing (W-09/edit-client-batch).
         .Method("AddNew", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).AddNew(args))
@@ -2038,17 +2171,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Method("Seek", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Seek(args))
         .Get("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetIndex())
         .Put("Index", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutIndex(args[0]))
-        .Method("Clone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
-        .Method("_xClone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Clone(args))
+        .Method("Clone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Clone") ?? ((RecordsetObject)self).Clone(args))
+        .Method("_xClone", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Clone") ?? ((RecordsetObject)self).Clone(args))
         .Get("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetFilter())
-        .Put("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutFilter(args[0]))
+        .Put("Filter", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Filter") ?? ((RecordsetObject)self).PutFilter(args[0]))
         .Get("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetSort())
-        .Put("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutSort(args[0]))
-        .Method("Find", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Find(args))
-        .Method("GetRows", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? AdoBulk.GetRows((RecordsetObject)self, args))
-        .Method("GetString", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? AdoBulk.GetString((RecordsetObject)self, args))
-        .Method("Save", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Save(args))
-        .Method("_xSave", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Save(args));
+        .Put("Sort", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Sort") ?? ((RecordsetObject)self).PutSort(args[0]))
+        .Method("Find", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Find") ?? ((RecordsetObject)self).Find(args))
+        .Method("GetRows", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("GetRows") ?? AdoBulk.GetRows((RecordsetObject)self, args))
+        .Method("GetString", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("GetString") ?? AdoBulk.GetString((RecordsetObject)self, args))
+        .Method("Save", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Save") ?? ((RecordsetObject)self).Save(args))
+        .Method("_xSave", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).RefuseIfClientDeferredFetchError("Save") ?? ((RecordsetObject)self).Save(args));
 
     private int _requestedCursorType;     // adOpenForwardOnly (0)
     private int _requestedLockType = 1;   // adLockReadOnly (1)
@@ -2935,6 +3068,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
         return Object(FieldsCollection);
     }
 
+    private CallResult? RefuseIfClientDeferredFetchError(string operation) =>
+        _rows is MemoryRowSource { ClientDeferredFetchError: not null }
+            ? CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoClientDeferredFetchErrorOp",
+                $"Recordset.{operation} on a client static Recordset with a deferred provider E_FAIL row is not recorded"))
+            : null;
+
     private CallResult? EnsureReadyForRead()
     {
         if (!TryPollAsyncExecute(out bool stillExecuting, out Failure? failure))
@@ -3293,7 +3433,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             else if (readFail is { Scode: HResultErrorsOccurred } && _rows.Columns[ordinal].AdoType == 135)
             {
-                providerError = AdoSqlErrors.DateTime2ReadFailure();
+                providerError = IsClientCursor && readFail.Source == CursorEngineSource
+                    ? AdoSqlErrors.CursorEngineDateTime2ConversionFailure()
+                    : AdoSqlErrors.DateTime2ReadFailure();
+            }
+            else if (readFail is { Scode: HResultCorruptDateTime2 } && _rows.Columns[ordinal].AdoType == 135)
+            {
+                providerError = AdoSqlErrors.DateTime2CorruptReadFailure();
             }
             failure = readFail;
             return default;
@@ -3333,7 +3479,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             else if (readFail is { Scode: HResultErrorsOccurred } && _rows.Columns[ordinal].AdoType == 135)
             {
-                providerError = AdoSqlErrors.DateTime2ReadFailure();
+                providerError = IsClientCursor && readFail.Source == CursorEngineSource
+                    ? AdoSqlErrors.CursorEngineDateTime2ConversionFailure()
+                    : AdoSqlErrors.DateTime2ReadFailure();
+            }
+            else if (readFail is { Scode: HResultCorruptDateTime2 } && _rows.Columns[ordinal].AdoType == 135)
+            {
+                providerError = AdoSqlErrors.DateTime2CorruptReadFailure();
             }
             failure = readFail;
             return null;
@@ -6630,6 +6782,11 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (_recordCountRefusal is { } refusal)
         {
             return CallResult.Fail(refusal);
+        }
+        if (_rows is MemoryRowSource { ClientDeferredFetchError: { } clientFetchErr })
+        {
+            ReportProviderError(clientFetchErr);
+            return CallResult.Fail(clientFetchErr.ComFailure);
         }
         if (_rows is MemoryRowSource { HasDeferredSeekErrors: true })
         {
@@ -10127,6 +10284,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     return CallResult.Fail(dt2SizeFail);
                 }
             }
+            if (!IsClientCursor && desc.AdoType == 135 && _rows is KeysetRowSource ksActual)
+            {
+                if (ksActual.TryReadDateTime2ActualSize(ordinal, out int ksDt2ActualSize, out Failure? ksDt2SizeFail))
+                {
+                    return Int32(ksDt2ActualSize);
+                }
+                if (ksDt2SizeFail is not null)
+                {
+                    return CallResult.Fail(ksDt2SizeFail);
+                }
+            }
             val = _rows.ReadValue(ordinal, IsClientCursor, out readFail);
             if (val is null)
             {
@@ -10136,6 +10304,14 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 {
                     // ACE returns ActualSize = 42 on non-Null server-cursor DATETIME2 even though Field.Value fails 0x80040E21.
                     return Int32(42);
+                }
+                if (IsClientCursor
+                    && desc.AdoType == 135
+                    && readFail is { Kind: FailureKind.Ado, Scode: HResultErrorsOccurred, Source: CursorEngineSource })
+                {
+                    // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 #234, #239):
+                    // Client Static (3, 3, 1) ActualSize returns 16 on non-Null DATETIME2 even when Field.Value fails 0x80040E21.
+                    return Int32(16);
                 }
                 if (readFail is { Scode: HResultDeletedRecord })
                 {

@@ -28,23 +28,23 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("Type", (self, args) => Live(self, r => Int16(r.RecordsetType)))
         // r-cursor-1/pos-empty-singleton (#295 empty -> 0, #587 1-row forward-only at EOF -> -1).
         .Get("RecordCount", (self, args) => Read(self, "RecordCount", r => Int32(r.RecordsetType == 8 && r.Cursor.Eof && r.Cursor.RecordCount > 0 ? -1 : (int)r.Cursor.RecordCount)))
-        .Get("EOF", (self, args) => Read(self, "EOF", r => Bool(!r._noCurrentAfterDeletedBookmark && r.Cursor.Eof)))
-        .Get("BOF", (self, args) => Read(self, "BOF", r => Bool(!r._noCurrentAfterDeletedBookmark && r.Cursor.Bof)))
-        .Get("NoMatch", (self, args) => Read(self, "NoMatch", r => Bool(r.Cursor.NoMatch)))
+        .Get("EOF", (self, args) => Read(self, "EOF", r => Bool(r.EffectiveEof)))
+        .Get("BOF", (self, args) => Read(self, "BOF", r => Bool(r.EffectiveBof)))
+        .Get("NoMatch", (self, args) => Read(self, "NoMatch", r => Bool(r.EffectiveNoMatch)))
         .Get("Name", (self, args) => Live(self, r => Text(r.TableName)))
         // r-def-cursor-dao/recordset-closed-member-inventory (call 28): Recordset.Fields still returns its Fields
         // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
         .Get("Fields", (self, args) => Object(((RecordsetObject)self).FieldsCollection))
         .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.MoveTableBoundary(first: true)))
         .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
-        .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r._noCurrentAfterDeletedBookmark ? CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "MoveNext after Bookmark put failed with 3167 (not recorded)")) : r.Moved(r.Cursor.MoveNext())))
-        .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r._noCurrentAfterDeletedBookmark ? CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", "MovePrevious after Bookmark put failed with 3167 (not recorded)")) : r.Moved(r.Cursor.MovePrevious())))
-        .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.Move(rows, start, wasAddNew)); })
-        .Get("AbsolutePosition", (self, args) => Read(self, "AbsolutePosition", r => r.AbsolutePosition()))
-        .Put("AbsolutePosition", (self, args) => { nint value = args[^1]; return Read(self, "AbsolutePosition", r => r.SetAbsolutePosition(value)); })
-        .Get("PercentPosition", (self, args) => Read(self, "PercentPosition", r => r.PercentPosition()))
-        .Put("PercentPosition", (self, args) => { nint value = args[^1]; return Moving(self, "PercentPosition", r => r.SetPercentPosition(value)); })
-        .Get("Bookmark", (self, args) => Read(self, "Bookmark", r => r.GetBookmark()))
+        .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r.MoveStep(forward: true)))
+        .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r.MoveStep(forward: false)))
+        .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.RefuseIfStaleSetIndexFlags("Move") ?? r.Move(rows, start, wasAddNew)); })
+        .Get("AbsolutePosition", (self, args) => Read(self, "AbsolutePosition", r => r.RefuseIfStaleSetIndexFlags("AbsolutePosition") ?? r.AbsolutePosition()))
+        .Put("AbsolutePosition", (self, args) => { nint value = args[^1]; return Read(self, "AbsolutePosition", r => r.RefuseIfStaleSetIndexFlags("AbsolutePosition") ?? r.SetAbsolutePosition(value)); })
+        .Get("PercentPosition", (self, args) => Read(self, "PercentPosition", r => r.RefuseIfStaleSetIndexFlags("PercentPosition") ?? r.PercentPosition()))
+        .Put("PercentPosition", (self, args) => { nint value = args[^1]; return Moving(self, "PercentPosition", r => r.RefuseIfStaleSetIndexFlags("PercentPosition") ?? r.SetPercentPosition(value)); })
+        .Get("Bookmark", (self, args) => Read(self, "Bookmark", r => r.RefuseIfStaleSetIndexFlags("Bookmark") ?? r.GetBookmark()))
         .Put("Bookmark", (self, args) => { nint value = args[^1]; return Moving(self, "Bookmark", r => r.SetBookmark(value)); })
         // Index of a dynaset, snapshot or forward-only recordset is 3251 without an IErrorInfo (r-dao-1b/recordset-members-dynaset, -snapshot, -forward-only, -at-eof; r-cursor-1b/index-property-forms).
         .Get("Index", (self, args) => Live(self, r => r.Cursor is TableCursor ? Text(r._indexName) : r.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -53,15 +53,15 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Method("Clone", (self, args) => Live(self, r => r.Clone()))
         .Method("OpenRecordset", (self, args) => { nint type = args.Length > 0 ? args[0] : 0, options = args.Length > 1 ? args[1] : 0; return Live(self, r => r.OpenDerivedRecordset(type, options)); })
         .Method("Seek", static (self, args) => (RecordsetObject)self is { Closed: true } closed ? closed.Fail(3420, DaoErrors.ObjectInvalid) : ((RecordsetObject)self).GuardedSeek(args))
-        .Method("Edit", (self, args) => Live(self, r => r.Edit()))
-        .Method("AddNew", (self, args) => Live(self, r => r.AddNew()))
+        .Method("Edit", (self, args) => Live(self, r => r.RefuseIfStaleSetIndexFlags("Edit") ?? r.Edit()))
+        .Method("AddNew", (self, args) => Live(self, r => r.RefuseIfStaleSetIndexFlags("AddNew") ?? r.AddNew()))
         .Method("Update", (self, args) => { nint type = args.Length > 0 ? args[0] : 0, force = args.Length > 1 ? args[1] : 0; return Live(self, r => r.Update(type, force)); })
         .Method("CancelUpdate", (self, args) => { nint type = args.Length > 0 ? args[0] : 0; return Live(self, r => r.CancelUpdate(type)); })
-        .Method("Delete", (self, args) => Live(self, r => r.Delete()))
-        .Method("FindFirst", static (self, args) => ((RecordsetObject)self).FindRow(FindDirection.First, args[0]))
-        .Method("FindLast", static (self, args) => ((RecordsetObject)self).FindRow(FindDirection.Last, args[0]))
-        .Method("FindNext", static (self, args) => ((RecordsetObject)self).FindRow(FindDirection.Next, args[0]))
-        .Method("FindPrevious", static (self, args) => ((RecordsetObject)self).FindRow(FindDirection.Previous, args[0]))
+        .Method("Delete", (self, args) => Live(self, r => r.RefuseIfStaleSetIndexFlags("Delete") ?? r.Delete()))
+        .Method("FindFirst", static (self, args) => ((RecordsetObject)self).RefuseIfStaleSetIndexFlags("FindFirst") ?? ((RecordsetObject)self).FindRow(FindDirection.First, args[0]))
+        .Method("FindLast", static (self, args) => ((RecordsetObject)self).RefuseIfStaleSetIndexFlags("FindLast") ?? ((RecordsetObject)self).FindRow(FindDirection.Last, args[0]))
+        .Method("FindNext", static (self, args) => ((RecordsetObject)self).RefuseIfStaleSetIndexFlags("FindNext") ?? ((RecordsetObject)self).FindRow(FindDirection.Next, args[0]))
+        .Method("FindPrevious", static (self, args) => ((RecordsetObject)self).RefuseIfStaleSetIndexFlags("FindPrevious") ?? ((RecordsetObject)self).FindRow(FindDirection.Previous, args[0]))
         .Method("Close", (self, args) => Live(self, r => r.Close()))
         .Get("Updatable", (self, args) => Live(self, r => r.Database.InheritedWritable ? DatabaseObject.InheritedWriteRefusal("Recordset.Updatable") : Bool(r.Updatable)))
         .Get("Bookmarkable", (self, args) => Live(self, r => Bool(r.Bookmarkable)))
@@ -82,7 +82,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("hStmt", (self, args) => Live(self, r => r.Fail(3251, DaoErrors.NotSupportedForType)))
         .Put("CacheStart", (self, args) => { nint value = args[^1]; return Live(self, r => r.SetCacheStart(value)); })
         .Method("FillCache", (self, args) => { nint rows = args.Length > 0 ? args[0] : 0, start = args.Length > 1 ? args[1] : 0; return Live(self, r => r.FillCache(rows, start)); })
-        .Method("GetRows", (self, args) => { nint count = args.Length > 0 ? args[0] : 0; return Live(self, r => r.GetRows(count)); })
+        .Method("GetRows", (self, args) => { nint count = args.Length > 0 ? args[0] : 0; return Live(self, r => r.RefuseIfStaleSetIndexFlags("GetRows") ?? r.GetRows(count)); })
         .Get("Collect", (self, args) => { nint item = args[0]; return Live(self, r => r.Collect(item)); })
         .Put("Collect", (self, args) => Live(self, r => SetCollect()))
         .Get("DateCreated", (self, args) => Live(self, r => r.RecordsetType == 1 ? CatalogDates.Date(r._entry.DateCreateBits) : r.Fail(3251, DaoErrors.NotSupportedForType)))
@@ -221,6 +221,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private HashSet<int>? _chunkAppendOrdinals;
     private bool _staleEditModeAfterCloneCloseAbort;
     private bool _readsNullAfterAddNewMoveZero;
+    private bool _staleBofAfterSetIndex;
+    private bool _staleEofAfterSetIndex;
+    private bool _staleNoMatchAfterSetIndex;
     private RecordsetAfterRollback _afterRollback;
     private bool _fieldsTakenAfterMoveFirst;
     private uint _afterMoveFirstEpoch;
@@ -654,10 +657,66 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     private FieldsObject FieldsCollection => _fields ??= new FieldsObject(this);
 
+    private bool EffectiveBof => !_noCurrentAfterDeletedBookmark && (Cursor.Bof || _staleBofAfterSetIndex);
+
+    private bool EffectiveEof => !_noCurrentAfterDeletedBookmark && (Cursor.Eof || _staleEofAfterSetIndex);
+
+    private bool EffectiveNoMatch => Cursor.NoMatch || _staleNoMatchAfterSetIndex;
+
+    private bool HasStaleSetIndexFlags => _staleBofAfterSetIndex || _staleEofAfterSetIndex || _staleNoMatchAfterSetIndex;
+
+    private CallResult? RefuseIfStaleSetIndexFlags(string member) =>
+        HasStaleSetIndexFlags
+            ? CallResult.Fail(Failure.NotModelled(
+                "NotModelled.SetIndexStaleBoundaryOp",
+                $"Recordset.{member} while DAO cached BOF={_staleBofAfterSetIndex}/EOF={_staleEofAfterSetIndex}/NoMatch={_staleNoMatchAfterSetIndex} is stale after put_Index is not recorded"))
+            : null;
+
+    private CallResult MoveStep(bool forward)
+    {
+        string member = forward ? "MoveNext" : "MovePrevious";
+        if (_noCurrentAfterDeletedBookmark)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.MoveAfterDeletedBookmark", $"{member} after Bookmark put failed with 3167 (not recorded)"));
+        }
+        if (HasStaleSetIndexFlags)
+        {
+            // evidence/r-q87-ready-gate/dao-setindex-from-bof-eof-accdb (23c58fba3d.a1 #88-#91, #114-#117):
+            // only MovePrevious from stale-EOF (to BOF=-1, EOF=-1) and MoveNext from stale-BOF onto a row (clearing BOF)
+            // are recorded; other step transitions while stale flags are active stay refused by name.
+            bool recordedDirection = forward
+                ? _staleBofAfterSetIndex && !_staleEofAfterSetIndex && !_staleNoMatchAfterSetIndex
+                : _staleEofAfterSetIndex && !_staleBofAfterSetIndex && !_staleNoMatchAfterSetIndex;
+            if (!recordedDirection)
+            {
+                return RefuseIfStaleSetIndexFlags(member)!.Value;
+            }
+            MoveOutcome stepOutcome = forward ? Cursor.MoveNext() : Cursor.MovePrevious();
+            if (forward && stepOutcome == MoveOutcome.ReachedBoundary)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.SetIndexStaleBoundaryOp",
+                    "Recordset.MoveNext reaching EOF on a 1-row table while BOF is stale after put_Index is not recorded"));
+            }
+            return Moved(stepOutcome);
+        }
+        return Moved(forward ? Cursor.MoveNext() : Cursor.MovePrevious());
+    }
+
+    private void ClearStaleSetIndexFlags()
+    {
+        _staleBofAfterSetIndex = false;
+        _staleEofAfterSetIndex = false;
+        _staleNoMatchAfterSetIndex = false;
+    }
+
     /// <summary>
     /// Index put on a table-type recordset: the first row of the new order becomes current; trailing ASCII spaces are
     /// ignored when matching the index name while the assigned text is echoed verbatim by Index get; an unknown name is
     /// 3800 (r-cursor-1/id-index-switch, r-cursor-1b/index-property-forms). Non-table-type recordsets fail 3251 without IErrorInfo.
+    /// On ACCDB non-empty tables, put_Index repositions the underlying ISAM cursor to row 0 without resetting DAO's cached
+    /// BOF/EOF/NoMatch flags (evidence/r-q87-ready-gate/dao-setindex-from-bof-eof-accdb 23c58fba3d.a1,
+    /// evidence/r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb d751b74600.a2).
     /// </summary>
     private CallResult SetIndex(nint value)
     {
@@ -671,11 +730,33 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.IndexWhitespaceOnly", "Index put of a whitespace-only string (not recorded)"));
         }
+        bool wasBof = EffectiveBof;
+        bool wasEof = EffectiveEof;
+        bool wasNoMatch = EffectiveNoMatch;
+        if ((wasBof || wasEof || wasNoMatch)
+            && table.PositionTag != PositionTag.Empty
+            && (IsMdb || lookup.Length == 0)
+            && (lookup.Length == 0 || table.Table.FindIndex(lookup) is not null))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.SetIndexFromBoundary",
+                $"Index put '{raw}' from BOF={wasBof}/EOF={wasEof}/NoMatch={wasNoMatch} on {(IsMdb ? "MDB" : "ACCDB primary storage order")} is not recorded"));
+        }
         IndexRefusal refusal = table.SetIndex(lookup);
         if (refusal == IndexRefusal.None)
         {
             _readsNullAfterAddNewMoveZero = false;
             _indexName = raw;
+            if (!IsMdb && lookup.Length > 0 && !table.Bof && !table.Eof)
+            {
+                _staleBofAfterSetIndex = wasBof;
+                _staleEofAfterSetIndex = wasEof;
+                _staleNoMatchAfterSetIndex = wasNoMatch;
+            }
+            else
+            {
+                ClearStaleSetIndexFlags();
+            }
             CaptureSeeChangesRow();
             return CallResult.Nothing;
         }
@@ -760,6 +841,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 if (missRefusal == IndexRefusal.None)
                 {
                     _readsNullAfterAddNewMoveZero = false;
+                    ClearStaleSetIndexFlags();
                     CaptureSeeChangesRow();
                 }
                 return missRefusal switch
@@ -813,6 +895,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (refusal == IndexRefusal.None)
         {
             _readsNullAfterAddNewMoveZero = false;
+            ClearStaleSetIndexFlags();
             CaptureSeeChangesRow();
         }
         return refusal switch
@@ -1527,7 +1610,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                 {
                     // With an edit pending the first row is its buffer (getrows-edit-buffer: an Edit's assigned 99.5 and
                     // "edited memo"; an AddNew's 7, False, 7.5, "added" and Nulls in place of the current row 1, then rows 2 and 3).
-                    CallResult cell = rows == 0 && _frame is { Mode: not EditMode.None } ? FieldObject.ReadValue(this, column) : FieldObject.StoredValue(this, column);
+                    CallResult cell = rows == 0 && _frame is { Mode: not EditMode.None }
+                        ? FieldObject.ReadValue(this, column, fromGetRows: true)
+                        : FieldObject.StoredValue(this, column, fromGetRows: true);
                     if (cell.Failure is { } failure)
                     {
                         if (failure.Kind == FailureKind.NotModelled)
@@ -1657,7 +1742,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// naming no field (3, -1, "T.N", Null, Empty) is 3265 from DAO.Fields without an IErrorInfo; names compare
     /// case-insensitively (r-def-cursor-dao/recordset-collect-member).
     /// </summary>
-    private CallResult Collect(nint item) => CollectColumn(item, out CallResult refused) is { } column ? FieldObject.ReadValue(this, column) : refused;
+    private CallResult Collect(nint item) => CollectColumn(item, out CallResult refused) is { } column ? FieldObject.ReadValue(this, column, fromCollect: true) : refused;
 
     /// <summary>
     /// Collect(Item) = value on a table-type, dynaset, snapshot or forward-only recordset of a table: not recorded (the
@@ -2383,6 +2468,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (outcome is MoveOutcome.Moved or MoveOutcome.ReachedBoundary)
         {
             _noCurrentAfterDeletedBookmark = false;
+            if (outcome == MoveOutcome.Moved)
+            {
+                ClearStaleSetIndexFlags();
+            }
             CaptureSeeChangesRow();
         }
         return outcome switch
@@ -2564,6 +2653,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
             _noCurrentAfterDeletedBookmark = false;
+            ClearStaleSetIndexFlags();
             RecordMoveAfterEdit("PercentPosition");
             CaptureSeeChangesRow();
             return CallResult.Nothing;
@@ -2721,6 +2811,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         DiscardComplexChildStage();
         _readsNullAfterAddNewMoveZero = false;
         _noCurrentAfterDeletedBookmark = false;
+        ClearStaleSetIndexFlags();
         foreach (RecordsetObject member in _family.Live)
         {
             member._staleEditModeAfterCloneCloseAbort = false;
@@ -2960,6 +3051,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (failure is null)
         {
             _noCurrentAfterDeletedBookmark = false;
+            ClearStaleSetIndexFlags();
             CaptureSeeChangesRow();
         }
         return failure switch
@@ -3026,6 +3118,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             DiscardComplexChildStage();
             _staleEditModeAfterCloneCloseAbort = false;
             _readsNullAfterAddNewMoveZero = false;
+            ClearStaleSetIndexFlags();
             _frame?.Dispose();
             _frame = null;
             _seeChangesReader?.Dispose();
@@ -3492,7 +3585,7 @@ internal sealed unsafe class FieldObject : DaoObject
     /// The Value get of <paramref name="column"/> of an open recordset (Field.Value, Recordset.Collect): after a Rollback
     /// as TXN-CLOSE shows it, during an edit the buffer cell, otherwise the current row's stored value.
     /// </summary>
-    public static CallResult ReadValue(RecordsetObject recordset, ColumnDescriptor column)
+    public static CallResult ReadValue(RecordsetObject recordset, ColumnDescriptor column, bool fromCollect = false, bool fromGetRows = false)
     {
         switch (recordset.AfterRollback)
         {
@@ -3576,7 +3669,9 @@ internal sealed unsafe class FieldObject : DaoObject
             {
                 return CallResult.OfScalar(VarType.Bool, 0);
             }
-            return Published(buffered, column);
+            // During an edit, pass recordset: null so non-ASCII DATETIME2 readback from an edit buffer stays refused by name
+            // (matching SelectRecordset.cs; only stored Table/Dynaset/Snapshot readback is recorded in 1f7121b281.a1).
+            return Published(buffered, column, recordset: null, fromCollect, fromGetRows);
         }
         if (recordset.UnpublishedRead("Field.Value") is { } unpublished)
         {
@@ -3590,11 +3685,11 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return CallResult.Of(OwnedVariant.Null());
         }
-        return StoredValue(recordset, column);
+        return StoredValue(recordset, column, fromCollect, fromGetRows);
     }
 
     /// <summary>The current row's stored value of <paramref name="column"/>, with Field.Value's failures (no edit pending, the read admitted).</summary>
-    public static CallResult StoredValue(RecordsetObject recordset, ColumnDescriptor column)
+    public static CallResult StoredValue(RecordsetObject recordset, ColumnDescriptor column, bool fromCollect = false, bool fromGetRows = false)
     {
         if (column.TypeCode is NativeTypes.Text or NativeTypes.Memo)
         {
@@ -3604,9 +3699,9 @@ internal sealed unsafe class FieldObject : DaoObject
             {
                 return CallResult.OfOwnedBstr(Bstrs.FromUnits(text.Shape.Units, text, static (dest, t) => t.DecodeInto(dest)));
             }
-            return Published(text.Result, column);
+            return Published(text.Result, column, recordset, fromCollect, fromGetRows);
         }
-        return Published(recordset.Cursor.Read(column), column);
+        return Published(recordset.Cursor.Read(column), column, recordset, fromCollect, fromGetRows);
     }
 
     /// <summary>A failure from DAO.Field with an IErrorInfo, as Value failures are published (R-ERR-1 ERR-EXCEP).</summary>
@@ -3912,7 +4007,7 @@ internal sealed unsafe class FieldObject : DaoObject
     }
 
     /// <summary>The published result of a field read that is not borrowed text.</summary>
-    internal static CallResult Published(FieldResult read, ColumnDescriptor column)
+    internal static CallResult Published(FieldResult read, ColumnDescriptor column, RecordsetObject? recordset = null, bool fromCollect = false, bool fromGetRows = false)
     {
         if (read.Failure == CursorFailure.NoCurrentRecord)
         {
@@ -3948,6 +4043,13 @@ internal sealed unsafe class FieldObject : DaoObject
             && read.Value.Bytes is { Length: ExtendedDateTimeCodec.PayloadBytes } dt2Bytes
             && !ExtendedDateTimeCodec.TryDecode(dt2Bytes, out _))
         {
+            // evidence/r-q87-ready-gate/dao-readback-corrupt-dt2-and-indexed-ado-dt2-accdb (1f7121b281.a1 #251, #340, #355):
+            // reading a non-ASCII 42-byte raw DBTIMESTAMP payload via DAO Table-type (type 1) Field.Value on ACCDB
+            // returns a null-pointer VT_BSTR (display "null BSTR pointer") with zero DBEngine.Errors.
+            if (!fromCollect && !fromGetRows && recordset is { RecordsetType: 1, Database.Profile.IsAce: true })
+            {
+                return CallResult.Of(OwnedVariant.NullBstr());
+            }
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.DaoNonAsciiDateTime2Read",
                 "Reading a non-ASCII 42-byte ExtendedDateTime payload via this DAO Recordset path is not recorded"));

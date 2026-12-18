@@ -1171,6 +1171,13 @@ internal sealed unsafe class AdoSortSpec
         foreach (int rowIdx in indices)
         {
             MemoryCell[] row = rows[rowIdx];
+            if (row.Length == 0)
+            {
+                failure = Failure.NotModelled(
+                    "NotModelled.AdoClientDeferredFetchErrorOp",
+                    "Sort on a Recordset with a deferred provider fetch error row is not recorded");
+                return false;
+            }
             for (int k = 0; k < Keys.Length; k++)
             {
                 MemoryCell cell = row[Keys[k].ColumnOrdinal];
