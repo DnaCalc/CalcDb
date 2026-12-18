@@ -501,46 +501,12 @@ internal sealed class RowBinding : IDisposable
                     tempBodyLength = 0;
                     return false;
                 }
-                int encodedLen = MeasureCompressedTextLength(utf16);
+                int encodedLen = TextCodec.MeasureEncodedLengthUtf16Le(utf16, TextCompressionPolicy.CompressIfNotLonger);
                 length -= utf16.Length - encodedLen;
             }
         }
         tempBodyLength = length;
         return length > 0;
-    }
-
-    private static int MeasureCompressedTextLength(ReadOnlySpan<byte> utf16Le)
-    {
-        int len = 2; // leading FF FE marker, starts in 1-byte (compressed) mode
-        bool compressed = true;
-        for (int i = 0; i < utf16Le.Length; i += 2)
-        {
-            byte lo = utf16Le[i];
-            byte hi = utf16Le[i + 1];
-            if (lo == 0)
-            {
-                return utf16Le.Length;
-            }
-            if (hi == 0)
-            {
-                if (!compressed)
-                {
-                    len++;
-                    compressed = true;
-                }
-                len++;
-            }
-            else
-            {
-                if (compressed)
-                {
-                    len++;
-                    compressed = false;
-                }
-                len += 2;
-            }
-        }
-        return len <= utf16Le.Length ? len : utf16Le.Length;
     }
 
     /// <summary>Unbind and release the held page (cursor Close).</summary>

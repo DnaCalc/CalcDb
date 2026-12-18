@@ -483,11 +483,27 @@ public sealed unsafe class Wave69EngineTests
         Assert.False(updDerivedTargetUnknown.Succeeded);
         Assert.Equal("NotModelled.JoinedAction", updDerivedTargetUnknown.Failure?.NotModelled);
 
+        // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 184):
+        // INNER JOIN UPDATE with a grouped derived subquery fails DAO 3073 ("Operation must use an updateable query.").
         ActionOutcome updJoinedAgg = ActionExecutor.Execute(
             "UPDATE T INNER JOIN (SELECT ID, SUM(W) AS SW FROM U GROUP BY ID) AS S ON T.ID = S.ID SET T.V = S.SW",
             db, options: 128);
         Assert.False(updJoinedAgg.Succeeded);
-        Assert.Equal("NotModelled.JoinedAction", updJoinedAgg.Failure?.NotModelled);
+        Assert.Equal(3073, updJoinedAgg.Failure?.Number);
+        Assert.Equal(SqlMessages.NotUpdateable, updJoinedAgg.Failure?.Message);
+
+        // Unrecorded non-grouped derived subquery in joined UPDATE and LEFT JOIN with grouped derived subquery stay refused.
+        ActionOutcome updJoinedPlainDerived = ActionExecutor.Execute(
+            "UPDATE T INNER JOIN (SELECT ID, W FROM U) AS S ON T.ID = S.ID SET T.V = S.W",
+            db, options: 128);
+        Assert.False(updJoinedPlainDerived.Succeeded);
+        Assert.Equal("NotModelled.JoinedAction", updJoinedPlainDerived.Failure?.NotModelled);
+
+        ActionOutcome updLeftJoinAgg = ActionExecutor.Execute(
+            "UPDATE T LEFT JOIN (SELECT ID, SUM(W) AS SW FROM U GROUP BY ID) AS S ON T.ID = S.ID SET T.V = S.SW",
+            db, options: 128);
+        Assert.False(updLeftJoinAgg.Succeeded);
+        Assert.Equal("NotModelled.JoinedAction", updLeftJoinAgg.Failure?.NotModelled);
 
         // 4. Unqualified SET target matching both base table and derived subquery -> 3079.
         ActionOutcome updUnqualAmb = ActionExecutor.Execute(

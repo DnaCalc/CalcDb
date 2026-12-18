@@ -140,8 +140,11 @@ public sealed class SourceSlot
 
     public ColumnDescriptor? Column(string name) => _columns.GetValueOrDefault(name);
 
-    internal int SubqueryColumn(string name)
+    internal int SubqueryColumn(string name) => SubqueryColumn(name, out _);
+
+    internal int SubqueryColumn(string name, out bool ambiguous)
     {
+        ambiguous = false;
         if (Subquery is null)
         {
             return -1;
@@ -151,6 +154,30 @@ public sealed class SourceSlot
             if (string.Equals(Subquery.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase))
             {
                 return i;
+            }
+        }
+        // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 calls 181, 182):
+        // When a derived table selects duplicate-named base columns from distinct tables (e.g. SELECT T1.Id, T2.Id ...),
+        // Collisions() disambiguates their output names to "T1.Id" and "T2.Id". Referencing the shared leaf name ("Id"
+        // or "sub.Id") from the outer query fails 3079 (ambiguous field reference), not 3061 (unbound parameter).
+        if (!name.Contains('.'))
+        {
+            int suffixMatches = 0;
+            for (int i = 0; i < Subquery.Columns.Count; i++)
+            {
+                ResultColumn c = Subquery.Columns[i];
+                if (!c.IsCollisionDisambiguated)
+                {
+                    continue;
+                }
+                int dot = c.Name.LastIndexOf('.');
+                if (dot > 0
+                    && string.Equals(c.Name[(dot + 1)..], name, StringComparison.OrdinalIgnoreCase)
+                    && ++suffixMatches >= 2)
+                {
+                    ambiguous = true;
+                    return -1;
+                }
             }
         }
         return -1;
@@ -475,6 +502,13 @@ public sealed class ResultColumn
 
     /// <summary>True when this column is a dynamic or fixed pivot value column of a <c>TRANSFORM</c> crosstab.</summary>
     public bool IsCrosstabPivot { get; internal set; }
+
+    /// <summary>
+    /// True when <c>Collisions()</c> renamed this unaliased base column to a table-qualified name (<c>T1.Id</c>, <c>T2.Id</c>)
+    /// because multiple FROM sources projected the same column leaf name
+    /// (<c>evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where</c> <c>c92cc58be8.a1</c> calls 181-182).
+    /// </summary>
+    internal bool IsCollisionDisambiguated { get; set; }
 
     /// <summary>
     /// The resolved base-table column when <see cref="Origin"/> is <see cref="ColumnOrigin.BaseColumn"/> or
@@ -2346,12 +2380,13 @@ public sealed class BoundSelect : IDisposable
             {
                 return null;
             }
-            if (TryDerivedColumn(name, out int sourceIndex, out int colIndex, out ResultColumn? col, out bool derivedAmbiguous))
+            bool hasDerived = TryDerivedColumn(name, out int sourceIndex, out int colIndex, out ResultColumn? col, out bool derivedAmbiguous);
+            if (derivedAmbiguous)
             {
-                if (derivedAmbiguous)
-                {
-                    return null;
-                }
+                return null;
+            }
+            if (hasDerived)
+            {
                 sources[sourceIndex].ReferencedColumns![colIndex] = true;
                 bool isBool = col!.FieldType == 1 || col.Program.Type == StaticType.Boolean;
                 return new SlotBinding(EncodeDerivedSlot(sourceIndex, colIndex), isBool ? VarType.Bool : DeclaredVarTypeOfFieldType(col.FieldType), isBool ? StaticType.Boolean : StaticType.Value, OperandOrigin.Derived, col.FieldType == 26, IsGuid: col.FieldType == 15);
@@ -2435,7 +2470,12 @@ public sealed class BoundSelect : IDisposable
                     {
                         continue;
                     }
-                    int idx = s.SubqueryColumn(field);
+                    int idx = s.SubqueryColumn(field, out bool slotAmbiguous);
+                    if (slotAmbiguous)
+                    {
+                        ambiguous = true;
+                        return false;
+                    }
                     if (idx >= 0)
                     {
                         sourceIndex = s.Index;
@@ -2453,7 +2493,12 @@ public sealed class BoundSelect : IDisposable
                 {
                     continue;
                 }
-                int idx = s.SubqueryColumn(name);
+                int idx = s.SubqueryColumn(name, out bool slotAmbiguous);
+                if (slotAmbiguous)
+                {
+                    ambiguous = true;
+                    continue;
+                }
                 if (idx >= 0)
                 {
                     if (found)
@@ -2546,6 +2591,14 @@ public sealed class BoundSelect : IDisposable
                     {
                         return new ColumnBinding(s.Index, column);
                     }
+                }
+                TryDerivedColumn(name, out _, out _, out _, out bool qualifiedDerivedAmbiguous);
+                if (qualifiedDerivedAmbiguous)
+                {
+                    // evidence/r-q77-lab-ready-gate/sql-replace-default-dt2-forms-and-guid-where (c92cc58be8.a1 call 182):
+                    // qualified reference to an ambiguous column of a derived table (SELECT sub.Id FROM (SELECT T1.Id, T2.Id ...) AS sub) fails 3079.
+                    failure = ExpressionFailure.Ace(ExpressionPhase.Bind, 3079, $"The specified field '{name}' could refer to more than one table listed in the FROM clause of your SQL statement.") with { Subject = name };
+                    return null;
                 }
             }
             else
@@ -3256,7 +3309,9 @@ public sealed class BoundSelect : IDisposable
                         string qualifiedName = c.Root is null
                             ? $"{bound.SourceList[BareSourceOf(c)!.Value].ScopeName}.{c.Name}"
                             : c.Root.Text!;
-                        bound.ColumnList[at] = Renamed(c, qualifiedName);
+                        ResultColumn qualified = Renamed(c, qualifiedName);
+                        qualified.IsCollisionDisambiguated = true;
+                        bound.ColumnList[at] = qualified;
                     }
                     continue;
                 }
@@ -7530,6 +7585,7 @@ public sealed class BoundSelect : IDisposable
             IsGroupExpressionKey = c.IsGroupExpressionKey,
             IsScalarSubquery = c.IsScalarSubquery,
             IsCrosstabPivot = c.IsCrosstabPivot,
+            IsCollisionDisambiguated = c.IsCollisionDisambiguated,
             SourceColumn = c.SourceColumn,
             TypeRule = c.TypeRule,
             FieldType = c.FieldType,

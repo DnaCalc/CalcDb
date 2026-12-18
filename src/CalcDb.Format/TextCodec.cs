@@ -111,8 +111,24 @@ public static class TextCodec
     /// allocating when ACE's SQL query engine round-trips an uncompressed Text field whose stored UTF-16LE bytes start
     /// with <c>FF FE</c> through a compressed-Text buffer.
     /// </summary>
-    public static bool WillCompressUtf16Le(ReadOnlySpan<byte> utf16Le, TextCompressionPolicy policy)
+    public static bool WillCompressUtf16Le(ReadOnlySpan<byte> utf16Le, TextCompressionPolicy policy) =>
+        TryMeasureAcceptedCompressedUtf16Le(utf16Le, policy, out _);
+
+    /// <summary>
+    /// Byte length that <see cref="TryEncode(ReadOnlySpan{char}, TextCompressionPolicy, out byte[]?, out string?)"/>
+    /// produces for raw UTF-16LE bytes <paramref name="utf16Le"/> under <paramref name="policy"/>, without allocating
+    /// (II-04 §6; R-FMT-2 r-q36, <c>evidence/r-q36-publication-bytes/feff-ascii-*</c>, <c>feff-content-*</c>).
+    /// Returns <paramref name="utf16Le"/>'s length when uncompressed (empty/odd spans, any low byte <c>0x00</c>,
+    /// <see cref="TextCompressionPolicy.Uncompressed"/>, or when compressed length does not satisfy <paramref name="policy"/>).
+    /// </summary>
+    public static int MeasureEncodedLengthUtf16Le(ReadOnlySpan<byte> utf16Le, TextCompressionPolicy policy) =>
+        TryMeasureAcceptedCompressedUtf16Le(utf16Le, policy, out int compressedLen)
+            ? compressedLen
+            : utf16Le.Length;
+
+    private static bool TryMeasureAcceptedCompressedUtf16Le(ReadOnlySpan<byte> utf16Le, TextCompressionPolicy policy, out int compressedLen)
     {
+        compressedLen = 0;
         if (policy == TextCompressionPolicy.Uncompressed || utf16Le.IsEmpty || (utf16Le.Length & 1) != 0)
         {
             return false;
@@ -146,9 +162,15 @@ public static class TextCodec
                 len += 2;
             }
         }
-        return policy == TextCompressionPolicy.CompressIfNotLonger
+        bool accept = policy == TextCompressionPolicy.CompressIfNotLonger
             ? len <= utf16Le.Length
             : len < utf16Le.Length;
+        if (!accept)
+        {
+            return false;
+        }
+        compressedLen = len;
+        return true;
     }
 
     private static bool TryMeasureCompressed(ReadOnlySpan<char> text, out int compressedLen)

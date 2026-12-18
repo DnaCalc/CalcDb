@@ -1943,18 +1943,26 @@ public sealed class DdlTests
             Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UQ_M ON AllIx (M)", db).Succeeded);
 
             // Refusals: OLE -> 3409; Memo DESC, ADO Double, 2-col Double, ALTER TABLE ADD CONSTRAINT on Double -> NotModelled.DdlIndexKeyType;
-            // ALTER TABLE ADD COLUMN BIGINT/DATETIME2 succeed on empty ACCDB DAO (r-q44/ext-*-alter-accdb-dao) and refuse on ADO; LARGEINT -> 3292.
+            // ALTER TABLE ADD COLUMN BIGINT succeeds on empty ACCDB DAO (r-q44/ext-bigint-alter-accdb-dao) and empty ACCDB ADO
+            // (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1 call 174);
+            // ALTER TABLE ADD COLUMN DATETIME2 refuses on ADO; LARGEINT -> 3292.
             AssertAceError(db, "CREATE INDEX IX_O ON AllIx (O)", 3409);
             AssertNotModelled(db, "CREATE INDEX IX_MD ON AllIx (M DESC)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "CREATE INDEX IX_AdoV ON AllIx (V)", "NotModelled.DdlIndexKeyType", ActionErrorSource.Ado);
             AssertNotModelled(db, "CREATE INDEX IX_2V ON AllIx (ID, V)", "NotModelled.DdlIndexKeyType");
             AssertNotModelled(db, "ALTER TABLE AllIx ADD CONSTRAINT UQ_AltV UNIQUE (V)", "NotModelled.DdlIndexKeyType");
-            AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN B BIGINT", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
             AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN DT DATETIME2", "NotModelled.SchemaWriter", ActionErrorSource.Ado);
             Assert.True(ActionExecutor.Execute("ALTER TABLE AllIx ADD COLUMN B BIGINT", db).Succeeded);
             // Upgrading an already-upgraded ACCDB a second time via ALTER ADD COLUMN DATETIME2 is unrecorded and refuses honestly.
             AssertNotModelled(db, "ALTER TABLE AllIx ADD COLUMN DT DATETIME2", "NotModelled.SchemaWriter");
             AssertAceError(db, "CREATE TABLE BadL (B LARGEINT)", 3292);
+        }
+
+        // Fresh ACCDB: ALTER TABLE ADD COLUMN BIGINT succeeds on empty ACCDB ADO (r-q77 call 174).
+        using (var dbAdoBig = new WritableSqlFixture(accdb))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG CONSTRAINT PK PRIMARY KEY)", dbAdoBig).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN B BIGINT", dbAdoBig, source: ActionErrorSource.Ado).Succeeded);
         }
 
         // Fresh ACCDB: ALTER TABLE ADD COLUMN DT DATETIME2 succeeds (r-q44/ext-datetime2-alter-accdb-dao).
