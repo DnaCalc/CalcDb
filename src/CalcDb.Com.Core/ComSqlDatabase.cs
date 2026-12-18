@@ -769,7 +769,7 @@ public class ComSqlDatabase(ISqlSessionHost host) : ISqlSchemaDatabase, IDisposa
     }
 
     private static bool NamesEqual(string a, string b) =>
-        string.Equals(a.Normalize(NormalizationForm.FormC), b.Normalize(NormalizationForm.FormC), StringComparison.OrdinalIgnoreCase);
+        string.Equals(SchemaWriter.SafeNormalizeFormC(a), SchemaWriter.SafeNormalizeFormC(b), StringComparison.OrdinalIgnoreCase);
 
     private IReadOnlyList<ComplexColumnInfo>? TokenizeLinkedComplexColumns(
         IReadOnlyList<ComplexColumnInfo>? infos,

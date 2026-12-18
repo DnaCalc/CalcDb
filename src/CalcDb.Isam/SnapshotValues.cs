@@ -201,6 +201,30 @@ internal sealed class SnapshotValues(PageCache cache) : IDisposable
     }
 
     /// <summary>
+    /// Raw stored row body length in bytes for a populated snapshot occurrence, using its stamped view or live page
+    /// when unmodified. Returns false when the occurrence is held as an overlay copy, undecided, or has no view.
+    /// </summary>
+    public bool TryGetRowBodyLength(RowBinding row, int ordinal, RowId root, out int bodyLength)
+    {
+        bodyLength = 0;
+        if (ordinal < 0 || ordinal >= _stamped)
+        {
+            return false;
+        }
+        OccurrenceState state = _states[ordinal];
+        ulong now = cache.PublishedSerial;
+        if (FindPopulationOpen(ordinal, state, now) || (_copies is { } copies && copies.ContainsKey(ordinal)))
+        {
+            return false;
+        }
+        if (state.Serial == now && _pages?.Overlay is null)
+        {
+            return row.TryGetBodyLength(root, view: null, out bodyLength);
+        }
+        return state.View >= 0 && row.TryGetBodyLength(root, _views[state.View], out bodyLength);
+    }
+
+    /// <summary>
     /// Whether the row's values depend on a Find's population the records do not decide: before any first move, a row
     /// populated at another serial than the Find (ACE may have populated it at the Find); past the chunk, any row once a
     /// publication follows the Find (ACE may have populated it at the Find or later).

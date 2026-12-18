@@ -425,6 +425,124 @@ internal sealed class RowBinding : IDisposable
         return values;
     }
 
+    /// <summary>
+    /// Encoded ACE12 temp-table row body length in bytes for <paramref name="root"/> under <paramref name="view"/>
+    /// (or the current images when <paramref name="view"/> is null). ACE's snapshot temp table enables Unicode
+    /// compression on Text columns (<see cref="TextCompressionPolicy.CompressIfNotLonger"/>), so uncompressed source
+    /// Text columns are measured at their compressed length
+    /// (r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 073f0000 / 00420000,
+    /// r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot 073f0000).
+    /// </summary>
+    public bool TryGetBodyLength(RowId root, ReadView? view, out int bodyLength)
+    {
+        bodyLength = 0;
+        if (view is null)
+        {
+            if (!IsPageOwned(root.Page, _source.Cache.PublishedSerial, _source.Overlay, out TraversalFailure? ownerFailure) || ownerFailure is not null)
+            {
+                return false;
+            }
+            using RowView? resolved = RowResolver.Resolve(_source, _d, root, out TraversalFailure? failure);
+            if (resolved is not { } r || failure is not null)
+            {
+                return false;
+            }
+            return TryMeasureTempRowBodyLength(r.Body, out bodyLength);
+        }
+        using RowView? viewResolved = RowResolver.Resolve(view, _d, root, out TraversalFailure? viewFailure);
+        if (viewResolved is not { } vr || viewFailure is not null)
+        {
+            return false;
+        }
+        return TryMeasureTempRowBodyLength(vr.Body, out bodyLength);
+    }
+
+    private bool TryMeasureTempRowBodyLength(ReadOnlySpan<byte> body, out int tempBodyLength)
+    {
+        tempBodyLength = body.Length;
+        bool hasUncompressedText = false;
+        foreach (ColumnDescriptor c in _table.Columns)
+        {
+            if (c.TypeCode == NativeTypes.Text && !c.IsFixed && (c.ExtendedFlags & 0x01) == 0)
+            {
+                hasUncompressedText = true;
+                break;
+            }
+        }
+        if (!hasUncompressedText)
+        {
+            return true;
+        }
+        if (!RowEnvelope.TryOpen(body, _d, out RowEnvelope env, out _))
+        {
+            tempBodyLength = 0;
+            return false;
+        }
+        int knownFixedEnd = _table.KnownFixedEnd(env.ColumnCount, _d);
+        int length = body.Length;
+        foreach (ColumnDescriptor c in _table.Columns)
+        {
+            if (c.TypeCode != NativeTypes.Text || c.IsFixed || (c.ExtendedFlags & 0x01) != 0)
+            {
+                continue;
+            }
+            FieldRead fr = env.ReadField(c, knownFixedEnd);
+            if (fr.Outcome == FieldOutcome.Malformed)
+            {
+                tempBodyLength = 0;
+                return false;
+            }
+            int spanLen = fr.End - fr.Start;
+            if (fr.Outcome == FieldOutcome.Bytes && spanLen > 0)
+            {
+                ReadOnlySpan<byte> utf16 = body.Slice(fr.Start, spanLen);
+                if ((utf16.Length & 1) != 0)
+                {
+                    tempBodyLength = 0;
+                    return false;
+                }
+                int encodedLen = MeasureCompressedTextLength(utf16);
+                length -= utf16.Length - encodedLen;
+            }
+        }
+        tempBodyLength = length;
+        return length > 0;
+    }
+
+    private static int MeasureCompressedTextLength(ReadOnlySpan<byte> utf16Le)
+    {
+        int len = 2; // leading FF FE marker, starts in 1-byte (compressed) mode
+        bool compressed = true;
+        for (int i = 0; i < utf16Le.Length; i += 2)
+        {
+            byte lo = utf16Le[i];
+            byte hi = utf16Le[i + 1];
+            if (lo == 0)
+            {
+                return utf16Le.Length;
+            }
+            if (hi == 0)
+            {
+                if (!compressed)
+                {
+                    len++;
+                    compressed = true;
+                }
+                len++;
+            }
+            else
+            {
+                if (compressed)
+                {
+                    len++;
+                    compressed = false;
+                }
+                len += 2;
+            }
+        }
+        return len <= utf16Le.Length ? len : utf16Le.Length;
+    }
+
     /// <summary>Unbind and release the held page (cursor Close).</summary>
     public void Dispose()
     {
@@ -1510,6 +1628,7 @@ internal sealed class PopulationFamily : IDisposable
     private bool _pureNavigationRollback;
     private PopulationCursor? _root;
     private bool _disposed;
+    private (int ObservedCount, int DataPageCount, uint[] PageOffsets, byte[] Slots)? _snapshotTempLayoutCache;
 
     public PopulationFamily(PageSource pages, FormatDescriptor d, TableDefinition table, ulong pageCount, IOrderedSource<RowId> source, bool forwardOnly, uint? bookmarkBase, bool snapshot, bool appendOnly = false, IComparer<string>? databaseOrder = null)
     {
@@ -1578,6 +1697,100 @@ internal sealed class PopulationFamily : IDisposable
         return page0.Succeeded
             && ProfileSelector.Select(page0.Bytes, out FileProfile? profile, _d) == ProfileRefusal.None
             && profile!.Format == FileFormat.Jet4;
+    }
+
+    /// <summary>
+    /// Computes ACE12's sequential 4096-byte temp data-page packing for a populated 0x0300-class table snapshot
+    /// (r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot 073f0000 / 00420000,
+    /// r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot 073f0000).
+    /// Returns false for Jet 4 MDB, tables with dropped/LVAL/calculated/unrecorded columns, or rows whose raw body
+    /// length cannot be resolved cleanly from the snapshot's stamped views.
+    /// </summary>
+    public bool TryComputeSnapshotTempPageLayout(RowBinding row, out int dataPageCount, out uint[] pageOffsets, out byte[] slots)
+    {
+        dataPageCount = 0;
+        pageOffsets = [];
+        slots = [];
+        if (!_isSnapshot || _snapshot is null || _d.PageSize != 4096 || IsMdbFile() || !IsInlineSnapshotPackableTable(_table))
+        {
+            return false;
+        }
+        int count = _store.ObservedCount;
+        if (count <= 0)
+        {
+            return false;
+        }
+        if (_snapshotTempLayoutCache is { } cached && cached.ObservedCount == count)
+        {
+            dataPageCount = cached.DataPageCount;
+            pageOffsets = cached.PageOffsets;
+            slots = cached.Slots;
+            return true;
+        }
+        _snapshot.Stamp(_store, row);
+        int usable = _d.PageSize - _d.DataPage.SlotBase;
+        int slotEntryBytes = _d.DataPage.SlotEntryBytes;
+        int slotLimit = _d.DataPage.WriterSlotLimit;
+        var offsets = new uint[count];
+        var rowSlots = new byte[count];
+        uint pageOffset = 0;
+        int slot = 0;
+        int free = usable;
+        for (int i = 0; i < count; i++)
+        {
+            if (!_snapshot.TryGetRowBodyLength(row, i, _store[i], out int bodyLen))
+            {
+                return false;
+            }
+            int needed = bodyLen + slotEntryBytes;
+            if (needed <= 0 || needed > usable)
+            {
+                return false;
+            }
+            if (slot >= slotLimit || needed > free)
+            {
+                pageOffset++;
+                slot = 0;
+                free = usable;
+            }
+            offsets[i] = pageOffset;
+            rowSlots[i] = (byte)slot;
+            free -= needed;
+            slot++;
+        }
+        dataPageCount = (int)(pageOffset + 1);
+        pageOffsets = offsets;
+        slots = rowSlots;
+        _snapshotTempLayoutCache = (count, dataPageCount, pageOffsets, slots);
+        return true;
+    }
+
+    private static bool IsInlineSnapshotPackableTable(TableDefinition table)
+    {
+        if (table.Columns.Count == 0 || table.Columns.Count != table.ColumnCount || table.Columns.Count != table.MaxColumns)
+        {
+            return false;
+        }
+        foreach (ColumnDescriptor c in table.Columns)
+        {
+            if (c.UsesLongValueStorage || c.CalculatedResultType is not null)
+            {
+                return false;
+            }
+            bool supported = c.TypeCode switch
+            {
+                NativeTypes.Boolean or NativeTypes.Byte or NativeTypes.Integer or NativeTypes.Long
+                    or NativeTypes.Currency or NativeTypes.Single or NativeTypes.Double or NativeTypes.DateTime
+                    or NativeTypes.Text or NativeTypes.Guid => true,
+                NativeTypes.Binary => c.IsFixed,
+                _ => false,
+            };
+            if (!supported)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     public void Attach(PopulationCursor member, bool isRoot)
@@ -1869,6 +2082,7 @@ internal sealed class PopulationFamily : IDisposable
         }
         _snapshot?.Dispose();
         _snapshot = _isSnapshot ? new SnapshotValues(pages) : null;
+        _snapshotTempLayoutCache = null;
 
         bool callerIsRoot = ReferenceEquals(caller, _root);
         foreach (PopulationCursor member in _members)
@@ -2271,6 +2485,28 @@ public sealed class PopulationCursor : IRecordCursor, IRowPositioned, IMutableCu
 
     /// <summary>True when the family has populated past the initial 1-row frontier without completing the scan (e.g. RecordCount 501).</summary>
     public bool IsPartiallyPopulated => !_family.Store.Complete && _family.Store.ObservedCount > 1;
+
+    /// <summary>True when the family has completed scanning all rows (e.g. after MoveLast or full traversal).</summary>
+    public bool IsFullyPopulated => _family.Store.Complete;
+
+    /// <summary>
+    /// Computes ACE12 temp-DB data-page packing for a 0x0300-class table snapshot starting at
+    /// <paramref name="firstDataPage"/> (r-q24-bookmarks/r2-q1-snap-t-beside-big-snapshot,
+    /// r-q24-bookmarks/r2-q4-dyn-beside-big-snapshot).
+    /// </summary>
+    public bool TryComputeSnapshotTempPageLayout(uint firstDataPage, out int dataPageCount, out RowId? currentTempLocator)
+    {
+        currentTempLocator = null;
+        if (!_family.TryComputeSnapshotTempPageLayout(_row, out dataPageCount, out uint[] pageOffsets, out byte[] slots))
+        {
+            return false;
+        }
+        if (_position.Current is int ord && ord >= 0 && ord < pageOffsets.Length)
+        {
+            currentTempLocator = new RowId(firstDataPage + pageOffsets[ord], slots[ord]);
+        }
+        return true;
+    }
 
     /// <summary>Non-null refusal detail when a Rollback left this family in an unrecorded state.</summary>
     public string? UnrecordedRollback => _family.UnrecordedRollback;
