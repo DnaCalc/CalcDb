@@ -645,9 +645,10 @@ internal sealed unsafe class CommandObject : AdoObject
 
 /// <summary>
 /// A Command's Parameters (II-12 §17): manual parameters in Append order. Append refuses an untyped parameter and an
-/// adVarWChar one with Size 0 (0x800A0E7C, r-ado-1b/param-create-forms); Item and Delete of an index that names
-/// nothing fail 0x800A0CC1; Refresh without an open connection or with manually appended parameters succeeds and keeps
-/// Count (cmd-before-connection #37-38, param-connection-change #51).
+/// adVarChar (200) or adVarWChar (202) one with Size 0 (0x800A0E7C, r-ado-1b/param-create-forms,
+/// evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 call 130); Item and Delete
+/// of an index that names nothing fail 0x800A0CC1; Refresh without an open connection or with manually appended
+/// parameters succeeds and keeps Count (cmd-before-connection #37-38, param-connection-change #51).
 /// </summary>
 internal sealed class ParametersObject : AdoObject
 {
@@ -968,13 +969,20 @@ internal sealed class ParametersObject : AdoObject
         {
             return NotImplemented("Parameters.Append of a parameter already appended (not asked)");
         }
-        if (parameter.Type == 0 || (parameter.Type == 202 && parameter.Size == 0))
+        // r-ado-1b/param-create-forms #127, #177 and
+        // evidence/r-q82-ready-gate/ado-aggregate-metadata-and-advarchar-param-accdb 8045641c6c.a1 call 130:
+        // untyped (0) and adVarChar(200)/adVarWChar(202) with Size=0 fail 0x800A0E7C (ADODB.Parameters).
+        if (parameter.Type == 0 || (parameter.Type is 200 or 202 && parameter.Size == 0))
         {
             return Fail(AdoErrors.ParameterImproperlyDefined);
         }
-        if (parameter.Size == 0 && parameter.Type is 200 or 201 or 203 or 128 or 204 or 205 or 129 or 130)
+        if (parameter.Size == 0 && parameter.Type is 201 or 203 or 128 or 204 or 205 or 129 or 130)
         {
-            return NotImplemented($"Parameters.Append of a type {parameter.Type} parameter with Size 0 (only adVarWChar was asked)");
+            return NotImplemented($"Parameters.Append of a type {parameter.Type} parameter with Size 0 (only adVarChar and adVarWChar were asked)");
+        }
+        if ((parameter.Size < 0 && parameter.Type is 129 or 130) || (parameter.Size < -1 && parameter.Type == 200))
+        {
+            return NotImplemented($"Parameters.Append of a type {parameter.Type} parameter with Size {parameter.Size} (not recorded)");
         }
         parameter.AddRef();
         parameter.Appended = true;
@@ -1334,6 +1342,11 @@ internal sealed unsafe class ParameterObject : AdoObject
         }
         if (target == VarType.Bstr && Type != 72 && Size > 0 && Bstrs.Chars(converted.Pointer->Pointer).Length > Size)
         {
+            if (Type is 129 or 130 or 200)
+            {
+                converted.Dispose();
+                return NotImplemented($"Parameter.Value length exceeding positive Size {Size} for type {Type} (not recorded)");
+            }
             if (ReferenceEquals(source, this) && Type == 202)
             {
                 _pendingOversizeValue = true;

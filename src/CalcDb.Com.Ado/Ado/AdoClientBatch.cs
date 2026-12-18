@@ -249,6 +249,7 @@ internal sealed unsafe class ClientRowBuffer
     private long _nextBookmarkId;
     private long _nextStagingOrder;
     private long _version;
+    private Failure? _unrecordedAffectedFilterRefusal;
     private int _refCount = 1;
     private bool _disposed;
 
@@ -999,11 +1000,57 @@ internal sealed unsafe class ClientRowBuffer
         }
     }
 
+    public Failure? UnrecordedAffectedFilterRefusal => _unrecordedAffectedFilterRefusal;
+
     public void ClearAffectedGroup()
     {
+        _unrecordedAffectedFilterRefusal = null;
         foreach (ClientRow row in _rows)
         {
             row.InAffectedGroup = false;
+        }
+    }
+
+    /// <summary>
+    /// Cancel pending changes on <paramref name="targets"/> for <c>Recordset.CancelBatch</c> and mark surviving
+    /// reverted <see cref="ClientRowState.Modified"/> rows in <see cref="ClientRow.InAffectedGroup"/> for the recorded
+    /// <c>adAffectAll (3)</c> scope so a subsequent <c>Filter = adFilterAffectedRecords (2)</c> surfaces them
+    /// (evidence/r-q82-ready-gate/ado-filter-affected-records-after-updatebatch-accdb 11045743cd.a1 calls 81-86).
+    /// Unrecorded <c>CancelBatch</c> scopes (<c>adAffectCurrent (1)</c>, <c>adAffectGroup (2)</c>) and cancelled
+    /// pending <c>Delete</c>/<c>AddNew</c> rows record an explicit refusal for an immediate <c>Filter = 2</c>.
+    /// </summary>
+    public void CancelBatchRows(IReadOnlyList<ClientRow> targets, int affectScope)
+    {
+        ClearAffectedGroup();
+        foreach (ClientRow row in targets)
+        {
+            ClientRowState prior = row.State;
+            CancelRow(row);
+            if (affectScope == 3)
+            {
+                if (prior == ClientRowState.Modified && row.State != ClientRowState.Purged)
+                {
+                    row.InAffectedGroup = true;
+                }
+                else if (prior == ClientRowState.Deleted && row.State != ClientRowState.Purged)
+                {
+                    _unrecordedAffectedFilterRefusal ??= Failure.NotModelled(
+                        "NotModelled.AdoFilterAffectedCancelledDelete",
+                        "Recordset.Filter = adFilterAffectedRecords (2) immediately after CancelBatch of a pending Delete is not recorded");
+                }
+                else if (prior == ClientRowState.New)
+                {
+                    _unrecordedAffectedFilterRefusal ??= Failure.NotModelled(
+                        "NotModelled.AdoFilterAffectedCancelledNew",
+                        "Recordset.Filter = adFilterAffectedRecords (2) immediately after CancelBatch of a pending AddNew is not recorded");
+                }
+            }
+            else if (prior is ClientRowState.Modified or ClientRowState.Deleted or ClientRowState.New)
+            {
+                _unrecordedAffectedFilterRefusal ??= Failure.NotModelled(
+                    "NotModelled.AdoFilterAffectedCancelBatchScope",
+                    $"Recordset.Filter = adFilterAffectedRecords (2) immediately after CancelBatch({affectScope}) on pending row(s) is not recorded");
+            }
         }
     }
 
@@ -2767,6 +2814,11 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
             failure = Failure.NotModelled(
                 "NotModelled.AdoSqlBinaryCursor",
                 $"Filtering on Binary/OLE field '{binCol}' on live client batch SELECT is not recorded");
+            return false;
+        }
+        if (filterGroup == 2 && _buffer.UnrecordedAffectedFilterRefusal is { } affectedRefusal)
+        {
+            failure = affectedRefusal;
             return false;
         }
         ClientRow[]? nextFetched = filterGroup != 3 ? null : (fetchedRows ?? _lastFetchedRows);
