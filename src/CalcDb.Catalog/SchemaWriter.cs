@@ -5090,12 +5090,15 @@ public sealed partial class SchemaWriter
         // reserve the 32-page session extent on page 1 on first global-map activity (non-unique SQL MDB DESC proven in r-q56;
         // non-unique SQL ACCDB ASC proven in r-q57 IX_N).
         bool hasLogicalIndexGap = table.LogicalIndexes.Any(li => li.Number >= table.LogicalIndexes.Count);
+        // evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p7->p8):
+        // after DROP CONSTRAINT PK_At empties the table's indexes and frees its leaf page (page 48) inside the file extent,
+        // ALTER TABLE At ADD CONSTRAINT UQ_A UNIQUE (A) reuses that interior free page and reserves within the block.
         bool allowFreeInsideExtentForSingleLeafPk =
             !isJet4Mdb
             && !workspace.IsExclusiveSession(_cache)
             && workspace.Depth == 0
             && request.Route == SchemaRoute.Sql
-            && (index.PrimaryKey || (allowSqlUniqueLogicalGap && hasLogicalIndexGap));
+            && (index.PrimaryKey || (allowSqlUniqueLogicalGap && (hasLogicalIndexGap || table.LogicalIndexes.Count == 0)));
         // evidence/r-q87-ready-gate/ddl-text0-and-2col-desc-index-accdb-mdb (087e46efe3.a1 mdb-p2->mdb-p3, accdb-p2->accdb-p3):
         // 2-column (Text ASC, DateTime DESC) non-unique SQL CREATE INDEX reserves the 32-page session extent on page 1
         // on first global-map activity (+1 on CREATE INDEX, +1 on Close = +2 on 0xE02) in both ACCDB and Jet 4 MDB.
@@ -7152,11 +7155,17 @@ public sealed partial class SchemaWriter
 
         if (request.Kind == AlterColumnKind.ClearRequiredNoOp)
         {
-            if (isJet4Mdb || request.Route != SchemaRoute.Sql || table.RowCount > 0 || ColumnIsIndexed(table, col) || col.TypeCode != NativeTypes.Long)
+            if (isJet4Mdb
+                || request.Route != SchemaRoute.Sql
+                || (table.RowCount > 0 && workspace.IsExclusiveSession(_cache))
+                || ColumnIsIndexed(table, col)
+                || col.TypeCode != NativeTypes.Long)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao records empty ACCDB Long)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' NULL on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} (rows={table.RowCount}, excl={workspace.IsExclusiveSession(_cache)}, type=0x{col.TypeCode:X2}) is not recorded (evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao and evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb record ACCDB SQL Long)"), default, _pageCount);
             }
-            // evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao (after-ddl-2): ALTER COLUMN V LONG NULL writes 0 bytes.
+            // evidence/r-q44-ddl-alter-types/alt-notnull-toggle-accdb-dao (after-ddl-2) and
+            // evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p0-alter-base -> p1-b-long-null):
+            // ALTER COLUMN <col> LONG NULL writes 0 bytes (Required stays unchanged).
             return new SchemaOutcome(null, new AcceptOutcome(true, null, MutationOpen.None, null), _pageCount, PublishedAny: false);
         }
 
@@ -7299,6 +7308,8 @@ public sealed partial class SchemaWriter
             || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
             || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Long && !isJet4Mdb && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
             || (col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Memo && !isJet4Mdb && !isExclusive && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Double && !isJet4Mdb && !isExclusive && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
+            || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.YesNo && !isJet4Mdb && !isExclusive && request.Route == SchemaRoute.Sql && request.DefaultValue is null && !request.SetRequired)
             || (col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text && request.DefaultValue is null && !request.SetRequired
                 && ((!isJet4Mdb && (request.Route == SchemaRoute.Sql || (request.Route == SchemaRoute.Ado && table.RowCount == 0))) || (isJet4Mdb && request.Route == SchemaRoute.Sql)))
             || (col.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && request.DefaultValue is null
@@ -7362,12 +7373,19 @@ public sealed partial class SchemaWriter
         }
         else if (modOldPlan is not null)
         {
+            bool requiredOnlyColumnValuesLvProp = existingModMaps.All(m =>
+                m.Kind == PropertySectionKind.ColumnValues
+                && m.Properties.All(p => string.Equals(p.Name, "Required", StringComparison.Ordinal)));
             bool preserveExistingTableLvProp =
                 request.Route == SchemaRoute.Sql
                 && ((col.TypeCode == NativeTypes.Long && targetType == NewFieldType.Text)
                     || (col.TypeCode == NativeTypes.Double && targetType == NewFieldType.Text)
                     || (!isJet4Mdb && col.TypeCode == NativeTypes.Integer && targetType == NewFieldType.Long)
-                    || (!isJet4Mdb && col.TypeCode == NativeTypes.Text && targetType is NewFieldType.Long or NewFieldType.Text));
+                    || (!isJet4Mdb && col.TypeCode == NativeTypes.Text && targetType is NewFieldType.Long or NewFieldType.Text)
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Memo)
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Double)
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Double && targetType == NewFieldType.YesNo)
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Boolean && targetType == NewFieldType.DateTime));
             if (!preserveExistingTableLvProp)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' type/size change without DEFAULT on '{entry.Name}' with existing MSysObjects.LvProp is not recorded"), default, _pageCount);
@@ -7393,6 +7411,39 @@ public sealed partial class SchemaWriter
         byte lvalOwnedSlot = 0;
         byte lvalFreeSlot = 0;
         List<LvalColumnMapSpec> newLvalMaps = [.. spec.LvalColumnMaps];
+        (uint MapPage, byte OwnedSlot, byte FreeSlot)? lvalMapsToDelete = null;
+        if (col.UsesLongValueStorage)
+        {
+            // evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p3-b-memo -> p4-b-double):
+            // altering an inline-only Memo column to Double deletes its 2 empty LVAL map slots on the table map page
+            // and removes the column's LvalColumnMap entry from the TableDef.
+            int lvIdx = newLvalMaps.FindIndex(m => m.PhysicalNumber == col.PhysicalNumber);
+            if (lvIdx < 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"LVAL column '{col.Name}' has no LVAL map entry in '{entry.Name}' TableDef"), default, _pageCount);
+            }
+            LvalColumnMapSpec lvMap = newLvalMaps[lvIdx];
+            if (lvMap.OwnedMap.Page != table.OwnedMap.Page || lvMap.FreeMap.Page != table.OwnedMap.Page)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"LVAL column '{col.Name}' maps are not on table map page {table.OwnedMap.Page}"), default, _pageCount);
+            }
+            if (PinCopy(table.OwnedMap.Page) is not { } lvMapPage
+                || DataPages.CheckedSlot(lvMapPage, lvMap.OwnedMap.Row, _d, out _) is not { Deleted: false } lvOwnedSlot
+                || DataPages.CheckedSlot(lvMapPage, lvMap.FreeMap.Row, _d, out _) is not { Deleted: false } lvFreeSlot
+                || MapDeclaration.Decode(lvMapPage.AsSpan(lvOwnedSlot.Start, lvOwnedSlot.Length), _d, out _) is not { IsInline: true }
+                || MapDeclaration.Decode(lvMapPage.AsSpan(lvFreeSlot.Start, lvFreeSlot.Length), _d, out _) is not { IsInline: true })
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' from Memo with indirect or unreadable LVAL maps is not recorded"), default, _pageCount);
+            }
+            IReadOnlyList<uint>? lvOwned = UsageMaps.Pages(Source, _d, lvMap.OwnedMap, _pageCount, out TraversalFailure? lvOwnedFail);
+            IReadOnlyList<uint>? lvFree = UsageMaps.Pages(Source, _d, lvMap.FreeMap, _pageCount, out TraversalFailure? lvFreeFail);
+            if (lvOwned is null || lvFree is null || lvOwned.Count > 0 || lvFree.Count > 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' from Memo with non-empty LVAL maps is not recorded ({lvOwnedFail?.Predicate ?? lvFreeFail?.Predicate ?? $"{lvOwned?.Count} owned"})"), default, _pageCount);
+            }
+            newLvalMaps.RemoveAt(lvIdx);
+            lvalMapsToDelete = (table.OwnedMap.Page, lvMap.OwnedMap.Row, lvMap.FreeMap.Row);
+        }
         if (addLvalMaps)
         {
             if (table.FreeMap.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } mapPage)
@@ -7444,12 +7495,31 @@ public sealed partial class SchemaWriter
                 Length = 0,
             };
         }
+        else if (targetType == NewFieldType.YesNo)
+        {
+            // evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p4-b-double -> p5-b-yesno):
+            // Yes/No column uses mask-bit storage (FixedColumnFlags, FixedOffset=0, Length=1, VariableIndex=VariableColumns).
+            newColSpec = oldColSpec with
+            {
+                TypeCode = NativeTypes.Boolean,
+                PhysicalNumber = newPhys,
+                VariableIndex = spec.VariableColumns,
+                TypeInfo = sortInfo,
+                Flags = FixedColumnFlags,
+                ExtendedFlags = 0x00,
+                FixedOffset = 0,
+                Length = 1,
+            };
+        }
         else if (targetType is NewFieldType.Double or NewFieldType.Long or NewFieldType.DateTime)
         {
             int droppedCols = spec.MaxColumns - spec.Columns.Count;
             int droppedVarCols = spec.VariableColumns - table.Columns.Count(c => !c.IsFixed);
             int fixedEnd = 0;
-            List<(int Start, int End)>? liveFixedForGap = targetType == NewFieldType.DateTime && col.TypeCode == NativeTypes.Boolean && droppedCols != droppedVarCols ? [] : null;
+            bool checkFixedGap = droppedCols != droppedVarCols
+                && ((targetType == NewFieldType.DateTime && col.TypeCode == NativeTypes.Boolean)
+                    || (targetType == NewFieldType.Double && col.TypeCode == NativeTypes.Memo));
+            List<(int Start, int End)>? liveFixedForGap = checkFixedGap ? [] : null;
             foreach (ColumnDescriptor existingCol in table.Columns)
             {
                 if (existingCol.IsFixed && existingCol.TypeCode != NativeTypes.Boolean)
@@ -7484,11 +7554,16 @@ public sealed partial class SchemaWriter
                 }
             }
             if (droppedCols != droppedVarCols
-                && !(targetType == NewFieldType.DateTime
-                    && col.TypeCode == NativeTypes.Boolean
-                    && droppedCols - droppedVarCols == 1
-                    && interiorGapBytes is > 0 and < 8
-                    && !hasLargeFixedGap))
+                && !((targetType == NewFieldType.DateTime
+                        && col.TypeCode == NativeTypes.Boolean
+                        && droppedCols - droppedVarCols is 1 or 2
+                        && interiorGapBytes is > 0 and < 8
+                        && !hasLargeFixedGap)
+                    || (targetType == NewFieldType.Double
+                        && col.TypeCode == NativeTypes.Memo
+                        && droppedCols - droppedVarCols == 1
+                        && interiorGapBytes is > 0 and < 8
+                        && !hasLargeFixedGap)))
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' to fixed {targetType} after an earlier dropped/altered fixed column (MaxColumns={spec.MaxColumns}, Columns={spec.Columns.Count}, DroppedVar={droppedVarCols}) is not recorded"), default, _pageCount);
             }
@@ -7648,6 +7723,7 @@ public sealed partial class SchemaWriter
                 addLvalMaps,
                 lvalOwnedSlot,
                 lvalFreeSlot,
+                lvalMapsToDelete,
                 rowRewrites,
                 modNames,
                 modMaps,
@@ -7739,6 +7815,7 @@ public sealed partial class SchemaWriter
         bool addLvalMaps,
         byte lvalOwnedSlot,
         byte lvalFreeSlot,
+        (uint MapPage, byte OwnedSlot, byte FreeSlot)? lvalMapsToDelete,
         IReadOnlyList<(uint Page, byte Slot, byte[] Body)> rowRewrites,
         IReadOnlyList<string>? explicitNames,
         PropertyMap[]? propMaps,
@@ -7753,6 +7830,14 @@ public sealed partial class SchemaWriter
         var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
         List<uint> releasedAtClose = [];
         List<uint> reservedExtentPages = [];
+        if (lvalMapsToDelete is { } delMaps)
+        {
+            if (!work.Apply(new PageEdit(delMaps.MapPage, new DataPageDeleteDelta(delMaps.OwnedSlot, _d), PageRole.Map))
+                || !work.Apply(new PageEdit(delMaps.MapPage, new DataPageDeleteDelta(delMaps.FreeSlot, _d), PageRole.Map)))
+            {
+                return work.NotWritten();
+            }
+        }
         if (addLvalMaps)
         {
             byte[] emptyInlineMap = MapDeclaration.EncodeInline(0, [], _d);
@@ -10039,14 +10124,52 @@ public sealed partial class SchemaWriter
         failure = null;
         if (oldVal.Kind == NativeKind.Null)
         {
+            if (targetType == NewFieldType.YesNo)
+            {
+                failure = "converting Null to YesNo on ALTER COLUMN is not recorded";
+                return false;
+            }
             encoded = EncodedField.Null;
             return true;
         }
-        if (targetType == NewFieldType.Double && oldVal.Kind == NativeKind.Long)
+        if (targetType == NewFieldType.Double && oldVal.Kind is NativeKind.Long or NativeKind.Text)
         {
+            double dblVal;
+            if (oldVal.Kind == NativeKind.Long)
+            {
+                dblVal = (double)oldVal.Integer;
+            }
+            else
+            {
+                string text = oldVal.Text ?? "";
+                const System.Globalization.NumberStyles memoDoubleStyles =
+                    System.Globalization.NumberStyles.AllowLeadingSign
+                    | System.Globalization.NumberStyles.AllowDecimalPoint
+                    | System.Globalization.NumberStyles.AllowExponent;
+                if (!double.TryParse(text, memoDoubleStyles, System.Globalization.CultureInfo.InvariantCulture, out dblVal)
+                    || !double.IsFinite(dblVal)
+                    || (double.IsNegative(dblVal) && dblVal == 0.0))
+                {
+                    failure = $"converting Text/Memo value '{text}' to Double is not recorded";
+                    return false;
+                }
+            }
             byte[] bytes = new byte[8];
-            BitConverter.TryWriteBytes(bytes, (double)oldVal.Integer);
+            BitConverter.TryWriteBytes(bytes, dblVal);
             encoded = EncodedField.OfBytes(bytes);
+            return true;
+        }
+        if (targetType == NewFieldType.YesNo && oldVal.Kind == NativeKind.Double)
+        {
+            // evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p4-b-double -> p5-b-yesno):
+            // Double 1.0, 2.0, 3.0 -> YesNo -1, -1, -1 (non-zero -> True, 0.0 -> False).
+            double dblVal = BitConverter.UInt64BitsToDouble(oldVal.Bits);
+            if (!double.IsFinite(dblVal))
+            {
+                failure = $"converting non-finite Double value '{dblVal}' to YesNo is not recorded";
+                return false;
+            }
+            encoded = EncodedField.OfBoolean(dblVal != 0.0);
             return true;
         }
         if (targetType == NewFieldType.DateTime && oldVal.Kind is NativeKind.Long or NativeKind.Boolean)
@@ -19900,7 +20023,7 @@ public sealed partial class SchemaWriter
         }
         if (!CanCompareLogicalIndexName(newIndex.Name))
         {
-            return new SchemaRefusal(null, $"logical index name '{newIndex.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+            return new SchemaRefusal(null, $"logical index name '{newIndex.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names (plus single-weight Latin-1 letters under General 1033/0, 1033/1) under supported sort orders (FMT1-INDEX-ENUM Open)");
         }
         if (newIndex.PrimaryKey && table.LogicalIndexes.Any(li => li.IndexType == _d.IndexDescriptor.PrimaryKeyType))
         {
@@ -19935,7 +20058,35 @@ public sealed partial class SchemaWriter
     }
 
     private bool CanCompareLogicalIndexName(string name) =>
-        IsAsciiIndexSortName(name) && CanEncodeForLogicalIndexSort(name);
+        (IsAsciiIndexSortName(name)
+            || (GeneralIndexNameSort() is { } generalSort && IsGeneralLatin1IndexSortName(name, generalSort)))
+        && CanEncodeForLogicalIndexSort(name);
+
+    /// <summary>
+    /// ASCII <c>[A-Za-z0-9_]</c> plus single-weight Latin-1 letters (<c>U+00C0..U+00FF</c> with
+    /// <see cref="TextRecordClass.International"/> in the active General sort descriptor, automatically excluding
+    /// <c>×</c>, <c>÷</c>, <c>Æ</c>/<c>æ</c>, <c>Þ</c>/<c>þ</c>, <c>ß</c>, and under General <c>1033/1</c> the
+    /// multi-weight expansions <c>Ü</c>/<c>ü</c>): admitted under General (<c>1033/0</c>, <c>1033/1</c>) per
+    /// <c>evidence/r-q90-ready-gate/sort-kana-and-general97-write-keys-accdb-mdb</c> (<c>72f3b3a08e.a1</c>
+    /// <c>p1-128</c>/<c>p1-256</c>/<c>p1-64</c>: <c>IX_ä &lt; IX_é &lt; PK_T</c>).
+    /// </summary>
+    private static bool IsGeneralLatin1IndexSortName(string name, SortDescriptor sort)
+    {
+        if (name.Length == 0)
+        {
+            return false;
+        }
+        foreach (char c in name)
+        {
+            bool isLatin1SingleLetter = c is >= '\u00C0' and <= '\u00FF'
+                && sort.ClassOf(c) == TextRecordClass.International;
+            if (!IsAsciiIndexSortChar(c) && !isLatin1SingleLetter)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     private List<LogicalIndexSpec> InsertLogicalIndexInOrder(IReadOnlyList<LogicalIndexSpec> existingLogicals, LogicalIndexSpec added)
     {
@@ -19983,13 +20134,13 @@ public sealed partial class SchemaWriter
                 || (IsSeparatedBeforeHyphen(li.Name, newIndexName) && liSeparatedFromNeighbors && CanEncodeForLogicalIndexSort(li.Name));
             if (!liComparable)
             {
-                return new SchemaRefusal(null, $"logical index name '{li.Name}' on '{tableName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+                return new SchemaRefusal(null, $"logical index name '{li.Name}' on '{tableName}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names (plus single-weight Latin-1 letters under General 1033/0, 1033/1) under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
             bool pairComparable = newAsciiComparable
                 || (newEncodable && (IsSeparatedBeforeHyphen(newIndexName, li.Name) || (liIsParentRel && newStartsAscii)));
             if (!pairComparable)
             {
-                return new SchemaRefusal(null, $"logical index name '{newIndexName}' on '{tableName}': logical index name sort order against '{li.Name}' is recorded only for ASCII [A-Za-z0-9_] names or names separated before any punctuation under supported sort orders (FMT1-INDEX-ENUM Open)");
+                return new SchemaRefusal(null, $"logical index name '{newIndexName}' on '{tableName}': logical index name sort order against '{li.Name}' is recorded only for ASCII [A-Za-z0-9_] names (plus single-weight Latin-1 letters under General 1033/0, 1033/1) or names separated before any punctuation under supported sort orders (FMT1-INDEX-ENUM Open)");
             }
             if (i > 0 && CompareLogicalIndexNames(table.LogicalIndexes[i - 1].Name, li.Name) >= 0)
             {

@@ -622,10 +622,12 @@ public sealed partial class SchemaWriterTests
         // Second index on a table that already has one is now admitted (ddl2, evidence/r-q34-ddl-sweep/ix-cat1b-*, uqix-*).
         session.CreateIndex(new("T", new("IX_1", ["a"], PrimaryKey: false), SchemaRoute.Sql), 2);
         session.CreateIndex(new("T", new("IX_2", ["b"], PrimaryKey: false), SchemaRoute.Sql), 3);
-        // Unrecorded / invalid multi-index neighbours stay refused by name: duplicate index name, non-[A-Za-z0-9_] name (FMT1-INDEX-ENUM), duplicate PK.
+        // Unrecorded / invalid multi-index neighbours stay refused by name: duplicate index name, punctuation name ('-'),
+        // multi-weight Latin-1 expansion name (IX_Æ; single-weight Latin-1 letters like IX_é/IX_ä are now recorded in
+        // evidence/r-q90-ready-gate/sort-kana-and-general97-write-keys-accdb-mdb), duplicate PK.
         Assert.NotNull(session.Writer().CreateIndex(session.Workspace, new("T", new("ix_1", ["c"], PrimaryKey: false), SchemaRoute.Sql), 4).Refused?.NotWritten);
         Assert.NotNull(session.Writer().CreateIndex(session.Workspace, new("T", new("IX-Dash", ["c"], PrimaryKey: false), SchemaRoute.Sql), 4).Refused?.NotWritten);
-        Assert.NotNull(session.Writer().CreateIndex(session.Workspace, new("T", new("IX\u00E9", ["c"], PrimaryKey: false), SchemaRoute.Sql), 4).Refused?.NotWritten);
+        Assert.NotNull(session.Writer().CreateIndex(session.Workspace, new("T", new("IX\u00C6", ["c"], PrimaryKey: false), SchemaRoute.Sql), 4).Refused?.NotWritten);
         session.CreateIndex(new("T", new("PK_T", ["a"], PrimaryKey: true), SchemaRoute.Sql), 5);
         Assert.NotNull(session.Writer().CreateIndex(session.Workspace, new("T", new("PK_T2", ["b"], PrimaryKey: true), SchemaRoute.Sql), 6).Refused?.NotWritten);
 

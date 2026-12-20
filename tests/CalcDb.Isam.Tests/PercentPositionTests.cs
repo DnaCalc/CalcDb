@@ -476,4 +476,117 @@ public sealed class PercentPositionTests
         Assert.Equal(obs.Sha256, actualSha, StringComparer.OrdinalIgnoreCase);
         return buffer;
     }
+
+    [Fact]
+    public void Multi_leaf_indexed_getter_and_setter_match_r_q90_a9f9988558_all_256_rows_and_11_targets_exact()
+    {
+        // R-CURSOR-1 CUR-POP (x6bq Open 2): replay evidence/r-q90-ready-gate/percent-position-multileaf-index-accdb
+        // (a9f9988558.a1 p1, TMulti.IX_K: 256 rows across 6 leaf pages [54, 56, 58, 35, 34, 19]) directly from the
+        // sealed record: every one of all 256 getter values and all 11 setter targets (0..99.9) match ACE 16 bit-for-bit.
+        string q90Path = Path.Combine(
+            FindRepoRoot(),
+            "evidence",
+            "r-q90-ready-gate",
+            "percent-position-multileaf-index-accdb",
+            "r-q90-ready-gate.percent-position-multileaf-index-accdb.a9f9988558.a1.json");
+        EvidenceRecord q90Rec = EvidenceJson.Read<EvidenceRecord>(q90Path);
+        byte[] p1Bytes = ReconstructKeptFile(q90Rec, ".accdb");
+        using var file = new MemoryDatabaseFile(p1Bytes, D.PageSize);
+        var cache = new PageCache(file, file.Incarnation, D.PageSize, 128);
+        CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, file.PageCount, out _)!;
+        CatalogEntry entry = cat.LocalTables(D).Single(e => e.Name == "TMulti");
+        TableDefinition def = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)entry.Id, p => cache.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 8, out _)!,
+            (uint)entry.Id,
+            D,
+            out _)!;
+
+        // Parse the 256 scan pairs (ID, PercentPosition) and 11 setter checks from the sealed record.
+        var scanExpected = new List<(long Id, float Pct)>(256);
+        var setterExpected = new List<(float Target, long Id, string K, byte[] Bookmark, float Pct)>(11);
+        long? pendingScanId = null;
+        bool inSetterPhase = false;
+        float? pendingTarget = null;
+        long? pendingSetId = null;
+        string? pendingSetK = null;
+        byte[]? pendingSetBm = null;
+
+        foreach (InvokeEvent ev in q90Rec.Capture!.Events.OfType<InvokeEvent>())
+        {
+            if (ev.Member == "PercentPosition" && ev.Args.Count == 1)
+            {
+                inSetterPhase = true;
+                pendingTarget = float.Parse((ev.Args[0].Display ?? ev.Args[0].Integer)!, CultureInfo.InvariantCulture);
+                pendingSetId = null;
+                pendingSetK = null;
+                pendingSetBm = null;
+            }
+            else if (!inSetterPhase)
+            {
+                if (ev.Member == "Value" && ev.Target == "fId" && ev.Result?.Integer is { } idStr)
+                {
+                    pendingScanId = long.Parse(idStr, CultureInfo.InvariantCulture);
+                }
+                else if (ev.Member == "PercentPosition" && ev.Args.Count == 0 && pendingScanId is long sid && ev.Result is { } pctRes)
+                {
+                    float pct = float.Parse((pctRes.Display ?? pctRes.Integer)!, CultureInfo.InvariantCulture);
+                    scanExpected.Add((sid, pct));
+                    pendingScanId = null;
+                }
+            }
+            else if (pendingTarget is float target)
+            {
+                if (ev.Member == "Value" && ev.Target == "fId" && ev.Result?.Integer is { } idStr)
+                {
+                    pendingSetId = long.Parse(idStr, CultureInfo.InvariantCulture);
+                }
+                else if (ev.Member == "Value" && ev.Target == "fK" && ev.Result?.Text is { } kText)
+                {
+                    pendingSetK = kText;
+                }
+                else if (ev.Member == "Bookmark" && ev.Result?.Array?.Bytes is { } bmHex)
+                {
+                    pendingSetBm = Convert.FromHexString(bmHex);
+                }
+                else if (ev.Member == "PercentPosition" && ev.Args.Count == 0 && ev.Result is { } pctRes
+                    && pendingSetId is long eid && pendingSetK is not null && pendingSetBm is not null)
+                {
+                    float pct = float.Parse((pctRes.Display ?? pctRes.Integer)!, CultureInfo.InvariantCulture);
+                    setterExpected.Add((target, eid, pendingSetK, pendingSetBm, pct));
+                    pendingTarget = null;
+                }
+            }
+        }
+
+        Assert.Equal(256, scanExpected.Count);
+        Assert.Equal(11, setterExpected.Count);
+
+        using TableCursor rs = TableCursor.Open(cache, D, def, file.PageCount, file.Incarnation, out _)!;
+        Assert.Equal(IndexRefusal.None, rs.SetIndex("IX_K"));
+        ColumnDescriptor kCol = def.Columns.Single(c => c.Name == "K");
+
+        // Verify all 256 rows' exact ID and PercentPosition getter value.
+        for (int i = 0; i < scanExpected.Count; i++)
+        {
+            Assert.False(rs.Eof);
+            Assert.Equal(scanExpected[i].Id, Id(rs));
+            Assert.Equal(scanExpected[i].Pct, Percent(rs));
+            rs.MoveNext();
+        }
+        Assert.True(rs.Eof);
+
+        // Verify all 11 setter targets (0..99.9) match exact ID, K, Bookmark, and post-assign PercentPosition.
+        foreach ((float target, long expectedId, string expectedK, byte[] expectedBm, float expectedPct) in setterExpected)
+        {
+            Assert.Null(rs.SetPercentPosition(target));
+            Assert.Equal(expectedId, Id(rs));
+            Assert.Equal(expectedK, rs.Read(kCol).Value.Text);
+            Assert.Equal(expectedBm, rs.GetBookmark(out CursorFailure? bmFail));
+            Assert.Null(bmFail);
+            Assert.Equal(expectedPct, Percent(rs));
+        }
+
+        Assert.Equal(CursorFailure.OutOfRange, rs.SetPercentPosition(-1f));
+        Assert.Equal(CursorFailure.OutOfRange, rs.SetPercentPosition(101f));
+    }
 }

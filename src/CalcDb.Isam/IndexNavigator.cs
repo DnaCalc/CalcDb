@@ -422,28 +422,17 @@ public sealed class IndexNavigator
     }
 
     /// <summary>
-    /// Land on a leaf fraction <paramref name="leafPosition"/> in <c>[0, N_leaves)</c>
-    /// (R-CURSOR-1 CUR-POP, <c>evidence/r-q55-cat-pct/pct-sparse-and-indexed</c>:
-    /// leaf <c>k = floor(t)</c>, ordinal <c>trunc((t - k) * l)</c> on leaf <c>k</c>, skipping empty leaves if any).
+    /// Land on a 24-bit fixed-point leaf position (<paramref name="leafOrdinal"/>, <paramref name="rem24"/>)
+    /// (R-CURSOR-1 CUR-POP, <c>evidence/r-q90-ready-gate/percent-position-multileaf-index-accdb</c> <c>a9f9988558.a1</c>
+    /// and <c>evidence/r-q55-cat-pct/pct-sparse-and-indexed</c> <c>DL.IX_K</c>):
+    /// leaf <c>k = leafOrdinal</c>, ordinal <c>min((rem24 * (2 * l + 1)) &gt;&gt; 25, l - 1)</c> on leaf <c>k</c>,
+    /// skipping empty leaves if any.
     /// </summary>
-    public IndexPosition? AtLeafFraction(double leafPosition)
+    public IndexPosition? AtLeafPosition24(int leafOrdinal, long rem24)
     {
         LastFailure = null;
-        if (!double.IsFinite(leafPosition))
-        {
-            return null;
-        }
-        double floor = Math.Floor(leafPosition);
-        int k = floor <= 0.0
-            ? 0
-            : floor >= int.MaxValue
-                ? int.MaxValue
-                : (int)floor;
-        double frac = floor < 0.0
-            ? 0.0
-            : floor >= int.MaxValue
-                ? 1.0
-                : Math.Clamp(leafPosition - floor, 0.0, 1.0);
+        int k = Math.Max(leafOrdinal, 0);
+        long rem = Math.Clamp(rem24, 0L, 0xFFFFFFL);
         uint? first = LeftmostLeaf();
         if (first is not uint leaf)
         {
@@ -472,7 +461,7 @@ public sealed class IndexNavigator
             {
                 if (p.Count > 0)
                 {
-                    int ord = Math.Clamp((int)Math.Truncate(frac * p.Count), 0, p.Count - 1);
+                    int ord = Math.Clamp((int)((rem * ((2L * p.Count) + 1L)) >> 25), 0, p.Count - 1);
                     return At(leaf, ord, p);
                 }
                 return NextFrom(leaf, p) ?? (lastNonEmptyPage is not null ? At(lastNonEmptyLeaf, lastNonEmptyPage.Count - 1, lastNonEmptyPage) : null);

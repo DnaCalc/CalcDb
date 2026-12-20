@@ -359,9 +359,9 @@ public static class RowEncoder
             failure = "ALTER COLUMN row rewrite in a non-Jet4/ACE12 dialect is not recorded";
             return false;
         }
-        if (newColumn.IsMaskBoolean)
+        if (newColumn.IsMaskBoolean && newValue.IsNull)
         {
-            failure = $"ALTER COLUMN to Yes/No ({newColumn.Name}) row rewrite is not recorded";
+            failure = $"ALTER COLUMN to Yes/No ({newColumn.Name}) with Null value is not recorded";
             return false;
         }
         if (workBuffer.Length < MaxOrdinaryRowBytes)
@@ -433,7 +433,12 @@ public static class RowEncoder
         int fixedWidth = 0;
         int fixedDestOffset = 0;
         byte[]? fixedBytesToWrite = null;
-        if (newColumn.IsFixed)
+        if (newColumn.IsMaskBoolean)
+        {
+            // evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p5-b-yesno):
+            // ALTER COLUMN to Yes/No writes its truth bit in the row null bitmap without altering fixed data bytes.
+        }
+        else if (newColumn.IsFixed)
         {
             fixedWidth = NativeTypes.FixedWidth(newColumn.TypeCode) ?? newColumn.Length;
             fixedDestOffset = d.Row.FixedBase + newColumn.FixedOffset;
@@ -529,7 +534,8 @@ public static class RowEncoder
                 workBuffer[maskStart + (bit / 8)] |= (byte)(1 << (bit % 8));
             }
         }
-        if (!newValue.IsNull)
+        bool setNewMaskBit = newColumn.IsMaskBoolean ? newValue.Boolean : !newValue.IsNull;
+        if (setNewMaskBit)
         {
             workBuffer[maskStart + (newColumn.PhysicalNumber / 8)] |= (byte)(1 << (newColumn.PhysicalNumber % 8));
         }

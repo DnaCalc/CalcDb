@@ -570,14 +570,31 @@ public sealed partial class SchemaWriterTests
         Assert.Equal(tDefO.LogicalIndexes.Select(l => l.Name), tDef.LogicalIndexes.Select(l => l.Name));
         Assert.Equal(["IX_K", "PK_T"], tDef.LogicalIndexes.Select(l => l.Name).ToArray());
 
-        // Non-[A-Za-z0-9_] logical index name under 1033/1 stays honestly refused.
-        using var sRefuse = new Session(s.File.Snapshot(), exclusive: false);
-        SchemaOutcome nonAsciiIx = sRefuse.Writer().CreateIndex(
-            sRefuse.Workspace,
+        // Single-weight Latin-1 logical index name IX_ä under 1033/1 is now recorded in
+        // evidence/r-q90-ready-gate/sort-kana-and-general97-write-keys-accdb-mdb (72f3b3a08e.a1 p1-256),
+        // while multi-weight Latin-1 expansions (e.g. IX_Æ) stay honestly refused.
+        using var sAdmit = new Session(s.File.Snapshot(), exclusive: false);
+        sAdmit.CreateIndex(
             new CreateIndexRequest("T", new NewIndex("IX_ä", ["G"], PrimaryKey: false), SchemaRoute.Sql),
             ts);
-        Assert.False(nonAsciiIx.Succeeded);
-        Assert.NotNull(nonAsciiIx.Refused);
-        Assert.Contains("FMT1-INDEX-ENUM Open", nonAsciiIx.Refused.Value.NotWritten, StringComparison.Ordinal);
+        sAdmit.SyncExtent();
+        sAdmit.Close();
+        CatalogSnapshot catAdmit = CatalogBootstrap.Open(sAdmit.Cache, D, sAdmit.Pages, out _)!;
+        uint tPgAdmit = (uint)catAdmit.LocalTables(D).Single(e => e.Name == "T").Id;
+        TableDefinition tDefAdmit = TableDefDecoder.Decode(TableDefSegmentView.Open(tPgAdmit, p => CopyPage(sAdmit.Cache, p), D, 8, out _)!, tPgAdmit, D, out _)!;
+        Assert.Equal(["IX_ä", "IX_K", "PK_T"], tDefAdmit.LogicalIndexes.Select(l => l.Name).ToArray());
+
+        // Multi-weight Latin-1 expansions under 1033/1 (IX_Æ and IX_ü where U+00FC expands to UE) stay honestly refused.
+        foreach (string refusedName in new[] { "IX_Æ", "IX_ü" })
+        {
+            using var sRefuse = new Session(s.File.Snapshot(), exclusive: false);
+            SchemaOutcome nonAsciiIx = sRefuse.Writer().CreateIndex(
+                sRefuse.Workspace,
+                new CreateIndexRequest("T", new NewIndex(refusedName, ["G"], PrimaryKey: false), SchemaRoute.Sql),
+                ts);
+            Assert.False(nonAsciiIx.Succeeded);
+            Assert.NotNull(nonAsciiIx.Refused);
+            Assert.Contains("FMT1-INDEX-ENUM Open", nonAsciiIx.Refused.Value.NotWritten, StringComparison.Ordinal);
+        }
     }
 }

@@ -2654,15 +2654,19 @@ public static class DdlBinder
                     case DdlTypeKind.Memo:
                         targetType = NewFieldType.Memo;
                         break;
+                    case DdlTypeKind.YesNo:
+                        targetType = NewFieldType.YesNo;
+                        break;
                     default:
-                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' to type {alterCol.DataType.Kind} is not recorded (evidence/r-q44, r-q49, r-q85, and r-q89 record Long, Double, DateTime, Text, and Memo)");
+                        return BindOpen("NotModelled.DdlAlterTable", $"ALTER TABLE ALTER COLUMN '{existing.Name}' to type {alterCol.DataType.Kind} is not recorded (evidence/r-q44, r-q49, r-q85, r-q89, and r-q90 record Long, Double, DateTime, Text, Memo, and YesNo)");
                 }
                 bool sameTypeAndSize =
                     (existing.TypeCode == NativeTypes.Long && !existing.IsAutoNumber && targetType == NewFieldType.Long)
                     || (existing.TypeCode == NativeTypes.Double && targetType == NewFieldType.Double)
                     || (existing.TypeCode == NativeTypes.DateTime && targetType == NewFieldType.DateTime)
                     || (existing.TypeCode == NativeTypes.Text && targetType == NewFieldType.Text && existing.Length == targetSize * 2)
-                    || (existing.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Memo);
+                    || (existing.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Memo)
+                    || (existing.TypeCode == NativeTypes.Boolean && targetType == NewFieldType.YesNo);
                 if (sameTypeAndSize)
                 {
                     if (alterCol.DefaultExpression is not null)

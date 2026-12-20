@@ -644,7 +644,7 @@ public static class FieldNameComparison
 
     /// <summary>
     /// Constraint, index, and relationship name collision comparison: extends ASCII comparisons across recorded
-    /// locales while requiring FormC/OrdinalIgnoreCase and General (<c>1033/0</c>) agreement on non-ASCII pairs
+    /// locales while requiring FormC/OrdinalIgnoreCase and General (<c>1033/0</c>, <c>1033/1</c>) agreement on non-ASCII pairs
     /// (preserving <see cref="FieldNameClash.Undecided"/> on unrecorded pairs such as <c>[ae]</c> vs <c>[&#xE6;]</c>).
     /// </summary>
     public static FieldNameClash ConstraintNameLookupClashOf(
@@ -672,7 +672,7 @@ public static class FieldNameComparison
             undecided = null;
             return clash ? FieldNameClash.Duplicate : FieldNameClash.None;
         }
-        if (sortOrder is not { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 })
+        if (sortOrder is not { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 or 1 })
         {
             undecided = $"constraint/index name '{candidate}' against '{existing}' under sort order {sortOrder?.ToString() ?? "unknown"}: non-ASCII comparison is not recorded";
             return FieldNameClash.Undecided;
@@ -694,7 +694,7 @@ public static class FieldNameComparison
         bool generalMatch = general == FieldNameClash.Duplicate;
         if (ordinalCi != generalMatch)
         {
-            undecided = $"constraint/index name '{candidate}' against '{existing}': FormC/OrdinalIgnoreCase and General (1033/0) sort order disagree";
+            undecided = $"constraint/index name '{candidate}' against '{existing}': FormC/OrdinalIgnoreCase and General ({sortOrder}) sort order disagree";
             return FieldNameClash.Undecided;
         }
         return generalMatch ? FieldNameClash.Duplicate : FieldNameClash.None;
