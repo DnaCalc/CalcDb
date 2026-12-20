@@ -43,19 +43,12 @@ public sealed unsafe class Wave148DaoDefSqlSelectReplayTests(ITestOutputHelper o
         ReplayRecord(question, expectedNotModelledCalls: null);
 
     [Fact]
-    public void Str_group_distinct_order_union_replays_all_11_deterministic_queries_and_keeps_4_unstable_sort_distinct_union_refused()
+    public void Str_group_distinct_order_union_replays_all_15_queries_verbatim()
     {
         // evidence/r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1):
-        // Calls 7, 28, 35, 42, 49, 56, 63, 77, 84, 91, 105 match ACE verbatim (including GROUP BY Text/Memo <= 255 and Min/Max).
-        // Calls 14, 21, 70, 98 (SELECT DISTINCT over 38 rows and UNION over 76 rows) hit ACE's >= 16-row unstable sort
-        // (r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold) and stay honestly refused as NotModelled.RepresentativeSpelling.
-        ReplayRecord("str-group-distinct-order-union", expectedNotModelledCalls: new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["14"] = "NotModelled.RepresentativeSpelling",
-            ["21"] = "NotModelled.RepresentativeSpelling",
-            ["70"] = "NotModelled.RepresentativeSpelling",
-            ["98"] = "NotModelled.RepresentativeSpelling",
-        });
+        // Wave 159 Track 2 implemented ACE 16's >= 16-row quicksort representative spelling, so all 15/15 queries
+        // (including calls 14, 21, 70, 98 over 38/76 rows) now match ACE 16 verbatim.
+        ReplayRecord("str-group-distinct-order-union", expectedNotModelledCalls: null);
     }
 
     private void ReplayRecord(string question, IReadOnlyDictionary<string, string>? expectedNotModelledCalls)
