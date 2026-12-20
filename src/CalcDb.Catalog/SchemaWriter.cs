@@ -1149,6 +1149,7 @@ public sealed partial class SchemaWriter
                     if (f.FixedLayout)
                     {
                         bool admittedAdoFixedText = !isJet4Mdb
+                            && !exclusiveSession
                             && request.Route == SchemaRoute.Ado
                             && !f.Required
                             && !f.UnicodeCompression
@@ -1380,6 +1381,17 @@ public sealed partial class SchemaWriter
             if (lvalCount > 0)
             {
                 return new SchemaRefusal(null, "CREATE TABLE combining BIGINT/DATETIME2 with Memo/OLE columns is not recorded");
+            }
+        }
+        if (request.Route == SchemaRoute.Sql && request.Fields.Any(static f => f.FixedLayout))
+        {
+            if (requiredFields.Count > 0 || lvalCount > 0 || bigIntCount > 0 || dateTime2Count > 0)
+            {
+                return new SchemaRefusal(null, $"CREATE TABLE combining SQL fixed-layout CHAR with NOT NULL ({requiredFields.Count}), Memo/OLE ({lvalCount}), or BIGINT/DATETIME2 ({bigIntCount + dateTime2Count}) columns is not recorded (evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
+            }
+            if (fixedBytes > _d.PageSize - 64)
+            {
+                return new SchemaRefusal(null, $"CREATE TABLE SQL fixed-layout CHAR row width ({fixedBytes} bytes) exceeds ordinary single-page row capacity ({_d.PageSize - 64} bytes)");
             }
         }
         if (fixedBytes > ushort.MaxValue)
@@ -1669,11 +1681,11 @@ public sealed partial class SchemaWriter
                 && requiredFields.Count == 0;
             if (fk.IsGeneratedName && !isRecordedNoPkFk)
             {
-                return new SchemaRefusal(null, $"unnamed FOREIGN KEY '{fk.Name}' outside shared ACCDB SQL CREATE TABLE without PRIMARY KEY is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)");
+                return new SchemaRefusal(null, $"unnamed FOREIGN KEY '{fk.Name}' outside shared ACCDB/Jet 4 MDB SQL CREATE TABLE without PRIMARY KEY is not recorded (evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
             }
             if (request.AllIndexes.Count != 1 && !(request.Route == SchemaRoute.Ado && request.AllIndexes.Count == 2) && !isRecordedNoPkFk)
             {
-                return new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or PRIMARY KEY + UNIQUE on ADO, or shared ACCDB SQL 1-col Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb)");
+                return new SchemaRefusal(null, "CREATE TABLE with FOREIGN KEY requires one single-column PRIMARY KEY (or PRIMARY KEY + UNIQUE on ADO, or shared ACCDB SQL 1-col Long FK / unnamed Jet 4 MDB SQL 1-col Long FK without PK: evidence/r-q34-ddl-sweep/fk-*, evidence/r-q50-jk44-ddl-vis/ddl-multi-constraint-table-*, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb)");
             }
             if (lvalCount > 0 && request.AllIndexes.Count > 1)
             {
@@ -4553,7 +4565,9 @@ public sealed partial class SchemaWriter
             && !index.PrimaryKey
             && !index.DisallowNull
             && !index.IgnoreNull
-            && !index.IsGeneratedName;
+            && !index.IsGeneratedName
+            && index.Fields.Count == 1
+            && (index.Descending is null || index.Descending.Count == 0 || !index.Descending[0]);
         if (ExistingIndexesRefusal(table, index, request.Route, allowLogicalGap: allowSqlUniqueLogicalGap) is { } existingRefusal)
         {
             return new SchemaOutcome(existingRefusal, default, _pageCount);
@@ -4942,12 +4956,13 @@ public sealed partial class SchemaWriter
         // CREATE [UNIQUE / WITH IGNORE NULL / DISALLOW NULL / PRIMARY / DESC / non-unique ACCDB] INDEX and DAO Indexes.Append
         // reserve the 32-page session extent on page 1 on first global-map activity (non-unique SQL MDB DESC proven in r-q56;
         // non-unique SQL ACCDB ASC proven in r-q57 IX_N).
+        bool hasLogicalIndexGap = table.LogicalIndexes.Any(li => li.Number >= table.LogicalIndexes.Count);
         bool allowFreeInsideExtentForSingleLeafPk =
             !isJet4Mdb
             && !workspace.IsExclusiveSession(_cache)
             && workspace.Depth == 0
             && request.Route == SchemaRoute.Sql
-            && (index.PrimaryKey || allowSqlUniqueLogicalGap);
+            && (index.PrimaryKey || (allowSqlUniqueLogicalGap && hasLogicalIndexGap));
         // evidence/r-q87-ready-gate/ddl-text0-and-2col-desc-index-accdb-mdb (087e46efe3.a1 mdb-p2->mdb-p3, accdb-p2->accdb-p3):
         // 2-column (Text ASC, DateTime DESC) non-unique SQL CREATE INDEX reserves the 32-page session extent on page 1
         // on first global-map activity (+1 on CREATE INDEX, +1 on Close = +2 on 0xE02) in both ACCDB and Jet 4 MDB.
@@ -5801,6 +5816,9 @@ public sealed partial class SchemaWriter
                 || request.Route != SchemaRoute.Sql
                 || table.TableType != 0x4E
                 || table.Segments.Count > 1
+                || table.MaxColumns != table.Columns.Count
+                || table.LongValueMaps.Count > 0
+                || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null)
                 || f.Type != NewFieldType.Text
                 || f.Required
                 || f.DefaultValue is not null
@@ -5831,6 +5849,8 @@ public sealed partial class SchemaWriter
                 || request.Route != SchemaRoute.Sql
                 || table.TableType != 0x4E
                 || table.Segments.Count > 1
+                || table.LongValueMaps.Count > 0
+                || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null)
                 || f.Type != NewFieldType.Long
                 || f.Required
                 || f.DefaultValue is not null
@@ -6132,6 +6152,7 @@ public sealed partial class SchemaWriter
         // after earlier ALTER COLUMN / DROP COLUMN leave an abandoned fixed-offset gap (e.g. [4..12)), ACE places a newly
         // added fixed-width column at the first free fixed-offset gap wide enough to hold it (fixOff=4 for XB LONG).
         int newFixedOffset = fixedEnd;
+        bool foundInteriorFixedGap = false;
         if (liveFixedIntervals is not null && f.Type == NewFieldType.Long)
         {
             liveFixedIntervals.Sort(static (a, b) => a.Start.CompareTo(b.Start));
@@ -6141,6 +6162,7 @@ public sealed partial class SchemaWriter
                 if (start - cursor >= 4)
                 {
                     newFixedOffset = cursor;
+                    foundInteriorFixedGap = true;
                     break;
                 }
                 if (end > cursor)
@@ -6214,7 +6236,7 @@ public sealed partial class SchemaWriter
             default:
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN of unrecorded type {f.Type}"), default, _pageCount);
         }
-        if (addedFixedBytes > 0 && table.MaxColumns > table.Columns.Count && !hasInlineFk)
+        if (addedFixedBytes > 0 && table.MaxColumns > table.Columns.Count && !(hasInlineFk && foundInteriorFixedGap))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN fixed-width column '{f.Name}' after DROP COLUMN (MaxColumns={table.MaxColumns} > Columns.Count={table.Columns.Count}) is not recorded (evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb and excl-alter-add-drop-mdb record variable-width TEXT after DROP COLUMN)"), default, _pageCount);
         }
@@ -7305,16 +7327,22 @@ public sealed partial class SchemaWriter
                 }
             }
             bool hasLargeFixedGap = false;
+            int interiorGapBytes = 0;
             if (liveFixedForGap is not null)
             {
                 liveFixedForGap.Sort(static (a, b) => a.Start.CompareTo(b.Start));
                 int cursor = 0;
                 foreach ((int start, int end) in liveFixedForGap)
                 {
-                    if (start - cursor >= 8)
+                    if (start > cursor)
                     {
-                        hasLargeFixedGap = true;
-                        break;
+                        int gap = start - cursor;
+                        interiorGapBytes += gap;
+                        if (gap >= 8)
+                        {
+                            hasLargeFixedGap = true;
+                            break;
+                        }
                     }
                     if (end > cursor)
                     {
@@ -7322,7 +7350,12 @@ public sealed partial class SchemaWriter
                     }
                 }
             }
-            if (droppedCols != droppedVarCols && !(targetType == NewFieldType.DateTime && col.TypeCode == NativeTypes.Boolean && !hasLargeFixedGap))
+            if (droppedCols != droppedVarCols
+                && !(targetType == NewFieldType.DateTime
+                    && col.TypeCode == NativeTypes.Boolean
+                    && droppedCols - droppedVarCols == 1
+                    && interiorGapBytes is > 0 and < 8
+                    && !hasLargeFixedGap))
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' to fixed {targetType} after an earlier dropped/altered fixed column (MaxColumns={spec.MaxColumns}, Columns={spec.Columns.Count}, DroppedVar={droppedVarCols}) is not recorded"), default, _pageCount);
             }
@@ -7490,7 +7523,7 @@ public sealed partial class SchemaWriter
                 sessionReserved,
                 useSessionExtentReservation,
                 out extent));
-        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted) || flushedQueryDef, RowsAffected: accepted.Accepted ? rowRewrites.Count : 0);
+        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted) || flushedQueryDef, RowsAffected: accepted.Accepted && request.Route == SchemaRoute.Sql ? rowRewrites.Count : 0);
     }
 
     private CompiledChange CompileReseedCounter(
@@ -9887,6 +9920,12 @@ public sealed partial class SchemaWriter
         {
             // evidence/r-q89-ready-gate/ddl-alter-col-datetime-drop-constraint-and-fk-accdb (5fb76f825f.a1 p2-alter-dt):
             // Long 1,2,3 -> VT_DATE 1.0,2.0,3.0; YesNo -1,0,0 -> VT_DATE -1.0,0.0,0.0.
+            if (oldVal.Kind == NativeKind.Long && oldVal.Integer is < -657434 or > 2958465)
+            {
+                failure = $"converting out-of-range Long value {oldVal.Integer} to DateTime is not recorded (OLE Automation date range is -657434..2958465)";
+                encoded = default;
+                return false;
+            }
             double oaDate = oldVal.Kind == NativeKind.Long
                 ? (double)oldVal.Integer
                 : (oldVal.Boolean ? -1.0 : 0.0);

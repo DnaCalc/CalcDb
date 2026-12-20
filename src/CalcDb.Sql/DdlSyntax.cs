@@ -43,7 +43,7 @@ public enum DdlTypeKind : byte
 }
 
 /// <summary>A parsed column data type with optional Text/Binary length, Counter (seed, increment), or ADO Decimal (precision, scale).</summary>
-public sealed record DdlDataType(DdlTypeKind Kind, int? Size = null, int? Seed = null, int? Increment = null, int? Precision = null, int? Scale = null);
+public sealed record DdlDataType(DdlTypeKind Kind, int? Size = null, int? Seed = null, int? Increment = null, int? Precision = null, int? Scale = null, bool IsAnsiNChar = false);
 
 /// <summary>Column nullability clause (<c>NULL</c>, <c>NOT NULL</c>, or omitted).</summary>
 public enum DdlNullability : byte
@@ -1255,9 +1255,11 @@ public static class DdlParser
                 return null;
             }
             DdlTypeKind kind;
+            bool isAnsiNChar = false;
             if (allowAnsi92 && TryGetAdoAnsi92Type(word, out DdlTypeKind adoKind))
             {
                 kind = adoKind;
+                isAnsiNChar = kind == DdlTypeKind.FixedText;
             }
             else if (!TypeKeywords.TryGetValue(word, out kind))
             {
@@ -1276,10 +1278,10 @@ public static class DdlParser
                         return null;
                     }
                     failure = null;
-                    return new DdlDataType(kind, Size: size);
+                    return new DdlDataType(kind, Size: size, IsAnsiNChar: isAnsiNChar);
                 }
                 failure = null;
-                return new DdlDataType(kind);
+                return new DdlDataType(kind, IsAnsiNChar: isAnsiNChar);
             }
 
             if (kind == DdlTypeKind.Counter)

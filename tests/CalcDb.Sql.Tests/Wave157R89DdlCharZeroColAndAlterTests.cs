@@ -279,6 +279,12 @@ public sealed class Wave157R89DdlCharZeroColAndAlterTests
                 ActionExecutor.Execute("CREATE TABLE BadCharUq (K LONG, C CHAR(10) UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("CREATE TABLE BadCharPk (K LONG CONSTRAINT PK_Bc PRIMARY KEY, C CHAR(10))", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("CREATE TABLE BadCharSibNn (K LONG NOT NULL, C CHAR(10))", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("CREATE TABLE BadCharMemo (C CHAR(10), M MEMO)", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.DdlFieldType",
+                ActionExecutor.Execute("CREATE TABLE BadCharAdo (K LONG, C CHAR(10))", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlAlterTable",
                 ActionExecutor.Execute("ALTER TABLE At ADD COLUMN C1 CHAR(10)", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlAlterTable",
@@ -328,6 +334,27 @@ public sealed class Wave157R89DdlCharZeroColAndAlterTests
                 ActionExecutor.Execute("ALTER TABLE At ALTER COLUMN B DATETIME", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("ALTER TABLE At ALTER COLUMN ID DATETIME", db, DbFailOnError).Failure?.NotModelled);
+
+            // Gate 4 boundary checks: out-of-range Long -> DateTime, trailing dropped fixed column -> Boolean/DateTime & inline FK, and dropped/Memo tables on inline UNIQUE.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE OorDt (ID LONG, B LONG)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO OorDt (ID, B) VALUES (1, 5000000)", db, DbFailOnError).Succeeded);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("ALTER TABLE OorDt ALTER COLUMN B DATETIME", db, DbFailOnError).Failure?.NotModelled);
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE TrailDrop (ID LONG, X1 DOUBLE, B2 YESNO)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE TrailDrop DROP COLUMN X1", db, DbFailOnError).Succeeded);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("ALTER TABLE TrailDrop ALTER COLUMN B2 DATETIME", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("ALTER TABLE TrailDrop ADD COLUMN XA TEXT(5) UNIQUE", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("ALTER TABLE TrailDrop ADD COLUMN XB LONG REFERENCES One (ID)", db, DbFailOnError).Failure?.NotModelled);
+
+            Assert.True(ActionExecutor.Execute("CREATE TABLE MemoHost (ID LONG, M MEMO)", db, DbFailOnError).Succeeded);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("ALTER TABLE MemoHost ADD COLUMN XA TEXT(5) UNIQUE", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.SchemaWriter",
+                ActionExecutor.Execute("ALTER TABLE MemoHost ADD COLUMN XB LONG REFERENCES One (ID)", db, DbFailOnError).Failure?.NotModelled);
 
             // BeginTrans boundaries: 0-column CREATE TABLE and CHAR CREATE TABLE stay refused inside BeginTrans.
             Assert.Null(db.Workspace.BeginTrans());

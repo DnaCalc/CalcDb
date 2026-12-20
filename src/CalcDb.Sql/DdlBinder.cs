@@ -645,6 +645,7 @@ public static class DdlBinder
                             && col.DefaultExpression is null
                             && col.Constraints.Count == 0;
                         bool admittedAdoNChar = route == SchemaRoute.Ado
+                            && col.DataType.IsAnsiNChar
                             && !required
                             && !col.WithCompression
                             && col.DefaultExpression is null;
