@@ -446,8 +446,9 @@ public sealed class Wave147R86DdlFkUqCounterTests
                 ActionExecutor.Execute("CREATE TABLE UqMdb (A LONG UNIQUE)", mdb, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.SchemaWriter",
                 ActionExecutor.Execute("CREATE TABLE FkMdb (B LONG, CONSTRAINT FK_Mdb FOREIGN KEY (B) REFERENCES P1 (A))", mdb, DbFailOnError).Failure?.NotModelled);
-            Assert.Equal("NotModelled.SchemaWriter",
-                ActionExecutor.Execute("CREATE TABLE FkAnonMdb (B LONG REFERENCES P1 (A))", mdb, DbFailOnError).Failure?.NotModelled);
+            // evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb (f7209ae831.a1 mdb-p3 Cc29):
+            // unnamed 1-col Long FK without PK on shared Jet 4 MDB is now admitted; named no-PK FK on MDB stays refused.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE FkAnonMdb (B LONG REFERENCES P1 (A))", mdb, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlMultiDropTable",
                 ActionExecutor.Execute("DROP TABLE T1, T2", mdb, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.SchemaWriter",

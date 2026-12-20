@@ -274,7 +274,10 @@ public static class DdlParser
         ["TIME"] = DdlTypeKind.DateTime,
         ["TIMESTAMP"] = DdlTypeKind.DateTime,
         ["TEXT"] = DdlTypeKind.Text,
-        ["CHAR"] = DdlTypeKind.Text,
+        // evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb (f7209ae831.a1 accdb-p1, mdb-p1),
+        // evidence/r-def-expr-sql/ddl-type-names-accdb, ddl-type-names-mdb (Dt34, Dt35):
+        // SQL CHAR / CHAR(n) creates a fixed-width Text column (Type=10, Size=255/n, Attributes=1 dbFixedField).
+        ["CHAR"] = DdlTypeKind.FixedText,
         ["STRING"] = DdlTypeKind.Text,
         ["VARCHAR"] = DdlTypeKind.Text,
         ["ALPHANUMERIC"] = DdlTypeKind.Text,
