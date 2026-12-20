@@ -18,8 +18,8 @@ namespace CalcDb.Com.Tests;
 /// Wave 157 Track 2 COM replay tests covering:
 /// <list type="bullet">
 /// <item><c>hq95</c>: ADO single-source <c>BoundSelect</c> metadata and shape classification (no SQL re-parse in
-/// <c>CalcDb.Com.Ado</c>) for unary <c>-Decimal</c>, <c>Now()</c>, <c>NotModelled.AdoDecimalExpressionMetadata</c>, and
-/// all <c>AdoSelectShape</c> forms.</item>
+/// <c>Recordset.BuildSelectColumns</c> or <c>AdoFields.FromSelectColumn</c>) for unary <c>-Decimal</c>, <c>Now()</c>,
+/// <c>NotModelled.AdoDecimalExpressionMetadata</c>, and all <c>AdoSelectShape</c> forms.</item>
 /// <item><c>evidence/r-q89-ready-gate/timer-and-find-indexed-text-accdb</c> (<c>baa537adde.a1</c>): full replay of
 /// <c>Timer()</c> in DAO SELECT, DAO FindFirst, attached <c>TableDef</c> <c>Field.DefaultValue = "=Timer()"</c> on
 /// <c>DOUBLE</c>, and ADO SELECT, plus DAO dynaset <c>FindFirst</c>/<c>FindNext</c>/<c>FindLast</c>/<c>FindPrevious</c>

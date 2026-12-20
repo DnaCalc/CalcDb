@@ -4338,8 +4338,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
 
         /// <summary>
-        /// CUR-FIND indexed Text (qualified.md): unrecorded combinations — non-equality or swapped-operand doubled delimiters,
-        /// NOT LIKE with doubled delimiter or <c>*</c>, and non-ASCII patterns — stay named NotModelled.FindIndexedText.
+        /// CUR-FIND indexed Text (qualified.md): unrecorded combinations — non-equality or swapped-operand doubled delimiters
+        /// or empty-string literals on indexed Text, NOT LIKE with doubled delimiter or <c>*</c>, and non-ASCII patterns —
+        /// stay named NotModelled.FindIndexedText.
         /// </summary>
         private void CheckIndexedText(SyntaxNode left, SyntaxNode right, bool like)
         {
@@ -4353,9 +4354,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 return;
             }
-            if (literal.DoubledDelimiter || (like && (literal.Text == "*" || !System.Text.Ascii.IsValid(literal.Text))))
+            if (literal.DoubledDelimiter
+                || (!like && literal.Text is "" && column.Column.TypeCode == NativeTypes.Text)
+                || (like && (literal.Text == "*" || !System.Text.Ascii.IsValid(literal.Text))))
             {
-                throw Open("NotModelled.FindIndexedText", $"{column.Column.Name} leads an index: a literal with a doubled delimiter, Like '*' or a non-ASCII pattern is answered by a rule not identified (qualified.md CUR-FIND indexed Text)");
+                throw Open("NotModelled.FindIndexedText", $"{column.Column.Name} leads an index: a literal with a doubled delimiter, empty string, Like '*' or a non-ASCII pattern is answered by a rule not identified (qualified.md CUR-FIND indexed Text)");
             }
         }
     }

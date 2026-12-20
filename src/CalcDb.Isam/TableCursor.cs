@@ -1359,13 +1359,16 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
 }
 
 /// <summary>
-/// CalcDb's landing for a PercentPosition assigned to a table-type recordset in storage order, named as an approximation
-/// (R-CURSOR-1 CUR-POP, open in qualified.md): the getter's inverse. With t = percent * pages / 100 it takes the live row
-/// of rank floor((t - floor t) * live rows) on the page of ordinal floor t, or the first live row after that page; t
-/// below 0 gives the first row and t at or past the last page the last row. Outside one row of the end page beyond
-/// either end it refuses (3001). This is ACE's answer on a one-page table (r-cursor-1b/percent-assign,
-/// percent-assign-bounds) and not on larger ones, where ACE lands on rows its getter does not give back
-/// (r-cursor-1-pct/assign-fresh-*); a null result means the last row.
+/// Landing for a PercentPosition assigned to a table-type recordset in storage order (R-CURSOR-1 CUR-POP, x6bq Open 1).
+/// For in-range values (0 &lt;= t &lt; pages where t = percent * pages / 100), quantizes percent via
+/// m = trunc(percent * RecordCount / 100), p24 = (m &lt;&lt; 24) / RecordCount, k = (p24 * pages) &gt;&gt; 24,
+/// lands on usage-map page max(k - 1, 0) (skipping empty pages forward), and picks live-row rank
+/// min((((p24 * (k + 1)) &amp; 0xFFFFFF) * (2 * live + 1)) &gt;&gt; 25, live - 1). Matches ACE across single-page
+/// (r-cursor-1b/percent-assign, percent-assign-bounds) and multi-page tables (r-cursor-1-pct/assign-fresh-u,
+/// assign-fresh-h, assign-fresh-g, r-cursor-1-pct2, r-cursor-1-pct3, r-cursor-1-pct4, r-cursor-1b/percent-table-pages,
+/// r-q63, r-q72-q3, evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb 06a1fb34c1.a1);
+/// t below 0 within one row of the first non-empty page gives the first row, t at or past pages within one row of a
+/// non-empty page gives null (last row), and values outside those bounds refuse (3001).
 /// </summary>
 internal static class StoragePercentLanding
 {

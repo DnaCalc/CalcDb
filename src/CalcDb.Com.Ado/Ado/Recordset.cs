@@ -92,7 +92,6 @@ internal enum AdoSelectShape : byte
     DistinctRow,
     TopPercent,
     TopWithoutOrderBy,
-    Other,
 }
 
 /// <summary>Backing source kind that opened a <see cref="RecordsetObject"/> (before any static/client materialization).</summary>

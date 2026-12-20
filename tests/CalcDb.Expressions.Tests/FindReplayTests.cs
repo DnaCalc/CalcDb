@@ -70,8 +70,8 @@ public sealed class FindReplayTests(ITestOutputHelper output)
             "timer-and-find-indexed-text-accdb",
             "r-q89-ready-gate.timer-and-find-indexed-text-accdb.baa537adde.a1.json");
         EvidenceRecord rec = EvidenceJson.Read<EvidenceRecord>(recPath);
-        byte[] p0Bytes = ReconstructKeptFile(rec, ".accdb");
-        var db = new Fixture(p0Bytes);
+        byte[] p1Bytes = ReconstructKeptFile(rec, ".accdb");
+        var db = new Fixture(p1Bytes);
         TableDefinition tx = db.Table("Tx")!;
         ColumnDescriptor idCol = tx.FindColumn("ID")!;
         ColumnDescriptor sCol = tx.FindColumn("S")!;
@@ -90,6 +90,12 @@ public sealed class FindReplayTests(ITestOutputHelper output)
             Assert.True(indexed.NoMatch);
             Assert.Equal(1L, indexed.Read(idCol).Value.Integer);
             Assert.Equal("Alpha", indexed.Read(sCol).Value.Text);
+
+            // Unrecorded swapped-operand / non-equality empty-string forms on indexed Text refuse as NotModelled.FindIndexedText.
+            Assert.Null(FindCriteria.Bind("'' = S", new ExpressionSchema(tx), ctx, out ExpressionFailure? swappedFail));
+            Assert.Equal("NotModelled.FindIndexedText", swappedFail?.NotModelled);
+            Assert.Null(FindCriteria.Bind("S <> ''", new ExpressionSchema(tx), ctx, out ExpressionFailure? neqFail));
+            Assert.Equal("NotModelled.FindIndexedText", neqFail?.NotModelled);
         }
 
         // Control: same table schema with no index leading on S matches row 6 (ID=6, '').
