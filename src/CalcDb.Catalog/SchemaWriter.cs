@@ -855,9 +855,32 @@ public sealed partial class SchemaWriter
                 f.Expression is null
                 && !f.AutoIncr
                 && f.Type is NewFieldType.Text or NewFieldType.Long or NewFieldType.Memo or NewFieldType.DateTime);
-        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclCounterScalarProps && !isExclGuidAutoIncr && !isExclCalculated && !isExclLongWithDraftPk && !allowExclusiveMultiFieldRollbackPrefix)
+        // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 113 T1Ix, 163 T2Ix):
+        // exclusive ACCDB TableDefs.Append with Counter + Byte/Short/Double/DateTime/Text columns and 1-2 draft indexes
+        // (PrimaryKey on Counter, optionally followed by a named ascending non-unique Text index).
+        bool isExclCounterWithDraftIndexes = !isJet4Mdb
+            && request.Fields.Count >= 2
+            && request.Fields[0].Type == NewFieldType.Counter
+            && request.ForeignKey is null
+            && request.CheckConstraint is null
+            && request.ValidationRule is null
+            && request.ValidationText is null
+            && request.AllIndexes.Count is 1 or 2
+            && request.AllIndexes[0] is { PrimaryKey: true, Unique: true, DisallowNull: false, IgnoreNull: false, Fields.Count: 1 }
+            && request.Fields.All(static f =>
+                f.Expression is null
+                && !f.Required
+                && !f.AllowZeroLength
+                && f.DefaultValue is null
+                && f.ValidationRule is null
+                && f.ValidationText is null
+                && !f.UnicodeCompression)
+            && request.Fields.Skip(1).All(static f =>
+                !f.AutoIncr
+                && f.Type is NewFieldType.Byte or NewFieldType.Short or NewFieldType.Double or NewFieldType.DateTime or NewFieldType.Text);
+        if (exclusiveSession && request.Route == SchemaRoute.Dao && !isExcl1Long && !isExclCounterText && !isExclCounterScalarProps && !isExclGuidAutoIncr && !isExclCalculated && !isExclLongWithDraftPk && !isExclCounterWithDraftIndexes && !allowExclusiveMultiFieldRollbackPrefix)
         {
-            return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text; r-q61 records ACCDB calculated and GUID AutoIncr 3001)");
+            return new SchemaRefusal(null, $"DAO TableDefs.Append with {request.Fields.Count} field(s) (first {request.Fields[0].Type}) in an exclusive session is not recorded (evidence/r-q41-create-session-counter/ddl-tabledefs-append-* records 1 Long field; r-q57-ready-gate/tdef-append-excl-counter-accdb records ACCDB Counter + Text; r-q61 records ACCDB calculated and GUID AutoIncr 3001; r-q77 records ACCDB Counter + scalar with 1-2 draft indexes)");
         }
         for (int i = 1; i < request.Fields.Count; i++)
         {
@@ -1337,9 +1360,9 @@ public sealed partial class SchemaWriter
         {
             if (request.Route == SchemaRoute.Dao)
             {
-                if (request.AllIndexes.Count != 1)
+                if (request.AllIndexes.Count != 1 && (isJet4Mdb || request.AllIndexes.Count != 2))
                 {
-                    return new SchemaRefusal(null, $"DAO draft TableDef with {request.AllIndexes.Count} indexes is not recorded (evidence/r-q52-ddl-make-domain/dao-idx-empty-* records 1 PRIMARY KEY index on draft TableDef)");
+                    return new SchemaRefusal(null, $"DAO draft TableDef with {request.AllIndexes.Count} indexes on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} is not recorded (evidence/r-q52-ddl-make-domain/dao-idx-empty-* records 1 PRIMARY KEY index on ACCDB/MDB; evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl records 2 draft indexes on ACCDB)");
                 }
             }
             else if (request.Route is not (SchemaRoute.Sql or SchemaRoute.Ado) || request.AllIndexes.Count > 2)
@@ -1461,11 +1484,32 @@ public sealed partial class SchemaWriter
                 if (request.AllIndexes.Count == 2)
                 {
                     NewIndex uq = request.AllIndexes[1];
-                    if (uq.PrimaryKey || !uq.Unique || uq.DisallowNull || uq.IgnoreNull
-                        || uq.Fields.Count is < 1 or > 2
-                        || (uq.Descending is not null && uq.Descending.Any(d => d)))
+                    // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1 calls 163, 263 T2Ix):
+                    // ACCDB DAO TableDefs.Append (exclusive and shared) records a 2nd named ascending non-unique single-column Text
+                    // draft index (IX_T on T, Flags=0x80) after a single-column PrimaryKey on Counter.
+                    bool isRecordedDaoSecondDraftIndex = !isJet4Mdb
+                        && request.Route == SchemaRoute.Dao
+                        && pk.PrimaryKey && pk.Unique && pk.Fields.Count == 1
+                        && request.Fields[firstPkIdx].Type == NewFieldType.Counter
+                        && !uq.PrimaryKey && !uq.Unique && !uq.DisallowNull && !uq.IgnoreNull && !uq.IsGeneratedName
+                        && uq.Fields.Count == 1
+                        && (uq.Descending is null || !uq.Descending[0])
+                        && firstLvalIdx < 0
+                        && request.ForeignKey is null
+                        && request.CheckConstraint is null
+                        && request.ValidationRule is null
+                        && request.ValidationText is null
+                        && request.Fields.All(static f => !f.Required && !f.AllowZeroLength && f.DefaultValue is null && f.ValidationRule is null && f.ValidationText is null && !f.UnicodeCompression && f.Expression is null)
+                        && TryMatchFieldName(uq.Fields[0], fieldNames, out int daoSecondIdx, out _)
+                        && daoSecondIdx > firstPkIdx
+                        && request.Fields[daoSecondIdx].Type == NewFieldType.Text;
+                    if (!isRecordedDaoSecondDraftIndex
+                        && (request.Route == SchemaRoute.Dao
+                            || uq.PrimaryKey || !uq.Unique || uq.DisallowNull || uq.IgnoreNull
+                            || uq.Fields.Count is < 1 or > 2
+                            || (uq.Descending is not null && uq.Descending.Any(d => d))))
                     {
-                        return new SchemaRefusal(null, "CREATE TABLE with a second index other than one named ascending UNIQUE constraint on 1-2 Long/Text columns after PRIMARY KEY is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
+                        return new SchemaRefusal(null, "CREATE TABLE with a second index other than one named ascending UNIQUE constraint on 1-2 Long/Text columns after PRIMARY KEY (or ACCDB DAO TableDefs.Append with a 2nd named ascending non-unique Text index after a Counter PrimaryKey: evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl) is not recorded (evidence/r-q34-ddl-sweep/uq-*, lval-pk-uq-alltypes-*)");
                     }
                     if (IndexRefusal(uq, fieldTypes, allowText: true) is { } uqRefused)
                     {
@@ -3142,11 +3186,13 @@ public sealed partial class SchemaWriter
             }
             else
             {
-                if (!exclusiveSession
+                bool allowSharedDaoDeferredContinuation = !exclusiveSession
                     && !request.Fields.Any(f => f.Expression is not null)
-                    && request.AllIndexes.Count == 0
+                    && (request.AllIndexes.Count == 0
+                        || (!IsJet4Mdb(PinCopy(0) ?? []) && request.AllIndexes.Count is 1 or 2))
                     && request.ForeignKey is null
-                    && !request.Fields.Any(static f => f.Type is NewFieldType.BigInt or NewFieldType.DateTime2))
+                    && !request.Fields.Any(static f => f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
+                if (allowSharedDaoDeferredContinuation)
                 {
                     // evidence/r-q49-dt2-draftprops/draft-field-defaults-*, draft-field-attrs-ordpos-*, draft-field-valrule-*:
                     // consecutive shared-session DAO TableDefs.Append calls absorb a still-pending TableDefAppend deferred
@@ -3264,37 +3310,57 @@ public sealed partial class SchemaWriter
 
         bool deferCatalogCountsAfterQueryDef = absorbedDeferred is { Kind: DeferredCatalogCommitKind.QueryDef };
         bool daoWithDraftIndexes = request.Route == SchemaRoute.Dao && request.AllIndexes.Count > 0;
+        bool isJet4MdbCreate = IsJet4Mdb(PinCopy(0) ?? []);
         // evidence/r-q49-dt2-draftprops/draft-field-defaults-*, draft-field-attrs-ordpos-*, draft-field-valrule-*,
         // draft-props-full-*, draft-props-errors-*, dt2-dao-createfield-addnew-accdb, r-q47/bi-dao-createfield-addnew-accdb:
         // on shared-session DAO TableDefs.Append, MSysObjects (page 2) counts update live only when the table has
         // DefaultValue, field/table ValidationRule, calculated Expression, BigInt, or DateTime2; plain/Required/AZL/OrdPos
-        // tables defer both page 2 (MSysObjects) and page 3 (MSysACEs) counts to Close.
+        // tables (and shared ACCDB draft-indexed tables) defer both page 2 (MSysObjects) and page 3 (MSysACEs) counts to Close.
         bool daoUpdatesObjectsCountsLive = request.ValidationRule is not null
             || request.Fields.Any(static f =>
                 f.DefaultValue is not null
                 || f.ValidationRule is not null
                 || f.Expression is not null
                 || f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
+        // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1
+        // after-shared-1ix-open, after-shared-2ix-open, after-shared-close) and
+        // evidence/r-q52-ddl-make-domain/dao-idx-empty-accdb (after-draft-tdf):
+        // shared ACCDB TableDefs.Append with 1-2 draft indexes (plain/Counter fields without live-count properties)
+        // writes the table (0 indexes) + LvProp commits synchronously with deferred MSysObjects/MSysACEs counts and a
+        // 32-page session extent reservation, then defers attaching the draft index(es) to the next burst
+        // TableDefs.Append Commit 1 (absorbed, +0 extra commits) or Close (+1 commit).
+        bool deferDaoDraftIndexes = daoWithDraftIndexes
+            && !exclusiveSession
+            && !isJet4MdbCreate
+            && workspace.Depth == 0
+            && !suppressDeferredTableDefAppend
+            && !deferCatalogCountsAfterQueryDef
+            && !daoUpdatesObjectsCountsLive;
         bool deferDaoObjectsCountsToClose = request.Route == SchemaRoute.Dao
             && !exclusiveSession
             && workspace.Depth == 0
             && !suppressDeferredTableDefAppend
             && !deferCatalogCountsAfterQueryDef
-            && !daoWithDraftIndexes
+            && (!daoWithDraftIndexes || deferDaoDraftIndexes)
             && !daoUpdatesObjectsCountsLive;
         bool deferDaoAcesCountsToClose = request.Route == SchemaRoute.Dao
             && !exclusiveSession
             && workspace.Depth == 0
             && !suppressDeferredTableDefAppend
             && !deferCatalogCountsAfterQueryDef
-            && !daoWithDraftIndexes;
+            && (!daoWithDraftIndexes || deferDaoDraftIndexes);
         bool deferCatalogCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferDaoObjectsCountsToClose);
         bool deferAcesCounts = !suppressDeferredTableDefAppend && (deferCatalogCountsAfterQueryDef || deferDaoAcesCountsToClose);
         bool allowedWithReserved =
             (request.Route is SchemaRoute.Sql or SchemaRoute.Ado && !request.IsMakeTable)
             || (hasDefault && preparedFk is null && !hasExtendedType)
             || (request.IsMakeTable && preparedFk is null && !request.Fields.Any(f => f.Required))
-            || (request.Route == SchemaRoute.Dao && !hasExtendedType && preparedFk is null && request.AllIndexes.Count == 0)
+            || (request.Route == SchemaRoute.Dao
+                && !hasExtendedType
+                && preparedFk is null
+                && (request.AllIndexes.Count == 0
+                    || (deferDaoDraftIndexes
+                        && (absorbedDeferred is { Kind: DeferredCatalogCommitKind.TableDefAppend } || flushedPriorDeferred))))
             || deferCatalogCountsAfterQueryDef;
         if (sessionReserved.Count > 0 && !allowedWithReserved)
         {
@@ -3339,11 +3405,11 @@ public sealed partial class SchemaWriter
                                 || (request.AllIndexes.All(i => i.PrimaryKey)
                                     && _catalog.LocalTables(_d).All(e => (e.Flags & unchecked((int)0x80000002)) != 0 || e.Name.StartsWith("MSys", StringComparison.OrdinalIgnoreCase)))
                                 || request.Fields.Any(f => f.Required || f.Type == NewFieldType.Guid)
-                                || (request.Route == SchemaRoute.Sql && IsJet4Mdb(PinCopy(0) ?? []))
+                                || (request.Route == SchemaRoute.Sql && isJet4MdbCreate)
                                 || workspace.ReleasesAtClose(_cache)))))
-                || (request.Route == SchemaRoute.Dao && !exclusiveSession && !daoWithDraftIndexes)
+                || (request.Route == SchemaRoute.Dao && !exclusiveSession && (!daoWithDraftIndexes || deferDaoDraftIndexes))
                 || deferCatalogCountsAfterQueryDef);
-        if (daoWithDraftIndexes && workspace.IsExclusiveSession(_cache) && IsJet4Mdb(PinCopy(0) ?? []))
+        if (daoWithDraftIndexes && workspace.IsExclusiveSession(_cache) && isJet4MdbCreate)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append with draft indexes in an exclusive session is not recorded (evidence/r-q52-ddl-make-domain/dao-idx-empty-accdb, dao-idx-empty-mdb record shared sessions)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
@@ -3438,15 +3504,73 @@ public sealed partial class SchemaWriter
         }
         if (daoWithDraftIndexes)
         {
-            // evidence/r-q52-ddl-make-domain/dao-idx-empty-accdb, dao-idx-empty-mdb (after-draft-tdf):
-            // ACE commits the table and its LvProp steps (including any LVAL spill on page 50), then appends the draft
-            // index (page 51, rewriting the TableDef synchronously so no trailing deferred TableDef commit remains).
             CatalogSnapshot? reloadedCatalog = CatalogBootstrap.Open(_cache, _d, extent, out CatalogFailure? reloadFail);
             if (reloadedCatalog is null)
             {
                 return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"DAO TableDefs.Append of {request.Name}: catalog reload before draft index failed: {reloadFail}"), extent, PublishedAny: true);
             }
             var idxWriter = new SchemaWriter(_cache, _d, reloadedCatalog, extent, _sortOrder, _overlay);
+            if (deferDaoDraftIndexes)
+            {
+                // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1
+                // after-shared-1ix-open, after-shared-2ix-open, after-shared-close) and r-q52/dao-idx-empty-accdb:
+                // queue the 1-2 draft indexes into DeferredCatalogCommit so open-session snapshots match ACE 16's
+                // write-behind disk image, a consecutive burst TableDefs.Append absorbs them into Commit 1 (+0 commits),
+                // and Database.Close (or any intervening write) flushes them in 1 commit before the Close commit.
+                IReadOnlyList<uint> afterStepsReserved = workspace.SessionReservedPages(_cache);
+                int idxCount = request.AllIndexes.Count;
+                bool contiguousReserved = afterStepsReserved.Count >= idxCount;
+                for (int i = 0; contiguousReserved && i < idxCount; i++)
+                {
+                    if (afterStepsReserved[i] != extent + (ulong)i)
+                    {
+                        contiguousReserved = false;
+                    }
+                }
+                if (!contiguousReserved)
+                {
+                    return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"DAO TableDefs.Append of {request.Name}: reserved extent lacks {idxCount} contiguous page(s) at {extent} for deferred draft indexes"), extent, PublishedAny: true);
+                }
+                uint[] leafPages = [.. afterStepsReserved.Take(idxCount)];
+                if (!idxWriter.TryBuildDraftIndexesPlan(request.Name, request.AllIndexes, leafPages, out List<PageEdit> deferredIdxEdits, out List<LockResource> deferredIdxFootprint, out string? planFail))
+                {
+                    return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"DAO TableDefs.Append of {request.Name}: deferred draft index plan failed: {planFail}"), extent, PublishedAny: true);
+                }
+                if (deferDaoObjectsCountsToClose)
+                {
+                    TableDefinition draftObjectsDef = _catalog.ObjectTable;
+                    int[] draftObjIdxIncrements = [.. draftObjectsDef.PhysicalIndexes.Select(i => i.Number)];
+                    workspace.AppendDeferredCloseEdits(_cache, [new PageEdit(draftObjectsDef.FirstPage, new TableDefUniqueCountsDelta(draftObjIdxIncrements, _d, rowCountDelta: 1), PageRole.Catalog)]);
+                }
+                if (deferDaoAcesCountsToClose && SystemTable("MSysACEs", out _) is { } draftAcesDef)
+                {
+                    int[] draftAceIdxIncrements = draftAcesDef.PhysicalIndexes.Count > 0 ? [draftAcesDef.PhysicalIndexes[0].Number] : [];
+                    workspace.AppendDeferredCloseEdits(_cache, [new PageEdit(draftAcesDef.FirstPage, new TableDefUniqueCountsDelta(draftAceIdxIncrements, _d, rowCountDelta: DefaultAdminSecurity.NewTableAces.Count), PageRole.Catalog)]);
+                }
+                workspace.SetDeferredCatalogCommit(
+                    _cache,
+                    new DeferredCatalogCommit(
+                        deferredIdxEdits,
+                        deferredIdxFootprint,
+                        Kind: DeferredCatalogCommitKind.TableDefAppend,
+                        QueuedAt: workspace.Clock(),
+                        PendingTableDefPage: null,
+                        ConsumedReservedPages: leafPages));
+                return new SchemaOutcome(null, accepted, extent, PublishedAny: true);
+            }
+            if (exclusiveSession)
+            {
+                // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1
+                // after-excl-1ix-close, after-excl-close) and r-q75/excl-ddl-alter-column-and-drop-counter-accdb:
+                // exclusive ACCDB attaches all 1-2 draft indexes in ONE commit (+1 on 0xE00), then Close adds +1.
+                SchemaOutcome batchOutcome = idxWriter.AttachExclusiveDraftIndexes(workspace, request.Name, request.AllIndexes);
+                extent = Math.Max(extent, batchOutcome.ExtentPages);
+                if (!batchOutcome.Succeeded)
+                {
+                    return new SchemaOutcome(batchOutcome.Refused, batchOutcome.Accepted, extent, PublishedAny: true);
+                }
+                return new SchemaOutcome(null, accepted, extent, PublishedAny: true);
+            }
             foreach (NewIndex draftIdx in request.AllIndexes)
             {
                 SchemaOutcome idxOutcome = idxWriter.CreateIndex(workspace, new CreateIndexRequest(request.Name, draftIdx, SchemaRoute.Dao), dateUpdateBits, acceptsError, fromDraftTableCreate: true);
@@ -13020,16 +13144,6 @@ public sealed partial class SchemaWriter
         aceRows = [];
         extent = _pageCount;
         var work = new Work(p);
-        if (absorbedDeferred is not null)
-        {
-            foreach (PageEdit edit in absorbedDeferred.Edits)
-            {
-                if (!work.Apply(edit))
-                {
-                    return work.NotWritten();
-                }
-            }
-        }
         bool hasDefault = request.Route == SchemaRoute.Ado && request.Fields.Any(f => f.DefaultValue is not null);
         // r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb (dcc762e017.a1 call 136 M_Dao2): on Jet 4 MDB, an
         // in-process peer session (M_Ado2) can extend the file past this session's still-reserved page-1 extent block;
@@ -13044,6 +13158,27 @@ public sealed partial class SchemaWriter
             reusableExtentSession: reusableExtentSession,
             allowInteriorReserved: allowInteriorReserved,
             allowPastExtentGap: allowPastExtentGap);
+        if (absorbedDeferred is not null)
+        {
+            if (absorbedDeferred.ConsumedReservedPages is { Count: > 0 } absorbedReserved)
+            {
+                foreach (uint expectedPage in absorbedReserved)
+                {
+                    if (work.Allocate(allocator, allowInteriorReserved: allowInteriorReserved, allowFreeInsideExtent: allowInteriorReserved) is not { } allocatedAbsorbed
+                        || allocatedAbsorbed != expectedPage)
+                    {
+                        return NotWritten($"absorbed deferred catalog page {expectedPage} did not match next reserved page");
+                    }
+                }
+            }
+            foreach (PageEdit edit in absorbedDeferred.Edits)
+            {
+                if (!work.Apply(edit))
+                {
+                    return work.NotWritten();
+                }
+            }
+        }
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
@@ -15380,9 +15515,10 @@ public sealed partial class SchemaWriter
         bool isSelfRef = CatalogRelationshipContext.NamesEqual(childTableName, fk.ReferencedTable);
         if (!fk.DontEnforce
             && !CanCompareLogicalIndexName(fk.Name)
-            && !(isDao && !isSelfRef && CanCompareHyphenatedDaoFkNameAgainstExisting(fk.Name, childTable)))
+            && !(isDao && !isSelfRef && (CanCompareHyphenatedDaoFkNameAgainstExisting(fk.Name, childTable)
+                || CanCompareBracedGuidDaoFkNameAgainstExisting(fk.Name, childTable, isJet4Mdb))))
         {
-            return new SchemaRefusal(null, $"FOREIGN KEY name '{fk.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders (FMT1-INDEX-ENUM Open)");
+            return new SchemaRefusal(null, $"FOREIGN KEY name '{fk.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names (and recorded hyphenated or ACCDB General 1033/0 braced-GUID DAO relation names) under supported sort orders (FMT1-INDEX-ENUM Open)");
         }
         if (isSelfRef && !isDao && route != SchemaRoute.Sql)
         {
@@ -15967,7 +16103,9 @@ public sealed partial class SchemaWriter
                 for (int i = 0; i < childTable.LogicalIndexes.Count; i++)
                 {
                     LogicalIndex li = childTable.LogicalIndexes[i];
-                    if (!CanCompareLogicalIndexName(li.Name) && !li.Name.StartsWith(".r", StringComparison.Ordinal))
+                    if (!CanCompareLogicalIndexName(li.Name)
+                        && !li.Name.StartsWith(".r", StringComparison.Ordinal)
+                        && !(isDao && !isSelfRef && CanCompareExistingBracedGuidDaoFkIndex(li, childTable, fk.Name, isJet4Mdb)))
                     {
                         return new SchemaRefusal(null, $"child table '{childTableName}' logical index '{li.Name}': logical index name sort order is recorded only for ASCII [A-Za-z0-9_] names under supported sort orders");
                     }
@@ -20104,5 +20242,239 @@ public sealed partial class SchemaWriter
             ObjectSemantics,
             p => CompileAlterDropColumn(p, entry, table, newTdefBytes, null, dateUpdateBits, null));
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted) || flushedPriorDeferred);
+    }
+
+    private bool TryBuildDraftIndexesPlan(
+        string tableName,
+        IReadOnlyList<NewIndex> draftIndexes,
+        IReadOnlyList<uint> leafPages,
+        out List<PageEdit> edits,
+        out List<LockResource> footprint,
+        out string? failure)
+    {
+        edits = [];
+        footprint = [];
+        failure = null;
+        if (FindTable(tableName) is not { } entry)
+        {
+            failure = $"table '{tableName}' was not found";
+            return false;
+        }
+        if (Table(entry, out string? tableFail) is not { } table)
+        {
+            failure = tableFail ?? $"table '{tableName}' could not be read";
+            return false;
+        }
+        if (table.Segments.Count != 1)
+        {
+            failure = $"{entry.Name}'s TableDef spans {table.Segments.Count} pages";
+            return false;
+        }
+        if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
+        {
+            failure = specFailure ?? $"{entry.Name}'s TableDef could not be converted";
+            return false;
+        }
+        if (PinCopy(table.FirstPage) is not { } storedSingle || !LiveTableDefMatchesStored(storedSingle, spec))
+        {
+            failure = $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its live re-encoding does not reproduce";
+            return false;
+        }
+        if (table.FreeMap.Page != table.OwnedMap.Page || PinCopy(table.OwnedMap.Page) is not { } mapPage)
+        {
+            failure = $"{entry.Name}'s maps are not on one readable map page";
+            return false;
+        }
+        if (!TryValidateSinglePageTableMaps(entry, table, mapPage, enforceMapRowLimit: true, out string? mapValidationFail))
+        {
+            failure = mapValidationFail;
+            return false;
+        }
+        byte[] updatedMap = mapPage.ToArray();
+        ulong baseSlot = _d.DataPage.RowCount.Read(updatedMap);
+        TableDefSpec updatedSpec = spec;
+        for (int i = 0; i < draftIndexes.Count; i++)
+        {
+            uint leaf = leafPages[i];
+            if (leaf >= InlineMapPageLimit)
+            {
+                failure = $"draft index leaf page {leaf} reaches inline map limit ({InlineMapPageLimit})";
+                return false;
+            }
+            byte[] mapRow = MapDeclaration.EncodeInline(0, [leaf], _d);
+            if (!DataPages.TryAppendRow(updatedMap, mapRow, _d, out byte actualSlot, out string? appendFail)
+                || actualSlot != (byte)(baseSlot + (ulong)i))
+            {
+                failure = appendFail ?? $"map row for draft index '{draftIndexes[i].Name}' landed at slot {actualSlot}";
+                return false;
+            }
+            updatedSpec = WithIndex(updatedSpec, draftIndexes[i], new RowLocator(table.OwnedMap.Page, actualSlot), leaf, entryCount: 0, uniqueEntryCount: 0);
+            edits.Add(new PageEdit(leaf, new WholePage(EmptyLeaf(table.FirstPage)), PageRole.Index));
+            footprint.Add(new LockResource(leaf, LockPurpose.IndexLeaf));
+        }
+        int encodedLen = EncodedTableDefLength(updatedSpec);
+        int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        if (encodedLen > maxSinglePage)
+        {
+            failure = $"{entry.Name}'s TableDef with {draftIndexes.Count} draft index(es) needs {encodedLen} bytes (single-page max {maxSinglePage})";
+            return false;
+        }
+        byte[] tdef = EncodeTableDefPreservingTail(updatedSpec, storedSingle);
+        edits.Add(new PageEdit(table.OwnedMap.Page, new WholePage(updatedMap), PageRole.Map));
+        footprint.Add(new LockResource(table.OwnedMap.Page, LockPurpose.Map));
+        edits.Add(new PageEdit(table.FirstPage, new WholePage(tdef), PageRole.Catalog));
+        footprint.Add(new LockResource(table.FirstPage, LockPurpose.TableDef));
+        return true;
+    }
+
+    private SchemaOutcome AttachExclusiveDraftIndexes(
+        TransactionCoordinator workspace,
+        string tableName,
+        IReadOnlyList<NewIndex> draftIndexes)
+    {
+        if (FindTable(tableName) is not { } entry)
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, $"table '{tableName}' was not found"), _pageCount);
+        }
+        if (Table(entry, out string? tableFail) is not { } table)
+        {
+            return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, tableFail ?? $"table '{tableName}' could not be read"), _pageCount);
+        }
+        ulong extent = _pageCount;
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileAttachExclusiveDraftIndexes(p, entry, table, draftIndexes, out extent));
+        return new SchemaOutcome(null, accepted, accepted.Accepted ? extent : _pageCount, PublishedAny: Published(accepted));
+    }
+
+    private CompiledChange CompileAttachExclusiveDraftIndexes(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        IReadOnlyList<NewIndex> draftIndexes,
+        out ulong extent)
+    {
+        extent = _pageCount;
+        var work = new Work(p);
+        var allocator = new PageAllocator(_cache, _d, _pageCount);
+        uint[] leafPages = new uint[draftIndexes.Count];
+        for (int i = 0; i < draftIndexes.Count; i++)
+        {
+            if (work.Allocate(allocator) is not { } leaf)
+            {
+                return work.NotWritten();
+            }
+            leafPages[i] = leaf;
+        }
+        if (!TryBuildDraftIndexesPlan(entry.Name, draftIndexes, leafPages, out List<PageEdit> edits, out _, out string? planFail))
+        {
+            return NotWritten(planFail ?? "draft index plan failed");
+        }
+        foreach (PageEdit edit in edits)
+        {
+            if (!work.Apply(edit))
+            {
+                return work.NotWritten();
+            }
+        }
+        extent = PageAllocator.ExtentOf(_cache, Math.Max(_pageCount, allocator.ExtentPages), p.Overlay);
+        return work.Change(
+            _cache,
+            [],
+            allocatedGlobalMapPages: [.. allocator.AllocatedPages],
+            baseExtentPages: Math.Max(_pageCount, allocator.ExtentPages));
+    }
+
+    /// <summary>
+    /// Exact 38-character ASCII braced GUID relation name (<c>{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}</c>), recorded in
+    /// <c>evidence/r-q77-lab-ready-gate/adox-columns-order-ado-find-skip-and-relations-order</c> (<c>5b8e327f08.a1</c>
+    /// calls 24–47, <c>RelC</c> page 52: <c>_Under &lt; {11111111-1111-1111-1111-111111111111} &lt; A_Rel &lt; M_Rel &lt; PK_RelC</c>).
+    /// </summary>
+    private static bool IsBracedGuidRelationName(string name)
+    {
+        if (name.Length != 38
+            || name[0] != '{'
+            || name[37] != '}'
+            || name[9] != '-'
+            || name[14] != '-'
+            || name[19] != '-'
+            || name[24] != '-')
+        {
+            return false;
+        }
+        for (int i = 1; i < 37; i++)
+        {
+            if (i is 9 or 14 or 19 or 24)
+            {
+                continue;
+            }
+            char c = name[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool IsRecordedBracedGuidNeighbour(string otherName) =>
+        CanCompareLogicalIndexName(otherName)
+        && otherName.Length > 0
+        && (otherName[0] == '_' || (otherName[0] >= 'A' && otherName[0] <= 'Z') || (otherName[0] >= 'a' && otherName[0] <= 'z'));
+
+    /// <summary>
+    /// Admits an ACCDB General 1033/0 braced-GUID DAO Relation name against existing logical indexes on
+    /// <paramref name="childTable"/> whose names are ASCII <c>[A-Za-z0-9_]</c> starting with <c>'_'</c> or
+    /// <c>[A-Za-z]</c> (<c>5b8e327f08.a1</c> <c>RelC</c>: <c>_Under &lt; {1111...} &lt; A_Rel &lt; M_Rel &lt; PK_RelC</c>).
+    /// Neighbours whose order against <c>'{'</c> or another braced GUID is unrecorded (digit-leading names, other
+    /// punctuation, or a second braced GUID on the same child table) remain refused.
+    /// </summary>
+    private bool CanCompareBracedGuidDaoFkNameAgainstExisting(string name, TableDefinition? childTable, bool isJet4Mdb)
+    {
+        if (isJet4Mdb
+            || childTable is null
+            || _sortOrder is not { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 }
+            || !IsBracedGuidRelationName(name))
+        {
+            return false;
+        }
+        foreach (LogicalIndex existing in childTable.LogicalIndexes)
+        {
+            if (!IsRecordedBracedGuidNeighbour(existing.Name))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Admits an existing braced-GUID FK logical index on <paramref name="childTable"/> when adding a subsequent
+    /// ACCDB General 1033/0 DAO Relation whose name starts with <c>'_'</c> or <c>[A-Za-z]</c> (<c>5b8e327f08.a1</c>
+    /// calls 33–47: <c>_Under</c> and <c>A_Rel</c> appended after <c>{11111111-1111-1111-1111-111111111111}</c>).
+    /// </summary>
+    private bool CanCompareExistingBracedGuidDaoFkIndex(LogicalIndex li, TableDefinition childTable, string incomingFkName, bool isJet4Mdb)
+    {
+        if (isJet4Mdb
+            || _sortOrder is not { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 }
+            || li.IndexType != _d.IndexDescriptor.ForeignKeyType
+            || !IsBracedGuidRelationName(li.Name)
+            || !IsRecordedBracedGuidNeighbour(incomingFkName))
+        {
+            return false;
+        }
+        foreach (LogicalIndex other in childTable.LogicalIndexes)
+        {
+            if (ReferenceEquals(other, li))
+            {
+                continue;
+            }
+            if (!IsRecordedBracedGuidNeighbour(other.Name))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }

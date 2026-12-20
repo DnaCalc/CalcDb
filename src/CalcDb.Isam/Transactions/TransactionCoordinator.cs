@@ -273,7 +273,8 @@ public sealed record DeferredCatalogCommit(
     int? PendingQueryFlags = null,
     DeferredCatalogCommitKind Kind = DeferredCatalogCommitKind.QueryDef,
     TimeSpan? QueuedAt = null,
-    uint? PendingTableDefPage = null);
+    uint? PendingTableDefPage = null,
+    IReadOnlyList<uint>? ConsumedReservedPages = null);
 
 /// <summary>
 /// Where a Workspace's publication writes (II-08 §19; W-05/same-width-mutation): the file session's positioned handle
@@ -1722,6 +1723,31 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 : (defOpen, defDetail);
         }
         _deferredCatalogCommit.Remove(cache);
+        if (deferred.ConsumedReservedPages is { Count: > 0 } consumed)
+        {
+            if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? reservedPool))
+            {
+                for (int i = 0; i < consumed.Count; i++)
+                {
+                    reservedPool.Remove(consumed[i]);
+                }
+                if (reservedPool.Count == 0)
+                {
+                    _sessionReservedExtent.Remove(cache);
+                }
+            }
+            SharedSessionExtent.Remove(cache, consumed);
+            RemoveReleasedAtClose(cache, consumed);
+            uint maxPage = consumed[0];
+            for (int i = 1; i < consumed.Count; i++)
+            {
+                if (consumed[i] > maxPage)
+                {
+                    maxPage = consumed[i];
+                }
+            }
+            cache.NoteExtent((ulong)maxPage + 1UL);
+        }
         return (MutationOpen.None, null);
     }
 
