@@ -276,10 +276,10 @@ public sealed unsafe class Wave154DaoIdentityScopeAndR77CxReplayTests : IDisposa
         Assert.Null(Method(dbA, "Execute", "INSERT INTO Items (V) VALUES ('a1')", DbFailOnError).Failure);
         Assert.Equal(1, ReadDaoIdentity(dbA));
 
-        // 2. Concurrent second Database handle on the same Workspace refuses by name.
+        // 2. Concurrent second Database handle on the same Workspace refuses by name, and stays refused even after dbA closes
+        //    (Gate 4 Finding 3: concurrent-open-then-close is NOT close-then-reopen).
         DatabaseObject dbAConcurrent = As<DatabaseObject>(Method(eng, "OpenDatabase", pathA, false, false));
         AssertNotModelled(Method(dbAConcurrent, "OpenRecordset", "SELECT @@IDENTITY", 4), "NotModelled.IdentityCrossDatabaseScope");
-        Assert.Null(Method(dbAConcurrent, "Close").Failure);
 
         // 3. Second Workspace created via CreateWorkspace refuses by name while Workspaces(0) has recorded an AutoNumber,
         //    and after Ws2 records its own AutoNumber, Workspaces(0) also refuses cross-workspace scope until it inserts again.
@@ -295,11 +295,18 @@ public sealed unsafe class Wave154DaoIdentityScopeAndR77CxReplayTests : IDisposa
         Assert.Equal(3, ReadDaoIdentity(dbA));
 
         Assert.Null(Method(dbA, "Close").Failure);
+        // dbAConcurrent was opened BEFORE dbA closed -> still refuses even though dbA is now closed and dbAConcurrent is sole open handle.
+        AssertNotModelled(Method(dbAConcurrent, "OpenRecordset", "SELECT @@IDENTITY", 4), "NotModelled.IdentityCrossDatabaseScope");
+        Assert.Null(Method(dbAConcurrent, "Close").Failure);
 
-        // 4. Read-only reopen of same ACCDB refuses by name.
+        // 4. Read-only reopen and exclusive reopen of same ACCDB both refuse by name (Gate 4 Finding 3).
         DatabaseObject dbARo = As<DatabaseObject>(Method(eng, "OpenDatabase", pathA, false, true));
         AssertNotModelled(Method(dbARo, "OpenRecordset", "SELECT @@IDENTITY", 4), "NotModelled.IdentityCrossDatabaseScope");
         Assert.Null(Method(dbARo, "Close").Failure);
+
+        DatabaseObject dbAExcl = As<DatabaseObject>(Method(eng, "OpenDatabase", pathA, true, false));
+        AssertNotModelled(Method(dbAExcl, "OpenRecordset", "SELECT @@IDENTITY", 4), "NotModelled.IdentityCrossDatabaseScope");
+        Assert.Null(Method(dbAExcl, "Close").Failure);
 
         // 5. Different file opened on same Workspace without intervening insert refuses by name;
         //    inserting into the new file updates LastIdentity to that handle (matching auto-compact-accdb / compact-counters).
@@ -334,12 +341,26 @@ public sealed unsafe class Wave154DaoIdentityScopeAndR77CxReplayTests : IDisposa
         Assert.Null(Method(wsDb2, "Close").Failure);
         Assert.Null(Method(wsCustom, "Close").Failure);
 
-        // 8. Releasing all DBEngine references and recreating DBEngine on the same apartment refuses by name.
+        // 8. Releasing all DBEngine references and recreating DBEngine on the same apartment refuses with
+        //    IdentityAfterEngineRelease (taking precedence over IdentityCrossWorkspaceScope even if a custom Workspace recorded last; Gate 4 Finding 4).
         ReleaseEngineNow(engPtr);
         (DBEngineObject eng2, _, _) = CreateEngine(binding);
         DatabaseObject dbAfterRelease = As<DatabaseObject>(Method(eng2, "OpenDatabase", pathB, false, false));
         AssertNotModelled(Method(dbAfterRelease, "OpenRecordset", "SELECT @@IDENTITY", 4), "NotModelled.IdentityAfterEngineRelease");
         Assert.Null(Method(dbAfterRelease, "Close").Failure);
+
+        (DBEngineObject engWsRel, nint engWsRelPtr, HostBinding wsRelBinding) = CreateEngine();
+        WorkspaceObject wsRelCustom = As<WorkspaceObject>(Method(engWsRel, "CreateWorkspace", "WsRel", "admin", "", 2));
+        DatabaseObject wsRelDb = As<DatabaseObject>(Method(wsRelCustom, "OpenDatabase", pathB, false, false));
+        Assert.Null(Method(wsRelDb, "Execute", "INSERT INTO Items (V) VALUES ('rel')", DbFailOnError).Failure);
+        Assert.Equal(2, ReadDaoIdentity(wsRelDb));
+        Assert.Null(Method(wsRelDb, "Close").Failure);
+        Assert.Null(Method(wsRelCustom, "Close").Failure);
+        ReleaseEngineNow(engWsRelPtr);
+        (DBEngineObject engWsRel2, _, _) = CreateEngine(wsRelBinding);
+        DatabaseObject dbDefaultAfterWsRel = As<DatabaseObject>(Method(engWsRel2, "OpenDatabase", pathB, false, false));
+        AssertNotModelled(Method(dbDefaultAfterWsRel, "OpenRecordset", "SELECT @@IDENTITY", 4), "NotModelled.IdentityAfterEngineRelease");
+        Assert.Null(Method(dbDefaultAfterWsRel, "Close").Failure);
 
         // 9. Explicit AutoNumber AddNew+Update preserves NotModelled.IdentityAfterExplicitAutoNumberAddNew across reopen.
         (DBEngineObject engExp, _, _) = CreateEngine();

@@ -413,10 +413,13 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>Catalog flags of rows neither TableDefs nor the Tables Documents list (the MSysComplexType_* tables; r-dao-1b/documents-members-each: 17 documents).</summary>
     public const int HiddenFromTableDefs = 0x0003_0000;
 
+    internal ulong OpenSequence { get; }
+
     private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, ComDatabaseSession session, InProcessFileCoordinator? coordinator = null)
         : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
+        OpenSequence = workspace.Engine.NextSequence();
         Name = name;
         ReadOnly = readOnly;
         _session = session;
@@ -440,6 +443,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
+        OpenSequence = workspace.Engine.NextSequence();
         Name = name;
         ReadOnly = readOnly;
         InheritedWritable = inheritedWritable;

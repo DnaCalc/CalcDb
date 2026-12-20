@@ -247,80 +247,113 @@ public sealed class Wave154VersionHistoryComparisonTests
 
         InspectedTable tcx = srcReport.UserTables.Single(t => t.Entry.Name == "TCx");
         ColumnDescriptor vhCol = tcx.Definition.Columns.Single(c => c.Name.StartsWith("VersionHistory_", StringComparison.Ordinal));
+        Assert.Equal("VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880", vhCol.Name);
         Assert.True(NativeImageComparison.IsGeneratedVersionHistoryColumnName(vhCol.Name), vhCol.Name);
         LogicalIndex vhIdx = tcx.Definition.LogicalIndexes.Single(l => l.Name.StartsWith("VersionHistory_", StringComparison.Ordinal));
         Assert.True(NativeImageComparison.IsGeneratedVersionHistoryIndexName(vhIdx.Name, vhCol.Name), $"index={vhIdx.Name} col={vhCol.Name}");
+        // Gate 4 Finding 1: unrecorded {VersionHistory_GUID36}_{12-HEX} format must NOT be accepted.
+        Assert.False(NativeImageComparison.IsGeneratedVersionHistoryIndexName($"{vhCol.Name}_0123456789AB", vhCol.Name));
         InspectedTable vhType = srcReport.SystemTables.Single(t => t.Entry.Name.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal));
         Assert.True(NativeImageComparison.IsGeneratedVersionHistoryTypeTableName(vhType.Entry.Name), vhType.Entry.Name);
         ColumnDescriptor vhMod = vhType.Definition.Columns.Single(c => c.Name.StartsWith("Modified_", StringComparison.Ordinal));
+        Assert.Equal("Modified_F9B5E312-4155-4c59-9AAE-391C1B295827", vhMod.Name);
         Assert.True(NativeImageComparison.IsGeneratedVersionHistoryModifiedColumnName(vhMod.Name), vhMod.Name);
     }
 
     [Fact]
-    public void Create_cx_history_accdb_canonicalizes_guids_and_aces_while_preserving_real_schema_differences()
+    public void Create_cx_history_accdb_canonicalizes_vh_type_and_flat_guids_while_preserving_real_schema_differences()
     {
         // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1):
-        // Oracle and candidate have completely independent VersionHistory_<guid>, MSysComplexTypeVH_<32hex>,
-        // Modified_<guid>, f_<32hex>_VersionHistory_* GUIDs and dynamic page IDs.
-        // All GUID-only differences (table/index/MSysACEs/Owner/host VersionHistory_* column & index/Modified_* column)
-        // must canonicalize cleanly, while real schema/prefix/row differences (e.g. ACE's _VersionHistory_* vs
-        // SchemaWriter's h_VersionHistory_*, FixedOffset, MSysComplexTypeVH VariableIndex, and missing rows) must still fail!
+        // ACE 16 emits fixed VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880 and Modified_F9B5E312-4155-4c59-9AAE-391C1B295827,
+        // while randomizing MSysComplexTypeVH_<32hex>, f_<32hex>_VersionHistory_*, and host VersionHistory_*_<32hex> index.
+        // Using ACE's constant VersionHistory GUID with independent random vhTypeGuid & flatGuid must canonicalize
+        // MSysComplexTypeVH_*, f_*_VersionHistory_*, host VersionHistory index, MSysACEs, and Owner with zero GUID-only
+        // findings, while real SchemaWriter differences (h_VersionHistory_* vs _VersionHistory_*, Modified_* casing,
+        // FixedOffset, VariableIndex, and missing rows) still surface honestly.
         byte[] oracleBytes = LoadArtifactBySha("348cc538f83ba1b15d56e4f3a509ba8e8f586df9e3cf0b2cd34fd6593bf19d1a");
         byte[] candidateBytes = BuildSyntheticAppendOnlyImage(
-            vhGuid: Guid.Parse("11111111-2222-3333-4444-555555555555"),
+            vhGuid: Guid.Parse("F5F8918F-0A3F-4DA9-AE71-184EE5012880"),
             vhTypeGuid: Guid.Parse("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
-            vhModGuid: Guid.Parse("66666666-7777-8888-9999-AAAAAAAAAAAA"),
+            vhModGuid: Guid.Parse("F9B5E312-4155-4C59-9AAE-391C1B295827"),
             flatGuid: Guid.Parse("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
             historyTimestamp: FixedTs);
 
         NativeImageVerdict verdict = NativeImageComparison.Compare(oracleBytes, candidateBytes, D);
         Assert.Equal(ComparisonStatus.Mismatched, verdict.Status);
 
-        // Zero GUID-only / ACE / Owner / host-VersionHistory-column / host-VersionHistory-index / Modified_* findings.
+        // Zero table/ACE/Owner/host-VersionHistory-column/host-VersionHistory-index findings across distinct MSysComplexTypeVH & flat GUIDs.
         Assert.DoesNotContain(verdict.Findings, f => f.Code is
             "SchemaMissingTable" or "SchemaExtraTable" or "SchemaTableNameMismatch"
             or "SchemaMissingAce" or "SchemaExtraAce" or "SchemaAceMultiplicityMismatch" or "SchemaObjectOwnerMismatch"
             or "SchemaMissingComplexColumn" or "SchemaExtraComplexColumn" or "SchemaComplexColumnsBadTypeObject");
         Assert.DoesNotContain(verdict.Findings, f => f.Path.Contains("col[1:VersionHistory_", StringComparison.Ordinal));
-        Assert.DoesNotContain(verdict.Findings, f => f.Path.Contains("col[1:Modified_", StringComparison.Ordinal));
+        Assert.DoesNotContain(verdict.Findings, f => f.Path.Contains("table[T].index[VersionHistory_", StringComparison.Ordinal));
 
-        // Real prefix mismatch (_VersionHistory_<guid> vs h_VersionHistory_<guid>) and real row differences are preserved, never masked!
-        Assert.Contains(verdict.Findings, f => f.Code == "SchemaColumnMismatch" && f.Expected!.Contains("_VersionHistory_<guid>", StringComparison.Ordinal) && f.Actual!.Contains("h_VersionHistory_<guid>", StringComparison.Ordinal));
+        // Real divergences (ACE _VersionHistory_* vs SchemaWriter h_VersionHistory_*, Modified_* lowercase 4c59 vs 4C59, rows) are preserved, never masked!
+        Assert.Contains(verdict.Findings, f => f.Code == "SchemaColumnMismatch" && f.Expected!.Contains("_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880", StringComparison.Ordinal) && f.Actual!.Contains("h_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880", StringComparison.Ordinal));
+        Assert.Contains(verdict.Findings, f => f.Code == "SchemaColumnMismatch" && f.Expected!.Contains("Modified_F9B5E312-4155-4c59-9AAE-391C1B295827", StringComparison.Ordinal) && f.Actual!.Contains("Modified_F9B5E312-4155-4C59-9AAE-391C1B295827", StringComparison.Ordinal));
         Assert.Contains(verdict.Findings, f => f.View == StructuralView.LogicalRows && f.Severity == StructuralSeverity.Fault);
     }
 
     [Fact]
-    public void VersionHistory_canonicalization_matches_across_distinct_guids_and_timestamps_and_catches_all_real_faults()
+    public void VersionHistory_canonicalization_matches_across_distinct_vh_type_flat_guids_and_timestamps_and_catches_all_real_faults()
     {
+        Guid aceVhGuid = Guid.Parse("F5F8918F-0A3F-4DA9-AE71-184EE5012880");
+        Guid aceModGuid = Guid.Parse("F9B5E312-4155-4C59-9AAE-391C1B295827");
+
         byte[] left = BuildSyntheticAppendOnlyImage(
-            vhGuid: Guid.Parse("12345678-1111-2222-3333-444444444444"),
+            vhGuid: aceVhGuid,
             vhTypeGuid: Guid.Parse("11111111222233334444555555555555"),
-            vhModGuid: Guid.Parse("ABCDEF01-2345-6789-ABCD-EF0123456789"),
+            vhModGuid: aceModGuid,
             flatGuid: Guid.Parse("99999999888877776666555555555555"),
             historyTimestamp: new DateTime(2025, 1, 10, 8, 30, 0, DateTimeKind.Utc),
             noteHistory: ["v1", "v2", "v3"]);
 
         byte[] right = BuildSyntheticAppendOnlyImage(
+            vhGuid: aceVhGuid,
+            vhTypeGuid: Guid.Parse("FEDCBA9876543210FEDCBA9876543210"),
+            vhModGuid: aceModGuid,
+            flatGuid: Guid.Parse("0123456789ABCDEF0123456789ABCDEF"),
+            historyTimestamp: new DateTime(2026, 12, 19, 17, 45, 12, DateTimeKind.Utc),
+            noteHistory: ["v1", "v2", "v3"]);
+
+        // Positive: distinct MSysComplexTypeVH_<32hex>, f_<32hex>_*, host VersionHistory_*_<32hex> index, and wall-clock timestamps all match!
+        AssertMatched("synthetic VH distinct type/flat GUIDs & timestamps", NativeImageComparison.Compare(left, right, D));
+        CompactResult leftCompacted = DatabaseCompactor.Compact(left, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
+        Assert.True(leftCompacted.Succeeded, leftCompacted.Detail);
+        CompactResult rightCompacted = DatabaseCompactor.Compact(right, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
+        Assert.True(rightCompacted.Succeeded, rightCompacted.Detail);
+        AssertMatched("synthetic VH compacted distinct type/flat GUIDs & timestamps", NativeImageComparison.Compare(leftCompacted.Image!, rightCompacted.Image!, D));
+
+        // Negative 0a (Gate 4 Finding 1): mismatched VersionHistory_<GUID36> column name STILL fails View 1 (not wildcard-erased).
+        byte[] wrongVhGuid = BuildSyntheticAppendOnlyImage(
             vhGuid: Guid.Parse("87654321-AAAA-BBBB-CCCC-DDDDDDDDDDDD"),
+            vhTypeGuid: Guid.Parse("FEDCBA9876543210FEDCBA9876543210"),
+            vhModGuid: aceModGuid,
+            flatGuid: Guid.Parse("0123456789ABCDEF0123456789ABCDEF"),
+            historyTimestamp: new DateTime(2026, 12, 19, 17, 45, 12, DateTimeKind.Utc),
+            noteHistory: ["v1", "v2", "v3"]);
+        NativeImageVerdict wrongVhGuidVerdict = NativeImageComparison.Compare(left, wrongVhGuid, D);
+        Assert.Equal(ComparisonStatus.Mismatched, wrongVhGuidVerdict.Status);
+        Assert.Contains(wrongVhGuidVerdict.Findings, f => f.Code == "SchemaColumnMismatch" && f.Path.Contains("VersionHistory_", StringComparison.Ordinal));
+
+        // Negative 0b (Gate 4 Finding 1): mismatched Modified_<GUID36> column name STILL fails View 1 (not wildcard-erased).
+        byte[] wrongModGuid = BuildSyntheticAppendOnlyImage(
+            vhGuid: aceVhGuid,
             vhTypeGuid: Guid.Parse("FEDCBA9876543210FEDCBA9876543210"),
             vhModGuid: Guid.Parse("0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"),
             flatGuid: Guid.Parse("0123456789ABCDEF0123456789ABCDEF"),
             historyTimestamp: new DateTime(2026, 12, 19, 17, 45, 12, DateTimeKind.Utc),
             noteHistory: ["v1", "v2", "v3"]);
-
-        // Positive: distinct GUIDs, distinct dynamic page IDs, and distinct wall-clock timestamps all match!
-        AssertMatched("synthetic VH distinct GUIDs & timestamps", NativeImageComparison.Compare(left, right, D));
-        CompactResult leftCompacted = DatabaseCompactor.Compact(left, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
-        Assert.True(leftCompacted.Succeeded, leftCompacted.Detail);
-        CompactResult rightCompacted = DatabaseCompactor.Compact(right, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
-        Assert.True(rightCompacted.Succeeded, rightCompacted.Detail);
-        AssertMatched("synthetic VH compacted distinct GUIDs & timestamps", NativeImageComparison.Compare(leftCompacted.Image!, rightCompacted.Image!, D));
+        NativeImageVerdict wrongModGuidVerdict = NativeImageComparison.Compare(left, wrongModGuid, D);
+        Assert.Equal(ComparisonStatus.Mismatched, wrongModGuidVerdict.Status);
+        Assert.Contains(wrongModGuidVerdict.Findings, f => f.Code == "SchemaComplexColumnMismatch" && f.Severity == StructuralSeverity.Fault);
 
         // Negative 1: Memo payload mismatch in f_*_VersionHistory_* STILL fails View 2.
         byte[] wrongPayload = BuildSyntheticAppendOnlyImage(
-            vhGuid: Guid.Parse("87654321-AAAA-BBBB-CCCC-DDDDDDDDDDDD"),
+            vhGuid: aceVhGuid,
             vhTypeGuid: Guid.Parse("FEDCBA9876543210FEDCBA9876543210"),
-            vhModGuid: Guid.Parse("0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"),
+            vhModGuid: aceModGuid,
             flatGuid: Guid.Parse("0123456789ABCDEF0123456789ABCDEF"),
             historyTimestamp: new DateTime(2026, 12, 19, 17, 45, 12, DateTimeKind.Utc),
             noteHistory: ["v1", "v2_tampered", "v3"]);
@@ -330,9 +363,9 @@ public sealed class Wave154VersionHistoryComparisonTests
 
         // Negative 2: Missing history version row STILL fails View 2.
         byte[] missingRow = BuildSyntheticAppendOnlyImage(
-            vhGuid: Guid.Parse("87654321-AAAA-BBBB-CCCC-DDDDDDDDDDDD"),
+            vhGuid: aceVhGuid,
             vhTypeGuid: Guid.Parse("FEDCBA9876543210FEDCBA9876543210"),
-            vhModGuid: Guid.Parse("0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"),
+            vhModGuid: aceModGuid,
             flatGuid: Guid.Parse("0123456789ABCDEF0123456789ABCDEF"),
             historyTimestamp: new DateTime(2026, 12, 19, 17, 45, 12, DateTimeKind.Utc),
             noteHistory: ["v1", "v3"]);
@@ -342,9 +375,9 @@ public sealed class Wave154VersionHistoryComparisonTests
 
         // Negative 3: Extra AppendOnly Memo column in MSysComplexTypeVH_* / f_*_VersionHistory_* STILL fails View 1.
         byte[] extraMemo = BuildSyntheticAppendOnlyImage(
-            vhGuid: Guid.Parse("87654321-AAAA-BBBB-CCCC-DDDDDDDDDDDD"),
+            vhGuid: aceVhGuid,
             vhTypeGuid: Guid.Parse("FEDCBA9876543210FEDCBA9876543210"),
-            vhModGuid: Guid.Parse("0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0"),
+            vhModGuid: aceModGuid,
             flatGuid: Guid.Parse("0123456789ABCDEF0123456789ABCDEF"),
             historyTimestamp: FixedTs,
             noteHistory: ["v1", "v2", "v3"],
@@ -403,14 +436,26 @@ public sealed class Wave154VersionHistoryComparisonTests
         Assert.Equal(ComparisonStatus.Mismatched, orphanVerdict.Status);
         Assert.Contains(orphanVerdict.Findings, f => f.Code == "ComplexOrphanFlatRow" && f.Severity == StructuralSeverity.Fault);
 
-        // Negative 7: Nulling Modified_<GUID> timestamp in f_*_VersionHistory_* STILL fails View 2 (finite DateTime != Null).
+        // Negative 7: Nulling Modified_<GUID> timestamp in f_*_VersionHistory_* STILL fails View 2 (valid OA DateTime != Null).
         byte[] nullMod = (byte[])right.Clone();
-        int modColIdx = vhFlat.Definition.Columns.Single(c => c.Name.StartsWith("Modified_", StringComparison.Ordinal)).Ordinal;
+        ColumnDescriptor modCol = vhFlat.Definition.Columns.Single(c => c.Name.StartsWith("Modified_", StringComparison.Ordinal));
+        int modColIdx = modCol.Ordinal;
         Span<byte> nullModRowBytes = nullMod.AsSpan(vhPageOff + vhSlot.Start, vhSlot.Length);
         int vhNullBytes = (vhFlat.Definition.Columns.Count + 7) / 8;
         nullModRowBytes[nullModRowBytes.Length - vhNullBytes + (modColIdx / 8)] &= (byte)~(1 << (modColIdx % 8));
         NativeImageVerdict nullModVerdict = NativeImageComparison.Compare(left, nullMod, D);
         Assert.Equal(ComparisonStatus.Mismatched, nullModVerdict.Status);
         Assert.Contains(nullModVerdict.Findings, f => f.View == StructuralView.LogicalRows && f.Severity == StructuralSeverity.Fault);
+
+        // Negative 8 (Gate 4 Finding 5): Out-of-OA-range finite DateTime (1e300) in Modified_<GUID> STILL fails View 2.
+        byte[] badOaMod = (byte[])right.Clone();
+        Span<byte> badOaRowBytes = badOaMod.AsSpan(vhPageOff + vhSlot.Start, vhSlot.Length);
+        int modVarIdx = modCol.VariableIndex;
+        Assert.True(modVarIdx < varCount);
+        ushort modStart = BinaryPrimitives.ReadUInt16LittleEndian(badOaRowBytes.Slice(varTableStart + 2 * (varCount - modVarIdx), 2));
+        BinaryPrimitives.WriteInt64LittleEndian(badOaRowBytes.Slice(modStart, 8), BitConverter.DoubleToInt64Bits(1e300));
+        NativeImageVerdict badOaVerdict = NativeImageComparison.Compare(left, badOaMod, D);
+        Assert.Equal(ComparisonStatus.Mismatched, badOaVerdict.Status);
+        Assert.Contains(badOaVerdict.Findings, f => f.View == StructuralView.LogicalRows && f.Severity == StructuralSeverity.Fault);
     }
 }
