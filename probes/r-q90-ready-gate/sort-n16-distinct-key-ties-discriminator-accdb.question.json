@@ -1,0 +1,309 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb",
+  "bookRefs": ["R-SORT-3", "R-PAR-1", "R-SQL-1"],
+  "description": "ACCDB sort-tie and DISTINCT/GROUP BY representative spelling discriminator around N=16/17/20/32: creates TSort(ID LONG PK_TS, G2 LONG, G3 LONG, G4 LONG, S TEXT(20)) with 32 rows (G2=ID mod 2, G3=ID mod 3, G4=ID mod 4, S cycling 'a','A','a ','ae','æ','b','B','b '), keeps p0/p1 pages, and queries snapshot ORDER BY G2, G2 DESC, G3, G4 on ID<=16, <=17, <=20, <=32 plus SELECT DISTINCT S and SELECT S, COUNT(*) GROUP BY S ORDER BY S on ID<=16, <=17, <=32.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q90-p3.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TSort (ID LONG CONSTRAINT PK_TS PRIMARY KEY, G2 LONG, G3 LONG, G4 LONG, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+    {"op": "observeFiles", "label": "p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h0", "file": "work:q90-p3.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q90-p3.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db1"},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (1, 1, 1, 1, 'a')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (2, 0, 2, 2, 'A')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (3, 1, 0, 3, 'a ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (4, 0, 1, 0, 'ae')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (5, 1, 2, 1, 'æ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (6, 0, 0, 2, 'b')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (7, 1, 1, 3, 'B')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) VALUES (8, 0, 2, 0, 'b ')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) SELECT ID + 8, (ID + 8) Mod 2, (ID + 8) Mod 3, (ID + 8) Mod 4, S FROM TSort"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TSort (ID, G2, G3, G4, S) SELECT ID + 16, (ID + 16) Mod 2, (ID + 16) Mod 3, (ID + 16) Mod 4, S FROM TSort"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db1"},
+    {"op": "observeFiles", "label": "p1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h1", "file": "work:q90-p3.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q90-p3.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 16 ORDER BY G2"}, {"type": "i4", "value": 4}], "bind": "q16g2"},
+    {"op": "invoke", "target": "q16g2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q16g2", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q16g2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q16g2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q16g2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 16 ORDER BY G2 DESC"}, {"type": "i4", "value": 4}], "bind": "q16g2d"},
+    {"op": "invoke", "target": "q16g2d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q16g2d", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q16g2d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q16g2d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q16g2d"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G3 FROM TSort WHERE ID <= 16 ORDER BY G3"}, {"type": "i4", "value": 4}], "bind": "q16g3"},
+    {"op": "invoke", "target": "q16g3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q16g3", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q16g3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q16g3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q16g3"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G4 FROM TSort WHERE ID <= 16 ORDER BY G4"}, {"type": "i4", "value": 4}], "bind": "q16g4"},
+    {"op": "invoke", "target": "q16g4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q16g4", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q16g4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q16g4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q16g4"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 17 ORDER BY G2"}, {"type": "i4", "value": 4}], "bind": "q17g2"},
+    {"op": "invoke", "target": "q17g2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q17g2", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q17g2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q17g2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q17g2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 17 ORDER BY G2 DESC"}, {"type": "i4", "value": 4}], "bind": "q17g2d"},
+    {"op": "invoke", "target": "q17g2d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q17g2d", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q17g2d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q17g2d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q17g2d"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G3 FROM TSort WHERE ID <= 17 ORDER BY G3"}, {"type": "i4", "value": 4}], "bind": "q17g3"},
+    {"op": "invoke", "target": "q17g3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q17g3", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q17g3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q17g3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q17g3"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G4 FROM TSort WHERE ID <= 17 ORDER BY G4"}, {"type": "i4", "value": 4}], "bind": "q17g4"},
+    {"op": "invoke", "target": "q17g4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q17g4", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q17g4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q17g4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q17g4"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 20 ORDER BY G2"}, {"type": "i4", "value": 4}], "bind": "q20g2"},
+    {"op": "invoke", "target": "q20g2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q20g2", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q20g2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q20g2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q20g2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 20 ORDER BY G2 DESC"}, {"type": "i4", "value": 4}], "bind": "q20g2d"},
+    {"op": "invoke", "target": "q20g2d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q20g2d", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q20g2d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q20g2d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q20g2d"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G3 FROM TSort WHERE ID <= 20 ORDER BY G3"}, {"type": "i4", "value": 4}], "bind": "q20g3"},
+    {"op": "invoke", "target": "q20g3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q20g3", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q20g3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q20g3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q20g3"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G4 FROM TSort WHERE ID <= 20 ORDER BY G4"}, {"type": "i4", "value": 4}], "bind": "q20g4"},
+    {"op": "invoke", "target": "q20g4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q20g4", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q20g4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q20g4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q20g4"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 32 ORDER BY G2"}, {"type": "i4", "value": 4}], "bind": "q32g2"},
+    {"op": "invoke", "target": "q32g2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q32g2", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q32g2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q32g2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q32g2"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G2 FROM TSort WHERE ID <= 32 ORDER BY G2 DESC"}, {"type": "i4", "value": 4}], "bind": "q32g2d"},
+    {"op": "invoke", "target": "q32g2d", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q32g2d", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q32g2d", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q32g2d", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q32g2d"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G3 FROM TSort WHERE ID <= 32 ORDER BY G3"}, {"type": "i4", "value": 4}], "bind": "q32g3"},
+    {"op": "invoke", "target": "q32g3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q32g3", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q32g3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q32g3", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q32g3"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, G4 FROM TSort WHERE ID <= 32 ORDER BY G4"}, {"type": "i4", "value": 4}], "bind": "q32g4"},
+    {"op": "invoke", "target": "q32g4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "q32g4", "member": "EOF", "maxIterations": 40, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q32g4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "q32g4", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q32g4"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT S FROM TSort WHERE ID <= 16"}, {"type": "i4", "value": 4}], "bind": "d16"},
+    {"op": "invoke", "target": "d16", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "loopUntil", "target": "d16", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "d16", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "d16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d16"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT S FROM TSort WHERE ID <= 17"}, {"type": "i4", "value": 4}], "bind": "d17"},
+    {"op": "invoke", "target": "d17", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "loopUntil", "target": "d17", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "d17", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "d17", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d17"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DISTINCT S FROM TSort WHERE ID <= 32"}, {"type": "i4", "value": 4}], "bind": "d32"},
+    {"op": "invoke", "target": "d32", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "loopUntil", "target": "d32", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "d32", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "d32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "d32"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT S, COUNT(*) AS C FROM TSort WHERE ID <= 16 GROUP BY S ORDER BY S"}, {"type": "i4", "value": 4}], "bind": "gb16"},
+    {"op": "invoke", "target": "gb16", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "gb16", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "gb16", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "gb16", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "gb16"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT S, COUNT(*) AS C FROM TSort WHERE ID <= 17 GROUP BY S ORDER BY S"}, {"type": "i4", "value": 4}], "bind": "gb17"},
+    {"op": "invoke", "target": "gb17", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "gb17", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "gb17", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "gb17", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "gb17"},
+
+    {"op": "invoke", "target": "db2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT S, COUNT(*) AS C FROM TSort WHERE ID <= 32 GROUP BY S ORDER BY S"}, {"type": "i4", "value": 4}], "bind": "gb32"},
+    {"op": "invoke", "target": "gb32", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "c0"},
+    {"op": "invoke", "target": "fl", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 1}], "bind": "c1"},
+    {"op": "loopUntil", "target": "gb32", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "c0", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "c1", "member": "Value", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "gb32", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "release", "target": "c1"}, {"op": "release", "target": "c0"}, {"op": "release", "target": "fl"},
+    {"op": "invoke", "target": "gb32", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "gb32"},
+
+    {"op": "invoke", "target": "db2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db2"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
