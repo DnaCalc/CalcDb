@@ -120,13 +120,18 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
         DatabaseObject orderDb = OpenDaoPath(orderPath, exclusive: false, readOnly: true, engine: eng);
         try
         {
-            // r-par-1/order-ties-order-by-k call 6: >= 16-row sort tie permutation is NotModelled.RowOrder, NOT NotModelled.GetRowsCell.
+            // r-par-1/order-ties-order-by-k call 6: Wave 159 Track 2 implemented ACE 16's >= 16-row quicksort order,
+            // so GetRows(300) now succeeds with all 256 rows and advances EOF to true.
             SelectRecordsetObject rsOrder = Recover<SelectRecordsetObject>(Ok(Method(
                 orderDb,
                 "OpenRecordset",
                 "SELECT ins FROM OT5 ORDER BY k",
                 4)));
-            AssertNotModelled(Method(rsOrder, "GetRows", 300), "NotModelled.RowOrder");
+            using (OwnedVariant orderRows = TakeArray(Ok(Method(rsOrder, "GetRows", 300))))
+            {
+                Assert.Equal([(0, 1), (0, 256)], SafeArrays.Shape(orderRows.Pointer->Pointer));
+            }
+            Assert.True(BoolValue(Ok(Get(rsOrder, "EOF"))));
             Ok(Method(rsOrder, "Close"));
         }
         finally

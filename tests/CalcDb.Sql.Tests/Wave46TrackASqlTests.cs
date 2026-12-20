@@ -11,8 +11,8 @@ namespace CalcDb.Sql.Tests;
 /// <list type="bullet">
 /// <item><c>evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb</c> (<c>0a884ddbeb.a1</c>):
 /// <c>TMix15</c> reverse, <c>TMix16</c> all-4 direction combinations across Snapshot/ForwardOnly and indexed Dynaset,
-/// <c>TMix20</c>, <c>TMemo18</c> (+1 insertion order), <c>TGrp</c> 18-group qsort, derived <c>TMix16</c>, and honest
-/// <c>NotModelled.RowOrder</c> refusals for distinct-key <c>N &gt;= 16</c> multi-level quicksort (<c>TBucket</c>, <c>LA255</c>).</item>
+/// <c>TMix20</c>, <c>TMemo18</c> (+1 insertion order), <c>TGrp</c> 18-group qsort (with distinct-key grouped ties refused),
+/// derived <c>TMix16</c>, and distinct-key <c>N &gt;= 16</c> multi-level quicksort (<c>TBucket</c>).</item>
 /// <item><c>evidence/r-q64-ready-gate/ddl-fieldnamepair-and-indexshape-remaining-accdb-mdb</c> (<c>7569501987.a1</c>):
 /// SQL DDL binder admission for 3-column non-unique <c>Long</c> indexes (<c>IX_ABC</c>, <c>IX_MixDesc</c>), nullable
 /// <c>ALTER TABLE ADD COLUMN DOUBLE</c>, and end-to-end DDL index/constraint shapes (<c>UX_AB_IGN</c>, <c>IX_C_DIS</c>,
@@ -56,7 +56,7 @@ public sealed class Wave46TrackASqlTests
         Assert.Equal(qsort16, ReadIds(db, "SELECT ID FROM TMix16 ORDER BY K1 DESC, K2 DESC", ResultKind.ForwardOnly));
         Assert.Equal(Enumerable.Range(1, 16).ToArray(), ReadIds(db, "SELECT ID FROM TMix16 ORDER BY K1 ASC, K2 DESC", ResultKind.Dynaset));
 
-        // Negative checks stay honest: <= 15 mixed ForwardOnly and unindexed mixed Dynaset stay refused.
+        // <= 15 mixed ForwardOnly reverses ties (-1); unindexed mixed Dynaset stays refused as NotModelled.RowOrder.
         Assert.Equal(
             Enumerable.Range(1, 15).Reverse().ToArray(),
             ReadIds(db, "SELECT ID FROM TMix15 ORDER BY K1 DESC, K2 ASC", ResultKind.ForwardOnly));
@@ -99,12 +99,16 @@ public sealed class Wave46TrackASqlTests
         Assert.Equal(qsort16, ReadIds(db, "SELECT ID FROM (SELECT ID, K1 FROM TMix16) AS D ORDER BY K1", ResultKind.Snapshot));
         Assert.Equal(qsort16, ReadIds(db, "SELECT ID FROM (SELECT ID, K1 FROM TMix16) AS D ORDER BY K1 DESC", ResultKind.ForwardOnly));
 
-        // TBucket & LA255 (0a884ddbeb.a1 #59-#60, #66-#67): >= 16 distinct-key multi-level qsort stays honestly refused as NotModelled.RowOrder.
+        // TBucket (0a884ddbeb.a1 #79..#84): >= 16 distinct-key multi-level qsort matches ACE 16 verbatim.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TBucket (ID LONG CONSTRAINT PK_TB PRIMARY KEY, K1 LONG, K2 TEXT(10))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket (ID, K1, K2) SELECT n, 1, 'a' FROM Seq", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket (ID, K1, K2) SELECT n + 10, 2, 'a' FROM Seq", db).Succeeded);
-        AssertRowOrderRefused(db, "SELECT ID FROM TBucket ORDER BY K1, K2", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT ID FROM TBucket ORDER BY K1 DESC, K2 ASC", ResultKind.ForwardOnly);
+        Assert.Equal(
+            [10, 2, 3, 4, 5, 6, 7, 8, 1, 9, 20, 12, 13, 14, 15, 16, 17, 18, 19, 11],
+            ReadIds(db, "SELECT ID FROM TBucket ORDER BY K1, K2", ResultKind.Snapshot));
+        Assert.Equal(
+            [11, 19, 18, 17, 16, 15, 14, 13, 12, 20, 2, 3, 4, 5, 6, 7, 8, 1, 10, 9],
+            ReadIds(db, "SELECT ID FROM TBucket ORDER BY K1 DESC, K2 ASC", ResultKind.ForwardOnly));
     }
 
     [Fact]

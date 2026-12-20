@@ -7,8 +7,7 @@ namespace CalcDb.Sql.Tests;
 
 /// <summary>
 /// Wave 50 Track A SQL verification for r-q68-ready-gate records:
-/// ACE 16 Snapshot/ForwardOnly all-equal N >= 16 quicksort vs N <= 15 insertion-sort reversal,
-/// honest NotModelled.RowOrder boundaries for distinct-key N >= 16 ties,
+/// ACE 16 Snapshot/ForwardOnly N &gt;= 16 quicksort (all-equal and distinct-key) vs N &lt;= 15 insertion-sort reversal,
 /// and dbFailOnError / Options=0 PK and FK rollback semantics.
 /// </summary>
 public sealed class Wave50TrackASqlTests
@@ -17,7 +16,7 @@ public sealed class Wave50TrackASqlTests
     private const string ErrPartialBaseAccdb = "814d9ec44538034c82755f043907e7bbff8c9bcaf872ad732fdfd5680c97e248";
 
     [Fact]
-    public void R_q68_all_equal_snapshot_sort_matches_ace16_and_distinct_key_n16_refuses_honestly()
+    public void R_q68_all_equal_and_distinct_key_snapshot_sort_match_ace16()
     {
         using var db = new WritableSqlFixture(EmptyAccdb);
         SeedQsortTables(db);
@@ -38,13 +37,13 @@ public sealed class Wave50TrackASqlTests
         Assert.Equal([2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 15], ReadIds(db, "SELECT ID FROM TPair WHERE ID <= 15 ORDER BY K", ResultKind.Snapshot));
         Assert.Equal([12, 8, 4, 13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3], ReadIds(db, "SELECT ID FROM TMix WHERE ID <= 15 ORDER BY K1 ASC, K2 DESC", ResultKind.Snapshot));
 
-        // d120e1943d.a1 distinct-key N >= 16 Snapshot/ForwardOnly ties keep honest NotModelled.RowOrder refusal.
-        AssertRowOrderNotModelled(db, "SELECT ID FROM TPair WHERE ID <= 16 ORDER BY K", ResultKind.Snapshot);
-        AssertRowOrderNotModelled(db, "SELECT ID FROM TPair WHERE ID <= 16 ORDER BY K DESC", ResultKind.ForwardOnly);
-        AssertRowOrderNotModelled(db, "SELECT ID FROM TMix WHERE ID <= 16 ORDER BY K1 ASC, K2 DESC", ResultKind.Snapshot);
-        AssertRowOrderNotModelled(db, "SELECT ID FROM TSamp16A ORDER BY K", ResultKind.Snapshot);
-        AssertRowOrderNotModelled(db, "SELECT ID FROM TSamp16B ORDER BY K", ResultKind.Snapshot);
-        AssertRowOrderNotModelled(db, "SELECT ID FROM TSamp32A ORDER BY K", ResultKind.Snapshot);
+        // d120e1943d.a1 calls 76-81, 136-137, 168-181: distinct-key N >= 16 Snapshot/ForwardOnly ties match ACE 16 verbatim.
+        Assert.Equal([2, 1, 3, 4, 5, 6, 8, 7, 10, 9, 11, 12, 13, 14, 16, 15], ReadIds(db, "SELECT ID FROM TPair WHERE ID <= 16 ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal([15, 16, 14, 13, 12, 11, 9, 10, 8, 7, 6, 5, 4, 3, 1, 2], ReadIds(db, "SELECT ID FROM TPair WHERE ID <= 16 ORDER BY K DESC", ResultKind.ForwardOnly));
+        Assert.Equal([8, 4, 12, 16, 5, 1, 9, 13, 10, 6, 14, 2, 11, 15, 3, 7], ReadIds(db, "SELECT ID FROM TMix WHERE ID <= 16 ORDER BY K1 ASC, K2 DESC", ResultKind.Snapshot));
+        Assert.Equal([7, 9, 14, 13, 12, 11, 10, 15, 1, 6, 5, 4, 3, 2, 16, 8], ReadIds(db, "SELECT ID FROM TSamp16A ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal([16, 9, 2, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 7, 1], ReadIds(db, "SELECT ID FROM TSamp16B ORDER BY K", ResultKind.Snapshot));
+        Assert.Equal([15, 17, 31, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 1, 22, 29, 28, 27, 26, 25, 14, 23, 30, 21, 20, 19, 18, 24, 32, 16], ReadIds(db, "SELECT ID FROM TSamp32A ORDER BY K", ResultKind.Snapshot));
     }
 
     [Fact]
@@ -133,36 +132,4 @@ public sealed class Wave50TrackASqlTests
         return ids;
     }
 
-    private static void AssertRowOrderNotModelled(ISqlDatabase db, string sql, ResultKind kind)
-    {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
-        Assert.Null(bindFail);
-        Assert.NotNull(plan);
-
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? openFail);
-        if (openFail is not null)
-        {
-            Assert.Equal("NotModelled.RowOrder", openFail.NotModelled);
-            return;
-        }
-
-        Assert.NotNull(cursor);
-        bool sawNotModelled = false;
-        if (!cursor!.Eof)
-        {
-            do
-            {
-                if (!cursor.Read(0, out _, out SqlFailure? readFail))
-                {
-                    Assert.NotNull(readFail);
-                    Assert.Equal("NotModelled.RowOrder", readFail!.NotModelled);
-                    sawNotModelled = true;
-                    break;
-                }
-            }
-            while (cursor.MoveNext() == MoveOutcome.Moved);
-        }
-
-        Assert.True(sawNotModelled, $"Expected NotModelled.RowOrder for {sql}");
-    }
 }

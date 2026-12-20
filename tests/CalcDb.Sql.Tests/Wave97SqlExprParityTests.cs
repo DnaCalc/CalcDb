@@ -12,7 +12,7 @@ namespace CalcDb.Sql.Tests;
 ///     unbracketed reserved word <c>NOTE</c> fails parse 3134 in <c>INSERT INTO</c> column lists and 3144 in <c>UPDATE SET</c>, while <c>[Note]</c> succeeds.</item>
 ///   <item><c>r-sql-13b/agg-min-max-text</c> (#5..#35) &amp; <c>r-q-expr-sql/eq-repr-order</c> (#7..#161):
 ///     <c>Min</c>/<c>Max</c> preserve first-seen non-Memo spelling for ASCII case and (General collation) <c>æ</c>/<c>ae</c> ligature, <c>Min</c> returns <c>" "</c> over <c>""</c> followed by <c>" "</c>,
-///     and General-collation <c>GROUP BY</c> + small <c>DISTINCT</c> (&lt;= 3 rows) / <c>UNION</c> (&lt;= 6 rows) admit <c>æ</c>/<c>ae</c> first-seen spelling while larger <c>DISTINCT</c>/<c>UNION</c> and unprobed <c>Min</c>/<c>Max</c> neighbours stay refused.</item>
+///     and General-collation <c>GROUP BY</c>, <c>DISTINCT</c>, and <c>UNION</c> admit <c>æ</c>/<c>ae</c> representative spelling (first-seen for &lt;= 15 rows and ACE 16 quicksort representative for &gt;= 16 rows) while unprobed <c>Min</c>/<c>Max</c> neighbours stay refused.</item>
 ///   <item><c>r-sql-13b/join-nesting-four-tables</c> (#5, #15, #65, #85, #105) &amp; <c>r-sql-1/b-join-nesting</c> (#26):
 ///     multi-table nested Snapshot bare-column <c>LONG</c> equality joins (&lt;= 6 rows/table, single-page, no WHERE) follow ACE's recursive outer/inner-reversed order.</item>
 ///   <item><c>r-sql-13b/join-on-predicate-forms</c> (#5..#135) &amp; <c>r-def-expr-sql/sql-join-syntax-forms</c> (#147):
@@ -140,10 +140,14 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal("ae", wdb.ReadSelect("SELECT DISTINCT t FROM Eq4")[0][0].Text);
         Assert.Equal("ae", wdb.ReadSelect("SELECT t FROM Eq4 UNION SELECT t FROM Eq1")[0][0].Text);
 
-        // Refused RepresentativeSpelling neighbour (>= 16 input rows: r-sql-1/eq-distinct-text #6 & union-types #46).
+        // >= 16 input rows (r-sql-1/eq-distinct-text #6 & union-types #46) now match ACE 16's exact quicksort representative ("æ"):
         var sql1 = new SqlFixture(Sql1AccdbMainSha);
-        AssertOpenNotModelled(sql1, "SELECT DISTINCT t FROM S", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(sql1, "SELECT name AS v FROM L UNION SELECT t FROM S", "NotModelled.RepresentativeSpelling");
+        var distinctS = ReadRows(sql1, "SELECT DISTINCT t FROM S");
+        Assert.Equal(11, distinctS.Count);
+        Assert.Equal("\u00E6", distinctS[7][0]);
+        var unionLS = ReadRows(sql1, "SELECT name AS v FROM L UNION SELECT t FROM S");
+        Assert.Equal(13, unionLS.Count);
+        Assert.Equal("\u00E6", unionLS[8][0]);
         // While GROUP BY t on S (r-sql-1/eq-distinct-text #16) returns first-seen "ae" cleanly:
         var grpS = ReadRows(sql1, "SELECT t, Count(*) AS c FROM S GROUP BY t");
         Assert.Contains(grpS, r => Equals(r[0], "ae") && Equals(r[1], 2));

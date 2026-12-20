@@ -124,7 +124,7 @@ public sealed class Wave23CatSqlIdxDdlTests
         byte[] cleanBytes = setupDb.Image.Snapshot();
 
         using var daoDb = new WritableSqlFixture(cleanBytes);
-        SchemaWriter writer = daoDb.OpenSchemaWriter(out _) !;
+        SchemaWriter writer = daoDb.OpenSchemaWriter(out _)!;
         SchemaOutcome daoOutcome = writer.CreateIndex(
             daoDb.Workspace,
             new CreateIndexRequest("IbA", new NewIndex("UxA", ["A", "B"], PrimaryKey: false, Unique: true, DisallowNull: true), SchemaRoute.Dao),
@@ -338,7 +338,7 @@ public sealed class Wave23CatSqlIdxDdlTests
         Assert.Equal(expected, v.Double);
     }
 
-    public static TheoryData<string, string, string[]> RowOrderSnapshotStopCases() => new()
+    public static TheoryData<string, string, string[]> RowOrderSnapshotAdmittedCases() => new()
     {
         { "r-sort-3b/mix-order-c", Sort3bMixSha, ["SELECT ID FROM MC ORDER BY K, V1", "SELECT ID FROM MC ORDER BY V1, K", "SELECT ID FROM MC ORDER BY K DESC, V1", "SELECT ID FROM MC ORDER BY K, V1 DESC", "SELECT ID FROM MC ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/mix-order-d", Sort3bMixSha, ["SELECT ID FROM MD ORDER BY K, V1", "SELECT ID FROM MD ORDER BY V1, K", "SELECT ID FROM MD ORDER BY K DESC, V1", "SELECT ID FROM MD ORDER BY K, V1 DESC", "SELECT ID FROM MD ORDER BY K DESC, V1 DESC"] },
@@ -346,7 +346,7 @@ public sealed class Wave23CatSqlIdxDdlTests
         { "r-sort-3b/mix-order-r", Sort3bMixSha, ["SELECT ID FROM MR ORDER BY K, V1", "SELECT ID FROM MR ORDER BY V1, K", "SELECT ID FROM MR ORDER BY K DESC, V1", "SELECT ID FROM MR ORDER BY K, V1 DESC", "SELECT ID FROM MR ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/mix-order-y", Sort3bMixSha, ["SELECT ID FROM MY ORDER BY K, V1", "SELECT ID FROM MY ORDER BY V1, K", "SELECT ID FROM MY ORDER BY K DESC, V1", "SELECT ID FROM MY ORDER BY K, V1 DESC", "SELECT ID FROM MY ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/lg-sql-order", Sort3bLgSha, ["SELECT ID FROM T ORDER BY K", "SELECT ID FROM T ORDER BY K DESC", "SELECT TOP 5 ID FROM T ORDER BY K", "SELECT TOP 5 ID FROM T ORDER BY K DESC", "SELECT ID FROM T0 ORDER BY K", "SELECT ID FROM T0 ORDER BY K DESC"] },
-        { "r-sort-3b/memo-order-sql", Sort3bMemoSha, ["SELECT ID FROM MM ORDER BY MK", "SELECT ID FROM MM ORDER BY MK DESC", "SELECT ID FROM MM ORDER BY TK", "SELECT ID FROM MM ORDER BY TK DESC"] },
+        { "r-sort-3b/memo-order-sql", Sort3bMemoSha, ["SELECT ID FROM MM ORDER BY TK", "SELECT ID FROM MM ORDER BY TK DESC"] },
         { "r-sort-3/keys-order-sql-accdb", Sort3KeysAccdbSha, ["SELECT ID FROM LK ORDER BY K, N", "SELECT ID FROM LK ORDER BY K DESC, N DESC", "SELECT ID FROM FR ORDER BY K, N"] },
         { "r-sort-3/keys-order-sql-mdb", Sort3KeysMdbSha, ["SELECT ID FROM LK ORDER BY K, N", "SELECT ID FROM LK ORDER BY K DESC, N DESC", "SELECT ID FROM FR ORDER BY K, N"] },
         { "r-sort-3/order-sql-accdb", Sort3CorpusAccdbSha, ["SELECT ID FROM T ORDER BY K", "SELECT ID FROM T ORDER BY K DESC", "SELECT ID FROM T2 ORDER BY K", "SELECT ID FROM U ORDER BY K", "SELECT ID FROM U ORDER BY K DESC"] },
@@ -368,14 +368,14 @@ public sealed class Wave23CatSqlIdxDdlTests
     }
 
     [Theory]
-    [MemberData(nameof(RowOrderSnapshotStopCases))]
-    public void Snapshot_sort_ties_over_9_rows_stop_at_row_order_on_cursor_value_read(
+    [MemberData(nameof(RowOrderSnapshotAdmittedCases))]
+    public void Snapshot_sort_ties_over_15_rows_execute_without_row_order_refusal(
         string question,
         string fixtureSha,
         string[] sqls)
     {
-        // compare-stops wave22-1: all 15 Snapshot tie queries stop cleanly at SelectCursor.TieRule (NotModelled.RowOrder),
-        // which SelectRecordset.cs propagates as COM 0x80020009 during Field.Value reads; tie permutation remains open.
+        // Wave 159 Track 2: non-Memo Snapshot >= 16 distinct-key sorts use ACE 16's exact Hoare quicksort + insertion-sort
+        // permutation (verified verbatim against all sealed records in Wave159N16QSortRowOrderTests).
         var db = new SqlFixture(fixtureSha);
         foreach (string sql in sqls)
         {
@@ -383,6 +383,30 @@ public sealed class Wave23CatSqlIdxDdlTests
             Assert.True(bindFail is null, $"{question} '{sql}': {bindFail}");
             using SelectCursor? cursor = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
             Assert.True(openFail is null, $"{question} '{sql}': {openFail}");
+            Assert.NotNull(cursor);
+
+            int rows = 0;
+            while (!cursor!.Eof)
+            {
+                Assert.True(cursor.Read(0, out _, out SqlFailure? readFail), $"{question} '{sql}': {readFail}");
+                rows++;
+                cursor.MoveNext();
+            }
+            Assert.True(rows > 0, $"{question} '{sql}': expected rows");
+        }
+    }
+
+    [Fact]
+    public void Memo_order_by_distinct_key_ties_still_stop_at_row_order_on_cursor_value_read()
+    {
+        // r-sort-3b/memo-order-sql: Memo ORDER BY distinct-key ties do not use ACE quicksort and stay refused as NotModelled.RowOrder.
+        var db = new SqlFixture(Sort3bMemoSha);
+        foreach (string sql in new[] { "SELECT ID FROM MM ORDER BY MK", "SELECT ID FROM MM ORDER BY MK DESC" })
+        {
+            using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
+            Assert.True(bindFail is null, sql);
+            using SelectCursor? cursor = SelectCursor.Open(plan!, db, ResultKind.Snapshot, null, out SqlFailure? openFail);
+            Assert.True(openFail is null, sql);
             Assert.NotNull(cursor);
 
             bool sawRowOrder = false;
@@ -396,7 +420,7 @@ public sealed class Wave23CatSqlIdxDdlTests
                 }
                 cursor.MoveNext();
             }
-            Assert.True(sawRowOrder, $"{question} '{sql}': expected NotModelled.RowOrder");
+            Assert.True(sawRowOrder, $"{sql}: expected NotModelled.RowOrder");
         }
     }
 

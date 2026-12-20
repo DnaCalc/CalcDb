@@ -578,23 +578,23 @@ public sealed unsafe class Wave85ComDaoTxnParamsMetaTests : IDisposable
             Ok(Method(ut7, "Close"));
         }
 
-        // ub3 / ut8 (Wave 86 Track 1: r-sql-1/union-binding #26, r-sql-1/union-types #76): Null-first pure distinct UNION
-        // over Long / Currency now opens cleanly with Type=10, Size=255; ut5 / ut6 stay refused at RepresentativeSpelling.
-        foreach (string nullFirstSql in new[]
+        // ub3 / ut8 (Wave 86 Track 1: r-sql-1/union-binding #26, r-sql-1/union-types #76) and ut5 / ut6 (Wave 159 Track 2:
+        // r-sql-1/union-types #46/#56): all four pure distinct UNION shapes now open cleanly with exact Type & Size.
+        foreach ((string sql, short expectedType, int expectedSize) in new (string, short, int)[]
         {
-            "SELECT Null AS v FROM L UNION SELECT id FROM L",
-            "SELECT Null AS v FROM L UNION SELECT c FROM N",
+            ("SELECT Null AS v FROM L UNION SELECT id FROM L", 10, 255),
+            ("SELECT Null AS v FROM L UNION SELECT c FROM N", 10, 255),
+            ("SELECT name AS v FROM L UNION SELECT t FROM S", 10, 255),
+            ("SELECT t AS v FROM S UNION SELECT m FROM S", 12, 0),
         })
         {
-            SelectRecordsetObject nf = OpenSelect(db, nullFirstSql, 4);
+            SelectRecordsetObject nf = OpenSelect(db, sql, 4);
             SelectFieldsObject nfFlds = Recover<SelectFieldsObject>(Ok(Get(nf, "Fields")));
             SelectFieldObject nf0 = Recover<SelectFieldObject>(Ok(Get(nfFlds, "Item", 0)));
-            Assert.Equal(10, Int16Value(Ok(Get(nf0, "Type"))));
-            Assert.Equal(255, IntValue(Get(nf0, "Size")));
+            Assert.Equal(expectedType, Int16Value(Ok(Get(nf0, "Type"))));
+            Assert.Equal(expectedSize, IntValue(Get(nf0, "Size")));
             Ok(Method(nf, "Close"));
         }
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT name AS v FROM L UNION SELECT t FROM S", 4), "NotModelled.RepresentativeSpelling");
-        AssertNotModelled(Method(db, "OpenRecordset", "SELECT t AS v FROM S UNION SELECT m FROM S", 4), "NotModelled.RepresentativeSpelling");
     }
 
     [Fact]

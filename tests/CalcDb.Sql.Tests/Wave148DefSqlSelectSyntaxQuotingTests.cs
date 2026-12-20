@@ -161,16 +161,17 @@ public sealed unsafe class Wave148DefSqlSelectSyntaxQuotingTests
         AssertAceFailure(db, "SELECT 1 AS v FROM One ORDER BY", 3138, "Syntax error in ORDER BY clause.");
         AssertAceFailure(db, "SELECT 1 AS v FROM One GROUP BY", 3132, "Syntax error in GROUP BY clause.");
 
-        // r-def-expr-sql/str-group-distinct-order-union calls 7, 28, 56 (GROUP BY Text/Memo <= 255 & Min/Max) vs calls 14, 21, 70, 98 (unstable sort >= 16 rows).
+        // r-def-expr-sql/str-group-distinct-order-union calls 7, 14, 21, 28, 56, 70, 98:
+        // GROUP BY and >= 16-row DISTINCT / UNION now all match ACE 16's exact 18 rows & representative spellings.
         AssertRowCount(db, "SELECT T, Count(*) AS c FROM Tx GROUP BY T ORDER BY T", 18);
         AssertRowCount(db, "SELECT M, Count(*) AS c FROM Tx GROUP BY M", 18);
         AssertRowCount(db, "SELECT Min(T) AS a, Max(T) AS b FROM Tx", 1);
         AssertNotModelled(db, "SELECT Max(T) AS hi FROM Tx WHERE ID IN (14, 15)", "NotModelled.MinMaxSpelling");
         AssertNotModelled(db, "SELECT Min(T) AS lo FROM Tx WHERE ID IN (32, 33)", "NotModelled.MinMaxSpelling");
-        AssertNotModelled(db, "SELECT DISTINCT T FROM Tx ORDER BY T", "NotModelled.RepresentativeSpelling");
-        AssertNotModelled(db, "SELECT DISTINCT M FROM Tx", "NotModelled.RepresentativeSpelling");
-        AssertNotModelled(db, "SELECT T FROM Tx UNION SELECT T FROM Tx ORDER BY 1", "NotModelled.RepresentativeSpelling");
-        AssertNotModelled(db, "SELECT DISTINCT UCase(T) AS u FROM Tx ORDER BY 1", "NotModelled.RepresentativeSpelling");
+        AssertRowCount(db, "SELECT DISTINCT T FROM Tx ORDER BY T", 18);
+        AssertRowCount(db, "SELECT DISTINCT M FROM Tx", 18);
+        AssertRowCount(db, "SELECT T FROM Tx UNION SELECT T FROM Tx ORDER BY 1", 18);
+        AssertRowCount(db, "SELECT DISTINCT UCase(T) AS u FROM Tx ORDER BY 1", 18);
     }
 
     private static void AssertAceFailure(SqlFixture db, string sql, int expectedNumber, string expectedMessage)

@@ -145,12 +145,21 @@ public sealed unsafe class Wave29ParityTests
     [Fact]
     public void Non_casing_and_non_ascii_representative_spelling_stay_refused_preserving_eq_distinct_text()
     {
-        // r-sql-1/eq-distinct-text ("ae" vs "æ") stays NotModelled.RepresentativeSpelling.
+        // r-sql-1/eq-distinct-text (#6..#10): SELECT DISTINCT t FROM S (16 rows) now matches ACE 16's exact quicksort representative ("æ").
         var db = new SqlFixture(RSql1MainSha);
         using BoundSelect plan = Prepare(db, "SELECT DISTINCT t FROM S");
         using SelectCursor? cur = SelectCursor.Open(plan, db, ResultKind.Snapshot, out SqlFailure? fail);
-        Assert.Null(cur);
-        Assert.Equal("NotModelled.RepresentativeSpelling", fail?.NotModelled);
+        Assert.Null(fail);
+        Assert.NotNull(cur);
+        var distinctValues = new List<string?>();
+        for (MoveOutcome m = cur!.MoveFirst(); m == MoveOutcome.Moved; m = cur.MoveNext())
+        {
+            Assert.True(cur.Read(0, out NativeVariant v, out _));
+            distinctValues.Add(v.Type == VarType.Null ? null : Bstrs.Chars(v.Pointer).ToString());
+        }
+        Assert.Equal(
+            [null, "", " abc", "abc", "\u00E4bc", "abc\0x", "abc\0y", "\u00E6", "b", new string('p', 55) + "1", new string('p', 55) + "2"],
+            distinctValues);
 
         // Non-ASCII casing ('ä' vs 'Ä') has no record in r-q55-cat-pct/distinct-groupby-casing-rep-spelling and stays refused.
         const string emptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";

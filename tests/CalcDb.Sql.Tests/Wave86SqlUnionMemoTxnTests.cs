@@ -101,7 +101,7 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
     }
 
     [Fact]
-    public void Cluster1_UnionDistinctMemo_TruncatesTo255AndRefusesDifferingSpellings()
+    public void Cluster1_UnionDistinctMemo_TruncatesTo255AndMatchesAce16RepresentativeSpellings()
     {
         // evidence/r-sql-1/union-types (319d8d2279.a1 ut6 #56..#60, row 11 = 255 'p's):
         // distinct UNION over Memo truncates to 255 UTF-16 code units and merges identical prefixes.
@@ -113,10 +113,20 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
             Assert.Equal(new string?[] { null, new string('p', 255) }, ReadSingleColumnText(db, plan));
         }
 
-        // evidence/r-sql-1/union-types ut5 ("ae" vs "æ" -> ACE chose "æ") and ut6 ("abc" vs "abc " -> ACE chose "abc "):
-        // differing equal-key spellings keep honest NotModelled.RepresentativeSpelling.
-        AssertOpenNotModelled(db, "SELECT name AS v FROM L UNION SELECT t FROM S", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT t AS v FROM S UNION SELECT m FROM S", "NotModelled.RepresentativeSpelling");
+        // evidence/r-sql-1/union-types ut5 ("ae" vs "æ" -> ACE chose "æ") and ut6 ("abc" vs "abc " -> ACE chose "abc ", 255 'p's):
+        // >= 16-row distinct UNION now matches ACE 16's exact quicksort representative spellings verbatim.
+        using (BoundSelect ut5 = Prepare(db, "SELECT name AS v FROM L UNION SELECT t FROM S"))
+        {
+            Assert.Equal(
+                new string?[] { null, "", " abc", "a", "abc", "\u00E4bc", "abc\0x", "abc\0y", "\u00E6", "b", "c", new string('p', 55) + "1", new string('p', 55) + "2" },
+                ReadSingleColumnText(db, ut5));
+        }
+        using (BoundSelect ut6 = Prepare(db, "SELECT t AS v FROM S UNION SELECT m FROM S"))
+        {
+            Assert.Equal(
+                new string?[] { null, "", " abc", "abc ", "\u00E4bc", "abc\0x", "abc\0y", "ae", "b", new string('p', 55) + "1", new string('p', 55) + "2", new string('p', 255) },
+                ReadSingleColumnText(db, ut6));
+        }
     }
 
     [Fact]

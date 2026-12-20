@@ -2401,6 +2401,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private SqlFailure?[] _reads = [];
         private int _slotWidth;
         private int _derivedWidth;
+        private bool _derivedTableUnordered;
         private int _complexWidth = plan.ComplexExpansionList.Count;
         private NativeVariant[]? _probeComplex;
         private int _group = -1;
@@ -3762,6 +3763,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return null;
                 }
+                bool derivedUnordered = false;
                 using (child)
                 {
                     child.MoveFirst();
@@ -3773,6 +3775,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             return null;
                         }
                         int derivedIdx = anyReferenced ? _derivedSlots.Count / _derivedWidth : 0;
+                        bool thisRowUnordered = false;
                         if (anyReferenced)
                         {
                             for (int c = 0; c < referenced.Length; c++)
@@ -3782,13 +3785,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     _derivedSlots.Add(default);
                                     continue;
                                 }
-                                if (!child.Read(c, out NativeVariant v, out SqlFailure? read, anyOrder: true, out _))
+                                if (!child.Read(c, out NativeVariant v, out SqlFailure? read, anyOrder: true, out bool rowUnordered))
                                 {
                                     failure = read! with { Phase = SqlPhase.Open };
                                     return null;
                                 }
+                                thisRowUnordered |= rowUnordered;
                                 _derivedSlots.Add(Copy(v));
                             }
+                        }
+                        else if (child._ambiguity is not null)
+                        {
+                            thisRowUnordered = true;
                         }
                         var row = new ResultRow(default, -1, roots.Count, derivedIdx);
                         if (Where(row, out failure) is not bool keep)
@@ -3797,6 +3805,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         if (keep)
                         {
+                            derivedUnordered |= thisRowUnordered;
                             roots.Add(row);
                         }
                         else if (anyReferenced)
@@ -3817,6 +3826,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         return null;
                     }
                 }
+                _derivedTableUnordered = derivedUnordered && roots.Count > 1;
                 return roots;
             }
             if (plan.Tree is { } tree)
@@ -6572,7 +6582,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             TruncateUnionMemoColumn(current, width, c);
                         }
                     }
-                    current = Distinct(current, width, out failure);
+                    current = Distinct(current, width, hasUnorderedArm: unordered.Count > 0, out failure);
                     if (failure is not null)
                     {
                         return null;
@@ -6682,45 +6692,78 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return null;
         }
 
-        /// <summary>Union rows without duplicates, ascending, each set of equal rows shown by its first (SQL-EQ).</summary>
-        private List<int> Distinct(List<int> rows, int width, out SqlFailure? failure)
+        /// <summary>
+        /// Union rows without duplicates, ascending, using ACE 16's in-memory quicksort (keeping the last row of each
+        /// equal-key run in ascending order, which equals first-seen for &lt;= 15 input rows and ACE 16's exact quicksort
+        /// representative for &gt;= 16 input rows; SQL-EQ,
+        /// <c>evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>,
+        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>evidence/r-sql-1/union-types</c>).
+        /// </summary>
+        private List<int> Distinct(List<int> rows, int width, bool hasUnorderedArm, out SqlFailure? failure)
         {
             failure = null;
             if (UseSpill && width > 0)
             {
                 return SpilledUnionDistinct(rows, width, out failure);
             }
-            int[] order = [.. Enumerable.Range(0, rows.Count)];
-            bool refused = false;
-            Array.Sort(order, (x, y) =>
+            if (rows.Count == 0)
             {
-                int c = CompareTuple(_slots, rows[x] * width, rows[y] * width, width, out bool r);
-                refused |= r;
-                return c != 0 ? c : x.CompareTo(y);
-            });
+                return rows;
+            }
+            int[] order = new int[rows.Count];
+            for (int i = 0; i < order.Length; i++)
+            {
+                order[i] = i;
+            }
+            bool refused = false;
+            ApplyAceQuicksort(
+                order,
+                (int x, int y, ref bool r) =>
+                {
+                    int c = CompareTuple(_slots, rows[x] * width, rows[y] * width, width, out bool cr);
+                    r |= cr;
+                    return c;
+                },
+                ref refused);
             if (refused)
             {
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "UNION over values the relational order does not rank");
                 return rows;
             }
+            bool isGeneral = IsGeneralCollation();
+            bool allowAllLengths = isGeneral
+                && !hasUnorderedArm
+                && plan.Arms is { } arms
+                && arms.All(static a => a.Tree is null
+                    && a.Sources.Count == 1
+                    && a.Sources[0].Subquery is null
+                    && !a.Grouped
+                    && a.Predicate == SelectPredicate.All
+                    && a.Top is null
+                    && a.Order.Count == 0
+                    && !a.IsUnion
+                    && a.ComplexExpansionList.Count == 0);
             var kept = new List<int>();
-            for (int i = 0; i < order.Length; i++)
+            for (int start = 0; start < order.Length;)
             {
-                int row = rows[order[i]];
-                if (kept.Count > 0 && CompareTuple(_slots, kept[^1] * width, row * width, width, out _) == 0)
+                int end = start + 1;
+                int firstRow = rows[order[start]];
+                while (end < order.Length && CompareTuple(_slots, firstRow * width, rows[order[end]] * width, width, out _) == 0)
                 {
-                    // r-sql-13b/union-dedup-cross-type #85 ('a' UNION 'A' -> 'a'), #95 ('a' UNION 'a ' -> 'a'),
-                    // r-q-expr-sql/eq-repr-order (#51/#106/#161), and r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold
-                    // (b4887e5bdd.a1 calls 231..240): ACE preserves first-seen spelling for <= 15 input rows and switches to an
-                    // unstable sort at >= 16 input rows (flipping case, trailing space, and ae/æ), so >= 16 rows stay refused.
-                    if (!SameTupleOrAdmittedSpelling(_slots, kept[^1] * width, row * width, width, observable: null, plan.ColumnList, allowAeLigature: IsGeneralCollation() && rows.Count <= 15, admitDifferingSpelling: rows.Count <= 15))
+                    end++;
+                }
+                int repRow = rows[order[end - 1]];
+                for (int m = start; m < end - 1; m++)
+                {
+                    int otherRow = rows[order[m]];
+                    if (!SameTupleOrAdmittedDistinctSpelling(_slots, repRow * width, otherRow * width, width, observable: null, plan.ColumnList, isGeneral, allowAllLengths, rows.Count))
                     {
                         failure = Spelling();
                         return rows;
                     }
-                    continue;
                 }
-                kept.Add(row);
+                kept.Add(repRow);
+                start = end;
             }
             return kept;
         }
@@ -6774,18 +6817,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 return kept;
             }
-        }
-
-        private static bool SameTupleVariants(NativeVariant[] a, NativeVariant[] b, int width)
-        {
-            for (int j = 0; j < width; j++)
-            {
-                if (!Same(a[j], b[j]))
-                {
-                    return false;
-                }
-            }
-            return true;
         }
 
         /// <summary>
@@ -6926,10 +6957,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>
         /// Evaluate the ORDER BY keys of every row, then sort by the keys and their directions. Rows of equal keys (case
-        /// variants and Nulls included) follow qualified.md R-SORT-3 tie order (r-q3-sql/ties-t9, t9a, t9c, t9n, t50, t200,
-        /// t1000): a dynaset lists them in storage (insertion) order ascending and in its reverse descending; a snapshot of
-        /// at most 9 rows in reverse storage order in both directions. Where no rule decides (a snapshot of more rows, a
-        /// forward-only result, keys of mixed directions, ties among groups or DISTINCT rows), tied rows that differ in a
+        /// variants and Nulls included) follow qualified.md R-SORT-3 / PAR-ORDER tie order: indexed dynasets follow
+        /// <see cref="DynasetTieSign"/>; non-derived Snapshot, ForwardOnly, and TOP+Dynaset sorts reverse ties for
+        /// &lt;= 15 rows and use ACE 16's in-memory Hoare quicksort + final insertion-sort pass
+        /// (<see cref="ApplyAceQuicksort"/>) for &gt;= 16 rows. Where no rule decides (Memo distinct-key ties, grouped
+        /// &gt;= 16 distinct-key ties, joined/union/unordered-derived ties, spilled external merge sort distinct-key ties,
+        /// derived &gt; 9 dynasets, or non-TOP unindexed &gt;= 16 distinct-key dynasets), tied rows that differ in a
         /// projected value are named; tied rows identical in every column cannot show their order.
         /// </summary>
         private List<ResultRow>? Sorted(List<ResultRow> rows, out SqlFailure? failure)
@@ -7044,6 +7077,21 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             (int ties, TieDisposition disposition, string? tieOpen) = TieRule(rows.Count);
             if (disposition != TieDisposition.StorageOrder)
             {
+                if (disposition == TieDisposition.AceQuicksortOrRefuse && tieOpen is null)
+                {
+                    ApplyAceQuicksort(order, (int x, int y, ref bool r) => CompareKeys(x, y, k, ref r), ref refused);
+                    if (refused)
+                    {
+                        ClearSortCaches(sortRawKeyCache, sortProjectedCache);
+                        _compositeSlab = null;
+                        _compositeOffsets = null;
+                        failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "ORDER BY over values of types the relational order does not rank against each other (text and number, Decimal)");
+                        return null;
+                    }
+                    SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
+                    _ordered = order;
+                    return [.. order.Select(i => rows[i])];
+                }
                 bool allEqual = AreAllOrderKeysEqual(rows.Count, k, ref refused);
                 if (refused)
                 {
@@ -7069,12 +7117,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     if (allEqual)
                     {
-                        ApplyAceSnapshotAllEqualSort(order);
+                        ApplyAceQuicksort(order, static (int _, int _, ref bool _) => 0, ref refused);
                         SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                         _ordered = order;
                         return [.. order.Select(i => rows[i])];
                     }
-                    tieOpen ??= "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
                 }
             }
             Array.Sort(order, (x, y) =>
@@ -7396,13 +7443,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         {
                             order[i] = i;
                         }
-                        ApplyAceSnapshotAllEqualSort(order);
+                        bool unusedRefused = false;
+                        ApplyAceQuicksort(order, static (int _, int _, ref bool _) => 0, ref unusedRefused);
                         SaveSortedColumnCache(order, sortRawKeyCache, sortProjectedCache, sortProjectedValid);
                         sortRawKeyCache = null;
                         sortProjectedCache = null;
                         return [.. order.Select(i => rows[i])];
                     }
-                    tieOpen ??= "a snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys uses an unidentified multi-level quicksort tie permutation";
+                    tieOpen ??= "a spilled external merge sort of >= 16 rows with distinct ORDER BY keys uses an unrecorded tie permutation";
                 }
 
                 int spilledRunsBeforeFinish = sorter.SpilledRunCount;
@@ -7961,6 +8009,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return (1, TieDisposition.OpenRefusal, "the order of tied joined or union rows is not recorded");
             }
+            if (_derivedTableUnordered)
+            {
+                return (1, TieDisposition.OpenRefusal, "the order of tied rows from an unordered derived table is not recorded");
+            }
             if (plan.Predicate != SelectPredicate.All)
             {
                 // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 151-156):
@@ -8032,25 +8084,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 return (1, TieDisposition.OpenRefusal, "the order of tied groups is not recorded");
             }
-            // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1) and r-def-cursor-dao/pos-query-top:
-            // TOP queries and unindexed single-column ORDER BY dynasets use Snapshot tie order (reverse for <= 15,
-            // ACE quicksort tie permutation for >= 16 all-equal).
-            bool snapshotTieOrder = kind == ResultKind.Snapshot
-                || (plan.Top is not null && kind == ResultKind.Dynaset)
-                || (kind == ResultKind.Dynaset && !derived && IsUnindexedSingleColumnOrder());
-            if (snapshotTieOrder)
+            // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1),
+            // evidence/r-q66-ready-gate/roworder-distinct-qsort-discriminator-accdb (14192f9d6a.a1),
+            // evidence/r-q68-ready-gate/roworder-n16-qsort-pivot-discriminator-accdb (d120e1943d.a1),
+            // and evidence/r-par-1/order-recordset-types (e232632274.a1):
+            // non-derived Snapshot, ForwardOnly, and TOP+Dynaset sorts reverse ties for <= 15 rows and use
+            // ACE 16's in-memory Hoare quicksort + final insertion sort for >= 16 rows.
+            if (!derived && (kind == ResultKind.Snapshot || kind == ResultKind.ForwardOnly || (plan.Top is not null && kind == ResultKind.Dynaset)))
             {
                 return count <= 15
                     ? (-1, TieDisposition.StorageOrder, null)
                     : (1, TieDisposition.AceQuicksortOrRefuse, null);
             }
-            if (kind == ResultKind.ForwardOnly)
+            if (!derived && kind == ResultKind.Dynaset && IsUnindexedSingleColumnOrder())
             {
-                // r-q66-ready-gate/roworder-distinct-qsort-discriminator-accdb (14192f9d6a.a1) TBucket15 ForwardOnly (K1 DESC, K2 ASC) call 69:
-                // <= 15 all-equal ForwardOnly also reverses tie order (-1), matching uniform directions.
+                // evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1 T16U):
+                // non-TOP unindexed single-column Dynaset <= 15 reverses ties (-1) and >= 16 all-equal uses ACE quicksort;
+                // >= 16 distinct-key non-TOP unindexed Dynaset has no sealed record and stays refused.
                 return count <= 15
                     ? (-1, TieDisposition.StorageOrder, null)
-                    : (1, TieDisposition.AceQuicksortOrRefuse, null);
+                    : (1, TieDisposition.AceQuicksortOrRefuse, "a non-TOP unindexed dynaset of >= 16 rows with distinct ORDER BY keys uses an unrecorded tie permutation");
+            }
+            if (derived && kind is ResultKind.Snapshot or ResultKind.ForwardOnly)
+            {
+                return count <= 15
+                    ? (-1, TieDisposition.StorageOrder, null)
+                    : (1, TieDisposition.AceQuicksortOrRefuse, "a derived snapshot or forward-only sort of >= 16 rows with distinct ORDER BY keys is not recorded");
             }
             return kind switch
             {
@@ -8158,59 +8217,135 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
+        private delegate int AceSortCompare(int x, int y, ref bool refused);
+
         /// <summary>
-        /// ACE 16 Snapshot/ForwardOnly in-place tie-break permutation for N >= 16 all-equal rows
-        /// (evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1): T16, T16U, T20, T50):
-        /// cutoffs of <= 15 reverse via InsertionGE; >= 16 partitions permute [lo, mid-1, mid, mid+1, hi] as
-        /// [3,0,2,4,1], park pivot at hi, meet at i, swap back, reverse subranges, and recurse on [lo..i] and [i+1..hi].
+        /// ACE 16 in-memory sort algorithm for Snapshot/ForwardOnly ORDER BY and DISTINCT/UNION deduplication:
+        /// recursively partitions ranges of length &gt;= 16 in descending key order (sorting <c>(mid - 1, mid, mid + 1)</c>
+        /// with a 3-compare bubble step, parking sentinels at <c>lo</c> and <c>hi</c>, Hoare-partitioning around
+        /// <c>order[mid]</c>, and recursing on <c>[lo..j]</c> and <c>[j + 1..hi]</c> with tail-call elimination on the
+        /// larger half), followed by one final stable insertion-sort pass in descending key order and reversing the
+        /// result to ascending order.
+        /// Verified verbatim across <c>evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb</c>,
+        /// <c>evidence/r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb</c>,
+        /// <c>evidence/r-q66-ready-gate/roworder-distinct-qsort-discriminator-accdb</c>,
+        /// <c>evidence/r-q68-ready-gate/roworder-n16-qsort-pivot-discriminator-accdb</c>,
+        /// <c>evidence/r-par-1/order-ties-order-by-k</c>, <c>evidence/r-par-1/order-top-n-ties-asc</c>,
+        /// <c>evidence/r-par-1/order-union-ties-and-top</c>,
+        /// <c>evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>, and
+        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>.
         /// </summary>
-        private static void ApplyAceSnapshotAllEqualSort(int[] order)
+        private static void ApplyAceQuicksort(int[] order, AceSortCompare ascCompare, ref bool refused)
         {
-            Sort(0, order.Length - 1);
-
-            void Sort(int lo, int hi)
+            int n = order.Length;
+            if (n <= 1)
             {
-                if (lo >= hi)
-                {
-                    return;
-                }
-                int len = hi - lo + 1;
-                if (len <= 15)
-                {
-                    Array.Reverse(order, lo, len);
-                    return;
-                }
-                int mid = lo + ((hi - lo) / 2);
-                int a0 = order[lo], a1 = order[mid - 1], a2 = order[mid], a3 = order[mid + 1], a4 = order[hi];
-                order[lo] = a3;
-                order[mid - 1] = a0;
-                order[mid] = a2;
-                order[mid + 1] = a4;
-                order[hi] = a1;
+                return;
+            }
 
-                (order[mid], order[hi]) = (order[hi], order[mid]);
-                int i = lo;
-                int j = hi - 1;
-                while (i < j)
+            static int DescCompare(AceSortCompare cmp, int x, int y, ref bool r)
+            {
+                int c = cmp(x, y, ref r);
+                return c > 0 ? -1 : c < 0 ? 1 : 0;
+            }
+
+            void SortRange(int lo, int hi, ref bool r)
+            {
+                while (hi - lo + 1 > 15 && !r)
                 {
-                    i++;
+                    int mid = lo + ((hi - lo) / 2);
+                    if (DescCompare(ascCompare, order[mid - 1], order[mid], ref r) > 0)
+                    {
+                        (order[mid - 1], order[mid]) = (order[mid], order[mid - 1]);
+                    }
+                    if (DescCompare(ascCompare, order[mid], order[mid + 1], ref r) > 0)
+                    {
+                        (order[mid], order[mid + 1]) = (order[mid + 1], order[mid]);
+                    }
+                    if (DescCompare(ascCompare, order[mid - 1], order[mid], ref r) > 0)
+                    {
+                        (order[mid - 1], order[mid]) = (order[mid], order[mid - 1]);
+                    }
+                    if (r)
+                    {
+                        return;
+                    }
+                    (order[lo], order[mid - 1]) = (order[mid - 1], order[lo]);
+                    (order[mid + 1], order[hi]) = (order[hi], order[mid + 1]);
+
+                    int pivot = order[mid];
+                    int i = lo;
+                    int j = hi;
+                    for (; ; )
+                    {
+                        do
+                        {
+                            i++;
+                        }
+                        while (i < hi && !r && DescCompare(ascCompare, order[i], pivot, ref r) < 0);
+
+                        do
+                        {
+                            j--;
+                        }
+                        while (j > lo && !r && DescCompare(ascCompare, order[j], pivot, ref r) > 0);
+
+                        if (r || i >= j)
+                        {
+                            break;
+                        }
+                        (order[i], order[j]) = (order[j], order[i]);
+                    }
+
+                    if (r)
+                    {
+                        return;
+                    }
+
+                    int leftLen = j - lo + 1;
+                    int rightLen = hi - j;
+                    if (leftLen <= rightLen)
+                    {
+                        if (leftLen > 15)
+                        {
+                            SortRange(lo, j, ref r);
+                        }
+                        lo = j + 1;
+                    }
+                    else
+                    {
+                        if (rightLen > 15)
+                        {
+                            SortRange(j + 1, hi, ref r);
+                        }
+                        hi = j;
+                    }
+                }
+            }
+
+            SortRange(0, n - 1, ref refused);
+            if (refused)
+            {
+                return;
+            }
+
+            for (int i = 1; i < n; i++)
+            {
+                int x = order[i];
+                int j = i - 1;
+                while (j >= 0 && !refused && DescCompare(ascCompare, order[j], x, ref refused) > 0)
+                {
+                    order[j + 1] = order[j];
                     j--;
                 }
-                (order[i], order[hi]) = (order[hi], order[i]);
-                // evidence/r-q68-ready-gate/roworder-n16-qsort-pivot-discriminator-accdb (d120e1943d.a1):
-                // Odd lengths (eq31, eq33) split at lo + (len / 2) - 1 (leaving j = 14 / 15) rather than i (15 / 16).
-                int split = lo + (len / 2) - 1;
-                if (split > lo)
+                if (refused)
                 {
-                    Array.Reverse(order, lo, split - lo + 1);
+                    return;
                 }
-                if (hi > split + 1)
-                {
-                    Array.Reverse(order, split + 1, hi - split);
-                }
-                Sort(lo, split);
-                Sort(split + 1, hi);
+                order[j + 1] = x;
             }
+
+            Array.Reverse(order);
         }
 
         /// <summary>
@@ -8558,10 +8693,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             {
                 return SpilledDistinct(roots, out failure);
             }
+            if (roots.Count == 0)
+            {
+                return [];
+            }
             int n = plan.ColumnList.Count;
-            var values = new List<NativeVariant>();
-            var kept = new List<(int RootIndex, int SlotOffset)>(); // unique rows sorted by their values
+            if (n == 0)
+            {
+                return [roots[0] with { Index = 0 }];
+            }
+            var values = new List<NativeVariant>(roots.Count * n);
             var probe = new NativeVariant[n];
+            var kept = new List<int>();
             try
             {
                 for (int r = 0; r < roots.Count; r++)
@@ -8591,59 +8734,61 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         probe[c] = v;
                     }
-                    int lo = 0, hi = kept.Count;
-                    int matchIndex = -1;
-                    while (lo < hi)
+                    for (int c = 0; c < n; c++)
                     {
-                        int mid = (lo + hi) / 2;
-                        int cmp = CompareTuple(probe, values, kept[mid].SlotOffset, n, out bool refused);
-                        if (refused)
-                        {
-                            ClearProbe(probe, n);
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "DISTINCT over values the relational order does not rank");
-                            return null;
-                        }
-                        if (cmp == 0)
-                        {
-                            matchIndex = mid;
-                            break;
-                        }
-                        if (cmp < 0)
-                        {
-                            hi = mid;
-                        }
-                        else
-                        {
-                            lo = mid + 1;
-                        }
+                        values.Add(probe[c]);
+                        probe[c] = default;
                     }
-                    if (matchIndex < 0)
+                }
+
+                int[] order = new int[roots.Count];
+                for (int i = 0; i < order.Length; i++)
+                {
+                    order[i] = i;
+                }
+                bool refused = false;
+                ApplyAceQuicksort(
+                    order,
+                    (int x, int y, ref bool r) =>
                     {
-                        int slotOffset = values.Count;
-                        for (int c = 0; c < n; c++)
-                        {
-                            values.Add(probe[c]);
-                            probe[c] = default;
-                        }
-                        kept.Insert(lo, (r, slotOffset));
+                        int c = CompareTuple(values, x * n, y * n, n, out bool cr);
+                        r |= cr;
+                        return c;
+                    },
+                    ref refused);
+                if (refused)
+                {
+                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.MixedOrderTypes", "DISTINCT over values the relational order does not rank");
+                    return null;
+                }
+
+                bool isGeneral = IsGeneralCollation();
+                bool allowAllLengths = isGeneral
+                    && !derived
+                    && plan.Tree is null
+                    && plan.Sources.Count == 1
+                    && plan.Sources[0].Subquery is null
+                    && !plan.Grouped
+                    && plan.ComplexExpansionList.Count == 0;
+                for (int start = 0; start < order.Length;)
+                {
+                    int end = start + 1;
+                    int firstIdx = order[start];
+                    while (end < order.Length && CompareTuple(values, firstIdx * n, order[end] * n, n, out _) == 0)
+                    {
+                        end++;
                     }
-                    else
+                    int repIdx = order[end - 1];
+                    for (int m = start; m < end - 1; m++)
                     {
-                        bool spellingOk = SameTupleOrAdmittedSpellingVariants(
-                            probe,
-                            CollectionsMarshal.AsSpan(values).Slice(kept[matchIndex].SlotOffset, n),
-                            n,
-                            observableColumns,
-                            plan.ColumnList,
-                            allowAeLigature: IsGeneralCollation() && roots.Count <= 15,
-                            admitDifferingSpelling: roots.Count <= 15);
-                        ClearProbe(probe, n);
-                        if (!spellingOk)
+                        if (!SameTupleOrAdmittedDistinctSpelling(values, repIdx * n, order[m] * n, n, observableColumns, plan.ColumnList, isGeneral, allowAllLengths, roots.Count))
                         {
                             failure = Spelling();
                             return null;
                         }
                     }
+                    kept.Add(repIdx);
+                    start = end;
                 }
             }
             finally
@@ -8654,7 +8799,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var distinctRows = new List<ResultRow>(kept.Count);
             for (int i = 0; i < kept.Count; i++)
             {
-                distinctRows.Add(roots[kept[i].RootIndex] with { Index = i });
+                distinctRows.Add(roots[kept[i]] with { Index = i });
             }
             return distinctRows;
         }
@@ -8779,13 +8924,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         /// <summary>
         /// qualified.md SQL-EQ / r-q55-cat-pct / r-q73-lab-ready-gate (r-q73-q6.a1) / r-q-expr-sql/eq-repr-order /
-        /// r-sql-1/eq-distinct-text (#16) / r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1):
-        /// <c>GROUP BY</c> (and <c>SELECT DISTINCT</c> / distinct <c>UNION</c> over &lt;= 15 input rows) keeps the first
-        /// row's spelling in scan order for non-Memo <c>Text</c> values differing only in ASCII casing, trailing spaces
-        /// (<c>'Norway'</c> vs <c>'Norway  '</c>), German sharp-s expansion (<c>'Strasse'</c> vs <c>'Straße'</c>), or
-        /// (when <paramref name="allowAeLigature"/> is true on General collation 1033) <c>æ</c>/<c>ae</c> ligature;
-        /// <c>DISTINCT</c>/<c>UNION</c> over &gt;= 16 input rows (where ACE switches to an unstable sort flipping case,
-        /// trailing spaces, and <c>æ</c>/<c>ae</c>) and Memo stay refused as <c>NotModelled.RepresentativeSpelling</c>.
+        /// r-sql-1/eq-distinct-text (#16) / r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold (b4887e5bdd.a1) /
+        /// r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 14, 21, 70, 98):
+        /// <c>GROUP BY</c> keeps the first row's spelling in scan order for the recorded equivalence families;
+        /// <c>SELECT DISTINCT</c> and distinct <c>UNION</c> keep the last row of each equal run after
+        /// <see cref="ApplyAceQuicksort"/> (which equals first-seen for &lt;= 15 rows and ACE 16's exact quicksort
+        /// representative for &gt;= 16 rows over deterministic single-table General-collation scans). Unrecorded
+        /// non-ASCII casing (<c>ä</c>/<c>Ä</c>, <c>é</c>/<c>É</c>), <c>GROUP BY</c> Memo &gt; 255 units (while
+        /// <c>SELECT DISTINCT</c> raises ACE 3163 and distinct <c>UNION</c> truncates to 255 units),
+        /// joined/grouped/subquery/derived/unordered-arm &gt;= 16-row differing spellings, spilled hash &gt;= 16-row
+        /// differing spellings, and non-General &gt;= 16-row differing spellings stay refused as
+        /// <c>NotModelled.RepresentativeSpelling</c>.
         /// </summary>
         private static SqlFailure Spelling() => SqlFailure.Open(SqlPhase.Open, "NotModelled.RepresentativeSpelling", "equal values spelled differently in one group or DISTINCT row");
 
@@ -8857,6 +9006,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 else if (ch is 'e' && i + 1 < s.Length && s[i + 1] == '\u0301')
                 {
                     ch = '\u00E9';
+                    i++;
+                }
+                else if (ch is 'E' && i + 1 < s.Length && s[i + 1] == '\u0301')
+                {
+                    // r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 call 98): UCase("e\u0301") == UCase("\u00E9") -> "\u00C9".
+                    ch = '\u00C9';
                     i++;
                 }
                 else if (ch >= '\u30A1' && ch <= '\u30F6')
@@ -9018,19 +9173,28 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private static bool IsKana(char c) => (c >= '\u3041' && c <= '\u3096') || (c >= '\u30A1' && c <= '\u30F6');
 
-        private static bool SameTuple(List<NativeVariant> values, int a, int b, int n)
-        {
-            for (int j = 0; j < n; j++)
-            {
-                if (!Same(values[a + j], values[b + j]))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        private static bool SameTupleOrAdmittedSpelling(List<NativeVariant> values, int a, int b, int n, bool[]? observable, IReadOnlyList<ResultColumn> columns, bool allowAeLigature = false, bool admitDifferingSpelling = true)
+        /// <summary>
+        /// Validates equal-tuple representative spelling for <c>SELECT DISTINCT</c> and distinct <c>UNION</c>:
+        /// under General collation (1033/0) with deterministic single-table scan order (<paramref name="allowAllLengths"/>),
+        /// admits the recorded General-collation spelling families (ASCII case, trailing spaces, <c>ß</c>/<c>ss</c>,
+        /// <c>æ</c>/<c>ae</c>, ignorable zero-weight code units, fullwidth Latin, <c>\u212B</c>/<c>\u00C5</c>, combining
+        /// acute, and Katakana/Hiragana on Text and &lt;= 255-unit Memo) across both &lt;= 15 and &gt;= 16 input rows
+        /// using ACE 16's quicksort representative (<c>evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>,
+        /// <c>evidence/r-def-expr-sql/str-group-distinct-order-union</c>, <c>evidence/r-sql-1/union-types</c>). Unrecorded
+        /// non-ASCII casing (<c>ä</c>/<c>Ä</c>, <c>é</c>/<c>É</c>), joined/grouped/subquery/derived/unordered-arm &gt;= 16-row
+        /// differing spellings, and non-General &gt;= 16-row differing spellings stay refused as
+        /// <c>NotModelled.RepresentativeSpelling</c>.
+        /// </summary>
+        private static bool SameTupleOrAdmittedDistinctSpelling(
+            List<NativeVariant> values,
+            int a,
+            int b,
+            int n,
+            bool[]? observable,
+            IReadOnlyList<ResultColumn> columns,
+            bool isGeneral,
+            bool allowAllLengths,
+            int inputRowCount)
         {
             for (int j = 0; j < n; j++)
             {
@@ -9040,9 +9204,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
                 bool isMemo = columns[j].FieldType == 12
                     || (columns[j].SourceColumn?.Column is { } sc && BoundSelect.EffectiveType(sc) == NativeTypes.Memo);
-                if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo, allowAeLigature, admitDifferingSpelling))
+                if (allowAllLengths)
                 {
-                    return false;
+                    if (!SameOrAdmittedGroupBySpelling(values[a + j], values[b + j], isMemo, isGeneralCollation: true))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (!SameOrAdmittedSpelling(values[a + j], values[b + j], isMemo, allowAeLigature: isGeneral && inputRowCount <= 15, admitDifferingSpelling: inputRowCount <= 15))
+                    {
+                        return false;
+                    }
                 }
             }
             return true;
