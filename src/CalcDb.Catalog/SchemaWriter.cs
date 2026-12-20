@@ -3337,12 +3337,11 @@ public sealed partial class SchemaWriter
         bool daoWithDraftIndexes = request.Route == SchemaRoute.Dao && request.AllIndexes.Count > 0;
         bool isJet4MdbCreate = IsJet4Mdb(PinCopy(0) ?? []);
         // evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl (d131660665.a1
-        // after-shared-1ix-open, after-shared-2ix-open, after-shared-close) and
-        // evidence/r-q52-ddl-make-domain/dao-idx-empty-accdb (after-draft-tdf):
-        // shared ACCDB TableDefs.Append with 1-2 draft indexes (plain/Counter fields without live-count properties)
-        // writes the table (0 indexes) + LvProp commits synchronously with deferred MSysObjects/MSysACEs counts and a
-        // 32-page session extent reservation, then defers attaching the draft index(es) to the next burst
-        // TableDefs.Append Commit 1 (absorbed, +0 extra commits) or Close (+1 commit).
+        // after-shared-1ix-open, after-shared-2ix-open, after-shared-close):
+        // shared ACCDB TableDefs.Append for the recorded Counter + scalar (Byte/Short/Double/DateTime/Text) shape with
+        // 1-2 draft indexes writes the table (0 indexes) + LvProp commits synchronously with deferred
+        // MSysObjects/MSysACEs counts and a 32-page session extent reservation, then defers attaching the draft
+        // index(es) to the next burst TableDefs.Append Commit 1 (absorbed, +0 extra commits) or Close (+1 commit).
         bool deferDaoDraftIndexes = daoWithDraftIndexes
             && !exclusiveSession
             && !isJet4MdbCreate
@@ -3350,10 +3349,13 @@ public sealed partial class SchemaWriter
             && !suppressDeferredTableDefAppend
             && !deferCatalogCountsAfterQueryDef
             && !daoUpdatesObjectsCountsLive
-            && request.Fields.All(static f =>
-                f.Type is NewFieldType.Counter
-                    or NewFieldType.Long
-                    or NewFieldType.Byte
+            && request.Fields.Count >= 2
+            && request.Fields[0].Type == NewFieldType.Counter
+            && request.Fields[0].Seed is null
+            && request.Fields[0].Increment is null
+            && request.Fields.Skip(1).All(static f =>
+                !f.AutoIncr
+                && f.Type is NewFieldType.Byte
                     or NewFieldType.Short
                     or NewFieldType.Double
                     or NewFieldType.DateTime
