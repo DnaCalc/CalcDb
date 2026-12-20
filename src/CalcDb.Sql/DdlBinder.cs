@@ -569,6 +569,23 @@ public static class DdlBinder
                 case DdlTypeKind.Double:
                     boundField = new NewField(col.Name, NewFieldType.Double, Required: required);
                     break;
+                case DdlTypeKind.Numeric:
+                    // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
+                    // mdb-p5-dt72 & accdb-p5-dt72 Dt72: CREATE TABLE Dt72 (K LONG, C NUMERIC)) and
+                    // r-def-expr-sql/ddl-type-names-{accdb,mdb}: bare SQL NUMERIC creates a nullable Double (0x07, len 8).
+                    if (route != SchemaRoute.Sql
+                        || required
+                        || col.WithCompression
+                        || col.DefaultExpression is not null
+                        || col.DataType.Precision is not null
+                        || col.DataType.Scale is not null
+                        || col.DataType.Size is not null
+                        || col.Constraints.Count > 0)
+                    {
+                        return Fail(BindOpen("NotModelled.DdlFieldType", $"CREATE TABLE column '{col.Name}' type Numeric with modifiers/constraints or on {route} route is not modelled in SchemaWriter"), out failure);
+                    }
+                    boundField = new NewField(col.Name, NewFieldType.Double);
+                    break;
                 case DdlTypeKind.DateTime:
                     boundField = new NewField(col.Name, NewFieldType.DateTime, Required: required);
                     break;
@@ -878,7 +895,25 @@ public static class DdlBinder
                 }
                 uqBoundCols.Add(uqCol.Name);
             }
-            if (stmt.Columns.Any(c => c.Nullability == DdlNullability.NotNull))
+            int notNullCount = 0;
+            int notNullIdx = -1;
+            for (int cIdx = 0; cIdx < stmt.Columns.Count; cIdx++)
+            {
+                if (stmt.Columns[cIdx].Nullability == DdlNullability.NotNull)
+                {
+                    notNullCount++;
+                    notNullIdx = cIdx;
+                }
+            }
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
+            // mdb-p3-cc11 & accdb-p3-cc11: CREATE TABLE Cc11 (A LONG NOT NULL UNIQUE)) and
+            // r-def-expr-sql/ddl-column-clauses (Cc11): inline single-column unnamed SQL Long NOT NULL UNIQUE without PK.
+            bool isRecordedInlineNotNullUnique = notNullCount == 1
+                && uqName is null
+                && uqCols.Count == 1
+                && uniqueIsInline[0]
+                && NamesEqual(stmt.Columns[notNullIdx].Name, uqBoundCols[0]);
+            if (notNullCount > 0 && !isRecordedInlineNotNullUnique)
             {
                 return Fail(BindOpen("NotModelled.DdlColumnNotNull", $"CREATE TABLE combining UNIQUE without PRIMARY KEY with NOT NULL column on {route} route is not recorded"), out failure);
             }
@@ -2180,6 +2215,12 @@ public static class DdlBinder
                 {
                     case DdlTypeKind.Long:
                         addField = new NewField(addCol.Name, NewFieldType.Long, Required: addRequired, DefaultValue: addCol.DefaultExpression);
+                        break;
+                    case DdlTypeKind.Counter when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null && addCol.DataType.Seed is null && addCol.DataType.Increment is null:
+                        // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
+                        // mdb-p2-counter & accdb-p2-counter: ALTER TABLE At ADD COLUMN X8 COUNTER) and
+                        // r-def-expr-sql/ddl-alter-column-forms: bare SQL COUNTER column on populated table.
+                        addField = new NewField(addCol.Name, NewFieldType.Counter);
                         break;
                     case DdlTypeKind.Short when route == SchemaRoute.Sql && !addRequired && addCol.DefaultExpression is null:
                         // evidence/r-q75-lab-ready-gate/excl-ddl-alter-column-and-drop-counter-accdb (3b32fa1655.a1 calls 64, 118):

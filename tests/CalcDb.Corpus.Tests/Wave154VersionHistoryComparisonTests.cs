@@ -261,15 +261,14 @@ public sealed class Wave154VersionHistoryComparisonTests
     }
 
     [Fact]
-    public void Create_cx_history_accdb_canonicalizes_vh_type_and_flat_guids_while_preserving_real_schema_differences()
+    public void Create_cx_history_accdb_canonicalizes_vh_type_and_flat_guids_with_zero_schema_findings_and_preserves_row_diffs()
     {
         // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1):
         // ACE 16 emits fixed VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880 and Modified_F9B5E312-4155-4c59-9AAE-391C1B295827,
         // while randomizing MSysComplexTypeVH_<32hex>, f_<32hex>_VersionHistory_*, and host VersionHistory_*_<32hex> index.
-        // Using ACE's constant VersionHistory GUID with independent random vhTypeGuid & flatGuid must canonicalize
-        // MSysComplexTypeVH_*, f_*_VersionHistory_*, host VersionHistory index, MSysACEs, and Owner with zero GUID-only
-        // findings, while real SchemaWriter differences (h_VersionHistory_* vs _VersionHistory_*, Modified_* casing,
-        // FixedOffset, VariableIndex, and missing rows) still surface honestly.
+        // With Wave 155 SchemaWriter ACE 16 VersionHistory parity (_VersionHistory_*, lowercase 4c59 Modified_*, FixedOffset=0,
+        // VariableIndex), independent random vhTypeGuid & flatGuid yield ZERO View 1 CatalogAndSchema findings against ACE 16,
+        // while missing logical rows still surface honestly as View 2 LogicalRows faults.
         byte[] oracleBytes = LoadArtifactBySha("348cc538f83ba1b15d56e4f3a509ba8e8f586df9e3cf0b2cd34fd6593bf19d1a");
         byte[] candidateBytes = BuildSyntheticAppendOnlyImage(
             vhGuid: Guid.Parse("F5F8918F-0A3F-4DA9-AE71-184EE5012880"),
@@ -281,17 +280,17 @@ public sealed class Wave154VersionHistoryComparisonTests
         NativeImageVerdict verdict = NativeImageComparison.Compare(oracleBytes, candidateBytes, D);
         Assert.Equal(ComparisonStatus.Mismatched, verdict.Status);
 
-        // Zero table/ACE/Owner/host-VersionHistory-column/host-VersionHistory-index findings across distinct MSysComplexTypeVH & flat GUIDs.
-        Assert.DoesNotContain(verdict.Findings, f => f.Code is
-            "SchemaMissingTable" or "SchemaExtraTable" or "SchemaTableNameMismatch"
-            or "SchemaMissingAce" or "SchemaExtraAce" or "SchemaAceMultiplicityMismatch" or "SchemaObjectOwnerMismatch"
-            or "SchemaMissingComplexColumn" or "SchemaExtraComplexColumn" or "SchemaComplexColumnsBadTypeObject");
-        Assert.DoesNotContain(verdict.Findings, f => f.Path.Contains("col[1:VersionHistory_", StringComparison.Ordinal));
-        Assert.DoesNotContain(verdict.Findings, f => f.Path.Contains("table[T].index[VersionHistory_", StringComparison.Ordinal));
+        // Zero VersionHistory schema findings across MSysComplexTypeVH_*, f_*_VersionHistory_*, host VersionHistory_*
+        // column/index, MSysComplexColumns, MSysACEs, and Owner across distinct MSysComplexTypeVH & flat GUIDs!
+        // The only View 1 differences left are the synthetic empty-SQL-Notes setup vs oracle's 3-row DAO-AddField Notes
+        // (table[T].AutoNumber, table[T].ComplexAutoNumber, table[T].col[3:Notes] sort 1033/0/0 vs 0/0/0).
+        StructuralFinding[] schemaFindings = [.. verdict.Findings.Where(f => f.View == StructuralView.CatalogAndSchema)];
+        Assert.Equal(3, schemaFindings.Length);
+        Assert.Contains(schemaFindings, f => f.Code == "SchemaAutoNumberMismatch" && f.Path == "table[T].AutoNumber");
+        Assert.Contains(schemaFindings, f => f.Code == "SchemaComplexAutoNumberMismatch" && f.Path == "table[T].ComplexAutoNumber");
+        Assert.Contains(schemaFindings, f => f.Code == "SchemaColumnMismatch" && f.Path == "table[T].col[3:Notes]");
 
-        // Real divergences (ACE _VersionHistory_* vs SchemaWriter h_VersionHistory_*, Modified_* lowercase 4c59 vs 4C59, rows) are preserved, never masked!
-        Assert.Contains(verdict.Findings, f => f.Code == "SchemaColumnMismatch" && f.Expected!.Contains("_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880", StringComparison.Ordinal) && f.Actual!.Contains("h_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880", StringComparison.Ordinal));
-        Assert.Contains(verdict.Findings, f => f.Code == "SchemaColumnMismatch" && f.Expected!.Contains("Modified_F9B5E312-4155-4c59-9AAE-391C1B295827", StringComparison.Ordinal) && f.Actual!.Contains("Modified_F9B5E312-4155-4C59-9AAE-391C1B295827", StringComparison.Ordinal));
+        // Missing logical rows (oracle has rows in T / f_*_VersionHistory_*, synthetic candidate is empty) still fail View 2 honestly.
         Assert.Contains(verdict.Findings, f => f.View == StructuralView.LogicalRows && f.Severity == StructuralSeverity.Fault);
     }
 

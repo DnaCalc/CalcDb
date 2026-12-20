@@ -304,8 +304,14 @@ public sealed class Wave147R86DdlFkUqCounterTests
                 ActionExecutor.Execute("CREATE TABLE Fk2AnonNoPk (A LONG, B LONG, FOREIGN KEY (A, B) REFERENCES P2 (A, B))", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.DdlForeignKey",
                 ActionExecutor.Execute("CREATE TABLE FkAnonWithPk (ID LONG CONSTRAINT PK_FkW PRIMARY KEY, B LONG REFERENCES P1 (A))", db, DbFailOnError).Failure?.NotModelled);
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 p3 Cc11):
+            // inline single-column Long NOT NULL UNIQUE without PK succeeds; sibling NOT NULL, named/table-level NOT NULL UNIQUE,
+            // and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE UqNnNoPk (A LONG NOT NULL UNIQUE)", db, DbFailOnError).Succeeded);
             Assert.Equal("NotModelled.DdlColumnNotNull",
-                ActionExecutor.Execute("CREATE TABLE UqNnNoPk (A LONG NOT NULL UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+                ActionExecutor.Execute("CREATE TABLE UqNamedNnNoPk (A LONG NOT NULL CONSTRAINT UQ_A UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.DdlColumnNotNull",
+                ActionExecutor.Execute("CREATE TABLE UqTblNnNoPk (A LONG NOT NULL, UNIQUE (A))", db, DbFailOnError).Failure?.NotModelled);
             // Gate 4 Finding 4: sibling NOT NULL and BIGINT/DATETIME2 combined with standalone UNIQUE stay refused.
             Assert.Equal("NotModelled.DdlColumnNotNull",
                 ActionExecutor.Execute("CREATE TABLE UqSibNnNoPk (A LONG UNIQUE, B LONG NOT NULL)", db, DbFailOnError).Failure?.NotModelled);
