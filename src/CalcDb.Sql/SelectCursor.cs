@@ -227,12 +227,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
     /// <summary>Whether the open identified the row order of a join (used by joined UPDATE to guard duplicate-target ordering).</summary>
     internal bool JoinOrderIdentified { get; }
 
+    /// <summary>Whether <c>TOP n ... ORDER BY</c> expanded ties past the requested cutoff count.</summary>
+    internal bool TopExpandedTies { get; }
+
     private SelectCursor(BoundSelect plan, RowReader?[] readers, Prepared prepared, ResultKind kind)
     {
         _plan = plan;
         _database = prepared.Database;
         Kind = kind;
         JoinOrderIdentified = prepared.JoinOrderIdentified;
+        TopExpandedTies = prepared.TopExpandedTies;
         _readers = readers;
         _tuples = prepared.Tuples;
         _nullExtended = new bool[readers.Length];
@@ -856,7 +860,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         ISqlDatabase database,
         NativeVariant[] parameters,
         NativeVariant[]? outerValues,
-        out SqlFailure? failure)
+        out SqlFailure? failure,
+        bool queryTextRoundTrip = true)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
@@ -907,7 +912,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.Storage", storage ?? "the table cannot be read");
                 return null;
             }
-            reader.QueryTextRoundTrip = true;
+            reader.QueryTextRoundTrip = queryTextRoundTrip;
             readers[s] = reader;
         }
         var preparing = new Preparer(plan, readers, ResultKind.Snapshot, values, database, observableColumns: null, outerCopy, isSubquery: true, derived: false);
@@ -1604,7 +1609,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             else
             {
-                SelectCursor? child = OpenSubquery(decorr.TopPlan, database, parameters, outerValues: null, out SqlFailure? sf);
+                SelectCursor? child = OpenSubquery(decorr.TopPlan, database, parameters, outerValues: null, out SqlFailure? sf, queryTextRoundTrip: false);
                 if (child is null)
                 {
                     failure = ToExpressionFailure(sf!, sub.Site);
@@ -1615,6 +1620,17 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     using (child)
                     {
+                        if (child.TopExpandedTies)
+                        {
+                            failure = ExpressionFailure.Open(
+                                ExpressionPhase.Evaluate,
+                                "NotModelled.CorrelatedExistsTop",
+                                "correlated EXISTS with TOP and ORDER BY ties at cutoff (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)") with
+                            {
+                                Site = sub.Site,
+                            };
+                            return false;
+                        }
                         while (!child.Eof)
                         {
                             if (!child.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
@@ -2070,6 +2086,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         public bool JoinOrderIdentified { get; init; }
 
+        public bool TopExpandedTies { get; init; }
+
         public Ambiguity? Ambiguity { get; init; }
 
         public PopulationMode PopulationMode { get; init; }
@@ -2355,6 +2373,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
         private SqlExecutionBudget GetSpillBudget() => executionOptions?.Budget ?? new SqlExecutionBudget(long.MaxValue / 4);
         private bool _spilledTopAlreadyCut;
+        private bool _topExpandedTies;
         private bool _spilledAllOrderKeysEqual;
         private Dictionary<int, SqlFailure>? _unionRowMoveFailures;
         private readonly List<NativeVariant> _slots = [];
@@ -2677,6 +2696,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private Prepared? RunCore(out SqlFailure? failure)
         {
+            if (kind != ResultKind.Snapshot
+                && plan.Subqueries.Any(static s => s.Kind == SubqueryKind.Exists && s.OuterBindings.Count > 0 && s.Plan.Top is not null))
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.CorrelatedExistsTop", $"correlated EXISTS with TOP on cursor kind {kind} (only Snapshot is recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+                return null;
+            }
             if (plan.Predicate == SelectPredicate.DistinctRow && !IsDistinctRowSupported(out _distinctRowSource))
             {
                 // qualified.md R-SQL-3 SQL-DR-01..05: single-table, single saved/derived query (ungrouped or grouped,
@@ -2973,6 +2998,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 CachedValid = _cachedValid,
                 IsSubquery = isSubquery,
                 JoinOrderIdentified = _joinOrderIdentified,
+                TopExpandedTies = _topExpandedTies,
                 Ambiguity = ambiguity,
                 PopulationMode = popMode,
                 PopulationOpenName = popOpenName,
@@ -8332,6 +8358,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (_spilledTopAlreadyCut)
             {
+                if (rows.Count > (int)count)
+                {
+                    _topExpandedTies = true;
+                }
                 _runs.RemoveAll(r => r.Start >= rows.Count);
                 return rows;
             }
@@ -8342,6 +8372,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (_spilledAllOrderKeysEqual)
             {
+                if (rows.Count > (int)count)
+                {
+                    _topExpandedTies = true;
+                }
                 return rows;
             }
             int k = plan.Order.Count;
@@ -8350,6 +8384,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             while (end < rows.Count && CompareKeys(_ordered![end - 1], _ordered[end], k, ref refused) == 0)
             {
                 end++;
+            }
+            if (end > (int)count)
+            {
+                _topExpandedTies = true;
             }
             // SQL-TOP: evidence/r-q62-ready-gate/roworder-snapshot-ties-and-top-accdb (3366f553c4.a1) and
             // r-def-cursor-dao/pos-query-top show TOP N WITH TIES uses Snapshot tie order (<= 15 reverse;

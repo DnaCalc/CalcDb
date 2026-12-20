@@ -1411,7 +1411,7 @@ public sealed class BoundSelect : IDisposable
     internal static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like, ExpressionHostContext? hostContext, SqlBindContext? bindContext)
     {
         SelectSyntax? syntax = SqlParser.Parse(sql, out failure);
-        return syntax is null ? null : Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext, bindContext: bindContext);
+        return syntax is null ? null : Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext, bindContext: bindContext, allowCorrelatedExistsTop: bindContext is null || bindContext.RecursionDepth == 0);
     }
 
     /// <summary>
@@ -1419,7 +1419,7 @@ public sealed class BoundSelect : IDisposable
     /// declarations bind first (II-11 §2), then the arms, each in its own scope, then a union's output shape (§15).
     /// </summary>
     public static BoundSelect? Bind(SelectSyntax syntax, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false, ExpressionHostContext? hostContext = null) =>
-        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext);
+        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext, allowCorrelatedExistsTop: true);
 
     internal static BoundSelect? BindWithParameters(
         SelectSyntax syntax,
@@ -1516,7 +1516,8 @@ public sealed class BoundSelect : IDisposable
         HashSet<string>? expandingViews = null,
         bool ansi92Like = false,
         ExpressionHostContext? hostContext = null,
-        SqlBindContext? bindContext = null)
+        SqlBindContext? bindContext = null,
+        bool allowCorrelatedExistsTop = false)
     {
         SqlBindContext effectiveBindContext = bindContext ?? new SqlBindContext(allowViewExpansion, expandingViews, recursionDepth: 0);
         ExpressionContext context = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
@@ -1541,7 +1542,7 @@ public sealed class BoundSelect : IDisposable
         }
         else if (failure is null)
         {
-            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, effectiveBindContext).Run();
+            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, effectiveBindContext, allowCorrelatedExistsTop: allowCorrelatedExistsTop).Run();
         }
         if (failure is not null)
         {
@@ -2996,7 +2997,7 @@ public sealed class BoundSelect : IDisposable
         return sb.ToString();
     }
 
-    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, SqlBindContext? bindContext = null, bool isUnionArm = false)
+    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, SqlBindContext? bindContext = null, bool isUnionArm = false, bool allowCorrelatedExistsTop = false)
     {
         private readonly ExpressionContext _context = bound.Context;
         private readonly ExpressionHostContext? _hostContext = bound.HostContext;
@@ -3078,7 +3079,9 @@ public sealed class BoundSelect : IDisposable
                 // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 call 216):
                 // WHERE cannot reference a SELECT-list alias; ACE treats it as an unbound parameter (3061).
                 _scope.TreatAliasesAsParameters = true;
-                if (outerChain is null
+                if (allowCorrelatedExistsTop
+                    && _bindContext.RecursionDepth == 0
+                    && outerChain is null
                     && !isUnionArm
                     && syntax.IntoTarget is null
                     && !syntax.IsCrosstab
@@ -3087,8 +3090,7 @@ public sealed class BoundSelect : IDisposable
                     && syntax.Predicate == SelectPredicate.All
                     && bound.Tree is null
                     && bound.SourceList.Count == 1
-                    && bound.SourceList[0].Subquery is null
-                    && bound.ComplexExpansionList.Count == 0)
+                    && bound.SourceList[0].Subquery is null)
                 {
                     SyntaxNode whereRoot = where.Syntax.Root!;
                     if (whereRoot.Kind == SyntaxKind.Exists)
@@ -3138,6 +3140,11 @@ public sealed class BoundSelect : IDisposable
             if (failure is not null)
             {
                 return failure;
+            }
+            if (bound.ComplexExpansionList.Count > 0
+                && bound.Subqueries.Any(static s => s.Kind == SubqueryKind.Exists && s.OuterBindings.Count > 0 && s.Plan.Top is not null))
+            {
+                return Open("NotModelled.CorrelatedExistsTop", "correlated EXISTS with TOP in a SELECT projecting complex/MVF properties (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
             }
             if (bound.HasMvfInnerJoin)
             {
@@ -8225,13 +8232,15 @@ public sealed class BoundSelect : IDisposable
     /// <item>Positive top-level <c>WHERE EXISTS (SELECT TOP k [PERCENT] … FROM t WHERE inner.col = outer.col [AND local] [ORDER BY …])</c>
     /// decorrelates into a semi-join against <c>SELECT TOP k [PERCENT] inner.col FROM t [WHERE local] [ORDER BY …]</c>
     /// so <c>TOP</c> runs BEFORE the equality semi-join (calls 22, 26, 30, 34, 62, 66, 70, 78, 90; call 51).</item>
-    /// <item>Positive top-level <c>WHERE EXISTS</c> with non-equality bare-column correlation (<c>&gt;</c>, <c>&lt;</c>,
-    /// <c>&gt;=</c>, <c>&lt;=</c>, <c>&lt;&gt;</c>; calls 38, 42, 46) or equality against an outer expression
-    /// (<c>x.Grp = Ev.Id * 10</c>; call 74) stays correlated per outer row.</item>
-    /// <item>Top-level <c>WHERE NOT EXISTS (SELECT TOP k …)</c> (calls 50, 54, 58) stays correlated per outer row.</item>
-    /// <item>Unrecorded neighbours (non-top-level outer placement, <c>OR</c>-combined correlation, multi-column correlation,
+    /// <item>Positive top-level <c>WHERE EXISTS</c> with non-equality bare-column correlation (<c>&gt;</c>, <c>&lt;</c>;
+    /// calls 38, 42, 46) or equality against an outer expression (<c>x.Grp = Ev.Id * 10</c>; call 74) stays correlated per outer row.</item>
+    /// <item>Top-level <c>WHERE NOT EXISTS (SELECT TOP k … WHERE inner.col = outer.col [ORDER BY …])</c> (calls 50, 54, 58)
+    /// stays correlated per outer row.</item>
+    /// <item>Unrecorded neighbours (non-top-level outer placement, derived tables, saved views, action/domain queries,
+    /// <c>OR</c>-combined correlation, multi-column correlation, <c>&gt;=</c>/<c>&lt;=</c>/<c>&lt;&gt;</c>,
     /// <c>GROUP BY</c>/<c>DISTINCT</c>/<c>JOIN</c>, inner-side expressions, positional <c>ORDER BY</c>, outer references
-    /// outside inner <c>WHERE</c>, exotic equality types) stay refused as <c>NotModelled.CorrelatedExistsTop</c>.</item>
+    /// outside inner <c>WHERE</c>, unrecorded <c>PERCENT</c>/local-<c>AND</c>/<c>NOT EXISTS</c> combinations,
+    /// exotic equality types) stay refused as <c>NotModelled.CorrelatedExistsTop</c>.</item>
     /// </list>
     /// </summary>
     private static ExpressionFailure? TryBindCorrelatedExistsTop(
@@ -8297,12 +8306,9 @@ public sealed class BoundSelect : IDisposable
         if (corrConjunct is not { Kind: SyntaxKind.Binary, Left: { } leftNode, Right: { } rightNode }
             || corrConjunct.Operation is not (ScalarOperation.Equal
                 or ScalarOperation.Greater
-                or ScalarOperation.Less
-                or ScalarOperation.GreaterOrEqual
-                or ScalarOperation.LessOrEqual
-                or ScalarOperation.NotEqual))
+                or ScalarOperation.Less))
         {
-            return Refuse("correlated EXISTS with TOP and non-conjunctive or non-comparison correlation predicate (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+            return Refuse("correlated EXISTS with TOP and unrecorded correlation operator or non-conjunctive predicate (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
         }
 
         bool leftHasOuter = Walk(leftNode).Any(n => chain.ResolvedNodes.ContainsKey(n));
@@ -8334,21 +8340,56 @@ public sealed class BoundSelect : IDisposable
             return Refuse("correlated EXISTS with TOP and non-bare-column inner comparison operand (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
         }
 
-        // Top-level WHERE NOT EXISTS (SELECT TOP k ...): ACE evaluates correlated per outer row
-        // (evidence/r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb 6aafb0903c.a1 calls 50, 54, 58).
+        bool isPercent = subPlan.Top!.Value.Percent;
+
+        // Top-level WHERE NOT EXISTS (SELECT TOP k ... WHERE inner.col = outer.col [ORDER BY ...]):
+        // ACE evaluates correlated per outer row (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 50, 54, 58).
         if (placement == CorrelatedExistsTopPlacement.TopLevelWhereNegated)
         {
+            if (corrConjunct.Operation != ScalarOperation.Equal
+                || outerSide.Kind != SyntaxKind.Name
+                || !chain.ResolvedNodes.ContainsKey(outerSide)
+                || localConjuncts.Count != 0
+                || isPercent)
+            {
+                return Refuse("correlated NOT EXISTS with TOP outside recorded bare-column equality without PERCENT or local AND (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 50, 54, 58)");
+            }
             return null;
         }
 
-        // Positive WHERE EXISTS with non-equality comparison (>, <, >=, <=, <>) or equality against a non-bare outer
-        // expression (e.g. x.Grp = Ev.Id * 10): ACE evaluates correlated per outer row
-        // (evidence/r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb 6aafb0903c.a1 calls 38, 42, 46, 74).
-        if (corrConjunct.Operation != ScalarOperation.Equal
-            || outerSide.Kind != SyntaxKind.Name
-            || !chain.ResolvedNodes.TryGetValue(outerSide, out int outerBindingIndex))
+        // Positive WHERE EXISTS with non-equality bare-column comparison (x.Id > Ev.Id, x.Id < Ev.Id):
+        // ACE evaluates correlated per outer row (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 38, 42, 46).
+        if (corrConjunct.Operation != ScalarOperation.Equal)
         {
+            if (outerOnLeft
+                || outerSide.Kind != SyntaxKind.Name
+                || !chain.ResolvedNodes.ContainsKey(outerSide)
+                || localConjuncts.Count != 0
+                || isPercent)
+            {
+                return Refuse("correlated EXISTS with TOP non-equality outside recorded inner.col >|< outer.col without PERCENT or local AND (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 38, 42, 46)");
+            }
             return null;
+        }
+
+        // Positive WHERE EXISTS with equality against a non-bare outer expression (e.g. x.Grp = Ev.Id * 10):
+        // ACE evaluates correlated per outer row (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb call 74).
+        if (outerSide.Kind != SyntaxKind.Name || !chain.ResolvedNodes.TryGetValue(outerSide, out int outerBindingIndex))
+        {
+            if (outerOnLeft || localConjuncts.Count != 0 || isPercent || subPlan.Order.Count != 0)
+            {
+                return Refuse("correlated EXISTS with TOP outer-expression equality combined with PERCENT, ORDER BY, local AND, or reversed operands (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb call 74)");
+            }
+            return null;
+        }
+
+        // Positive decorrelated equality boundaries: q11 records TOP p PERCENT alone (no local AND / ORDER BY);
+        // q12 records one local AND conjunct without PERCENT or ORDER BY.
+        if (localConjuncts.Count > 1
+            || (isPercent && (localConjuncts.Count > 0 || subPlan.Order.Count > 0))
+            || (localConjuncts.Count > 0 && subPlan.Order.Count > 0))
+        {
+            return Refuse("correlated EXISTS with TOP combining multiple local AND predicates, PERCENT with local AND/ORDER BY, or local AND with ORDER BY (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
         }
 
         byte innerEff = EffectiveType(innerCol);

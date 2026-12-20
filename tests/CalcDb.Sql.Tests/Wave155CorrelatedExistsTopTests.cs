@@ -146,21 +146,48 @@ public sealed class Wave155CorrelatedExistsTopTests
 
         // Non-matching local predicate yields empty top-k key set -> 0 rows.
         Assert.Empty(ExecuteRows(db, "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 100)"));
+    }
 
-        // NOT EXISTS with non-matching inner rows returns unmatched outer rows (stays correlated per outer row).
-        Assert.Equal(["1", "2"], ExecuteRows(db, "SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 2)"));
+    [Fact]
+    public void Unrecorded_cursor_kinds_and_order_by_ties_refuse_at_open()
+    {
+        using WritableSqlFixture db = CreateQ88DiscriminatorFixture();
 
-        // Dynaset cursor kind also matches decorrelated semi-join.
+        // Dynaset and ForwardOnly cursor kinds are unrecorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb (Snapshot only).
         using BoundSelect? plan = BoundSelect.Prepare("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 2 x.Id FROM Ev AS x WHERE x.Id = Ev.Id ORDER BY x.Id DESC)", db, out SqlFailure? bindFail);
         Assert.Null(bindFail);
-        using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Dynaset, null, out SqlFailure? openFail);
-        Assert.Null(openFail);
-        Assert.Equal(["3", "4"], ReadRows(cur!));
+        foreach (ResultKind kind in new[] { ResultKind.Dynaset, ResultKind.ForwardOnly })
+        {
+            using SelectCursor? cur = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? openFail);
+            Assert.Null(cur);
+            Assert.NotNull(openFail);
+            Assert.Equal("NotModelled.CorrelatedExistsTop", openFail!.NotModelled);
+        }
+
+        // ORDER BY ties at TOP cutoff (Ev2 has (1,10) and (2,10) tied on Grp=10) are unrecorded and refuse at open.
+        using BoundSelect? tiedPlan = BoundSelect.Prepare("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev2 AS x WHERE x.Id = Ev.Id ORDER BY x.Grp)", db, out SqlFailure? tiedBindFail);
+        Assert.Null(tiedBindFail);
+        using SelectCursor? tiedCur = SelectCursor.Open(tiedPlan!, db, ResultKind.Snapshot, null, out SqlFailure? tiedOpenFail);
+        Assert.Null(tiedCur);
+        Assert.NotNull(tiedOpenFail);
+        Assert.Equal("NotModelled.CorrelatedExistsTop", tiedOpenFail!.NotModelled);
     }
 
     [Theory]
     [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id OR x.Id = 4)")]
     [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev2 AS x WHERE x.Id = Ev.Id AND x.Grp = Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id >= Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id <= Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id <> Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 2)")]
+    [InlineData("SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 50 PERCENT x.Id FROM Ev AS x WHERE x.Id = Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id > Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 50 PERCENT x.Id FROM Ev AS x WHERE x.Id = Ev.Id ORDER BY x.Id DESC)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 50 PERCENT x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 2)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 1 AND x.Id < 4)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 2 ORDER BY x.Id DESC)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 50 PERCENT x.Id FROM Ev AS x WHERE x.Id > Ev.Id)")]
+    [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev2 AS x WHERE x.Grp = Ev.Id * 10 ORDER BY x.Id DESC)")]
     [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id GROUP BY x.Id)")]
     [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT DISTINCT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)")]
     [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x INNER JOIN Ev2 AS y ON x.Id = y.Id WHERE x.Id = Ev.Id)")]
@@ -178,6 +205,7 @@ public sealed class Wave155CorrelatedExistsTopTests
     [InlineData("SELECT Ev.Id FROM Ev INNER JOIN Ev2 ON Ev.Id = Ev2.Id WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)")]
     [InlineData("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id) UNION ALL SELECT Id FROM Ev")]
     [InlineData("SELECT Id FROM Ev AS a WHERE EXISTS (SELECT 1 FROM Ev AS b WHERE EXISTS (SELECT TOP 1 c.Id FROM Ev AS c WHERE c.Id = a.Id))")]
+    [InlineData("SELECT d.Id FROM (SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)) AS d")]
     public void Unrecorded_correlated_exists_top_neighbours_stay_refused(string sql)
     {
         using WritableSqlFixture db = CreateQ88DiscriminatorFixture();
@@ -189,14 +217,21 @@ public sealed class Wave155CorrelatedExistsTopTests
     }
 
     [Fact]
-    public void Action_delete_with_correlated_exists_top_stays_refused()
+    public void Action_delete_and_insert_select_with_correlated_exists_top_stay_refused()
     {
         using WritableSqlFixture db = CreateQ88DiscriminatorFixture();
-        ActionOutcome outcome = ActionExecutor.Execute("DELETE FROM OuterT WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = OuterT.Id)", db);
-        Assert.False(outcome.Succeeded);
-        Assert.NotNull(outcome.Failure);
-        Assert.True(outcome.Failure!.IsNotModelled, outcome.Failure.ToString());
-        Assert.Equal("NotModelled.CorrelatedExistsTop", outcome.Failure.NotModelled);
+        foreach (string sql in new[]
+        {
+            "DELETE FROM OuterT WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = OuterT.Id)",
+            "INSERT INTO OuterT (Id) SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)",
+        })
+        {
+            ActionOutcome outcome = ActionExecutor.Execute(sql, db);
+            Assert.False(outcome.Succeeded);
+            Assert.NotNull(outcome.Failure);
+            Assert.True(outcome.Failure!.IsNotModelled, outcome.Failure.ToString());
+            Assert.Equal("NotModelled.CorrelatedExistsTop", outcome.Failure.NotModelled);
+        }
     }
 
     private static List<string> ExecuteRows(ISqlDatabase db, string sql)

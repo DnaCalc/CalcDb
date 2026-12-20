@@ -330,7 +330,7 @@ public sealed class Wave152SqlPivotQueryDefTests
     // ---- 3. r-q-expr-sql/sub-corr-shapes (e9e8b6b82d.a1) -----------------------------------------------------------
 
     [Fact]
-    public void Sub_corr_shapes_all_six_decidable_queries_match_and_correlated_exists_top_stays_refused()
+    public void Sub_corr_shapes_all_seven_queries_match_oracle()
     {
         // evidence/r-q-expr-sql/sub-corr-shapes (e9e8b6b82d.a1 calls 7, 18, 29, 40, 51, 62, 73).
         var db = new SqlFixture(QExprSqlMainSha);
