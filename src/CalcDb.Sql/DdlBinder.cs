@@ -571,10 +571,11 @@ public static class DdlBinder
                     break;
                 case DdlTypeKind.Numeric:
                     // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
-                    // mdb-p5-dt72 & accdb-p5-dt72 Dt72: CREATE TABLE Dt72 (K LONG, C NUMERIC)) and
-                    // r-def-expr-sql/ddl-type-names-{accdb,mdb}: bare SQL NUMERIC creates a nullable Double (0x07, len 8).
+                    // mdb-p5-dt72 & accdb-p5-dt72 Dt72: CREATE TABLE Dt72 (K LONG, C NUMERIC)),
+                    // r-def-expr-sql/ddl-type-names-accdb, and r-def-expr-sql/ddl-type-names-mdb:
+                    // bare SQL NUMERIC creates a nullable Double (0x07, len 8).
                     if (route != SchemaRoute.Sql
-                        || required
+                        || col.Nullability != DdlNullability.Unspecified
                         || col.WithCompression
                         || col.DefaultExpression is not null
                         || col.DataType.Precision is not null
@@ -907,8 +908,9 @@ public static class DdlBinder
             }
             // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1
             // mdb-p3-cc11 & accdb-p3-cc11: CREATE TABLE Cc11 (A LONG NOT NULL UNIQUE)) and
-            // r-def-expr-sql/ddl-column-clauses (Cc11): inline single-column unnamed SQL Long NOT NULL UNIQUE without PK.
-            bool isRecordedInlineNotNullUnique = notNullCount == 1
+            // r-def-expr-sql/ddl-column-clauses (Cc11): single-column table with inline unnamed SQL Long NOT NULL UNIQUE without PK.
+            bool isRecordedInlineNotNullUnique = stmt.Columns.Count == 1
+                && notNullCount == 1
                 && uqName is null
                 && uqCols.Count == 1
                 && uniqueIsInline[0]

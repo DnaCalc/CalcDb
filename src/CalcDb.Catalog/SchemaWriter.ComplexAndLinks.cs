@@ -1660,8 +1660,8 @@ public sealed partial class SchemaWriter
         }
         else
         {
-            if (!AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhTypeEntry!, existingVhTypeTable!, memoName, colIdExplicit: 0, dateUpdateBits)
-                || !AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhFlatEntry!, existingVhFlatTable!, memoName, colIdExplicit: 0, dateUpdateBits))
+            if (!AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhTypeEntry!, existingVhTypeTable!, memoName, colIdExplicit: 0, insertBeforeTrailingColumn: false, dateUpdateBits)
+                || !AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhFlatEntry!, existingVhFlatTable!, memoName, colIdExplicit: 0, insertBeforeTrailingColumn: true, dateUpdateBits))
             {
                 return work.NotWritten();
             }
@@ -2039,6 +2039,7 @@ public sealed partial class SchemaWriter
         TableDefinition def,
         string memoName,
         ushort? colIdExplicit,
+        bool insertBeforeTrailingColumn,
         ulong dateUpdateBits)
     {
         if (TableDefEncoder.SpecOf(def, out string? specFail) is not { } spec)
@@ -2053,7 +2054,7 @@ public sealed partial class SchemaWriter
         }
         byte[] mapDry = mapPage.ToArray();
         ushort nextColId = colIdExplicit ?? (ushort)(spec.Columns.Max(c => c.ColumnId) + 1);
-        if (!TryAppendLvalColumnToTableDef(work, allocator, mapDry, def.OwnedMap.Page, spec, memoName, nextColId, colIdExplicit, out TableDefSpec updatedSpec, out string? fail))
+        if (!TryAppendLvalColumnToTableDef(work, allocator, mapDry, def.OwnedMap.Page, spec, memoName, nextColId, colIdExplicit, out TableDefSpec updatedSpec, out string? fail, insertBeforeTrailingColumn))
         {
             work.Fail(fail!);
             return false;
@@ -2071,7 +2072,8 @@ public sealed partial class SchemaWriter
         ushort nextColId,
         ushort? colIdExplicit,
         out TableDefSpec updatedSpec,
-        out string? failure)
+        out string? failure,
+        bool insertBeforeTrailingColumn = false)
     {
         updatedSpec = spec;
         failure = null;
@@ -2095,11 +2097,27 @@ public sealed partial class SchemaWriter
         ushort nextColNum = spec.MaxColumns;
         ushort colId = colIdExplicit ?? nextColId;
         var memoCol = new ColumnSpec(columnName, NativeTypes.Memo, nextColNum, spec.VariableColumns, colId, 0, VariableColumnFlags, 0x00, 0, 0);
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (pg4 page 59 MSysComplexTypeVH_*,
+        // page 61 f_*_VersionHistory_*): all columns carry ColumnId = 0, so SortColumnsForTableDef (which sorts by
+        // (ColumnId, PhysicalNumber)) would scramble ACE 16's descriptor order. Preserve ACE's order directly:
+        // MSysComplexTypeVH_* appends after existing memos ([Modified_*, Notes, NotesPre]); f_*_VersionHistory_*
+        // inserts before the trailing <Host>_VersionHistory_* FK column ([_VersionHistory_*, Modified_*, Notes, NotesPre, T_VersionHistory_*]).
+        IReadOnlyList<ColumnSpec> updatedColumns;
+        if (colIdExplicit == 0)
+        {
+            updatedColumns = insertBeforeTrailingColumn && spec.Columns.Count > 0
+                ? [.. spec.Columns.Take(spec.Columns.Count - 1), memoCol, spec.Columns[^1]]
+                : [.. spec.Columns, memoCol];
+        }
+        else
+        {
+            updatedColumns = SortColumnsForTableDef([.. spec.Columns, memoCol]);
+        }
         updatedSpec = spec with
         {
             MaxColumns = checked((ushort)(spec.MaxColumns + 1)),
             VariableColumns = checked((ushort)(spec.VariableColumns + 1)),
-            Columns = SortColumnsForTableDef([.. spec.Columns, memoCol]),
+            Columns = updatedColumns,
             LvalColumnMaps = [.. spec.LvalColumnMaps, new LvalColumnMapSpec(nextColNum, new RowLocator(mapPageNumber, ownedSlot), new RowLocator(mapPageNumber, freeSlot))],
         };
         return true;

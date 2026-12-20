@@ -343,7 +343,7 @@ public sealed partial class SchemaWriterTests
         CatalogEntry vhTypeEntry = finalCat.Entries.Single(e => e.Name == $"MSysComplexTypeVH_{vhTypeGuid.ToString("N").ToUpperInvariant()}");
         Assert.Equal(unchecked((int)0x80030000), vhTypeEntry.Flags);
         TableDefinition vhTypeDef = OpenTableDef(s, vhTypeEntry.Name);
-        Assert.Equal(["Notes", "Modified_F9B5E312-4155-4c59-9AAE-391C1B295827", "NotesPre"], [.. vhTypeDef.Columns.Select(c => c.Name)]);
+        Assert.Equal(["Modified_F9B5E312-4155-4c59-9AAE-391C1B295827", "Notes", "NotesPre"], [.. vhTypeDef.Columns.Select(c => c.Name)]);
         Assert.Contains(vhTypeDef.Columns, c => c.Name == "Modified_F9B5E312-4155-4c59-9AAE-391C1B295827" && c.PhysicalNumber == 1 && c.VariableIndex == 1 && c.ColumnId == 0);
         Assert.Contains(vhTypeDef.Columns, c => c.Name == "Notes" && c.PhysicalNumber == 0 && c.VariableIndex == 0 && c.ColumnId == 0);
         Assert.Contains(vhTypeDef.Columns, c => c.Name == "NotesPre" && c.PhysicalNumber == 2 && c.VariableIndex == 2 && c.ColumnId == 0);
@@ -352,10 +352,18 @@ public sealed partial class SchemaWriterTests
         CatalogEntry vhFlatEntry = finalCat.Entries.Single(e => e.Name == expectedVhFlatName);
         Assert.Equal(unchecked((int)0x800A0000), vhFlatEntry.Flags);
         TableDefinition vhFlatDef = OpenTableDef(s, vhFlatEntry.Name);
-        Assert.Equal(5, vhFlatDef.Columns.Count);
+        Assert.Equal(
+            [
+                "_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880",
+                "Modified_F9B5E312-4155-4c59-9AAE-391C1B295827",
+                "Notes",
+                "NotesPre",
+                "T_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880",
+            ],
+            [.. vhFlatDef.Columns.Select(c => c.Name)]);
         Assert.Contains(vhFlatDef.Columns, c => c.Name == "_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880" && c.PhysicalNumber == 3 && c.FixedOffset == 0 && c.ColumnId == 0);
-        Assert.Contains(vhFlatDef.Columns, c => c.Name == "Notes" && c.ColumnId == 0);
-        Assert.Contains(vhFlatDef.Columns, c => c.Name == "NotesPre" && c.ColumnId == 0);
+        Assert.Contains(vhFlatDef.Columns, c => c.Name == "Notes" && c.PhysicalNumber == 1 && c.ColumnId == 0);
+        Assert.Contains(vhFlatDef.Columns, c => c.Name == "NotesPre" && c.PhysicalNumber == 4 && c.ColumnId == 0);
         Assert.Equal("_VersionHistory_F5F8918F-0A3F-4DA9-AE71-184EE5012880", vhFlatDef.LogicalIndexes[0].Name);
 
         IReadOnlyList<SystemRow> ccRows = SystemTables.Read(

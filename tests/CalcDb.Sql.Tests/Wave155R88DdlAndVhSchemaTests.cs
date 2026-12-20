@@ -373,7 +373,33 @@ public sealed class Wave155R88DdlAndVhSchemaTests
         Assert.Equal("NotModelled.SchemaWriter",
             ActionExecutor.Execute("ALTER TABLE DropGap ADD COLUMN C COUNTER", db, DbFailOnError).Failure?.NotModelled);
 
+        // Gate 4 Finding 2: deleted row slots and Memo/LVAL tables stay refused by name on ADD COLUMN COUNTER.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE DelSlot (ID LONG CONSTRAINT PK_DS PRIMARY KEY)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO DelSlot (ID) VALUES (1)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO DelSlot (ID) VALUES (2)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("DELETE FROM DelSlot WHERE ID = 1", db, DbFailOnError).Succeeded);
+        Assert.Equal("NotModelled.SchemaWriter",
+            ActionExecutor.Execute("ALTER TABLE DelSlot ADD COLUMN C COUNTER", db, DbFailOnError).Failure?.NotModelled);
+
+        Assert.True(ActionExecutor.Execute("CREATE TABLE MemoT (ID LONG CONSTRAINT PK_MT PRIMARY KEY, M MEMO)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO MemoT (ID, M) VALUES (1, 'hi')", db, DbFailOnError).Succeeded);
+        Assert.Equal("NotModelled.SchemaWriter",
+            ActionExecutor.Execute("ALTER TABLE MemoT ADD COLUMN C COUNTER", db, DbFailOnError).Failure?.NotModelled);
+
+        // Gate 4 Finding 2: multi-page table / FreeMap threshold (<= 2040 bytes free) stay refused by name.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE BigPage (ID LONG CONSTRAINT PK_BP PRIMARY KEY, S TEXT(255))", db, DbFailOnError).Succeeded);
+        string pad200 = new('Z', 200);
+        for (int i = 1; i <= 10; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO BigPage (ID, S) VALUES ({i}, '{pad200}')", db, DbFailOnError).Succeeded);
+        }
+        Assert.Equal("NotModelled.SchemaWriter",
+            ActionExecutor.Execute("ALTER TABLE BigPage ADD COLUMN C COUNTER", db, DbFailOnError).Failure?.NotModelled);
+
         // 2. CREATE TABLE (A LONG NOT NULL UNIQUE) boundaries
+        // Gate 4 Finding 4: multi-column table with inline NOT NULL UNIQUE without PK stays refused on both ACCDB and MDB.
+        Assert.Equal("NotModelled.DdlColumnNotNull",
+            ActionExecutor.Execute("CREATE TABLE UqNnMulti (A LONG NOT NULL UNIQUE, B LONG)", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal("NotModelled.DdlColumnNotNull",
             ActionExecutor.Execute("CREATE TABLE UqNnNamed (A LONG NOT NULL CONSTRAINT UQ_A UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal("NotModelled.DdlColumnNotNull",
@@ -394,6 +420,8 @@ public sealed class Wave155R88DdlAndVhSchemaTests
         // 3. Bare SQL NUMERIC boundaries
         Assert.Equal("NotModelled.DdlFieldType",
             ActionExecutor.Execute("CREATE TABLE NumUq (C NUMERIC UNIQUE)", db, DbFailOnError).Failure?.NotModelled);
+        Assert.Equal("NotModelled.DdlFieldType",
+            ActionExecutor.Execute("CREATE TABLE NumNull (C NUMERIC NULL)", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal("NotModelled.DdlColumnNotNull",
             ActionExecutor.Execute("CREATE TABLE NumNn (C NUMERIC NOT NULL)", db, DbFailOnError).Failure?.NotModelled);
         Assert.Equal("NotModelled.DdlFieldType",
@@ -404,6 +432,62 @@ public sealed class Wave155R88DdlAndVhSchemaTests
         ActionOutcome numParam = ActionExecutor.Execute("CREATE TABLE NumP (C NUMERIC(10, 2))", db, DbFailOnError);
         Assert.False(numParam.Succeeded);
         Assert.Equal(3290, numParam.Failure?.Number);
+    }
+
+    [Fact]
+    public void R_def_expr_sql_ddl_alter_column_forms_prefix_then_add_counter_and_3090_succeeds_cleanly()
+    {
+        // Replays the exact prefix from probes/r-def-expr-sql/ddl-alter-column-forms.question.json
+        // (ADD X1, ADD X2 NOT NULL, ADD X4/X5, then ADD X8 COUNTER, then ADD X9 COUNTER -> 3090) and verifies
+        // clean standalone NativeImageInspector verification + exact logical readback of all columns.
+        const ushort VtNull = 1;
+        using var db = new WritableSqlFixture(EmptyAccdbSha);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE At (ID LONG CONSTRAINT PK_At PRIMARY KEY, A TEXT(10), B LONG)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO At (ID, A, B) VALUES (1, 'abc', 1)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO At (ID, A, B) VALUES (2, 'def', 2)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("INSERT INTO At (ID, A, B) VALUES (3, NULL, 3)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE At ADD X1 LONG", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE At ADD COLUMN X2 LONG NOT NULL", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("ALTER TABLE At ADD COLUMN X4 LONG, X5 LONG", db, DbFailOnError).Succeeded);
+        ActionOutcome addX8 = ActionExecutor.Execute("ALTER TABLE At ADD COLUMN X8 COUNTER", db, DbFailOnError);
+        Assert.True(addX8.Succeeded, addX8.Failure?.ToString());
+
+        ActionOutcome addX9 = ActionExecutor.Execute("ALTER TABLE At ADD COLUMN X9 COUNTER", db, DbFailOnError);
+        Assert.False(addX9.Succeeded);
+        Assert.Equal(3090, addX9.Failure?.Number);
+
+        List<(long Id, string? A, long B, bool X1Null, bool X2Null, bool X4Null, bool X5Null, long X8)> rows = [];
+        using (BoundSelect? plan = BoundSelect.Prepare("SELECT ID, A, B, X1, X2, X4, X5, X8 FROM At ORDER BY ID", db, out SqlFailure? bindFail))
+        {
+            Assert.Null(bindFail);
+            using SelectCursor? cur = SelectCursor.Open(plan!, db, ResultKind.Snapshot, [], out SqlFailure? openFail);
+            Assert.Null(openFail);
+            while (!cur!.Eof)
+            {
+                Assert.True(cur.Read(0, out NativeVariant vId, out _));
+                Assert.True(cur.Read(1, out NativeVariant vA, out _));
+                Assert.True(cur.Read(2, out NativeVariant vB, out _));
+                Assert.True(cur.Read(3, out NativeVariant vX1, out _));
+                Assert.True(cur.Read(4, out NativeVariant vX2, out _));
+                Assert.True(cur.Read(5, out NativeVariant vX4, out _));
+                Assert.True(cur.Read(6, out NativeVariant vX5, out _));
+                Assert.True(cur.Read(7, out NativeVariant vX8, out _));
+                string? aStr = vA.Vt == VtNull ? null : System.Runtime.InteropServices.Marshal.PtrToStringBSTR(vA.Pointer);
+                rows.Add((vId.Int64, aStr, vB.Int64, vX1.Vt == VtNull, vX2.Vt == VtNull, vX4.Vt == VtNull, vX5.Vt == VtNull, vX8.Int64));
+                if (cur.MoveNext() != MoveOutcome.Moved)
+                {
+                    break;
+                }
+            }
+        }
+        Assert.Equal(3, rows.Count);
+        Assert.Equal((1L, "abc", 1L, true, true, true, true, 1L), rows[0]);
+        Assert.Equal((2L, "def", 2L, true, true, true, true, 2L), rows[1]);
+        Assert.Equal((3L, (string?)null, 3L, true, true, true, true, 3L), rows[2]);
+
+        Assert.Equal(MutationOpen.None, db.Workspace.PublishCloseCommit(db.Cache).Open);
+        NativeImageReport report = NativeImageInspector.VerifyStandalone(db.Image.Snapshot(), D);
+        Assert.DoesNotContain(report.Findings, f => f.Severity == StructuralSeverity.Fault);
     }
 
     [Fact]

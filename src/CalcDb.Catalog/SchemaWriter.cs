@@ -1387,9 +1387,10 @@ public sealed partial class SchemaWriter
                 && (pk.Fields.Count == 1 || (pk.Fields.Count == 2 && pk.IsGeneratedName))
                 && (pk.Descending is null || pk.Descending.All(d => !d));
             // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 mdb-p3-cc11, accdb-p3-cc11):
-            // shared ACCDB & Jet 4 MDB SQL single-column unnamed ascending NOT NULL Long UNIQUE without PK (inline LvProp, flags=0x81).
+            // shared ACCDB & Jet 4 MDB SQL single-column table with unnamed ascending NOT NULL Long UNIQUE without PK (inline LvProp, flags=0x81).
             bool isRecordedStandaloneNotNullSqlUnique = !exclusiveSession
                 && request.Route == SchemaRoute.Sql
+                && request.Fields.Count == 1
                 && request.AllIndexes.Count == 1
                 && request.ForeignKey is null
                 && request.CheckConstraint is null
@@ -5856,12 +5857,12 @@ public sealed partial class SchemaWriter
         }
         else if (isCounter)
         {
-            if (table.Columns.Any(static c => c.IsAutoNumber))
-            {
-                return new SchemaOutcome(new SchemaRefusal(3090, null), default, _pageCount);
-            }
-            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 mdb-p2-counter, accdb-p2-counter):
-            // shared SQL ALTER TABLE ADD COLUMN COUNTER on a populated ordinary single-page table without prior AutoNumber/dropped columns.
+            // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 mdb-p2-counter, accdb-p2-counter)
+            // and r-def-expr-sql/ddl-alter-column-forms:
+            // shared SQL ALTER TABLE ADD COLUMN COUNTER on a populated ordinary single-page non-LVAL table without
+            // existing AutoNumber, dropped columns, Complex, or Calculated columns (2nd SQL COUNTER fails 3090 in DdlBinder;
+            // prior ADD COLUMN / LvProp rows are retained because r-def-expr-sql/ddl-alter-column-forms adds X1, X2 NOT NULL,
+            // and X4, X5 before X8 COUNTER).
             if (request.Route != SchemaRoute.Sql
                 || workspace.IsExclusiveSession(_cache)
                 || f.Required
@@ -5871,11 +5872,12 @@ public sealed partial class SchemaWriter
                 || table.Segments.Count > 1
                 || table.MaxColumns != table.Columns.Count
                 || table.AutoNumber != 0
-                || table.AutoNumberIncrement is not (0 or 1)
-                || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null))
+                || table.AutoNumberIncrement != 1
+                || table.LongValueMaps.Count > 0
+                || table.Columns.Any(c => c.IsAutoNumber || c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null))
             {
                 return new SchemaOutcome(
-                    new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN COUNTER on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} '{entry.Name}' (excl={workspace.IsExclusiveSession(_cache)}, rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}, segments={table.Segments.Count}, maxCols={table.MaxColumns}/{table.Columns.Count}, auto={table.AutoNumber}/{table.AutoNumberIncrement}) is not recorded (evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb records shared SQL on a populated ordinary single-page table without dropped/AutoNumber/Complex/Calculated columns)"),
+                    new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN COUNTER on {(isJet4Mdb ? "Jet 4 MDB" : "ACCDB")} {request.Route} '{entry.Name}' (excl={workspace.IsExclusiveSession(_cache)}, rows={table.RowCount}, required={f.Required}, default={f.DefaultValue is not null}, segments={table.Segments.Count}, maxCols={table.MaxColumns}/{table.Columns.Count}, lval={table.LongValueMaps.Count}, auto={table.AutoNumber}/{table.AutoNumberIncrement}) is not recorded (evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb records shared SQL on a populated ordinary single-page non-LVAL table without dropped/AutoNumber/Complex/Calculated columns)"),
                     default,
                     _pageCount);
             }
@@ -6155,6 +6157,10 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s OwnedMap could not be read: {ownedFail?.Predicate}"), default, _pageCount);
             }
+            if (ownedPages.Count != 1)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN COUNTER on '{entry.Name}' spanning {ownedPages.Count} data pages is not recorded (evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb records single data page)"), default, _pageCount);
+            }
             byte[] workBuffer = new byte[RowEncoder.MaxOrdinaryRowBytes];
             uint assignedCounter = 0;
             foreach (uint pageNum in ownedPages)
@@ -6178,7 +6184,7 @@ public sealed partial class SchemaWriter
                     }
                     if (view.Deleted)
                     {
-                        continue;
+                        return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN COUNTER on '{entry.Name}' over deleted row slot ({pageNum}, {slot}) is not recorded (evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb records live slots only)"), default, _pageCount);
                     }
                     if (view.Overflow)
                     {
@@ -6206,6 +6212,13 @@ public sealed partial class SchemaWriter
                         return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN COUNTER '{f.Name}' row ({pageNum}, {slot}) does not fit in page {pageNum} (overflow/page split on ADD COLUMN COUNTER is not recorded): {repFail}"), default, _pageCount);
                     }
                     counterRowRewrites.Add((pageNum, (byte)slot, newRowBytes));
+                }
+                // R-FMT-2 / RowWriter.FreeMapJoinsAbove (2040 bytes): refuse if counter backfill drops FreeCount to/below 2040.
+                const ulong DataPageFreeMapJoinsAbove = 2040;
+                ulong remainingFree = _d.DataPage.FreeCount.Read(pageCopy);
+                if (remainingFree <= DataPageFreeMapJoinsAbove)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ADD COLUMN COUNTER '{f.Name}' on '{entry.Name}' shrinks data page {pageNum} free space to {remainingFree} bytes (<= {DataPageFreeMapJoinsAbove}): FreeMap update during ADD COLUMN COUNTER is not recorded"), default, _pageCount);
                 }
             }
             if (assignedCounter != table.RowCount)
