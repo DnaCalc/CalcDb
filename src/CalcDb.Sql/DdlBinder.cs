@@ -2709,11 +2709,22 @@ public static class DdlBinder
                     }
                     if (existing.TypeCode == NativeTypes.Complex)
                     {
-                        // r-cplx-rebuild/desc-rename-drop (3644cd1ae0.a1 calls 99, 111) and
-                        // r-fix-cat-txn/cx-drop-complex-column-refreshed (fbd01cceae.a1): ACE accepts ALTER TABLE DROP COLUMN
-                        // on a complex (0x12) column (never 3280 despite its internal complex index), but kept-page bytes
-                        // for dropping a complex column and its hidden f_* backing table are not yet recorded (BUG-CRB-061).
-                        return BindOpen("NotModelled.DdlDropComplexColumn", $"ALTER TABLE DROP COLUMN on Complex (0x12) column '{existing.Name}' is not recorded (BUG-CRB-061)");
+                        // evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb (a2871bf4f5.a1),
+                        // evidence/r-cplx-rebuild/desc-rename-drop (3644cd1ae0.a1 calls 99, 111), and
+                        // evidence/r-fix-cat-txn/cx-drop-complex-column-refreshed (fbd01cceae.a1): single-column SQL
+                        // ALTER TABLE DROP COLUMN on Complex (0x12) skips the 3280 internal-index check and delegates
+                        // to SchemaWriter.AlterDropComplexColumn; non-SQL/multi-column routes stay refused honestly.
+                        if (route != SchemaRoute.Sql || dropCols.ColumnNames.Count != 1)
+                        {
+                            return BindOpen("NotModelled.DdlDropComplexColumn", $"ALTER TABLE DROP COLUMN on Complex (0x12) column '{existing.Name}' on {route} route (columns={dropCols.ColumnNames.Count}) is not recorded (BUG-CRB-061)");
+                        }
+                        if (!dropIndices.Add(existingIdx))
+                        {
+                            hasDuplicateTarget = true;
+                        }
+                        allLongScalar = false;
+                        canonicalDrops.Add(existing.Name);
+                        continue;
                     }
                     bool inIndex = table.PhysicalIndexes.Any(pi => pi.Columns.Any(ic => ic.PhysicalNumber == existing.PhysicalNumber));
                     if (inIndex)
@@ -3138,7 +3149,17 @@ public static class DdlExecutor
             {
                 return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, errNum, refused.Message ?? FormatSchemaErrorMessage(errNum, plan)));
             }
-            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", refused.NotWritten ?? "SchemaWriter refused request"));
+            string notWritten = refused.NotWritten ?? "SchemaWriter refused request";
+            string notModelledCode = "NotModelled.SchemaWriter";
+            if (notWritten.StartsWith("NotModelled.", StringComparison.Ordinal))
+            {
+                int colonIdx = notWritten.IndexOf(':');
+                if (colonIdx > "NotModelled.".Length)
+                {
+                    notModelledCode = notWritten[..colonIdx];
+                }
+            }
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, notModelledCode, notWritten));
         }
 
         if (outcome.Accepted.Error is { } mutErr)

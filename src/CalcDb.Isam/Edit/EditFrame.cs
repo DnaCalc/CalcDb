@@ -1184,6 +1184,24 @@ public sealed class EditFrame : IDisposable
                 }
                 if (cs.CalculatedStatus == CalculatedBindStatus.InvalidExpression)
                 {
+                    if ((cs.Column.ExtendedFlags & 0x80) == 0)
+                    {
+                        // evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb (862886c39b.a1
+                        // call 80 & p4 page 46) and evidence/r-cplx-rebuild/calc-schema-change (c1a2d8eff3.a1 call 120):
+                        // once a schema change clears bit 0x80 on a broken calculated column (ExtendedFlags 0xC0 -> 0x40),
+                        // INSERT (AddNew) skips evaluating it and stores raw NULL (0 bytes, null-bitmap bit 0) while
+                        // SELECT referencing the broken column still raises 3883.
+                        if (Mode == EditMode.AddNew && cs.Column.CalculatedResultType != NativeTypes.Memo)
+                        {
+                            calculated[i] = NativeValue.Null;
+                            continue;
+                        }
+                        calculated = null;
+                        return new UpdateOutcome(
+                            null,
+                            MutationOpen.ColumnType,
+                            $"NotModelled.UpdateInvalidatedCalculatedColumn: {(Mode == EditMode.AddNew ? "INSERT of invalidated Memo" : "UPDATE on")} calculated column '{cs.Column.Name}' (ExtendedFlags=0x{cs.Column.ExtendedFlags:X2}) is not recorded");
+                    }
                     calculated = null;
                     return Fail(MutationError.InvalidCalculatedExpression);
                 }
@@ -1191,6 +1209,14 @@ public sealed class EditFrame : IDisposable
                 {
                     calculated = null;
                     return new UpdateOutcome(null, MutationOpen.ColumnType, cs.CalculatedStatusDetail ?? $"calculated column '{cs.Column.Name}' cannot be evaluated");
+                }
+                if ((cs.Column.ExtendedFlags & 0x80) == 0)
+                {
+                    calculated = null;
+                    return new UpdateOutcome(
+                        null,
+                        MutationOpen.ColumnType,
+                        $"NotModelled.RevalidatedCalculatedColumn: writing to calculated column '{cs.Column.Name}' with cleared validity flag (ExtendedFlags=0x{cs.Column.ExtendedFlags:X2}) after dependency restoration is not recorded");
                 }
                 if (cs.Column.CalculatedResultType is not byte resultType)
                 {

@@ -3,6 +3,7 @@ using CalcDb.Isam;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
+using CalcDb.Values;
 
 namespace CalcDb.Catalog;
 
@@ -2377,4 +2378,758 @@ public sealed partial class SchemaWriter
     }
 
     private static string Truncate64(string name) => name.Length <= 64 ? name : name[..64];
+
+    /// <summary>
+    /// SQL <c>ALTER TABLE ... DROP COLUMN</c> on a Complex (<c>0x12</c>) scalar multi-valued field
+    /// (<c>MSysComplexType_Long</c> 104 / <c>MSysComplexType_Text</c> 109) in a shared ACCDB session
+    /// (<c>evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb</c> <c>a2871bf4f5.a1</c>
+    /// <c>p0 -> p1 -> p2 -> p3 -> p4-compact</c>; <c>evidence/r-cplx-rebuild/desc-rename-drop</c> <c>3644cd1ae0.a1</c>
+    /// calls 99, 111; <c>evidence/r-fix-cat-txn/cx-drop-complex-column-refreshed</c> <c>fbd01cceae.a1</c>).
+    /// Removes the <c>MSysComplexColumns</c> entry, drops the hidden <c>f_*</c> backing table (preserving
+    /// <c>MSysACEs</c>, setting byte 0 = <c>0x08</c>, deleting its map slots, deferring page frees to Close),
+    /// removes the host column and its trailing internal complex index (clearing the index map bit before deleting
+    /// the map slot and preserving <c>MaxColumns</c>), updates host <c>MSysObjects.DateUpdate</c> (and clears
+    /// <see cref="ComplexHostTableFlag"/> <c>0x00040000</c> when 0 complex columns remain).
+    /// Unrecorded neighbours refuse honestly as <c>NotModelled.DdlDropComplexColumn</c> with 0 bytes written.
+    /// </summary>
+    private SchemaOutcome AlterDropComplexColumn(
+        TransactionCoordinator workspace,
+        CatalogSnapshot activeCatalog,
+        CatalogEntry entry,
+        TableDefinition table,
+        int colIdx,
+        AlterDropColumnRequest request,
+        ulong dateUpdateBits,
+        bool isJet4Mdb,
+        bool flushedPriorDeferred)
+    {
+        ColumnDescriptor col = table.Columns[colIdx];
+        SchemaOutcome RefuseComplex(string detail) =>
+            new(new SchemaRefusal(null, $"NotModelled.DdlDropComplexColumn: {detail}"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+
+        if (isJet4Mdb)
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' on Jet 4 MDB is not recorded");
+        }
+        if (request.Route != SchemaRoute.Sql)
+        {
+            return RefuseComplex($"DROP COLUMN on Complex (0x12) column '{col.Name}' on {request.Route} route is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records SQL route only)");
+        }
+        if (workspace.IsExclusiveSession(_cache))
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' in an exclusive session is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records shared sessions only)");
+        }
+        if ((col.ExtendedFlags & ComplexHiddenExtendedFlags) != 0
+            || col.Name.StartsWith("VersionHistory_", StringComparison.OrdinalIgnoreCase))
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on hidden VersionHistory complex column '{col.Name}' is not recorded");
+        }
+        if (table.Columns.Count <= 1)
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN of the last remaining complex column '{col.Name}' on '{entry.Name}' is not recorded");
+        }
+        PrivateOverlay? dropOverlay = EffectiveOverlay(workspace);
+        if (!TryReadTableLvProp(entry, out LongValuePlan? hostLvPlan, out _, out _, out SchemaRefusal? hostLvRefusal, dropOverlay))
+        {
+            return new SchemaOutcome(hostLvRefusal, default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
+        if (hostLvPlan is not null)
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' when host table '{entry.Name}' holds MSysObjects.LvProp is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records null host LvProp)");
+        }
+        if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef: {specFailure}"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
+        if (PinCopy(table.FirstPage) is not { } storedTdef || !LiveTableDefMatchesStored(storedTdef, spec))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce (R-PRESERVE-1)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+        }
+
+        if (SystemTable("MSysComplexColumns", out string? ccTblFail) is not { } complexColsTable)
+        {
+            return RefuseComplex($"MSysComplexColumns could not be opened: {ccTblFail}");
+        }
+        ulong dropExtent = EffectiveExtent(dropOverlay);
+        IReadOnlyList<SystemRow>? ccRows = SystemTables.Read(
+            _cache,
+            _d,
+            activeCatalog,
+            dropExtent,
+            "MSysComplexColumns",
+            [
+                ("ComplexTypeObjectID", NativeTypes.Long),
+                ("FlatTableID", NativeTypes.Long),
+                ("ConceptualTableID", NativeTypes.Long),
+                ("ColumnName", NativeTypes.Text),
+            ],
+            out string? ccReadFail,
+            dropOverlay);
+        if (ccRows is null)
+        {
+            return RefuseComplex($"MSysComplexColumns could not be read: {ccReadFail}");
+        }
+
+        SystemRow? targetCcRow = null;
+        int matchCount = 0;
+        int remainingCcForHost = 0;
+        foreach (SystemRow ccRow in ccRows)
+        {
+            if (ccRow[2].Kind != NativeKind.Long || ccRow[2].Integer != entry.Id)
+            {
+                continue;
+            }
+            if (ccRow[3].Kind == NativeKind.Text
+                && ccRow[3].Text is { } ccName
+                && TablesContainerNamesEqual(ccName, col.Name))
+            {
+                targetCcRow = ccRow;
+                matchCount++;
+            }
+            else
+            {
+                remainingCcForHost++;
+            }
+        }
+        if (matchCount != 1 || targetCcRow is null)
+        {
+            return RefuseComplex($"expected 1 MSysComplexColumns row for '{entry.Name}.{col.Name}', found {matchCount}");
+        }
+        if (targetCcRow[0].Kind != NativeKind.Long || targetCcRow[1].Kind != NativeKind.Long)
+        {
+            return RefuseComplex($"MSysComplexColumns row for '{entry.Name}.{col.Name}' has non-Long ComplexTypeObjectID or FlatTableID");
+        }
+
+        int complexTypeId = (int)targetCcRow[0].Integer;
+        int flatTableId = (int)targetCcRow[1].Integer;
+        CatalogEntry? typeEntry = activeCatalog.Entries.FirstOrDefault(e => e.Id == complexTypeId);
+        if (typeEntry is null
+            || !(string.Equals(typeEntry.Name, "MSysComplexType_Long", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(typeEntry.Name, "MSysComplexType_Text", StringComparison.OrdinalIgnoreCase)))
+        {
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex column '{col.Name}' of type '{typeEntry?.Name ?? complexTypeId.ToString()}' is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records MSysComplexType_Long and MSysComplexType_Text only)");
+        }
+
+        CatalogEntry? flatEntry = activeCatalog.Entries.FirstOrDefault(e => e.Id == flatTableId);
+        string? flatTblFail = null;
+        if (flatEntry is null || Table(flatEntry, out flatTblFail) is not { } flatTable)
+        {
+            return RefuseComplex($"complex backing table {flatTableId} for '{entry.Name}.{col.Name}' could not be opened: {flatTblFail}");
+        }
+        if (flatTable.LongValueMaps.Count != 0)
+        {
+            return RefuseComplex($"complex backing table '{flatEntry.Name}' for '{entry.Name}.{col.Name}' has {flatTable.LongValueMaps.Count} LVAL maps, which is not recorded");
+        }
+        if (!TryReadTableLvProp(flatEntry, out LongValuePlan? flatLvPlan, out _, out List<PropertyMap> flatLvMaps, out SchemaRefusal? flatLvRefusal, dropOverlay))
+        {
+            return RefuseComplex(flatLvRefusal?.NotWritten ?? $"backing table '{flatEntry.Name}' MSysObjects.LvProp could not be read");
+        }
+        if (flatLvPlan is not (null or { Form: LongValueForm.Inline or LongValueForm.SingleRow })
+            || flatLvMaps.Any(m => m.Kind != PropertySectionKind.ColumnValues))
+        {
+            return RefuseComplex($"backing table '{flatEntry.Name}' holds external or non-ColumnValues MSysObjects.LvProp");
+        }
+        if (!TryPrepareSingleTableDropPlan(flatEntry, flatTable, inSameTxn: false, clearIndexMapBits: false, deleteAces: false, out DropTableTargetPlan? flatPlan, out string? flatPlanFail))
+        {
+            return RefuseComplex($"backing table '{flatEntry.Name}' drop plan failed: {flatPlanFail}");
+        }
+
+        int removedPhysIdx = -1;
+        int physMatches = 0;
+        for (int i = 0; i < spec.PhysicalIndexes.Count; i++)
+        {
+            PhysicalIndexSpec pi = spec.PhysicalIndexes[i];
+            if (pi.Columns.Any(ic => ic.PhysicalNumber == col.PhysicalNumber))
+            {
+                removedPhysIdx = i;
+                physMatches++;
+            }
+        }
+        if (physMatches != 1
+            || removedPhysIdx != spec.PhysicalIndexes.Count - 1
+            || spec.PhysicalIndexes[removedPhysIdx].Columns.Count != 1)
+        {
+            return RefuseComplex($"complex column '{entry.Name}.{col.Name}' index shape (matches={physMatches}, physIdx={removedPhysIdx} of {spec.PhysicalIndexes.Count}) is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records dropping a trailing single-column complex index)");
+        }
+        int removedLogIdx = -1;
+        int logMatches = 0;
+        for (int i = 0; i < spec.LogicalIndexes.Count; i++)
+        {
+            if (spec.LogicalIndexes[i].PhysicalNumber == (uint)removedPhysIdx)
+            {
+                removedLogIdx = i;
+                logMatches++;
+            }
+        }
+        if (logMatches != 1
+            || removedLogIdx < 0
+            || spec.LogicalIndexes[removedLogIdx].IndexType == _d.IndexDescriptor.ForeignKeyType
+            || spec.LogicalIndexes[removedLogIdx].RelatedTable != 0)
+        {
+            return RefuseComplex($"complex column '{entry.Name}.{col.Name}' has {logMatches} logical indexes (or relationship index) on physical index {removedPhysIdx}");
+        }
+        PhysicalIndexSpec removedPhys = spec.PhysicalIndexes[removedPhysIdx];
+        if (removedPhys.OwnedMap.Page != table.OwnedMap.Page)
+        {
+            return RefuseComplex($"complex index map page {removedPhys.OwnedMap.Page} != table map page {table.OwnedMap.Page}");
+        }
+        if (PinCopy(removedPhys.OwnedMap.Page) is not { } idxMapPage
+            || MapPages.InlinePages(idxMapPage, removedPhys.OwnedMap.Row, _d, out _) is not { } idxOwnedPages
+            || idxOwnedPages.Count != 1
+            || idxOwnedPages[0] != removedPhys.RootPage)
+        {
+            return RefuseComplex($"complex index on '{entry.Name}.{col.Name}' is not a single-page inline-map index");
+        }
+
+        List<ColumnSpec> remainingCols = [.. spec.Columns];
+        remainingCols.RemoveAt(colIdx);
+        List<PhysicalIndexSpec> remainingPhysicals = [.. spec.PhysicalIndexes];
+        remainingPhysicals.RemoveAt(removedPhysIdx);
+        List<LogicalIndexSpec> remainingLogicals = [.. spec.LogicalIndexes];
+        remainingLogicals.RemoveAt(removedLogIdx);
+        for (int i = 0; i < remainingLogicals.Count; i++)
+        {
+            if (remainingLogicals[i].PhysicalNumber > (uint)removedPhysIdx)
+            {
+                remainingLogicals[i] = remainingLogicals[i] with { PhysicalNumber = remainingLogicals[i].PhysicalNumber - 1 };
+            }
+        }
+        TableDefSpec newSpec = spec with
+        {
+            Columns = remainingCols,
+            PhysicalIndexes = remainingPhysicals,
+            LogicalIndexes = remainingLogicals,
+        };
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
+
+        bool hasRemainingComplex = remainingCols.Any(c => c.TypeCode == NativeTypes.Complex) || remainingCcForHost > 0;
+        int? nextHostFlags = !hasRemainingComplex && (entry.Flags & ComplexHostTableFlag) != 0
+            ? entry.Flags & ~ComplexHostTableFlag
+            : null;
+
+        AcceptOutcome accepted = workspace.AcceptSchemaChange(
+            _cache,
+            ObjectSemantics,
+            p => CompileAlterDropComplexColumn(
+                p,
+                entry,
+                table,
+                newTdefBytes,
+                removedPhys.OwnedMap,
+                removedPhys.RootPage,
+                complexColsTable,
+                targetCcRow.Root,
+                flatPlan!,
+                dateUpdateBits,
+                nextHostFlags));
+        return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted) || flushedPriorDeferred);
+    }
+
+    private CompiledChange CompileAlterDropComplexColumn(
+        FileParticipant p,
+        CatalogEntry entry,
+        TableDefinition table,
+        byte[] newTdefBytes,
+        RowLocator complexIdxMapLoc,
+        uint complexIdxRootPage,
+        TableDefinition complexColsTable,
+        RowId complexColsRow,
+        DropTableTargetPlan flatPlan,
+        ulong dateUpdateBits,
+        int? nextHostFlags)
+    {
+        var work = new Work(p);
+        List<uint> releasedPages = [];
+        HashSet<uint> releasedSet = [];
+        void AddReleasedPage(uint pg)
+        {
+            if (releasedSet.Add(pg))
+            {
+                releasedPages.Add(pg);
+            }
+        }
+        foreach (uint pg in flatPlan.OwnedPages)
+        {
+            AddReleasedPage(pg);
+        }
+        AddReleasedPage(complexIdxRootPage);
+
+        List<uint> ccReleased = [];
+        if (!work.Delete(this, complexColsTable, complexColsRow, releasedAtClose: ccReleased))
+        {
+            return work.NotWritten();
+        }
+        foreach (uint pg in ccReleased)
+        {
+            AddReleasedPage(pg);
+        }
+
+        List<uint> objReleased = [];
+        if (!work.Delete(this, _catalog.ObjectTable, flatPlan.Entry.Root, catalogDelete: true, releasedAtClose: objReleased))
+        {
+            return work.NotWritten();
+        }
+        foreach (uint pg in objReleased)
+        {
+            AddReleasedPage(pg);
+        }
+
+        var allocator = new PageAllocator(_cache, _d, _pageCount);
+        foreach (uint freed in releasedPages)
+        {
+            if (!allocator.CanFree(p.Overlay, freed, out string? freeFailure))
+            {
+                return NotWritten(freeFailure);
+            }
+        }
+
+        foreach (byte slot in flatPlan.SecondaryOwnedSlots)
+        {
+            if (!work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            {
+                return work.NotWritten();
+            }
+        }
+        foreach (byte slot in flatPlan.SecondaryFreeSlots)
+        {
+            if (!work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(slot, _d), PageRole.Map)))
+            {
+                return work.NotWritten();
+            }
+        }
+        if (!work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(0, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(flatPlan.MapPage, new DataPageDeleteDelta(1, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(flatPlan.Table.FirstPage, new BytePatch(_d.DataPage.Kind.Offset, [DroppedTableDefKind]), PageRole.Catalog)))
+        {
+            return work.NotWritten();
+        }
+
+        if (!ApplyMapBit(work, p.Overlay, complexIdxMapLoc, complexIdxRootPage, member: false, out _)
+            || !work.Apply(new PageEdit(complexIdxMapLoc.Page, new DataPageDeleteDelta(complexIdxMapLoc.Row, _d), PageRole.Map))
+            || !work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
+        {
+            return work.NotWritten();
+        }
+        if (!work.SetDateUpdate(this, entry, dateUpdateBits, updatedFlags: nextHostFlags))
+        {
+            return work.NotWritten();
+        }
+
+        return work.Change(_cache, releasedPages);
+    }
+
+    /// <summary>
+    /// Revalidates existing calculated columns on <paramref name="boundTable"/> when appending a new calculated column
+    /// (<c>evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb</c> <c>862886c39b.a1</c>
+    /// <c>p2 -> p3</c> page 42): clears bit <c>0x80</c> (<c>ExtendedFlags</c> <c>0xC0 -> 0x40</c>) on any existing
+    /// calculated column whose stored expression fails to bind against the current table columns.
+    /// </summary>
+    private bool TryRevalidateExistingCalculatedColumnsForAppend(
+        TableDefinition boundTable,
+        TableDefinition probeTable,
+        IReadOnlyList<PropertyMap> baseMaps,
+        IMutationRuleBinder binder,
+        List<ColumnSpec> updatedExistingCols,
+        HashSet<int> brokenExistingOrdinals,
+        out string? failure)
+    {
+        failure = null;
+        var validDeps = new Dictionary<int, int[]>();
+        for (int i = 0; i < boundTable.Columns.Count; i++)
+        {
+            ColumnDescriptor col = boundTable.Columns[i];
+            if (!ScalarCodecs.IsCalculated(col, _d.Payload))
+            {
+                continue;
+            }
+            PropertyMap? map = baseMaps.FirstOrDefault(m =>
+                m.Kind == PropertySectionKind.ColumnValues
+                && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase));
+            StoredProperty? exprProp = map?.Properties.FirstOrDefault(static p =>
+                string.Equals(p.Name, "Expression", StringComparison.OrdinalIgnoreCase));
+            string? existingExpr = exprProp is not null && PropertyBlob.Decode(exprProp) is { Failure: null, Text: { } raw }
+                ? raw.TrimEnd('\0')
+                : null;
+            if (string.IsNullOrWhiteSpace(existingExpr))
+            {
+                failure = $"NotModelled.CalculatedAppendExistingExpression: existing calculated column '{col.Name}' has no readable Expression property";
+                return false;
+            }
+            using ICalculatedExpression? existingBound = binder.BindCalculated(
+                probeTable,
+                probeTable.Columns[i],
+                existingExpr,
+                admissionOnly: false,
+                out CalculatedBindStatus existingStatus,
+                out string? existingDetail);
+            if (existingStatus is CalculatedBindStatus.InvalidExpression or CalculatedBindStatus.Disallowed or CalculatedBindStatus.SyntaxError)
+            {
+                brokenExistingOrdinals.Add(i);
+            }
+            else if (existingStatus == CalculatedBindStatus.Admitted && existingBound is not null)
+            {
+                if (existingBound.ReferencedColumnOrdinals.Count > 0)
+                {
+                    validDeps[i] = [.. existingBound.ReferencedColumnOrdinals];
+                }
+            }
+            else
+            {
+                failure = existingDetail ?? $"NotModelled.CalculatedAppendExistingExpression: existing calculated column '{col.Name}' status {existingStatus} is not recorded";
+                return false;
+            }
+        }
+        bool changed = true;
+        while (changed)
+        {
+            changed = false;
+            foreach ((int ord, int[] deps) in validDeps)
+            {
+                if (brokenExistingOrdinals.Contains(ord))
+                {
+                    continue;
+                }
+                for (int d = 0; d < deps.Length; d++)
+                {
+                    if (brokenExistingOrdinals.Contains(deps[d]))
+                    {
+                        brokenExistingOrdinals.Add(ord);
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < boundTable.Columns.Count; i++)
+        {
+            ColumnDescriptor col = boundTable.Columns[i];
+            if (ScalarCodecs.IsCalculated(col, _d.Payload)
+                && (col.ExtendedFlags & 0x80) == 0
+                && !brokenExistingOrdinals.Contains(i))
+            {
+                failure = $"NotModelled.RevalidatedCalculatedColumn: existing invalidated calculated column '{col.Name}' (ExtendedFlags 0x{col.ExtendedFlags:X2}) now binds cleanly; ACE revalidation on Fields.Append is not recorded";
+                return false;
+            }
+        }
+        foreach (int brokenOrd in brokenExistingOrdinals)
+        {
+            if ((updatedExistingCols[brokenOrd].ExtendedFlags & 0x80) != 0)
+            {
+                updatedExistingCols[brokenOrd] = updatedExistingCols[brokenOrd] with
+                {
+                    ExtendedFlags = (byte)(updatedExistingCols[brokenOrd].ExtendedFlags & ~0x80),
+                };
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Backfills all existing data rows of <paramref name="boundTable"/> when appending a calculated column onto a
+    /// populated table (<c>evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb</c>
+    /// <c>862886c39b.a1</c> <c>p2 -> p3</c> page 46): preserves all existing fixed and variable bytes verbatim
+    /// (including dropped columns and prior calculated values), appends the newly evaluated calculated column at
+    /// <paramref name="newColDesc"/>, and repacks each data page cleanly in slot order.
+    /// </summary>
+    private bool TryBuildCalculatedBackfillPageEdits(
+        TableDefinition boundTable,
+        TableDefinition probeTable,
+        ColumnDescriptor newColDesc,
+        string exprText,
+        IMutationRuleBinder binder,
+        HashSet<int> brokenExistingOrdinals,
+        out List<PageEdit> pageEdits,
+        out string? failure)
+    {
+        pageEdits = [];
+        failure = null;
+        if (newColDesc.CalculatedResultType is not byte resultType)
+        {
+            failure = $"NotModelled.CalculatedResultType: appended calculated column '{newColDesc.Name}' has no ResultType";
+            return false;
+        }
+        using ICalculatedExpression? evalBound = binder.BindCalculated(
+            probeTable,
+            newColDesc,
+            exprText,
+            admissionOnly: false,
+            out CalculatedBindStatus evalStatus,
+            out string? evalDetail);
+        if (evalStatus != CalculatedBindStatus.Admitted || evalBound is null)
+        {
+            failure = evalDetail ?? $"NotModelled.CalculatedAppendBackfillBind: calculated column '{newColDesc.Name}' could not be bound for backfill ({evalStatus})";
+            return false;
+        }
+        foreach (int depOrd in evalBound.ReferencedColumnOrdinals)
+        {
+            if (brokenExistingOrdinals.Contains(depOrd))
+            {
+                failure = $"NotModelled.CalculatedAppendBackfillBrokenDependency: calculated column '{newColDesc.Name}' references broken calculated column '{boundTable.Columns[depOrd].Name}'";
+                return false;
+            }
+        }
+
+        using TableCursor? scanCursor = TableCursor.Open(Source, _d, boundTable, _pageCount, 1, out TraversalFailure? cursorFail);
+        if (scanCursor is null)
+        {
+            failure = $"table cursor could not be opened for calculated backfill: {cursorFail?.Predicate ?? "unknown"}";
+            return false;
+        }
+        var encodedByRow = new Dictionary<RowId, EncodedField>();
+        MoveOutcome mv = scanCursor.MoveFirst();
+        while (mv == MoveOutcome.Moved)
+        {
+            if (scanCursor.CurrentRow is not { } rowId)
+            {
+                failure = "calculated backfill scan row has no RowId";
+                return false;
+            }
+            if (!evalBound.TryEvaluate(scanCursor, out NativeVariant evalValue, out int? aceError, out string? notModelled))
+            {
+                failure = notModelled ?? $"NotModelled.CalculatedAppendBackfillEvalError: row {rowId} raised ACE error {aceError}";
+                return false;
+            }
+            ConversionResult converted = AssignmentConversion.ConvertCalculated(evalValue, resultType, _sortOrder.Identifier, out int? convError);
+            if (!converted.Succeeded)
+            {
+                failure = $"NotModelled.CalculatedAppendBackfillEvalError: converting {evalValue.Type} to ResultType {resultType} raised error {convError}";
+                return false;
+            }
+            if (!FieldEncoder.TryEncodeCalculated(converted.Value, newColDesc, _d, out EncodedField newEncoded, out string? encFail))
+            {
+                failure = $"calculated column '{newColDesc.Name}' backfill encode failed: {encFail}";
+                return false;
+            }
+            encodedByRow[rowId] = newEncoded;
+            mv = scanCursor.MoveNext();
+        }
+        if (mv != MoveOutcome.ReachedBoundary)
+        {
+            failure = $"table scan ended unexpectedly ({mv}) during calculated backfill";
+            return false;
+        }
+        if (encodedByRow.Count != boundTable.RowCount)
+        {
+            failure = $"calculated backfill scan visited {encodedByRow.Count} live rows, but TableDef.RowCount is {boundTable.RowCount}";
+            return false;
+        }
+
+        IReadOnlyList<uint>? dataPages = UsageMaps.Pages(Source, _d, boundTable.OwnedMap, _pageCount, out TraversalFailure? mapFail);
+        if (dataPages is null)
+        {
+            failure = $"table OwnedMap could not be read for calculated backfill: {mapFail?.Predicate ?? "unknown"}";
+            return false;
+        }
+
+        int oldMaxCols = boundTable.MaxColumns;
+        int oldVarCount = boundTable.VariableColumns;
+        int newMaxCols = probeTable.MaxColumns;
+        int newPhysNum = newColDesc.PhysicalNumber;
+        int knownFixedEnd = boundTable.KnownFixedEnd(oldMaxCols, _d);
+        int rewrittenRowTotal = 0;
+
+        foreach (uint dataPageNo in dataPages)
+        {
+            byte[]? pageBytes = PinCopy(dataPageNo);
+            if (pageBytes is null)
+            {
+                failure = $"data page {dataPageNo} could not be pinned for calculated backfill";
+                return false;
+            }
+            if (_d.DataPage.Kind.Read(pageBytes) != 0x01
+                || _d.DataPage.Owner.Read(pageBytes) != boundTable.FirstPage)
+            {
+                failure = $"data page {dataPageNo} header does not match table {boundTable.FirstPage}";
+                return false;
+            }
+            int rowCount = (int)_d.DataPage.RowCount.Read(pageBytes);
+            if (rowCount == 0)
+            {
+                continue;
+            }
+            List<byte[]> rewrittenRows = new(rowCount);
+            int totalRowBytes = 0;
+            for (int slot = 0; slot < rowCount; slot++)
+            {
+                SlotView? svOpt = DataPages.CheckedSlot(pageBytes, slot, _d, out string? slotFail);
+                if (svOpt is not { } sv)
+                {
+                    failure = $"data page {dataPageNo} slot {slot}: {slotFail}";
+                    return false;
+                }
+                if (sv.Deleted || sv.Overflow)
+                {
+                    failure = $"NotModelled.CalculatedAppendBackfillDeletedOrOverflowSlot: data page {dataPageNo} slot {slot} is {(sv.Deleted ? "deleted" : "overflow")}";
+                    return false;
+                }
+                var rowId = new RowId(dataPageNo, (byte)slot);
+                if (!encodedByRow.TryGetValue(rowId, out EncodedField newEncoded))
+                {
+                    failure = $"data page {dataPageNo} slot {slot} was not visited during calculated backfill scan";
+                    return false;
+                }
+                ReadOnlySpan<byte> oldRow = pageBytes.AsSpan(sv.Start, sv.End - sv.Start);
+                if (!RowEnvelope.TryOpen(oldRow, _d, out RowEnvelope env, out string? envFail))
+                {
+                    failure = $"data page {dataPageNo} slot {slot}: {envFail}";
+                    return false;
+                }
+                if (env.ColumnCount != oldMaxCols)
+                {
+                    failure = $"NotModelled.CalculatedAppendBackfillMixedGeneration: data page {dataPageNo} slot {slot} records {env.ColumnCount} of {oldMaxCols} columns";
+                    return false;
+                }
+                if (!TryAppendVariableColumnToRawRow(oldRow, oldMaxCols, oldVarCount, knownFixedEnd, newMaxCols, newPhysNum, newEncoded, _d, out byte[]? newRow, out string? appendFail))
+                {
+                    failure = $"data page {dataPageNo} slot {slot}: {appendFail}";
+                    return false;
+                }
+                rewrittenRows.Add(newRow!);
+                totalRowBytes += newRow!.Length;
+                rewrittenRowTotal++;
+            }
+
+            int slotTableEnd = _d.DataPage.SlotBase + (rowCount * _d.DataPage.SlotEntryBytes);
+            if (slotTableEnd + totalRowBytes > _d.PageSize)
+            {
+                failure = $"NotModelled.CalculatedAppendBackfillPageSplit: data page {dataPageNo} requires {slotTableEnd + totalRowBytes} bytes after backfill (> {_d.PageSize})";
+                return false;
+            }
+            byte[] nextPage = new byte[_d.PageSize];
+            Buffer.BlockCopy(pageBytes, 0, nextPage, 0, _d.DataPage.SlotBase);
+            int writeEnd = _d.PageSize;
+            for (int slot = 0; slot < rowCount; slot++)
+            {
+                byte[] rowBytes = rewrittenRows[slot];
+                writeEnd -= rowBytes.Length;
+                Buffer.BlockCopy(rowBytes, 0, nextPage, writeEnd, rowBytes.Length);
+                int slotOff = _d.DataPage.SlotBase + (slot * _d.DataPage.SlotEntryBytes);
+                nextPage[slotOff] = (byte)(writeEnd & 0xFF);
+                nextPage[slotOff + 1] = (byte)((writeEnd >> 8) & 0xFF);
+            }
+            int freeBytes = writeEnd - slotTableEnd;
+            // R-FMT-2 / RowWriter.FreeMapJoinsAbove (2040 bytes): refuse if calculated backfill drops FreeCount to/below 2040.
+            const int DataPageFreeMapJoinsAbove = 2040;
+            if (freeBytes <= DataPageFreeMapJoinsAbove)
+            {
+                failure = $"NotModelled.CalculatedAppendBackfillFreeMap: data page {dataPageNo} free space drops to {freeBytes} bytes (<= {DataPageFreeMapJoinsAbove}) after backfill; FreeMap membership update is not recorded";
+                return false;
+            }
+            _d.DataPage.FreeCount.Write(nextPage, (ulong)freeBytes);
+            pageEdits.Add(new PageEdit(dataPageNo, new WholePage(nextPage), PageRole.Data));
+        }
+
+        if (rewrittenRowTotal != boundTable.RowCount)
+        {
+            failure = $"calculated backfill rewrote {rewrittenRowTotal} rows across OwnedMap pages, but TableDef.RowCount is {boundTable.RowCount}";
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TryAppendVariableColumnToRawRow(
+        ReadOnlySpan<byte> oldRow,
+        int oldMaxCols,
+        int oldVarCount,
+        int knownFixedEnd,
+        int newMaxCols,
+        int newPhysNum,
+        in EncodedField newVarField,
+        FormatDescriptor d,
+        out byte[]? newRow,
+        out string? failure)
+    {
+        newRow = null;
+        failure = null;
+        if (d.Row.WordBytes != 2 || d.Row.FixedBase != 2)
+        {
+            failure = "NotModelled.CalculatedAppendBackfillDialect: only Jet4/ACE 2-byte row words are recorded";
+            return false;
+        }
+        int oldMaskBytes = (oldMaxCols + 7) / 8;
+        int oldMaskStart = oldRow.Length - oldMaskBytes;
+        int oldEod;
+        ushort[] oldOffsets;
+        if (oldVarCount == 0)
+        {
+            if (oldMaskStart != knownFixedEnd)
+            {
+                failure = $"NotModelled.CalculatedAppendBackfillZeroVarPad: row maskStart {oldMaskStart} != fixedEnd {knownFixedEnd}";
+                return false;
+            }
+            oldEod = knownFixedEnd;
+            oldOffsets = [(ushort)oldEod];
+        }
+        else
+        {
+            int oldTrailerBytes = 4 + (2 * oldVarCount);
+            if (oldMaskStart < 2 + oldTrailerBytes)
+            {
+                failure = "existing row is too short for variable trailer";
+                return false;
+            }
+            int storedVarCount = oldRow[oldMaskStart - 2] | (oldRow[oldMaskStart - 1] << 8);
+            if (storedVarCount != oldVarCount)
+            {
+                failure = $"NotModelled.CalculatedAppendBackfillMixedGeneration: row has {storedVarCount} variable columns, expected {oldVarCount}";
+                return false;
+            }
+            oldOffsets = new ushort[oldVarCount + 1];
+            int offPos = oldMaskStart - 4;
+            for (int j = 0; j <= oldVarCount; j++)
+            {
+                oldOffsets[j] = (ushort)(oldRow[offPos] | (oldRow[offPos + 1] << 8));
+                offPos -= 2;
+            }
+            oldEod = oldOffsets[oldVarCount];
+            if (oldEod < 2 || oldEod != oldMaskStart - oldTrailerBytes)
+            {
+                failure = $"existing row EOD {oldEod} does not match variable trailer start {oldMaskStart - oldTrailerBytes}";
+                return false;
+            }
+        }
+
+        byte[] addedBytes = newVarField.IsNull ? [] : (newVarField.Bytes ?? []);
+        int newEod = oldEod + addedBytes.Length;
+        int newVarCount = oldVarCount + 1;
+        int newTrailerBytes = 4 + (2 * newVarCount);
+        int newMaskBytes = (newMaxCols + 7) / 8;
+        int total = newEod + newTrailerBytes + newMaskBytes;
+        if (total > RowEncoder.MaxOrdinaryRowBytes || newEod > ushort.MaxValue)
+        {
+            failure = $"NotModelled.CalculatedAppendBackfillOverflowRow: backfilled row ({total} bytes) exceeds {RowEncoder.MaxOrdinaryRowBytes}-byte ordinary row limit";
+            return false;
+        }
+
+        byte[] dst = new byte[total];
+        dst[0] = (byte)(newMaxCols & 0xFF);
+        dst[1] = (byte)((newMaxCols >> 8) & 0xFF);
+        oldRow[2..oldEod].CopyTo(dst.AsSpan(2));
+        if (addedBytes.Length > 0)
+        {
+            addedBytes.CopyTo(dst, oldEod);
+        }
+        int cursor = newEod;
+        dst[cursor++] = (byte)(newEod & 0xFF);
+        dst[cursor++] = (byte)((newEod >> 8) & 0xFF);
+        for (int j = oldVarCount; j >= 0; j--)
+        {
+            ushort off = oldOffsets[j];
+            dst[cursor++] = (byte)(off & 0xFF);
+            dst[cursor++] = (byte)((off >> 8) & 0xFF);
+        }
+        dst[cursor++] = (byte)(newVarCount & 0xFF);
+        dst[cursor++] = (byte)((newVarCount >> 8) & 0xFF);
+        oldRow[oldMaskStart..].CopyTo(dst.AsSpan(cursor));
+        if (!newVarField.IsNull)
+        {
+            dst[cursor + (newPhysNum / 8)] |= (byte)(1 << (newPhysNum % 8));
+        }
+        else
+        {
+            dst[cursor + (newPhysNum / 8)] &= (byte)~(1 << (newPhysNum % 8));
+        }
+        newRow = dst;
+        return true;
+    }
 }

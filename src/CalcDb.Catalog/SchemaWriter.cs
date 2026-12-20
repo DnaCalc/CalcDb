@@ -1944,9 +1944,9 @@ public sealed partial class SchemaWriter
             Ordinal = table.Columns.Count,
             Name = f.Name,
             TypeCode = storageType,
-            PhysicalNumber = (ushort)table.Columns.Count,
+            PhysicalNumber = (ushort)table.MaxColumns,
             VariableIndex = (ushort)table.VariableColumns,
-            ColumnId = (ushort)table.Columns.Count,
+            ColumnId = NextUserColumnId(table),
             TypeInfo = 0u,
             Flags = VariableColumnFlags,
             ExtendedFlags = CalculatedColumnExtendedFlags,
@@ -7327,10 +7327,20 @@ public sealed partial class SchemaWriter
         ColumnDescriptor col = table.Columns[colIdx];
         if (col.TypeCode == NativeTypes.Complex)
         {
-            // evidence/r-cplx-rebuild/desc-rename-drop (3644cd1ae0.a1 calls 99, 111) and
+            // evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb (a2871bf4f5.a1 p0..p4-compact),
+            // evidence/r-cplx-rebuild/desc-rename-drop (3644cd1ae0.a1 calls 99, 111), and
             // evidence/r-fix-cat-txn/cx-drop-complex-column-refreshed (fbd01cceae.a1): check Complex (0x12) BEFORE
             // ColumnIsIndexed so its internal complex index never triggers a false ACE 3280 (BUG-CRB-061).
-            return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.DdlDropComplexColumn: ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' is not recorded (BUG-CRB-061)"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            return AlterDropComplexColumn(
+                workspace,
+                activeCatalog,
+                entry,
+                table,
+                colIdx,
+                request,
+                dateUpdateBits,
+                isJet4Mdb,
+                flushedPriorDeferred);
         }
         if (ColumnIsIndexed(table, col))
         {
@@ -10583,9 +10593,13 @@ public sealed partial class SchemaWriter
             {
                 return new SchemaOutcome(calcRefusal, default, _pageCount);
             }
-            if (table.RowCount != 0)
+            if ((table.RowCount != 0 || table.MaxColumns != table.Columns.Count) && workspace.IsExclusiveSession(_cache))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of calculated column '{f.Name}' on non-empty table '{entry.Name}' ({table.RowCount} rows) is not recorded"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.CalculatedAppendExclusive: attached DAO Fields.Append of calculated column '{f.Name}' on exclusive session table '{entry.Name}' (rows={table.RowCount}, MaxColumns={table.MaxColumns}/{table.Columns.Count}) is not recorded"), default, _pageCount);
+            }
+            if ((table.RowCount != 0 || table.MaxColumns != table.Columns.Count) && f.Type != NewFieldType.Long)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.CalculatedAppendBackfillType: attached DAO Fields.Append of calculated {f.Type} column '{f.Name}' on table '{entry.Name}' (rows={table.RowCount}, MaxColumns={table.MaxColumns}/{table.Columns.Count}) is not recorded (evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb records Long only)"), default, _pageCount);
             }
             if (f.Required || f.AllowZeroLength)
             {
@@ -10627,20 +10641,42 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef page {table.FirstPage} holds bytes its re-encoding does not reproduce: rewriting it would lose them (R-PRESERVE-1)"), default, _pageCount);
         }
-        if (table.MaxColumns != table.Columns.Count)
+        if (f.Expression is null)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' with MaxColumns ({table.MaxColumns}) != Columns.Count ({table.Columns.Count}) (e.g. after DROP COLUMN) is not recorded"), default, _pageCount);
-        }
-        for (int i = 0; i < table.Columns.Count; i++)
-        {
-            ColumnDescriptor existing = table.Columns[i];
-            if (existing.TypeCode == NativeTypes.Complex && (existing.ExtendedFlags & 0x20) != 0)
+            if (table.MaxColumns != table.Columns.Count)
             {
-                continue;
+                return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' with MaxColumns ({table.MaxColumns}) != Columns.Count ({table.Columns.Count}) (e.g. after DROP COLUMN) is not recorded"), default, _pageCount);
             }
-            if (existing.PhysicalNumber >= table.Columns.Count)
+            for (int i = 0; i < table.Columns.Count; i++)
             {
-                return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' with non-contiguous column numbering (column {i}: col={existing.ColumnId}, phys={existing.PhysicalNumber}) is not recorded"), default, _pageCount);
+                ColumnDescriptor existing = table.Columns[i];
+                if (existing.TypeCode == NativeTypes.Complex && (existing.ExtendedFlags & 0x20) != 0)
+                {
+                    continue;
+                }
+                if (existing.PhysicalNumber >= table.Columns.Count)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append on '{entry.Name}' with non-contiguous column numbering (column {i}: col={existing.ColumnId}, phys={existing.PhysicalNumber}) is not recorded"), default, _pageCount);
+                }
+            }
+        }
+        else
+        {
+            if (table.MaxColumns < table.Columns.Count || table.MaxColumns >= 255)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of calculated column '{f.Name}' on '{entry.Name}' with MaxColumns={table.MaxColumns}, Columns.Count={table.Columns.Count} is not recorded"), default, _pageCount);
+            }
+            for (int i = 0; i < table.Columns.Count; i++)
+            {
+                ColumnDescriptor existing = table.Columns[i];
+                if (existing.TypeCode == NativeTypes.Complex && (existing.ExtendedFlags & 0x20) != 0)
+                {
+                    continue;
+                }
+                if (existing.PhysicalNumber >= table.MaxColumns)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, $"attached DAO Fields.Append of calculated column '{f.Name}' on '{entry.Name}' with out-of-range physical numbering (column {i}: col={existing.ColumnId}, phys={existing.PhysicalNumber}, max={table.MaxColumns}) is not recorded"), default, _pageCount);
+                }
             }
         }
 
@@ -10657,7 +10693,7 @@ public sealed partial class SchemaWriter
                 fixedEnd = Math.Max(fixedEnd, existingCol.FixedOffset + existingCol.Length);
             }
         }
-        ushort nextColNum = (ushort)table.Columns.Count;
+        ushort nextColNum = f.Expression is not null ? (ushort)table.MaxColumns : (ushort)table.Columns.Count;
         ushort nextColId = (ushort)(maxUserColId + 1);
         ushort variables = spec.VariableColumns;
         uint sortInfo = (uint)_sortOrder.Identifier | ((uint)_sortOrder.Reserved << 16) | ((uint)(byte)_sortOrder.Version << 24);
@@ -10783,22 +10819,9 @@ public sealed partial class SchemaWriter
             newLvalMaps.Add(new LvalColumnMapSpec(nextColNum, new RowLocator(table.OwnedMap.Page, lvalOwnedSlot), new RowLocator(table.OwnedMap.Page, lvalFreeSlot)));
         }
 
-        TableDefSpec newSpec = spec with
-        {
-            MaxColumns = (ushort)(spec.Columns.Count + 1),
-            VariableColumns = variables,
-            Columns = [.. spec.Columns, newCol],
-            LvalColumnMaps = newLvalMaps,
-        };
-        int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
-        int encodedLen = EncodedTableDefLength(newSpec);
-        if (encodedLen > maxSinglePage)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef with field '{f.Name}' needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes; multi-page TableDef is not recorded)"), default, _pageCount);
-        }
-        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
-
-        // Read and decode existing MSysObjects.LvProp so we append this field's ColumnValues map preserving existing Names & Maps.
+        // Read and decode existing MSysObjects.LvProp before building TableDefSpec so calculated-column appends can
+        // revalidate existing calculated columns (clearing bit 0x80 on broken expressions: 0xC0 -> 0x40) and backfill
+        // populated data pages (evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb 862886c39b.a1).
         if (!TryReadTableLvProp(entry, out _, out List<string> baseNames, out List<PropertyMap> baseMaps, out SchemaRefusal? lvRefusal, EffectiveOverlay(workspace)))
         {
             return new SchemaOutcome(lvRefusal, default, _pageCount);
@@ -10810,6 +10833,100 @@ public sealed partial class SchemaWriter
                 return new SchemaOutcome(new SchemaRefusal(null, $"table '{entry.Name}' MSysObjects.LvProp already holds a ColumnValues section for '{m.MapName}'"), default, _pageCount);
             }
         }
+
+        List<ColumnSpec> updatedExistingCols = [.. spec.Columns];
+        List<PageEdit>? calcBackfillEdits = null;
+        if (f.Expression is { } addedCalcExpr)
+        {
+            TableDefinition boundTable = table;
+            if (baseMaps.Count > 0)
+            {
+                byte[] existingPropBytes = PropertyBlob.Encode(baseNames, baseMaps);
+                if (PropertyBlob.Read(existingPropBytes, out _) is { } existingPropBlob)
+                {
+                    boundTable = ScalarCodecs.BindCalculatedResults(table, existingPropBlob, _d.Payload);
+                }
+            }
+            var newColDesc = new ColumnDescriptor
+            {
+                Ordinal = boundTable.Columns.Count,
+                Name = f.Name,
+                TypeCode = newCol.TypeCode,
+                PhysicalNumber = newCol.PhysicalNumber,
+                VariableIndex = newCol.VariableIndex,
+                ColumnId = newCol.ColumnId,
+                TypeInfo = 0u,
+                Flags = newCol.Flags,
+                ExtendedFlags = newCol.ExtendedFlags,
+                FixedOffset = 0,
+                Length = newCol.Length,
+                IsFixed = false,
+                CalculatedResultType = NativeTypeOf(f.Type),
+            };
+            var probeTable = new TableDefinition
+            {
+                FirstPage = boundTable.FirstPage,
+                Segments = boundTable.Segments,
+                RowCount = boundTable.RowCount,
+                TableType = boundTable.TableType,
+                MaxColumns = boundTable.MaxColumns + 1,
+                VariableColumns = boundTable.VariableColumns + 1,
+                ColumnCount = boundTable.ColumnCount + 1,
+                LogicalIndexCount = boundTable.LogicalIndexCount,
+                RealIndexCount = boundTable.RealIndexCount,
+                OwnedMap = boundTable.OwnedMap,
+                FreeMap = boundTable.FreeMap,
+                Columns = [.. boundTable.Columns, newColDesc],
+            };
+            HashSet<int> brokenExistingOrdinals = [];
+            if (!TryRevalidateExistingCalculatedColumnsForAppend(boundTable, probeTable, baseMaps, request.RuleBinder!, updatedExistingCols, brokenExistingOrdinals, out string? revalFail))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, revalFail), default, _pageCount);
+            }
+            if (brokenExistingOrdinals.Count > 0)
+            {
+                using ICalculatedExpression? addedBound = request.RuleBinder!.BindCalculated(
+                    probeTable,
+                    newColDesc,
+                    addedCalcExpr,
+                    admissionOnly: false,
+                    out CalculatedBindStatus addedStatus,
+                    out string? addedDetail);
+                if (addedStatus != CalculatedBindStatus.Admitted || addedBound is null)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, addedDetail ?? $"NotModelled.CalculatedAppendBind: calculated column '{newColDesc.Name}' could not be bound ({addedStatus})"), default, _pageCount);
+                }
+                foreach (int depOrd in addedBound.ReferencedColumnOrdinals)
+                {
+                    if (brokenExistingOrdinals.Contains(depOrd))
+                    {
+                        return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.CalculatedAppendBrokenDependency: calculated column '{newColDesc.Name}' references broken calculated column '{boundTable.Columns[depOrd].Name}'"), default, _pageCount);
+                    }
+                }
+            }
+            if (boundTable.RowCount > 0)
+            {
+                if (!TryBuildCalculatedBackfillPageEdits(boundTable, probeTable, newColDesc, addedCalcExpr, request.RuleBinder!, brokenExistingOrdinals, out calcBackfillEdits, out string? backfillFail))
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, backfillFail), default, _pageCount);
+                }
+            }
+        }
+
+        TableDefSpec newSpec = spec with
+        {
+            MaxColumns = (ushort)(spec.MaxColumns + 1),
+            VariableColumns = variables,
+            Columns = [.. updatedExistingCols, newCol],
+            LvalColumnMaps = newLvalMaps,
+        };
+        int maxSinglePage = _d.PageSize - _d.TableDef.ContinuationDataOffset;
+        int encodedLen = EncodedTableDefLength(newSpec);
+        if (encodedLen > maxSinglePage)
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, $"{entry.Name}'s TableDef with field '{f.Name}' needs {encodedLen} bytes, exceeding one single-page TableDef ({maxSinglePage} bytes; multi-page TableDef is not recorded)"), default, _pageCount);
+        }
+        byte[] newTdefBytes = EncodeTableDefPreservingTail(newSpec, storedTdef);
 
         List<DaoPropertyStep> steps = BuildDaoPropertySteps([f], baseNames, baseMaps);
         foreach (DaoPropertyStep step in steps)
@@ -10901,7 +11018,8 @@ public sealed partial class SchemaWriter
                 dateUpdateBits,
                 sessionReserved1,
                 useExtent1,
-                out extent),
+                out extent,
+                calcBackfillEdits),
             allowPendingDeferredKind: allowedPendingKind,
             baseExtentPages: _pageCount);
         bool commit1Ok = workspace.Depth > 0 ? commit1.Accepted : Published(commit1);
@@ -10970,7 +11088,8 @@ public sealed partial class SchemaWriter
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
-        out ulong extent)
+        out ulong extent,
+        IReadOnlyList<PageEdit>? backfillEdits = null)
     {
         extent = _pageCount;
         var work = new Work(p);
@@ -10989,6 +11108,16 @@ public sealed partial class SchemaWriter
         if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
         {
             return work.NotWritten();
+        }
+        if (backfillEdits is { Count: > 0 })
+        {
+            foreach (PageEdit backfillEdit in backfillEdits)
+            {
+                if (!work.Apply(backfillEdit))
+                {
+                    return work.NotWritten();
+                }
+            }
         }
         if (!ApplyObjectProperties(
             work,
