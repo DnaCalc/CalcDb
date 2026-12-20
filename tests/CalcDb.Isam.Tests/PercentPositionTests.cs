@@ -290,6 +290,183 @@ public sealed class PercentPositionTests
         Assert.Null(freshBofFail);
     }
 
+    [Fact]
+    public void Multipage_storage_order_assign_matches_r_cursor_1_pct_records_exact()
+    {
+        // R-CURSOR-1 CUR-POP (x6bq Open 1): replay r-cursor-1-pct/assign-fresh-u (N=29, R=256),
+        // assign-fresh-h (N=29, R=128, half-live 4/5 rows per page), and assign-fresh-g (N=21, R=175, empty page 11)
+        // directly from sealed records: every interior assignment matches ACE 16's exact ID and PercentPosition.
+        string repoRoot = FindRepoRoot();
+        foreach ((string tableName, string folder) in new[]
+        {
+            ("U", "assign-fresh-u"),
+            ("H", "assign-fresh-h"),
+            ("G", "assign-fresh-g"),
+        })
+        {
+            string recordPath = Directory.GetFiles(Path.Combine(repoRoot, "evidence", "r-cursor-1-pct", folder), "*.a1.json").Single();
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(recordPath));
+            using TableCursor rs = Table(Pct, tableName);
+
+            double? pendingAssign = null;
+            float? expectedPct = null;
+            int checkedCount = 0;
+            foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            {
+                if (!ev.TryGetProperty("member", out System.Text.Json.JsonElement mProp) || mProp.ValueKind != System.Text.Json.JsonValueKind.String)
+                {
+                    continue;
+                }
+                string member = mProp.GetString()!;
+                if (member == "PercentPosition" && ev.TryGetProperty("args", out System.Text.Json.JsonElement args) && args.GetArrayLength() == 1)
+                {
+                    System.Text.Json.JsonElement a0 = args[0];
+                    pendingAssign = a0.TryGetProperty("value", out System.Text.Json.JsonElement vp) ? vp.GetDouble() : null;
+                    expectedPct = null;
+                }
+                else if (member == "PercentPosition" && pendingAssign is not null && ev.TryGetProperty("result", out System.Text.Json.JsonElement res) && res.TryGetProperty("value", out System.Text.Json.JsonElement rvp))
+                {
+                    expectedPct = (float)rvp.GetDouble();
+                }
+                else if (member == "Value" && pendingAssign is double assigned && ev.TryGetProperty("result", out System.Text.Json.JsonElement vres) && vres.TryGetProperty("value", out System.Text.Json.JsonElement idEl))
+                {
+                    long expectedId = idEl.GetInt64();
+                    Assert.Null(rs.SetPercentPosition((float)assigned));
+                    Assert.Equal(expectedId, Id(rs));
+                    if (expectedPct is float ep)
+                    {
+                        Assert.Equal(ep, Percent(rs), precision: 4);
+                    }
+                    checkedCount++;
+                    pendingAssign = null;
+                    expectedPct = null;
+                }
+            }
+            Assert.True(checkedCount >= 200, $"{folder}: expected >= 200 checked assignments, got {checkedCount}");
+        }
+    }
+
+    [Fact]
+    public void Indexed_single_leaf_getter_matches_r_cursor_1_pct_index_g_and_r_q89_t20_exact()
+    {
+        // R-CURSOR-1 CUR-POP (x6bq Open 3): SingleLeafPercentPosition 24-bit 0xFFFFFF quantization matches
+        // all 175 rows of r-cursor-1-pct/index-g (gcd(175, 0xFFFFFF)=35 -> period-5 exact-ordinal jumps)
+        // and all 20 rows of evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb (06a1fb34c1.a1 T20,
+        // gcd(20, 0xFFFFFF)=5 -> period-4 exact-ordinal jumps: 0,0,5,10,20,20,25,30,...).
+        string repoRoot = FindRepoRoot();
+        string indexGRecord = Directory.GetFiles(Path.Combine(repoRoot, "evidence", "r-cursor-1-pct", "index-g"), "*.a1.json").Single();
+        using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(indexGRecord)))
+        using (TableCursor g = Table(Pct, "G"))
+        {
+            Assert.Equal(IndexRefusal.None, g.SetIndex("PK_G"));
+            int checkedRows = 0;
+            foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            {
+                if (!ev.TryGetProperty("member", out System.Text.Json.JsonElement mProp) || mProp.ValueKind != System.Text.Json.JsonValueKind.String)
+                {
+                    continue;
+                }
+                if (mProp.GetString() == "PercentPosition"
+                    && (!ev.TryGetProperty("args", out System.Text.Json.JsonElement a) || a.GetArrayLength() == 0)
+                    && ev.TryGetProperty("result", out System.Text.Json.JsonElement res)
+                    && res.TryGetProperty("value", out System.Text.Json.JsonElement val)
+                    && checkedRows < 175)
+                {
+                    Assert.Equal((float)val.GetDouble(), Percent(g), precision: 5);
+                    checkedRows++;
+                    g.MoveNext();
+                }
+            }
+            Assert.Equal(175, checkedRows);
+        }
+
+        // Replay T20 (indexed PK, 20 rows) and T (N=8, 72 rows) from evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb (06a1fb34c1.a1 p1).
+        string q89Path = Path.Combine(
+            repoRoot,
+            "evidence",
+            "r-q89-ready-gate",
+            "percent-position-multipage-ladder-accdb",
+            "r-q89-ready-gate.percent-position-multipage-ladder-accdb.06a1fb34c1.a1.json");
+        byte[] p1Bytes = ReadRecordSnapshotBytes(q89Path);
+        using var file = new MemoryDatabaseFile(p1Bytes, D.PageSize);
+        var cache = new PageCache(file, file.Incarnation, D.PageSize, 128);
+        CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, file.PageCount, out _)!;
+
+        // T20 indexed getter (calls 340[0..19]):
+        CatalogEntry t20Entry = cat.LocalTables(D).Single(e => e.Name == "T20");
+        TableDefinition t20Def = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)t20Entry.Id, p => cache.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 8, out _)!,
+            (uint)t20Entry.Id,
+            D,
+            out _)!;
+        using (TableCursor t20 = TableCursor.Open(cache, D, t20Def, file.PageCount, file.Incarnation, out _)!)
+        {
+            Assert.Equal(IndexRefusal.None, t20.SetIndex("PK"));
+            float[] expectedT20 = [0, 0, 5, 10, 20, 20, 25, 30, 40, 40, 45, 50, 60, 60, 65, 70, 80, 80, 85, 90];
+            for (int i = 0; i < expectedT20.Length; i++)
+            {
+                Assert.Equal(i + 1, Id(t20));
+                Assert.Equal(expectedT20[i], Percent(t20));
+                t20.MoveNext();
+            }
+            Assert.True(t20.Eof);
+        }
+
+        // T (N=8 pages of L=9 rows, 72 rows total; calls 291..326):
+        CatalogEntry tEntry = cat.LocalTables(D).Single(e => e.Name == "T");
+        TableDefinition tDef = TableDefDecoder.Decode(
+            TableDefSegmentView.Open((uint)tEntry.Id, p => cache.Pin(p).Pin is { } pin ? Copy(pin) : null, D, 8, out _)!,
+            (uint)tEntry.Id,
+            D,
+            out _)!;
+        using (TableCursor t8 = TableCursor.Open(cache, D, tDef, file.PageCount, file.Incarnation, out _)!)
+        {
+            foreach ((float assign, long expectedId, float expectedPct) in new (float, long, float)[]
+            {
+                (0f, 1, 0f),
+                (10f, 1, 0f),
+                (25f, 17, 22.222221f),
+                (33.33f, 18, 23.61111f),
+                (50f, 32, 43.055557f),
+                (66.67f, 45, 61.11111f),
+                (75f, 48, 65.27778f),
+                (90f, 56, 76.388885f),
+                (99.9f, 63, 86.111115f),
+            })
+            {
+                Assert.Null(t8.SetPercentPosition(assign));
+                Assert.Equal(expectedId, Id(t8));
+                Assert.Equal(expectedPct, Percent(t8), precision: 4);
+            }
+        }
+    }
+
+    private static string FindRepoRoot()
+    {
+        string root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "CalcDb.slnx")))
+        {
+            root = Path.GetDirectoryName(root)!;
+        }
+        return root;
+    }
+
+    private static byte[] ReadRecordSnapshotBytes(string recordPath)
+    {
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(recordPath));
+        foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+        {
+            if (ev.TryGetProperty("op", out System.Text.Json.JsonElement op)
+                && op.ValueKind == System.Text.Json.JsonValueKind.String
+                && op.GetString() == "read"
+                && ev.TryGetProperty("bytes", out System.Text.Json.JsonElement bytes))
+            {
+                return Convert.FromHexString(bytes.GetString()!);
+            }
+        }
+        throw new InvalidOperationException($"No native read snapshot bytes found in {recordPath}");
+    }
+
     private static ReadOnlyMemory<byte> Copy(PagePin pin)
     {
         using (pin)

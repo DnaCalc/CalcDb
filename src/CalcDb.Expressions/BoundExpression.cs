@@ -3031,12 +3031,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 if (node.Operation == ScalarOperation.Equal
                     && node.Left is { Kind: SyntaxKind.Name } eqField
-                    && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, DoubledDelimiter: true }
+                    && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } eqLit
                     && Indexed(eqField) is { } eqCol
-                    && IsIndexedText(eqCol))
+                    && IsIndexedText(eqCol)
+                    && (eqLit.DoubledDelimiter || (eqLit.Text is "" && eqCol.Column.TypeCode == NativeTypes.Text)))
                 {
                     // r-cursor-1b/find-text-quotes calls 60/69 (`S = 'O''Brien'`), 132/141 (`S = "a""b"`):
                     // indexed-Text Find equality against a literal whose spelling doubles its delimiter returns NoMatch (-1).
+                    // evidence/r-q89-ready-gate/timer-and-find-indexed-text-accdb (baa537adde.a1 calls 127..130):
+                    // indexed-Text Find equality against an empty string literal (`S = ''`) returns NoMatch (-1) even when
+                    // a row stores S = '' (CUR-FIND miss positioning then resets FindFirst to row 1).
                     return FalseBooleanLiteral();
                 }
                 CheckIndexedText(node.Left!, node.Right!, like: false);

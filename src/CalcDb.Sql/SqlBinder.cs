@@ -1114,6 +1114,46 @@ public sealed class BoundSelect : IDisposable
 
     public TopClause? Top => _syntax.Top;
 
+    /// <summary>Whether the SELECT includes a <c>FROM</c> clause (single-source metadata for ADO shape classification, hq95).</summary>
+    public bool HasFrom => _syntax.From.Count > 0;
+
+    /// <summary>Whether any <c>FROM</c> source in the parsed AST is a derived-table subquery (hq95).</summary>
+    public bool HasSubqueryFromSource => HasSubquerySource(_syntax.From);
+
+    /// <summary>Whether the <c>FROM</c> clause has multiple comma sources or a <c>JOIN</c> tree (hq95).</summary>
+    public bool HasMultiOrJoinFromSource => _syntax.From.Count > 1 || (_syntax.From.Count == 1 && _syntax.From[0] is JoinSource);
+
+    /// <summary>Whether the SELECT includes a <c>GROUP BY</c> clause (hq95).</summary>
+    public bool HasGroupBy => _syntax.GroupBy.Count > 0;
+
+    /// <summary>Whether the SELECT includes a <c>HAVING</c> clause (hq95).</summary>
+    public bool HasHaving => _syntax.Having is not null;
+
+    /// <summary>Whether the SELECT includes an <c>ORDER BY</c> clause (hq95).</summary>
+    public bool HasOrderBy => _syntax.OrderBy.Count > 0;
+
+    /// <summary>Whether the SELECT groups (explicit <c>GROUP BY</c> or any aggregate function in SELECT/HAVING/ORDER BY; hq95).</summary>
+    public bool IsGrouped => Grouped;
+
+    private static bool HasSubquerySource(IReadOnlyList<SourceSyntax> sources)
+    {
+        for (int i = 0; i < sources.Count; i++)
+        {
+            if (IsOrContainsSubquery(sources[i]))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsOrContainsSubquery(SourceSyntax source) => source switch
+    {
+        SubquerySource => true,
+        JoinSource join => IsOrContainsSubquery(join.Left) || IsOrContainsSubquery(join.Right),
+        _ => false,
+    };
+
     /// <summary>
     /// Child <see cref="BoundSelect"/> plans owned by this statement (UNION arms, FROM derived tables, and embedded
     /// subqueries), used when checking table-level rules across nested query scopes.

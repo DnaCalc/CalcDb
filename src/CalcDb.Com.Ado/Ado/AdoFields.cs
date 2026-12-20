@@ -229,7 +229,6 @@ internal sealed record AdoFieldDescriptor(
         ResultColumn col,
         int? daoType,
         string? typeOpen,
-        SyntaxNode? expressionRoot = null,
         IReadOnlyList<SourceSlot>? sources = null,
         Func<string, string, ComplexColumnInfo?>? resolveComplexColumn = null,
         Func<string, TableDefinition?>? resolveTable = null,
@@ -273,17 +272,6 @@ internal sealed record AdoFieldDescriptor(
 
         if (daoType is null)
         {
-            if (expressionRoot is not null && sources is not null
-                && TryResolveDecimalExpression(col.Name, expressionRoot, sources) is { } decimalDesc)
-            {
-                return WithExpressionBaseOrigin(decimalDesc, col, resolveTable, format);
-            }
-            if (expressionRoot is { Kind: SyntaxKind.Call, Items.Count: 0 }
-                && string.Equals(expressionRoot.Text, "Now", StringComparison.OrdinalIgnoreCase))
-            {
-                // r-ado-1b/fields-meta-expressions #19[17], #36[17]: Now() reports adDate (7), DefinedSize=8, Prec=255, Scale=255, Attr=114.
-                return new(col.Name, 7, 8, 255, 255, AttrExprFixed, false, null, -1);
-            }
             return Refused(
                 col.Name,
                 typeOpen ?? "NotModelled.ExpressionFieldType",
@@ -447,68 +435,6 @@ internal sealed record AdoFieldDescriptor(
                 "NotModelled.AdoAggregateFieldMetadata",
                 $"ADO Field metadata for aggregate {col.Aggregate} of DAO type {daoType} ('{col.Name}') is not recorded"),
         };
-    }
-
-    /// <summary>
-    /// Resolve recorded ADO metadata for unary negation of a stored Decimal column (<c>-N</c>, which CalcDb.Sql
-    /// evaluates end-to-end; evidence/r-fix-wire-ado/fields-meta-decimal-expressions #151-168):
-    /// <c>adNumeric(131)</c> (DefinedSize=19, Precision=col.Precision, NumericScale=col.Scale, Attr=114, server ActualSize=16).
-    /// Binary Decimal arithmetic expressions remain refused by CalcDb.Sql and are not resolved here.
-    /// </summary>
-    private static AdoFieldDescriptor? TryResolveDecimalExpression(
-        string name,
-        SyntaxNode root,
-        IReadOnlyList<SourceSlot> sources)
-    {
-        if (root.Kind == SyntaxKind.Unary && root.Operation == ScalarOperation.Negate && root.Left is not null
-            && TryResolveStoredDecimalColumn(root.Left, sources) is { } negCol)
-        {
-            return new(name, 131, 19, negCol.NumericPrecision, negCol.NumericScale, AttrExprFixed, false, null, -1, DecimalActualSize19OnServer: false);
-        }
-        return null;
-    }
-
-    private static ColumnDescriptor? TryResolveStoredDecimalColumn(SyntaxNode node, IReadOnlyList<SourceSlot> sources)
-    {
-        if (node.Kind != SyntaxKind.Name || string.IsNullOrEmpty(node.Text))
-        {
-            return null;
-        }
-        string raw = node.Text;
-        int dot = raw.IndexOf('.');
-        ColumnDescriptor? found = null;
-        if (dot >= 0)
-        {
-            string qualifier = raw[..dot];
-            string colName = raw[(dot + 1)..];
-            foreach (SourceSlot slot in sources)
-            {
-                if (string.Equals(slot.ScopeName, qualifier, StringComparison.OrdinalIgnoreCase)
-                    && slot.Column(colName) is { } col)
-                {
-                    if (found is not null)
-                    {
-                        return null;
-                    }
-                    found = col;
-                }
-            }
-        }
-        else
-        {
-            foreach (SourceSlot slot in sources)
-            {
-                if (slot.Column(raw) is { } col)
-                {
-                    if (found is not null)
-                    {
-                        return null;
-                    }
-                    found = col;
-                }
-            }
-        }
-        return found is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null } ? found : null;
     }
 
     private static AdoFieldDescriptor FromComplexChildColumn(

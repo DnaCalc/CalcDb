@@ -282,7 +282,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             {
                 // r-q53-conv-abspos-subq-loc/subq-grp-decagg-ado-* (3354, Overflow 6), r-q52-ddl-make-domain/domain-ado-* (3078, 3061, 3075):
                 // ACE retains the prepared column schema on Recordset.Fields when execution fails after prepare.
-                failedOpenColumns = BuildSelectColumns(session, effectiveSql, plan, cursor: null, out _);
+                failedOpenColumns = BuildSelectColumns(session, plan, cursor: null, out _);
             }
             plan.Dispose();
             providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true);
@@ -294,7 +294,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             && context.CursorLocation == 3
             && context.CursorType == 3
             && context.LockType == 1;
-        AdoFieldDescriptor[] columns = BuildSelectColumns(session, effectiveSql, plan, cursor, out AdoSelectShape shape, allowFixedChar);
+        AdoFieldDescriptor[] columns = BuildSelectColumns(session, plan, cursor, out AdoSelectShape shape, allowFixedChar);
 
         string[] heldTables = [.. plan.Sources.Where(s => s.TableName.Length > 0).Select(s => s.TableName).Distinct(StringComparer.OrdinalIgnoreCase)];
         int knownCount = cursor.Eof ? 0 : -1;
@@ -309,16 +309,15 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         {
             return false;
         }
-        columns = BuildSelectColumns(session, sql, plan, cursor: null, out _);
+        columns = BuildSelectColumns(session, plan, cursor: null, out _);
         return true;
     }
 
-    private static AdoFieldDescriptor[] BuildSelectColumns(AdoOpenSession session, string sql, BoundSelect plan, SelectCursor? cursor, out AdoSelectShape shape, bool allowFixedChar = false)
+    private static AdoFieldDescriptor[] BuildSelectColumns(AdoOpenSession session, BoundSelect plan, SelectCursor? cursor, out AdoSelectShape shape, bool allowFixedChar = false)
     {
         IReadOnlyList<ResultColumn> resultCols = cursor is not null ? cursor.Columns : plan.Columns;
         int colCount = resultCols.Count;
         var columns = new AdoFieldDescriptor[colCount];
-        SelectSyntax? parsedSelect = SqlParser.Parse(sql, out _);
         Dictionary<string, TableDefinition?>? tableCache = null;
         TableDefinition? ResolveTable(string tableName)
         {
@@ -342,64 +341,44 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             }
             return infos?.FirstOrDefault(i => string.Equals(i.ColumnName, columnName, StringComparison.OrdinalIgnoreCase));
         }
-        try
+        shape = ClassifySelectShape(plan);
+        for (int i = 0; i < colCount; i++)
         {
-            shape = ClassifySelectShape(plan, parsedSelect);
-            bool canIndexItems = parsedSelect is not null
-                && !parsedSelect.IsUnion
-                && parsedSelect.Items.Count == colCount
-                && parsedSelect.Items.All(static it => !it.Star);
-            for (int i = 0; i < colCount; i++)
+            int? daoType;
+            string? typeOpen;
+            if (cursor is not null)
             {
-                int? daoType;
-                string? typeOpen;
-                if (cursor is not null)
-                {
-                    daoType = cursor.FieldType(i, out typeOpen);
-                }
-                else
-                {
-                    daoType = resultCols[i].FieldType;
-                    typeOpen = resultCols[i].TypeOpen;
-                }
-                SyntaxNode? exprRoot = daoType is null
-                    && resultCols[i].Origin == ColumnOrigin.Expression
-                    && canIndexItems
-                    ? parsedSelect!.Items[i].Expression?.Syntax.Root
-                    : null;
-                columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, exprRoot, plan.Sources, ResolveComplexColumn, ResolveTable, session.Format, allowFixedChar);
+                daoType = cursor.FieldType(i, out typeOpen);
             }
-            return columns;
+            else
+            {
+                daoType = resultCols[i].FieldType;
+                typeOpen = resultCols[i].TypeOpen;
+            }
+            columns[i] = AdoFieldDescriptor.FromSelectColumn(resultCols[i], daoType, typeOpen, plan.Sources, ResolveComplexColumn, ResolveTable, session.Format, allowFixedChar);
         }
-        finally
-        {
-            parsedSelect?.Dispose();
-        }
+        return columns;
     }
 
-    internal static AdoSelectShape ClassifySelectShape(BoundSelect plan, SelectSyntax? syntax)
+    internal static AdoSelectShape ClassifySelectShape(BoundSelect plan)
     {
-        if (plan.IsUnion || syntax is { IsUnion: true })
+        if (plan.IsUnion)
         {
             return AdoSelectShape.Union;
         }
-        if (plan.IsCrosstab || syntax is { IsCrosstab: true })
+        if (plan.IsCrosstab)
         {
             return AdoSelectShape.Crosstab;
         }
-        if (syntax is null)
-        {
-            return AdoSelectShape.Other;
-        }
-        if (syntax.From.Count == 0)
+        if (!plan.HasFrom)
         {
             return AdoSelectShape.NoFrom;
         }
-        if (HasSubquerySource(syntax.From))
+        if (plan.HasSubqueryFromSource)
         {
             return AdoSelectShape.Subquery;
         }
-        if (syntax.From.Count > 1 || syntax.From[0] is JoinSource)
+        if (plan.HasMultiOrJoinFromSource)
         {
             return AdoSelectShape.Join;
         }
@@ -411,23 +390,23 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         {
             return AdoSelectShape.DistinctRow;
         }
-        if (syntax.GroupBy.Count > 0)
+        if (plan.HasGroupBy)
         {
             if (plan.Predicate != SelectPredicate.All || plan.Top is not null)
             {
                 return AdoSelectShape.GroupByCombined;
             }
-            if (syntax.Having is not null)
+            if (plan.HasHaving)
             {
                 return AdoSelectShape.GroupByHaving;
             }
-            if (syntax.OrderBy.Count > 0)
+            if (plan.HasOrderBy)
             {
                 return AdoSelectShape.GroupByOrderBy;
             }
             return AdoSelectShape.GroupByUnordered;
         }
-        if (HasUngroupedAggregate(plan, syntax))
+        if (plan.HasHaving || plan.IsGrouped)
         {
             return AdoSelectShape.UngroupedAggregate;
         }
@@ -437,7 +416,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             {
                 return AdoSelectShape.DistinctCombined;
             }
-            if (syntax.OrderBy.Count > 0)
+            if (plan.HasOrderBy)
             {
                 return AdoSelectShape.DistinctOrderBy;
             }
@@ -449,7 +428,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             {
                 return AdoSelectShape.TopPercent;
             }
-            if (syntax.OrderBy.Count == 0)
+            if (!plan.HasOrderBy)
             {
                 return AdoSelectShape.TopWithoutOrderBy;
             }
@@ -457,92 +436,6 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
         }
         return AdoSelectShape.PlainSingleTable;
     }
-
-    private static bool HasSubquerySource(IReadOnlyList<SourceSyntax> sources)
-    {
-        foreach (SourceSyntax src in sources)
-        {
-            if (IsOrContainsSubquery(src))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool IsOrContainsSubquery(SourceSyntax source) => source switch
-    {
-        SubquerySource => true,
-        JoinSource join => IsOrContainsSubquery(join.Left) || IsOrContainsSubquery(join.Right),
-        _ => false,
-    };
-
-    private static bool HasUngroupedAggregate(BoundSelect plan, SelectSyntax syntax)
-    {
-        if (syntax.Having is not null)
-        {
-            return true;
-        }
-        foreach (ResultColumn col in plan.Columns)
-        {
-            if (col.Aggregate != ResultAggregateKind.None)
-            {
-                return true;
-            }
-        }
-        foreach (SelectItem item in syntax.Items)
-        {
-            if (ContainsAggregateCall(item.Expression?.Syntax.Root))
-            {
-                return true;
-            }
-        }
-        foreach (OrderItem order in syntax.OrderBy)
-        {
-            if (ContainsAggregateCall(order.Expression.Syntax.Root))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool ContainsAggregateCall(SyntaxNode? node)
-    {
-        if (node is null)
-        {
-            return false;
-        }
-        if (node.Kind == SyntaxKind.Call && node.Text is { } name && IsSqlAggregateName(name))
-        {
-            return true;
-        }
-        if (ContainsAggregateCall(node.Left) || ContainsAggregateCall(node.Right))
-        {
-            return true;
-        }
-        foreach (SyntaxNode child in node.Items)
-        {
-            if (ContainsAggregateCall(child))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool IsSqlAggregateName(string name) =>
-        name.Equals("COUNT", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("SUM", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("AVG", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("MIN", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("MAX", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("FIRST", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("LAST", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("STDEV", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("STDEVP", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("VAR", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("VARP", StringComparison.OrdinalIgnoreCase);
 
     public AdoFieldDescriptor[] Columns => _columns;
 
