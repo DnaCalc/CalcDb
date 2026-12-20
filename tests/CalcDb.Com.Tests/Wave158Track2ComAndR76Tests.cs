@@ -894,7 +894,8 @@ public sealed unsafe class Wave158Track2ComAndR76Tests : IDisposable
         Assert.Equal("XB", TextOf(Get(rf0, "ForeignName")));
         Ok(Method(a4, "Close"));
 
-        // Negative-boundary checks: unrecorded cross-file, exclusive, non-default workspace, and MDB neighbours stay 0
+        // Negative-boundary checks: unrecorded cross-file, exclusive reader/source, non-default workspace,
+        // concurrent handle, QueryDef.Execute cross-reopen, and MDB neighbours stay 0.
         string otherPath = Path.Combine(_dir, "q89-other.accdb");
         DatabaseObject otherDb = As<DatabaseObject>(Method(eng, "CreateDatabase", otherPath, DbLangGeneral, DbVersion120));
         Ok(Method(otherDb, "Execute", "CREATE TABLE O (ID LONG)", DbFailOnError));
@@ -904,7 +905,45 @@ public sealed unsafe class Wave158Track2ComAndR76Tests : IDisposable
         DatabaseObject exclDb = As<DatabaseObject>(Method(eng, "OpenDatabase", path, true, false));
         Ok(Method(exclDb, "Execute", "CREATE TABLE ExclT (ID LONG)", DbFailOnError));
         Assert.Equal(0, Int32Of(Get(exclDb, "RecordsAffected")));
+        // Exclusive OpenDatabase DML source must not inherit on a later shared reopen.
+        Ok(Method(exclDb, "Execute", "INSERT INTO ExclT VALUES (1)", DbFailOnError));
         Ok(Method(exclDb, "Close"));
+        DatabaseObject afterExclSource = As<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));
+        Ok(Method(afterExclSource, "Execute", "CREATE TABLE AfterExclT (ID LONG)", DbFailOnError));
+        Assert.Equal(0, Int32Of(Get(afterExclSource, "RecordsAffected")));
+        // Concurrent open handle on the same workspace must not inherit.
+        Ok(Method(afterExclSource, "Execute", "INSERT INTO AfterExclT VALUES (1)", DbFailOnError));
+        DatabaseObject concurrent = As<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));
+        Ok(Method(concurrent, "Execute", "CREATE TABLE ConcT (ID LONG)", DbFailOnError));
+        Assert.Equal(0, Int32Of(Get(concurrent, "RecordsAffected")));
+        Ok(Method(concurrent, "Close"));
+        Ok(Method(afterExclSource, "Close"));
+
+        // Non-default workspace close-then-reopen stays 0.
+        DispatchObject customWs = As<DispatchObject>(Method(eng, "CreateWorkspace", "w158_nb", "Admin", ""));
+        DatabaseObject wsDb0 = As<DatabaseObject>(Method(customWs, "OpenDatabase", path, false, false));
+        Ok(Method(wsDb0, "Execute", "INSERT INTO AfterExclT VALUES (2)", DbFailOnError));
+        Ok(Method(wsDb0, "Close"));
+        DatabaseObject wsDb1 = As<DatabaseObject>(Method(customWs, "OpenDatabase", path, false, false));
+        Ok(Method(wsDb1, "Execute", "CREATE TABLE WsT (ID LONG)", DbFailOnError));
+        Assert.Equal(0, Int32Of(Get(wsDb1, "RecordsAffected")));
+        Ok(Method(wsDb1, "Close"));
+        Ok(Method(customWs, "Close"));
+
+        // QueryDef.Execute DML -> close -> reopen -> preserving DDL stays 0 (cross-reopen QueryDef inheritance not recorded).
+        string qdPath = Path.Combine(_dir, "q89-qd-nb.accdb");
+        DatabaseObject qd0 = As<DatabaseObject>(Method(eng, "CreateDatabase", qdPath, DbLangGeneral, DbVersion120));
+        Ok(Method(qd0, "Execute", "CREATE TABLE QT (ID LONG)", DbFailOnError));
+        Ok(Method(qd0, "Execute", "INSERT INTO QT VALUES (1)", DbFailOnError));
+        Ok(Method(qd0, "Close"));
+        DatabaseObject qd1 = As<DatabaseObject>(Method(eng, "OpenDatabase", qdPath, false, false));
+        DispatchObject qIns = As<DispatchObject>(Method(qd1, "CreateQueryDef", "QInsNb", "INSERT INTO QT (ID) VALUES (2)"));
+        Ok(Method(qIns, "Execute", DbFailOnError));
+        Ok(Method(qd1, "Close"));
+        DatabaseObject qd2 = As<DatabaseObject>(Method(eng, "OpenDatabase", qdPath, false, false));
+        Ok(Method(qd2, "Execute", "CREATE TABLE QT2 (ID LONG)", DbFailOnError));
+        Assert.Equal(0, Int32Of(Get(qd2, "RecordsAffected")));
+        Ok(Method(qd2, "Close"));
 
         string mdbBoundary = Path.Combine(_dir, "q89-mdb.mdb");
         DatabaseObject m0 = As<DatabaseObject>(Method(eng, "CreateDatabase", mdbBoundary, DbLangGeneral, DbVersion40));

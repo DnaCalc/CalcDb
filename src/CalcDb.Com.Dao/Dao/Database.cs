@@ -188,7 +188,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     {
         _lastAnyDmlAffected = recordsAffected;
         _hasLocalDmlAffected = true;
-        _workspace.RecordDmlAffected(this, recordsAffected);
+        _workspace.ClearDmlAffected();
     }
 
     internal void OnDatabaseExecuteSucceeded(ActionOutcome outcome)
@@ -254,7 +254,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             ColumnDescriptor? live = def.Columns.FirstOrDefault(c => NamesEqual(c.Name, cached[i].Column.Name));
             if (live is not null)
             {
-                cached[i] = (live, blob, cached[i].CachedComplexDaoType);
+                cached[i] = (live, blob, live.TypeCode == NativeTypes.Complex ? cached[i].CachedComplexDaoType : null);
             }
         }
     }
@@ -425,11 +425,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     internal ulong OpenSequence { get; }
 
-    private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, ComDatabaseSession session, InProcessFileCoordinator? coordinator = null)
+    internal bool CreatedByCreateDatabase { get; }
+
+    private DatabaseObject(WorkspaceObject workspace, string name, bool readOnly, bool exclusive, ComDatabaseSession session, InProcessFileCoordinator? coordinator = null, bool createdByCreateDatabase = false)
         : base(Decl, Vtable, workspace.Engine, "DAO.Database", new ConnectionPointHub())
     {
         _workspace = workspace;
         OpenSequence = workspace.Engine.NextSequence();
+        CreatedByCreateDatabase = createdByCreateDatabase;
         Name = name;
         ReadOnly = readOnly;
         _session = session;
@@ -1169,7 +1172,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 (ctx, ent, tbl) => RegisterEditContextChanges(createEngine, full, cache, ctx, ent, tbl),
                 exclusive: true,
                 encryptedFile: encryptedFile);
-            database = new DatabaseObject(workspace, full, readOnly: false, exclusive: true, session, coordinator: null);
+            database = new DatabaseObject(workspace, full, readOnly: false, exclusive: true, session, coordinator: null, createdByCreateDatabase: true);
             created = false;
             return CallResult.Nothing;
         }

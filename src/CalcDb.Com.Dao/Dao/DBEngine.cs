@@ -1386,7 +1386,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private bool _hasRecordedDmlAffected;
     private DatabaseObject? _lastDmlDatabase;
     private bool _lastDmlDatabaseClosed;
-    private bool _lastDmlSourceIsAce;
+    private bool _lastDmlSourceAllowed;
     private ulong _lastDmlClosedSequence;
     private string? _lastDmlFilePath;
 
@@ -1401,9 +1401,25 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         _hasRecordedDmlAffected = true;
         _lastDmlDatabase = source;
         _lastDmlDatabaseClosed = false;
-        _lastDmlSourceIsAce = source.Profile.IsAce;
+        _lastDmlSourceAllowed = source.Profile.IsAce && (!source.Exclusive || source.CreatedByCreateDatabase);
         _lastDmlClosedSequence = 0;
         _lastDmlFilePath = NormalizeIdentityPath(source.Name);
+    }
+
+    /// <summary>
+    /// Clear workspace-level cross-reopen DML count when a <c>QueryDef.Execute</c> DML runs (same-handle DDL
+    /// inheritance stays on <see cref="DatabaseObject"/>; cross-reopen inheritance after <c>QueryDef.Execute</c> is
+    /// not recorded).
+    /// </summary>
+    internal void ClearDmlAffected()
+    {
+        _lastDmlAffected = 0;
+        _hasRecordedDmlAffected = false;
+        _lastDmlDatabase = null;
+        _lastDmlDatabaseClosed = false;
+        _lastDmlSourceAllowed = false;
+        _lastDmlClosedSequence = 0;
+        _lastDmlFilePath = null;
     }
 
     /// <summary>
@@ -1411,9 +1427,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     /// executed on <paramref name="reader"/> before <paramref name="reader"/> has run its own DML.
     /// <c>evidence/r-q89-ready-gate/ddl-alter-col-datetime-drop-constraint-and-fk-accdb</c> (<c>5fb76f825f.a1</c>
     /// calls 18, 42, 58, 60, 79, 81): on the default Workspace, a shared read/write close-then-reopen of the same ACCDB
-    /// file preserves the prior session's last DML (or row-rewriting <c>ALTER COLUMN</c>) affected count across subsequent
-    /// preserving DDL statements. Unrecorded cross-file, MDB, non-default Workspace, exclusive, or concurrent-handle
-    /// cases stay at 0.
+    /// file preserves the prior session's last <c>Database.Execute</c> DML (or row-rewriting <c>ALTER COLUMN</c>)
+    /// affected count (from <c>CreateDatabase</c> or shared read/write <c>OpenDatabase</c>) across subsequent preserving
+    /// DDL statements. Unrecorded cross-file, MDB, non-default Workspace, exclusive <c>OpenDatabase</c>,
+    /// <c>QueryDef.Execute</c>, or concurrent-handle cases stay at 0.
     /// </summary>
     internal int ResolveInheritedDdlRecordsAffected(DatabaseObject reader)
     {
@@ -1423,7 +1440,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         }
         bool soleOpenDatabase = _databases.All(d => ReferenceEquals(d, reader) || d.Closed);
         if (_isDefault
-            && _lastDmlSourceIsAce
+            && _lastDmlSourceAllowed
             && reader.Profile.IsAce
             && !reader.ReadOnly
             && !reader.Exclusive
