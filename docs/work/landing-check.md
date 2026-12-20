@@ -84,8 +84,11 @@ Every brief says "follow the standard brief of docs/work/landing-check.md" and a
   self-check, test your new code with targeted `dotnet test <project> --no-build --filter ...` until it passes: x8vx
   started six self-checks for compile errors in its own tests (2026-11-24). Prefer `-InPlace -Solution CalcDb.<Area>.slnf`
   (NativeAOT publish is opt-in via `-PublishNative`, so managed `CalcDb.Com.Tests` runs default to `Category!=NativeAot`
-  without the 30–60 s NativeAOT publish). Run long checks asynchronously as background shell commands
-  (`WaitMsBeforeAsync` / `NotificationTimeoutSeconds`); never sleep-poll them in a loop.
+  without the 30–60 s NativeAOT publish). When modifying `CalcDb.Catalog` (`SchemaWriter*`, `DatabaseCompactor`,
+  `NewDatabaseSynthesizer`) or `CalcDb.Format`, always run `dotnet test tests/CalcDb.Corpus.Tests/CalcDb.Corpus.Tests.csproj`
+  as part of your self-check too (it exercises `NativeImageComparison` across catalog/complex/deferred-commit interactions
+  that `Sql`/`Isam` suites alone may not cover; Review #18, Entry 107). Run long checks asynchronously as background shell
+  commands (`WaitMsBeforeAsync` / `NotificationTimeoutSeconds`); never sleep-poll them in a loop.
 - Every rule cites the record (folder/question, call, page and offset) that shows its very case. Never use `{a,b}`
   brace shorthands or `..` range shorthands in `evidence/<folder>/<question>` citations (the citation checker validates
   each literal path verbatim; Review #10, Entry 99), and never cite `.lab/` paths. A byte or a value no
