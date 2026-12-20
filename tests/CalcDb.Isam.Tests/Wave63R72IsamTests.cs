@@ -90,11 +90,9 @@ public sealed class Wave63R72IsamTests
             }
         }
 
-        // 2. r-q72-q3 M (r-cursor-1-pages.accdb, 28 owned pages, empty page 0):
-        //    Exact row & PercentPosition matches: 3.5/3.6 -> 3.5714285 (ID=101), 7.2 -> 4.017857 (ID=102);
-        //    Owned-page landing matches for 42.8 (owned page 10), 46.4 (owned page 11), 46.5 (owned page 12) while
-        //    unrecorded multi-page slot wrap offsets at M 7.0/7.1, 42.8, 46.4, 46.5 remain documented open approximations
-        //    on StoragePercentLanding.Approximate; bounds: -1 -> OutOfRange, 101 -> valid, 103.6 -> OutOfRange.
+        // 2. r-q72-q3 M (r-cursor-1-pages.accdb, 28 owned pages, empty page 0, 228 live rows):
+        //    Exact row & PercentPosition matches across all recorded values (3.5, 3.6, 7.0, 7.1, 7.2, 42.8, 46.4, 46.5);
+        //    bounds: -1 -> OutOfRange, 101 -> valid, 103.6 -> OutOfRange.
         byte[] p0b = ReadQ3Handle("p0b");
         using (var file = new MemoryDatabaseFile(p0b, D.PageSize))
         using (var ws = new TransactionCoordinator(new LockerId(2)))
@@ -111,7 +109,12 @@ public sealed class Wave63R72IsamTests
             {
                 (3.5f, 101, 3.5714285f),
                 (3.6f, 101, 3.5714285f),
+                (7.0f, 102, 4.017857f),
+                (7.1f, 102, 4.017857f),
                 (7.2f, 102, 4.017857f),
+                (42.8f, 181, 35.714287f),
+                (46.4f, 198, 42.460316f),
+                (46.5f, 199, 42.857143f),
             })
             {
                 Assert.Null(mCur.SetPercentPosition(assign));
@@ -123,22 +126,6 @@ public sealed class Wave63R72IsamTests
                 Assert.Null(rvFail);
                 Assert.True(rv.HasValue);
                 Assert.Equal(expectedId, FieldDecoder.Read(rv!.Value, mDef, idCol, src, D).Integer);
-            }
-
-            foreach ((float assign, int expectedOwnedPage) in new (float, int)[]
-            {
-                (7.0f, 1),
-                (7.1f, 1),
-                (42.8f, 10),
-                (46.4f, 11),
-                (46.5f, 12),
-            })
-            {
-                Assert.Null(mCur.SetPercentPosition(assign));
-                float? actualPct = mCur.PercentPosition(out CursorFailure? pctFail);
-                Assert.Null(pctFail);
-                Assert.NotNull(actualPct);
-                Assert.Equal(expectedOwnedPage, (int)Math.Floor(actualPct.Value * 28.0 / 100.0 + 1e-6));
             }
 
             Assert.Equal(CursorFailure.OutOfRange, mCur.SetPercentPosition(-1f));

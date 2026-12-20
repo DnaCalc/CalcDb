@@ -965,8 +965,9 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     /// PercentPosition (R-CURSOR-1 CUR-POP, qualified in qualified.md; T-ISAM-12): 0 at BOF; at EOF 100 in storage order,
     /// also on an empty table, and 0 under an index. In storage order the scale is the usage map's data pages, empty ones included: 100 * (page ordinal +
     /// rank among the page's live rows / its live rows) / pages (r-cursor-1-pct/getter-walk-u, -h, -g; percent-table-pages).
-    /// Under an index it is 100 * (ordinal - 1) / RecordCount, 0 on the first row (r-cursor-1-pct/index-u). ACE gives the
-    /// ordinal itself at some rows (every fifth of index-g's 175); that estimate is not identified, so those rows differ.
+    /// Under a single-leaf index it maps 0-based ordinal through 24-bit fixed point <c>((ord * 0xFFFFFF / N) * N / 0xFFFFFF)</c>
+    /// before dividing by RecordCount, matching <c>r-cursor-1-pct/index-u</c> (256), <c>index-g</c> (175, period-5),
+    /// <c>r-q65</c> (<c>S3..S10</c>), and <c>evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb</c> (<c>T20</c>, period-4).
     /// </summary>
     public float? PercentPosition(out CursorFailure? failure)
     {
@@ -1082,10 +1083,12 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
     /// PercentPosition assignment. Under an index (qualified: r-cursor-1-pct/index-u, index-g): the row at ordinal
     /// trunc(percent * RecordCount / 100), RecordCount itself giving the last row; outside that, 3001 as on a dynaset (the
     /// index bounds are not observed separately). An empty table refuses with 3001 (r-cursor-1b/position-assign-empty-single).
-    /// In storage order ACE's landing is a function of the value alone, not of the start (r-cursor-1-pct/assign-starts-u,
-    /// assign-sequential-u), but its shape is open (qualified.md): it is not monotone in the value. CalcDb takes the
-    /// getter's inverse instead, a named approximation (<see cref="StoragePercentLanding"/>), and the questions count the
-    /// difference.
+    /// In storage order (<see cref="StoragePercentLanding"/>), ACE quantizes through <c>m = trunc(percent * RecordCount / 100)</c>
+    /// and 24-bit fixed point <c>p24 = (m &lt;&lt; 24) / RecordCount</c>, landing on usage-map page <c>max(((p24 * N) &gt;&gt; 24) - 1, 0)</c>
+    /// (skipping empty pages forward) at live-row rank <c>min((((p24 * (k + 1)) &amp; 0xFFFFFF) * (2 * live + 1)) &gt;&gt; 25, live - 1)</c>
+    /// (r-cursor-1-pct/assign-fresh-u, assign-fresh-h, assign-fresh-g, r-cursor-1-pct2, r-cursor-1-pct3, r-cursor-1-pct4,
+    /// r-cursor-1b/percent-table-pages, r-q63-ready-gate/percent-position-table-and-index-accdb-mdb, r-q72-q3, and
+    /// evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb).
     /// </summary>
     public CursorFailure? SetPercentPosition(float percent)
     {
@@ -1150,7 +1153,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
         }
         else
         {
-            RowId? root = StoragePercentLanding.Approximate(_scan.Navigator, percent, out CursorFailure? refusal);
+            RowId? root = StoragePercentLanding.Approximate(_scan.Navigator, percent, out CursorFailure? refusal, recordCount);
             if (refusal is not null)
             {
                 return refusal;
@@ -1356,17 +1359,20 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
 }
 
 /// <summary>
-/// CalcDb's landing for a PercentPosition assigned to a table-type recordset in storage order, named as an approximation
-/// (R-CURSOR-1 CUR-POP, open in qualified.md): the getter's inverse. With t = percent * pages / 100 it takes the live row
-/// of rank floor((t - floor t) * live rows) on the page of ordinal floor t, or the first live row after that page; t
-/// below 0 gives the first row and t at or past the last page the last row. Outside one row of the end page beyond
-/// either end it refuses (3001). This is ACE's answer on a one-page table (r-cursor-1b/percent-assign,
-/// percent-assign-bounds) and not on larger ones, where ACE lands on rows its getter does not give back
-/// (r-cursor-1-pct/assign-fresh-*); a null result means the last row.
+/// Landing for a PercentPosition assigned to a table-type recordset in storage order (R-CURSOR-1 CUR-POP, x6bq Open 1).
+/// For in-range values (0 &lt;= t &lt; pages where t = percent * pages / 100), quantizes percent via
+/// m = trunc(percent * RecordCount / 100), p24 = (m &lt;&lt; 24) / RecordCount, k = (p24 * pages) &gt;&gt; 24,
+/// lands on usage-map page max(k - 1, 0) (skipping empty pages forward), and picks live-row rank
+/// min((((p24 * (k + 1)) &amp; 0xFFFFFF) * (2 * live + 1)) &gt;&gt; 25, live - 1). Matches ACE across single-page
+/// (r-cursor-1b/percent-assign, percent-assign-bounds) and multi-page tables (r-cursor-1-pct/assign-fresh-u,
+/// assign-fresh-h, assign-fresh-g, r-cursor-1-pct2, r-cursor-1-pct3, r-cursor-1-pct4, r-cursor-1b/percent-table-pages,
+/// r-q63, r-q72-q3, evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb 06a1fb34c1.a1);
+/// t below 0 within one row of the first non-empty page gives the first row, t at or past pages within one row of a
+/// non-empty page gives null (last row), and values outside those bounds refuse (3001).
 /// </summary>
 internal static class StoragePercentLanding
 {
-    public static RowId? Approximate(ScanNavigator scan, float percent, out CursorFailure? refusal)
+    public static RowId? Approximate(ScanNavigator scan, float percent, out CursorFailure? refusal, long recordCount = 0)
     {
         refusal = null;
         if (!float.IsFinite(percent))
@@ -1462,10 +1468,25 @@ internal static class StoragePercentLanding
             return null;
         }
 
-        // r-q72-q3 (Big 49/50/51%, M 3.5..46.5%) and r-cursor-1b/percent-partial-population #74:
-        // k = floor(percent * pages / 100), page = max(k - 1, 0) (skipping empty pages forward),
-        // rank = floor(frac(percent / 100 * (k + 1)) * live).
-        int k = (int)Math.Floor(t);
+        // R-CURSOR-1 CUR-POP (x6bq Open 1; r-cursor-1-pct/assign-fresh-u, assign-fresh-h, assign-fresh-g, r-cursor-1-pct2,
+        // r-cursor-1-pct3, r-cursor-1-pct4, r-cursor-1b/percent-table-pages, r-q63 MultiT ACCDB/MDB,
+        // r-q72-q3 Big & M, evidence/r-q89-ready-gate/percent-position-multipage-ladder-accdb 06a1fb34c1.a1):
+        // ACE quantizes percent through m = trunc(percent * RecordCount / 100) and 24-bit fixed point
+        // p24 = (m << 24) / RecordCount, selects k = (p24 * pages) >> 24, lands on usage-map page max(k - 1, 0)
+        // (skipping empty pages forward), and picks live-row rank min((((p24 * (k + 1)) & 0xFFFFFF) * (2 * live + 1)) >> 25, live - 1).
+        int k;
+        long p24;
+        if (recordCount > 0)
+        {
+            long m = Math.Clamp((long)Math.Truncate((double)percent * recordCount / 100.0), 0L, recordCount - 1L);
+            p24 = (long)(((UInt128)(ulong)m << 24) / (ulong)recordCount);
+            k = (int)(((UInt128)(ulong)p24 * (ulong)pages) >> 24);
+        }
+        else
+        {
+            p24 = (long)Math.Floor(((double)percent / 100.0) * 16777216.0);
+            k = (int)Math.Floor(t);
+        }
         int startPage = Math.Max(k - 1, 0);
         int page = startPage;
         int? live = null;
@@ -1501,9 +1522,8 @@ internal static class StoragePercentLanding
             refusal = CursorFailure.OutOfRange;
             return null;
         }
-        double phase = (percent / 100.0) * (k + 1);
-        double frac = phase - Math.Floor(phase);
-        int rank = Math.Min((int)Math.Floor(frac * nonZeroLive), nonZeroLive - 1);
+        long rem24 = (p24 * (k + 1L)) & 0xFFFFFFL;
+        int rank = (int)Math.Min((rem24 * (2L * nonZeroLive + 1L)) >> 25, nonZeroLive - 1);
         RowId? row = scan.RowAtRank(page, rank, out TraversalFailure? f4);
         if (f4 is not null)
         {

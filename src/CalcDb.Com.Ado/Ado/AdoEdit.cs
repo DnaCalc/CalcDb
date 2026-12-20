@@ -262,7 +262,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     select.Columns[i],
                     daoType,
                     typeOpen,
-                    null,
                     plan.Sources,
                     ResolveComplex,
                     tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,

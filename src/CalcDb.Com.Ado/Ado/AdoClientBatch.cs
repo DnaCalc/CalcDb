@@ -491,7 +491,6 @@ internal sealed unsafe class ClientRowBuffer
                     select.Columns[i],
                     daoType,
                     typeOpen,
-                    null,
                     plan.Sources,
                     ResolveComplex,
                     tblName => string.Equals(tblName, tableName, StringComparison.OrdinalIgnoreCase) ? table : null,

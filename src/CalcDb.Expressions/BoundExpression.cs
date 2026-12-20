@@ -3031,12 +3031,16 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 if (node.Operation == ScalarOperation.Equal
                     && node.Left is { Kind: SyntaxKind.Name } eqField
-                    && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, DoubledDelimiter: true }
+                    && node.Right is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text } eqLit
                     && Indexed(eqField) is { } eqCol
-                    && IsIndexedText(eqCol))
+                    && IsIndexedText(eqCol)
+                    && (eqLit.DoubledDelimiter || (eqLit.Text is "" && eqCol.Column.TypeCode == NativeTypes.Text)))
                 {
                     // r-cursor-1b/find-text-quotes calls 60/69 (`S = 'O''Brien'`), 132/141 (`S = "a""b"`):
                     // indexed-Text Find equality against a literal whose spelling doubles its delimiter returns NoMatch (-1).
+                    // evidence/r-q89-ready-gate/timer-and-find-indexed-text-accdb (baa537adde.a1 calls 127..130):
+                    // indexed-Text Find equality against an empty string literal (`S = ''`) returns NoMatch (-1) even when
+                    // a row stores S = '' (CUR-FIND miss positioning then resets FindFirst to row 1).
                     return FalseBooleanLiteral();
                 }
                 CheckIndexedText(node.Left!, node.Right!, like: false);
@@ -4334,8 +4338,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
         }
 
         /// <summary>
-        /// CUR-FIND indexed Text (qualified.md): unrecorded combinations — non-equality or swapped-operand doubled delimiters,
-        /// NOT LIKE with doubled delimiter or <c>*</c>, and non-ASCII patterns — stay named NotModelled.FindIndexedText.
+        /// CUR-FIND indexed Text (qualified.md): unrecorded combinations — non-equality or swapped-operand doubled delimiters
+        /// or empty-string literals on indexed Text, NOT LIKE with doubled delimiter or <c>*</c>, and non-ASCII patterns —
+        /// stay named NotModelled.FindIndexedText.
         /// </summary>
         private void CheckIndexedText(SyntaxNode left, SyntaxNode right, bool like)
         {
@@ -4349,9 +4354,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 return;
             }
-            if (literal.DoubledDelimiter || (like && (literal.Text == "*" || !System.Text.Ascii.IsValid(literal.Text))))
+            if (literal.DoubledDelimiter
+                || (!like && literal.Text is "" && column.Column.TypeCode == NativeTypes.Text)
+                || (like && (literal.Text == "*" || !System.Text.Ascii.IsValid(literal.Text))))
             {
-                throw Open("NotModelled.FindIndexedText", $"{column.Column.Name} leads an index: a literal with a doubled delimiter, Like '*' or a non-ASCII pattern is answered by a rule not identified (qualified.md CUR-FIND indexed Text)");
+                throw Open("NotModelled.FindIndexedText", $"{column.Column.Name} leads an index: a literal with a doubled delimiter, empty string, Like '*' or a non-ASCII pattern is answered by a rule not identified (qualified.md CUR-FIND indexed Text)");
             }
         }
     }
