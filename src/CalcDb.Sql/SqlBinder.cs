@@ -639,6 +639,42 @@ internal sealed record OuterBinding(
     bool AllowBareBinary = false,
     bool AllowBareGuid = false);
 
+/// <summary>Placement and polarity of a correlated <c>EXISTS (SELECT TOP …)</c> subquery in its enclosing query.</summary>
+internal enum CorrelatedExistsTopPlacement : byte
+{
+    None,
+    TopLevelWherePositive,
+    TopLevelWhereNegated,
+}
+
+/// <summary>
+/// Pre-bound decorrelated <c>SELECT TOP k [PERCENT]</c> semi-join plan for positive top-level
+/// <c>WHERE EXISTS (SELECT TOP k [PERCENT] … FROM inner WHERE inner.col = outer.col [AND local_pred] [ORDER BY …])</c>
+/// (<c>evidence/r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb</c> <c>6aafb0903c.a1</c> calls 22..90,
+/// <c>evidence/r-q-expr-sql/sub-corr-shapes</c> <c>e9e8b6b82d.a1</c> call 51): ACE 16 evaluates
+/// <c>TOP k [PERCENT]</c> over the inner query (after local predicates and inner <c>ORDER BY</c>) BEFORE the
+/// correlation equality semi-join.
+/// </summary>
+internal sealed class DecorrelatedExistsTop(
+    BoundSelect topPlan,
+    int outerBindingIndex,
+    OperandContract outerContract,
+    OperandContract innerContract,
+    bool outerOnLeft) : IDisposable
+{
+    public BoundSelect TopPlan { get; } = topPlan;
+
+    public int OuterBindingIndex { get; } = outerBindingIndex;
+
+    public OperandContract OuterContract { get; } = outerContract;
+
+    public OperandContract InnerContract { get; } = innerContract;
+
+    public bool OuterOnLeft { get; } = outerOnLeft;
+
+    public void Dispose() => TopPlan.Dispose();
+}
+
 /// <summary>A bound embedded SQL subquery owned by its enclosing <see cref="BoundSelect"/>.</summary>
 internal sealed class BoundSubquery(
     SubqueryKind kind,
@@ -647,7 +683,8 @@ internal sealed class BoundSubquery(
     OperandContract leftContract,
     OperandContract rightContract,
     int site,
-    List<OuterBinding> outerBindings)
+    List<OuterBinding> outerBindings,
+    DecorrelatedExistsTop? decorrelatedTop = null)
 {
     public SubqueryKind Kind { get; } = kind;
 
@@ -663,8 +700,11 @@ internal sealed class BoundSubquery(
 
     public List<OuterBinding> OuterBindings { get; } = outerBindings;
 
+    public DecorrelatedExistsTop? DecorrelatedTop { get; } = decorrelatedTop;
+
     public void Dispose()
     {
+        DecorrelatedTop?.Dispose();
         Plan.Dispose();
         foreach (OuterBinding ob in OuterBindings)
         {
@@ -1371,7 +1411,7 @@ public sealed class BoundSelect : IDisposable
     internal static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like, ExpressionHostContext? hostContext, SqlBindContext? bindContext)
     {
         SelectSyntax? syntax = SqlParser.Parse(sql, out failure);
-        return syntax is null ? null : Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext, bindContext: bindContext);
+        return syntax is null ? null : Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext, bindContext: bindContext, allowCorrelatedExistsTop: bindContext is null || bindContext.RecursionDepth == 0);
     }
 
     /// <summary>
@@ -1379,7 +1419,7 @@ public sealed class BoundSelect : IDisposable
     /// declarations bind first (II-11 §2), then the arms, each in its own scope, then a union's output shape (§15).
     /// </summary>
     public static BoundSelect? Bind(SelectSyntax syntax, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false, ExpressionHostContext? hostContext = null) =>
-        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext);
+        Bind(syntax, database, ownsSyntax: true, parameters: [], out failure, ansi92Like: ansi92Like, hostContext: hostContext, allowCorrelatedExistsTop: true);
 
     internal static BoundSelect? BindWithParameters(
         SelectSyntax syntax,
@@ -1476,7 +1516,8 @@ public sealed class BoundSelect : IDisposable
         HashSet<string>? expandingViews = null,
         bool ansi92Like = false,
         ExpressionHostContext? hostContext = null,
-        SqlBindContext? bindContext = null)
+        SqlBindContext? bindContext = null,
+        bool allowCorrelatedExistsTop = false)
     {
         SqlBindContext effectiveBindContext = bindContext ?? new SqlBindContext(allowViewExpansion, expandingViews, recursionDepth: 0);
         ExpressionContext context = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
@@ -1501,7 +1542,7 @@ public sealed class BoundSelect : IDisposable
         }
         else if (failure is null)
         {
-            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, effectiveBindContext).Run();
+            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, effectiveBindContext, allowCorrelatedExistsTop: allowCorrelatedExistsTop).Run();
         }
         if (failure is not null)
         {
@@ -1701,7 +1742,7 @@ public sealed class BoundSelect : IDisposable
         {
             var arm = new BoundSelect(s, Context, ParameterList, ownsSyntax: false, HostContext);
             Arms.Add(arm);
-            if (new Binder(arm, s, database, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, bindContext: bindContext).Run() is { } armFailure)
+            if (new Binder(arm, s, database, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, bindContext: bindContext, isUnionArm: true).Run() is { } armFailure)
             {
                 return armFailure;
             }
@@ -2127,6 +2168,10 @@ public sealed class BoundSelect : IDisposable
             new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, ExpressionFailure> _failures =
             new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<SyntaxNode, int> _resolvedNodes =
+            new(ReferenceEqualityComparer.Instance);
+
+        internal IReadOnlyDictionary<SyntaxNode, int> ResolvedNodes => _resolvedNodes;
 
         public bool CanResolve(string name) => outerScope switch
         {
@@ -2163,6 +2208,7 @@ public sealed class BoundSelect : IDisposable
             }
             if (_cache.TryGetValue(name, out var cached))
             {
+                _resolvedNodes[node] = cached.Slot - OuterSlot0;
                 return new SlotBinding(
                     cached.Slot,
                     cached.Declared,
@@ -2229,6 +2275,7 @@ public sealed class BoundSelect : IDisposable
                 };
             }
             int slot = OuterSlot0 + bindings.Count;
+            _resolvedNodes[node] = bindings.Count;
             bindings.Add(new OuterBinding(expr, declared, expr.Type, isExtDt, isGuid, allowBareBinary, allowBareGuid));
             _cache[name] = (slot, declared, expr.Type, isExtDt, isGuid, allowBareBinary, allowBareGuid);
             return new SlotBinding(
@@ -2514,6 +2561,8 @@ public sealed class BoundSelect : IDisposable
             }
             return found;
         }
+
+        internal ColumnBinding? ResolveLocalColumn(string name, out bool ambiguous) => Column(name, out ambiguous);
 
         private ColumnBinding? Column(string name, out bool ambiguous)
         {
@@ -2948,7 +2997,7 @@ public sealed class BoundSelect : IDisposable
         return sb.ToString();
     }
 
-    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, SqlBindContext? bindContext = null)
+    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, SqlBindContext? bindContext = null, bool isUnionArm = false, bool allowCorrelatedExistsTop = false)
     {
         private readonly ExpressionContext _context = bound.Context;
         private readonly ExpressionHostContext? _hostContext = bound.HostContext;
@@ -2957,6 +3006,7 @@ public sealed class BoundSelect : IDisposable
         private SqlFailure? _deferredSystemTableFailure;
         private bool _bindingJoinOn;
         private SqlFailure? _mvfJoinBindRefusal;
+        private (SyntaxNode Node, CorrelatedExistsTopPlacement Placement)? _topLevelWhereExists;
 
         private static SqlFailure Open(string name, string detail) => SqlFailure.Open(SqlPhase.Bind, name, detail);
 
@@ -3029,6 +3079,29 @@ public sealed class BoundSelect : IDisposable
                 // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 call 216):
                 // WHERE cannot reference a SELECT-list alias; ACE treats it as an unbound parameter (3061).
                 _scope.TreatAliasesAsParameters = true;
+                if (allowCorrelatedExistsTop
+                    && _bindContext.RecursionDepth == 0
+                    && outerChain is null
+                    && !isUnionArm
+                    && syntax.IntoTarget is null
+                    && !syntax.IsCrosstab
+                    && !grouped
+                    && syntax.Top is null
+                    && syntax.Predicate == SelectPredicate.All
+                    && bound.Tree is null
+                    && bound.SourceList.Count == 1
+                    && bound.SourceList[0].Subquery is null)
+                {
+                    SyntaxNode whereRoot = where.Syntax.Root!;
+                    if (whereRoot.Kind == SyntaxKind.Exists)
+                    {
+                        _topLevelWhereExists = (whereRoot, CorrelatedExistsTopPlacement.TopLevelWherePositive);
+                    }
+                    else if (whereRoot is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Not, Left: { Kind: SyntaxKind.Exists } negatedExists })
+                    {
+                        _topLevelWhereExists = (negatedExists, CorrelatedExistsTopPlacement.TopLevelWhereNegated);
+                    }
+                }
                 SqlFailure? wf;
                 try
                 {
@@ -3040,6 +3113,7 @@ public sealed class BoundSelect : IDisposable
                 }
                 finally
                 {
+                    _topLevelWhereExists = null;
                     _scope.TreatAliasesAsParameters = false;
                     _scope.InWhere = false;
                 }
@@ -3066,6 +3140,11 @@ public sealed class BoundSelect : IDisposable
             if (failure is not null)
             {
                 return failure;
+            }
+            if (bound.ComplexExpansionList.Count > 0
+                && bound.Subqueries.Any(static s => s.Kind == SubqueryKind.Exists && s.OuterBindings.Count > 0 && s.Plan.Top is not null))
+            {
+                return Open("NotModelled.CorrelatedExistsTop", "correlated EXISTS with TOP in a SELECT projecting complex/MVF properties (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
             }
             if (bound.HasMvfInnerJoin)
             {
@@ -7762,8 +7841,14 @@ public sealed class BoundSelect : IDisposable
             return fragment.Text(syntax.Source).Trim();
         }
 
-        private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(SyntaxNode node, ExpressionSchema enclosingScope, OperandContract leftContract) =>
-            BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database, _context.Ansi92Like, _hostContext, _bindContext);
+        private (SubqueryBinding? Binding, ExpressionFailure? Failure) BindEmbeddedSubquery(SyntaxNode node, ExpressionSchema enclosingScope, OperandContract leftContract)
+        {
+            CorrelatedExistsTopPlacement existsTopPlacement =
+                _topLevelWhereExists is { } target && ReferenceEquals(target.Node, node)
+                    ? target.Placement
+                    : CorrelatedExistsTopPlacement.None;
+            return BindEmbeddedSubqueryCore(node, enclosingScope, leftContract, bound.ParameterList, bound.Subqueries, database, _context.Ansi92Like, _hostContext, _bindContext, existsTopPlacement);
+        }
 
         /// <summary>
         /// The result of an aggregate over an expression or a derived-table column, by its kind and the argument's DAO type:
@@ -8001,7 +8086,8 @@ public sealed class BoundSelect : IDisposable
         ISqlDatabase database,
         bool ansi92Like = false,
         ExpressionHostContext? hostContext = null,
-        SqlBindContext? bindContext = null)
+        SqlBindContext? bindContext = null,
+        CorrelatedExistsTopPlacement existsTopPlacement = CorrelatedExistsTopPlacement.None)
     {
         if (node.Subquery is not SelectSyntax subSyntax)
         {
@@ -8082,15 +8168,28 @@ public sealed class BoundSelect : IDisposable
             }
             return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.FieldType", $"DATETIME2 operand or column '{colName}' in a {kind} subquery") with { Site = node.Offset });
         }
+        DecorrelatedExistsTop? decorrelatedTop = null;
         if (kind == SubqueryKind.Exists && outerBindings.Count > 0 && subPlan.Top is not null)
         {
-            subPlan.Dispose();
-            foreach (OuterBinding ob in outerBindings)
+            ExpressionFailure? existsTopFailure = TryBindCorrelatedExistsTop(
+                subSyntax,
+                subPlan,
+                outerBindings,
+                chain,
+                parameters,
+                effectiveHostContext,
+                existsTopPlacement,
+                node.Offset,
+                out decorrelatedTop);
+            if (existsTopFailure is not null)
             {
-                ob.Expression.Dispose();
+                subPlan.Dispose();
+                foreach (OuterBinding ob in outerBindings)
+                {
+                    ob.Expression.Dispose();
+                }
+                return (null, existsTopFailure);
             }
-            // r-q-expr-sql/sub-corr-shapes: correlated EXISTS (SELECT TOP 1 ...) returns only row 1 in ACE (unexplained quirk).
-            return (null, ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.CorrelatedExistsTop", "correlated EXISTS with TOP in subquery (ACE returns only row 1; r-q-expr-sql/sub-corr-shapes)") with { Site = node.Offset });
         }
         ScalarOperation comparison = kind switch
         {
@@ -8112,7 +8211,7 @@ public sealed class BoundSelect : IDisposable
             }
         }
         int id = subqueries.Count;
-        subqueries.Add(new BoundSubquery(kind, subPlan, comparison, leftContract, rightContract, node.Offset, outerBindings));
+        subqueries.Add(new BoundSubquery(kind, subPlan, comparison, leftContract, rightContract, node.Offset, outerBindings, decorrelatedTop));
         bool isScalarBool = kind == SubqueryKind.Scalar && subPlan.Columns[0].FieldType == 1;
         bool isBooleanResult = kind != SubqueryKind.Scalar || isScalarBool;
         VarType resultDeclared = kind == SubqueryKind.Scalar
@@ -8123,6 +8222,333 @@ public sealed class BoundSelect : IDisposable
             : StaticType.Value;
         bool isScalarDt2 = kind == SubqueryKind.Scalar && subPlan.Columns[0].FieldType == 26;
         return (new SubqueryBinding(id, resultDeclared, staticType, isBooleanResult, IsExtendedDateTime: isScalarDt2), null);
+    }
+
+    /// <summary>
+    /// Classifies and binds a correlated <c>EXISTS (SELECT TOP …)</c> subquery against the ACE 16 discriminator matrix
+    /// (<c>evidence/r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb</c> <c>6aafb0903c.a1</c> calls 22..90,
+    /// <c>evidence/r-q-expr-sql/sub-corr-shapes</c> <c>e9e8b6b82d.a1</c> call 51):
+    /// <list type="bullet">
+    /// <item>Positive top-level <c>WHERE EXISTS (SELECT TOP k [PERCENT] … FROM t WHERE inner.col = outer.col [AND local] [ORDER BY …])</c>
+    /// decorrelates into a semi-join against <c>SELECT TOP k [PERCENT] inner.col FROM t [WHERE local] [ORDER BY …]</c>
+    /// so <c>TOP</c> runs BEFORE the equality semi-join (calls 22, 26, 30, 34, 62, 66, 70, 78, 90; call 51).</item>
+    /// <item>Positive top-level <c>WHERE EXISTS</c> with non-equality bare-column correlation (<c>&gt;</c>, <c>&lt;</c>;
+    /// calls 38, 42, 46) or equality against an outer expression (<c>x.Grp = Ev.Id * 10</c>; call 74) stays correlated per outer row.</item>
+    /// <item>Top-level <c>WHERE NOT EXISTS (SELECT TOP k … WHERE inner.col = outer.col [ORDER BY …])</c> (calls 50, 54, 58)
+    /// stays correlated per outer row.</item>
+    /// <item>Unrecorded neighbours (non-top-level outer placement, derived tables, saved views, action/domain queries,
+    /// <c>OR</c>-combined correlation, multi-column correlation, <c>&gt;=</c>/<c>&lt;=</c>/<c>&lt;&gt;</c>,
+    /// <c>GROUP BY</c>/<c>DISTINCT</c>/<c>JOIN</c>, inner-side expressions, positional <c>ORDER BY</c>, outer references
+    /// outside inner <c>WHERE</c>, unrecorded <c>PERCENT</c>/local-<c>AND</c>/<c>NOT EXISTS</c> combinations,
+    /// exotic equality types) stay refused as <c>NotModelled.CorrelatedExistsTop</c>.</item>
+    /// </list>
+    /// </summary>
+    private static ExpressionFailure? TryBindCorrelatedExistsTop(
+        SelectSyntax subSyntax,
+        BoundSelect subPlan,
+        List<OuterBinding> outerBindings,
+        OuterScopeChain chain,
+        List<QueryParameter> parameters,
+        ExpressionHostContext? effectiveHostContext,
+        CorrelatedExistsTopPlacement placement,
+        int site,
+        out DecorrelatedExistsTop? decorrelatedTop)
+    {
+        decorrelatedTop = null;
+        ExpressionFailure Refuse(string detail) =>
+            ExpressionFailure.Open(ExpressionPhase.Bind, "NotModelled.CorrelatedExistsTop", detail) with { Site = site };
+
+        if (placement == CorrelatedExistsTopPlacement.None)
+        {
+            return Refuse("correlated EXISTS with TOP outside top-level single-table SELECT WHERE [NOT] EXISTS (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+        if (subPlan.IsUnion
+            || subPlan.Grouped
+            || subPlan.Predicate != SelectPredicate.All
+            || subPlan.Tree is not null
+            || subPlan.Sources.Count != 1
+            || subPlan.Sources[0].Subquery is not null
+            || subPlan.ComplexExpansionList.Count != 0
+            || subPlan.Subqueries.Count != 0
+            || subSyntax.Where?.Syntax.Root is not { } whereRoot
+            || subPlan.Order.Any(static o => o.OutputColumnIndex >= 0)
+            || chain.ResolvedNodes.Count == 0)
+        {
+            return Refuse("correlated EXISTS with TOP over grouped, DISTINCT, joined, nested, positional-ORDER-BY, or WHERE-less subquery (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        var whereNodes = new HashSet<SyntaxNode>(Walk(whereRoot), ReferenceEqualityComparer.Instance);
+        if (!whereNodes.IsSupersetOf(chain.ResolvedNodes.Keys))
+        {
+            return Refuse("correlated EXISTS with TOP referencing an outer column outside the inner WHERE clause (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        var conjuncts = new List<SyntaxNode>();
+        CollectAndConjuncts(whereRoot, conjuncts);
+        var localConjuncts = new List<SyntaxNode>();
+        SyntaxNode? corrConjunct = null;
+        foreach (SyntaxNode c in conjuncts)
+        {
+            bool hasOuter = Walk(c).Any(n => chain.ResolvedNodes.ContainsKey(n));
+            if (!hasOuter)
+            {
+                localConjuncts.Add(c);
+            }
+            else if (corrConjunct is null)
+            {
+                corrConjunct = c;
+            }
+            else
+            {
+                return Refuse("correlated EXISTS with TOP and multiple correlated predicates (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+            }
+        }
+        if (corrConjunct is not { Kind: SyntaxKind.Binary, Left: { } leftNode, Right: { } rightNode }
+            || corrConjunct.Operation is not (ScalarOperation.Equal
+                or ScalarOperation.Greater
+                or ScalarOperation.Less))
+        {
+            return Refuse("correlated EXISTS with TOP and unrecorded correlation operator or non-conjunctive predicate (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        bool leftHasOuter = Walk(leftNode).Any(n => chain.ResolvedNodes.ContainsKey(n));
+        bool rightHasOuter = Walk(rightNode).Any(n => chain.ResolvedNodes.ContainsKey(n));
+        if (leftHasOuter == rightHasOuter)
+        {
+            return Refuse("correlated EXISTS with TOP and outer references on both sides of comparison (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        bool outerOnLeft = leftHasOuter;
+        SyntaxNode outerSide = outerOnLeft ? leftNode : rightNode;
+        SyntaxNode innerSide = outerOnLeft ? rightNode : leftNode;
+
+        foreach (SyntaxNode n in Walk(outerSide))
+        {
+            if (n.Kind == SyntaxKind.Name && !chain.ResolvedNodes.ContainsKey(n))
+            {
+                return Refuse("correlated EXISTS with TOP and mixed inner/outer expression on the outer comparison side (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+            }
+        }
+
+        SourceSlot innerSlot = subPlan.SourceList[0];
+        var innerScope = new SourceScope([innerSlot], [], parameters, subSyntax.Source);
+        if (innerSide is not { Kind: SyntaxKind.Name, Text: { } innerName, IsParameterMarker: false }
+            || parameters.Any(p => p.Declared && p.Is(innerName))
+            || innerScope.ResolveLocalColumn(innerName, out bool innerAmbiguous) is not { Source: 0, Column: { } innerCol }
+            || innerAmbiguous)
+        {
+            return Refuse("correlated EXISTS with TOP and non-bare-column inner comparison operand (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        bool isPercent = subPlan.Top!.Value.Percent;
+
+        // Top-level WHERE NOT EXISTS (SELECT TOP k ... WHERE inner.col = outer.col [ORDER BY ...]):
+        // ACE evaluates correlated per outer row (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 50, 54, 58).
+        if (placement == CorrelatedExistsTopPlacement.TopLevelWhereNegated)
+        {
+            if (corrConjunct.Operation != ScalarOperation.Equal
+                || outerSide.Kind != SyntaxKind.Name
+                || !chain.ResolvedNodes.ContainsKey(outerSide)
+                || localConjuncts.Count != 0
+                || isPercent)
+            {
+                return Refuse("correlated NOT EXISTS with TOP outside recorded bare-column equality without PERCENT or local AND (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 50, 54, 58)");
+            }
+            return null;
+        }
+
+        // Positive WHERE EXISTS with non-equality bare-column comparison (x.Id > Ev.Id, x.Id < Ev.Id):
+        // ACE evaluates correlated per outer row (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 38, 42, 46).
+        if (corrConjunct.Operation != ScalarOperation.Equal)
+        {
+            if (outerOnLeft
+                || outerSide.Kind != SyntaxKind.Name
+                || !chain.ResolvedNodes.ContainsKey(outerSide)
+                || localConjuncts.Count != 0
+                || isPercent)
+            {
+                return Refuse("correlated EXISTS with TOP non-equality outside recorded inner.col >|< outer.col without PERCENT or local AND (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb calls 38, 42, 46)");
+            }
+            return null;
+        }
+
+        // Positive WHERE EXISTS with equality against a non-bare outer expression (e.g. x.Grp = Ev.Id * 10):
+        // ACE evaluates correlated per outer row (r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb call 74).
+        if (outerSide.Kind != SyntaxKind.Name || !chain.ResolvedNodes.TryGetValue(outerSide, out int outerBindingIndex))
+        {
+            if (outerOnLeft || localConjuncts.Count != 0 || isPercent || subPlan.Order.Count != 0)
+            {
+                return Refuse("correlated EXISTS with TOP outer-expression equality combined with PERCENT, ORDER BY, local AND, or reversed operands (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb call 74)");
+            }
+            return null;
+        }
+
+        // Positive decorrelated equality boundaries: q11 records TOP p PERCENT alone (no local AND / ORDER BY);
+        // q12 records one local AND conjunct without PERCENT or ORDER BY.
+        if (localConjuncts.Count > 1
+            || (isPercent && (localConjuncts.Count > 0 || subPlan.Order.Count > 0))
+            || (localConjuncts.Count > 0 && subPlan.Order.Count > 0))
+        {
+            return Refuse("correlated EXISTS with TOP combining multiple local AND predicates, PERCENT with local AND/ORDER BY, or local AND with ORDER BY (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        byte innerEff = EffectiveType(innerCol);
+        if (innerEff is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary or NativeTypes.Guid or NativeTypes.ExtendedDateTime)
+        {
+            return Refuse($"correlated EXISTS with TOP decorrelated equality on inner native type {innerEff} (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+        OuterBinding outerBinding = outerBindings[outerBindingIndex];
+        if (outerBinding.IsExtendedDateTime
+            || outerBinding.IsGuid
+            || outerBinding.AllowBareBinary
+            || outerBinding.AllowBareGuid
+            || (outerBinding.Expression.BareField is { Column: { } outerCol }
+                && EffectiveType(outerCol) is NativeTypes.Memo or NativeTypes.Ole or NativeTypes.Binary or NativeTypes.Guid or NativeTypes.ExtendedDateTime))
+        {
+            return Refuse("correlated EXISTS with TOP decorrelated equality on exotic outer column type (not recorded in r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb)");
+        }
+
+        // Positive WHERE EXISTS (SELECT TOP k [PERCENT] ... FROM t WHERE inner.col = outer.col [AND local] [ORDER BY ...]):
+        // ACE decorrelates into a semi-join against SELECT TOP k [PERCENT] inner.col FROM t [WHERE local] [ORDER BY ...]
+        // evaluating TOP BEFORE the equality semi-join (calls 22, 26, 30, 34, 62, 66, 70, 78, 90; sub-corr-shapes call 51).
+        var decorrelatedPlan = new BoundSelect(subSyntax, subPlan.Context, parameters, ownsSyntax: false, effectiveHostContext);
+        decorrelatedPlan.SourceList.Add(innerSlot);
+        try
+        {
+            BoundExpression? keyExpr = BoundExpression.Bind(
+                innerSide,
+                innerScope,
+                subPlan.Context,
+                effectiveHostContext,
+                out ExpressionFailure? keyErr,
+                allowBareBinary: false,
+                allowBareGuid: false);
+            if (keyExpr is null || keyErr is not null)
+            {
+                keyExpr?.Dispose();
+                decorrelatedPlan.Dispose();
+                return keyErr ?? Refuse("failed to bind decorrelated EXISTS TOP inner key column");
+            }
+            int? keyFieldType = ColumnFacts.DaoType(innerCol);
+            var keyColumn = new ResultColumn(innerCol.Name, keyExpr, innerSide)
+            {
+                Origin = ColumnOrigin.BaseColumn,
+                SourceColumn = new ColumnSource(0, innerSlot.TableName, innerSlot.Table, innerCol),
+                TypeRule = keyFieldType is null ? ColumnTypeRule.NotModelled : ColumnTypeRule.Bound,
+                FieldType = keyFieldType,
+                TypeOpen = keyFieldType is null ? "NotModelled.FieldType" : null,
+                Size = ColumnFacts.Size(innerCol),
+                SourceTable = innerSlot.TableName,
+                SourceField = innerCol.Name,
+            };
+            decorrelatedPlan.ColumnList.Add(keyColumn);
+
+            if (localConjuncts.Count > 0)
+            {
+                SyntaxNode localWhereRoot = localConjuncts[0];
+                for (int i = 1; i < localConjuncts.Count; i++)
+                {
+                    localWhereRoot = new SyntaxNode
+                    {
+                        Kind = SyntaxKind.Binary,
+                        Operation = ScalarOperation.And,
+                        Left = localWhereRoot,
+                        Right = localConjuncts[i],
+                        Offset = localConjuncts[i].Offset,
+                    };
+                }
+                innerScope.InWhere = true;
+                innerScope.TreatAliasesAsParameters = true;
+                BoundExpression? localWhereExpr;
+                ExpressionFailure? whereErr;
+                try
+                {
+                    localWhereExpr = BoundExpression.Bind(
+                        localWhereRoot,
+                        innerScope,
+                        subPlan.Context,
+                        effectiveHostContext,
+                        out whereErr,
+                        allowBareBinary: false,
+                        allowBareGuid: false);
+                }
+                finally
+                {
+                    innerScope.TreatAliasesAsParameters = false;
+                    innerScope.InWhere = false;
+                }
+                if (localWhereExpr is null || whereErr is not null)
+                {
+                    localWhereExpr?.Dispose();
+                    decorrelatedPlan.Dispose();
+                    return whereErr ?? Refuse("failed to bind decorrelated EXISTS TOP local WHERE predicate");
+                }
+                decorrelatedPlan.SetWhere(localWhereExpr);
+            }
+
+            if (subSyntax.OrderBy.Count != subPlan.Order.Count)
+            {
+                decorrelatedPlan.Dispose();
+                return Refuse("decorrelated EXISTS TOP ORDER BY count mismatch");
+            }
+            for (int i = 0; i < subSyntax.OrderBy.Count; i++)
+            {
+                OrderItem orderItem = subSyntax.OrderBy[i];
+                OrderKey boundOrder = subPlan.Order[i];
+                SyntaxNode orderRoot = orderItem.Expression.Syntax.Root!;
+                bool allowOrderBinary = boundOrder.Program.BareField?.Column.TypeCode == NativeTypes.Binary;
+                bool allowOrderGuid = boundOrder.IsGuid || boundOrder.Program.BareField?.Column.TypeCode == NativeTypes.Guid;
+                innerScope.TreatAliasesAsParameters = true;
+                BoundExpression? orderExpr;
+                ExpressionFailure? orderErr;
+                try
+                {
+                    orderExpr = BoundExpression.Bind(
+                        orderRoot,
+                        innerScope,
+                        subPlan.Context,
+                        effectiveHostContext,
+                        out orderErr,
+                        allowBareBinary: allowOrderBinary,
+                        allowBareGuid: allowOrderGuid);
+                }
+                finally
+                {
+                    innerScope.TreatAliasesAsParameters = false;
+                }
+                if (orderExpr is null || orderErr is not null)
+                {
+                    orderExpr?.Dispose();
+                    decorrelatedPlan.Dispose();
+                    return orderErr ?? Refuse("failed to bind decorrelated EXISTS TOP ORDER BY key");
+                }
+                decorrelatedPlan.Order.Add(new OrderKey(orderExpr, boundOrder.Descending, boundOrder.MemoPrefix, boundOrder.CoerceToText, boundOrder.IsGuid, OutputColumnIndex: -1));
+            }
+
+            decorrelatedPlan.Portability = decorrelatedPlan.ComputePortability();
+            var innerContract = new OperandContract(OperandOrigin.Field, DeclaredVarTypeOfColumn(innerCol));
+            var outerContract = new OperandContract(OperandOrigin.Field, outerBinding.Declared);
+            decorrelatedTop = new DecorrelatedExistsTop(decorrelatedPlan, outerBindingIndex, outerContract, innerContract, outerOnLeft);
+            return null;
+        }
+        catch
+        {
+            decorrelatedPlan.Dispose();
+            throw;
+        }
+
+        static void CollectAndConjuncts(SyntaxNode root, List<SyntaxNode> output)
+        {
+            if (root is { Kind: SyntaxKind.Binary, Operation: ScalarOperation.And, Left: { } l, Right: { } r })
+            {
+                CollectAndConjuncts(l, output);
+                CollectAndConjuncts(r, output);
+            }
+            else
+            {
+                output.Add(root);
+            }
+        }
     }
 
     internal sealed class DomainPlan(
