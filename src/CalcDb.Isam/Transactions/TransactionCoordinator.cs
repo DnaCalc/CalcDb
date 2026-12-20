@@ -254,6 +254,15 @@ public enum DeferredCatalogCommitKind
     /// TableDef-modifying DDL or property update so the dropped column is never resurrected (BUG-REV-024).
     /// </summary>
     DaoDropColumn,
+
+    /// <summary>
+    /// Deferred draft-index attachment (TableDef + usage map + 1–2 empty leaf pages consuming from the session's
+    /// 32-page extent reservation) queued by shared ACCDB DAO <c>TableDefs.Append</c> with 1–2 draft indexes
+    /// (<c>evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl</c>,
+    /// <c>evidence/r-q52-ddl-make-domain/dao-idx-empty-accdb</c>): absorbed by a consecutive same-burst DAO
+    /// <c>TableDefs.Append</c> (+0 commits) or flushed before Close (+1 commit).
+    /// </summary>
+    DraftTableDefIndexes,
 }
 
 /// <summary>
@@ -273,7 +282,8 @@ public sealed record DeferredCatalogCommit(
     int? PendingQueryFlags = null,
     DeferredCatalogCommitKind Kind = DeferredCatalogCommitKind.QueryDef,
     TimeSpan? QueuedAt = null,
-    uint? PendingTableDefPage = null);
+    uint? PendingTableDefPage = null,
+    IReadOnlyList<uint>? ConsumedReservedPages = null);
 
 /// <summary>
 /// Where a Workspace's publication writes (II-08 §19; W-05/same-width-mutation): the file session's positioned handle
@@ -1648,7 +1658,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         hasTableDefAppend = false;
         foreach (DeferredCatalogCommit pending in _deferredCatalogCommit.Values)
         {
-            if (pending.Kind == DeferredCatalogCommitKind.TableDefAppend)
+            if (pending.Kind is DeferredCatalogCommitKind.TableDefAppend or DeferredCatalogCommitKind.DraftTableDefIndexes)
             {
                 hasTableDefAppend = true;
             }
@@ -1706,6 +1716,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return (MutationOpen.None, null);
         }
+        if (deferred.ConsumedReservedPages is { Count: > 0 } preConsumed
+            && ValidateConsumedReservedPages(cache, preConsumed) is { } reserveError)
+        {
+            return (MutationOpen.Publication, reserveError);
+        }
         (MutationOpen defOpen, string? defDetail) = PublishNonTransactional(
             cache,
             deferred.Edits,
@@ -1722,13 +1737,39 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 : (defOpen, defDetail);
         }
         _deferredCatalogCommit.Remove(cache);
+        if (deferred.ConsumedReservedPages is { Count: > 0 } consumed)
+        {
+            if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? reservedPool))
+            {
+                for (int i = 0; i < consumed.Count; i++)
+                {
+                    reservedPool.Remove(consumed[i]);
+                }
+                if (reservedPool.Count == 0)
+                {
+                    _sessionReservedExtent.Remove(cache);
+                }
+            }
+            SharedSessionExtent.Consume(cache, consumed);
+            RemoveReleasedAtClose(cache, consumed);
+            uint maxPage = consumed[0];
+            for (int i = 1; i < consumed.Count; i++)
+            {
+                if (consumed[i] > maxPage)
+                {
+                    maxPage = consumed[i];
+                }
+            }
+            cache.NoteExtent((ulong)maxPage + 1UL);
+        }
         return (MutationOpen.None, null);
     }
 
     private static string PendingDeferredCommitDetail(DeferredCatalogCommit pending, string operation) =>
         pending.Kind switch
         {
-            DeferredCatalogCommitKind.TableDefAppend => $"{operation} while a DAO TableDefs.Append deferred TableDef write (page {pending.PendingTableDefPage}) is pending is not recorded (qualified.md R-FMT-2, R-CRASH-1 r-q41)",
+            DeferredCatalogCommitKind.TableDefAppend => $"{operation} while a DAO TableDefs.Append deferred TableDef write{(pending.PendingTableDefPage is { } p ? $" (page {p})" : "")} is pending is not recorded (qualified.md R-FMT-2, R-CRASH-1 r-q41)",
+            DeferredCatalogCommitKind.DraftTableDefIndexes => $"{operation} while a DAO TableDefs.Append deferred draft-index commit{(pending.PendingTableDefPage is { } dp ? $" (table page {dp})" : "")} is pending is not recorded (evidence/r-q77-lab-ready-gate/querydef-action-params-tabledefs-append-and-ansi92-ddl)",
             DeferredCatalogCommitKind.DaoDropColumn => $"{operation} while a DAO TableDef.Fields.Delete deferred write is pending is not recorded (BUG-REV-024)",
             _ => $"{operation} while a QueryDef deferred catalog commit is pending is not recorded (qualified.md R-CAT-1 CAT-Q r-q39)",
         };
