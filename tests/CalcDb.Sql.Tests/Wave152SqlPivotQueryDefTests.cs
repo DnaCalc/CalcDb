@@ -22,7 +22,8 @@ namespace CalcDb.Sql.Tests;
 /// and execution of <c>QXtab</c> (<c>PARAMETERS pMin Long; TRANSFORM ...</c>) and <c>QXFixed</c>
 /// (<c>TRANSFORM ... PIVOT Piv IN ('b', 'a', 'zz')</c>).</item>
 /// <item><c>evidence/r-q-expr-sql/sub-corr-shapes</c> (<c>e9e8b6b82d.a1</c> calls 7..77):
-/// all 6 decidable correlated queries plus honest <c>NotModelled.CorrelatedExistsTop</c> refusal on call 51.</item>
+/// all 7 correlated queries including call 51 (<c>EXISTS (SELECT TOP 1 ...)</c> -> <c>[1]</c>, decided by
+/// <c>evidence/r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb</c>).</item>
 /// <item><c>evidence/r-sql-1/union-types</c> (<c>319d8d2279.a1</c>) and <c>evidence/r-sql-1/union-types-mdb</c>
 /// (<c>63df53cfcd.a1</c>): Text UNION <c>Field.Size = 255</c> for stored Text+Text arms (<c>ut5</c> bind metadata
 /// and <c>r-sql-1/union-binding</c> <c>ub6</c>/<c>ub7</c>/<c>ub8</c>), all decidable UNION arms across ACCDB and
@@ -346,9 +347,9 @@ public sealed class Wave152SqlPivotQueryDefTests
         // Call 40: correlated EXISTS (SELECT DISTINCT ...) -> 1, 2, 3.
         Assert.Equal(["1", "2", "3"], ExecuteRows(db, "SELECT Id FROM Ev WHERE EXISTS (SELECT DISTINCT x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"));
 
-        // Call 51: correlated EXISTS (SELECT TOP 1 ...) stays honestly refused until discriminator probe resolves why ACE returns only Id=1.
-        Assert.Null(BoundSelect.Prepare("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)", db, out SqlFailure? topFail));
-        Assert.Equal("NotModelled.CorrelatedExistsTop", topFail!.NotModelled);
+        // Call 51: correlated EXISTS (SELECT TOP 1 ...) decorrelates TOP 1 before the equality semi-join -> [1]
+        // (evidence/r-q-expr-sql/sub-corr-shapes e9e8b6b82d.a1 call 51; evidence/r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb 6aafb0903c.a1 call 22).
+        Assert.Equal(["1"], ExecuteRows(db, "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"));
 
         // Call 62: correlated EXISTS with GROUP BY -> 1, 2, 3.
         Assert.Equal(["1", "2", "3"], ExecuteRows(db, "SELECT Id FROM Ev WHERE EXISTS (SELECT x.Id FROM Ev AS x WHERE x.Id = Ev.Id GROUP BY x.Id)"));

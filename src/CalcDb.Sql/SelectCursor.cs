@@ -1457,7 +1457,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         ISqlDatabase database,
         in NativeVariant leftOperand,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        Dictionary<BoundSubquery, NativeVariant[]>? decorrelatedExistsCache = null)
     {
         result = default;
         failure = null;
@@ -1479,7 +1480,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             return sub.Kind switch
             {
-                SubqueryKind.Exists => EvaluateExists(sub, parameters, outerValues, database, out result, out failure),
+                SubqueryKind.Exists => EvaluateExists(sub, parameters, outerValues, database, out result, out failure, decorrelatedExistsCache),
                 SubqueryKind.Scalar => EvaluateScalar(sub, parameters, outerValues, database, out result, out failure),
                 SubqueryKind.In or SubqueryKind.NotIn or SubqueryKind.Any or SubqueryKind.All =>
                     EvaluateSetOrQuantified(sub, parameters, outerValues, database, leftOperand, out result, out failure),
@@ -1511,10 +1512,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         NativeVariant[]? outerValues,
         ISqlDatabase database,
         out NativeVariant result,
-        out ExpressionFailure? failure)
+        out ExpressionFailure? failure,
+        Dictionary<BoundSubquery, NativeVariant[]>? decorrelatedExistsCache = null)
     {
         result = default;
         failure = null;
+        if (sub.DecorrelatedTop is { } decorr)
+        {
+            return EvaluateDecorrelatedExistsTop(sub, decorr, parameters, outerValues!, database, decorrelatedExistsCache, out result, out failure);
+        }
         BoundSelect plan = sub.Plan;
         // r-sql-1/sub-exists-demand, r-q-expr-sql/sub-corr-shapes: plain single-table EXISTS never evaluates SELECT
         // projections (e.g. SELECT CLng(t), SELECT 1 / x.Denominator) and stops at the first matching row.
@@ -1573,6 +1579,124 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             result = ScalarLiterals.Boolean(!child.Eof);
             return true;
+        }
+    }
+
+    private static bool EvaluateDecorrelatedExistsTop(
+        BoundSubquery sub,
+        DecorrelatedExistsTop decorr,
+        NativeVariant[] parameters,
+        NativeVariant[] outerValues,
+        ISqlDatabase database,
+        Dictionary<BoundSubquery, NativeVariant[]>? cache,
+        out NativeVariant result,
+        out ExpressionFailure? failure)
+    {
+        result = default;
+        failure = null;
+        NativeVariant[]? ownedKeys = null;
+        try
+        {
+            NativeVariant[] keys;
+            if (cache is not null && cache.TryGetValue(sub, out NativeVariant[]? cachedKeys))
+            {
+                keys = cachedKeys;
+            }
+            else
+            {
+                SelectCursor? child = OpenSubquery(decorr.TopPlan, database, parameters, outerValues: null, out SqlFailure? sf);
+                if (child is null)
+                {
+                    failure = ToExpressionFailure(sf!, sub.Site);
+                    return false;
+                }
+                var list = new List<NativeVariant>();
+                try
+                {
+                    using (child)
+                    {
+                        while (!child.Eof)
+                        {
+                            if (!child.Read(0, out NativeVariant elem, out SqlFailure? rf, anyOrder: true, out _))
+                            {
+                                failure = ToExpressionFailure(rf!, sub.Site);
+                                return false;
+                            }
+                            list.Add(SelectValues.Copy(elem));
+                            child.MoveNext();
+                            if (child.FetchFailure is { } ff)
+                            {
+                                failure = ToExpressionFailure(ff, sub.Site);
+                                return false;
+                            }
+                        }
+                    }
+                    keys = [.. list];
+                    list.Clear();
+                }
+                finally
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        NativeVariant v = list[i];
+                        SelectValues.Clear(ref v);
+                    }
+                }
+                if (cache is not null)
+                {
+                    cache[sub] = keys;
+                }
+                else
+                {
+                    ownedKeys = keys;
+                }
+            }
+
+            NativeVariant outerVal = outerValues[decorr.OuterBindingIndex];
+            if (outerVal.Vt == (ushort)VarType.Null || keys.Length == 0)
+            {
+                result = ScalarLiterals.Boolean(false);
+                return true;
+            }
+
+            ScalarDescriptor desc = decorr.OuterOnLeft
+                ? ScalarDescriptor.Binary(ScalarOperation.Equal, sub.Site, decorr.OuterContract, decorr.InnerContract)
+                : ScalarDescriptor.Binary(ScalarOperation.Equal, sub.Site, decorr.InnerContract, decorr.OuterContract);
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (keys[i].Vt == (ushort)VarType.Null)
+                {
+                    continue;
+                }
+                ScalarOutcome cmp = decorr.OuterOnLeft
+                    ? ScalarKernel.Apply(desc, outerVal, keys[i], decorr.TopPlan.Context)
+                    : ScalarKernel.Apply(desc, keys[i], outerVal, decorr.TopPlan.Context);
+                if (!cmp.Succeeded)
+                {
+                    ScalarFailure f = cmp.Failure;
+                    failure = f.Kind == ScalarFailureKind.NotModelled
+                        ? ExpressionFailure.Open(ExpressionPhase.Evaluate, $"NotModelled.{f.Case}", f.Describe()) with { Site = sub.Site }
+                        : ExpressionFailure.Ace(ExpressionPhase.Evaluate, f.Number, AceError.Describe(f.Number)) with { Site = sub.Site };
+                    return false;
+                }
+                if (cmp.Value.Vt != (ushort)VarType.Null && (short)cmp.Value.Int64 != 0)
+                {
+                    result = ScalarLiterals.Boolean(true);
+                    return true;
+                }
+            }
+            result = ScalarLiterals.Boolean(false);
+            return true;
+        }
+        finally
+        {
+            if (ownedKeys is not null)
+            {
+                for (int i = 0; i < ownedKeys.Length; i++)
+                {
+                    SelectValues.Clear(ref ownedKeys[i]);
+                }
+            }
         }
     }
 
@@ -2300,8 +2424,32 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return slot >= BoundSelect.OuterSlot0 ? outerValues[slot - BoundSelect.OuterSlot0] : _slots[(_group * _slotWidth) + slot];
         }
 
-        bool IExpressionRow.EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure) =>
-            SelectCursor.EvaluateSubquery(plan.Subqueries[subqueryId], this, parameters, database, leftOperand, out result, out failure);
+        private Dictionary<BoundSubquery, NativeVariant[]>? _decorrelatedExistsCache;
+
+        private void ClearDecorrelatedExistsCache()
+        {
+            if (_decorrelatedExistsCache is null)
+            {
+                return;
+            }
+            foreach (NativeVariant[] keys in _decorrelatedExistsCache.Values)
+            {
+                for (int i = 0; i < keys.Length; i++)
+                {
+                    SelectValues.Clear(ref keys[i]);
+                }
+            }
+            _decorrelatedExistsCache.Clear();
+        }
+
+        bool IExpressionRow.EvaluateSubquery(int subqueryId, in NativeVariant leftOperand, out NativeVariant result, out ExpressionFailure? failure)
+        {
+            BoundSubquery sub = plan.Subqueries[subqueryId];
+            Dictionary<BoundSubquery, NativeVariant[]>? cache = sub.DecorrelatedTop is not null
+                ? (_decorrelatedExistsCache ??= new Dictionary<BoundSubquery, NativeVariant[]>(ReferenceEqualityComparer.Instance))
+                : null;
+            return SelectCursor.EvaluateSubquery(sub, this, parameters, database, leftOperand, out result, out failure, cache);
+        }
 
         bool IExpressionRow.EvaluateDomain(DomainFunction function, ReadOnlySpan<NativeVariant> args, int site, out NativeVariant result, out ExpressionFailure? failure) =>
             DomainEvaluator.Evaluate(database, function, args, site, out result, out failure, plan.HostContext);
@@ -2328,6 +2476,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 }
             }
             ClearSortedColumnCache();
+            ClearDecorrelatedExistsCache();
             if (_pivotCells is not null)
             {
                 for (int i = 0; i < _pivotCells.Length; i++)
@@ -2515,6 +2664,18 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         }
 
         public Prepared? Run(out SqlFailure? failure)
+        {
+            try
+            {
+                return RunCore(out failure);
+            }
+            finally
+            {
+                ClearDecorrelatedExistsCache();
+            }
+        }
+
+        private Prepared? RunCore(out SqlFailure? failure)
         {
             if (plan.Predicate == SelectPredicate.DistinctRow && !IsDistinctRowSupported(out _distinctRowSource))
             {

@@ -148,10 +148,14 @@ public sealed class SubqueryAndGroupByExprTests
             Assert.Equal("", subExpr.Columns[0].SourceField);
         }
 
-        // Correlated EXISTS with TOP stays honestly refused as NotModelled.CorrelatedExistsTop (r-q-expr-sql/sub-corr-shapes).
+        // Correlated EXISTS with TOP decorrelates TOP 1 before the equality semi-join -> [1]
+        // (r-q-expr-sql/sub-corr-shapes call 51; r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb call 22).
         var dbExpr = new SqlFixture(RQExprSqlMainSha);
-        using BoundSelect? topExists = BoundSelect.Prepare("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)", dbExpr, out SqlFailure? topFail);
-        Assert.Null(topExists);
+        Assert.Equal([1], ReadIntColumn(dbExpr, "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"));
+
+        // Unrecorded correlated EXISTS TOP neighbours (e.g. OR-combined correlation) stay honestly refused as NotModelled.CorrelatedExistsTop.
+        using BoundSelect? topOr = BoundSelect.Prepare("SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id OR x.Id = 3)", dbExpr, out SqlFailure? topFail);
+        Assert.Null(topOr);
         Assert.NotNull(topFail);
         Assert.Equal("NotModelled.CorrelatedExistsTop", topFail!.NotModelled);
 
