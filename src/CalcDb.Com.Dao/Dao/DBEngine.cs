@@ -223,8 +223,18 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
 
     private List<ComHostExtensionSession>? _hostExtensionSessions;
     private int _liveEngines;
+    private int _engineGeneration;
+    private WorkspaceObject? _lastIdentityWorkspace;
 
-    public void IncrementLiveEngines() => Interlocked.Increment(ref _liveEngines);
+    internal int EngineGeneration => Volatile.Read(ref _engineGeneration);
+
+    public void IncrementLiveEngines()
+    {
+        if (Interlocked.Increment(ref _liveEngines) == 1)
+        {
+            Interlocked.Increment(ref _engineGeneration);
+        }
+    }
 
     public void DecrementLiveEngines()
     {
@@ -233,6 +243,12 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
             ReleaseHostExtensionsIfUnused();
         }
     }
+
+    internal void MarkWorkspaceRecordedIdentity(WorkspaceObject workspace) =>
+        _lastIdentityWorkspace = workspace;
+
+    internal bool HasLastIdentityOnOtherWorkspace(WorkspaceObject workspace) =>
+        _lastIdentityWorkspace is not null && !ReferenceEquals(_lastIdentityWorkspace, workspace);
 
     public void AttachHostExtension(ComHostExtensionSession session, bool setAsHostContext = true)
     {
@@ -1351,6 +1367,127 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private PropertiesObject? _properties;
     private readonly Dictionary<ExplicitFrame, ulong> _frameBeginSeq = [];
     private short _isolateOdbcTrans;
+    private int _lastIdentity;
+    private bool _hasRecordedIdentity;
+    private bool _lastIdentityNotModelled;
+    private DatabaseObject? _lastIdentityDatabase;
+    private bool _lastIdentityDatabaseClosed;
+    private string? _lastIdentityFilePath;
+    private int _lastIdentityEngineGeneration;
+
+    private static string NormalizeIdentityPath(string path) =>
+        string.IsNullOrEmpty(path) ? string.Empty : Path.GetFullPath(path);
+
+    internal void RecordLastIdentity(DatabaseObject source, int value)
+    {
+        _lastIdentity = value;
+        _hasRecordedIdentity = true;
+        _lastIdentityNotModelled = false;
+        _lastIdentityDatabase = source;
+        _lastIdentityDatabaseClosed = false;
+        _lastIdentityFilePath = NormalizeIdentityPath(source.Name);
+        _lastIdentityEngineGeneration = Engine.EngineGeneration;
+        Engine.MarkWorkspaceRecordedIdentity(this);
+    }
+
+    internal void RecordLastIdentityNotModelled(DatabaseObject source)
+    {
+        _hasRecordedIdentity = true;
+        _lastIdentityNotModelled = true;
+        _lastIdentityDatabase = source;
+        _lastIdentityDatabaseClosed = false;
+        _lastIdentityFilePath = NormalizeIdentityPath(source.Name);
+        _lastIdentityEngineGeneration = Engine.EngineGeneration;
+        Engine.MarkWorkspaceRecordedIdentity(this);
+    }
+
+    /// <summary>
+    /// Resolve <c>SELECT @@IDENTITY</c> for <paramref name="reader"/> on this Workspace:
+    /// <list type="bullet">
+    /// <item>Fresh Workspace with no AutoNumber insert on any Workspace of this engine returns <c>0</c>
+    /// (<c>evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb</c> <c>30b822f478.a1</c> calls 12-23).</item>
+    /// <item>Same <see cref="DatabaseObject"/> handle returns its last recorded AutoNumber (or refuses after explicit
+    /// AutoNumber <c>AddNew</c>; <c>r-q-fmt-sort/auto-*</c>, <c>r-fix-cat-txn/write-alloc-counter-rollback-readid</c>,
+    /// <c>r-q31-sql-check-2/autonum-viol-dao-nofail-identity</c>).</item>
+    /// <item>Default Workspace (<c>Workspaces(0)</c>), ACCDB, read/write close-and-reopen of the same file on the same
+    /// live <see cref="DBEngineObject"/> generation persists the prior AutoNumber
+    /// (<c>evidence/r-q55-cat-pct/ddl-alter-col-counter-accdb</c> <c>r-q55-cat-pct-ddl-alter-col-counter-accdb-v2.a1</c> calls 6-42;
+    /// <c>evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion</c> <c>b14a7ad016.a1</c> calls 23-100).</item>
+    /// <item>Unrecorded cross-workspace (<c>NotModelled.IdentityCrossWorkspaceScope</c>), post-DBEngine-release
+    /// (<c>NotModelled.IdentityAfterEngineRelease</c>), and other cross-handle neighbours (different file, concurrent
+    /// open handle, read-only reopen, Jet 4 MDB reopen, non-default Workspace reopen:
+    /// <c>NotModelled.IdentityCrossDatabaseScope</c>) refuse by name.</item>
+    /// </list>
+    /// </summary>
+    internal bool TryResolveLastIdentity(DatabaseObject reader, out int value, out Failure? refusal)
+    {
+        if (Engine.HasLastIdentityOnOtherWorkspace(this))
+        {
+            value = 0;
+            refusal = Failure.NotModelled(
+                "NotModelled.IdentityCrossWorkspaceScope",
+                "SELECT @@IDENTITY on a Workspace after another Workspace on the same DBEngine recorded an AutoNumber is not recorded");
+            return false;
+        }
+
+        if (!_hasRecordedIdentity)
+        {
+            value = 0;
+            refusal = null;
+            return true;
+        }
+
+        if (_lastIdentityEngineGeneration != Engine.EngineGeneration)
+        {
+            value = 0;
+            refusal = Failure.NotModelled(
+                "NotModelled.IdentityAfterEngineRelease",
+                "SELECT @@IDENTITY after releasing all DBEngine references and creating a new DBEngine on the same apartment is not recorded");
+            return false;
+        }
+
+        if (ReferenceEquals(_lastIdentityDatabase, reader))
+        {
+            if (_lastIdentityNotModelled)
+            {
+                value = 0;
+                refusal = Failure.NotModelled(
+                    "NotModelled.IdentityAfterExplicitAutoNumberAddNew",
+                    "SELECT @@IDENTITY after an explicit AutoNumber assignment via Recordset.AddNew is not recorded");
+                return false;
+            }
+            value = _lastIdentity;
+            refusal = null;
+            return true;
+        }
+
+        bool soleOpenDatabase = _databases.All(d => ReferenceEquals(d, reader) || d.Closed);
+        if (_isDefault
+            && reader.Profile.IsAce
+            && !reader.ReadOnly
+            && _lastIdentityDatabaseClosed
+            && soleOpenDatabase
+            && string.Equals(_lastIdentityFilePath, NormalizeIdentityPath(reader.Name), StringComparison.OrdinalIgnoreCase))
+        {
+            if (_lastIdentityNotModelled)
+            {
+                value = 0;
+                refusal = Failure.NotModelled(
+                    "NotModelled.IdentityAfterExplicitAutoNumberAddNew",
+                    "SELECT @@IDENTITY after an explicit AutoNumber assignment via Recordset.AddNew is not recorded");
+                return false;
+            }
+            value = _lastIdentity;
+            refusal = null;
+            return true;
+        }
+
+        value = 0;
+        refusal = Failure.NotModelled(
+            "NotModelled.IdentityCrossDatabaseScope",
+            "SELECT @@IDENTITY on a different Database handle without an intervening AutoNumber insert (outside default-Workspace ACCDB read/write close-and-reopen of the same file) is not recorded");
+        return false;
+    }
 
     private CallResult PutIsolateOdbcTrans(nint value)
     {
@@ -2368,7 +2505,15 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         }
     }
 
-    public void Forget(DatabaseObject database) => _databases.Remove(database);
+    public void Forget(DatabaseObject database)
+    {
+        _databases.Remove(database);
+        if (ReferenceEquals(_lastIdentityDatabase, database))
+        {
+            _lastIdentityDatabase = null;
+            _lastIdentityDatabaseClosed = true;
+        }
+    }
 
     /// <summary>Close: its Databases close; an appended Workspace leaves Workspaces and is invalid; the default one stays (DAO-BOOT, CAT-V).</summary>
     private CallResult Close()

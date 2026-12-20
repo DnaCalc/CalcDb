@@ -180,17 +180,15 @@ internal static unsafe class SelectRoute
                     "NotModelled.IdentityRecordsetType",
                     $"OpenRecordset of SELECT @@IDENTITY with Type={recordsetType} is not recorded (only snapshot 4 is recorded)"));
             }
-            if (database.LastIdentityNotModelled)
-            {
-                return CallResult.Fail(Failure.NotModelled(
-                    "NotModelled.IdentityAfterExplicitAutoNumberAddNew",
-                    "SELECT @@IDENTITY after an explicit AutoNumber assignment via Recordset.AddNew is not recorded"));
-            }
             if (fromTable is not null && database.ValidateIdentityFromTable(fromTable) is { } fromRefusal)
             {
                 return fromRefusal;
             }
-            return database.Adopt(new IdentityRecordsetObject(database, identityColumn, hasAlias, database.LastIdentity));
+            if (!database.TryResolveLastIdentity(out int lastIdentity, out Failure? identityRefusal))
+            {
+                return CallResult.Fail(identityRefusal!);
+            }
+            return database.Adopt(new IdentityRecordsetObject(database, identityColumn, hasAlias, lastIdentity));
         }
         SelectSyntax? syntax = SqlParser.Parse(sql, out SqlFailure? failure);
         if (syntax is null)

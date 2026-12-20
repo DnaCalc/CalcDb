@@ -217,21 +217,26 @@ public static partial class NativeImageComparison
             }
 
             bool isCanonicalComplexFlat = oracleComplex.IsCanonicalFlatTable(ot!.Entry.Id) && candidateComplex.IsCanonicalFlatTable(ct!.Entry.Id);
-            if (isCanonicalComplexFlat
-                ? !string.Equals(ot!.Entry.Name[35..], ct!.Entry.Name[35..], StringComparison.Ordinal)
-                : !string.Equals(ot!.Entry.Name, ct!.Entry.Name, StringComparison.Ordinal))
+            bool isCanonicalVhFlat = oracleComplex.IsVersionHistoryFlatTable(ot!.Entry.Id) && candidateComplex.IsVersionHistoryFlatTable(ct!.Entry.Id);
+            bool tableNameMatches = isCanonicalVhFlat
+                ? ot!.Entry.Name.AsSpan(35).StartsWith("VersionHistory_", StringComparison.Ordinal)
+                    && ct!.Entry.Name.AsSpan(35).StartsWith("VersionHistory_", StringComparison.Ordinal)
+                : isCanonicalComplexFlat
+                    ? string.Equals(ot!.Entry.Name[35..], ct!.Entry.Name[35..], StringComparison.Ordinal)
+                    : string.Equals(ot!.Entry.Name, ct!.Entry.Name, StringComparison.Ordinal);
+            if (!tableNameMatches)
             {
                 addFinding(new StructuralFinding(
                     StructuralView.CatalogAndSchema,
                     "SchemaTableNameMismatch",
-                    $"table[{ot.Entry.Name}]",
-                    $"Table name casing differs: expected '{ot.Entry.Name}', actual '{ct.Entry.Name}'.",
+                    $"table[{ot!.Entry.Name}]",
+                    $"Table name casing differs: expected '{ot.Entry.Name}', actual '{ct!.Entry.Name}'.",
                     Expected: ot.Entry.Name,
                     Actual: ct.Entry.Name));
             }
 
-            CompareTableSchema(ot, ct, d, oracle.Profile!.IsAce && candidate.Profile!.IsAce, isCanonicalComplexFlat, oraclePageToName, candidatePageToName, addFinding);
-            ComparePropertyBlobs($"table[{ot.Entry.Name}].Properties", ot.Properties, ct.Properties, addFinding);
+            CompareTableSchema(ot!, ct!, d, oracle.Profile!.IsAce && candidate.Profile!.IsAce, isCanonicalComplexFlat, oracleComplex, candidateComplex, oraclePageToName, candidatePageToName, addFinding);
+            ComparePropertyBlobs($"table[{ot!.Entry.Name}].Properties", ot.Properties, ct!.Properties, addFinding);
         }
 
         CompareComplexColumns(oracleComplex, candidateComplex, addFinding);
@@ -252,6 +257,8 @@ public static partial class NativeImageComparison
         FormatDescriptor d,
         bool isAccdb,
         bool isCanonicalComplexFlat,
+        ComplexCatalogMap oracleComplex,
+        ComplexCatalogMap candidateComplex,
         Dictionary<uint, string> oraclePageToName,
         Dictionary<uint, string> candidatePageToName,
         Action<StructuralFinding> addFinding)
@@ -332,27 +339,28 @@ public static partial class NativeImageComparison
                 ColumnDescriptor oc = od.Columns[i];
                 ColumnDescriptor cc = cd.Columns[i];
                 string colPath = $"{tablePath}.col[{i}:{oc.Name}]";
-                string? colDiff = ColumnSignature(oc) == ColumnSignature(cc) ? null : "mismatch";
-                if (colDiff is not null)
+                string expColSig = ColumnSignature(oc, oracleComplex.CanonicalColumnName(ot.Entry.Id, oc.Name));
+                string actColSig = ColumnSignature(cc, candidateComplex.CanonicalColumnName(ct.Entry.Id, cc.Name));
+                if (expColSig != actColSig)
                 {
                     addFinding(new StructuralFinding(
                         StructuralView.CatalogAndSchema,
                         "SchemaColumnMismatch",
                         colPath,
                         $"Column definition differs at ordinal {i} of '{ot.Entry.Name}'.",
-                        Expected: ColumnSignature(oc),
-                        Actual: ColumnSignature(cc)));
+                        Expected: expColSig,
+                        Actual: actColSig));
                 }
             }
         }
 
         // Compare logical indexes by canonical Name (physical/logical index ordinals, random hex unnamed-PK/UNIQUE/FK
-        // names, and random 32-hex complex column index names may differ across ACE and CalcDb).
-        var oColsByPhys = ToSafeLookup(od.Columns, c => c.PhysicalNumber, c => c.Name);
-        var cColsByPhys = ToSafeLookup(cd.Columns, c => c.PhysicalNumber, c => c.Name);
-        var oIndexes = ToSafeLookup(od.LogicalIndexes, l => CanonicalIndexName(od, l, oColsByPhys, oraclePageToName), StringComparer.OrdinalIgnoreCase,
+        // names, and random 32-hex complex/VersionHistory column index names may differ across ACE and CalcDb).
+        var oColsByPhys = ToSafeLookup(od.Columns, c => c.PhysicalNumber, c => oracleComplex.CanonicalColumnName(ot.Entry.Id, c.Name));
+        var cColsByPhys = ToSafeLookup(cd.Columns, c => c.PhysicalNumber, c => candidateComplex.CanonicalColumnName(ct.Entry.Id, c.Name));
+        var oIndexes = ToSafeLookup(od.LogicalIndexes, l => CanonicalIndexName(ot.Entry.Id, od, l, oColsByPhys, oraclePageToName, oracleComplex), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"oracle.{tablePath}.index[{dup.Name}]", $"Oracle table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
-        var cIndexes = ToSafeLookup(cd.LogicalIndexes, l => CanonicalIndexName(cd, l, cColsByPhys, candidatePageToName), StringComparer.OrdinalIgnoreCase,
+        var cIndexes = ToSafeLookup(cd.LogicalIndexes, l => CanonicalIndexName(ct.Entry.Id, cd, l, cColsByPhys, candidatePageToName, candidateComplex), StringComparer.OrdinalIgnoreCase,
             dup => addFinding(new StructuralFinding(StructuralView.CatalogAndSchema, "SchemaDuplicateIndexName", $"{tablePath}.index[{dup.Name}]", $"Candidate table '{ot.Entry.Name}' has duplicate index name '{dup.Name}'.")));
 
         foreach (string ixName in oIndexes.Keys.Union(cIndexes.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
@@ -384,8 +392,8 @@ public static partial class NativeImageComparison
 
             PhysicalIndex? op = od.PhysicalOf(ol!);
             PhysicalIndex? cp = cd.PhysicalOf(cl!);
-            string expSig = IndexSignature(od, ol!, op, oColsByPhys, oraclePageToName, d);
-            string actSig = IndexSignature(cd, cl!, cp, cColsByPhys, candidatePageToName, d);
+            string expSig = IndexSignature(ot.Entry.Id, od, ol!, op, oColsByPhys, oraclePageToName, oracleComplex, d);
+            string actSig = IndexSignature(ct.Entry.Id, cd, cl!, cp, cColsByPhys, candidatePageToName, candidateComplex, d);
             if (expSig != actSig)
             {
                 addFinding(new StructuralFinding(
@@ -399,17 +407,19 @@ public static partial class NativeImageComparison
         }
     }
 
-    private static string ColumnSignature(ColumnDescriptor c) =>
+    private static string ColumnSignature(ColumnDescriptor c, string? canonicalName = null) =>
         string.Create(
             CultureInfo.InvariantCulture,
-            $"ord={c.Ordinal};name={c.Name};type={c.TypeCode};flags=0x{c.Flags:X2};ext=0x{c.ExtendedFlags:X2};fixed={c.IsFixed};auto={c.IsAutoNumber};fixOff={c.FixedOffset};varIdx={c.VariableIndex};len={c.Length};prec={c.NumericPrecision};scale={c.NumericScale};calc={c.CalculatedResultType?.ToString(CultureInfo.InvariantCulture) ?? "-"};sort={c.TextSort?.Identifier.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Reserved.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Version.ToString(CultureInfo.InvariantCulture) ?? "-"}");
+            $"ord={c.Ordinal};name={canonicalName ?? c.Name};type={c.TypeCode};flags=0x{c.Flags:X2};ext=0x{c.ExtendedFlags:X2};fixed={c.IsFixed};auto={c.IsAutoNumber};fixOff={c.FixedOffset};varIdx={c.VariableIndex};len={c.Length};prec={c.NumericPrecision};scale={c.NumericScale};calc={c.CalculatedResultType?.ToString(CultureInfo.InvariantCulture) ?? "-"};sort={c.TextSort?.Identifier.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Reserved.ToString(CultureInfo.InvariantCulture) ?? "-"}/{c.TextSort?.Version.ToString(CultureInfo.InvariantCulture) ?? "-"}");
 
     private static string IndexSignature(
+        int tableId,
         TableDefinition table,
         LogicalIndex l,
         PhysicalIndex? p,
         Dictionary<int, string> colsByPhys,
         Dictionary<uint, string> pageToTableName,
+        ComplexCatalogMap complex,
         FormatDescriptor d)
     {
         string relTable = l.RelatedTable == 0 ? "-" : pageToTableName.GetValueOrDefault(l.RelatedTable, $"page:{l.RelatedTable}");
@@ -421,15 +431,21 @@ public static partial class NativeImageComparison
         bool required = p?.Required(d.IndexDescriptor) ?? false;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"name={CanonicalIndexName(table, l, colsByPhys, pageToTableName)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
+            $"name={CanonicalIndexName(tableId, table, l, colsByPhys, pageToTableName, complex)};type={l.IndexType};unique={unique};ignoreNulls={ignoreNulls};disallowNull={required};relType={l.RelatedTableType};relTable={relTable};upd=0x{l.UpdateAction:X2};del=0x{l.DeleteAction:X2};cols=[{cols}]");
     }
 
     private static string CanonicalIndexName(
+        int tableId,
         TableDefinition table,
         LogicalIndex index,
         Dictionary<int, string> colsByPhys,
-        Dictionary<uint, string> pageToTableName)
+        Dictionary<uint, string> pageToTableName,
+        ComplexCatalogMap complex)
     {
+        if (complex.TryGetCanonicalIndexName(tableId, index.Name, out string? mappedIndexName))
+        {
+            return mappedIndexName!;
+        }
         if (IsGeneratedUnnamedPrimaryKeyName(index.Name))
         {
             if (index.IndexType == 1)
@@ -451,14 +467,19 @@ public static partial class NativeImageComparison
                 : string.Join(",", p.Columns.Select(c => colsByPhys.GetValueOrDefault(c.PhysicalNumber, $"#{c.PhysicalNumber}")));
             return $"(unnamed-foreign-key:{relTable}:{cols})";
         }
-        if (TryGetComplexIndexColumnName(table, index, out string? columnName))
+        if (TryGetComplexIndexColumnName(tableId, table, index, complex, out string? columnName))
         {
             return $"(complex-index:{columnName})";
         }
         return index.Name;
     }
 
-    private static bool TryGetComplexIndexColumnName(TableDefinition table, LogicalIndex index, out string? columnName)
+    private static bool TryGetComplexIndexColumnName(
+        int tableId,
+        TableDefinition table,
+        LogicalIndex index,
+        ComplexCatalogMap complex,
+        out string? columnName)
     {
         columnName = null;
         if (index.IndexType != 0)
@@ -480,13 +501,113 @@ public static partial class NativeImageComparison
                 break;
             }
         }
-        if (col is null || col.TypeCode != NativeTypes.Complex || !IsGeneratedComplexColumnIndexName(index.Name, col.Name))
+        if (col is null || col.TypeCode != NativeTypes.Complex)
+        {
+            return false;
+        }
+        if (IsGeneratedVersionHistoryColumnName(col.Name)
+            && (col.ExtendedFlags & 0x20) != 0
+            && IsGeneratedVersionHistoryIndexName(index.Name, col.Name))
+        {
+            columnName = complex.CanonicalColumnName(tableId, col.Name);
+            return true;
+        }
+        if (!IsGeneratedComplexColumnIndexName(index.Name, col.Name))
         {
             return false;
         }
         columnName = col.Name;
         return true;
     }
+
+    private static bool IsHex32(ReadOnlySpan<char> value)
+    {
+        if (value.Length != 32)
+        {
+            return false;
+        }
+        for (int i = 0; i < 32; i++)
+        {
+            if (!Uri.IsHexDigit(value[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsHyphenatedGuid36(ReadOnlySpan<char> value)
+    {
+        if (value.Length != 36
+            || value[8] != '-'
+            || value[13] != '-'
+            || value[18] != '-'
+            || value[23] != '-')
+        {
+            return false;
+        }
+        for (int i = 0; i < 36; i++)
+        {
+            if (i is 8 or 13 or 18 or 23)
+            {
+                continue;
+            }
+            if (!Uri.IsHexDigit(value[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Generated hidden VersionHistory complex column name on a host table with an AppendOnly Memo column:
+    /// <c>VersionHistory_{GUID36}</c> (<c>evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr</c>
+    /// <c>354891b4ce.a1</c>, <c>evidence/r-fix-cat-txn/create-cx-history-accdb</c>).
+    /// </summary>
+    internal static bool IsGeneratedVersionHistoryColumnName(string columnName) =>
+        columnName.Length == 51
+        && columnName.StartsWith("VersionHistory_", StringComparison.Ordinal)
+        && IsHyphenatedGuid36(columnName.AsSpan(15));
+
+    /// <summary>
+    /// Generated dynamic VersionHistory complex type system table: <c>MSysComplexTypeVH_{32-HEX}</c>
+    /// (<c>evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr</c> <c>354891b4ce.a1</c>).
+    /// </summary>
+    internal static bool IsGeneratedVersionHistoryTypeTableName(string tableName) =>
+        tableName.Length == 50
+        && tableName.StartsWith("MSysComplexTypeVH_", StringComparison.Ordinal)
+        && IsHex32(tableName.AsSpan(18));
+
+    /// <summary>
+    /// Generated VersionHistory timestamp column inside <c>MSysComplexTypeVH_*</c> and <c>f_*_VersionHistory_*</c>:
+    /// <c>Modified_{GUID36}</c>.
+    /// </summary>
+    internal static bool IsGeneratedVersionHistoryModifiedColumnName(string columnName) =>
+        columnName.Length == 45
+        && columnName.StartsWith("Modified_", StringComparison.Ordinal)
+        && IsHyphenatedGuid36(columnName.AsSpan(9));
+
+    /// <summary>
+    /// Generated hidden index name for a VersionHistory complex column on its host table:
+    /// either <c>VersionHistory_{GUID36[..16]}_{32-HEX}</c> (64 chars) or <c>{VersionHistory_GUID36}_{12-HEX}</c> (64 chars).
+    /// </summary>
+    internal static bool IsGeneratedVersionHistoryIndexName(string indexName, string vhColumnName)
+    {
+        if (!IsGeneratedVersionHistoryColumnName(vhColumnName) || indexName.Length != 64)
+        {
+            return false;
+        }
+        if (IsGeneratedComplexColumnIndexName(indexName, vhColumnName))
+        {
+            return true;
+        }
+        return indexName.AsSpan(0, 31).Equals(vhColumnName.AsSpan(0, 31), StringComparison.Ordinal)
+            && indexName[31] == '_'
+            && IsHex32(indexName.AsSpan(32, 32));
+    }
+
+    private static string Truncate64(string name) => name.Length <= 64 ? name : name[..64];
 
     /// <summary>
     /// Generated hidden index name for a complex column: <c>{ColumnName}_{32-HEX}</c> truncated to 64 characters
@@ -562,12 +683,17 @@ public static partial class NativeImageComparison
         int FlatIdColIndex,
         int FlatFkColIndex,
         int[] FlatPayloadColIndices,
-        int AttachmentFileDataColIndex = -1);
+        int AttachmentFileDataColIndex = -1,
+        int VersionHistoryModifiedColIndex = -1);
 
     private sealed class ComplexCatalogMap
     {
         public Dictionary<int, string> CanonicalFlatNamesById { get; } = [];
+        public HashSet<int> VersionHistoryFlatIds { get; } = [];
+        public Dictionary<int, string> CanonicalVhTypeNamesById { get; } = [];
         public Dictionary<string, string> CanonicalFlatNamesByRawName { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<int, Dictionary<string, string>> CanonicalColumnNamesByTableId { get; } = [];
+        public Dictionary<int, Dictionary<string, string>> CanonicalIndexNamesByTableId { get; } = [];
         public Dictionary<string, ComplexColumnEntry> EntriesByKey { get; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<int, List<ComplexTableBinding>> BindingsByParentId { get; } = [];
         public Dictionary<int, ComplexTableBinding> BindingsByFlatId { get; } = [];
@@ -577,6 +703,43 @@ public static partial class NativeImageComparison
             CanonicalFlatNamesById.TryGetValue(table.Entry.Id, out string? canonical) ? canonical : table.Entry.Name;
 
         public bool IsCanonicalFlatTable(int tableId) => CanonicalFlatNamesById.ContainsKey(tableId);
+
+        public bool IsVersionHistoryFlatTable(int tableId) => VersionHistoryFlatIds.Contains(tableId);
+
+        public void AddCanonicalColumnName(int tableId, string rawName, string canonicalName)
+        {
+            if (!CanonicalColumnNamesByTableId.TryGetValue(tableId, out Dictionary<string, string>? cols))
+            {
+                CanonicalColumnNamesByTableId[tableId] = cols = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+            cols.TryAdd(rawName, canonicalName);
+        }
+
+        public string CanonicalColumnName(int tableId, string columnName) =>
+            CanonicalColumnNamesByTableId.TryGetValue(tableId, out Dictionary<string, string>? cols)
+            && cols.TryGetValue(columnName, out string? canonical)
+                ? canonical
+                : columnName;
+
+        public void AddCanonicalIndexName(int tableId, string rawName, string canonicalName)
+        {
+            if (!CanonicalIndexNamesByTableId.TryGetValue(tableId, out Dictionary<string, string>? indexes))
+            {
+                CanonicalIndexNamesByTableId[tableId] = indexes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
+            indexes.TryAdd(rawName, canonicalName);
+        }
+
+        public bool TryGetCanonicalIndexName(int tableId, string indexName, out string? canonical)
+        {
+            if (CanonicalIndexNamesByTableId.TryGetValue(tableId, out Dictionary<string, string>? indexes)
+                && indexes.TryGetValue(indexName, out canonical))
+            {
+                return true;
+            }
+            canonical = null;
+            return false;
+        }
 
         public string CanonicalizeFlatName(string tableName) =>
             CanonicalFlatNamesByRawName.TryGetValue(tableName, out string? canonical) ? canonical : tableName;
@@ -656,16 +819,19 @@ public static partial class NativeImageComparison
         var map = new ComplexCatalogMap();
         InspectedTable? cc = null;
         int attachmentTypeObjectId = -1;
+        var systemTablesById = new Dictionary<int, InspectedTable>(report.SystemTables.Count);
         for (int i = 0; i < report.SystemTables.Count; i++)
         {
-            string sysName = report.SystemTables[i].Entry.Name;
+            InspectedTable sysTable = report.SystemTables[i];
+            systemTablesById.TryAdd(sysTable.Entry.Id, sysTable);
+            string sysName = sysTable.Entry.Name;
             if (string.Equals(sysName, "MSysComplexColumns", StringComparison.OrdinalIgnoreCase))
             {
-                cc = report.SystemTables[i];
+                cc = sysTable;
             }
             else if (string.Equals(sysName, "MSysComplexType_Attachment", StringComparison.OrdinalIgnoreCase))
             {
-                attachmentTypeObjectId = report.SystemTables[i].Entry.Id;
+                attachmentTypeObjectId = sysTable.Entry.Id;
             }
         }
         if (cc is null)
@@ -757,11 +923,52 @@ public static partial class NativeImageComparison
                 continue;
             }
 
-            string canonicalFlat = $"(complex-flat:{parentTable.Entry.Name}.{colName})";
-            string key = $"{parentTable.Entry.Name}.{colName}";
+            bool isVersionHistory = IsGeneratedVersionHistoryColumnName(colName) && (complexCol.ExtendedFlags & 0x20) != 0;
+            string canonicalColName = colName;
+            string typeObjSig = complexTypeId.ToString(CultureInfo.InvariantCulture);
+            InspectedTable? vhTypeTable = null;
+            int vhFlatModifiedColIndex = -1;
+
+            if (isVersionHistory)
+            {
+                if (!systemTablesById.TryGetValue((int)complexTypeId, out vhTypeTable)
+                    || !IsGeneratedVersionHistoryTypeTableName(vhTypeTable.Entry.Name)
+                    || (vhTypeTable.Entry.Flags & unchecked((int)0x80000000)) == 0)
+                {
+                    map.MalformedEntries.Add((
+                        "SchemaComplexColumnsBadTypeObject",
+                        $"MSysComplexColumns[{parentTable.Entry.Name}.{colName}]",
+                        $"VersionHistory entry '{parentTable.Entry.Name}.{colName}' ComplexTypeObjectID={complexTypeId} does not resolve to a valid MSysComplexTypeVH_<32hex> system table."));
+                    continue;
+                }
+                if (!TryBuildVersionHistoryTypeSignature(vhTypeTable, out string vhTypeSchemaSig, out string? vhTypeError))
+                {
+                    map.MalformedEntries.Add((
+                        "SchemaComplexColumnsBadTypeObject",
+                        $"MSysComplexColumns[{parentTable.Entry.Name}.{colName}]",
+                        $"VersionHistory type table '{vhTypeTable.Entry.Name}' is malformed: {vhTypeError}"));
+                    continue;
+                }
+
+                canonicalColName = "VersionHistory_<guid>";
+                typeObjSig = $"MSysComplexTypeVH({vhTypeSchemaSig})";
+
+                string canonicalVhType = $"(complex-vh-type:{parentTable.Entry.Name})";
+                if (!map.CanonicalVhTypeNamesById.TryAdd(vhTypeTable.Entry.Id, canonicalVhType))
+                {
+                    map.MalformedEntries.Add((
+                        "SchemaComplexColumnsDuplicate",
+                        $"MSysComplexColumns[{parentTable.Entry.Name}.{canonicalColName}]",
+                        $"Duplicate MSysComplexColumns VersionHistory type table id {vhTypeTable.Entry.Id}."));
+                    continue;
+                }
+            }
+
+            string canonicalFlat = $"(complex-flat:{parentTable.Entry.Name}.{canonicalColName})";
+            string key = $"{parentTable.Entry.Name}.{canonicalColName}";
             string sig = string.Create(
                 CultureInfo.InvariantCulture,
-                $"parent={parentTable.Entry.Name};col={colName};complexId={complexId};typeObjId={complexTypeId};flat={canonicalFlat}");
+                $"parent={parentTable.Entry.Name};col={canonicalColName};complexId={complexId};typeObjId={typeObjSig};flat={canonicalFlat}");
             if (!map.CanonicalFlatNamesById.TryAdd(flatId, canonicalFlat))
             {
                 map.MalformedEntries.Add(("SchemaComplexColumnsDuplicate", $"MSysComplexColumns[{key}]", $"Duplicate MSysComplexColumns flat table id {flatId}."));
@@ -772,6 +979,54 @@ public static partial class NativeImageComparison
             {
                 map.MalformedEntries.Add(("SchemaComplexColumnsDuplicate", $"MSysComplexColumns[{key}]", $"Duplicate MSysComplexColumns entry '{key}'."));
                 continue;
+            }
+            if (isVersionHistory)
+            {
+                map.VersionHistoryFlatIds.Add(flatId);
+                map.AddCanonicalColumnName(parentTable.Entry.Id, colName, canonicalColName);
+
+                string expectedAceIdCol = Truncate64($"_{colName}");
+                string expectedLegacyIdCol = Truncate64($"h_{colName}");
+                string expectedFkCol = Truncate64($"{parentTable.Entry.Name}_{colName}");
+                string canonicalFkCol = $"{parentTable.Entry.Name}_VersionHistory_<guid>";
+                int modCount = 0;
+                for (int fi = 0; fi < flatTable.Definition.Columns.Count; fi++)
+                {
+                    ColumnDescriptor fc = flatTable.Definition.Columns[fi];
+                    if (string.Equals(fc.Name, expectedAceIdCol, StringComparison.Ordinal)
+                        && fc.TypeCode == NativeTypes.Long
+                        && (fc.ExtendedFlags & 0x08) != 0)
+                    {
+                        map.AddCanonicalColumnName(flatId, fc.Name, "_VersionHistory_<guid>");
+                        map.AddCanonicalIndexName(flatId, fc.Name, "_VersionHistory_<guid>");
+                    }
+                    else if (string.Equals(fc.Name, expectedLegacyIdCol, StringComparison.Ordinal)
+                        && fc.TypeCode == NativeTypes.Long
+                        && (fc.ExtendedFlags & 0x08) != 0)
+                    {
+                        // Distinct from ACE's "_VersionHistory_<guid>" so a real prefix mismatch still fails against ACE.
+                        map.AddCanonicalColumnName(flatId, fc.Name, "h_VersionHistory_<guid>");
+                        map.AddCanonicalIndexName(flatId, fc.Name, "h_VersionHistory_<guid>");
+                    }
+                    else if (string.Equals(fc.Name, expectedFkCol, StringComparison.Ordinal)
+                        && fc.TypeCode == NativeTypes.Long
+                        && (fc.ExtendedFlags & 0x04) != 0)
+                    {
+                        map.AddCanonicalColumnName(flatId, fc.Name, canonicalFkCol);
+                    }
+                    else if (IsGeneratedVersionHistoryModifiedColumnName(fc.Name)
+                        && fc.TypeCode == NativeTypes.DateTime
+                        && (fc.ExtendedFlags & 0x0C) == 0)
+                    {
+                        vhFlatModifiedColIndex = fi;
+                        modCount++;
+                        map.AddCanonicalColumnName(flatId, fc.Name, "Modified_<guid>");
+                    }
+                }
+                if (modCount != 1)
+                {
+                    vhFlatModifiedColIndex = -1;
+                }
             }
             if (TryFindFlatKeyColumns(flatTable.Definition, out int flatIdCol, out int flatFkCol, out int[] flatPayloadCols))
             {
@@ -786,15 +1041,19 @@ public static partial class NativeImageComparison
                         attachmentFileDataCol = fdIdx;
                     }
                 }
+                int vhModifiedCol = isVersionHistory && vhFlatModifiedColIndex >= 0 && flatPayloadCols.Contains(vhFlatModifiedColIndex)
+                    ? vhFlatModifiedColIndex
+                    : -1;
                 var binding = new ComplexTableBinding(
                     parentTable,
-                    colName,
+                    canonicalColName,
                     complexColIndex,
                     flatTable,
                     flatIdCol,
                     flatFkCol,
                     flatPayloadCols,
-                    attachmentFileDataCol);
+                    attachmentFileDataCol,
+                    vhModifiedCol);
                 map.BindingsByFlatId[flatId] = binding;
                 if (!map.BindingsByParentId.TryGetValue(conceptualId, out List<ComplexTableBinding>? parentList))
                 {
@@ -804,6 +1063,40 @@ public static partial class NativeImageComparison
             }
         }
         return map;
+    }
+
+    private static bool TryBuildVersionHistoryTypeSignature(
+        InspectedTable vhTypeTable,
+        out string signature,
+        out string? error)
+    {
+        signature = string.Empty;
+        error = null;
+        TableDefinition def = vhTypeTable.Definition;
+        int modCount = 0;
+        var colSigs = new List<string>(def.Columns.Count);
+        for (int i = 0; i < def.Columns.Count; i++)
+        {
+            ColumnDescriptor col = def.Columns[i];
+            if (IsGeneratedVersionHistoryModifiedColumnName(col.Name) && col.TypeCode == NativeTypes.DateTime)
+            {
+                modCount++;
+                colSigs.Add(ColumnSignature(col, "Modified_<guid>"));
+            }
+            else
+            {
+                colSigs.Add(ColumnSignature(col));
+            }
+        }
+        if (modCount != 1)
+        {
+            error = $"expected exactly 1 Modified_<GUID> DateTime column, found {modCount}.";
+            return false;
+        }
+        signature = string.Create(
+            CultureInfo.InvariantCulture,
+            $"flags=0x{unchecked((uint)vhTypeTable.Entry.Flags):X8};tableType={def.TableType};cols=[{string.Join("|", colSigs)}]");
+        return true;
     }
 
     private static int FindColumnValueIndex(TableDefinition def, string name)
@@ -1536,11 +1829,13 @@ public static partial class NativeImageComparison
             short type = (short)row.Values[typeIdx].Integer;
             string canonicalName = complex.CanonicalFlatNamesById.TryGetValue(id, out string? flat)
                 ? flat
-                : type == 5 && helpers.CanonicalNamesById.TryGetValue(id, out string? helperName)
-                    ? helperName
-                    : type == 8 && generatedRelNames.TryGetValue(rawName, out string? canonicalRel)
-                        ? canonicalRel
-                        : rawName;
+                : complex.CanonicalVhTypeNamesById.TryGetValue(id, out string? vhType)
+                    ? vhType
+                    : type == 5 && helpers.CanonicalNamesById.TryGetValue(id, out string? helperName)
+                        ? helperName
+                        : type == 8 && generatedRelNames.TryGetValue(rawName, out string? canonicalRel)
+                            ? canonicalRel
+                            : rawName;
             NativeValue ownerVal = row.Values[ownerIdx];
             byte[]? unmasked2 = ownerVal.Kind != NativeKind.Null
                 && ownerVal.Bytes is { Length: 2 } ob
@@ -1881,8 +2176,8 @@ public static partial class NativeImageComparison
                 // Verify referential integrity / symmetric orphan flat rows on both sides, then compare payload columns only
                 // so internal ComplexID and flat-table surrogate PK numbering differences never cause false mismatches.
                 CheckComplexFlatOrphans(oFlat, cFlat, digest, addFinding);
-                left = BuildSortedFlatPayloadRowKeys(ot.Rows, oFlat.FlatPayloadColIndices, oFlat.AttachmentFileDataColIndex, digest);
-                right = BuildSortedFlatPayloadRowKeys(ct.Rows, cFlat.FlatPayloadColIndices, cFlat.AttachmentFileDataColIndex, digest);
+                left = BuildSortedFlatPayloadRowKeys(ot.Rows, oFlat.FlatPayloadColIndices, oFlat.AttachmentFileDataColIndex, oFlat.VersionHistoryModifiedColIndex, digest);
+                right = BuildSortedFlatPayloadRowKeys(ct.Rows, cFlat.FlatPayloadColIndices, cFlat.AttachmentFileDataColIndex, cFlat.VersionHistoryModifiedColIndex, digest);
             }
             else if (oracleComplex.BindingsByParentId.TryGetValue(ot.Entry.Id, out List<ComplexTableBinding>? oParentBindings)
                 && candidateComplex.BindingsByParentId.TryGetValue(ct.Entry.Id, out List<ComplexTableBinding>? cParentBindings)
@@ -2036,7 +2331,7 @@ public static partial class NativeImageComparison
             NativeValue idVal = flatRow.Values[binding.FlatIdColIndex];
             if (idVal.Kind != NativeKind.Long || !referencedIds.Contains(idVal.Integer))
             {
-                byte[] payload = EncodeProjectedRow(flatRow.Values, binding.FlatPayloadColIndices, binding.AttachmentFileDataColIndex);
+                byte[] payload = EncodeProjectedRow(flatRow.Values, binding.FlatPayloadColIndices, binding.AttachmentFileDataColIndex, binding.VersionHistoryModifiedColIndex);
                 orphans.Add(new OrphanFlatRow(
                     idVal.Kind == NativeKind.Long,
                     idVal.Kind == NativeKind.Long ? idVal.Integer : 0L,
@@ -2076,10 +2371,15 @@ public static partial class NativeImageComparison
         return c != 0 ? c : x.PayloadBytes.AsSpan().SequenceCompareTo(y.PayloadBytes);
     }
 
-    private static byte[] EncodeProjectedRow(NativeValue[] values, int[] indices, int attachmentFileDataColIndex = -1)
+    private static byte[] EncodeProjectedRow(
+        NativeValue[] values,
+        int[] indices,
+        int attachmentFileDataColIndex = -1,
+        int versionHistoryModifiedColIndex = -1)
     {
         NativeValue[] projected = new NativeValue[indices.Length];
         int projectedFileDataIdx = -1;
+        int projectedVhModifiedIdx = -1;
         for (int i = 0; i < indices.Length; i++)
         {
             projected[i] = values[indices[i]];
@@ -2087,20 +2387,25 @@ public static partial class NativeImageComparison
             {
                 projectedFileDataIdx = i;
             }
+            if (indices[i] == versionHistoryModifiedColIndex)
+            {
+                projectedVhModifiedIdx = i;
+            }
         }
-        return EncodeCanonicalRowCore(projected, projectedFileDataIdx);
+        return EncodeCanonicalRowCore(projected, projectedFileDataIdx, projectedVhModifiedIdx);
     }
 
     private static List<(ulong Digest, byte[] Bytes, InspectedRow Row)> BuildSortedFlatPayloadRowKeys(
         IReadOnlyList<InspectedRow> rows,
         int[] payloadIndices,
         int attachmentFileDataColIndex,
+        int versionHistoryModifiedColIndex,
         RowDigest digest)
     {
         var list = new List<(ulong, byte[], InspectedRow)>(rows.Count);
         foreach (InspectedRow r in rows)
         {
-            byte[] encoded = EncodeProjectedRow(r.Values, payloadIndices, attachmentFileDataColIndex);
+            byte[] encoded = EncodeProjectedRow(r.Values, payloadIndices, attachmentFileDataColIndex, versionHistoryModifiedColIndex);
             list.Add((digest(encoded), encoded, r));
         }
         list.Sort(static (x, y) => CompareKeys(x, y));
@@ -2127,7 +2432,7 @@ public static partial class NativeImageComparison
                 {
                     byId[idVal.Integer] = payloads = [];
                 }
-                payloads.Add(EncodeProjectedRow(flatRow.Values, b.FlatPayloadColIndices, b.AttachmentFileDataColIndex));
+                payloads.Add(EncodeProjectedRow(flatRow.Values, b.FlatPayloadColIndices, b.AttachmentFileDataColIndex, b.VersionHistoryModifiedColIndex));
             }
             foreach (List<byte[]> payloads in byId.Values)
             {
@@ -2200,9 +2505,12 @@ public static partial class NativeImageComparison
     /// tags, exact float/date bits, Decimal sign/magnitude/scale, exact UTF-16 code units, and exact binary payloads.
     /// </summary>
     public static byte[] EncodeCanonicalRow(IReadOnlyList<NativeValue> values) =>
-        EncodeCanonicalRowCore(values, attachmentFileDataIndex: -1);
+        EncodeCanonicalRowCore(values, attachmentFileDataIndex: -1, versionHistoryModifiedColIndex: -1);
 
-    private static byte[] EncodeCanonicalRowCore(IReadOnlyList<NativeValue> values, int attachmentFileDataIndex)
+    private static byte[] EncodeCanonicalRowCore(
+        IReadOnlyList<NativeValue> values,
+        int attachmentFileDataIndex,
+        int versionHistoryModifiedColIndex)
     {
         using var stream = new MemoryStream();
         Span<byte> buf = stackalloc byte[8];
@@ -2212,6 +2520,18 @@ public static partial class NativeImageComparison
         for (int idx = 0; idx < values.Count; idx++)
         {
             NativeValue v = values[idx];
+            if (idx == versionHistoryModifiedColIndex
+                && v.Kind == NativeKind.DateTime
+                && double.IsFinite(BitConverter.Int64BitsToDouble(unchecked((long)v.Bits))))
+            {
+                // Canonical tag 0xFB (distinct from all NativeKind tags, 0xFC, 0xFD, and 0xFE) for a valid finite
+                // DateTime wall-clock timestamp in a verified VersionHistory Modified_<GUID> column (R-COMPLEX-1,
+                // II-15 §14; evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr
+                // 354891b4ce.a1 after-cx-src-close & after-cx-compact). Null, NaN/Inf, or non-DateTime values fall
+                // through to raw encoding so nullability or type corruption is never hidden.
+                stream.WriteByte(0xFB);
+                continue;
+            }
             if (idx == attachmentFileDataIndex
                 && TryCanonicalizeCompressedAttachmentFileData(v, out uint uncompressedLen, out byte[]? decompressed))
             {

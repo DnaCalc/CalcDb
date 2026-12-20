@@ -56,10 +56,13 @@ public sealed unsafe class Wave139ComQueryDefAndIdentityTests : IDisposable
         }
     }
 
-    private DBEngineObject CreateEngine()
+    private DBEngineObject CreateEngine(ulong bindingIdentity = 0xDA0_1392)
     {
         nint engine;
-        Assert.Equal(0, DBEngineObject.Create(_engine.Binding, 0, NativeRoute.IidIDispatch, &engine));
+        var binding = bindingIdentity == 0xDA0_1392
+            ? _engine.Binding
+            : new HostBinding(bindingIdentity, Standalone: true, 0, 0, 0, 0, 0);
+        Assert.Equal(0, DBEngineObject.Create(binding, 0, NativeRoute.IidIDispatch, &engine));
         _held.Add(engine);
         return ComObject.Recover<DBEngineObject>(engine);
     }
@@ -543,7 +546,8 @@ public sealed unsafe class Wave139ComQueryDefAndIdentityTests : IDisposable
         Assert.False(AdoSqlText.TryParseSelectIdentity("SELECT @@IDENTITY AS " + new string('A', 65), out _, out _));
 
         // Gate 4 Finding 6A: non-empty string lookup on unaliased DAO SELECT @@IDENTITY refuses by name instead of silent 3265.
-        DatabaseObject dbCheck = As<DatabaseObject>(Method(eng, "OpenDatabase", path, false, true));
+        DBEngineObject engCheck = CreateEngine(0xDA0_1392_0001);
+        DatabaseObject dbCheck = As<DatabaseObject>(Method(engCheck, "OpenDatabase", path, false, true));
         IdentityRecordsetObject rsUnaliased = As<IdentityRecordsetObject>(Method(dbCheck, "OpenRecordset", "SELECT @@IDENTITY", 4));
         IdentityFieldsObject fsUnaliased = As<IdentityFieldsObject>(Get(rsUnaliased, "Fields"));
         AssertNotModelled(Get(fsUnaliased, "Item", "Expr1000"), "NotModelled.IdentityFieldLookupByName");
@@ -553,8 +557,9 @@ public sealed unsafe class Wave139ComQueryDefAndIdentityTests : IDisposable
         Assert.Null(Method(cn, "Close").Failure);
 
         // Negative boundaries: Jet 4 MDB DAO unaliased Name/Size and ADO SELECT @@IDENTITY AS NewId refuse by name (Gate 4 Finding 1 & 2).
+        DBEngineObject engMdb = CreateEngine(0xDA0_1392_0002);
         string mdbPath = Path.Combine(_dir, "q83-identity-mdb.mdb");
-        DatabaseObject mdb = As<DatabaseObject>(Method(eng, "CreateDatabase", mdbPath, DbLangGeneral, DbVersion40));
+        DatabaseObject mdb = As<DatabaseObject>(Method(engMdb, "CreateDatabase", mdbPath, DbLangGeneral, DbVersion40));
         Assert.Null(Method(mdb, "Execute", "CREATE TABLE Items (ID COUNTER PRIMARY KEY, Label TEXT(20))", DbFailOnError).Failure);
         IdentityRecordsetObject rsMdbDao = As<IdentityRecordsetObject>(Method(mdb, "OpenRecordset", "SELECT @@IDENTITY", 4));
         IdentityFieldObject fMdbDao = As<IdentityFieldObject>(Get(As<IdentityFieldsObject>(Get(rsMdbDao, "Fields")), "Item", 0));

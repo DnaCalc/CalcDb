@@ -137,20 +137,18 @@ internal sealed unsafe class DatabaseObject : DaoObject
     internal int ExternalCatalogEpoch { get; private set; }
 
     /// <summary>
-    /// Last AutoNumber value generated on this Database handle (<c>SELECT @@IDENTITY</c>; initially 0; updated by
-    /// <c>INSERT</c> / <c>AddNew</c>+<c>Update</c> and <c>options: 0</c> Check-consumed AutoNumber inserts, preserved
-    /// across failed <c>3022</c>/<c>CancelUpdate</c>/<c>Rollback</c>; <c>r-q-fmt-sort/auto-*</c>,
-    /// <c>r-fix-cat-txn/write-alloc-counter-rollback-readid</c>, <c>r-q31-sql-check-2/autonum-viol-dao-nofail-identity</c>).
+    /// Resolve <c>SELECT @@IDENTITY</c> through this Database's owning Workspace
+    /// (<c>evidence/r-q55-cat-pct/ddl-alter-col-counter-accdb</c> <c>r-q55-cat-pct-ddl-alter-col-counter-accdb-v2.a1</c> calls 6-42,
+    /// <c>evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion</c> <c>b14a7ad016.a1</c> calls 23-100,
+    /// <c>evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb</c> <c>30b822f478.a1</c> calls 12-51,
+    /// <c>r-q-fmt-sort/auto-*</c>, <c>r-fix-cat-txn/write-alloc-counter-rollback-readid</c>,
+    /// <c>r-q31-sql-check-2/autonum-viol-dao-nofail-identity</c>).
     /// </summary>
-    internal int LastIdentity { get; private set; }
+    internal bool TryResolveLastIdentity(out int value, out Failure? refusal) =>
+        _workspace.TryResolveLastIdentity(this, out value, out refusal);
 
-    internal bool LastIdentityNotModelled { get; private set; }
-
-    internal void RecordLastIdentity(int value)
-    {
-        LastIdentity = value;
-        LastIdentityNotModelled = false;
-    }
+    internal void RecordLastIdentity(int value) =>
+        _workspace.RecordLastIdentity(this, value);
 
     internal void RecordInsertedIdentity(Isam.Edit.EditFrame frame, Isam.Edit.UpdateOutcome outcome, bool explicitAutoNumberPut)
     {
@@ -160,12 +158,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             if (explicitAutoNumberPut)
             {
-                LastIdentityNotModelled = true;
+                _workspace.RecordLastIdentityNotModelled(this);
             }
             else
             {
-                LastIdentity = (int)change.Values[autoCol.Ordinal].Integer;
-                LastIdentityNotModelled = false;
+                _workspace.RecordLastIdentity(this, (int)change.Values[autoCol.Ordinal].Integer);
             }
         }
     }

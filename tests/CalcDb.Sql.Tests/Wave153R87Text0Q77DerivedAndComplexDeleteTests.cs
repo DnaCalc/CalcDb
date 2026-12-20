@@ -219,9 +219,8 @@ public sealed class Wave153R87Text0Q77DerivedAndComplexDeleteTests
         Assert.Empty(Inspector.Inspect(compacted.Image!, D).Problems);
 
         NativeImageVerdict compactVerdict = NativeImageComparison.Compare(cxCompactExp, compacted.Image!, D);
-        Assert.DoesNotContain(compactVerdict.Findings, static f => f.Code != "SchemaComplexColumnMismatch");
-        Assert.Single(compactVerdict.Findings);
-        Assert.Contains("VersionHistory_", compactVerdict.Findings[0].Path, StringComparison.Ordinal);
+        Assert.Equal(ComparisonStatus.Matched, compactVerdict.Status);
+        Assert.Empty(compactVerdict.Findings);
         foreach (InspectedTable aceTable in compactVerdict.OracleReport!.UserTables)
         {
             InspectedTable ourTable = compactVerdict.CandidateReport!.UserTables.Single(t => t.Entry.Name == aceTable.Entry.Name);

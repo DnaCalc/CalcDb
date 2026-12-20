@@ -262,8 +262,19 @@ public sealed unsafe class Wave39ComDaoIdentityAndQueryDefTests : IDisposable
         Assert.Null(Method(rs, "Close").Failure);
         Assert.Null(Method(db, "Close").Failure);
 
-        // New Database open starts fresh at 0.
-        DatabaseObject dbFresh = As<DatabaseObject>(Method(engine, "OpenDatabase", path, false, false));
+        // Reopening the same ACCDB file read/write on the same DBEngine/default Workspace persists @@IDENTITY (51)
+        // (evidence/r-q55-cat-pct/ddl-alter-col-counter-accdb r-q55-cat-pct-ddl-alter-col-counter-accdb-v2.a1 calls 6-42;
+        //  evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion b14a7ad016.a1 calls 23-100).
+        DatabaseObject dbReopen = As<DatabaseObject>(Method(engine, "OpenDatabase", path, false, false));
+        Assert.Equal(51, ReadDaoIdentity(dbReopen));
+        Assert.Null(Method(dbReopen, "Close").Failure);
+
+        // A fresh DBEngine starts at 0 (evidence/r-q83-ready-gate/select-identity-dao-and-ado-accdb 30b822f478.a1 calls 12-23).
+        nint freshEnginePtr;
+        Assert.Equal(0, DBEngineObject.Create(new HostBinding(0xDA0_0390_0001, Standalone: true, 0, 0, 0, 0, 0), 0, NativeRoute.IidIDispatch, &freshEnginePtr));
+        _held.Add(freshEnginePtr);
+        DBEngineObject freshEngine = ComObject.Recover<DBEngineObject>(freshEnginePtr);
+        DatabaseObject dbFresh = As<DatabaseObject>(Method(freshEngine, "OpenDatabase", path, false, false));
         Assert.Equal(0, ReadDaoIdentity(dbFresh));
         Assert.Null(Method(dbFresh, "Close").Failure);
 
