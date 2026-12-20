@@ -1151,6 +1151,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 {
                     return NotWritten($"calculated column {c.Name}: fixed calculated-column insert is not written");
                 }
+                if ((c.ExtendedFlags & 0x80) == 0 && v.Kind == NativeKind.Null)
+                {
+                    // evidence/r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb (862886c39b.a1 p4 page 46):
+                    // an invalidated calculated column (ExtendedFlags 0x40, bit 0x80 cleared) stores raw NULL (0 bytes,
+                    // null-bitmap bit 0) on INSERT instead of the 23-byte calculated NULL wrapper.
+                    encoded[i] = EncodedField.Null;
+                    continue;
+                }
                 if (!FieldEncoder.TryEncodeCalculated(v, c, _d, out encoded[i], out string? calcFailure))
                 {
                     return NotWritten($"field {c.Name}: {calcFailure}");

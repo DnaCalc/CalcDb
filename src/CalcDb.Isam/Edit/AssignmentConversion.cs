@@ -152,10 +152,10 @@ public static unsafe class AssignmentConversion
     /// Convert the evaluated <see cref="NativeVariant"/> of a calculated column expression into the native row value for
     /// <paramref name="resultType"/> (<see cref="ColumnDescriptor.CalculatedResultType"/>).
     /// </summary>
-    internal static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid) =>
+    public static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid) =>
         ConvertCalculated(incoming, resultType, lcid, out _);
 
-    internal static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid, out int? aceRuntimeError)
+    public static ConversionResult ConvertCalculated(in NativeVariant incoming, byte resultType, uint lcid, out int? aceRuntimeError)
     {
         aceRuntimeError = null;
         VarType vt = incoming.Type;

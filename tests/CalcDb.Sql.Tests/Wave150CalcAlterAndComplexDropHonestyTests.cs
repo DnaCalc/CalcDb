@@ -12,10 +12,13 @@ namespace CalcDb.Sql.Tests;
 /// shared ACCDB SQL <c>ALTER TABLE ... ALTER COLUMN</c> on a table whose calculated column references a missing/renamed
 /// field fails DAO <c>3799</c> (<c>"Could not find field 'A'."</c>) with 0 bytes written; valid calculated-table and
 /// non-SQL/exclusive/non-type-change neighbours refuse honestly as <c>NotModelled.DdlAlterColumnOnCalculatedTable</c>.</item>
-/// <item><c>evidence/r-cplx-rebuild/desc-rename-drop</c> (<c>3644cd1ae0.a1</c> calls 17, 50, 83, 99, 111) and
-/// <c>evidence/r-fix-cat-txn/cx-drop-complex-column-refreshed</c> (<c>fbd01cceae.a1</c>): <c>ALTER TABLE ... DROP COLUMN</c>
-/// on a complex (<c>0x12</c>) column refuses honestly as <c>NotModelled.DdlDropComplexColumn</c> (instead of falsely
-/// raising ACE <c>3280</c> from its internal complex index) while regular indexed columns still raise <c>3280</c>.</item>
+/// <item><c>evidence/r-cplx-rebuild/desc-rename-drop</c> (<c>3644cd1ae0.a1</c> calls 17, 50, 83, 99, 111),
+/// <c>evidence/r-fix-cat-txn/cx-drop-complex-column-refreshed</c> (<c>fbd01cceae.a1</c>), and
+/// <c>evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb</c> (<c>a2871bf4f5.a1</c>): shared ACCDB SQL
+/// <c>ALTER TABLE ... DROP COLUMN</c> on trailing complex (<c>0x12</c>) columns succeeds while unrecorded neighbours
+/// (DAO/ADO routes, non-trailing complex columns, etc.) refuse honestly as <c>NotModelled.DdlDropComplexColumn</c>
+/// (instead of falsely raising ACE <c>3280</c> from internal complex indexes) and regular indexed columns still raise
+/// <c>3280</c>.</item>
 /// </list>
 /// </summary>
 public sealed class Wave150CalcAlterAndComplexDropHonestyTests
@@ -141,33 +144,26 @@ public sealed class Wave150CalcAlterAndComplexDropHonestyTests
 
         byte[] beforeDrops = db.Image.Snapshot();
 
-        // Call 99: ALTER TABLE T2 DROP COLUMN Extra -> NotModelled.DdlDropComplexColumn (never false 3280), 0 B written.
-        ActionOutcome dropExtra = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN Extra", db);
-        Assert.False(dropExtra.Succeeded);
-        Assert.NotNull(dropExtra.Failure);
-        Assert.True(dropExtra.Failure!.IsNotModelled);
-        Assert.Equal("NotModelled.DdlDropComplexColumn", dropExtra.Failure.NotModelled);
-        Assert.Equal(beforeDrops, db.Image.Snapshot());
-
-        // Call 111: ALTER TABLE T2 DROP COLUMN Tags2 -> NotModelled.DdlDropComplexColumn (never false 3280), 0 B written.
-        ActionOutcome dropTags2 = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN Tags2", db);
-        Assert.False(dropTags2.Succeeded);
-        Assert.NotNull(dropTags2.Failure);
-        Assert.True(dropTags2.Failure!.IsNotModelled);
-        Assert.Equal("NotModelled.DdlDropComplexColumn", dropTags2.Failure.NotModelled);
-        Assert.Equal(beforeDrops, db.Image.Snapshot());
-
-        // Gate 4 Finding 1: direct SchemaWriter.AlterDropColumn (SQL and DAO routes) also refuses Complex (0x12)
-        // columns as NotModelled.DdlDropComplexColumn before the 3280 index check, writing 0 B.
+        // Unrecorded neighbours (DAO route, ADO route, exclusive session, non-trailing Tags2) refuse honestly as
+        // NotModelled.DdlDropComplexColumn before the 3280 index check, writing 0 B.
         SchemaWriter swDirect = db.OpenSchemaWriter(out _)!;
-        foreach (SchemaRoute route in new[] { SchemaRoute.Sql, SchemaRoute.Dao })
-        {
-            SchemaOutcome directDrop = swDirect.AlterDropColumn(db.Workspace, new AlterDropColumnRequest("T2", "Extra", route), db.NowDateBits());
-            Assert.False(directDrop.Succeeded);
-            Assert.Null(directDrop.Refused?.Error);
-            Assert.StartsWith("NotModelled.DdlDropComplexColumn:", directDrop.Refused?.NotWritten, StringComparison.Ordinal);
-            Assert.Equal(beforeDrops, db.Image.Snapshot());
-        }
+        SchemaOutcome daoDrop = swDirect.AlterDropColumn(db.Workspace, new AlterDropColumnRequest("T2", "Extra", SchemaRoute.Dao), db.NowDateBits());
+        Assert.False(daoDrop.Succeeded);
+        Assert.Null(daoDrop.Refused?.Error);
+        Assert.StartsWith("NotModelled.DdlDropComplexColumn:", daoDrop.Refused?.NotWritten, StringComparison.Ordinal);
+        Assert.Equal(beforeDrops, db.Image.Snapshot());
+
+        ActionOutcome adoDrop = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN Extra", db, source: ActionErrorSource.Ado);
+        Assert.False(adoDrop.Succeeded);
+        Assert.True(adoDrop.Failure!.IsNotModelled);
+        Assert.Equal("NotModelled.DdlDropComplexColumn", adoDrop.Failure.NotModelled);
+        Assert.Equal(beforeDrops, db.Image.Snapshot());
+
+        ActionOutcome nonTrailingDrop = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN Tags2", db);
+        Assert.False(nonTrailingDrop.Succeeded);
+        Assert.True(nonTrailingDrop.Failure!.IsNotModelled);
+        Assert.Equal("NotModelled.DdlDropComplexColumn", nonTrailingDrop.Failure.NotModelled);
+        Assert.Equal(beforeDrops, db.Image.Snapshot());
 
         // Control: dropping indexed PK column ID still raises ACE 3280 with 0 B written.
         ActionOutcome dropId = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN ID", db);
@@ -176,5 +172,17 @@ public sealed class Wave150CalcAlterAndComplexDropHonestyTests
         Assert.False(dropId.Failure!.IsNotModelled);
         Assert.Equal(3280, dropId.Failure.Number);
         Assert.Equal(beforeDrops, db.Image.Snapshot());
+
+        // Wave 156 (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb a2871bf4f5.a1;
+        // evidence/r-cplx-rebuild/desc-rename-drop 3644cd1ae0.a1 calls 99, 111): shared ACCDB SQL DROP COLUMN
+        // succeeds for trailing ComplexLong Extra and then ComplexText Tags2.
+        ActionOutcome dropExtra = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN Extra", db);
+        Assert.True(dropExtra.Succeeded, dropExtra.Failure?.ToString());
+        Assert.DoesNotContain(db.Table("T2")!.Columns, c => c.Name == "Extra");
+
+        ActionOutcome dropTags2 = ActionExecutor.Execute("ALTER TABLE T2 DROP COLUMN Tags2", db);
+        Assert.True(dropTags2.Succeeded, dropTags2.Failure?.ToString());
+        Assert.DoesNotContain(db.Table("T2")!.Columns, c => c.Name == "Tags2");
+        Assert.DoesNotContain(db.Table("T2")!.Columns, c => c.TypeCode == NativeTypes.Complex);
     }
 }

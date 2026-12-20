@@ -658,7 +658,7 @@ public static class DatabaseCompactor
     {
         foreach (ColumnDescriptor col in table.Definition.Columns)
         {
-            if (col.TypeCode == ComplexColumnTypeCode || col.CalculatedResultType is not null || (col.ExtendedFlags & 0xC0) == 0xC0)
+            if (col.TypeCode == ComplexColumnTypeCode || col.CalculatedResultType is not null || (col.ExtendedFlags & 0xC0) != 0)
             {
                 return true;
             }
@@ -1468,11 +1468,13 @@ public static class DatabaseCompactor
                 $"table '{source.Object.Name}' has ComplexAutoNumber={srcDef.ComplexAutoNumber} when compacting to Jet 4 MDB (not recorded)",
                 "NotModelled.CompactComplexAutoNumberToJet4");
         }
-        else if (source.Rows.Count == 0)
+        else if (source.Rows.Count == 0 || !srcDef.Columns.Any(c => c.TypeCode == ComplexColumnTypeCode))
         {
             // R-REBUILD-1, R-COMPLEX-1, II-06 (evidence/r-q80-ready-gate/compact-complex-all-deleted-rows-accdb
-            // d1d4396056.a1): ACCDB -> ACCDB resets ComplexAutoNumber (TDEF+28) to 0 whenever the table has 0 live
-            // rows (TAllDel 3->0, TAllDelWhere 3->0, TEmptyAfterEmptyInsert 2->0).
+            // d1d4396056.a1; evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb a2871bf4f5.a1
+            // p4-compact page 41): ACCDB -> ACCDB resets ComplexAutoNumber (TDEF+28) to 0 whenever the table has
+            // 0 live rows (TAllDel 3->0, TAllDelWhere 3->0, TEmptyAfterEmptyInsert 2->0) or 0 remaining complex
+            // (0x12) columns (T2 2->0 after dropping Extra and Tags2).
             newComplexAutoNumber = 0u;
         }
         else if (srcDef.ComplexAutoNumber == uint.MaxValue)
