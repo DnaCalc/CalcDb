@@ -1972,6 +1972,82 @@ public sealed partial class SchemaWriter
         _ => NativeTypeOf(type),
     };
 
+    /// <summary>
+    /// TableDef storage <c>TypeCode</c> written by <c>DAO TableDefs.Append</c> for a calculated field
+    /// (<c>evidence/r-q59-ready-gate/calc-field-expression-accdb</c> <c>311fba15b3.a1</c> page 42,
+    /// <c>evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete</c> <c>6e2891041b.a1</c>
+    /// <c>after-accdb-setup-close</c> pages 44 and 49): when a <see cref="NewFieldType.Decimal"/> calculated field's
+    /// expression is an <see cref="int"/>-range integer literal or integer-column <c>+</c>/<c>-</c>/<c>*</c>
+    /// <see cref="int"/>-literal expression (<c>12</c>, <c>[A] * 2</c>), ACE writes storage <c>TypeCode = 0x04</c>
+    /// (<see cref="NativeTypes.Long"/>) while <c>MSysObjects.LvProp.ResultType</c> remains <c>0x10</c> (Decimal).
+    /// </summary>
+    private static byte CalculatedCreateTableTypeCode(NewField field, IReadOnlyList<NewField> allFields)
+    {
+        if (field.Type == NewFieldType.Decimal && field.Expression is { } rawExpr)
+        {
+            ReadOnlySpan<char> expr = rawExpr.AsSpan().Trim();
+            if (int.TryParse(expr, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _))
+            {
+                return NativeTypes.Long;
+            }
+            int opIndex = -1;
+            bool inBracket = false;
+            bool validOp = true;
+            for (int i = 0; i < expr.Length; i++)
+            {
+                char c = expr[i];
+                if (c == '[')
+                {
+                    inBracket = true;
+                }
+                else if (c == ']')
+                {
+                    inBracket = false;
+                }
+                else if (!inBracket && i > 0 && c is '*' or '+' or '-')
+                {
+                    if (opIndex >= 0)
+                    {
+                        validOp = false;
+                        break;
+                    }
+                    opIndex = i;
+                }
+            }
+            if (validOp && opIndex > 0 && opIndex < expr.Length - 1)
+            {
+                ReadOnlySpan<char> lhs = expr[..opIndex].Trim();
+                ReadOnlySpan<char> rhs = expr[(opIndex + 1)..].Trim();
+                bool lhsInt = int.TryParse(lhs, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _);
+                bool rhsInt = int.TryParse(rhs, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _);
+                if ((IsIntegerFieldRef(lhs, allFields) && rhsInt) || (lhsInt && IsIntegerFieldRef(rhs, allFields)))
+                {
+                    return NativeTypes.Long;
+                }
+            }
+        }
+        return NativeTypeOf(field.Type);
+
+        static bool IsIntegerFieldRef(ReadOnlySpan<char> token, IReadOnlyList<NewField> fields)
+        {
+            if (token.Length >= 2 && token[0] == '[' && token[^1] == ']')
+            {
+                token = token[1..^1];
+            }
+            for (int i = 0; i < fields.Count; i++)
+            {
+                NewField candidate = fields[i];
+                if (candidate.Expression is null
+                    && candidate.Type is NewFieldType.Byte or NewFieldType.Short or NewFieldType.Long or NewFieldType.Counter
+                    && token.Equals(candidate.Name.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     private SchemaRefusal? ValidateAddedCalculatedField(
         CatalogEntry entry,
         TableDefinition table,
@@ -4351,9 +4427,23 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 outside depth 0 is not recorded"), default, _pageCount);
         }
-        if (workspace.TryPeekDeferredCatalogCommit(_cache, out _))
+        if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 while a deferred catalog commit is pending is not recorded (2cc45b2b5b.a1)"), default, _pageCount);
+            if (!workspace.IsExclusiveSession(_cache)
+                || priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend
+                || refused.Error != 3859)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 while a deferred catalog commit is pending is not recorded (2cc45b2b5b.a1)"), default, _pageCount);
+            }
+            // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 41, after-accdb-setup-close):
+            // exclusive ACCDB DAO TableDefs.Append failing 3859 (TDCur after TDMul) flushes the pending TableDefAppend
+            // deferred commit before writing and immediately dropping the non-calculated prefix (pages 47-48).
+            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
+            if (flushOpen != MutationOpen.None)
+            {
+                return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
+            }
+            sessionReserved = workspace.SessionReservedPages(_cache);
         }
         ValidateCalculatedFields(request, Spec(request, 0), request.RuleBinder, out int badIdx);
         if (badIdx < 0)
@@ -12759,8 +12849,15 @@ public sealed partial class SchemaWriter
                     "DAO CreateQueryDef while an open Recordset holds deferred Delete TableDef counts awaiting rs.Close is not recorded (qualified.md R-CAT-1 CAT-Q r-q39; evidence/r-q17-growth/retire-rs-delete-au1)"),
                 _pageCount);
         }
-        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        bool useSessionExtentReservation = !workspace.HasGlobalMapAllocationOrReservation(_cache);
+        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 186, 235,
+        // after-accdb-smp88-open, after-accdb-final-close, after-mdb-smp88-open, after-mdb-final-close):
+        // shared ACCDB/Jet 4 MDB DAO CreateQueryDef after a rolled-back statement activated SharedRollbackExtent
+        // consumes from the active rollback extent (non-contiguously past freed rolled-back page(s) or interior free
+        // pages) instead of editing page 1 directly.
+        bool allowSharedRollbackExtent = !isAdoDdl && !workspace.IsExclusiveSession(_cache) && workspace.Depth == 0;
+        IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache, includeSharedRollbackExtent: allowSharedRollbackExtent);
+        bool allowNonContiguousReserved = allowSharedRollbackExtent && workspace.AllowNonContiguousReserved(_cache);
+        bool useSessionExtentReservation = !workspace.HasGlobalMapAllocationOrReservation(_cache) && sessionReserved.Count == 0;
         DeferredCatalogCommit? priorQueryDeferred = null;
         if (!isAdoDdl
             && workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred)
@@ -12803,6 +12900,7 @@ public sealed partial class SchemaWriter
                 sessionReserved,
                 useSessionExtentReservation,
                 allowFreeInsideExtent,
+                allowNonContiguousReserved,
                 priorQueryDeferred,
                 out objectRow,
                 out extent),
@@ -13627,6 +13725,7 @@ public sealed partial class SchemaWriter
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
         bool allowFreeInsideExtent,
+        bool allowNonContiguousReserved,
         DeferredCatalogCommit? priorDeferred,
         out RowId objectRow,
         out ulong extent)
@@ -13652,7 +13751,13 @@ public sealed partial class SchemaWriter
         }
         byte[] keystream = DefaultAdminSecurity.Keystream(page0, _d);
 
-        var allocator = new PageAllocator(_cache, _d, _pageCount, sessionReserved);
+        var allocator = new PageAllocator(
+            _cache,
+            _d,
+            _pageCount,
+            sessionReserved,
+            allowNonContiguousReserved: allowNonContiguousReserved,
+            allowInteriorReserved: allowNonContiguousReserved);
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
@@ -13788,6 +13893,14 @@ public sealed partial class SchemaWriter
                 reservedExtentPages: reservedExtentPages,
                 allowSharedLvalPage: true,
                 deferExtentReservation: true))
+            {
+                return work.NotWritten();
+            }
+        }
+
+        foreach (uint gapPage in allocator.ZeroGapPages)
+        {
+            if (!work.Apply(new PageEdit(gapPage, new WholePage(new byte[_d.PageSize]), PageRole.Data)))
             {
                 return work.NotWritten();
             }
@@ -19239,9 +19352,12 @@ public sealed partial class SchemaWriter
             if (f.Expression is not null)
             {
                 // r-q59-ready-gate/calc-field-expression-accdb (pg1 page 42): on CreateTable (TableDefs.Append),
-                // ACE writes NativeTypeOf(f.Type) (e.g. 0x10 for Decimal), whereas attached Fields.Append writes 0x03/0x07 (create-cx-calc).
+                // ACE writes the expression's inferred storage TypeCode (e.g. 0x10 for Decimal '[A] * 100000000000000',
+                // whereas integer-typed expressions like '[A] * 2' and '12' on a Decimal calculated field write 0x04
+                // Long per evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete 6e2891041b.a1
+                // after-accdb-setup-close pages 44 and 49); attached Fields.Append writes 0x03/0x07 (create-cx-calc).
                 // Calculated columns always use Flags=0x02 (variable), ExtendedFlags=0xC0, TypeInfo=0, and Length=509 (Text), 0 (Memo), or 39 (fixed/Decimal).
-                byte calcTypeCode = NativeTypeOf(f.Type);
+                byte calcTypeCode = CalculatedCreateTableTypeCode(f, request.Fields);
                 ushort calcLength = f.Type switch
                 {
                     NewFieldType.Text => 509,

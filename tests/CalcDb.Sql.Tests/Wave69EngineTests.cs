@@ -610,28 +610,23 @@ public sealed unsafe class Wave69EngineTests
             Assert.Equal(0, valFail.RecordsAffected);
         }
 
-        // BUG-SMP-088 Jet 4 MDB (calls 229-244): 3201/3314/3316 fail with RecordsAffected=0 and persist TableDef counters.
-        // Run each empty-target rollback in its own session because a second write before Close after a Jet 4 MDB
-        // new-page rollback intentionally stays refused by name (PendingJet4MdbRollbackWriteDetail).
+        // BUG-SMP-088 Jet 4 MDB (calls 229-234): consecutive 3201/3314/3316 empty-target rollbacks in one session
+        // fail with RecordsAffected=0 and persist TableDef counters via SharedRollbackExtent.
         byte[] mdbSetup = ReadSetupSnapshot(
             Path.Combine("r-q76-lab-ready-gate", "calc-decimal00-avg-currency-and-joined-delete"),
             "after-mdb-setup-close");
-        using (var mdb = new WritableSqlFixture(mdbSetup))
+        using (var mdb = new WritableSqlFixture((byte[])mdbSetup.Clone()))
         {
             ActionOutcome mFk = ActionExecutor.Execute("INSERT INTO Children (Cid, PId) SELECT Id, PId FROM Src ORDER BY Id", mdb, options: 128);
             Assert.False(mFk.Succeeded);
             Assert.True(mFk.Failure?.Number == 3201, mFk.Failure?.ToString());
             Assert.Equal(0, mFk.RecordsAffected);
-        }
-        using (var mdb = new WritableSqlFixture(mdbSetup))
-        {
+
             ActionOutcome mReq = ActionExecutor.Execute("INSERT INTO ReqDst (Cid, ReqText) SELECT Id, ReqText FROM Src ORDER BY Id", mdb, options: 128);
             Assert.False(mReq.Succeeded);
             Assert.True(mReq.Failure?.Number == 3314, mReq.Failure?.ToString());
             Assert.Equal(0, mReq.RecordsAffected);
-        }
-        using (var mdb = new WritableSqlFixture(mdbSetup))
-        {
+
             ActionOutcome mVal = ActionExecutor.Execute("INSERT INTO ValDst (Cid, Score) SELECT Id, Score FROM Src ORDER BY Id", mdb, options: 128);
             Assert.False(mVal.Succeeded);
             Assert.True(mVal.Failure?.Number == 3316, mVal.Failure?.ToString());

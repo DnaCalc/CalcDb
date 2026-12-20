@@ -47,9 +47,9 @@ public static partial class CallTraceComparison
             new(LegacyComArrayElementsNormalization, "Worker BUG-CRB-106 upgraded Dispatch.CaptureElements to capture VT_DISPATCH (9) and VT_UNKNOWN (13) SAFEARRAY elements, making new candidate captures strictly more informative than older retained 2026-11 oracle SinkCallEvent captures that recorded only elementVt, bounds, and the legacy unsupported message (evidence/r-q2-cursor-dao/errnest-ado-recordset-event-error, evidence/r-q2-wire/events-ado-recordset, evidence/r-q64-ready-gate/dao-ado-event-sinks-and-activation-accdb, evidence/r-q2-ado-misc/ado-events-recordset-edit, evidence/r-q2-ado-misc/ado-events-recordset-batch).",
                 "On matching SinkCallEvent SAFEARRAY arguments whose outer vt, elementVt (9 or 13), and bounds match exactly, when the oracle capture omitted array.elements and array.elementOrder with the exact legacy element-wise refusal and the candidate captured every element cleanly with vt == elementVt (and elementOrder absent or \"dim1-fastest\") without refusals, the extra candidate elements/elementOrder and legacy oracle unsupported marker are set aside before held-identity renumbering.",
                 "All scalar, BSTR, DECIMAL, and VARIANT SAFEARRAY element comparisons, any array whose oracle capture lacks the exact legacy refusal or already includes elements/elementOrder, any outer vt/elementVt/dimensions/bounds/elementOrder mismatch, any cross-type/non-COM or refused candidate element, and every other SinkCallEvent field remain strictly compared.", ["II-15 §12", "W-01/corpus-comparison"]),
-            new(GeneratedConstraintNamesNormalization, "ACE generates a random 64-bit hex suffix when SQL DDL creates an unnamed PRIMARY KEY, UNIQUE, or FOREIGN KEY constraint (Index_<8HEX>_<4HEX>_<4HEX> or Rel_<8HEX>_<4HEX>_<4HEX>; evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-def-expr-sql/ddl-column-clauses). This is ACE's own nondeterminism, not a CalcDb difference.",
-                "Standalone BSTR values matching the exact uppercase shape Index_<8HEX>_<4HEX>_<4HEX> (24 chars) or Rel_<8HEX>_<4HEX>_<4HEX> (22 chars) are replaced per capture by first-seen ordinal (Index_<generated#N> / Rel_<generated#N>) in bytes, byteLength, and text together.",
-                "All user-authored or named index/relation names, lowercase or malformed hex suffixes, names embedded inside longer strings, and within-capture identity consistency between an unnamed foreign index and its MSysRelationships relation remain strictly compared.", ["II-15 §12", "R-CAT-1", "R-SQL-2"]),
+            new(GeneratedConstraintNamesNormalization, "ACE generates a random 64-bit hex suffix when SQL DDL creates an unnamed PRIMARY KEY, UNIQUE, or FOREIGN KEY constraint (Index_<8HEX>_<4HEX>_<4HEX> or Rel_<8HEX>_<4HEX>_<4HEX>; evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb, evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb, evidence/r-def-expr-sql/ddl-column-clauses, evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb). Because DAO Relations enumerates in alphabetical Name order, consecutive unnamed Rel_<GUID> items also appear in random-GUID order across live runs. This is ACE's own nondeterminism, not a CalcDb difference.",
+                "Within DAO _Relation ({00000089-0000-0010-8000-00AA006D2EA4}) item-loops, any maximal contiguous run of >= 2 items whose Name is a generated Rel_<8HEX>_<4HEX>_<4HEX> is canonically ordered by its full structural tuple (Table, ForeignTable, Attributes, Fields, etc., excluding Name, loop index, seq, and COM identity) before ordinal assignment. Standalone BSTR values matching the exact uppercase shape Index_<8HEX>_<4HEX>_<4HEX> (24 chars) or Rel_<8HEX>_<4HEX>_<4HEX> (22 chars) are then replaced per capture by first-seen ordinal (Index_<generated#N> / Rel_<generated#N>) in bytes, byteLength, and text together.",
+                "All user-authored or named index/relation names (never reordered), non-_Relation collections (TableDefs/Fields/Indexes/QueryDefs), lowercase or malformed hex suffixes, names embedded inside longer strings, every Table/ForeignTable/Attributes/Fields/ForeignName property, and within-capture identity consistency between an unnamed foreign index and its MSysRelationships relation remain strictly compared.", ["II-15 §12", "R-CAT-1", "R-SQL-2"]),
             new(ClockNormalization, "ACE writes its clock into a file it creates or changes, so two ACE runs of one question give files and kept pages that differ there and nowhere else (ACE 2007: r-fmt-1/create-accdb-empty a1/a3, r-q11-ddl-closure/create-one-long, r-q13-new-file-interop/ace-created a2/a3, r-q28-schema-write-open/pair-dao-Aa-aA, dao-fields-7, dao-long30-26, r-q39-querydef-bytes/action-update-accdb, pause-open-accdb, union-accdb, sql-put-type-change-accdb; Jet 4: r-fmt-1-mdb-empty/r-cat-1-mdb-empty/r-cat-1-accdb-ext-v40, r-q30-sql-check/mdb-viol-ado-exec, r-q31-sql-check-2/mdb-*, r-q34-ddl-sweep/*-mdb-* including nn-two-cols-mdb-dao, r-q38-mdb-new-image/eng-general-full, r-q38-mdb-new-image/eng-langid-only, r-q38-mdb-new-image/ws-general-full, r-q39-querydef-bytes/delete-querydef-mdb; ACE 2010: r-fmt-1/create-accdb-calculated a1/a2; ACE 2016: r-fmt-1/create-accdb-bigint a1/a2; ACE 2019: r-fmt-1/create-accdb-datetime2 a1/a2). This is ACE's own nondeterminism, not a CalcDb difference.",
                 "Revision 8 (task c4rv), revision 10 (task 4t24), revision 11 (task 6qw5), revision 12 (task q3mv), revision 13 (task tpjw), and revision 14 (task t9vc): where the SHA-256 of a file observation differs and both files' bytes are available — directly or reconstructed from the capture's kept nativeRead pages (covering the whole file directly with no base file, or overlaid onto an earlier retained file or the other side's verified full file, from an adjacent HandleEvent block or forward across only ReleaseEvents and same-file same-length same-SHA-256 FilesEvents as in r-q38-mdb-new-image/eng-general-full, eng-langid-only and ws-general-full) and verified against its recorded SHA-256 — the files are compared byte for byte outside the clock fields each file's own structure locates (AceClockFields, Jet 4 and ACE 2007/2010/2016/2019 profiles); kept page-aligned nativeRead observations are compared by the same rule from each capture's own kept pages and input. Across all five profiles, the page-0 creation DATE and live MSysObjects DateCreate and DateUpdate are set aside, and the page-0 password and 2-byte SIDs of MSysObjects.Owner and MSysACEs.SID are compared with each file's creation day and SID keystream removed. Across all five profiles (ACE 2007 dao-fields-7, r-q39-querydef-bytes/action-update-accdb, r-q45-querydef-stream-rollback/qd-put-name-accdb, r-q51-codecs-props-compact/prop-errors-accdb, r-q54-excl-ddl-ix-cmd/qd-deferred-then-ddl-accdb; Jet 4 nn-two-cols-mdb-dao, r-q39-querydef-bytes/delete-querydef-mdb, qd-put-name-mdb, prop-errors-mdb, qd-deferred-then-ddl-mdb; ACE 2010 create-accdb-calculated; ACE 2016 r-q47-bigint-expr-edges/bi-dao-createfield-addnew-accdb, bi-params-ado-cmd-accdb, bi-params-dao-querydef-accdb; ACE 2019 r-q49-dt2-draftprops/dt2-dao-createfield-addnew-accdb, dt2-params-ado-cmd-accdb), vacated MSysObjects prefix copies (including renamed or truncated copies down to DateCreate) — recognised by C, Id, ParentId, Type without Flags (which remains unmasked and compared) — are normalized; intact and truncated deleted MSysObjects rows are normalized on ACE 2007, Jet 4, ACE 2016, and ACE 2019 (pair-dao-Aa-aA, r-q39-querydef-bytes/delete-querydef-accdb, delete-querydef-mdb, r-q44-ddl-alter-types/dropcon-check-accdb-ado, dropcon-check-mdb-ado, r-q47-bigint-expr-edges/bi-select-into-accdb, r-q49-dt2-draftprops/dt2-select-into-accdb, draft-props-errors-accdb, draft-props-errors-mdb); for ACE 2007 and Jet 4, a chained long value's tick stamp (its definition's word and its first LVAL page's stamp, where they agree and are not zero, including freed data/LVAL page pairs left after DROP TABLE as in r-q54-excl-ddl-ix-cmd/drop-populated-indexed-lval-accdb and drop-populated-indexed-lval-mdb) is set aside; and for ACE 2007, Jet 4, ACE 2016, and ACE 2019, compiled query plans in MSysObjects.Lv (Type 5 rows' descriptor length and non-zero chained stamp, and compiled-plan LVAL pages identified by their 10-byte magic header as in r-q50-jk44-ddl-vis/ddl-proc-create-exec-drop-accdb, ddl-proc-create-exec-drop-mdb, r-q54-excl-ddl-ix-cmd/ado-cmd-exec-noparam-accdb, ado-cmd-exec-noparam-mdb, r-q47-bigint-expr-edges/bi-params-dao-querydef-accdb, and r-q49-dt2-draftprops/dt2-params-dao-querydef-accdb) are set aside. Each kind of field whose bytes differed is a note; refused or mismatched profiles stay strict, named in the comparison note.",
                 "Any other byte (including Flags in vacated or live MSysObjects rows, uninitialized DAO trailing bytes such as r-q49-dt2-draftprops/dt2-index-keys-asc-desc-accdb page 46 offset 0x289, Lv flags/(slot, page) pointers, and compiled-plan LVAL page kind/marker/rowCount), a different list of clock fields, a different length, a cross-profile mismatch, deleted MSysObjects rows or compiled-plan LVALs on ACE 2010, chained long-value stamps on ACE 2010, ACE 2016 or ACE 2019, any unrecognized/refused profile, a non-page-aligned or non-MSysObjects/non-compiled-plan kept read difference, kept nativeRead pages separated from the observation by an InvokeEvent/CreateEvent/other non-release step or a FilesEvent whose file changed or is absent, kept nativeRead pages that do not cover the whole file when no base file verifies, and a file whose bytes are not available or do not hash to its recorded SHA-256 (compared by SHA-256, with a note) still differ.",
@@ -240,7 +240,7 @@ public static partial class CallTraceComparison
         JsonNode[] expectedRaw = [.. expected.Select(e => Normalized(e, oracle.Environment.AttemptDirectory))];
         JsonNode[] actualRaw = [.. actual.Select(e => Normalized(e, candidate.Environment.AttemptDirectory))];
         NormalizeLegacyComArrayElements(expected, actual, expectedRaw, actualRaw, normalized);
-        CanonicalizeGeneratedConstraintNames(expectedRaw, actualRaw, normalized);
+        CanonicalizeGeneratedConstraintNames(expected, actual, expectedRaw, actualRaw, normalized);
         JsonNode[] expectedNodes = HeldIdentities(expectedRaw);
         JsonNode[] actualNodes = HeldIdentities(actualRaw);
         bool truncated = false;
@@ -2965,21 +2965,342 @@ public static partial class CallTraceComparison
         return true;
     }
 
+    private const string DaoRelationIid = "{00000089-0000-0010-8000-00AA006D2EA4}";
+
     /// <summary>
     /// Canonicalize ACE's random-hex unnamed constraint names (<c>Index_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c> and
-    /// <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) independently per capture by first-seen ordinal
+    /// <c>Rel_&lt;8HEX&gt;_&lt;4HEX&gt;_&lt;4HEX&gt;</c>) independently per capture:
+    /// <list type="number">
+    /// <item>Canonically order maximal contiguous runs of <c>&gt;= 2</c> generated <c>Rel_...</c> items inside DAO
+    /// <c>_Relation</c> (<c>{00000089-0000-0010-8000-00AA006D2EA4}</c>) item-loops by their full structural tuple
+    /// (excluding <c>Name</c>, loop index, <c>seq</c>, and COM <c>identity</c>) because ACE enumerates <c>Relations</c>
+    /// alphabetically by random-GUID name (<c>evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb</c>
+    /// <c>f7209ae831.a1</c> calls <c>61[0..2]</c>, <c>144[0..2]</c>).</item>
+    /// <item>Replace each standalone generated name by first-seen capture-local ordinal
     /// (<c>Index_&lt;generated#N&gt;</c> / <c>Rel_&lt;generated#N&gt;</c>), preserving exact non-generated names
     /// and verifying within-capture name identity (e.g. an unnamed FK index and its <c>MSysRelationships</c> relation
     /// sharing one <c>Rel_...</c> name in <c>evidence/r-q86-ready-gate/ddl-fk-unique-no-pk-empty-multidrop-accdb</c>
-    /// calls <c>95[0].0</c> and <c>100[1].0</c>).
+    /// calls <c>95[0].0</c> and <c>100[1].0</c>, and <c>r-q89</c> calls <c>61[0..2].0</c> vs <c>66[0].0</c>/<c>71[0].0</c>/<c>76[0].0</c>).</item>
+    /// </list>
     /// </summary>
-    private static void CanonicalizeGeneratedConstraintNames(JsonNode[] expectedNodes, JsonNode[] actualNodes, List<string> notes)
+    private static void CanonicalizeGeneratedConstraintNames(
+        CaptureEvent[] expectedEvents,
+        CaptureEvent[] actualEvents,
+        JsonNode[] expectedNodes,
+        JsonNode[] actualNodes,
+        List<string> notes)
     {
+        int expectedReordered = CanonicalizeGeneratedRelationLoopsInCapture(expectedEvents, expectedNodes);
+        int actualReordered = CanonicalizeGeneratedRelationLoopsInCapture(actualEvents, actualNodes);
         int expectedReplaced = CanonicalizeGeneratedConstraintNamesInCapture(expectedNodes);
         int actualReplaced = CanonicalizeGeneratedConstraintNamesInCapture(actualNodes);
+        if (expectedReordered > 0 || actualReordered > 0)
+        {
+            notes.Add($"{GeneratedConstraintNamesNormalization}: canonically ordered {expectedReordered}/{actualReordered} contiguous generated Rel_ Relations-loop item(s) by structural tuple");
+        }
         if (expectedReplaced > 0 || actualReplaced > 0)
         {
             notes.Add($"{GeneratedConstraintNamesNormalization}: canonicalized {expectedReplaced}/{actualReplaced} generated Index_/Rel_ constraint name occurrence(s) by capture-local ordinal");
+        }
+    }
+
+    private readonly record struct RelationLoopItemBlock(
+        int ItemIndex,
+        int StartEvent,
+        int EndEvent,
+        bool IsGeneratedRelation,
+        string SortKey);
+
+    private static int CanonicalizeGeneratedRelationLoopsInCapture(CaptureEvent[] events, JsonNode[] nodes)
+    {
+        int canonicalizedItems = 0;
+        int i = 0;
+        while (i < events.Length)
+        {
+            if (!TryParseLoopItemPath(events[i].ProgramPath, out string loopPrefix, out int firstIndex, out string firstSuffix)
+                || firstSuffix != ".item")
+            {
+                i++;
+                continue;
+            }
+
+            var items = new List<RelationLoopItemBlock>();
+            int cursor = i;
+            int expectedItemIndex = firstIndex;
+            while (cursor < events.Length
+                && TryParseLoopItemPath(events[cursor].ProgramPath, out string curPrefix, out int curIndex, out string curSuffix)
+                && string.Equals(curPrefix, loopPrefix, StringComparison.Ordinal)
+                && curIndex == expectedItemIndex
+                && curSuffix == ".item")
+            {
+                int blockStart = cursor;
+                cursor++;
+                while (cursor < events.Length
+                    && TryParseLoopItemPath(events[cursor].ProgramPath, out string innerPrefix, out int innerIndex, out _)
+                    && string.Equals(innerPrefix, loopPrefix, StringComparison.Ordinal)
+                    && innerIndex == curIndex)
+                {
+                    cursor++;
+                }
+                int blockEnd = cursor;
+                bool isGeneratedRel = TryClassifyGeneratedRelationBlock(
+                    events,
+                    nodes,
+                    loopPrefix,
+                    curIndex,
+                    blockStart,
+                    blockEnd,
+                    out string sortKey);
+                items.Add(new RelationLoopItemBlock(curIndex, blockStart, blockEnd, isGeneratedRel, sortKey));
+                expectedItemIndex++;
+            }
+
+            int runStart = 0;
+            while (runStart < items.Count)
+            {
+                if (!items[runStart].IsGeneratedRelation)
+                {
+                    runStart++;
+                    continue;
+                }
+                int runEnd = runStart + 1;
+                while (runEnd < items.Count && items[runEnd].IsGeneratedRelation)
+                {
+                    runEnd++;
+                }
+                int runLen = runEnd - runStart;
+                if (runLen >= 2)
+                {
+                    ReorderGeneratedRelationRun(events, nodes, loopPrefix, items, runStart, runEnd);
+                    canonicalizedItems += runLen;
+                }
+                runStart = runEnd;
+            }
+
+            i = cursor > i ? cursor : i + 1;
+        }
+        return canonicalizedItems;
+    }
+
+    private static bool TryParseLoopItemPath(string programPath, out string prefix, out int index, out string suffix)
+    {
+        prefix = "";
+        index = -1;
+        suffix = "";
+        int openBracket = programPath.IndexOf('[');
+        if (openBracket <= 0)
+        {
+            return false;
+        }
+        int closeBracket = programPath.IndexOf(']', openBracket + 1);
+        if (closeBracket <= openBracket + 1 || closeBracket + 1 >= programPath.Length || programPath[closeBracket + 1] != '.')
+        {
+            return false;
+        }
+        if (!int.TryParse(programPath.AsSpan(openBracket + 1, closeBracket - openBracket - 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index))
+        {
+            return false;
+        }
+        prefix = programPath[..openBracket];
+        suffix = programPath[(closeBracket + 1)..];
+        return true;
+    }
+
+    private static bool TryClassifyGeneratedRelationBlock(
+        CaptureEvent[] events,
+        JsonNode[] nodes,
+        string loopPrefix,
+        int itemIndex,
+        int blockStart,
+        int blockEnd,
+        out string sortKey)
+    {
+        sortKey = "";
+        if (events[blockStart] is not InvokeEvent itemInvoke
+            || !string.Equals(itemInvoke.Member, "Item", StringComparison.Ordinal)
+            || !string.Equals(itemInvoke.InvokeHresult, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase)
+            || itemInvoke.Args.Count != 1
+            || !string.Equals(itemInvoke.Args[0].Integer, itemIndex.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal)
+            || itemInvoke.Result is not { TypeIid: { } typeIid }
+            || !string.Equals(typeIid, DaoRelationIid, StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrEmpty(itemInvoke.Bind))
+        {
+            return false;
+        }
+
+        string itemBind = itemInvoke.Bind;
+        int nameEventIndex = -1;
+        for (int idx = blockStart; idx < blockEnd; idx++)
+        {
+            if (events[idx] is not (InvokeEvent or ReleaseEvent))
+            {
+                return false;
+            }
+            if (idx > blockStart
+                && events[idx] is InvokeEvent inv
+                && string.Equals(inv.Target, itemBind, StringComparison.Ordinal)
+                && string.Equals(inv.Member, "Name", StringComparison.Ordinal))
+            {
+                if (nameEventIndex >= 0
+                    || !string.Equals(inv.InvokeHresult, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase)
+                    || inv.Result is not { Vt: 8 } res
+                    || !TryReadGeneratedRelNameFromValue(res))
+                {
+                    return false;
+                }
+                nameEventIndex = idx;
+            }
+        }
+        if (nameEventIndex < 0)
+        {
+            return false;
+        }
+
+        string itemPrefix = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{loopPrefix}[{itemIndex}].");
+        var keyNodes = new JsonArray();
+        for (int idx = blockStart; idx < blockEnd; idx++)
+        {
+            JsonNode clone = nodes[idx].DeepClone();
+            if (clone is JsonObject o)
+            {
+                o.Remove("seq");
+                if (o["programPath"] is JsonValue ppv && ppv.TryGetValue(out string? pp) && pp.StartsWith(itemPrefix, StringComparison.Ordinal))
+                {
+                    o["programPath"] = "[]." + pp[itemPrefix.Length..];
+                }
+                if (idx == blockStart)
+                {
+                    o.Remove("args");
+                }
+                if (idx == nameEventIndex)
+                {
+                    o["result"] = "<Rel_generated>";
+                }
+                StripIdentitiesForSortKey(o);
+            }
+            keyNodes.Add(clone);
+        }
+        sortKey = keyNodes.ToJsonString();
+        return true;
+    }
+
+    private static bool TryReadGeneratedRelNameFromValue(CapturedValue val)
+    {
+        if (val.Bytes is { } rawHex)
+        {
+            return TryDecodeGeneratedConstraintNameHex(rawHex, out _, out bool isRel) && isRel;
+        }
+        return val.Text is { } text && TryClassifyGeneratedConstraintName(text, out bool isRelText) && isRelText;
+    }
+
+    private static void StripIdentitiesForSortKey(JsonNode? node)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                o.Remove("identity");
+                foreach (KeyValuePair<string, JsonNode?> kv in o.ToArray())
+                {
+                    StripIdentitiesForSortKey(kv.Value);
+                }
+                break;
+            case JsonArray a:
+                for (int i = 0; i < a.Count; i++)
+                {
+                    StripIdentitiesForSortKey(a[i]);
+                }
+                break;
+        }
+    }
+
+    private static void ReorderGeneratedRelationRun(
+        CaptureEvent[] events,
+        JsonNode[] nodes,
+        string loopPrefix,
+        List<RelationLoopItemBlock> items,
+        int runStart,
+        int runEnd)
+    {
+        int runLen = runEnd - runStart;
+        var sorted = new List<RelationLoopItemBlock>(runLen);
+        for (int r = runStart; r < runEnd; r++)
+        {
+            sorted.Add(items[r]);
+        }
+        sorted.Sort(static (a, b) =>
+        {
+            int cmp = StringComparer.Ordinal.Compare(a.SortKey, b.SortKey);
+            return cmp != 0 ? cmp : a.ItemIndex.CompareTo(b.ItemIndex);
+        });
+
+        int eventSpanStart = items[runStart].StartEvent;
+        int eventSpanEnd = items[runEnd - 1].EndEvent;
+        int totalEvents = eventSpanEnd - eventSpanStart;
+
+        int[] originalSeqs = new int[totalEvents];
+        for (int p = 0; p < totalEvents; p++)
+        {
+            originalSeqs[p] = events[eventSpanStart + p].Seq;
+        }
+
+        var reorderedEvents = new CaptureEvent[totalEvents];
+        var reorderedNodes = new JsonNode[totalEvents];
+        int writePos = 0;
+        for (int r = 0; r < sorted.Count; r++)
+        {
+            RelationLoopItemBlock blk = sorted[r];
+            int newItemIndex = items[runStart + r].ItemIndex;
+            string oldPrefix = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{loopPrefix}[{blk.ItemIndex}].");
+            string newPrefix = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{loopPrefix}[{newItemIndex}].");
+            string newIndexText = newItemIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+            for (int srcIdx = blk.StartEvent; srcIdx < blk.EndEvent; srcIdx++)
+            {
+                int newSeq = originalSeqs[writePos];
+                CaptureEvent srcEv = events[srcIdx];
+                string newPath = srcEv.ProgramPath.StartsWith(oldPrefix, StringComparison.Ordinal)
+                    ? newPrefix + srcEv.ProgramPath[oldPrefix.Length..]
+                    : srcEv.ProgramPath;
+
+                CaptureEvent updatedEv;
+                if (srcIdx == blk.StartEvent && srcEv is InvokeEvent itemInv && itemInv.Args.Count == 1)
+                {
+                    CapturedValue updatedArg = itemInv.Args[0] with { Integer = newIndexText };
+                    updatedEv = itemInv with { Seq = newSeq, ProgramPath = newPath, Args = [updatedArg] };
+                }
+                else
+                {
+                    updatedEv = srcEv with { Seq = newSeq, ProgramPath = newPath };
+                }
+
+                JsonNode srcNode = nodes[srcIdx];
+                if (srcNode is JsonObject obj)
+                {
+                    obj["seq"] = newSeq;
+                    obj["programPath"] = newPath;
+                    if (srcIdx == blk.StartEvent
+                        && obj["args"] is JsonArray argsArr
+                        && argsArr.Count == 1
+                        && argsArr[0] is JsonObject arg0)
+                    {
+                        arg0["integer"] = newIndexText;
+                        if (arg0["display"] is JsonValue)
+                        {
+                            arg0["display"] = newIndexText;
+                        }
+                    }
+                }
+
+                reorderedEvents[writePos] = updatedEv;
+                reorderedNodes[writePos] = srcNode;
+                writePos++;
+            }
+        }
+
+        for (int p = 0; p < totalEvents; p++)
+        {
+            events[eventSpanStart + p] = reorderedEvents[p];
+            nodes[eventSpanStart + p] = reorderedNodes[p];
         }
     }
 

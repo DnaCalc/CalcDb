@@ -154,7 +154,11 @@ public sealed class PageAllocator
             {
                 for (ulong gap = ExtentPages; gap < candidate; gap++)
                 {
-                    _zeroGapPages.Add((uint)gap);
+                    uint gapPage = (uint)gap;
+                    if (!_handedOut.Contains(gapPage) && !_zeroGapPages.Contains(gapPage))
+                    {
+                        _zeroGapPages.Add(gapPage);
+                    }
                 }
             }
             else
@@ -168,7 +172,7 @@ public sealed class PageAllocator
         {
             _consumedReservedPages.Add(candidate);
         }
-        _handedOut.Add(candidate);
+        MarkHandedOut(candidate);
         ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
         page = candidate;
         failure = null;
@@ -323,7 +327,7 @@ public sealed class PageAllocator
                 pendingBmp[offset] &= (byte)~clearMask;
             }
         }
-        _handedOut.Add(firstFree);
+        MarkHandedOut(firstFree);
         _reservedBlockPages.Add(firstFree);
         foreach (uint r in newlyReserved)
         {
@@ -452,7 +456,7 @@ public sealed class PageAllocator
                 }
                 singleEdit = new PageEdit(m.GlobalMapPage, new BitDelta(offset, 0, mask), PageRole.Map);
                 multiEdits?.Add(singleEdit);
-                _handedOut.Add(candidate);
+                MarkHandedOut(candidate);
                 ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
                 page = candidate;
                 failure = null;
@@ -524,7 +528,7 @@ public sealed class PageAllocator
                     }
                     singleEdit = new PageEdit(bmpPage, new BitDelta(off, 0, mask), PageRole.Map);
                     multiEdits?.Add(singleEdit);
-                    _handedOut.Add(candidate);
+                    MarkHandedOut(candidate);
                     ExtentPages = Math.Max(ExtentPages, candidate + 1UL);
                     page = candidate;
                     failure = null;
@@ -627,8 +631,8 @@ public sealed class PageAllocator
         // BUG-CRB-018 (II-03 §3, II-09 §§23-24): emit a rebase-checked delta (ReplacesPage == false, WholePage footprint)
         // on Page 1 so concurrent Page-1 bit commits trigger RebaseConflict instead of being silently overwritten.
         edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, newDecl, _d), PageRole.Map));
-        _handedOut.Add(allocPage);
-        _handedOut.Add(bitmapPage);
+        MarkHandedOut(allocPage);
+        MarkHandedOut(bitmapPage);
         ExtentPages = Math.Max(ExtentPages, bitmapPage + 1UL);
         page = allocPage;
         failure = null;
@@ -705,8 +709,8 @@ public sealed class PageAllocator
         // BUG-CRB-018 (II-03 §3, II-09 §§23-24): emit a rebase-checked delta (ReplacesPage == false, WholePage footprint)
         // on Page 1 so concurrent Page-1 bit commits trigger RebaseConflict instead of being silently overwritten.
         edits.Add(new PageEdit(m.GlobalMapPage, new DataPageReplaceRowDelta(m.GlobalFreeSlot, newDecl, _d), PageRole.Map));
-        _handedOut.Add(allocPage);
-        _handedOut.Add(bitmapPage);
+        MarkHandedOut(allocPage);
+        MarkHandedOut(bitmapPage);
         ExtentPages = Math.Max(ExtentPages, bitmapPage + 1UL);
         page = allocPage;
         failure = null;
@@ -1392,4 +1396,15 @@ public sealed class PageAllocator
 
     /// <summary>The cache the allocator reads.</summary>
     public PageCache File => _cache;
+
+    /// <summary>
+    /// Record <paramref name="page"/> as allocated by this allocator and drop it from <see cref="_zeroGapPages"/>
+    /// so a later allocation into a freed non-contiguous gap (e.g., <c>evidence/r-def-expr-sql/ddl-column-clauses</c>
+    /// <c>Cc29</c> after <c>Cc20</c>/<c>Cc21</c> 3380 rollbacks) is never zeroed at commit finalization.
+    /// </summary>
+    private void MarkHandedOut(uint page)
+    {
+        _handedOut.Add(page);
+        _zeroGapPages.Remove(page);
+    }
 }

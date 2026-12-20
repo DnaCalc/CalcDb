@@ -1782,20 +1782,25 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// (evidence/r-q37-valrule-put/long-rule-spill-lval-*, evidence/r-q42-field-rule-and/rule-*, multirow-*).
     /// Excludes pages already consumed by unpublished changes of the current statement.
     /// </summary>
+    private bool CanUseSharedRollbackExtent(PageCache cache) =>
+        SharedRollbackExtent.IsActiveShared(cache)
+        && (!Jet4MdbHeader(cache) || !cache.HasOtherRollbackExtentOwner(Locker));
+
     /// <summary>
     /// Whether <paramref name="cache"/> has an active file-level shared pending rollback extent whose unused pages may
     /// be consumed non-contiguously past the freed rolled-back page bit(s)
-    /// (<c>cxb6</c>: <c>evidence/r-q45-querydef-stream-rollback/rb-pending-extent-*</c>).
+    /// (<c>cxb6</c>: <c>evidence/r-q45-querydef-stream-rollback/rb-pending-extent-*</c>;
+    /// <c>evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete</c>).
     /// </summary>
     public bool AllowNonContiguousReserved(PageCache cache) =>
-        (!_sessionReservedExtent.ContainsKey(cache) && SharedRollbackExtent.IsActiveShared(cache))
+        (!_sessionReservedExtent.ContainsKey(cache) && CanUseSharedRollbackExtent(cache))
         || _pendingReservedGap.Contains(cache);
 
     public IReadOnlyList<uint> SessionReservedPages(PageCache cache, bool includeSharedRollbackExtent = false)
     {
         if (!SharedSessionExtent.HasActive(cache)
             && !(_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPages) && sessionPages.Count > 0)
-            && !(includeSharedRollbackExtent && SharedRollbackExtent.IsActiveShared(cache))
+            && !(includeSharedRollbackExtent && CanUseSharedRollbackExtent(cache))
             && !_unpublishedExtentChanges.ContainsKey(cache)
             && _activeBatchExtentChanges is null)
         {
@@ -1859,7 +1864,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     pool.AddRange(sessionPages);
                 }
-                else if (includeSharedRollbackExtent && SharedRollbackExtent.IsActiveShared(cache))
+                else if (includeSharedRollbackExtent && CanUseSharedRollbackExtent(cache))
                 {
                     pool.AddRange(SharedRollbackExtent.SnapshotRemaining(cache));
                 }
@@ -4696,7 +4701,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     _releaseAtClose.Remove(cache);
                 }
             }
-            if (_rollbackExtentPending.Contains(cache) && !Jet4MdbHeader(cache))
+            if (_rollbackExtentPending.Contains(cache) && !_jet4MdbRollbackPending.Contains(cache))
             {
                 SharedRollbackExtent.ActivateAfterGroup2(cache);
             }
@@ -4870,7 +4875,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         _releaseAtClose.Remove(g2Cache);
                     }
                 }
-                if (_rollbackExtentPending.Contains(g2Cache) && !Jet4MdbHeader(g2Cache))
+                if (_rollbackExtentPending.Contains(g2Cache) && !_jet4MdbRollbackPending.Contains(g2Cache))
                 {
                     SharedRollbackExtent.ActivateAfterGroup2(g2Cache);
                 }
@@ -6047,7 +6052,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         List<(uint TableDefPage, TableDefCounterSnapshotDelta Snapshot)> Snapshots,
         bool TookPage,
         bool HasAutoNumberTarget,
-        PageAllocator.RollbackExtentPlan? ExtentPlan = null);
+        PageAllocator.RollbackExtentPlan? ExtentPlan = null,
+        bool AllowMdbSharedRollbackExtent = false);
 
     /// <summary>
     /// Rollback of the level a SQL statement opened for itself (a multi-row INSERT ... SELECT or DELETE with
@@ -6217,7 +6223,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 // returns the full extent (ACCDB) or emits the closing commit (Jet 4 MDB). Register rollback-extent
                 // ownership on PageCache only when ACCDB page 1 actually holds an unreturned extent, never on Jet 4 MDB.
                 _allocatedGlobalMap.Add(counters.File);
-                if (isJet4Mdb)
+                if (isJet4Mdb && !counters.AllowMdbSharedRollbackExtent)
                 {
                     _jet4MdbRollbackPending.Add(counters.File);
                 }
@@ -6225,7 +6231,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     _rollbackExtentPending.Add(counters.File);
                     counters.File.RegisterRollbackExtentOwner(Locker);
-                    if (!isJet4Mdb)
+                    if (!isJet4Mdb || counters.AllowMdbSharedRollbackExtent)
                     {
                         SharedRollbackExtent.StageGroup1(counters.File, ext.UnusedExtentPages);
                     }
@@ -6407,16 +6413,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool isJet4Mdb = file is not null && Jet4MdbHeader(file);
         bool inExplicitTxn = _frames.Count > 0;
         // evidence/r-q68-ready-gate/adox-autogenerate-and-ado-ddl-guid-accdb (4081d67d77.a1 calls 121-127):
-        // A rolled-back INSERT ... SELECT hitting a CHECK constraint (or 3201/3314/3316 per r-q76-lab-ready-gate/
-        // calc-decimal00-avg-currency-and-joined-delete calls 180-190) on an ACCDB table at external depth 0 after earlier
-        // rows took page(s) from an existing session-reserved extent persists the TableDef counters (+1 commit) and
-        // leaves the reserved extent untouched for Close.
+        // A rolled-back INSERT ... SELECT hitting a CHECK constraint (ACCDB), or 3201/3314/3316 on ACCDB or Jet 4 MDB
+        // (evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete 6e2891041b.a1 calls 180-190,
+        // 229-240), at external depth 0 after earlier rows took page(s) from an existing session-reserved extent
+        // persists the TableDef counters (+1 commit) and leaves the reserved extent untouched for Close.
         bool admittedCheckReserved = !inExplicitTxn
             && !tookPage
             && !hasAutoNumberTarget
-            && isAccdbOrHeaderless
-            && ((_statementRefusal == MutationError.RuleWithoutText && _statementRefusalIsCheckConstraint)
-                || _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText)
+            && ((isAccdbOrHeaderless && _statementRefusal == MutationError.RuleWithoutText && _statementRefusalIsCheckConstraint)
+                || ((isAccdbOrHeaderless || isJet4Mdb)
+                    && _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText))
             && top.Changes.Count > 0;
         string? unrecorded = file is null ? $"{files.Count} files" : null;
         unrecorded ??= nonUnitIncrement ? "a non-1 AutoNumber increment" : null;
@@ -6558,8 +6564,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return null;
         }
         FormatDescriptor d = FormatDescriptor.Jet4Family;
+        // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 229-247,
+        // after-mdb-smp88-open, after-mdb-final-close): a depth-0 non-AutoNumber Jet 4 MDB INSERT ... SELECT failing
+        // 3201/3314/3316 after taking a new page reserves the 32-page extent on page 1, frees the rolled-back page in
+        // Group 2, and activates the owning Workspace's SharedRollbackExtent for subsequent DML and CreateQueryDef.
+        bool allowMdbSharedRollbackExtent = !inExplicitTxn
+            && tookPage
+            && isJet4Mdb
+            && !hasAutoNumberTarget
+            && _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText
+            && top.Changes.Count > 0;
         PageAllocator.RollbackExtentPlan? extentPlan = null;
-        if (!inExplicitTxn && tookPage && (AccdbHeader(file!) is true || (isJet4Mdb && hasExplicitAutoNumber)))
+        if (!inExplicitTxn && tookPage && (AccdbHeader(file!) is true || (isJet4Mdb && (hasExplicitAutoNumber || allowMdbSharedRollbackExtent))))
         {
             ulong extentBase = Math.Max(baseExtentPages, file!.KnownExtentPages);
             var allocator = new PageAllocator(file!, d, extentBase);
@@ -6581,7 +6597,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
             snapshots.Add((tdefPage, snap));
         }
-        return new StatementCounters(file!, snapshots, tookPage, hasAutoNumberTarget, extentPlan);
+        return new StatementCounters(file!, snapshots, tookPage, hasAutoNumberTarget, extentPlan, allowMdbSharedRollbackExtent);
     }
 
     /// <summary>Workspace.Close: every level is rolled back (TXN-CLOSE: Close with 1, 2 or 3 levels returns without error).</summary>
