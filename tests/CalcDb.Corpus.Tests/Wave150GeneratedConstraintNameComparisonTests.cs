@@ -538,5 +538,23 @@ public sealed class Wave150GeneratedConstraintNameComparisonTests
         ComparisonRecord mixedVerdict = CallTraceComparison.Compare("synthetic/mixed-rels", "oracle", mixedOracle, "candidate", mixedCandidate, CalcDbModule);
         Assert.Equal(ComparisonStatus.Matched, mixedVerdict.Status);
         Assert.Empty(mixedVerdict.Differences);
+
+        // 4. Unsorted raw Rel_<GUID> run in candidate (Rel_FFFF... before Rel_0000...) is NOT canonically reordered so
+        // a Relations sorting bug surfaces immediately (Gate 4 Finding #5).
+        int s7 = 1;
+        Capture sortedOracle = MakeCapture(@"C:\a", null,
+        [
+            .. MakeRelationLoopEvents(ref s7, "61", 0, "Rel_028EF141_83C3_47FC", "One", "Cc31"),
+            .. MakeRelationLoopEvents(ref s7, "61", 1, "Rel_393E35F0_91D3_4E83", "One", "Cc29"),
+        ]);
+        int s8 = 1;
+        Capture unsortedCandidate = MakeCapture(@"C:\b", "calcdb",
+        [
+            .. MakeRelationLoopEvents(ref s8, "61", 0, "Rel_FFFFFFFF_BBBB_4002", "One", "Cc31"),
+            .. MakeRelationLoopEvents(ref s8, "61", 1, "Rel_00000001_AAAA_4001", "One", "Cc29"),
+        ]);
+        ComparisonRecord unsortedVerdict = CallTraceComparison.Compare("synthetic/unsorted-rels", "oracle", sortedOracle, "candidate", unsortedCandidate, CalcDbModule);
+        Assert.Equal(ComparisonStatus.Mismatched, unsortedVerdict.Status);
+        Assert.NotEmpty(unsortedVerdict.Differences);
     }
 }

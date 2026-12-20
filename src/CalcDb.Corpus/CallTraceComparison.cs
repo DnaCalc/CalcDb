@@ -3009,6 +3009,7 @@ public static partial class CallTraceComparison
         int StartEvent,
         int EndEvent,
         bool IsGeneratedRelation,
+        string RawRelName,
         string SortKey);
 
     private static int CanonicalizeGeneratedRelationLoopsInCapture(CaptureEvent[] events, JsonNode[] nodes)
@@ -3050,8 +3051,9 @@ public static partial class CallTraceComparison
                     curIndex,
                     blockStart,
                     blockEnd,
+                    out string rawRelName,
                     out string sortKey);
-                items.Add(new RelationLoopItemBlock(curIndex, blockStart, blockEnd, isGeneratedRel, sortKey));
+                items.Add(new RelationLoopItemBlock(curIndex, blockStart, blockEnd, isGeneratedRel, rawRelName, sortKey));
                 expectedItemIndex++;
             }
 
@@ -3069,7 +3071,7 @@ public static partial class CallTraceComparison
                     runEnd++;
                 }
                 int runLen = runEnd - runStart;
-                if (runLen >= 2)
+                if (runLen >= 2 && IsNonDecreasingRelNameOrder(items, runStart, runEnd))
                 {
                     ReorderGeneratedRelationRun(events, nodes, loopPrefix, items, runStart, runEnd);
                     canonicalizedItems += runLen;
@@ -3106,6 +3108,18 @@ public static partial class CallTraceComparison
         return true;
     }
 
+    private static bool IsNonDecreasingRelNameOrder(List<RelationLoopItemBlock> items, int runStart, int runEnd)
+    {
+        for (int k = runStart + 1; k < runEnd; k++)
+        {
+            if (StringComparer.Ordinal.Compare(items[k - 1].RawRelName, items[k].RawRelName) > 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static bool TryClassifyGeneratedRelationBlock(
         CaptureEvent[] events,
         JsonNode[] nodes,
@@ -3113,8 +3127,10 @@ public static partial class CallTraceComparison
         int itemIndex,
         int blockStart,
         int blockEnd,
+        out string rawRelName,
         out string sortKey)
     {
+        rawRelName = "";
         sortKey = "";
         if (events[blockStart] is not InvokeEvent itemInvoke
             || !string.Equals(itemInvoke.Member, "Item", StringComparison.Ordinal)
@@ -3139,15 +3155,17 @@ public static partial class CallTraceComparison
             if (idx > blockStart
                 && events[idx] is InvokeEvent inv
                 && string.Equals(inv.Target, itemBind, StringComparison.Ordinal)
-                && string.Equals(inv.Member, "Name", StringComparison.Ordinal))
+                && string.Equals(inv.Member, "Name", StringComparison.Ordinal)
+                && inv.Args.Count == 0)
             {
                 if (nameEventIndex >= 0
                     || !string.Equals(inv.InvokeHresult, EvidenceSlim.SOk, StringComparison.OrdinalIgnoreCase)
                     || inv.Result is not { Vt: 8 } res
-                    || !TryReadGeneratedRelNameFromValue(res))
+                    || !TryReadGeneratedRelNameFromValue(res, out string decodedRelName))
                 {
                     return false;
                 }
+                rawRelName = decodedRelName;
                 nameEventIndex = idx;
             }
         }
@@ -3184,13 +3202,25 @@ public static partial class CallTraceComparison
         return true;
     }
 
-    private static bool TryReadGeneratedRelNameFromValue(CapturedValue val)
+    private static bool TryReadGeneratedRelNameFromValue(CapturedValue val, out string decodedRelName)
     {
         if (val.Bytes is { } rawHex)
         {
-            return TryDecodeGeneratedConstraintNameHex(rawHex, out _, out bool isRel) && isRel;
+            if (TryDecodeGeneratedConstraintNameHex(rawHex, out string decoded, out bool isRel) && isRel)
+            {
+                decodedRelName = decoded;
+                return true;
+            }
+            decodedRelName = "";
+            return false;
         }
-        return val.Text is { } text && TryClassifyGeneratedConstraintName(text, out bool isRelText) && isRelText;
+        if (val.Text is { } text && TryClassifyGeneratedConstraintName(text, out bool isRelText) && isRelText)
+        {
+            decodedRelName = text;
+            return true;
+        }
+        decodedRelName = "";
+        return false;
     }
 
     private static void StripIdentitiesForSortKey(JsonNode? node)
@@ -3265,7 +3295,11 @@ public static partial class CallTraceComparison
                 CaptureEvent updatedEv;
                 if (srcIdx == blk.StartEvent && srcEv is InvokeEvent itemInv && itemInv.Args.Count == 1)
                 {
-                    CapturedValue updatedArg = itemInv.Args[0] with { Integer = newIndexText };
+                    CapturedValue updatedArg = itemInv.Args[0] with
+                    {
+                        Integer = newIndexText,
+                        Display = itemInv.Args[0].Display is null ? null : newIndexText,
+                    };
                     updatedEv = itemInv with { Seq = newSeq, ProgramPath = newPath, Args = [updatedArg] };
                 }
                 else

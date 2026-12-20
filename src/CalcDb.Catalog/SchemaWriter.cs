@@ -1977,16 +1977,17 @@ public sealed partial class SchemaWriter
     /// (<c>evidence/r-q59-ready-gate/calc-field-expression-accdb</c> <c>311fba15b3.a1</c> page 42,
     /// <c>evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete</c> <c>6e2891041b.a1</c>
     /// <c>after-accdb-setup-close</c> pages 44 and 49): when a <see cref="NewFieldType.Decimal"/> calculated field's
-    /// expression is an <see cref="int"/>-range integer literal or integer-column <c>+</c>/<c>-</c>/<c>*</c>
-    /// <see cref="int"/>-literal expression (<c>12</c>, <c>[A] * 2</c>), ACE writes storage <c>TypeCode = 0x04</c>
-    /// (<see cref="NativeTypes.Long"/>) while <c>MSysObjects.LvProp.ResultType</c> remains <c>0x10</c> (Decimal).
+    /// expression is an unsigned <see cref="int"/>-range decimal literal or a <see cref="NewFieldType.Long"/> column
+    /// multiplied by an unsigned <see cref="int"/>-range decimal literal (<c>12</c>, <c>[A] * 2</c>), ACE writes
+    /// storage <c>TypeCode = 0x04</c> (<see cref="NativeTypes.Long"/>) while <c>MSysObjects.LvProp.ResultType</c>
+    /// remains <c>0x10</c> (Decimal).
     /// </summary>
     private static byte CalculatedCreateTableTypeCode(NewField field, IReadOnlyList<NewField> allFields)
     {
         if (field.Type == NewFieldType.Decimal && field.Expression is { } rawExpr)
         {
             ReadOnlySpan<char> expr = rawExpr.AsSpan().Trim();
-            if (int.TryParse(expr, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _))
+            if (int.TryParse(expr, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _))
             {
                 return NativeTypes.Long;
             }
@@ -2004,7 +2005,7 @@ public sealed partial class SchemaWriter
                 {
                     inBracket = false;
                 }
-                else if (!inBracket && i > 0 && c is '*' or '+' or '-')
+                else if (!inBracket && c == '*')
                 {
                     if (opIndex >= 0)
                     {
@@ -2018,9 +2019,9 @@ public sealed partial class SchemaWriter
             {
                 ReadOnlySpan<char> lhs = expr[..opIndex].Trim();
                 ReadOnlySpan<char> rhs = expr[(opIndex + 1)..].Trim();
-                bool lhsInt = int.TryParse(lhs, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _);
-                bool rhsInt = int.TryParse(rhs, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out _);
-                if ((IsIntegerFieldRef(lhs, allFields) && rhsInt) || (lhsInt && IsIntegerFieldRef(rhs, allFields)))
+                bool lhsInt = int.TryParse(lhs, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _);
+                bool rhsInt = int.TryParse(rhs, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _);
+                if ((IsLongFieldRef(lhs, allFields) && rhsInt) || (lhsInt && IsLongFieldRef(rhs, allFields)))
                 {
                     return NativeTypes.Long;
                 }
@@ -2028,7 +2029,7 @@ public sealed partial class SchemaWriter
         }
         return NativeTypeOf(field.Type);
 
-        static bool IsIntegerFieldRef(ReadOnlySpan<char> token, IReadOnlyList<NewField> fields)
+        static bool IsLongFieldRef(ReadOnlySpan<char> token, IReadOnlyList<NewField> fields)
         {
             if (token.Length >= 2 && token[0] == '[' && token[^1] == ']')
             {
@@ -2038,7 +2039,7 @@ public sealed partial class SchemaWriter
             {
                 NewField candidate = fields[i];
                 if (candidate.Expression is null
-                    && candidate.Type is NewFieldType.Byte or NewFieldType.Short or NewFieldType.Long or NewFieldType.Counter
+                    && candidate.Type == NewFieldType.Long
                     && token.Equals(candidate.Name.AsSpan(), StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
@@ -3557,6 +3558,7 @@ public sealed partial class SchemaWriter
         }
         bool allowSharedRollbackExtent =
             !isAdox
+            && !isJet4MdbCreate
             && workspace.Depth == 0
             && request.Route == SchemaRoute.Sql
             && !request.IsMakeTable
@@ -4351,22 +4353,25 @@ public sealed partial class SchemaWriter
         ulong dateCreateBits,
         ulong dateUpdateBits,
         IReadOnlyList<uint> sessionReserved,
-        SchemaRefusal refused)
+        SchemaRefusal refused,
+        bool flushedPriorDeferred = false,
+        ulong basePageCount = 0)
     {
+        ulong effectivePageCount = Math.Max(_pageCount, basePageCount);
         if (workspace.Depth > 0)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append with GUID AutoIncr inside BeginTrans is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append with GUID AutoIncr inside BeginTrans is not recorded"), default, effectivePageCount, PublishedAny: flushedPriorDeferred);
         }
         CreateTableRequest firstOnly = request with { Fields = [request.Fields[0]] };
         byte[] firstLvProp = PropertyBlob.Encode([new PropertyMap(PropertySectionKind.ColumnValues, request.Fields[0].Name, [DaoFieldRequired])]);
         if (firstLvProp.Length > LongValuePlan.InlinePayloadMax)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append with GUID AutoIncr field '{request.Fields[0].Name}' LvProp ({firstLvProp.Length} bytes) exceeds inline payload limit"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append with GUID AutoIncr field '{request.Fields[0].Name}' LvProp ({firstLvProp.Length} bytes) exceeds inline payload limit"), default, effectivePageCount, PublishedAny: flushedPriorDeferred);
         }
         bool reserveExtent = !workspace.IsExclusiveSession(_cache)
             && !workspace.HasGlobalMapAllocationOrReservation(_cache)
             && sessionReserved.Count == 0;
-        ulong extent = _pageCount;
+        ulong extent = effectivePageCount;
         uint tdefPage = 0;
         uint mapPage = 0;
         RowId objectRow = default;
@@ -4388,10 +4393,11 @@ public sealed partial class SchemaWriter
                 out aceRows,
                 out extent,
                 sessionReserved: sessionReserved,
-                useSessionExtentReservation: reserveExtent));
+                useSessionExtentReservation: reserveExtent,
+                basePageCount: effectivePageCount));
         if (!Published(createStep))
         {
-            return new SchemaOutcome(null, createStep, _pageCount);
+            return new SchemaOutcome(null, createStep, effectivePageCount, PublishedAny: flushedPriorDeferred);
         }
         ulong published = extent;
         AcceptOutcome dropStep = workspace.AcceptSchemaChange(
@@ -4427,35 +4433,75 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 outside depth 0 is not recorded"), default, _pageCount);
         }
-        if (workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred))
-        {
-            if (!workspace.IsExclusiveSession(_cache)
+        bool hasPendingDeferred = workspace.TryPeekDeferredCatalogCommit(_cache, out DeferredCatalogCommit? priorDeferred);
+        if (hasPendingDeferred
+            && (!workspace.IsExclusiveSession(_cache)
                 || priorDeferred!.Kind != DeferredCatalogCommitKind.TableDefAppend
-                || refused.Error != 3859)
-            {
-                return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 while a deferred catalog commit is pending is not recorded (2cc45b2b5b.a1)"), default, _pageCount);
-            }
-            // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 41, after-accdb-setup-close):
-            // exclusive ACCDB DAO TableDefs.Append failing 3859 (TDCur after TDMul) flushes the pending TableDefAppend
-            // deferred commit before writing and immediately dropping the non-calculated prefix (pages 47-48).
-            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
-            if (flushOpen != MutationOpen.None)
-            {
-                return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), _pageCount);
-            }
-            sessionReserved = workspace.SessionReservedPages(_cache);
+                || refused.Error != 3859))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 while a deferred catalog commit is pending is not recorded (2cc45b2b5b.a1)"), default, _pageCount);
         }
         ValidateCalculatedFields(request, Spec(request, 0), request.RuleBinder, out int badIdx);
         if (badIdx < 0)
         {
             return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 has no failing calculated field index"), default, _pageCount);
         }
+        bool useSingleLongHelper = badIdx == 1
+            && request.Fields[0].Expression is null
+            && request.Fields[0].Type == NewFieldType.Long
+            && !request.Fields[0].Required
+            && !request.Fields[0].AllowZeroLength
+            && request.Fields[0].DefaultValue is null
+            && request.Fields[0].ValidationRule is null
+            && request.AllIndexes.Count == 0;
+        NewField[] prefix = [];
+        CreateTableRequest? prefixRequest = null;
+        byte[]? prefixLvProp = null;
         if (badIdx == 0)
         {
             if (!workspace.IsExclusiveSession(_cache) || request.AllIndexes.Count > 0 || request.ForeignKey is not null)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, "DAO TableDefs.Append failing 3859 on field 0 in a shared/indexed/FK session has no kept-page rollback record"), default, _pageCount);
             }
+        }
+        else if (useSingleLongHelper)
+        {
+            byte[] firstLvProp = PropertyBlob.Encode([new PropertyMap(PropertySectionKind.ColumnValues, request.Fields[0].Name, [DaoFieldRequired])]);
+            if (firstLvProp.Length > LongValuePlan.InlinePayloadMax)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append with GUID AutoIncr field '{request.Fields[0].Name}' LvProp ({firstLvProp.Length} bytes) exceeds inline payload limit"), default, _pageCount);
+            }
+        }
+        else
+        {
+            prefix = [.. request.Fields.Take(badIdx)];
+            if (prefix.Any(f => f.Expression is not null || f.Type is NewFieldType.Memo or NewFieldType.Ole) || request.AllIndexes.Count > 0)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append failing 3859 at field index {badIdx} with calculated/LVAL/indexed prefix is not recorded"), default, _pageCount);
+            }
+            prefixRequest = request with { Fields = prefix, RuleBinder = null };
+            List<DaoPropertyStep> prefixSteps = BuildDaoPropertySteps(prefixRequest.Fields);
+            prefixLvProp = prefixSteps.Count > 0 ? PropertyBlob.Encode(prefixSteps[^1].Names, prefixSteps[^1].Maps) : null;
+        }
+
+        // All upfront refusal checks passed: flush pending exclusive TableDefAppend commit before rollback writes
+        // (evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete 6e2891041b.a1 call 41, after-accdb-setup-close).
+        bool flushedPriorDeferred = false;
+        ulong effectivePageCount = _pageCount;
+        if (hasPendingDeferred)
+        {
+            (MutationOpen flushOpen, string? flushDetail) = workspace.FlushDeferredCatalogCommit(_cache);
+            if (flushOpen != MutationOpen.None)
+            {
+                return new SchemaOutcome(null, new AcceptOutcome(false, null, flushOpen, flushDetail), effectivePageCount);
+            }
+            flushedPriorDeferred = true;
+            sessionReserved = workspace.SessionReservedPages(_cache);
+            effectivePageCount = Math.Max(effectivePageCount, _cache.KnownExtentPages);
+        }
+
+        if (badIdx == 0)
+        {
             // evidence/r-q61-ready-gate/calc-excl-and-eval-errors-accdb (2cc45b2b5b.a1, calc-excl-bad0.accdb and CDbad0b):
             // exclusive field-0 3859 writes a 0-field TableDef + Map with LvProp=null (+1) and immediately drops it
             // without queueing ReleasedAtClose (+1 drop -> +2 total commits on 0xE00, 0 at Close).
@@ -4465,7 +4511,7 @@ public sealed partial class SchemaWriter
             uint zMap = 0;
             RowId zObj = default;
             List<RowId> zAces = [];
-            ulong zExtent = _pageCount;
+            ulong zExtent = effectivePageCount;
             AcceptOutcome zCreate = workspace.AcceptSchemaChange(
                 _cache,
                 ObjectSemantics,
@@ -4483,10 +4529,11 @@ public sealed partial class SchemaWriter
                     out zAces,
                     out zExtent,
                     sessionReserved: sessionReserved,
-                    useSessionExtentReservation: false));
+                    useSessionExtentReservation: false,
+                    basePageCount: effectivePageCount));
             if (!Published(zCreate))
             {
-                return new SchemaOutcome(null, zCreate, _pageCount);
+                return new SchemaOutcome(null, zCreate, effectivePageCount, PublishedAny: flushedPriorDeferred);
             }
             ulong zPublished = zExtent;
             AcceptOutcome zDrop = workspace.AcceptSchemaChange(
@@ -4501,32 +4548,27 @@ public sealed partial class SchemaWriter
                 ? new SchemaOutcome(refused, zDrop, zExtent, PublishedAny: true)
                 : new SchemaOutcome(null, zDrop, Math.Max(zPublished, _cache.KnownExtentPages), PublishedAny: true);
         }
-        if (badIdx == 1
-            && request.Fields[0].Expression is null
-            && request.Fields[0].Type == NewFieldType.Long
-            && !request.Fields[0].Required
-            && !request.Fields[0].AllowZeroLength
-            && request.Fields[0].DefaultValue is null
-            && request.Fields[0].ValidationRule is null
-            && request.AllIndexes.Count == 0)
+        if (useSingleLongHelper)
         {
-            return CreateTableDaoGuidAutoIncrRollback(workspace, request, dateCreateBits, dateUpdateBits, sessionReserved, refused);
+            return CreateTableDaoGuidAutoIncrRollback(
+                workspace,
+                request,
+                dateCreateBits,
+                dateUpdateBits,
+                sessionReserved,
+                refused,
+                flushedPriorDeferred: flushedPriorDeferred,
+                basePageCount: effectivePageCount);
         }
-        NewField[] prefix = [.. request.Fields.Take(badIdx)];
-        if (prefix.Any(f => f.Expression is not null || f.Type is NewFieldType.Memo or NewFieldType.Ole) || request.AllIndexes.Count > 0)
-        {
-            return new SchemaOutcome(new SchemaRefusal(null, $"DAO TableDefs.Append failing 3859 at field index {badIdx} with calculated/LVAL/indexed prefix is not recorded"), default, _pageCount);
-        }
-        CreateTableRequest prefixRequest = request with { Fields = prefix, RuleBinder = null };
-        List<DaoPropertyStep> prefixSteps = BuildDaoPropertySteps(prefixRequest.Fields);
-        byte[]? prefixLvProp = prefixSteps.Count > 0 ? PropertyBlob.Encode(prefixSteps[^1].Names, prefixSteps[^1].Maps) : null;
         if (prefixLvProp is { Length: > LongValuePlan.InlinePayloadMax })
         {
             // Run multi-step prefix creation followed by drop when prefix LvProp spills to LVAL (r-q64 calc-excl-multiprefix-rollback-accdb / calc-dependency-accdb).
-            SchemaOutcome created = CreateTableCore(workspace, prefixRequest, dateCreateBits, dateUpdateBits, acceptsError: null, allowExclusiveMultiFieldRollbackPrefix: true, suppressDeferredTableDefAppend: true);
+            SchemaOutcome created = CreateTableCore(workspace, prefixRequest!, dateCreateBits, dateUpdateBits, acceptsError: null, allowExclusiveMultiFieldRollbackPrefix: true, suppressDeferredTableDefAppend: true);
             if (!created.Succeeded)
             {
-                return created;
+                return flushedPriorDeferred && !created.PublishedAny
+                    ? created with { ExtentPages = Math.Max(created.ExtentPages, effectivePageCount), PublishedAny = true }
+                    : created;
             }
             ulong extentAfterCreate = Math.Max(created.ExtentPages, _cache.KnownExtentPages);
             CatalogSnapshot? freshCatalog = CatalogBootstrap.Open(_cache, _d, extentAfterCreate, out CatalogFailure? catFail, readProperties: false);
@@ -4547,13 +4589,13 @@ public sealed partial class SchemaWriter
         uint mapPage = 0;
         RowId objectRow = default;
         List<RowId> aceRows = [];
-        ulong extent = _pageCount;
+        ulong extent = effectivePageCount;
         AcceptOutcome createStep = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
             p => CompileCreateTable(
                 p,
-                prefixRequest,
+                prefixRequest!,
                 preparedFk: null,
                 dateCreateBits,
                 dateUpdateBits,
@@ -4565,10 +4607,11 @@ public sealed partial class SchemaWriter
                 out aceRows,
                 out extent,
                 sessionReserved: sessionReserved,
-                useSessionExtentReservation: reserveExtent));
+                useSessionExtentReservation: reserveExtent,
+                basePageCount: effectivePageCount));
         if (!Published(createStep))
         {
-            return new SchemaOutcome(null, createStep, _pageCount);
+            return new SchemaOutcome(null, createStep, effectivePageCount, PublishedAny: flushedPriorDeferred);
         }
         ulong published = extent;
         AcceptOutcome dropStep = workspace.AcceptSchemaChange(
@@ -12851,12 +12894,12 @@ public sealed partial class SchemaWriter
         }
         // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 186, 235,
         // after-accdb-smp88-open, after-accdb-final-close, after-mdb-smp88-open, after-mdb-final-close):
-        // shared ACCDB/Jet 4 MDB DAO CreateQueryDef after a rolled-back statement activated SharedRollbackExtent
-        // consumes from the active rollback extent (non-contiguously past freed rolled-back page(s) or interior free
-        // pages) instead of editing page 1 directly.
-        bool allowSharedRollbackExtent = !isAdoDdl && !workspace.IsExclusiveSession(_cache) && workspace.Depth == 0;
+        // shared ACCDB/Jet 4 MDB non-union, non-MVF DAO CreateQueryDef after a rolled-back statement activated
+        // SharedRollbackExtent consumes from the active rollback extent (non-contiguously past freed rolled-back
+        // page(s) or interior free pages) instead of editing page 1 directly.
+        bool allowSharedRollbackExtent = !isAdoDdl && !isUnion && mvfHelper is null && !workspace.IsExclusiveSession(_cache) && workspace.Depth == 0;
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache, includeSharedRollbackExtent: allowSharedRollbackExtent);
-        bool allowNonContiguousReserved = allowSharedRollbackExtent && workspace.AllowNonContiguousReserved(_cache);
+        bool allowNonContiguousReserved = allowSharedRollbackExtent && workspace.HasActiveSharedRollbackExtent(_cache);
         bool useSessionExtentReservation = !workspace.HasGlobalMapAllocationOrReservation(_cache) && sessionReserved.Count == 0;
         DeferredCatalogCommit? priorQueryDeferred = null;
         if (!isAdoDdl

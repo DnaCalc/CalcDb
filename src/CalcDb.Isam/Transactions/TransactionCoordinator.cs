@@ -1787,9 +1787,16 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         && (!Jet4MdbHeader(cache) || !cache.HasOtherRollbackExtentOwner(Locker));
 
     /// <summary>
+    /// Whether <paramref name="cache"/> currently exposes an active file-level shared rollback extent
+    /// (excluding a session's own reserved extent or <see cref="_pendingReservedGap"/>).
+    /// </summary>
+    public bool HasActiveSharedRollbackExtent(PageCache cache) =>
+        !_sessionReservedExtent.ContainsKey(cache) && CanUseSharedRollbackExtent(cache);
+
+    /// <summary>
     /// Whether <paramref name="cache"/> has an active file-level shared pending rollback extent whose unused pages may
     /// be consumed non-contiguously past the freed rolled-back page bit(s)
-    /// (<c>cxb6</c>: <c>evidence/r-q45-querydef-stream-rollback/rb-pending-extent-*</c>;
+    /// (<c>cxb6</c>: <c>evidence/r-q45-querydef-stream-rollback/rb-pending-extent-ddl-accdb</c>,
     /// <c>evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete</c>).
     /// </summary>
     public bool AllowNonContiguousReserved(PageCache cache) =>
@@ -3157,6 +3164,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             return (MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
         }
+        if (Jet4MdbHeader(cache) && cache.HasOtherRollbackExtentOwner(Locker))
+        {
+            return (MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
+        }
         if (!allowPendingDeferredWholePage && HasPendingDeferredWholePageEdit(cache))
         {
             return (MutationOpen.Publication, PendingDeferredWholePageDetail("a non-transactional write"));
@@ -3437,6 +3448,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (!allowDuringRollbackExtent && _jet4MdbRollbackPending.Contains(cache))
         {
             return (MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
+        }
+        if (Jet4MdbHeader(cache) && cache.HasOtherRollbackExtentOwner(Locker))
+        {
+            return (MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
         }
         if (_deferredCatalogCommit.TryGetValue(cache, out DeferredCatalogCommit? pendingDeferred))
         {
@@ -6221,7 +6236,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 // Once Group 1 is on disk, track its Close obligation immediately so that even if
                 // RecordStatementSideEffect fails, EndStatement's Publish fails, or AbortStatement runs, Close still
                 // returns the full extent (ACCDB) or emits the closing commit (Jet 4 MDB). Register rollback-extent
-                // ownership on PageCache only when ACCDB page 1 actually holds an unreturned extent, never on Jet 4 MDB.
+                // ownership on PageCache whenever counters.ExtentPlan holds an unreturned extent on page 1.
                 _allocatedGlobalMap.Add(counters.File);
                 if (isJet4Mdb && !counters.AllowMdbSharedRollbackExtent)
                 {
@@ -6571,6 +6586,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         bool allowMdbSharedRollbackExtent = !inExplicitTxn
             && tookPage
             && isJet4Mdb
+            && !IsExclusive(file!)
             && !hasAutoNumberTarget
             && _statementRefusal is MutationError.RelatedRecordRequired or MutationError.Required or MutationError.RuleWithText
             && top.Changes.Count > 0;
@@ -7204,6 +7220,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 {
                     return new AcceptOutcome(false, null, MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
                 }
+                if (Jet4MdbHeader(physical.File) && physical.File.HasOtherRollbackExtentOwner(Locker))
+                {
+                    return new AcceptOutcome(false, null, MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
+                }
                 if (HasPendingDeferredWholePageEdit(physical.File))
                 {
                     return new AcceptOutcome(false, null, MutationOpen.Publication, PendingDeferredWholePageDetail("a data write"));
@@ -7240,6 +7260,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     if (InExplicitTransaction
                         && !(_frames.Count == 1
                             && InStatement
+                            && !Jet4MdbHeader(physical.File)
                             && _rollbackExtentPending.Contains(physical.File)
                             && SharedRollbackExtent.IsActiveShared(physical.File)))
                     {
@@ -7504,6 +7525,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_jet4MdbRollbackPending.Contains(file))
         {
             return new AcceptOutcome(false, null, MutationOpen.Publication, PendingJet4MdbRollbackWriteDetail);
+        }
+        if (Jet4MdbHeader(file) && file.HasOtherRollbackExtentOwner(Locker))
+        {
+            return new AcceptOutcome(false, null, MutationOpen.Publication, OtherWorkspaceRollbackExtentDetail);
         }
         if (HasPendingDeferredWholePageEdit(file))
         {

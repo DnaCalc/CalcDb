@@ -435,6 +435,24 @@ public sealed class Wave159Track1R76AndRdefClausesTests
                 out _);
             Assert.False(peerQd.Succeeded);
             Assert.Equal(MutationOpen.Publication, peerQd.Accepted.Open);
+
+            // Non-allocating peer-Workspace UPDATE on Jet 4 MDB while ws1 holds rollback extent is also refused (Gate 4 Finding #2).
+            (TableDefinition parentsDef, TableEditContext parentsCtx) = (db.Table("Parents")!, db.EditContext("Parents", out _)!);
+            using TableCursor peerCur = TableCursor.Open(new PageSource(db.Cache), D, parentsDef, db.PageCount, 0, out _)!;
+            Assert.Equal(MoveOutcome.Moved, peerCur.MoveFirst());
+            using var peerFrame = new EditFrame(parentsCtx, peerCur, peerWs);
+            Assert.True(peerFrame.Edit().Succeeded);
+            var oneVal = new NativeVariant { Vt = 3, Int64 = 1 };
+            Assert.True(peerFrame.Assign(parentsDef.Columns[0], in oneVal).Succeeded);
+            UpdateOutcome peerUpd = peerFrame.Update();
+            Assert.False(peerUpd.Succeeded);
+            Assert.Equal(MutationOpen.Publication, peerUpd.Open);
+            Assert.True(peerFrame.CancelUpdate().Succeeded);
+
+            // Jet 4 MDB SQL CREATE TABLE consuming SharedRollbackExtent stays refused (only ACCDB is recorded in rb-pending-extent-ddl-accdb).
+            ActionOutcome mdbSqlCreate = ActionExecutor.Execute("CREATE TABLE ExtraMdb (K LONG)", db, DbFailOnError);
+            Assert.False(mdbSqlCreate.Succeeded);
+            Assert.NotNull(mdbSqlCreate.Failure?.NotModelled);
         }
 
         // 2. Shared ACCDB 3859 rollback while a TableDefAppend deferred commit is pending stays refused by name
@@ -488,6 +506,22 @@ public sealed class Wave159Track1R76AndRdefClausesTests
             ColumnDescriptor eCol = Assert.Single(calcDb.Table("TBigDec")!.Columns, c => c.Name == "E");
             Assert.Equal(NativeTypes.Numeric, eCol.TypeCode);
             Assert.Equal(NativeTypes.Numeric, eCol.CalculatedResultType);
+
+            // 4. Exclusive 3859 rollback with an unrecorded Memo prefix does NOT prematurely flush pending TableDefAppend (Gate 4 Finding #1).
+            Assert.True(calcDb.Workspace.TryPeekDeferredCatalogCommit(calcDb.Cache, out _));
+            SchemaOutcome memoPrefixRefused = calcDb.OpenSchemaWriter(out _)!.CreateTable(
+                calcDb.Workspace,
+                new CreateTableRequest(
+                    "TMemoPrefix",
+                    [new("ID", NewFieldType.Long), new("M", NewFieldType.Memo), new("C", NewFieldType.Decimal, Expression: "CCur([ID])")],
+                    SchemaRoute.Dao,
+                    RuleBinder: binder),
+                1,
+                1);
+            Assert.False(memoPrefixRefused.Succeeded);
+            Assert.False(memoPrefixRefused.PublishedAny);
+            Assert.NotNull(memoPrefixRefused.Refused?.NotWritten);
+            Assert.True(calcDb.Workspace.TryPeekDeferredCatalogCommit(calcDb.Cache, out _));
         }
     }
 
