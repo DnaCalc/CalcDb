@@ -21,6 +21,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
 {
     private static readonly FormatDescriptor D = FormatDescriptor.Jet4Family;
     private readonly MemoryDatabaseFile _image;
+    private readonly EncryptedDatabaseFile _encryptedFile;
     private readonly PageCache _cache;
     private readonly TextSortOrder _sortOrder;
     private CatalogSnapshot _catalog;
@@ -35,17 +36,22 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     private readonly List<TransactionCoordinator> _extraWorkspaces = [];
     private readonly bool _exclusive;
 
-    public WritableSqlFixture(string sha256, bool readOnly = false, bool exclusive = false)
-        : this(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(sha256), readOnly, exclusive)
+    public WritableSqlFixture(string sha256, bool readOnly = false, bool exclusive = false, string? password = null)
+        : this(ArtifactStore.ForRepository(SqlFixture.Root()).ReadAll(sha256), readOnly, exclusive, password)
     {
     }
 
-    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false)
+    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false, string? password = null)
     {
         _exclusive = exclusive;
         _image = new MemoryDatabaseFile(file, D.PageSize);
+        if (!DatabaseProtection.TryAuthenticate(file.AsSpan(0, D.PageSize), password, out _, out IFormatPageCipher cipher, out string? authFailure, D))
+        {
+            throw new InvalidOperationException($"Database authentication failed: {authFailure}");
+        }
+        _encryptedFile = new EncryptedDatabaseFile(_image, _image, D.PageSize, cipher);
         _pageCount = _image.PageCount;
-        _cache = new PageCache(_image, _image.Incarnation, D.PageSize, 256);
+        _cache = new PageCache(_encryptedFile, _encryptedFile.Incarnation, D.PageSize, Math.Max(512, (int)_pageCount * 2 + 256));
         _catalog = CatalogBootstrap.Open(_cache, D, _pageCount, out _, readProperties: true)!;
         _queries = QueryCatalog.Read(_cache, D, _catalog, _pageCount, out _);
         _relationships = RelationshipCatalog.Read(_cache, D, _catalog, _pageCount, out _) ?? [];
@@ -76,6 +82,10 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
 
     public MemoryDatabaseFile Image => _image;
 
+    public EncryptedDatabaseFile EncryptedFile => _encryptedFile;
+
+    public CatalogSnapshot Catalog => _catalog;
+
     public TransactionCoordinator CreatePeerWorkspace(ulong lockerId)
     {
         var peer = new TransactionCoordinator(new LockerId(lockerId)) { Publisher = this, Scheduler = Scheduler };
@@ -86,7 +96,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     public IPositionedFile? Writable(PageCache cache, IReadOnlyCollection<ulong> pages, out string? failure)
     {
         failure = ReferenceEquals(cache, _cache) ? null : "another file's cache";
-        return failure is null ? _image : null;
+        return failure is null ? _encryptedFile : null;
     }
 
     private static bool NamesEqual(string a, string b) =>

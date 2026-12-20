@@ -56,6 +56,12 @@ public sealed class PageAllocator
     /// <summary>Whether this allocator promoted page 1 to a reference map or allocated a new <c>0x05</c> bitmap page.</summary>
     public bool PromotedOrExtendedGlobalMap { get; private set; }
 
+    /// <summary>Whether this allocator permits consuming reserved pages inside <see cref="ExtentPages"/>.</summary>
+    public bool AllowInteriorReserved => _allowInteriorReserved;
+
+    /// <summary>Whether this allocator took a subsequent 32-page extent block via <see cref="TryAllocateNextExtent"/>.</summary>
+    public bool AllocatedNextExtent { get; private set; }
+
     public PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages)
         : this(cache, d, extentPages, allowPendingRollbackExtent: false)
     {
@@ -259,6 +265,7 @@ public sealed class PageAllocator
             {
                 _reservedBlockPages.Add(pr);
             }
+            AllocatedNextExtent = true;
             failure = null;
             return true;
         }
@@ -286,6 +293,10 @@ public sealed class PageAllocator
                     failure = $"page {p} past file extent {ExtentPages} is already cleared in page {targetPage}";
                     return false;
                 }
+                continue;
+            }
+            if (_handedOut.Contains(p) || _reservedBlockPages.Contains(p))
+            {
                 continue;
             }
             clearByOffset[offset] = (byte)(clearByOffset.GetValueOrDefault(offset) | mask);
@@ -321,6 +332,7 @@ public sealed class PageAllocator
         ExtentPages = Math.Max(ExtentPages, firstFree + 1UL);
         _sessionReservedPages.AddRange(newlyReserved);
         _newlyReservedExtentPages.AddRange(newlyReserved);
+        AllocatedNextExtent = true;
         page = firstFree;
         failure = null;
         return true;

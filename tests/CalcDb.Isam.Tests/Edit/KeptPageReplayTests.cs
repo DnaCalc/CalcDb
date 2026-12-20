@@ -1816,10 +1816,11 @@ public sealed class KeptPageReplayTests
             }
         }
 
-        // 1c. SQL UPDATE freeing a chain whose new chain allocates past firstFreeBefore's global-map byte
-        // (firstFreeBefore = 49 in byte 6 [48..55]; a 32,000B payload allocates 8 chain pages 49..56 so
-        // maxAllocated = 56 lies in byte 7 != byte 6): refused by name without modifying the file or raising
-        // PageCache.KnownExtentPages, so a subsequent valid UPDATE in the same session still succeeds.
+        // 1c. SQL UPDATE freeing a chain whose new chain spills past the 32-page reservation block end
+        // (firstFreeBefore = 49, blockEnd = 80; a 130,000B payload allocates 32 chain pages 49..80 so
+        // maxAllocated = 80 >= blockEnd = 80; cross-byte allocations within the 32-page block are recorded in
+        // evidence/r-enc-link/update-pwd-accdb a5b498d7f4.a1 call 48): refused by name without modifying the file
+        // or raising PageCache.KnownExtentPages, so a subsequent valid UPDATE in the same session still succeeds.
         {
             byte[] image = SeedGrowthOpen("lv-free-timing-update-chain-smaller", "r-q22-lv-open");
             using var s = new Session(image);
@@ -1837,14 +1838,14 @@ public sealed class KeptPageReplayTests
             using (StatementScope stmt = s.Workspace.BeginStatement())
             {
                 Assert.True(frame.Edit().Succeeded);
-                NativeVariant val = MakeLvVariant(memo: true, 32_000, out nint owned);
+                NativeVariant val = MakeLvVariant(memo: true, 130_000, out nint owned);
                 try
                 {
                     Assert.True(frame.Assign(t.Columns[1], val).Succeeded);
                     UpdateOutcome refused = frame.Update();
-                    Assert.False(refused.Succeeded, "chain allocation spilling into next global-map byte should refuse");
+                    Assert.False(refused.Succeeded, "chain allocation spilling past the 32-page reservation block should refuse");
                     Assert.Equal(MutationOpen.Publication, refused.Open);
-                    Assert.Contains("spills past first free page", refused.Detail);
+                    Assert.Contains("reaches or exceeds the 32-page reservation block end", refused.Detail);
                 }
                 finally
                 {
