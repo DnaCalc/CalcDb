@@ -245,8 +245,8 @@ public sealed class Wave146QBiInsAndDefDdlTests
         Assert.Equal(3290, ActionExecutor.Execute("CREATE TABLE Cc16 (A LONG CHECK (A > 0))", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3292, ActionExecutor.Execute("CREATE TABLE Cc17 (A LONG,)", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3292, ActionExecutor.Execute("CREATE TABLE Cc18 ()", db, DbFailOnError).Failure?.Number);
-        Assert.Equal("NotModelled.DdlEmptyTable",
-            ActionExecutor.Execute("CREATE TABLE Cc19", db, DbFailOnError).Failure?.NotModelled);
+        // Call 102 (Cc19): 0-column CREATE TABLE is now admitted (evidence/r-q89-ready-gate/ddl-char-fixed-and-zero-col-fk-ref-accdb-mdb accdb-p2, mdb-p2).
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Cc19", db, DbFailOnError).Succeeded);
         Assert.Equal(3380, ActionExecutor.Execute("CREATE TABLE Cc20 (A LONG, A LONG)", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3380, ActionExecutor.Execute("CREATE TABLE Cc21 (A LONG, a LONG)", db, DbFailOnError).Failure?.Number);
         Assert.Equal(3292, ActionExecutor.Execute("CREATE TABLE Cc22 (A)", db, DbFailOnError).Failure?.Number);
