@@ -215,7 +215,7 @@ public sealed unsafe class Wave98Q78SqlExprParityTests
     }
 
     [Fact]
-    public void Rule2_DistinctAndUnionRepresentativeSpelling_Exact15Admitted16Refused_GroupBy16Admitted()
+    public void Rule2_DistinctAndUnionRepresentativeSpelling_15FirstSeen16Quicksort_GroupBy16Admitted()
     {
         // Replay directly on the kept after-dml-close .accdb image from r-q78/distinct-ae-spelling-threshold (b4887e5bdd.a1).
         byte[] dmlBytes = LoadKeptHandleBytes(
@@ -245,14 +245,16 @@ public sealed unsafe class Wave98Q78SqlExprParityTests
         Assert.Contains("ae", ReadSingleStringColumn(db, "SELECT S FROM T_UA WHERE Id <= 7 UNION SELECT S FROM T_UB WHERE Id <= 7"));
         Assert.Contains("ae", ReadSingleStringColumn(db, "SELECT S FROM T_UA WHERE Id <= 8 UNION SELECT S FROM T_UB WHERE Id <= 7"));
 
-        // >= 16 input rows stay honestly refused as NotModelled.RepresentativeSpelling (ACE switches to unstable sort):
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM T_MIX WHERE Id <= 16", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM T_MIX_REV WHERE Id <= 16", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM T_CASE WHERE Id <= 16", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM T_SPC WHERE Id <= 16", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM T_LT WHERE Id <= 16", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT DISTINCT S FROM T_SREP", "NotModelled.RepresentativeSpelling");
-        AssertOpenNotModelled(db, "SELECT S FROM T_UA UNION SELECT S FROM T_UB", "NotModelled.RepresentativeSpelling");
+        // >= 16 input rows now match ACE 16's exact quicksort representative spellings verbatim (calls 154..240):
+        Assert.Contains("\u00E6", ReadSingleStringColumn(db, "SELECT DISTINCT S FROM T_MIX WHERE Id <= 16"));
+        Assert.Contains("ae", ReadSingleStringColumn(db, "SELECT DISTINCT S FROM T_MIX_REV WHERE Id <= 16"));
+        Assert.Contains("M", ReadSingleStringColumn(db, "SELECT DISTINCT S FROM T_CASE WHERE Id <= 16"));
+        Assert.Contains("m", ReadSingleStringColumn(db, "SELECT DISTINCT S FROM T_SPC WHERE Id <= 16"));
+        Assert.Contains("\u00E6", ReadSingleStringColumn(db, "SELECT DISTINCT S FROM T_LT WHERE Id <= 16"));
+        string?[] srep16 = ReadSingleStringColumn(db, "SELECT DISTINCT S FROM T_SREP");
+        Assert.Contains("abc", srep16);
+        Assert.Contains("\u00E6", srep16);
+        Assert.Contains("\u00E6", ReadSingleStringColumn(db, "SELECT S FROM T_UA UNION SELECT S FROM T_UB"));
 
         // GROUP BY on all 16 rows of T_SREP keeps first-seen spelling (call 228):
         List<object?[]> grp = ReadRows(db, "SELECT S, Count(*) AS Cnt FROM T_SREP GROUP BY S");

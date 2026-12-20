@@ -19,8 +19,8 @@ namespace CalcDb.Sql.Tests;
 ///     statement text lengths up to 65000 UTF-16 units parse, 65001..65533 refuse as
 ///     <c>NotModelled.StatementLength</c>, and &gt;= 65534 fail DAO 3035.</item>
 ///   <item><c>r-sql-1/union-types</c> (#26, #46), <c>r-sql-1/union-types-mdb</c> (#26, #46) &amp;
-///     <c>r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>: 19-row <c>L UNION S</c> stays honestly
-///     refused as <c>NotModelled.RepresentativeSpelling</c>.</item>
+///     <c>r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold</c>: 19-row <c>L UNION S</c> matches ACE 16's
+///     exact quicksort representative (<c>'æ'</c> at <c>#50[8]</c>).</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave103SqlFastParityTests
@@ -124,18 +124,20 @@ public sealed unsafe class Wave103SqlFastParityTests
     [Theory]
     [InlineData(Sql1AccdbMainSha)]
     [InlineData(Sql1MdbMainSha)]
-    public void Rule5_UnionTypes_19RowRepresentativeSpelling_StaysHonestlyRefused(string fixtureSha)
+    public void Rule5_UnionTypes_19RowRepresentativeSpelling_MatchesAce16(string fixtureSha)
     {
         // evidence/r-sql-1/union-types (#26, #46), union-types-mdb (#26, #46) &
         // evidence/r-q78-dao-inproc-ready-gate/distinct-ae-spelling-threshold:
-        // Long + Text union opens (#26), while 19-row L UNION S stays NotModelled.RepresentativeSpelling
-        // because ACE switches to an unstable sort at >= 16 input rows (returning 'æ' in #50[8]).
+        // Long + Text union opens (#26) and 19-row L UNION S matches ACE 16's quicksort representative ('æ' in #50[8]).
         var db = new SqlFixture(fixtureSha);
         var ut3 = ReadRows(db, "SELECT l AS v FROM N UNION SELECT t FROM N");
         Assert.Equal(6, ut3.Count);
         Assert.Equal("max", ut3[^1][0]);
 
-        AssertOpenNotModelled(db, "SELECT name AS v FROM L UNION SELECT t FROM S", "NotModelled.RepresentativeSpelling", ResultKind.Snapshot);
+        // 19-row L UNION S now matches ACE 16's exact quicksort representative ('æ' in #50[8]):
+        var ut5 = ReadRows(db, "SELECT name AS v FROM L UNION SELECT t FROM S");
+        Assert.Equal(13, ut5.Count);
+        Assert.Equal("\u00E6", ut5[8][0]);
     }
 
     private static BoundSelect Prepare(ISqlDatabase db, string sql)

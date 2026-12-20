@@ -5,7 +5,7 @@ namespace CalcDb.Sql.Tests;
 /// <summary>
 /// Wave 48 Track A SQL parity tests for r-q66-ready-gate:
 /// <list type="bullet">
-/// <item><c>14192f9d6a.a1</c>: <c>TBucket15</c> mixed <c>ForwardOnly</c> tie reversal, <c>TDist16</c> distinct-key ordering, and honest <c>NotModelled.RowOrder</c> refusals for distinct-key <c>N &gt;= 16</c> qsort.</item>
+/// <item><c>14192f9d6a.a1</c>: <c>TBucket15</c> mixed <c>ForwardOnly</c> tie reversal, <c>TDist16</c> distinct-key ordering, and distinct-key <c>N &gt;= 16</c> qsort (<c>TBucket16</c>, <c>TBucket20</c>, <c>LA255</c>).</item>
 /// <item><c>3a9494c015.a1</c>: Subquery <c>MSys*</c> <c>3112</c> precedence, <c>ORDER BY</c> error precedence (<c>3070</c> &gt; <c>3061</c>/<c>3122</c>/<c>3093</c>/<c>3351</c>, <c>3078</c> before <c>3061</c>), alias resolution, and <c>Bä€</c> currency-symbol identifier lexing.</item>
 /// <item><c>412ece7940.a1</c>: <c>[ODBC;DSN=...;].T</c> <c>3146</c> bind refusal.</item>
 /// </list>
@@ -15,7 +15,7 @@ public sealed class Wave48TrackASqlTests
     private const string EmptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
 
     [Fact]
-    public void R_q66_roworder_tbucket15_mixed_forwardonly_and_tdist16_match_while_n16_ties_refuse_honestly()
+    public void R_q66_roworder_tbucket15_mixed_forwardonly_tdist16_and_n16_ties_match_ace16()
     {
         using var db = new WritableSqlFixture(EmptyAccdbSha);
 
@@ -26,7 +26,7 @@ public sealed class Wave48TrackASqlTests
         }
 
         // evidence/r-q66-ready-gate/roworder-distinct-qsort-discriminator-accdb (14192f9d6a.a1 calls 66, 69):
-        // TBucket15 (<= 15 all-equal) reverses ties on both Snapshot (uniform) and ForwardOnly (mixed K1 DESC, K2 ASC).
+        // TBucket15 (<= 15 rows, two distinct K1 buckets) reverses ties on both Snapshot (uniform) and ForwardOnly (mixed K1 DESC, K2 ASC).
         Assert.True(ActionExecutor.Execute("CREATE TABLE TBucket15 (ID LONG CONSTRAINT PK_TB15 PRIMARY KEY, K1 LONG, K2 TEXT(10))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket15 (ID, K1, K2) SELECT n, 1, 'a' FROM Seq WHERE n <= 8", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket15 (ID, K1, K2) SELECT n + 8, 2, 'a' FROM Seq WHERE n <= 7", db).Succeeded);
@@ -44,18 +44,22 @@ public sealed class Wave48TrackASqlTests
         Assert.Equal(Enumerable.Range(1, 16).ToArray(), ReadIds(db, "SELECT ID FROM TDist16 ORDER BY K", ResultKind.Snapshot));
         Assert.Equal(Enumerable.Range(1, 16).Reverse().ToArray(), ReadIds(db, "SELECT ID FROM TDist16 ORDER BY K DESC", ResultKind.Snapshot));
 
-        // 14192f9d6a.a1 >= 16 distinct-key multi-level qsort remains honestly refused as NotModelled.RowOrder.
+        // 14192f9d6a.a1 calls 73-82, 105-106, 161-170: >= 16 distinct-key multi-level qsort matches ACE 16 verbatim.
         Assert.True(ActionExecutor.Execute("CREATE TABLE TBucket16 (ID LONG CONSTRAINT PK_TB16 PRIMARY KEY, K1 LONG, K2 TEXT(10))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket16 (ID, K1, K2) SELECT n, 1, 'a' FROM Seq WHERE n <= 8", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket16 (ID, K1, K2) SELECT n + 8, 2, 'a' FROM Seq WHERE n <= 8", db).Succeeded);
-        AssertRowOrderRefused(db, "SELECT ID FROM TBucket16 ORDER BY K1, K2", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT ID FROM TBucket16 ORDER BY K1 DESC, K2 ASC", ResultKind.Snapshot);
-        AssertRowOrderRefused(db, "SELECT ID FROM TBucket16 ORDER BY K1, K2", ResultKind.ForwardOnly);
+        int[] bucket16Asc = [8, 2, 3, 4, 5, 6, 1, 7, 16, 10, 11, 12, 13, 14, 15, 9];
+        int[] bucket16Desc = [9, 15, 14, 13, 12, 11, 10, 16, 2, 3, 4, 5, 6, 1, 8, 7];
+        Assert.Equal(bucket16Asc, ReadIds(db, "SELECT ID FROM TBucket16 ORDER BY K1, K2", ResultKind.Snapshot));
+        Assert.Equal(bucket16Desc, ReadIds(db, "SELECT ID FROM TBucket16 ORDER BY K1 DESC, K2 ASC", ResultKind.Snapshot));
+        Assert.Equal(bucket16Asc, ReadIds(db, "SELECT ID FROM TBucket16 ORDER BY K1, K2", ResultKind.ForwardOnly));
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE TBucket20 (ID LONG CONSTRAINT PK_TB20 PRIMARY KEY, K1 LONG, K2 TEXT(10))", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket20 (ID, K1, K2) SELECT n, 1, 'a' FROM Seq", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO TBucket20 (ID, K1, K2) SELECT n + 10, 2, 'a' FROM Seq", db).Succeeded);
-        AssertRowOrderRefused(db, "SELECT ID FROM TBucket20 ORDER BY K1, K2", ResultKind.ForwardOnly);
+        Assert.Equal(
+            [10, 2, 3, 4, 5, 6, 7, 8, 1, 9, 20, 12, 13, 14, 15, 16, 17, 18, 19, 11],
+            ReadIds(db, "SELECT ID FROM TBucket20 ORDER BY K1, K2", ResultKind.ForwardOnly));
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE LA255 (ID LONG CONSTRAINT PK_LA255 PRIMARY KEY, K TEXT(255), N LONG)", db).Succeeded);
         string a255 = new('a', 255);
@@ -64,8 +68,12 @@ public sealed class Wave48TrackASqlTests
         Assert.True(ActionExecutor.Execute($"INSERT INTO LA255 (ID, K, N) SELECT n + 10, '{a255}', 1 FROM Seq", db).Succeeded);
         Assert.True(ActionExecutor.Execute($"INSERT INTO LA255 VALUES (21, '{a254}x', 2)", db).Succeeded);
         Assert.True(ActionExecutor.Execute($"INSERT INTO LA255 VALUES (22, '{a254}y', 1)", db).Succeeded);
-        AssertRowOrderRefused(db, "SELECT ID FROM LA255 ORDER BY K, N", ResultKind.ForwardOnly);
-        AssertRowOrderRefused(db, "SELECT ID FROM LA255 ORDER BY K DESC, N DESC", ResultKind.Snapshot);
+        Assert.Equal(
+            [12, 11, 13, 14, 15, 16, 18, 19, 20, 17, 9, 2, 3, 4, 5, 6, 10, 8, 1, 7, 21, 22],
+            ReadIds(db, "SELECT ID FROM LA255 ORDER BY K, N", ResultKind.ForwardOnly));
+        Assert.Equal(
+            [22, 21, 10, 2, 3, 4, 5, 6, 7, 8, 9, 1, 12, 13, 14, 15, 16, 17, 18, 19, 20, 11],
+            ReadIds(db, "SELECT ID FROM LA255 ORDER BY K DESC, N DESC", ResultKind.Snapshot));
     }
 
     [Fact]
@@ -185,24 +193,4 @@ public sealed class Wave48TrackASqlTests
         return [.. values];
     }
 
-    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
-    {
-        using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
-        Assert.True(bindFail is null, bindFail?.ToString());
-        using SelectCursor? cursor = SelectCursor.Open(plan!, db, kind, null, out SqlFailure? openFail);
-        Assert.True(openFail is null, openFail?.ToString());
-        Assert.NotNull(cursor);
-        bool sawRowOrder = false;
-        while (!cursor!.Eof)
-        {
-            if (!cursor.Read(0, out _, out SqlFailure? readFail))
-            {
-                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
-                sawRowOrder = true;
-                break;
-            }
-            cursor.MoveNext();
-        }
-        Assert.True(sawRowOrder, $"Expected NotModelled.RowOrder for: {sql}");
-    }
 }

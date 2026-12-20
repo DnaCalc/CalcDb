@@ -27,7 +27,7 @@ namespace CalcDb.Sql.Tests;
 /// <item><c>evidence/r-sql-1/union-types</c> (<c>319d8d2279.a1</c>) and <c>evidence/r-sql-1/union-types-mdb</c>
 /// (<c>63df53cfcd.a1</c>): Text UNION <c>Field.Size = 255</c> for stored Text+Text arms (<c>ut5</c> bind metadata
 /// and <c>r-sql-1/union-binding</c> <c>ub6</c>/<c>ub7</c>/<c>ub8</c>), all decidable UNION arms across ACCDB and
-/// Jet 4 MDB, and honest <c>NotModelled.RepresentativeSpelling</c> refusal on 19-row <c>ut5</c> and 32-row Memo <c>ut6</c>.</item>
+/// Jet 4 MDB, including 19-row <c>ut5</c> and 32-row Memo <c>ut6</c> exact ACE 16 representative spellings.</item>
 /// </list>
 /// </summary>
 public sealed class Wave152SqlPivotQueryDefTests
@@ -395,14 +395,15 @@ public sealed class Wave152SqlPivotQueryDefTests
         }
 
         // ut5 (call 46): TEXT(20) UNION TEXT(60) binds as Type 10, Size 255 (#48[0].1, #48[0].2),
-        // and stays honestly refused as NotModelled.RepresentativeSpelling on the 19-row differing-spelling open.
+        // and matches ACE 16's exact 13-row quicksort output (#50[0..12], choosing 'æ' at [8]).
         using (BoundSelect? p5 = BoundSelect.Prepare("SELECT name AS v FROM L UNION SELECT t FROM S", db, out SqlFailure? f5))
         {
             Assert.Null(f5);
             Assert.Equal(10, p5!.Columns[0].FieldType);
             Assert.Equal(255, p5.Columns[0].Size);
-            Assert.Null(SelectCursor.Open(p5, db, ResultKind.Snapshot, null, out SqlFailure? open5));
-            Assert.Equal("NotModelled.RepresentativeSpelling", open5!.NotModelled);
+            Assert.Equal(
+                ["NULL", "", " abc", "a", "abc", "\u00E4bc", "abc\0x", "abc\0y", "\u00E6", "b", "c", new string('p', 55) + "1", new string('p', 55) + "2"],
+                ExecuteRows(db, p5));
         }
 
         // Small (<= 15-row) stored Text UNION stored Text opens and preserves Type 10, Size 255 (r-sql-1/union-binding #78[1].2).
@@ -422,14 +423,15 @@ public sealed class Wave152SqlPivotQueryDefTests
             Assert.Null(p5All.Columns[0].Size);
         }
 
-        // ut6 (call 56): Text UNION Memo binds as Type 12, Size 0 (#58[0].1, #58[0].2) and refuses 32-row Memo differing spellings.
+        // ut6 (call 56): Text UNION Memo binds as Type 12, Size 0 (#58[0].1, #58[0].2) and matches ACE 16's 12 rows (#60[0..11]).
         using (BoundSelect? p6 = BoundSelect.Prepare("SELECT t AS v FROM S UNION SELECT m FROM S", db, out SqlFailure? f6))
         {
             Assert.Null(f6);
             Assert.Equal(12, p6!.Columns[0].FieldType);
             Assert.Equal(0, p6.Columns[0].Size);
-            Assert.Null(SelectCursor.Open(p6, db, ResultKind.Snapshot, null, out SqlFailure? open6));
-            Assert.Equal("NotModelled.RepresentativeSpelling", open6!.NotModelled);
+            Assert.Equal(
+                ["NULL", "", " abc", "abc ", "\u00E4bc", "abc\0x", "abc\0y", "ae", "b", new string('p', 55) + "1", new string('p', 55) + "2", new string('p', 255)],
+                ExecuteRows(db, p6));
         }
 
         // ut7 (call 66): Text UNION ALL Memo -> Type 12, Size 120, 32 full rows (including 301-char memo strings).
