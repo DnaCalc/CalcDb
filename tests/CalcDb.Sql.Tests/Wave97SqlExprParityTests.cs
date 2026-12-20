@@ -358,10 +358,20 @@ public sealed unsafe class Wave97SqlExprParityTests
         Assert.Equal([2, 2], aliased[1]);   // t = ""
         Assert.Equal([13, 13], aliased[2]); // t = " abc"
 
-        // Refused AliasShadowsColumn neighbours stay refused (compound expression, forward reference, WHERE, undeclared-param target, multi-hop chain).
+        // evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (b14a7ad016.a1 calls 24-28):
+        // in a plain single-table SELECT, WHERE resolves to the base table column rather than the shadowing SELECT alias.
+        using (BoundSelect wherePlan = Prepare(db1, "SELECT id AS t FROM S WHERE t = 'a'"))
+        {
+            Assert.Single(wherePlan.Columns);
+            Assert.Equal("t", wherePlan.Columns[0].Name);
+            Assert.Equal("id", wherePlan.Columns[0].SourceField);
+        }
+
+        // Refused AliasShadowsColumn neighbours stay refused (compound expression, forward reference, DISTINCT+WHERE, GROUP BY+WHERE, undeclared-param target, multi-hop chain).
         AssertBindNotModelled(db1, "SELECT id AS t, t + 1 AS x FROM S", "NotModelled.AliasShadowsColumn");
         AssertBindNotModelled(db1, "SELECT t AS x, id AS t FROM S", "NotModelled.AliasShadowsColumn");
-        AssertBindNotModelled(db1, "SELECT id AS t FROM S WHERE t = 'a'", "NotModelled.AliasShadowsColumn");
+        AssertBindNotModelled(db1, "SELECT DISTINCT id AS t FROM S WHERE t = 'a'", "NotModelled.AliasShadowsColumn");
+        AssertBindNotModelled(db1, "SELECT id AS t FROM S WHERE t = 'a' GROUP BY id", "NotModelled.AliasShadowsColumn");
         AssertBindNotModelled(db1, "SELECT nosuch AS t, t AS x FROM S", "NotModelled.AliasShadowsColumn");
         AssertBindNotModelled(db1, "SELECT id AS t, t AS m, m AS x FROM S", "NotModelled.AliasShadowsColumn");
     }

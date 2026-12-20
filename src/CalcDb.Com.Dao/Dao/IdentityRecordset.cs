@@ -122,7 +122,7 @@ internal static class IdentitySqlParser
 /// <summary>
 /// A single-row, single-column <c>DAO.Recordset</c> snapshot (<c>dbOpenSnapshot = 4</c>) returning the database
 /// handle's last generated <c>@@IDENTITY</c> value (<c>VT_I4</c>). Only members observed in retained DAO
-/// <c>SELECT @@IDENTITY</c> records (<c>EOF</c>, <c>Fields</c>, <c>MoveNext</c>, <c>Close</c>) are exposed;
+/// <c>SELECT @@IDENTITY</c> records (<c>EOF</c>, <c>Fields</c>, <c>GetRows</c>, <c>MoveNext</c>, <c>Close</c>) are exposed;
 /// unrecorded members refuse cleanly by name.
 /// </summary>
 internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecordset
@@ -132,6 +132,7 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("EOF", (self, args) => Live(self, r => Bool(r._eof)))
         .Get("Fields", (self, args) => Live(self, r => r.FieldsCollection()))
+        .Method("GetRows", (self, args) => { nint count = args.Length > 0 ? args[0] : 0; return Live(self, r => r.GetRows(count)); })
         .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
         .Method("Close", (self, args) => Live(self, r => r.Close()))
         .Get("Name", (self, args) => Live(self, _ => Unrecorded("Name")))
@@ -265,6 +266,52 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
         if (_fields is not null && _fields.TryGetTarget(out IdentityFieldsObject? current) && ReferenceEquals(current, fields))
         {
             _fields = null;
+        }
+    }
+
+    private CallResult GetRows(nint countArg)
+    {
+        // evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion (b14a7ad016.a1 calls 82-84, 93-95, 99-101):
+        // ACCDB DAO SELECT @@IDENTITY snapshot GetRows(VT_I4 positive) returns VT_ARRAY|VT_VARIANT [0+1,0+1] with VT_I4 _value and advances to EOF.
+        if (Database.Profile.Format == FileFormat.Jet4)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityGetRowsMdb", "GetRows on Jet 4 MDB DAO SELECT @@IDENTITY is not recorded"));
+        }
+        if (_eof)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityGetRowsAtEof", "GetRows at EOF on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        if (countArg == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityGetRowsCount", "GetRows with omitted NumRows on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        Values.NativeVariant* raw = Args.Cell(countArg);
+        if (((Foundation.VarType)raw->Vt & Foundation.VarType.ByRef) != 0 && raw->Pointer == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityGetRowsCount", "GetRows with null ByRef NumRows on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        Values.NativeVariant deref = ByRefValues.Dereference(raw);
+        if ((Foundation.VarType)deref.Vt != Foundation.VarType.I4)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityGetRowsCount", $"GetRows with {(Foundation.VarType)deref.Vt} NumRows on DAO SELECT @@IDENTITY is not recorded"));
+        }
+        int count = (int)deref.Int64;
+        if (count <= 0 || count > 1_000_000)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.IdentityGetRowsCount", $"GetRows({count}) on DAO SELECT @@IDENTITY is outside the recorded positive NumRows range"));
+        }
+        nint array = Values.SafeArrays.Create(Foundation.VarType.Variant, (0, 1), (0, 1));
+        try
+        {
+            Values.NativeVariant* data = (Values.NativeVariant*)Values.SafeArrays.ElementPointer(array, 0, 0);
+            data[0] = new Values.NativeVariant { Vt = (ushort)Foundation.VarType.I4, Int64 = _value };
+            _eof = true;
+            return CallResult.Of(Values.OwnedVariant.TakeArray(array, Foundation.VarType.Variant));
+        }
+        catch
+        {
+            Values.OleAut.SafeArrayDestroy(array);
+            throw;
         }
     }
 

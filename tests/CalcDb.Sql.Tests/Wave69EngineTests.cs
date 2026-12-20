@@ -73,16 +73,24 @@ public sealed unsafe class Wave69EngineTests
         Assert.Equal(["2", "Bob", "103"], [rj2[1][0].Integer!, rj2[1][1].Text!, rj2[1][2].Integer!]);
         Assert.Equal(["3", "Cara", "104"], [rj2[2][0].Integer!, rj2[2][1].Text!, rj2[2][2].Integer!]);
 
-        // Call 47-48: LEFT JOIN ... ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') drops Bob (Lyon);
-        // unmatched 'Paris' row pre-filter vs inner-join demotion is not recorded, so preserved-side-only outer ON stays refused by name.
-        using (BoundSelect? refused = BoundSelect.Prepare(
-            "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID, o.OrderID",
+        // Call 47-48: LEFT JOIN ... ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') drops Bob (Lyon) and emits
+        // matched rows for Alice and Cara (evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts 60c3603df0.a1 calls 47-48).
+        var rj3 = db.ReadSelect(
+            "SELECT c.CustomerID, c.CustName, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID, o.OrderID");
+        Assert.Equal(3, rj3.Count);
+        Assert.Equal(["1", "Alice", "101"], [rj3[0][0].Integer!, rj3[0][1].Text!, rj3[0][2].Integer!]);
+        Assert.Equal(["1", "Alice", "102"], [rj3[1][0].Integer!, rj3[1][1].Text!, rj3[1][2].Integer!]);
+        Assert.Equal(["3", "Cara", "104"], [rj3[2][0].Integer!, rj3[2][1].Text!, rj3[2][2].Integer!]);
+
+        // Unrecorded neighbours of preserved-side outer ON (RIGHT JOIN, unordered LEFT JOIN) stay refused by name.
+        using (BoundSelect? refusedRight = BoundSelect.Prepare(
+            "SELECT c.CustomerID, c.CustName, o.OrderID FROM Orders AS o RIGHT JOIN Customers AS c ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID, o.OrderID",
             db,
-            out SqlFailure? leftPreservedFail))
+            out SqlFailure? rightPreservedFail))
         {
-            Assert.Null(refused);
-            Assert.NotNull(leftPreservedFail);
-            Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", leftPreservedFail!.NotModelled);
+            Assert.Null(refusedRight);
+            Assert.NotNull(rightPreservedFail);
+            Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", rightPreservedFail!.NotModelled);
         }
 
         // Call 51-52: INNER JOIN ... ON (c.CustomerID = o.CustomerID AND o.Shipped = True)

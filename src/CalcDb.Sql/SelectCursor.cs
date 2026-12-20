@@ -3086,7 +3086,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 {
                     return (PopulationMode.Unrecorded, "NotModelled.QueryRecordCount.JoinWhere", "joined SELECT with WHERE RecordCount is not recorded (CUR-POP)");
                 }
-                if (plan.Sources.Count == 2 && plan.Tree is JoinNode { Kind: JoinKind.Left, Left: TableNode, Right: TableNode })
+                if (plan.Sources.Count == 2 && plan.Tree is JoinNode { Kind: JoinKind.Left, Left: TableNode, Right: TableNode, PreservedOnFilter: null })
                 {
                     return (PopulationMode.CompleteAtOpen, null, null);
                 }
@@ -5716,6 +5716,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && readers[join.Right.Slots[0]]!.Scan.Navigator.PageCount <= 1
                             && IsRecordedSelfExprEqualsUnindexedCol(join);
                         bool rightPreserved = join.Kind == JoinKind.Right || isRecordedInnerSelfExprEq;
+                        if (join.PreservedOnFilter is not null && kind != ResultKind.Snapshot)
+                        {
+                            failure = SqlFailure.Open(
+                                SqlPhase.Open,
+                                "NotModelled.OuterJoinPreservedSideOnPredicate",
+                                "non-snapshot LEFT JOIN with a preserved-side ON predicate is not recorded");
+                            return null;
+                        }
                         (List<RowId?[]> outer, List<RowId?[]> inner) = rightPreserved ? (right, left) : (left, right);
                         var list = new List<RowId?[]>();
                         var probeTuple = new RowId?[width];
@@ -5723,6 +5731,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         List<(int Start, int Count)>? multiMatchRuns = null;
                         foreach (RowId?[] o in outer)
                         {
+                            if (join.PreservedOnFilter is { } preservedFilter)
+                            {
+                                StandOn(o);
+                                RowTest preservedTest = preservedFilter.Test(this);
+                                if (preservedTest == RowTest.Failed)
+                                {
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", preservedFilter.LastFailure!.ToString());
+                                    return null;
+                                }
+                                if (preservedTest == RowTest.NoMatch)
+                                {
+                                    continue;
+                                }
+                            }
                             int outerStart = list.Count;
                             int matches = 0;
                             foreach (RowId?[] i in inner)
@@ -5754,6 +5776,16 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             }
                             if (matches == 0 && join.Kind != JoinKind.Inner)
                             {
+                                if (join.PreservedOnFilter is not null)
+                                {
+                                    // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts (60c3603df0.a1 calls 47-48):
+                                    // no unmatched preserved-side row passed c.City = 'Paris' in the fixture, so pre-filter vs inner-join demotion is undecided.
+                                    failure = SqlFailure.Open(
+                                        SqlPhase.Open,
+                                        "NotModelled.OuterJoinPreservedSideOnPredicate",
+                                        "a preserved-side row passing a LEFT JOIN preserved-side ON predicate with zero inner matches is not recorded (pre-filter vs inner-join demotion is undecided)");
+                                    return null;
+                                }
                                 list.Add((RowId?[])o.Clone());
                             }
                         }
@@ -5771,6 +5803,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         }
                         else if (isTopBaseTwoTableSnapshotNoWhere
                             && join.Kind == JoinKind.Left
+                            && join.PreservedOnFilter is null
                             && !isEqualityOn
                             && left.Count <= 6 && right.Count <= 6
                             && plan.Sources[join.Left.Slots[0]].Table.PhysicalIndexes.Count == 0
@@ -8425,7 +8458,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // All retained joined DISTINCTROW records (r-sql-2-3/dr-whole-row, dr-participation, dr-long-values,
             // dr-calc-saved-outer, dr-updatable) are two-table INNER/LEFT base-table joins without ORDER BY.
             if (plan.Sources.Count != 2
-                || plan.Tree is not JoinNode { Kind: JoinKind.Inner or JoinKind.Left }
+                || plan.Tree is not JoinNode { Kind: JoinKind.Inner or JoinKind.Left, PreservedOnFilter: null }
                 || plan.Sources.Any(static s => s.Subquery is not null)
                 || plan.ColumnList.Any(static c => c.Program.UsesSubqueries))
             {

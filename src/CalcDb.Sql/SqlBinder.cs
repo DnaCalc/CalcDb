@@ -220,6 +220,12 @@ internal sealed class JoinNode : SourceNode
     public Fragment OnSyntax { get; }
 
     public BoundExpression? On { get; set; }
+
+    /// <summary>
+    /// Preserved-side-only ON conjunct(s) on a parenthesized two-table base <c>LEFT JOIN</c>
+    /// (<c>evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts</c> <c>60c3603df0.a1</c> calls 47-48).
+    /// </summary>
+    public BoundExpression? PreservedOnFilter { get; set; }
 }
 
 internal sealed class CrossNode : SourceNode
@@ -1979,6 +1985,7 @@ public sealed class BoundSelect : IDisposable
         {
             case JoinNode j:
                 j.On?.Dispose();
+                j.PreservedOnFilter?.Dispose();
                 DisposeTree(j.Left);
                 DisposeTree(j.Right);
                 break;
@@ -3269,14 +3276,19 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (_scope.Slot(alias) is not null && AllExpressions().Any(f => !ReferenceEquals(f, item.Expression)
                     && !syntax.OrderBy.Any(o => ReferenceEquals(o.Expression, f))
+                    && !(!grouped && !syntax.IsCrosstab && !allowDuplicateOutputNames && !allowRepeatedSingleSourceColumn && syntax.Predicate == SelectPredicate.All && syntax.IntoTarget is null && outerChain is null && bound.SourceList.Count == 1 && bound.SourceList[0].Subquery is null && ReferenceEquals(syntax.Where, f))
                     && !(allowDuplicateOutputNames && syntax.Items.Any(other => ReferenceEquals(other.Expression, f) && other.Alias is null && other.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } bare } && string.Equals(bare, alias, StringComparison.OrdinalIgnoreCase)))
                     && !(plainBareAlias && IsLaterBareAliasedSelectItem(f, itemIdx, alias))
                     && Walk(f.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name && string.Equals(n.Text, alias, StringComparison.OrdinalIgnoreCase))))
                 {
                     // r-sql-1/order-nulls-text: in SELECT id AS t, t AS x FROM S the second t is the alias (x is id), where
-                    // a field t exists; which non-ORDER-BY clauses take the alias over the field is not recorded.
+                    // a field t exists; which non-ORDER-BY/WHERE clauses take the alias over the field is not recorded.
                     // In ORDER BY, r-sql-13b/order-expression-forms #125/#135 (SELECT id AS g FROM GA ORDER BY g, id / GA.g, id)
                     // proves a name matching a base column resolves to the table column, not the shadowing alias.
+                    // In WHERE on a plain single-table SELECT / UNION arm, evidence/r-q76-lab-ready-gate/union-null-param-and-insert-note-coercion
+                    // (b14a7ad016.a1 calls 24-28: SELECT 1 AS Id, Null AS Tag FROM T WHERE ID = 1 UNION ALL ...) and
+                    // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 call 216)
+                    // prove WHERE binds strictly to the base table column rather than the shadowing SELECT alias.
                     // Defer the NotModelled.AliasShadowsColumn refusal until after expression binding and open-time constant
                     // folding (r-expr-1b/info-stored-null-handling #11, r-q-wire/obs-engine-versus-expression-errors #24).
                     bound.ShadowedAlias ??= alias;
@@ -4452,24 +4464,83 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (join.Kind != JoinKind.Inner)
                 {
+                    var preservedOnlyNodes = new List<SyntaxNode>();
+                    bool hasCrossSide = false;
+                    bool hasNonPreservedOnly = false;
                     foreach (SyntaxNode c in conjuncts)
                     {
                         if (Sides(c, join, out bool cLeft, out bool cRight, out _, out _) is { } cFailure)
                         {
                             return cFailure;
                         }
-                        bool preservedOnly = join.Kind == JoinKind.Left ? (cLeft && !cRight) : (cRight && !cLeft);
-                        if (preservedOnly)
-                        {
-                            // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts calls 47-48:
-                            // ACE drops Bob (City='Lyon') on LEFT JOIN ... ON (c.CustomerID = o.CustomerID AND c.City = 'Paris'),
-                            // with no unmatched 'Paris' row in the fixture to decide pre-filter vs inner-join demotion.
-                            return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side (pre-filter vs inner-join demotion not recorded)");
-                        }
                         if (!cLeft && !cRight)
                         {
                             return Open("NotModelled.OnConjuncts", "an outer join ON conjunct referencing neither side (ACE's answer not recorded)");
                         }
+                        if (cLeft && cRight)
+                        {
+                            hasCrossSide = true;
+                            continue;
+                        }
+                        bool preservedOnly = join.Kind == JoinKind.Left ? (cLeft && !cRight) : (cRight && !cLeft);
+                        if (preservedOnly)
+                        {
+                            preservedOnlyNodes.Add(c);
+                        }
+                        else
+                        {
+                            hasNonPreservedOnly = true;
+                        }
+                    }
+                    if (preservedOnlyNodes.Count > 0)
+                    {
+                        // evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts (60c3603df0.a1 calls 47-48):
+                        // parenthesized two-table base-table LEFT JOIN ... ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY ...
+                        // drops preserved-side rows failing the preserved-side conjunct (Bob, City='Lyon') and emits matched rows for rows passing it;
+                        // SelectCursor refuses at runtime if a row passing PreservedOnFilter has zero inner matches (pre-filter vs inner-join demotion undecided).
+                        bool canBindPreservedFilter = join.Kind == JoinKind.Left
+                            && ReferenceEquals(join, bound.Tree)
+                            && join.Left is TableNode { Slots: [int leftSlot] }
+                            && join.Right is TableNode { Slots: [int rightSlot] }
+                            && bound.SourceList[leftSlot].Subquery is null
+                            && bound.SourceList[rightSlot].Subquery is null
+                            && hasCrossSide
+                            && !hasNonPreservedOnly
+                            && bound.ComplexExpansionList.Count == 0
+                            && syntax.Items.Count > 0
+                            && syntax.Predicate == SelectPredicate.All
+                            && syntax.Top is null
+                            && syntax.Where is null
+                            && !syntax.IsCrosstab
+                            && syntax.GroupBy.Count == 0
+                            && syntax.Having is null
+                            && syntax.IntoTarget is null
+                            && syntax.OrderBy.Count > 0
+                            && !isUnionArm
+                            && outerChain is null
+                            && !Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null))
+                            && !preservedOnlyNodes.Any(p => Walk(p).Any(n => n.Kind == SyntaxKind.Subquery));
+                        if (!canBindPreservedFilter)
+                        {
+                            return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side outside the recorded ordered two-table base LEFT JOIN shape (ACE's answer not recorded)");
+                        }
+                        SyntaxNode preservedRoot = preservedOnlyNodes[0];
+                        for (int i = 1; i < preservedOnlyNodes.Count; i++)
+                        {
+                            preservedRoot = new SyntaxNode
+                            {
+                                Kind = SyntaxKind.Binary,
+                                Operation = ScalarOperation.And,
+                                Left = preservedRoot,
+                                Right = preservedOnlyNodes[i],
+                            };
+                        }
+                        BoundExpression? preservedProgram = BoundExpression.Bind(preservedRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? pf);
+                        if (preservedProgram is null)
+                        {
+                            return SqlFailure.Of(pf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
+                        }
+                        join.PreservedOnFilter = preservedProgram;
                     }
                 }
             }
