@@ -125,7 +125,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
             Assert.True(ActionExecutor.Execute("CREATE TABLE RelP (Id LONG CONSTRAINT PK_RelP PRIMARY KEY)", db, options: 128).Succeeded);
             Assert.True(ActionExecutor.Execute("CREATE TABLE RelC (Id LONG CONSTRAINT PK_RelC PRIMARY KEY, P1 LONG, P2 LONG, P3 LONG)", db, options: 128).Succeeded);
 
-            // 1. Non-GUID braced relation name is refused by name.
+            // 1. Non-GUID braced relation name is refused by name without writing.
             SchemaOutcome nonGuid = db.OpenSchemaWriter(out _)!.AddForeignKey(
                 db.Workspace,
                 new AddForeignKeyRequest("RelC", new NewForeignKey("{BraceRel}", ["P1"], "RelP", ["Id"]), SchemaRoute.Dao),
@@ -133,8 +133,9 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(nonGuid.Refused);
             Assert.Null(nonGuid.Refused!.Value.Error);
+            Assert.False(nonGuid.PublishedAny);
 
-            // 2. SQL route braced GUID FK is refused by name.
+            // 2. SQL route braced GUID FK is refused by name without writing.
             SchemaOutcome sqlRoute = db.OpenSchemaWriter(out _)!.AddForeignKey(
                 db.Workspace,
                 new AddForeignKeyRequest("RelC", new NewForeignKey(BracedGuidRel, ["P1"], "RelP", ["Id"]), SchemaRoute.Sql),
@@ -142,6 +143,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(sqlRoute.Refused);
             Assert.Null(sqlRoute.Refused!.Value.Error);
+            Assert.False(sqlRoute.PublishedAny);
 
             // 3. First braced GUID DAO relation succeeds, then a SECOND braced GUID relation on the same child table is refused.
             SchemaOutcome firstGuid = db.OpenSchemaWriter(out _)!.AddForeignKey(
@@ -159,6 +161,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(secondGuid.Refused);
             Assert.Null(secondGuid.Refused!.Value.Error);
+            Assert.False(secondGuid.PublishedAny);
 
             // 4. Digit-leading DAO relation added while a braced GUID FK exists on RelC is refused ('{' vs '0' not recorded).
             SchemaOutcome digitNeighbour = db.OpenSchemaWriter(out _)!.AddForeignKey(
@@ -168,9 +171,10 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(digitNeighbour.Refused);
             Assert.Null(digitNeighbour.Refused!.Value.Error);
+            Assert.False(digitNeighbour.PublishedAny);
         }
 
-        // 5. Braced GUID relation against an existing digit-leading index (0_ix) is refused.
+        // 5. Braced GUID relation against an existing digit-leading index (0_ix) is refused without writing.
         using (var dbDigit = new WritableSqlFixture((byte[])empty.Clone()) { DateBitsProvider = () => FixedTs })
         {
             Assert.True(ActionExecutor.Execute("CREATE TABLE RelP (Id LONG CONSTRAINT PK_RelP PRIMARY KEY)", dbDigit, options: 128).Succeeded);
@@ -184,9 +188,10 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(againstDigit.Refused);
             Assert.Null(againstDigit.Refused!.Value.Error);
+            Assert.False(againstDigit.PublishedAny);
         }
 
-        // 6. Jet 4 MDB braced GUID DAO relation is refused.
+        // 6. Jet 4 MDB braced GUID DAO relation is refused without writing.
         byte[] emptyMdb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.Jet4MdbGeneral() with { CreationDateBits = FixedTs }, D);
         using (var mdb = new WritableSqlFixture(emptyMdb) { DateBitsProvider = () => FixedTs })
         {
@@ -200,9 +205,10 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(mdbGuid.Refused);
             Assert.Null(mdbGuid.Refused!.Value.Error);
+            Assert.False(mdbGuid.PublishedAny);
         }
 
-        // 7. Non-General-1033/0 collation (German 1031) braced GUID DAO relation is refused.
+        // 7. Non-General-1033/0 collation (German 1031) braced GUID DAO relation is refused without writing.
         TextSortOrder german = new(1031, 0, 0);
         Assert.True(NewDatabaseRequest.TryGetNativeCodePage(german, out ushort germanCp));
         byte[] germanAccdb = NewDatabaseSynthesizer.SynthesizeImage(new NewDatabaseRequest(FileFormat.Ace2007, german, germanCp, FixedTs), D);
@@ -218,6 +224,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(deGuid.Refused);
             Assert.Null(deGuid.Refused!.Value.Error);
+            Assert.False(deGuid.PublishedAny);
         }
     }
 
@@ -418,11 +425,13 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.NotNull(o.Refused);
             Assert.Null(o.Refused!.Value.Error);
+            Assert.False(o.PublishedAny);
         }
 
         byte[] emptyAccdb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral() with { CreationDateBits = FixedTs }, D);
 
-        // 2. Unrecorded 2nd draft index neighbours on ACCDB DAO (Unique, Descending, non-Text, 3 indexes) stay refused.
+        // 2. Unrecorded 2nd draft index neighbours on ACCDB DAO (Unique, Descending, non-Text, 3 indexes,
+        //    explicit Counter Seed/Increment, Counter not at column 0) stay refused without writing.
         using (var dsh = new WritableSqlFixture((byte[])emptyAccdb.Clone()) { DateBitsProvider = () => FixedTs })
         {
             SchemaOutcome uniqSecond = dsh.OpenSchemaWriter(out _)!.CreateTable(
@@ -431,6 +440,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs,
                 FixedTs);
             Assert.NotNull(uniqSecond.Refused);
+            Assert.False(uniqSecond.PublishedAny);
 
             SchemaOutcome descSecond = dsh.OpenSchemaWriter(out _)!.CreateTable(
                 dsh.Workspace,
@@ -438,6 +448,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs,
                 FixedTs);
             Assert.NotNull(descSecond.Refused);
+            Assert.False(descSecond.PublishedAny);
 
             SchemaOutcome nonTextSecond = dsh.OpenSchemaWriter(out _)!.CreateTable(
                 dsh.Workspace,
@@ -445,6 +456,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs,
                 FixedTs);
             Assert.NotNull(nonTextSecond.Refused);
+            Assert.False(nonTextSecond.PublishedAny);
 
             SchemaOutcome threeIndexes = dsh.OpenSchemaWriter(out _)!.CreateTable(
                 dsh.Workspace,
@@ -452,10 +464,27 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs,
                 FixedTs);
             Assert.NotNull(threeIndexes.Refused);
+            Assert.False(threeIndexes.PublishedAny);
 
-            // 3. Flushing deferred shared draft indexes before an intervening INSERT (mirroring
-            //    Database.FlushPendingDeferredTableDefForExecute) consumes reserved leaf pages cleanly,
-            //    keeps them out of the session reserved extent, and enforces PrimaryKey 3022.
+            SchemaOutcome seededCounter = dsh.OpenSchemaWriter(out _)!.CreateTable(
+                dsh.Workspace,
+                new CreateTableRequest("TSeed", [new NewField("Id", NewFieldType.Counter, Seed: 10, Increment: 2), new NewField("T", NewFieldType.Text, Size: 30)], SchemaRoute.Dao, Indexes: [pkIdx, ixT]),
+                FixedTs,
+                FixedTs);
+            Assert.NotNull(seededCounter.Refused);
+            Assert.False(seededCounter.PublishedAny);
+
+            SchemaOutcome nonFirstCounter = dsh.OpenSchemaWriter(out _)!.CreateTable(
+                dsh.Workspace,
+                new CreateTableRequest("TNonZero", [new NewField("B", NewFieldType.Byte), new NewField("Id", NewFieldType.Counter), new NewField("T", NewFieldType.Text, Size: 30)], SchemaRoute.Dao, Indexes: [pkIdx, ixT]),
+                FixedTs,
+                FixedTs);
+            Assert.NotNull(nonFirstCounter.Refused);
+            Assert.False(nonFirstCounter.PublishedAny);
+
+            // 3. While DraftTableDefIndexes is pending, an un-flushed row INSERT refuses by name (never silently
+            //    corrupting PrimaryKey with a stale 0-index EditContext); once flushed, reserved leaf pages stay
+            //    consumed out of the session reserved extent and PrimaryKey 3022 is enforced.
             SchemaOutcome created = dsh.OpenSchemaWriter(out _)!.CreateTable(
                 dsh.Workspace,
                 new CreateTableRequest("TFlush", tFields, SchemaRoute.Dao, Indexes: [pkIdx, ixT]),
@@ -463,6 +492,10 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs);
             Assert.True(created.Succeeded, created.Refused?.NotWritten ?? created.Accepted.Detail);
             dsh.OnSchemaPublished(created.ExtentPages);
+
+            ActionOutcome unflushedInsert = ActionExecutor.Execute("INSERT INTO TFlush (Id, B, S, D, Dt, T) VALUES (1, 1, 2, 3.5, #2026-05-01#, 'alpha')", dsh, options: 128);
+            Assert.False(unflushedInsert.Succeeded);
+            Assert.True(unflushedInsert.Failure!.IsNotModelled);
 
             Assert.Equal(MutationOpen.None, dsh.Workspace.FlushDeferredCatalogCommitIfAny(dsh.Cache).Open);
             dsh.OnSchemaPublished(dsh.Cache.KnownExtentPages);
@@ -480,7 +513,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
             Assert.Empty(standalone.Findings);
         }
 
-        // 4. Exclusive ACCDB Counter + draft PK with unrecorded Currency column or Required=true stays refused.
+        // 4. Exclusive ACCDB Counter + draft PK with unrecorded Currency column, Required=true, Seed/Increment, or generated PK name stays refused without writing.
         using (WritableSqlFixture dex = OpenExclusive(emptyAccdb, FixedTs))
         {
             SchemaOutcome withCur = dex.OpenSchemaWriter(out _)!.CreateTable(
@@ -489,6 +522,7 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs,
                 FixedTs);
             Assert.NotNull(withCur.Refused);
+            Assert.False(withCur.PublishedAny);
 
             SchemaOutcome withReq = dex.OpenSchemaWriter(out _)!.CreateTable(
                 dex.Workspace,
@@ -496,6 +530,23 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
                 FixedTs,
                 FixedTs);
             Assert.NotNull(withReq.Refused);
+            Assert.False(withReq.PublishedAny);
+
+            SchemaOutcome withSeed = dex.OpenSchemaWriter(out _)!.CreateTable(
+                dex.Workspace,
+                new CreateTableRequest("TExSeed", [new NewField("Id", NewFieldType.Counter, Seed: 5, Increment: 1), new NewField("B", NewFieldType.Byte), new NewField("T", NewFieldType.Text, Size: 20)], SchemaRoute.Dao, Indexes: [pkIdx]),
+                FixedTs,
+                FixedTs);
+            Assert.NotNull(withSeed.Refused);
+            Assert.False(withSeed.PublishedAny);
+
+            SchemaOutcome withGenName = dex.OpenSchemaWriter(out _)!.CreateTable(
+                dex.Workspace,
+                new CreateTableRequest("TExGen", [new NewField("Id", NewFieldType.Counter), new NewField("B", NewFieldType.Byte), new NewField("T", NewFieldType.Text, Size: 20)], SchemaRoute.Dao, Indexes: [new NewIndex("PrimaryKey", ["Id"], PrimaryKey: true, Unique: true, IsGeneratedName: true)]),
+                FixedTs,
+                FixedTs);
+            Assert.NotNull(withGenName.Refused);
+            Assert.False(withGenName.PublishedAny);
         }
     }
 
@@ -535,5 +586,111 @@ public sealed class Wave154R77BracedRelAndDraftIndexTests
         var db = new WritableSqlFixture((byte[])image.Clone()) { DateBitsProvider = () => ts };
         db.Workspace.Publisher = new ExclusivePublisherWrapper(db);
         return db;
+    }
+
+    [Fact]
+    public void R77_DraftTableDefIndexes_NewBurstFlushSqlCreateAndUnrecordedFollowUpsRemainConsistent()
+    {
+        byte[] emptyAccdb = NewDatabaseSynthesizer.SynthesizeImage(NewDatabaseRequest.AccdbGeneral() with { CreationDateBits = FixedTs }, D);
+        NewField[] tFields =
+        [
+            new NewField("Id", NewFieldType.Counter),
+            new NewField("T", NewFieldType.Text, Size: 30),
+        ];
+        NewIndex pkIdx = new("PrimaryKey", ["Id"], PrimaryKey: true, Unique: true);
+        NewIndex ixT = new("IX_T", ["T"], PrimaryKey: false, Unique: false);
+
+        // 1. New-burst (>= ObservedNewBurstMin) DAO TableDefs.Append flushes DraftTableDefIndexes, refreshes
+        //    sessionReserved + effectivePageCount, and leaves a 0-finding standalone image at Close.
+        using (var dBurst = new WritableSqlFixture((byte[])emptyAccdb.Clone()) { DateBitsProvider = () => FixedTs })
+        {
+            TimeSpan now = TimeSpan.FromSeconds(1);
+            dBurst.Workspace.Clock = () => now;
+
+            SchemaOutcome t1 = dBurst.OpenSchemaWriter(out _)!.CreateTable(
+                dBurst.Workspace,
+                new CreateTableRequest("T1Burst", tFields, SchemaRoute.Dao, Indexes: [pkIdx, ixT]),
+                FixedTs,
+                FixedTs);
+            Assert.True(t1.Succeeded, t1.Refused?.NotWritten ?? t1.Accepted.Detail);
+            dBurst.OnSchemaPublished(t1.ExtentPages);
+
+            now += TransactionCoordinator.ObservedNewBurstMin + TimeSpan.FromMilliseconds(100);
+            SchemaOutcome t2 = dBurst.OpenSchemaWriter(out _)!.CreateTable(
+                dBurst.Workspace,
+                new CreateTableRequest("T2Burst", tFields, SchemaRoute.Dao, Indexes: [pkIdx]),
+                FixedTs,
+                FixedTs);
+            Assert.True(t2.Succeeded, t2.Refused?.NotWritten ?? t2.Accepted.Detail);
+            dBurst.OnSchemaPublished(t2.ExtentPages);
+
+            Assert.Equal(MutationOpen.None, dBurst.Workspace.PublishCloseCommit(dBurst.Cache).Open);
+            Assert.Empty(NativeImageInspector.VerifyStandalone(dBurst.Image.Snapshot(), D).Findings);
+        }
+
+        // 2. SQL CREATE TABLE after a pending DraftTableDefIndexes flushes cleanly, refreshes reserved pages & extent,
+        //    and leaves a 0-finding standalone image at Close.
+        using (var dSql = new WritableSqlFixture((byte[])emptyAccdb.Clone()) { DateBitsProvider = () => FixedTs })
+        {
+            SchemaOutcome t1 = dSql.OpenSchemaWriter(out _)!.CreateTable(
+                dSql.Workspace,
+                new CreateTableRequest("TDaoFirst", tFields, SchemaRoute.Dao, Indexes: [pkIdx]),
+                FixedTs,
+                FixedTs);
+            Assert.True(t1.Succeeded, t1.Refused?.NotWritten ?? t1.Accepted.Detail);
+            dSql.OnSchemaPublished(t1.ExtentPages);
+
+            ActionOutcome tSql = ActionExecutor.Execute(
+                "CREATE TABLE TSqlSecond (Id LONG CONSTRAINT PK_Sql PRIMARY KEY)",
+                dSql,
+                options: 128);
+            Assert.True(tSql.Succeeded, tSql.Failure?.ToString());
+            dSql.OnSchemaPublished(dSql.Cache.KnownExtentPages);
+
+            Assert.Equal(MutationOpen.None, dSql.Workspace.PublishCloseCommit(dSql.Cache).Open);
+            Assert.Empty(NativeImageInspector.VerifyStandalone(dSql.Image.Snapshot(), D).Findings);
+        }
+
+        // 3. Unrecorded follow-ups while DraftTableDefIndexes is pending (CreateQueryDef, RenameTable, failing
+        //    draft TableDefs.Append) refuse without writing or corrupting reserved leaf pages; Close stays 0-finding.
+        using (var dGuard = new WritableSqlFixture((byte[])emptyAccdb.Clone()) { DateBitsProvider = () => FixedTs })
+        {
+            SchemaOutcome t1 = dGuard.OpenSchemaWriter(out _)!.CreateTable(
+                dGuard.Workspace,
+                new CreateTableRequest("TGuard", tFields, SchemaRoute.Dao, Indexes: [pkIdx, ixT]),
+                FixedTs,
+                FixedTs);
+            Assert.True(t1.Succeeded, t1.Refused?.NotWritten ?? t1.Accepted.Detail);
+            dGuard.OnSchemaPublished(t1.ExtentPages);
+
+            QueryDefinitionCompilation compiled = QueryDefinitionCompiler.Compile("SELECT Id FROM TGuard");
+            Assert.True(compiled.Succeeded, compiled.Failure?.ToString());
+            SchemaOutcome qOut = dGuard.OpenSchemaWriter(out _)!.CreateQueryDef(
+                dGuard.Workspace,
+                new CreateQueryDefRequest("QGuard", compiled.Family, compiled.Rows!),
+                FixedTs,
+                FixedTs,
+                out _);
+            Assert.False(qOut.Succeeded);
+            Assert.False(qOut.PublishedAny);
+
+            SchemaOutcome renOut = dGuard.OpenSchemaWriter(out _)!.RenameTable(
+                dGuard.Workspace,
+                new RenameTableRequest("TGuard", "TGuard2", SchemaRoute.Dao),
+                FixedTs);
+            Assert.False(renOut.Succeeded);
+            Assert.False(renOut.PublishedAny);
+
+            SchemaOutcome failDraft = dGuard.OpenSchemaWriter(out _)!.CreateTable(
+                dGuard.Workspace,
+                new CreateTableRequest("TBad256", [new NewField("S", NewFieldType.Text, Size: 256)], SchemaRoute.Dao),
+                FixedTs,
+                FixedTs);
+            Assert.False(failDraft.Succeeded);
+            Assert.False(failDraft.PublishedAny);
+
+            Assert.Equal(MutationOpen.None, dGuard.Workspace.PublishCloseCommit(dGuard.Cache).Open);
+            Assert.Empty(NativeImageInspector.VerifyStandalone(dGuard.Image.Snapshot(), D).Findings);
+        }
     }
 }
