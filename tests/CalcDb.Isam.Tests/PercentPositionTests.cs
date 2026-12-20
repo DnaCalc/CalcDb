@@ -1,9 +1,12 @@
 using CalcDb.Catalog;
+using CalcDb.Evidence;
 using CalcDb.Format;
 using CalcDb.Isam.Edit;
 using CalcDb.Isam.Tests.Edit;
 using CalcDb.Isam.Transactions;
 using CalcDb.Storage;
+using System.Globalization;
+using System.Security.Cryptography;
 
 namespace CalcDb.Isam.Tests;
 
@@ -305,32 +308,28 @@ public sealed class PercentPositionTests
         })
         {
             string recordPath = Directory.GetFiles(Path.Combine(repoRoot, "evidence", "r-cursor-1-pct", folder), "*.a1.json").Single();
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(recordPath));
+            EvidenceRecord rec = EvidenceJson.Read<EvidenceRecord>(recordPath);
             using TableCursor rs = Table(Pct, tableName);
 
             double? pendingAssign = null;
             float? expectedPct = null;
             int checkedCount = 0;
-            foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            foreach (InvokeEvent ev in rec.Capture!.Events.OfType<InvokeEvent>())
             {
-                if (!ev.TryGetProperty("member", out System.Text.Json.JsonElement mProp) || mProp.ValueKind != System.Text.Json.JsonValueKind.String)
+                if (ev.Member == "PercentPosition" && ev.Args.Count == 1)
                 {
-                    continue;
-                }
-                string member = mProp.GetString()!;
-                if (member == "PercentPosition" && ev.TryGetProperty("args", out System.Text.Json.JsonElement args) && args.GetArrayLength() == 1)
-                {
-                    System.Text.Json.JsonElement a0 = args[0];
-                    pendingAssign = a0.TryGetProperty("value", out System.Text.Json.JsonElement vp) ? vp.GetDouble() : null;
+                    string? raw = ev.Args[0].Display ?? ev.Args[0].Integer;
+                    pendingAssign = raw is not null ? double.Parse(raw, CultureInfo.InvariantCulture) : null;
                     expectedPct = null;
                 }
-                else if (member == "PercentPosition" && pendingAssign is not null && ev.TryGetProperty("result", out System.Text.Json.JsonElement res) && res.TryGetProperty("value", out System.Text.Json.JsonElement rvp))
+                else if (ev.Member == "PercentPosition" && ev.Args.Count == 0 && pendingAssign is not null && ev.Result is { } pctRes)
                 {
-                    expectedPct = (float)rvp.GetDouble();
+                    string? raw = pctRes.Display ?? pctRes.Integer;
+                    expectedPct = raw is not null ? float.Parse(raw, CultureInfo.InvariantCulture) : null;
                 }
-                else if (member == "Value" && pendingAssign is double assigned && ev.TryGetProperty("result", out System.Text.Json.JsonElement vres) && vres.TryGetProperty("value", out System.Text.Json.JsonElement idEl))
+                else if (ev.Member == "Value" && pendingAssign is double assigned && ev.Result?.Integer is { } idText)
                 {
-                    long expectedId = idEl.GetInt64();
+                    long expectedId = long.Parse(idText, CultureInfo.InvariantCulture);
                     Assert.Null(rs.SetPercentPosition((float)assigned));
                     Assert.Equal(expectedId, Id(rs));
                     if (expectedPct is float ep)
@@ -355,24 +354,20 @@ public sealed class PercentPositionTests
         // gcd(20, 0xFFFFFF)=5 -> period-4 exact-ordinal jumps: 0,0,5,10,20,20,25,30,...).
         string repoRoot = FindRepoRoot();
         string indexGRecord = Directory.GetFiles(Path.Combine(repoRoot, "evidence", "r-cursor-1-pct", "index-g"), "*.a1.json").Single();
-        using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(indexGRecord)))
+        EvidenceRecord indexGRec = EvidenceJson.Read<EvidenceRecord>(indexGRecord);
         using (TableCursor g = Table(Pct, "G"))
         {
             Assert.Equal(IndexRefusal.None, g.SetIndex("PK_G"));
             int checkedRows = 0;
-            foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+            foreach (InvokeEvent ev in indexGRec.Capture!.Events.OfType<InvokeEvent>())
             {
-                if (!ev.TryGetProperty("member", out System.Text.Json.JsonElement mProp) || mProp.ValueKind != System.Text.Json.JsonValueKind.String)
-                {
-                    continue;
-                }
-                if (mProp.GetString() == "PercentPosition"
-                    && (!ev.TryGetProperty("args", out System.Text.Json.JsonElement a) || a.GetArrayLength() == 0)
-                    && ev.TryGetProperty("result", out System.Text.Json.JsonElement res)
-                    && res.TryGetProperty("value", out System.Text.Json.JsonElement val)
+                if (ev.Member == "PercentPosition"
+                    && ev.Args.Count == 0
+                    && ev.Result is { } pctRes
                     && checkedRows < 175)
                 {
-                    Assert.Equal((float)val.GetDouble(), Percent(g), precision: 5);
+                    string raw = (pctRes.Display ?? pctRes.Integer)!;
+                    Assert.Equal(float.Parse(raw, CultureInfo.InvariantCulture), Percent(g), precision: 5);
                     checkedRows++;
                     g.MoveNext();
                 }
@@ -387,7 +382,8 @@ public sealed class PercentPositionTests
             "r-q89-ready-gate",
             "percent-position-multipage-ladder-accdb",
             "r-q89-ready-gate.percent-position-multipage-ladder-accdb.06a1fb34c1.a1.json");
-        byte[] p1Bytes = ReadRecordSnapshotBytes(q89Path);
+        EvidenceRecord q89Rec = EvidenceJson.Read<EvidenceRecord>(q89Path);
+        byte[] p1Bytes = ReconstructKeptFile(q89Rec, ".accdb");
         using var file = new MemoryDatabaseFile(p1Bytes, D.PageSize);
         var cache = new PageCache(file, file.Incarnation, D.PageSize, 128);
         CatalogSnapshot cat = CatalogBootstrap.Open(cache, D, file.PageCount, out _)!;
@@ -451,27 +447,33 @@ public sealed class PercentPositionTests
         return root;
     }
 
-    private static byte[] ReadRecordSnapshotBytes(string recordPath)
-    {
-        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(recordPath));
-        foreach (System.Text.Json.JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
-        {
-            if (ev.TryGetProperty("op", out System.Text.Json.JsonElement op)
-                && op.ValueKind == System.Text.Json.JsonValueKind.String
-                && op.GetString() == "read"
-                && ev.TryGetProperty("bytes", out System.Text.Json.JsonElement bytes))
-            {
-                return Convert.FromHexString(bytes.GetString()!);
-            }
-        }
-        throw new InvalidOperationException($"No native read snapshot bytes found in {recordPath}");
-    }
-
     private static ReadOnlyMemory<byte> Copy(PagePin pin)
     {
         using (pin)
         {
             return pin.Bytes.ToArray();
         }
+    }
+
+    private static byte[] ReconstructKeptFile(EvidenceRecord rec, string suffix)
+    {
+        FileObservation obs = rec.Capture!.Events
+            .OfType<FilesEvent>()
+            .SelectMany(fe => fe.Files)
+            .Last(f => f.RelativePath.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && f.Sha256 is not null && f.Length > 0);
+        byte[] buffer = new byte[(int)obs.Length!.Value];
+        foreach (HandleEvent h in rec.Capture.Events.OfType<HandleEvent>())
+        {
+            if (h.Op == "read" && h.Success
+                && string.Equals(h.RelativePath, obs.RelativePath, StringComparison.OrdinalIgnoreCase)
+                && h.Offset is { } off and >= 0 && h.Bytes is not null)
+            {
+                byte[] chunk = Convert.FromHexString(h.Bytes);
+                Buffer.BlockCopy(chunk, 0, buffer, (int)off, chunk.Length);
+            }
+        }
+        string actualSha = Convert.ToHexStringLower(SHA256.HashData(buffer));
+        Assert.Equal(obs.Sha256, actualSha, StringComparer.OrdinalIgnoreCase);
+        return buffer;
     }
 }

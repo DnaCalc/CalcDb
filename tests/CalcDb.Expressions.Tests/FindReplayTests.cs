@@ -7,6 +7,7 @@ using CalcDb.Isam;
 using CalcDb.Storage;
 using CalcDb.Values.Scalar;
 using Xunit.Abstractions;
+using System.Security.Cryptography;
 
 namespace CalcDb.Expressions.Tests;
 
@@ -55,6 +56,60 @@ public sealed class FindReplayTests(ITestOutputHelper output)
         Assert.True(replay.Checked > 0);
     }
 
+    [Fact]
+    public void Indexed_text_find_empty_string_returns_nomatch_while_unindexed_matches_r_q89()
+    {
+        // Replays evidence/r-q89-ready-gate/timer-and-find-indexed-text-accdb (baa537adde.a1 calls 123..130):
+        // Tx has indexed Text(50) column S (IX_S) holding 'Alpha', 'beta', 'Beta', 'Gamma', NULL, ''.
+        // FindFirst "S = ''" returns NoMatch and resets to row 1 (ID=1, 'Alpha') under IX_S,
+        // while the exact same rows without an index on S match row 6 (ID=6, '').
+        string recPath = Path.Combine(
+            Root(),
+            "evidence",
+            "r-q89-ready-gate",
+            "timer-and-find-indexed-text-accdb",
+            "r-q89-ready-gate.timer-and-find-indexed-text-accdb.baa537adde.a1.json");
+        EvidenceRecord rec = EvidenceJson.Read<EvidenceRecord>(recPath);
+        byte[] p0Bytes = ReconstructKeptFile(rec, ".accdb");
+        var db = new Fixture(p0Bytes);
+        TableDefinition tx = db.Table("Tx")!;
+        ColumnDescriptor idCol = tx.FindColumn("ID")!;
+        ColumnDescriptor sCol = tx.FindColumn("S")!;
+        ExpressionContext ctx = db.Context();
+
+        using (PopulationCursor indexed = db.Open(tx))
+        {
+            using FindCriteria isNull = FindCriteria.Bind("S IS NULL", new ExpressionSchema(tx), ctx, out ExpressionFailure? nullFail)!;
+            Assert.Null(nullFail);
+            Assert.Equal(FindOutcome.Found, indexed.Find(FindDirection.First, isNull).Outcome);
+            Assert.Equal(5L, indexed.Read(idCol).Value.Integer);
+
+            using FindCriteria eqEmpty = FindCriteria.Bind("S = ''", new ExpressionSchema(tx), ctx, out ExpressionFailure? emptyFail)!;
+            Assert.Null(emptyFail);
+            Assert.Equal(FindOutcome.NotFound, indexed.Find(FindDirection.First, eqEmpty).Outcome);
+            Assert.True(indexed.NoMatch);
+            Assert.Equal(1L, indexed.Read(idCol).Value.Integer);
+            Assert.Equal("Alpha", indexed.Read(sCol).Value.Text);
+        }
+
+        // Control: same table schema with no index leading on S matches row 6 (ID=6, '').
+        using (PopulationCursor unindexed = db.Open(tx))
+        {
+            var noIndexSchema = new UnindexedTableSchema(tx);
+            using FindCriteria eqEmpty = FindCriteria.Bind("S = ''", noIndexSchema, ctx, out ExpressionFailure? emptyFail)!;
+            Assert.Null(emptyFail);
+            Assert.Equal(FindOutcome.Found, unindexed.Find(FindDirection.First, eqEmpty).Outcome);
+            Assert.False(unindexed.NoMatch);
+            Assert.Equal(6L, unindexed.Read(idCol).Value.Integer);
+            Assert.Equal("", unindexed.Read(sCol).Value.Text);
+        }
+    }
+
+    private sealed class UnindexedTableSchema(TableDefinition table) : ExpressionSchema(table)
+    {
+        public override bool LeadsIndex(ColumnBinding field) => false;
+    }
+
     internal static string Root()
     {
         string root = AppContext.BaseDirectory;
@@ -73,8 +128,12 @@ public sealed class FindReplayTests(ITestOutputHelper output)
         private readonly CatalogSnapshot _catalog;
 
         public Fixture(string sha256)
+            : this(ArtifactStore.ForRepository(Root()).ReadAll(sha256))
         {
-            byte[] file = ArtifactStore.ForRepository(Root()).ReadAll(sha256);
+        }
+
+        public Fixture(byte[] file)
+        {
             _image = new ImagePageSource(file, D.PageSize);
             _cache = new PageCache(_image, 1, D.PageSize, 256);
             _catalog = CatalogBootstrap.Open(_cache, D, _image.PageCount, out _)!;
@@ -275,5 +334,27 @@ public sealed class FindReplayTests(ITestOutputHelper output)
             _criteria = null;
             _field = null;
         }
+    }
+
+    private static byte[] ReconstructKeptFile(EvidenceRecord rec, string suffix)
+    {
+        FileObservation obs = rec.Capture!.Events
+            .OfType<FilesEvent>()
+            .SelectMany(fe => fe.Files)
+            .Last(f => f.RelativePath.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && f.Sha256 is not null && f.Length > 0);
+        byte[] buffer = new byte[(int)obs.Length!.Value];
+        foreach (HandleEvent h in rec.Capture.Events.OfType<HandleEvent>())
+        {
+            if (h.Op == "read" && h.Success
+                && string.Equals(h.RelativePath, obs.RelativePath, StringComparison.OrdinalIgnoreCase)
+                && h.Offset is { } off and >= 0 && h.Bytes is not null)
+            {
+                byte[] chunk = Convert.FromHexString(h.Bytes);
+                Buffer.BlockCopy(chunk, 0, buffer, (int)off, chunk.Length);
+            }
+        }
+        string actualSha = Convert.ToHexStringLower(SHA256.HashData(buffer));
+        Assert.Equal(obs.Sha256, actualSha, StringComparer.OrdinalIgnoreCase);
+        return buffer;
     }
 }

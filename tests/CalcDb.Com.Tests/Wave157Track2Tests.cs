@@ -360,12 +360,12 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         DBEngineObject eng = OpenEngine();
         DatabaseObject d0 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
         _databases.Add(d0);
-        Ok(Method(d0, "Execute", "CREATE TABLE D (ID LONG CONSTRAINT PK_D PRIMARY KEY, N DECIMAL(18,4), N2 DECIMAL(10,2))", 128));
-        Ok(Method(d0, "Execute", "INSERT INTO D (ID, N, N2) VALUES (1, 12.3456, 3.25)", 128));
-        Ok(Method(d0, "Execute", "INSERT INTO D (ID, N, N2) VALUES (2, -4.5000, 1.50)", 128));
         Ok(Method(d0, "Close"));
 
         AdoConnectionObject cn = OpenAdoPath(path);
+        Ok(Method(cn, "Execute", "CREATE TABLE D (ID LONG CONSTRAINT PK_D PRIMARY KEY, N DECIMAL(18,4), N2 DECIMAL(10,2))"));
+        Ok(Method(cn, "Execute", "INSERT INTO D (ID, N, N2) VALUES (1, 12.3456, 3.25)"));
+        Ok(Method(cn, "Execute", "INSERT INTO D (ID, N, N2) VALUES (2, -4.5000, 1.50)"));
 
         // Unary -Decimal (qualified and unqualified) and Now() on server cursor (CursorLocation=2):
         AdoRecordsetObject rs = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT -N AS NegN, -D.N AS QualNegN, Now() AS Ts FROM D ORDER BY ID")));
@@ -390,27 +390,47 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         Assert.Equal(114, Int32Value(Ok(Get(fTs, "Attributes"))));
         Ok(Method(rs, "Close"));
 
-        // Mixed-scale Decimal expression retains explicit NotModelled.AdoDecimalExpressionMetadata refusal.
+        // Unrecorded Decimal expression (1.5 + 2.25: mixed-scale Decimal literals -> DAO type 20 without recorded precision/scale)
+        // retains explicit NotModelled.AdoDecimalExpressionMetadata refusal,
+        // and mixed-scale stored Decimal addition (N + N2) retains NotModelled.ExpressionFieldType.
+        AdoRecordsetObject rsCdec = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT 1.5 + 2.25 AS DecExpr FROM D")));
+        DispatchObject cdecFlds = Recover<DispatchObject>(Ok(Get(rsCdec, "Fields")));
+        DispatchObject cdecCol = Item(cdecFlds, "DecExpr");
+        Failure cdecFail = Fail(Get(cdecCol, "Precision"));
+        Assert.Contains("NotModelled.AdoDecimalExpressionMetadata", cdecFail.Description);
+        Ok(Method(rsCdec, "Close"));
+
         AdoRecordsetObject rsMixed = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT N + N2 AS MixN FROM D")));
         DispatchObject mixedFlds = Recover<DispatchObject>(Ok(Get(rsMixed, "Fields")));
         DispatchObject mixedCol = Item(mixedFlds, "MixN");
         Failure mixFail = Fail(Get(mixedCol, "Precision"));
-        Assert.Contains("NotModelled.AdoDecimalExpressionMetadata", mixFail.Description);
+        Assert.Contains("NotModelled.ExpressionFieldType", mixFail.Description);
         Ok(Method(rsMixed, "Close"));
 
-        // Shape classification without SQL re-parse: NoFrom (client static RecordCount=1), UngroupedAggregate, GroupBy, Subquery.
-        Ok(Put(cn, "CursorLocation", 3));
-        AdoRecordsetObject rsNoFrom = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT 1 AS X")));
-        Assert.Equal(1, Int32Value(Ok(Get(rsNoFrom, "RecordCount"))));
-        Ok(Method(rsNoFrom, "Close"));
-
-        AdoRecordsetObject rsAgg = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT COUNT(*) AS C FROM D")));
-        Assert.Equal(1, Int32Value(Ok(Get(rsAgg, "RecordCount"))));
-        Ok(Method(rsAgg, "Close"));
-
-        AdoRecordsetObject rsSub = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", "SELECT ID FROM (SELECT ID FROM D) AS Sub ORDER BY ID")));
-        Assert.Equal(2, Int32Value(Ok(Get(rsSub, "RecordCount"))));
-        Ok(Method(rsSub, "Close"));
+        // Shape classification without SQL re-parse: verify BoundSelect-backed AdoSelectShape directly via client static RecordCount.
+        {
+            AdoRecordsetObject rsPlain = CreateAdoRecordset();
+            Ok(Put(rsPlain, "CursorLocation", 3));
+            Ok(Method(rsPlain, "Open", "SELECT ID FROM D", cn, 3, 1));
+            Assert.Equal(2, Int32Value(Ok(Get(rsPlain, "RecordCount"))));
+            Ok(Method(rsPlain, "Close"));
+        }
+        foreach ((string shapeSql, string expectedRefusal) in new (string, string)[]
+        {
+            ("SELECT 1 AS X", "NotModelled.AdoRecordCount.NoFrom"),
+            ("SELECT COUNT(*) AS C FROM D", "NotModelled.AdoRecordCount.UngroupedAggregate"),
+            ("SELECT ID FROM D GROUP BY ID", "NotModelled.AdoRecordCount.ClientGroupBy"),
+            ("SELECT ID FROM D GROUP BY ID ORDER BY ID", "NotModelled.AdoRecordCount.GroupByOrderBy"),
+            ("SELECT ID FROM (SELECT ID FROM D) AS Sub ORDER BY ID", "NotModelled.AdoRecordCount.Subquery"),
+        })
+        {
+            AdoRecordsetObject shapeRs = CreateAdoRecordset();
+            Ok(Put(shapeRs, "CursorLocation", 3));
+            Ok(Method(shapeRs, "Open", shapeSql, cn, 3, 1));
+            Failure shapeFail = Fail(Get(shapeRs, "RecordCount"));
+            Assert.Contains(expectedRefusal, shapeFail.Description);
+            Ok(Method(shapeRs, "Close"));
+        }
 
         Ok(Method(cn, "Close"));
     }
@@ -612,5 +632,13 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
         short val = unchecked((short)v.Int64);
         result.ReleaseUntaken();
         return val;
+    }
+
+    private AdoRecordsetObject CreateAdoRecordset()
+    {
+        nint ptr;
+        Assert.Equal(HResults.S_OK, AdoRecordsetObject.Create(_adoBinding, 0, ComIids.IDispatch, &ptr));
+        _held.Add(ptr);
+        return ComObject.Recover<AdoRecordsetObject>(ptr);
     }
 }
