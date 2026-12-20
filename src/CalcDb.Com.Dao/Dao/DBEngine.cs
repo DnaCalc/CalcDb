@@ -1382,11 +1382,60 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private bool _lastIdentitySourceIsAce;
     private ulong _lastIdentityClosedSequence;
     private string? _lastIdentityFilePath;
+    private int _lastDmlAffected;
+    private bool _hasRecordedDmlAffected;
+    private DatabaseObject? _lastDmlDatabase;
+    private bool _lastDmlDatabaseClosed;
+    private bool _lastDmlSourceIsAce;
+    private ulong _lastDmlClosedSequence;
+    private string? _lastDmlFilePath;
 
     internal ulong WorkspaceId { get; }
 
     private static string NormalizeIdentityPath(string path) =>
         string.IsNullOrEmpty(path) ? string.Empty : Path.GetFullPath(path);
+
+    internal void RecordDmlAffected(DatabaseObject source, int recordsAffected)
+    {
+        _lastDmlAffected = recordsAffected;
+        _hasRecordedDmlAffected = true;
+        _lastDmlDatabase = source;
+        _lastDmlDatabaseClosed = false;
+        _lastDmlSourceIsAce = source.Profile.IsAce;
+        _lastDmlClosedSequence = 0;
+        _lastDmlFilePath = NormalizeIdentityPath(source.Name);
+    }
+
+    /// <summary>
+    /// Resolve the inherited DML <c>RecordsAffected</c> for a preserving DDL (<see cref="ActionOutcome.PreservesRecordsAffected"/>)
+    /// executed on <paramref name="reader"/> before <paramref name="reader"/> has run its own DML.
+    /// <c>evidence/r-q89-ready-gate/ddl-alter-col-datetime-drop-constraint-and-fk-accdb</c> (<c>5fb76f825f.a1</c>
+    /// calls 18, 42, 58, 60, 79, 81): on the default Workspace, a shared read/write close-then-reopen of the same ACCDB
+    /// file preserves the prior session's last DML (or row-rewriting <c>ALTER COLUMN</c>) affected count across subsequent
+    /// preserving DDL statements. Unrecorded cross-file, MDB, non-default Workspace, exclusive, or concurrent-handle
+    /// cases stay at 0.
+    /// </summary>
+    internal int ResolveInheritedDdlRecordsAffected(DatabaseObject reader)
+    {
+        if (!_hasRecordedDmlAffected)
+        {
+            return 0;
+        }
+        bool soleOpenDatabase = _databases.All(d => ReferenceEquals(d, reader) || d.Closed);
+        if (_isDefault
+            && _lastDmlSourceIsAce
+            && reader.Profile.IsAce
+            && !reader.ReadOnly
+            && !reader.Exclusive
+            && _lastDmlDatabaseClosed
+            && reader.OpenSequence > _lastDmlClosedSequence
+            && soleOpenDatabase
+            && string.Equals(_lastDmlFilePath, NormalizeIdentityPath(reader.Name), StringComparison.OrdinalIgnoreCase))
+        {
+            return _lastDmlAffected;
+        }
+        return 0;
+    }
 
     internal void RecordLastIdentity(DatabaseObject source, int value)
     {
@@ -2529,6 +2578,12 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             _lastIdentityDatabase = null;
             _lastIdentityDatabaseClosed = true;
             _lastIdentityClosedSequence = Engine.NextSequence();
+        }
+        if (ReferenceEquals(_lastDmlDatabase, database))
+        {
+            _lastDmlDatabase = null;
+            _lastDmlDatabaseClosed = true;
+            _lastDmlClosedSequence = Engine.NextSequence();
         }
     }
 

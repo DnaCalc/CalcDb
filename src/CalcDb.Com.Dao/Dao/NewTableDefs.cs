@@ -1059,10 +1059,10 @@ internal sealed unsafe class NewFieldObject : DaoObject
     }
 
     /// <summary>Bind this Field to its persisted column after an attached <c>TableDef.Fields.Append</c> succeeds.</summary>
-    public void Attach(TableDefObject table, DefinitionCollection owner, ColumnDescriptor column, int ordinal)
+    public void Attach(TableDefObject table, DefinitionCollection owner, ColumnDescriptor column, int ordinal, int? cachedComplexDaoType = null)
     {
         _attachedOwner = owner;
-        _attachedField = new DefinitionFieldObject(owner, table, column, indexColumn: null, ordinal);
+        _attachedField = new DefinitionFieldObject(owner, table, column, indexColumn: null, ordinal, cachedComplexDaoType: cachedComplexDaoType);
         _properties?.SetForwardTarget(() => _attachedField is { } fld
             ? (fld.EnsurePropertiesCollection(out CallResult? err), err)
             : (null, null));

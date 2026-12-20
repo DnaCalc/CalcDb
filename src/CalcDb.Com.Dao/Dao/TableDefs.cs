@@ -1055,15 +1055,17 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             return ([], static (_, _) => throw new InvalidOperationException(), null);
         }
-        // r-cplx-rebuild/calc-schema-change calls 69, 84, 99, 127: TableDef.Fields stays cached in the Database
-        // session across SQL ALTER TABLE DROP COLUMN until TableDef.Fields.Refresh() or TableDefs.Refresh(), while
-        // DAO Field.Name put, Fields.Append, and Fields.Delete update that cached membership in place.
+        // r-cplx-rebuild/calc-schema-change calls 69, 84, 99, 127 &
+        // evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb (a2871bf4f5.a1 calls 90-93):
+        // TableDef.Fields stays cached in the Database session across SQL ALTER TABLE DROP COLUMN (including complex
+        // column DAO Type, e.g. 109 after MSysComplexColumns row removal) until TableDef.Fields.Refresh() or
+        // TableDefs.Refresh(), while DAO Field.Name put, Fields.Append, and Fields.Delete update that cached membership in place.
         if (!reload && !IsLinked && !DroppedByPeer
             && _owner.Database.TryGetCachedTableDefFields(_entry.Id) is { } cachedEntries)
         {
-            (ColumnDescriptor Column, PropertyBlob? Blob)[] cached = [.. cachedEntries];
+            (ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)[] cached = [.. cachedEntries];
             _sessionFieldOrder = [.. cached.Select(c => c.Column.Name)];
-            return ([.. cached.Select(c => c.Column.Name)], (c, i) => new DefinitionFieldObject(c, this, cached[i].Column, null, i, cachedBlob: cached[i].Blob), null);
+            return ([.. cached.Select(c => c.Column.Name)], (c, i) => new DefinitionFieldObject(c, this, cached[i].Column, null, i, cachedBlob: cached[i].Blob, cachedComplexDaoType: cached[i].CachedComplexDaoType), null);
         }
         ColumnDescriptor[] visibleColumns = [.. d.Columns.Where(IsVisibleTableDefColumn)];
         // Keep the TableDef.Fields collection in its initial session order across Field.OrdinalPosition puts and
@@ -1092,17 +1094,22 @@ internal sealed unsafe class TableDefObject : DaoObject
             }
             _sessionFieldOrder = next;
         }
-        ColumnDescriptor[] ordered = new ColumnDescriptor[_sessionFieldOrder.Count];
+        var ordered = new (ColumnDescriptor Column, int? CachedComplexDaoType)[_sessionFieldOrder.Count];
+        int tableId = (int)d.FirstPage;
         for (int i = 0; i < _sessionFieldOrder.Count; i++)
         {
             string colName = _sessionFieldOrder[i];
-            ordered[i] = visibleColumns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
+            ColumnDescriptor col = visibleColumns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
+            int? complexDaoType = col.TypeCode == NativeTypes.Complex
+                ? _owner.Database.ResolveTableComplexColumnDaoType(this, tableId, col.Name)
+                : null;
+            ordered[i] = (col, complexDaoType);
         }
         if (!IsLinked && !DroppedByPeer)
         {
             _owner.Database.CacheTableDefFields(_entry.Id, ordered, Blob);
         }
-        return ([.. ordered.Select(c => c.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i], null, i, cachedBlob: Blob), null);
+        return ([.. ordered.Select(c => c.Column.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i].Column, null, i, cachedBlob: Blob, cachedComplexDaoType: ordered[i].CachedComplexDaoType), null);
     }
 
     private CallResult IndexesCollection() => InitializeIndexesCollection() ?? Object(_indexes!);
@@ -1650,7 +1657,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private static readonly OperationTable Operations = new OperationTable(Decl)
         .Get("Name", (self, args) => Live(self, f => Text(f._column.Name)))
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, f => f.PutName(value)); })
-        .Get("Type", (self, args) => Live(self, f => f.OfColumnOrTable(t => ColumnFacts.DaoType(f._column, f._owner.Database, t?.Definition is { } d ? (int)d.FirstPage : t?.Entry.Id ?? 0, t) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
+        .Get("Type", (self, args) => Live(self, f => f.OfColumnOrTable(t => f.ResolveDaoType(t) is int type ? Int16(type) : CallResult.Fail(Failure.NotImplemented($"Field.Type of native type {f._column.TypeCode}")))))
         .Put("Type", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
         .Get("Size", (self, args) => Live(self, f => f.OfColumnOrTable(_ => ColumnFacts.Size(f._column) is int s ? Int32(s) : CallResult.Fail(Failure.NotImplemented($"Field.Size of native type {f._column.TypeCode}")))))
         // r-q-cursor-dao/draft-setters-after-attach-txn calls 19-23: Field.Size put on an appended TableDef field fails 3219 ("Invalid operation.", DAO.Field).
@@ -1727,6 +1734,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     private IndexColumn? _indexColumn;
     private int _ordinal;
     private readonly PropertyBlob? _cachedBlob;
+    private int? _cachedComplexDaoType;
     private PropertiesObject? _properties;
     private bool _validationRuleRead;
     private string? _validationRuleOverride;
@@ -1738,7 +1746,39 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     internal string Name => _column.Name;
 
-    internal void UpdateColumn(ColumnDescriptor column) => _column = column;
+    internal void UpdateColumn(ColumnDescriptor column)
+    {
+        _column = column;
+        if (_table is { } t && column.TypeCode == NativeTypes.Complex)
+        {
+            int tableId = t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id;
+            _cachedComplexDaoType = _owner.Database.ResolveTableComplexColumnDaoType(t, tableId, column.Name) ?? _cachedComplexDaoType;
+        }
+        else if (column.TypeCode != NativeTypes.Complex)
+        {
+            _cachedComplexDaoType = null;
+        }
+    }
+
+    private int? ResolveDaoType(TableDefObject? t)
+    {
+        int tableId = t?.Definition is { } d ? (int)d.FirstPage : t?.Entry.Id ?? 0;
+        if ((_column.CalculatedResultType ?? _column.TypeCode) == NativeTypes.Complex)
+        {
+            int? live = t is not null
+                ? _owner.Database.ResolveTableComplexColumnDaoType(t, tableId, _column.Name)
+                : _owner.Database.ResolveComplexColumnDaoType(tableId, _column.Name);
+            if (live is int resolved)
+            {
+                return resolved;
+            }
+            if (_cachedComplexDaoType is int cached)
+            {
+                return cached;
+            }
+        }
+        return ColumnFacts.DaoType(_column, _owner.Database, tableId, t);
+    }
 
     internal void UpdateIndexColumn(ColumnDescriptor column, IndexColumn indexColumn, int ordinal)
     {
@@ -1762,7 +1802,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     internal void ResetValidationRuleOverride() => _validationRuleOverride = null;
 
     /// <param name="table">The TableDef of a TableDef field; null for an index field or a ComplexType sub-field, whose further members are not yet built.</param>
-    public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal, bool isComplexSubField = false, PropertyBlob? cachedBlob = null) : base(Decl, Vtable, owner.Engine, "DAO.Field")
+    public DefinitionFieldObject(DefinitionCollection owner, TableDefObject? table, ColumnDescriptor column, IndexColumn? indexColumn, int ordinal, bool isComplexSubField = false, PropertyBlob? cachedBlob = null, int? cachedComplexDaoType = null) : base(Decl, Vtable, owner.Engine, "DAO.Field")
     {
         _owner = owner;
         _table = table;
@@ -1771,6 +1811,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         _indexColumn = indexColumn;
         _ordinal = ordinal;
         _cachedBlob = cachedBlob;
+        _cachedComplexDaoType = cachedComplexDaoType;
         owner.AddRef();
         table?.AddRef();
     }
@@ -2042,7 +2083,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
             _properties ??= new PropertiesObject(this, 24, "the Properties entries of an index field (indexfield-members-each records only Count 24)");
             return _properties;
         }
-        if (ColumnFacts.DaoType(_column, _owner.Database, t.Definition is { } d ? (int)d.FirstPage : t.Entry.Id, t) is not int type)
+        if (ResolveDaoType(t) is not int type)
         {
             error = CallResult.Fail(Failure.NotImplemented($"Field.Properties of native type {_column.TypeCode}"));
             return null;

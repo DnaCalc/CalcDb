@@ -127,7 +127,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private HashSet<int>? _peerDropped;
     private Dictionary<int, int>? _sessionTableDefRowCounts;
     private Dictionary<int, Dictionary<string, int>>? _sessionIndexDistinctCounts;
-    private Dictionary<int, List<(ColumnDescriptor Column, PropertyBlob? Blob)>>? _sessionTableDefFields;
+    private Dictionary<int, List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>>? _sessionTableDefFields;
     private Dictionary<int, string>? _linkedSessionConnects;
 
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
@@ -175,6 +175,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// </summary>
     private RecordsAffectedState _recordsAffected;
     private int _lastAnyDmlAffected;
+    private bool _hasLocalDmlAffected;
     private int? _ddlRecordsAffectedOverride;
 
     /// <summary>
@@ -183,42 +184,51 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>Database.RecordsAffected</c> unchanged immediately after <c>QueryDef.Execute</c>
     /// (<c>r-cat-1b/qd-execute-action-saved</c>).
     /// </summary>
-    internal void RememberQueryDefDmlAffected(int recordsAffected) => _lastAnyDmlAffected = recordsAffected;
+    internal void RememberQueryDefDmlAffected(int recordsAffected)
+    {
+        _lastAnyDmlAffected = recordsAffected;
+        _hasLocalDmlAffected = true;
+        _workspace.RecordDmlAffected(this, recordsAffected);
+    }
 
     internal void OnDatabaseExecuteSucceeded(ActionOutcome outcome)
     {
         if (outcome.PreservesRecordsAffected)
         {
-            _ddlRecordsAffectedOverride = _lastAnyDmlAffected;
+            _ddlRecordsAffectedOverride = _hasLocalDmlAffected
+                ? _lastAnyDmlAffected
+                : _workspace.ResolveInheritedDdlRecordsAffected(this);
         }
         else
         {
             _lastAnyDmlAffected = outcome.RecordsAffected;
+            _hasLocalDmlAffected = true;
             _ddlRecordsAffectedOverride = null;
+            _workspace.RecordDmlAffected(this, outcome.RecordsAffected);
         }
     }
 
     internal void ClearDdlRecordsAffectedOverride() => _ddlRecordsAffectedOverride = null;
 
-    internal IReadOnlyList<(ColumnDescriptor Column, PropertyBlob? Blob)>? TryGetCachedTableDefFields(int tableId) =>
-        _sessionTableDefFields is not null && _sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached)
+    internal IReadOnlyList<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? TryGetCachedTableDefFields(int tableId) =>
+        _sessionTableDefFields is not null && _sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached)
             ? cached
             : null;
 
-    internal void CacheTableDefFields(int tableId, IReadOnlyList<ColumnDescriptor> columns, PropertyBlob? blob)
+    internal void CacheTableDefFields(int tableId, IReadOnlyList<(ColumnDescriptor Column, int? CachedComplexDaoType)> columns, PropertyBlob? blob)
     {
         _sessionTableDefFields ??= [];
-        var list = new List<(ColumnDescriptor Column, PropertyBlob? Blob)>(columns.Count);
-        foreach (ColumnDescriptor col in columns)
+        var list = new List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>(columns.Count);
+        foreach ((ColumnDescriptor col, int? complexDaoType) in columns)
         {
-            list.Add((col, blob));
+            list.Add((col, blob, complexDaoType));
         }
         _sessionTableDefFields[tableId] = list;
     }
 
-    internal void AppendCachedTableDefField(int tableId, ColumnDescriptor column, PropertyBlob? blob)
+    internal void AppendCachedTableDefField(int tableId, ColumnDescriptor column, PropertyBlob? blob, int? cachedComplexDaoType = null)
     {
-        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached))
         {
             return;
         }
@@ -230,12 +240,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 break;
             }
         }
-        cached.Add((column, blob));
+        cached.Add((column, blob, cachedComplexDaoType));
     }
 
     internal void SyncLiveCachedTableDefFields(int tableId, TableDefinition? def, PropertyBlob? blob)
     {
-        if (def is null || _sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        if (def is null || _sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached))
         {
             return;
         }
@@ -244,14 +254,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
             ColumnDescriptor? live = def.Columns.FirstOrDefault(c => NamesEqual(c.Name, cached[i].Column.Name));
             if (live is not null)
             {
-                cached[i] = (live, blob);
+                cached[i] = (live, blob, cached[i].CachedComplexDaoType);
             }
         }
     }
 
     internal void RemoveCachedTableDefField(int tableId, string fieldName)
     {
-        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached))
         {
             return;
         }
@@ -267,7 +277,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     internal void RenameCachedTableDefField(int tableId, string oldName, ColumnDescriptor updatedColumn, PropertyBlob? blob)
     {
-        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob)>? cached))
+        if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached))
         {
             return;
         }
@@ -275,7 +285,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             if (NamesEqual(cached[i].Column.Name, oldName))
             {
-                cached[i] = (updatedColumn, blob);
+                cached[i] = (updatedColumn, blob, cached[i].CachedComplexDaoType);
                 break;
             }
         }
@@ -3633,6 +3643,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 // Invalid or circular calculated column expression fails 3859 from DAO.TableDef with no HelpFile/HelpContext (-1)
                 // (evidence/r-q59-ready-gate/calc-field-expression-accdb call 93, r-q-fmt-sort/calc-dependency-accdb call 23).
                 3859 => CallResult.Fail(Failure.Dao(3859, "DAO.TableDef", refused.Message ?? "Invalid calculated column expression.") with { HelpFile = null, HelpContext = -1 }),
+                // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 call 12):
+                // CDec(12) in a calculated column fails TableDefs.Append with 3950 (0x800A0F6E) from DAO.TableDef,
+                // HelpFile=null, HelpContext=-1.
+                3950 => CallResult.Fail(Failure.Dao(3950, "DAO.TableDef", refused.Message ?? "Syntax error in expression.") with { HelpFile = null, HelpContext = -1 }),
                 _ => CallResult.Fail(Failure.NotImplemented("TableDefs.Append: " + refused.NotWritten)),
             };
         }
@@ -3810,9 +3824,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 if (ordinal >= 0)
                 {
                     ColumnDescriptor addedCol = visibleCols[ordinal];
-                    AppendCachedTableDefField(tableDef.Entry.Id, addedCol, tableDef.Blob);
+                    int? addedComplexType = addedCol.TypeCode == NativeTypes.Complex
+                        ? ResolveTableComplexColumnDaoType(tableDef, (int)updatedDef.FirstPage, addedCol.Name)
+                        : null;
+                    AppendCachedTableDefField(tableDef.Entry.Id, addedCol, tableDef.Blob, addedComplexType);
                     tableDef.RelistFieldsFromCache();
-                    field.Attach(tableDef, fields, addedCol, ordinal);
+                    field.Attach(tableDef, fields, addedCol, ordinal, addedComplexType);
                     fields.RegisterHeld(addedCol.Name, field);
                 }
                 else
