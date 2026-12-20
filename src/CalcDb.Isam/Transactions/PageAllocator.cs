@@ -56,6 +56,12 @@ public sealed class PageAllocator
     /// <summary>Whether this allocator promoted page 1 to a reference map or allocated a new <c>0x05</c> bitmap page.</summary>
     public bool PromotedOrExtendedGlobalMap { get; private set; }
 
+    /// <summary>Whether this allocator permits consuming reserved pages inside <see cref="ExtentPages"/>.</summary>
+    public bool AllowInteriorReserved => _allowInteriorReserved;
+
+    /// <summary>Whether this allocator took a subsequent 32-page extent block via <see cref="TryAllocateNextExtent"/>.</summary>
+    public bool AllocatedNextExtent { get; private set; }
+
     public PageAllocator(PageCache cache, FormatDescriptor d, ulong extentPages)
         : this(cache, d, extentPages, allowPendingRollbackExtent: false)
     {
@@ -259,6 +265,7 @@ public sealed class PageAllocator
             {
                 _reservedBlockPages.Add(pr);
             }
+            AllocatedNextExtent = true;
             failure = null;
             return true;
         }
@@ -286,6 +293,10 @@ public sealed class PageAllocator
                     failure = $"page {p} past file extent {ExtentPages} is already cleared in page {targetPage}";
                     return false;
                 }
+                continue;
+            }
+            if (_handedOut.Contains(p) || _reservedBlockPages.Contains(p))
+            {
                 continue;
             }
             clearByOffset[offset] = (byte)(clearByOffset.GetValueOrDefault(offset) | mask);
@@ -321,6 +332,7 @@ public sealed class PageAllocator
         ExtentPages = Math.Max(ExtentPages, firstFree + 1UL);
         _sessionReservedPages.AddRange(newlyReserved);
         _newlyReservedExtentPages.AddRange(newlyReserved);
+        AllocatedNextExtent = true;
         page = firstFree;
         failure = null;
         return true;
@@ -1038,9 +1050,12 @@ public sealed class PageAllocator
     /// </list>
     /// Refused by name where no record decides the anchor or block boundary:
     /// <list type="bullet">
-    /// <item>Allocating branch: <c>maxAllocated / 8 != firstFreeBefore / 8</c> (in every recorded case both 49 and 50 lie
-    /// in byte 6 [48..55], so the records do not decide between anchoring on <c>firstFreeBefore / 8</c> vs
-    /// <c>maxAllocated / 8</c> nor what ACE reserves when new chain pages spill into the next map byte).</item>
+    /// <item>Allocating branch: when <paramref name="allowCrossByteWithinBlock"/> is <c>false</c>,
+    /// <c>maxAllocated / 8 != firstFreeBefore / 8</c>; when <c>true</c> (as recorded for catalog allocations in
+    /// <c>SchemaWriter</c> and chain-freeing SQL UPDATE in <c>evidence/r-enc-link/update-pwd-accdb</c>
+    /// <c>a5b498d7f4.a1</c> call 48: <c>firstFreeBefore=183</c> byte 22 allocating pages <c>183, 184</c> byte 23),
+    /// cross-byte allocations within <c>[firstFreeBefore .. blockEnd)</c> are admitted while <c>maxAllocated &gt;= blockEnd</c>
+    /// remains refused by name.</item>
     /// <item>0-allocation branch: <c>firstFreeBefore % 8 == 0</c> (no record observes a 0-allocation reservation at byte
     /// offset 0; all recorded cases start at 49, offset 1) and <c>firstFreeBefore % 8 == 7</c> (<c>(firstFreeBefore + 1) / 8
     /// != firstFreeBefore / 8</c>, where the range leaves its byte and would reserve 3 bytes instead of 4).</item>

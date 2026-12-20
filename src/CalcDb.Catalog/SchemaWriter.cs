@@ -12777,6 +12777,11 @@ public sealed partial class SchemaWriter
 
         TableDefinition objects = _catalog.ObjectTable;
         int flagsFixedOffset = objects.Columns[Ordinal(objects, "Flags")].FixedOffset;
+        // evidence/r-q76-lab-ready-gate/jet4-mdb-ddl-fields-delete-rename-relations-and-union (589e0df79e.a1
+        // calls 102-108, after-mdb-rel-delete-close -> after-mdb-union-qdef-close): shared Jet 4 MDB DAO
+        // CreateQueryDef for a UNION/UNION ALL query reuses an interior free page (page 33 in a 34-page file)
+        // for MSysQueries and allocates page 34 for its LVAL expression before reserving the 32-page extent tail.
+        bool allowFreeInsideExtent = isJet4Mdb && isUnion && !isAdoDdl && !workspace.IsExclusiveSession(_cache);
         ulong extent = _pageCount;
         RowId objectRow = default;
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
@@ -12797,6 +12802,7 @@ public sealed partial class SchemaWriter
                 isUnion,
                 sessionReserved,
                 useSessionExtentReservation,
+                allowFreeInsideExtent,
                 priorQueryDeferred,
                 out objectRow,
                 out extent),
@@ -13620,6 +13626,7 @@ public sealed partial class SchemaWriter
         bool isUnion,
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
+        bool allowFreeInsideExtent,
         DeferredCatalogCommit? priorDeferred,
         out RowId objectRow,
         out ulong extent)
@@ -13649,7 +13656,7 @@ public sealed partial class SchemaWriter
         uint firstFreeBefore = 0;
         byte[] globalMapBefore = [];
         bool captureForExtent = useSessionExtentReservation && !allocator.HasSessionReservedPages;
-        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure))
+        if (captureForExtent && !allocator.TryCaptureGlobalFreeMap(p.Overlay, out firstFreeBefore, out globalMapBefore, out string? captureFailure, allowFreeInsideExtent: allowFreeInsideExtent))
         {
             return NotWritten(captureFailure);
         }
@@ -13860,11 +13867,12 @@ public sealed partial class SchemaWriter
         return work.Change(
             _cache,
             releasedAtClose,
-            hasReservedExtent: reservedExtentPages is { Count: > 0 },
+            hasReservedExtent: reservedExtentPages is { Count: > 0 } || allocator.AllocatedNextExtent,
             reservedExtentPages: reservedExtentPages,
             consumedReservedPages: allocator.ConsumedReservedPages,
             allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? (usePageCountFloorForBaseExtent ? maxExtent : extent) : 0);
+            baseExtentPages: unreservedAlloc ? (usePageCountFloorForBaseExtent ? maxExtent : extent) : 0,
+            allocatedNextExtent: allocator.AllocatedNextExtent);
     }
 
     /// <summary>MSysObjects as the change set names the table a catalog change writes (no rules: it has no property blob).</summary>
@@ -20627,7 +20635,8 @@ public sealed partial class SchemaWriter
             bool replacesPendingRetiredChain = false,
             IReadOnlyList<uint>? nextPendingRetiredChainPages = null,
             IReadOnlyList<uint>? allocatedGlobalMapPages = null,
-            ulong baseExtentPages = 0)
+            ulong baseExtentPages = 0,
+            bool allocatedNextExtent = false)
         {
             ulong mergedBaseExtent = baseExtentPages;
             if (_baseExtentPages > 0 && (mergedBaseExtent == 0 || _baseExtentPages < mergedBaseExtent))
@@ -20640,6 +20649,7 @@ public sealed partial class SchemaWriter
                 BaseExtentPages = mergedBaseExtent,
                 ReleasedAtClose = MergePages(releasedAtClose, _releasedAtClose),
                 HasReservedExtent = hasReservedExtent || _hasReservedExtent,
+                AllocatedNextExtent = allocatedNextExtent,
                 ReservedExtentPages = MergePages(reservedExtentPages, _reservedExtentPages),
                 ConsumedReservedPages = MergePages(consumedReservedPages, _consumedReservedPages),
                 ReleasedFromPendingClose = MergePages(releasedFromPendingClose, _releasedFromPendingClose),

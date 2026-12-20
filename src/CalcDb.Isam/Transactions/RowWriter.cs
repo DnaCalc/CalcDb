@@ -44,6 +44,12 @@ public sealed class PhysicalChange(PageCache file, IReadOnlyList<PageEdit> edits
     public bool HasReservedExtent { get; init; }
 
     /// <summary>
+    /// Whether this change allocated a subsequent 32-page extent block via <see cref="PageAllocator.TryAllocateNextExtent"/>
+    /// (including interior blocks whose remaining bits were already allocated, leaving <see cref="ReservedExtentPages"/> empty).
+    /// </summary>
+    public bool AllocatedNextExtent { get; init; }
+
+    /// <summary>
     /// Unused pages of a newly taken 32-page page-1 extent that later catalog LVAL spills in the same session may
     /// consume without re-editing page 1 (evidence/r-q37-valrule-put/long-rule-spill-lval-accdb,
     /// long-rule-spill-lval-mdb). These pages must also appear in <see cref="ReleasedAtClose"/> so Close returns any
@@ -798,6 +804,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         bool inStatement = false,
         bool inExplicitTransaction = false,
         bool hasPriorGlobalMapActivity = false,
+        bool hasUnpublishedGlobalMapActivity = false,
         IReadOnlyList<uint>? sessionReservedPages = null,
         bool reusableExtentSession = false,
         bool allowNonContiguousReserved = false,
@@ -923,7 +930,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         if (rewrite)
         {
             allocator = CreateAllocator();
-            if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, out chainExtentCapture, out string? rewriteFailure) is not { } rewritten)
+            if (RewrittenRow(row, envelope, values, stored, allocator, seen, inStatement, inExplicitTransaction, hasPriorGlobalMapActivity, hasUnpublishedGlobalMapActivity, out chainExtentCapture, out string? rewriteFailure) is not { } rewritten)
             {
                 return NotWritten(rewriteFailure!);
             }
@@ -1042,12 +1049,13 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         // Reserve the 32-page page-1 extent for chain-freeing SQL UPDATE AFTER all allocations (LVALs, row overflow,
         // and index splits) have completed so live allocated pages are excluded from the reserved block and never enter
-        // ReleasedAtClose (BUG-CRB-108).
+        // ReleasedAtClose (BUG-CRB-108). Cross-byte allocations within the 32-page block are recorded in
+        // evidence/r-enc-link/update-pwd-accdb (a5b498d7f4.a1: firstFreeBefore=183 byte 22 -> pages 183, 184 byte 23).
+        List<uint> chainReserved = [];
         if (chainExtentCapture is { } cap)
         {
-            List<uint> chainReserved = [];
             int beforeReserveEdits = edits.Count;
-            if (!allocator!.TryReserveExtent(cap.FirstFreeBefore, cap.GlobalMapBefore, edits, chainReserved, out string? reserveFailure))
+            if (!allocator!.TryReserveExtent(cap.FirstFreeBefore, cap.GlobalMapBefore, edits, chainReserved, out string? reserveFailure, allowCrossByteWithinBlock: true))
             {
                 return NotWritten($"row {root}: {reserveFailure}");
             }
@@ -1071,6 +1079,16 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
         }
         IReadOnlyList<uint> newlyReserved = allocator is { NewlyReservedExtentPages.Count: > 0 } ? [.. allocator.NewlyReservedExtentPages] : [];
+        // When an allocating chain-freeing SQL UPDATE reserves a contiguous 32-page extent tail starting at ExtentPages
+        // (evidence/r-enc-link/update-pwd-accdb a5b498d7f4.a1, evidence/r-enc-link/update-pwd-mdb 7675cf8363.a1,
+        // evidence/r-q89-ready-gate/update-pwd-lval-chain-freeing-accdb-mdb 73f45197a5.a1), expose that tail in
+        // ReservedExtentPages so subsequent statements in the same session reuse it; 0-allocation chain-freeing UPDATEs
+        // (whose reservation skips firstFreeBefore) keep ReservedExtentPages empty.
+        IReadOnlyList<uint> reusableReserved = newlyReserved.Count > 0
+            ? newlyReserved
+            : (chainExtentCapture is not null && allocator is { AllocatedCount: > 0 } && chainReserved.Count > 0
+                ? [.. chainReserved]
+                : []);
         List<uint> finalReleasedAtClose = [];
         HashSet<uint> allocatedPages = allocator is { AllocatedCount: > 0 } ? [.. allocator.AllocatedPages] : [];
         if (releasedAtClose is not null)
@@ -1096,8 +1114,9 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             BaseExtentPages = allocator is { AllocatedCount: > 0 } ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0,
             ConsumedReservedPages = allocator is { ConsumedReservedPages.Count: > 0 } ? [.. allocator.ConsumedReservedPages] : [],
             ReleasedAtClose = finalReleasedAtClose,
-            HasReservedExtent = hasReservedExtent || newlyReserved.Count > 0,
-            ReservedExtentPages = newlyReserved,
+            HasReservedExtent = hasReservedExtent || newlyReserved.Count > 0 || (allocator?.AllocatedNextExtent ?? false),
+            AllocatedNextExtent = allocator?.AllocatedNextExtent ?? false,
+            ReservedExtentPages = reusableReserved,
         }, null);
     }
 
@@ -1249,7 +1268,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             bool spilled = lvIndex == spilledInlineIndex;
             byte[] externalPayload = ExternalLongValuePayload(c, prepared, spilled);
-            if (PlaceExternalLongValue(c, externalPayload, allocator, seen, edits, out string? lvFailure, spilled: spilled) is not { } reference)
+            if (PlaceExternalLongValue(c, externalPayload, allocator, seen, edits, out string? lvFailure, spilled: spilled, allowInteriorNextExtent: allocator.AllowInteriorReserved) is not { } reference)
             {
                 return NotWritten($"field {c.Name}: {lvFailure}");
             }
@@ -1378,7 +1397,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             AllocatedGlobalMapPages = externalAllocator is null && allocator.AllocatedCount > 0 ? [.. allocator.AllocatedPages] : [],
             BaseExtentPages = externalAllocator is null && allocator.AllocatedCount > 0 ? Math.Max(_pageCount, _cache.KnownExtentPages) : 0,
             ConsumedReservedPages = externalAllocator is null && allocator.ConsumedReservedPages.Count > 0 ? [.. allocator.ConsumedReservedPages] : [],
-            HasReservedExtent = newlyReserved.Count > 0,
+            HasReservedExtent = newlyReserved.Count > 0 || (externalAllocator is null && allocator.AllocatedNextExtent),
+            AllocatedNextExtent = externalAllocator is null && allocator.AllocatedNextExtent,
             ReservedExtentPages = newlyReserved,
             ReleasedAtClose = newlyReserved,
             DeferredEntryIncrements = deferTableDefCountUpdate ? [.. incrementUnique] : null,
@@ -2417,7 +2437,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     /// unchanged inline long value or choosing spill order across two or more &lt;= 64-byte long-value columns, and
     /// replacing a stored long value when the rewritten row overflows its data page.
     /// </summary>
-    private List<PageEdit>? RewrittenRow(RowView row, RowEnvelope envelope, IReadOnlyList<NativeValue> values, NativeValue[] stored, PageAllocator allocator, PrivateOverlay? seen, bool inStatement, bool inExplicitTransaction, bool hasPriorGlobalMapActivity, out ChainExtentReserveCapture? chainExtentCapture, out string? failure)
+    private List<PageEdit>? RewrittenRow(RowView row, RowEnvelope envelope, IReadOnlyList<NativeValue> values, NativeValue[] stored, PageAllocator allocator, PrivateOverlay? seen, bool inStatement, bool inExplicitTransaction, bool hasPriorGlobalMapActivity, bool hasUnpublishedGlobalMapActivity, out ChainExtentReserveCapture? chainExtentCapture, out string? failure)
     {
         failure = null;
         chainExtentCapture = null;
@@ -2517,7 +2537,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value inside an explicit transaction (BeginTrans) is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
                     }
-                    if (inStatement && (hasPriorGlobalMapActivity || allocator.HadSessionReservedPages))
+                    if (inStatement && (hasUnpublishedGlobalMapActivity || (hasPriorGlobalMapActivity && !allocator.HadSessionReservedPages)))
                     {
                         failure = $"field {c.Name} of row {row.Root}: freeing a chained long value after an earlier allocation, free, or page-1 reservation in the same session or statement is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
                         return null;
@@ -2643,11 +2663,27 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                         return null;
                     }
                 }
+                if (allocator.HadSessionReservedPages)
+                {
+                    // evidence/r-enc-link/update-pwd-accdb (a5b498d7f4.a1) & evidence/r-enc-link/update-pwd-mdb
+                    // (7675cf8363.a1) calls 48-50: subsequent chain-to-chain SQL UPDATEs in a session that already
+                    // holds a reusable 32-page page-1 reservation consume from the reserved extent and free the old
+                    // chain immediately; chain-to-single or chain-to-null under an active reservation stay refused.
+                    bool isChainReplacement = newLongValues.Count == 1
+                        && !newLongValues[0].LongValue.IsInlineCandidate
+                        && ExternalLongValuePayload(newLongValues[0].Column, newLongValues[0].LongValue, spilled: false).Length > LongValuePlan.SingleRowPayloadMax;
+                    if (!isChainReplacement)
+                    {
+                        failure = $"field {columns[oldChainColIndex].Name} of row {row.Root}: freeing a chained long value without replacing it by a new chain after an earlier allocation, free, or page-1 reservation in the same session is not recorded (R-FMT-2 LV form selection and Overflow / deletion Open)";
+                        return null;
+                    }
+                }
             }
         }
         uint firstFreeBefore = 0;
         byte[]? globalMapBefore = null;
-        if (oldChainCount > 0 && inStatement && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure))
+        bool captureChainExtent = oldChainCount > 0 && inStatement && !allocator.HadSessionReservedPages;
+        if (captureChainExtent && !allocator.TryCaptureGlobalFreeMap(seen, out firstFreeBefore, out globalMapBefore, out failure))
         {
             failure = $"row {row.Root}: {failure}";
             return null;
@@ -2704,7 +2740,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 return null;
             }
         }
-        if (oldChainCount > 0 && inStatement)
+        if (captureChainExtent)
         {
             chainExtentCapture = new ChainExtentReserveCapture(firstFreeBefore, globalMapBefore!);
         }
@@ -3225,7 +3261,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         List<PageEdit> edits,
         out string? failure,
         HashSet<uint>? clearedFreeLvalPages = null,
-        bool spilled = false)
+        bool spilled = false,
+        bool allowInteriorNextExtent = false)
     {
         if (_table.LongValueMaps.FirstOrDefault(m => m.PhysicalNumber == c.PhysicalNumber) is not { } maps)
         {
@@ -3307,7 +3344,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             // Empty LV free map, or existing LV free-map page(s) lack room: leave them in the LV free map and take a
             // new LVAL page (evidence/r-q19-growth-open/lv-fill-2000-1978, lv-fill-2000-2000,
             // evidence/r-q22-lv-open/lv-bound-room2000-2500, r-sort-3b/create-memo).
-            if (NewLvalPage(maps, joinsFree: true, 0, payload, allocator, seen, edits, out failure) is not { } page)
+            if (NewLvalPage(maps, joinsFree: true, 0, payload, allocator, seen, edits, out failure, allowInteriorNextExtent: allowInteriorNextExtent) is not { } page)
             {
                 return null;
             }
@@ -3319,7 +3356,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         List<PageEdit> globalEdits = [];
         for (int i = 0; i < count; i++)
         {
-            if (!AllocatePageList(allocator, seen, globalEdits, out uint taken, out failure))
+            if (!AllocatePageList(allocator, seen, globalEdits, out uint taken, out failure, allowInteriorNextExtent: allowInteriorNextExtent))
             {
                 failure = $"a chain page: {failure}";
                 return null;
@@ -3576,7 +3613,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         return false;
     }
 
-    private static bool AllocatePageList(PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> globalEdits, out uint page, out string? failure)
+    private static bool AllocatePageList(PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> globalEdits, out uint page, out string? failure, bool allowInteriorNextExtent = false)
     {
         if (allocator.HasSessionReservedPages)
         {
@@ -3588,7 +3625,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         }
         if (allocator.HadSessionReservedPages)
         {
-            if (!allocator.TryAllocateNextExtent(seen, globalEdits, out page, out failure))
+            if (!allocator.TryAllocateNextExtent(seen, globalEdits, out page, out failure, allowFreeInsideExtent: allowInteriorNextExtent))
             {
                 return false;
             }
@@ -3597,14 +3634,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         return allocator.TryAllocate(seen, globalEdits, out page, out failure);
     }
 
-    private static uint? AllocatePage(PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> globalEdits, out string? failure) =>
-        AllocatePageList(allocator, seen, globalEdits, out uint page, out failure) ? page : null;
+    private static uint? AllocatePage(PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> globalEdits, out string? failure, bool allowInteriorNextExtent = false) =>
+        AllocatePageList(allocator, seen, globalEdits, out uint page, out failure, allowInteriorNextExtent: allowInteriorNextExtent) ? page : null;
 
     /// <summary>A new LVAL page holding <paramref name="row"/> as slot 0, in the column's owned map and, when asked, its free map.</summary>
-    private uint? NewLvalPage(LvalColumnMapSpec maps, bool joinsFree, uint stamp, byte[] row, PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> edits, out string? failure)
+    private uint? NewLvalPage(LvalColumnMapSpec maps, bool joinsFree, uint stamp, byte[] row, PageAllocator allocator, PrivateOverlay? seen, List<PageEdit> edits, out string? failure, bool allowInteriorNextExtent = false)
     {
         List<PageEdit> globalEdits = [];
-        if (AllocatePage(allocator, seen, globalEdits, out failure) is not { } page)
+        if (AllocatePage(allocator, seen, globalEdits, out failure, allowInteriorNextExtent: allowInteriorNextExtent) is not { } page)
         {
             failure = $"an LVAL page: {failure}";
             return null;
@@ -3666,7 +3703,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
         }
         List<PageEdit> globalEdits = [];
-        if (AllocatePage(allocator, seen, globalEdits, out failure) is not { } page)
+        if (AllocatePage(allocator, seen, globalEdits, out failure, allowInteriorNextExtent: !overflowTarget && allocator.AllowInteriorReserved) is not { } page)
         {
             failure = $"no FreeMap page has room and no page can be allocated: {failure}";
             return null;
