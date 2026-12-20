@@ -304,7 +304,7 @@ internal sealed unsafe class IdentityRecordsetObject : DaoObject, IDatabaseRecor
         try
         {
             Values.NativeVariant* data = (Values.NativeVariant*)Values.SafeArrays.ElementPointer(array, 0, 0);
-            data[0] = new Values.NativeVariant { Vt = (ushort)Foundation.VarType.I4, Int64 = _value };
+            data[0] = new Values.NativeVariant { Vt = (ushort)Foundation.VarType.I4, Int64 = (uint)_value };
             _eof = true;
             return CallResult.Of(Values.OwnedVariant.TakeArray(array, Foundation.VarType.Variant));
         }

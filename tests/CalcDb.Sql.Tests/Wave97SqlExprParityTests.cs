@@ -366,6 +366,9 @@ public sealed unsafe class Wave97SqlExprParityTests
             Assert.Equal("t", wherePlan.Columns[0].Name);
             Assert.Equal("id", wherePlan.Columns[0].SourceField);
         }
+        var whereFiltered = ReadRows(db1, "SELECT id AS t FROM S WHERE t = ' abc'");
+        Assert.Single(whereFiltered);
+        Assert.Equal(13, whereFiltered[0][0]);
 
         // Refused AliasShadowsColumn neighbours stay refused (compound expression, forward reference, DISTINCT+WHERE, GROUP BY+WHERE, undeclared-param target, multi-hop chain).
         AssertBindNotModelled(db1, "SELECT id AS t, t + 1 AS x FROM S", "NotModelled.AliasShadowsColumn");

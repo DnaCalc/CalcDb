@@ -5754,10 +5754,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     probeTuple[s] = o[s] ?? i[s];
                                 }
                                 StandOn(probeTuple);
-                                RowTest test = join.On!.Test(this);
+                                BoundExpression innerOn = join.CrossSideOn ?? join.On!;
+                                RowTest test = innerOn.Test(this);
                                 if (test == RowTest.Failed)
                                 {
-                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", join.On.LastFailure!.ToString());
+                                    failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.OnFailure", innerOn.LastFailure!.ToString());
                                     return null;
                                 }
                                 if (test == RowTest.Match)

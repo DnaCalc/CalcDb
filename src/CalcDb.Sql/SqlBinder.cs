@@ -226,6 +226,12 @@ internal sealed class JoinNode : SourceNode
     /// (<c>evidence/r-q76-lab-ready-gate/having-without-groupby-and-join-on-conjuncts</c> <c>60c3603df0.a1</c> calls 47-48).
     /// </summary>
     public BoundExpression? PreservedOnFilter { get; set; }
+
+    /// <summary>
+    /// Cross-side-only ON conjunct(s) paired with <see cref="PreservedOnFilter"/> so preserved-side conjuncts are evaluated
+    /// once per outer row without re-evaluating inside the inner loop.
+    /// </summary>
+    public BoundExpression? CrossSideOn { get; set; }
 }
 
 internal sealed class CrossNode : SourceNode
@@ -1436,7 +1442,7 @@ public sealed class BoundSelect : IDisposable
         bool allowDuplicateOutputNames = false,
         bool ansi92Like = false,
         ExpressionHostContext? hostContext = null) =>
-        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn, allowDuplicateOutputNames: allowDuplicateOutputNames, ansi92Like: ansi92Like, hostContext: hostContext);
+        Bind(syntax, database, ownsSyntax: false, parameters, out failure, allowRepeatedSingleSourceColumn, allowDuplicateOutputNames: allowDuplicateOutputNames, ansi92Like: ansi92Like, hostContext: hostContext, isActionSelect: true);
 
     internal static BoundSelect? BindSubquery(
         SelectSyntax syntax,
@@ -1523,7 +1529,8 @@ public sealed class BoundSelect : IDisposable
         bool ansi92Like = false,
         ExpressionHostContext? hostContext = null,
         SqlBindContext? bindContext = null,
-        bool allowCorrelatedExistsTop = false)
+        bool allowCorrelatedExistsTop = false,
+        bool isActionSelect = false)
     {
         SqlBindContext effectiveBindContext = bindContext ?? new SqlBindContext(allowViewExpansion, expandingViews, recursionDepth: 0);
         ExpressionContext context = ansi92Like ? database.Context.WithAnsi92Like(true) : database.Context;
@@ -1544,11 +1551,11 @@ public sealed class BoundSelect : IDisposable
         }
         if (failure is null && syntax.IsUnion)
         {
-            failure = bound.BindUnion(database, outerChain, effectiveBindContext);
+            failure = bound.BindUnion(database, outerChain, effectiveBindContext, isActionSelect);
         }
         else if (failure is null)
         {
-            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, effectiveBindContext, allowCorrelatedExistsTop: allowCorrelatedExistsTop).Run();
+            failure = new Binder(bound, syntax, database, allowRepeatedSingleSourceColumn, outerChain, allowDuplicateOutputNames, effectiveBindContext, allowCorrelatedExistsTop: allowCorrelatedExistsTop, isActionSelect: isActionSelect).Run();
         }
         if (failure is not null)
         {
@@ -1735,7 +1742,7 @@ public sealed class BoundSelect : IDisposable
     /// parameters, the output columns named by the first arm and typed by <see cref="UnionTypes"/>, and the final ORDER
     /// BY over those columns. Arms of different arity fail 3307.
     /// </summary>
-    private SqlFailure? BindUnion(ISqlDatabase database, OuterScopeChain? outerChain = null, SqlBindContext? bindContext = null)
+    private SqlFailure? BindUnion(ISqlDatabase database, OuterScopeChain? outerChain = null, SqlBindContext? bindContext = null, bool isActionSelect = false)
     {
         Arms = [];
         var syntaxes = new List<SelectSyntax> { _syntax };
@@ -1748,7 +1755,7 @@ public sealed class BoundSelect : IDisposable
         {
             var arm = new BoundSelect(s, Context, ParameterList, ownsSyntax: false, HostContext);
             Arms.Add(arm);
-            if (new Binder(arm, s, database, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, bindContext: bindContext, isUnionArm: true).Run() is { } armFailure)
+            if (new Binder(arm, s, database, allowRepeatedSingleSourceColumn: false, outerChain: outerChain, bindContext: bindContext, isUnionArm: true, isActionSelect: isActionSelect).Run() is { } armFailure)
             {
                 return armFailure;
             }
@@ -1986,6 +1993,7 @@ public sealed class BoundSelect : IDisposable
             case JoinNode j:
                 j.On?.Dispose();
                 j.PreservedOnFilter?.Dispose();
+                j.CrossSideOn?.Dispose();
                 DisposeTree(j.Left);
                 DisposeTree(j.Right);
                 break;
@@ -3004,7 +3012,7 @@ public sealed class BoundSelect : IDisposable
         return sb.ToString();
     }
 
-    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, SqlBindContext? bindContext = null, bool isUnionArm = false, bool allowCorrelatedExistsTop = false)
+    private sealed class Binder(BoundSelect bound, SelectSyntax syntax, ISqlDatabase database, bool allowRepeatedSingleSourceColumn = false, OuterScopeChain? outerChain = null, bool allowDuplicateOutputNames = false, SqlBindContext? bindContext = null, bool isUnionArm = false, bool allowCorrelatedExistsTop = false, bool isActionSelect = false)
     {
         private readonly ExpressionContext _context = bound.Context;
         private readonly ExpressionHostContext? _hostContext = bound.HostContext;
@@ -3276,7 +3284,7 @@ public sealed class BoundSelect : IDisposable
                 }
                 if (_scope.Slot(alias) is not null && AllExpressions().Any(f => !ReferenceEquals(f, item.Expression)
                     && !syntax.OrderBy.Any(o => ReferenceEquals(o.Expression, f))
-                    && !(!grouped && !syntax.IsCrosstab && !allowDuplicateOutputNames && !allowRepeatedSingleSourceColumn && syntax.Predicate == SelectPredicate.All && syntax.IntoTarget is null && outerChain is null && bound.SourceList.Count == 1 && bound.SourceList[0].Subquery is null && ReferenceEquals(syntax.Where, f))
+                    && !(!grouped && !syntax.IsCrosstab && !isActionSelect && !allowDuplicateOutputNames && !allowRepeatedSingleSourceColumn && syntax.Predicate == SelectPredicate.All && syntax.Top is null && syntax.IntoTarget is null && outerChain is null && _bindContext.RecursionDepth == 0 && bound.SourceList.Count == 1 && bound.SourceList[0].Subquery is null && ReferenceEquals(syntax.Where, f))
                     && !(allowDuplicateOutputNames && syntax.Items.Any(other => ReferenceEquals(other.Expression, f) && other.Alias is null && other.Expression?.Syntax.Root is { Kind: SyntaxKind.Name, Text: { } bare } && string.Equals(bare, alias, StringComparison.OrdinalIgnoreCase)))
                     && !(plainBareAlias && IsLaterBareAliasedSelectItem(f, itemIdx, alias))
                     && Walk(f.Syntax.Root!).Any(n => n.Kind == SyntaxKind.Name && string.Equals(n.Text, alias, StringComparison.OrdinalIgnoreCase))))
@@ -4465,7 +4473,7 @@ public sealed class BoundSelect : IDisposable
                 if (join.Kind != JoinKind.Inner)
                 {
                     var preservedOnlyNodes = new List<SyntaxNode>();
-                    bool hasCrossSide = false;
+                    var crossSideNodes = new List<SyntaxNode>();
                     bool hasNonPreservedOnly = false;
                     foreach (SyntaxNode c in conjuncts)
                     {
@@ -4479,7 +4487,7 @@ public sealed class BoundSelect : IDisposable
                         }
                         if (cLeft && cRight)
                         {
-                            hasCrossSide = true;
+                            crossSideNodes.Add(c);
                             continue;
                         }
                         bool preservedOnly = join.Kind == JoinKind.Left ? (cLeft && !cRight) : (cRight && !cLeft);
@@ -4504,10 +4512,13 @@ public sealed class BoundSelect : IDisposable
                             && join.Right is TableNode { Slots: [int rightSlot] }
                             && bound.SourceList[leftSlot].Subquery is null
                             && bound.SourceList[rightSlot].Subquery is null
-                            && hasCrossSide
+                            && crossSideNodes.Count > 0
                             && !hasNonPreservedOnly
                             && bound.ComplexExpansionList.Count == 0
                             && syntax.Items.Count > 0
+                            && !isActionSelect
+                            && !allowDuplicateOutputNames
+                            && !allowRepeatedSingleSourceColumn
                             && syntax.Predicate == SelectPredicate.All
                             && syntax.Top is null
                             && syntax.Where is null
@@ -4518,29 +4529,29 @@ public sealed class BoundSelect : IDisposable
                             && syntax.OrderBy.Count > 0
                             && !isUnionArm
                             && outerChain is null
+                            && _bindContext.RecursionDepth == 0
+                            && !join.On!.UsesSubqueries
                             && !Expressions().Any(f => Walk(f.Syntax.Root!).Any(n => AggregateOf(n) is not null))
-                            && !preservedOnlyNodes.Any(p => Walk(p).Any(n => n.Kind == SyntaxKind.Subquery));
+                            && !conjuncts.Any(p => Walk(p).Any(n => n.Kind is SyntaxKind.Subquery or SyntaxKind.Exists or SyntaxKind.InSubquery or SyntaxKind.QuantifiedComparison));
                         if (!canBindPreservedFilter)
                         {
                             return Open("NotModelled.OuterJoinPreservedSideOnPredicate", "an outer join ON predicate restricted to the preserved side outside the recorded ordered two-table base LEFT JOIN shape (ACE's answer not recorded)");
                         }
-                        SyntaxNode preservedRoot = preservedOnlyNodes[0];
-                        for (int i = 1; i < preservedOnlyNodes.Count; i++)
-                        {
-                            preservedRoot = new SyntaxNode
-                            {
-                                Kind = SyntaxKind.Binary,
-                                Operation = ScalarOperation.And,
-                                Left = preservedRoot,
-                                Right = preservedOnlyNodes[i],
-                            };
-                        }
+                        SyntaxNode preservedRoot = Conjoin(preservedOnlyNodes);
                         BoundExpression? preservedProgram = BoundExpression.Bind(preservedRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? pf);
                         if (preservedProgram is null)
                         {
                             return SqlFailure.Of(pf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
                         }
+                        SyntaxNode crossSideRoot = Conjoin(crossSideNodes);
+                        BoundExpression? crossSideProgram = BoundExpression.Bind(crossSideRoot, _scope, bound.Context, bound.HostContext, out ExpressionFailure? cf);
+                        if (crossSideProgram is null)
+                        {
+                            preservedProgram.Dispose();
+                            return SqlFailure.Of(cf!, SqlPhase.Bind, syntax.Source, join.OnSyntax.Start, join.OnSyntax.End);
+                        }
                         join.PreservedOnFilter = preservedProgram;
+                        join.CrossSideOn = crossSideProgram;
                     }
                 }
             }
@@ -4597,6 +4608,22 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             return false;
+        }
+
+        private static SyntaxNode Conjoin(List<SyntaxNode> nodes)
+        {
+            SyntaxNode root = nodes[0];
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                root = new SyntaxNode
+                {
+                    Kind = SyntaxKind.Binary,
+                    Operation = ScalarOperation.And,
+                    Left = root,
+                    Right = nodes[i],
+                };
+            }
+            return root;
         }
 
         private static void Conjuncts(SyntaxNode node, List<SyntaxNode> into)

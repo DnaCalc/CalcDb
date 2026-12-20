@@ -50,7 +50,8 @@ public sealed unsafe class Wave156R76JoinsUnionsAndDeleteTests
         }
 
         // Unrecorded bind-time neighbours stay refused by name:
-        // RIGHT JOIN, unordered LEFT JOIN, mixed preserved-only + right-only conjuncts, WHERE, DISTINCT, GROUP BY.
+        // RIGHT JOIN, unordered LEFT JOIN, mixed preserved-only + right-only conjuncts, WHERE, DISTINCT, GROUP BY,
+        // and derived-table wrapping.
         string[] refusedQueries =
         [
             "SELECT c.CustomerID, o.OrderID FROM Orders AS o RIGHT JOIN Customers AS c ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID",
@@ -59,14 +60,26 @@ public sealed unsafe class Wave156R76JoinsUnionsAndDeleteTests
             "SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') WHERE c.CustomerID > 0 ORDER BY c.CustomerID",
             "SELECT DISTINCT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID",
             "SELECT c.CustomerID, COUNT(o.OrderID) AS Cnt FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') GROUP BY c.CustomerID ORDER BY c.CustomerID",
+            "SELECT sub.CustomerID FROM (SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID) AS sub",
         ];
         foreach (string refused in refusedQueries)
         {
             using BoundSelect? plan = BoundSelect.Prepare(refused, db, out SqlFailure? fail);
             Assert.Null(plan);
             Assert.NotNull(fail);
-            Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", fail!.NotModelled);
+            Assert.True(
+                fail!.NotModelled == "NotModelled.OuterJoinPreservedSideOnPredicate",
+                $"Expected NotModelled.OuterJoinPreservedSideOnPredicate for [{refused}], got: {fail}");
         }
+
+        // INSERT ... SELECT with a preserved-side outer ON stays refused by name.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE JoinDst (CustomerID LONG, OrderID LONG)", db, options: 128).Succeeded);
+        ActionOutcome insJoin = ActionExecutor.Execute(
+            "INSERT INTO JoinDst SELECT c.CustomerID, o.OrderID FROM Customers AS c LEFT JOIN Orders AS o ON (c.CustomerID = o.CustomerID AND c.City = 'Paris') ORDER BY c.CustomerID",
+            db,
+            options: 128);
+        Assert.False(insJoin.Succeeded);
+        Assert.Equal("NotModelled.OuterJoinPreservedSideOnPredicate", insJoin.Failure?.NotModelled);
 
         // Adding an unmatched 'Paris' row (CustomerID=4, Dave) hits the undecided pre-filter vs inner-join demotion branch
         // and refuses honestly at Open time rather than guessing.
@@ -202,14 +215,16 @@ public sealed unsafe class Wave156R76JoinsUnionsAndDeleteTests
             FormatDescriptor.Jet4Family,
             options: new NativeImageInspectionOptions(AllowDeferredGlobalFreeOnOpenDatabase: true)).Findings);
 
-        // Unrecorded AliasShadowsColumn WHERE neighbours stay refused (DISTINCT, DISTINCTROW, GROUP BY, joined WHERE, derived table, MakeTable).
+        // Unrecorded AliasShadowsColumn WHERE neighbours stay refused (DISTINCT, DISTINCTROW, TOP, GROUP BY, joined WHERE, derived table, inner derived query, MakeTable, INSERT ... SELECT).
         foreach (string refused in new[]
         {
             "SELECT DISTINCT 1 AS Id FROM T WHERE ID = 1",
             "SELECT DISTINCTROW 1 AS Id FROM T WHERE ID = 1",
+            "SELECT TOP 1 1 AS Id FROM T WHERE ID = 1",
             "SELECT 1 AS Id, COUNT(*) AS C FROM T WHERE ID = 1 GROUP BY V",
             "SELECT 'x' AS Tag FROM T INNER JOIN AutoT ON T.ID = AutoT.AId WHERE Tag = 'a'",
             "SELECT 1 AS Id FROM (SELECT ID FROM T) AS Sub WHERE ID = 1",
+            "SELECT Sub.Id FROM (SELECT 1 AS Id FROM T WHERE ID = 1) AS Sub",
         })
         {
             using BoundSelect? plan = BoundSelect.Prepare(refused, db, out SqlFailure? fail);
@@ -221,6 +236,11 @@ public sealed unsafe class Wave156R76JoinsUnionsAndDeleteTests
         ActionOutcome makeShadow = ActionExecutor.Execute("SELECT 1 AS Id INTO MT_ShadowWhere FROM T WHERE ID = 1", db, options: 128);
         Assert.False(makeShadow.Succeeded);
         Assert.Equal("NotModelled.AliasShadowsColumn", makeShadow.Failure?.NotModelled);
+
+        Assert.True(ActionExecutor.Execute("CREATE TABLE ShadowDst (ID LONG)", db, options: 128).Succeeded);
+        ActionOutcome insShadow = ActionExecutor.Execute("INSERT INTO ShadowDst SELECT 1 AS ID FROM T WHERE ID = 1", db, options: 128);
+        Assert.False(insShadow.Succeeded);
+        Assert.Equal("NotModelled.AliasShadowsColumn", insShadow.Failure?.NotModelled);
     }
 
     private static byte[] ReadSetupSnapshot(string relativeFolder, string snapshotName)
