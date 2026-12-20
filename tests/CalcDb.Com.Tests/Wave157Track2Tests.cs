@@ -354,7 +354,7 @@ public sealed unsafe class Wave157Track2Tests : IDisposable
     public void Hq95_ado_bound_select_metadata_unary_decimal_now_and_shapes_without_reparse()
     {
         // Verifies hq95 single-source BoundSelect ADO metadata (r-fix-wire-ado/fields-meta-decimal-expressions #151-168,
-        // r-ado-1b/fields-meta-expressions #19[17]/#36[17], r-ado-1b/rs-recordcount-shapes):
+        // r-ado-1b/fields-meta-expressions #19[17]/#36[17], r-ado-1b/recordcount-matrix):
         // unary -Decimal, Now(), NotModelled.AdoDecimalExpressionMetadata refusal, and ADO RecordCount shape classification.
         string path = NewTempAccdbPath();
         DBEngineObject eng = OpenEngine();
