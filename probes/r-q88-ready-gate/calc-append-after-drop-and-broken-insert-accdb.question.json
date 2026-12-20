@@ -1,0 +1,178 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q88-ready-gate/calc-append-after-drop-and-broken-insert-accdb",
+  "bookRefs": ["R-COMPLEX-1", "CX-CALC", "R-CAT-1", "R-SQL-2", "W-07"],
+  "description": "Shared ACCDB capturing kept full page bytes (keep: true) before and after each step: (p0) CREATE TABLE T (ID COUNTER PK, A LONG, B LONG, S TEXT(50), D LONG) + DAO calculated columns C_long ([A]+1) and C_text ([S] & '!') + 4 rows; (p1) ALTER TABLE T DROP COLUMN D and DROP COLUMN C_text (leaving MaxColumns != Columns.Count); (p2) DAO Field.Name rename A -> A2 (breaking C_long); (p3) Step A: attached DAO td.Fields.Append(C_new, [A2]+1, Long) on populated 4-row T after drops + readback; (p4) Step B: db.Execute(\"INSERT INTO T (A2, S) VALUES (1, 'new')\") WITHOUT dbFailOnError while C_long references missing [A], capturing hr, RecordsAffected, Errors, readback of ID/A2/B/S/C_new, SELECT * -> 3883; (p5) after Close.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-calc-append-broken-insert.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T (ID COUNTER CONSTRAINT PK_T PRIMARY KEY, A LONG, B LONG, S TEXT(50), D LONG)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "ts0"},
+    {"op": "invoke", "target": "ts0", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T"}], "bind": "td0"},
+    {"op": "invoke", "target": "td0", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C_long"}, {"type": "i4", "value": 4}], "bind": "fCl"},
+    {"op": "invoke", "target": "fCl", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[A]+1"}]},
+    {"op": "invoke", "target": "td0", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tf0"},
+    {"op": "invoke", "target": "tf0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fCl"}]},
+    {"op": "release", "target": "fCl"},
+    {"op": "invoke", "target": "td0", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C_text"}, {"type": "i4", "value": 10}, {"type": "i4", "value": 50}], "bind": "fCt"},
+    {"op": "invoke", "target": "fCt", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[S] & '!'"}]},
+    {"op": "invoke", "target": "tf0", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fCt"}]},
+    {"op": "release", "target": "fCt"},
+    {"op": "release", "target": "tf0"},
+    {"op": "release", "target": "td0"},
+    {"op": "release", "target": "ts0"},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (A, B, S, D) VALUES (10, 20, 'abc', 100)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (A, B, S, D) VALUES (NULL, NULL, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (A, B, S, D) VALUES (-5, 0, '', 200)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (A, B, S, D) VALUES (7, -2, 'x', 300)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "observeFiles", "label": "p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h0", "file": "work:q88-calc-append-broken-insert.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-calc-append-broken-insert.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T DROP COLUMN D"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T DROP COLUMN C_text"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e1"},
+    {"op": "forEachItem", "target": "e1", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e1"},
+    {"op": "pause", "ms": 1500},
+    {"op": "observeFiles", "label": "p1", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h1", "file": "work:q88-calc-append-broken-insert.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h1"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "ts2"},
+    {"op": "invoke", "target": "ts2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T"}], "bind": "td2"},
+    {"op": "invoke", "target": "td2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tf2"},
+    {"op": "invoke", "target": "tf2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "A"}], "bind": "fA"},
+    {"op": "invoke", "target": "fA", "member": "Name", "kind": "propertyPut", "args": [{"type": "bstr", "text": "A2"}]},
+    {"op": "release", "target": "fA"},
+    {"op": "release", "target": "tf2"},
+    {"op": "release", "target": "td2"},
+    {"op": "release", "target": "ts2"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e2"},
+    {"op": "forEachItem", "target": "e2", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e2"},
+    {"op": "pause", "ms": 1500},
+    {"op": "observeFiles", "label": "p2", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h2", "file": "work:q88-calc-append-broken-insert.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h2"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "ts3"},
+    {"op": "invoke", "target": "ts3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "T"}], "bind": "td3"},
+    {"op": "invoke", "target": "td3", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "C_new"}, {"type": "i4", "value": 4}], "bind": "fCn"},
+    {"op": "invoke", "target": "fCn", "member": "Expression", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[A2]+1"}]},
+    {"op": "invoke", "target": "td3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tf3"},
+    {"op": "invoke", "target": "tf3", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "fCn"}]},
+    {"op": "release", "target": "fCn"},
+    {"op": "forEachItem", "target": "tf3", "bind": "fi3", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "fi3", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi3", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi3", "member": "OrdinalPosition", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "fi3", "member": "Expression", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "tf3"},
+    {"op": "release", "target": "td3"},
+    {"op": "release", "target": "ts3"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3"},
+    {"op": "forEachItem", "target": "e3", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e3"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A2, B, S, C_new FROM T ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs3"},
+    {"op": "loopUntil", "target": "rs3", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl3"},
+      {"op": "forEachItem", "target": "fl3", "bind": "f3", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f3", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f3", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl3"},
+      {"op": "invoke", "target": "rs3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs3"},
+
+    {"op": "pause", "ms": 1500},
+    {"op": "observeFiles", "label": "p3", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h3", "file": "work:q88-calc-append-broken-insert.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h3"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T (A2, S) VALUES (1, 'new')"}]},
+    {"op": "invoke", "target": "db", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4"},
+    {"op": "forEachItem", "target": "e4", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "e4"},
+
+    {"op": "pause", "ms": 1500},
+    {"op": "observeFiles", "label": "p4", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h4", "file": "work:q88-calc-append-broken-insert.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A2, B, S, C_new FROM T ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rs4"},
+    {"op": "loopUntil", "target": "rs4", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "rs4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl4"},
+      {"op": "forEachItem", "target": "fl4", "bind": "f4", "maxItems": 16, "body": [
+        {"op": "invoke", "target": "f4", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f4", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl4"},
+      {"op": "invoke", "target": "rs4", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rs4", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rs4"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rsStar"},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "eStar"},
+    {"op": "forEachItem", "target": "eStar", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "eStar"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+
+    {"op": "observeFiles", "label": "p5", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h5", "file": "work:q88-calc-append-broken-insert.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h5"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

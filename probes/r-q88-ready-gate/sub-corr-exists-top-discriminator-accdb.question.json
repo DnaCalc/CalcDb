@@ -1,0 +1,262 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q88-ready-gate/sub-corr-exists-top-discriminator-accdb",
+  "bookRefs": ["R-SQL-1", "SQL-SUB-03", "SQL-SUB-04", "W-07"],
+  "description": "Decides ACE 16's exact semantics for correlated EXISTS / NOT EXISTS (SELECT TOP N ...) subqueries (Wave 152 Track 1 NotModelled.CorrelatedExistsTop from r-q-expr-sql/sub-corr-shapes call 51). Over a 4-row table Ev (Id LONG PK: 1, 2, 3, 4), Ev2 (Id LONG, Grp LONG: (1,10),(2,10),(3,20),(4,20)), and unsorted OuterT (Id LONG: 4, 3, 2, 1), runs 18 discriminator queries covering TOP 1, TOP 2, ORDER BY x.Id DESC, WHERE x.Id > Ev.Id, WHERE x.Id < Ev.Id, NOT EXISTS, TOP 50 PERCENT, non-correlated inner filter AND x.Id > 2, reversed outer scan order, 1-to-many join, ties on projected column, IN (SELECT TOP 1 ...), scalar (SELECT TOP 1 ...), and outer ORDER BY DESC.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-sub-corr-exists-top.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db0"},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Ev (Id LONG CONSTRAINT PK_Ev PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev (Id) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev (Id) VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev (Id) VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev (Id) VALUES (4)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Ev2 (Id LONG CONSTRAINT PK_Ev2 PRIMARY KEY, Grp LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev2 (Id, Grp) VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev2 (Id, Grp) VALUES (2, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev2 (Id, Grp) VALUES (3, 20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Ev2 (Id, Grp) VALUES (4, 20)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE OuterT (Id LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO OuterT (Id) VALUES (4)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO OuterT (Id) VALUES (3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO OuterT (Id) VALUES (2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO OuterT (Id) VALUES (1)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-sub-corr-exists-top.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": true}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q01"},
+    {"op": "loopUntil", "target": "q01", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q01", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q01", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q01", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q01"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 2 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q02"},
+    {"op": "loopUntil", "target": "q02", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q02", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q02", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q02", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q02"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id ORDER BY x.Id DESC)"}, {"type": "i4", "value": 4}], "bind": "q03"},
+    {"op": "loopUntil", "target": "q03", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q03", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q03", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q03", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q03"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 2 x.Id FROM Ev AS x WHERE x.Id = Ev.Id ORDER BY x.Id DESC)"}, {"type": "i4", "value": 4}], "bind": "q04"},
+    {"op": "loopUntil", "target": "q04", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q04", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q04", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q04", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q04"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id > Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q05"},
+    {"op": "loopUntil", "target": "q05", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q05", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q05", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q05", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q05"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id > Ev.Id ORDER BY x.Id DESC)"}, {"type": "i4", "value": 4}], "bind": "q06"},
+    {"op": "loopUntil", "target": "q06", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q06", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q06", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q06", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q06"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id < Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q07"},
+    {"op": "loopUntil", "target": "q07", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q07", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q07", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q07", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q07"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q08"},
+    {"op": "loopUntil", "target": "q08", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q08", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q08", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q08", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q08"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 2 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q09"},
+    {"op": "loopUntil", "target": "q09", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q09", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q09", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q09", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q09"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE NOT EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id ORDER BY x.Id DESC)"}, {"type": "i4", "value": 4}], "bind": "q10"},
+    {"op": "loopUntil", "target": "q10", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q10", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q10", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q10", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q10"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 50 PERCENT x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q11"},
+    {"op": "loopUntil", "target": "q11", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q11", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q11", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q11", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q11"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id AND x.Id > 2)"}, {"type": "i4", "value": 4}], "bind": "q12"},
+    {"op": "loopUntil", "target": "q12", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q12", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q12", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q12", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q12"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM OuterT WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = OuterT.Id)"}, {"type": "i4", "value": 4}], "bind": "q13"},
+    {"op": "loopUntil", "target": "q13", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q13", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q13", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q13", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q13"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev2 AS x WHERE x.Grp = Ev.Id * 10)"}, {"type": "i4", "value": 4}], "bind": "q14"},
+    {"op": "loopUntil", "target": "q14", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q14", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q14", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q14", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q14"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Grp FROM Ev2 AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q15"},
+    {"op": "loopUntil", "target": "q15", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q15", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q15", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q15", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q15"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE Id IN (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id)"}, {"type": "i4", "value": 4}], "bind": "q16"},
+    {"op": "loopUntil", "target": "q16", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q16", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q16", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q16", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q16"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id, (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id) AS s FROM Ev"}, {"type": "i4", "value": 4}], "bind": "q17"},
+    {"op": "loopUntil", "target": "q17", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q17", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q17", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q17", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q17"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Id FROM Ev WHERE EXISTS (SELECT TOP 1 x.Id FROM Ev AS x WHERE x.Id = Ev.Id) ORDER BY Id DESC"}, {"type": "i4", "value": 4}], "bind": "q18"},
+    {"op": "loopUntil", "target": "q18", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "q18", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "q18", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "q18", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "q18"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": false}
+  ]
+}

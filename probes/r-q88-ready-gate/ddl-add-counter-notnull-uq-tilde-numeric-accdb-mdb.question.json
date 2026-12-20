@@ -1,0 +1,356 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb",
+  "bookRefs": ["R-SQL-2", "SQL-ACT-DDL", "R-CAT-1", "CAT-D", "R-FMT-1", "W-07"],
+  "description": "Kept-page (nativeRead keep: true) ACCDB (dbVersion120=128) and Jet 4 MDB (dbVersion40=64) DDL capturing full page bytes before and after each of the final 4 r-def-expr-sql DDL stops: (1) ALTER TABLE At ADD COLUMN X8 COUNTER on 3-row table At + subsequent insert & readback, (2) CREATE TABLE Cc11 (A LONG NOT NULL UNIQUE) + Field/Index metadata + NULL/duplicate insert tests, (3) CREATE TABLE [~T] (A LONG) + exact error or MSysObjects/TableDefs/insert verification, and (4) CREATE TABLE Dt72 (K LONG, C NUMERIC) + Field metadata + default precision/scale TDEF bytes & decimal insert/readback.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "m0"},
+    {"op": "invoke", "target": "m0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m0"},
+    {"op": "observeFiles", "label": "mdb-p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "mh0", "file": "work:q88-ddl-4stops.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "mh0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "mh0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m1"},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE At (ID LONG CONSTRAINT PK_At PRIMARY KEY, A TEXT(10), B LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (1, 'abc', 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (2, 'def', 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (3, NULL, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m1"},
+    {"op": "observeFiles", "label": "mdb-p1-at", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "mh1", "file": "work:q88-ddl-4stops.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "mh1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "mh1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m2"},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At ADD COLUMN X8 COUNTER"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me2"},
+    {"op": "forEachItem", "target": "me2", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "me2"},
+    {"op": "invoke", "target": "m2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtd2"},
+    {"op": "invoke", "target": "mtd2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "At"}], "bind": "mtdAt"},
+    {"op": "invoke", "target": "mtdAt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mfAt"},
+    {"op": "forEachItem", "target": "mfAt", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mfAt"},
+    {"op": "release", "target": "mtdAt"},
+    {"op": "release", "target": "mtd2"},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (4, 'ghi', 4)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A, B, X8 FROM At ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "mrsAt"},
+    {"op": "loopUntil", "target": "mrsAt", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "mrsAt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "mrsAt", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "mrsAt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mrsAt"},
+    {"op": "invoke", "target": "m2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m2"},
+    {"op": "observeFiles", "label": "mdb-p2-counter", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "mh2", "file": "work:q88-ddl-4stops.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "mh2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "mh2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m3"},
+    {"op": "invoke", "target": "m3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Cc11 (A LONG NOT NULL UNIQUE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me3"},
+    {"op": "forEachItem", "target": "me3", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "me3"},
+    {"op": "invoke", "target": "m3", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtd3"},
+    {"op": "invoke", "target": "mtd3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Cc11"}], "bind": "mtdCc"},
+    {"op": "invoke", "target": "mtdCc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mfCc"},
+    {"op": "forEachItem", "target": "mfCc", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mfCc"},
+    {"op": "invoke", "target": "mtdCc", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mixCc"},
+    {"op": "forEachItem", "target": "mixCc", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mixCc"},
+    {"op": "release", "target": "mtdCc"},
+    {"op": "release", "target": "mtd3"},
+    {"op": "invoke", "target": "m3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Cc11 (A) VALUES (NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Cc11 (A) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Cc11 (A) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m3"},
+    {"op": "observeFiles", "label": "mdb-p3-cc11", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "mh3", "file": "work:q88-ddl-4stops.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "mh3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "mh3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m4"},
+    {"op": "invoke", "target": "m4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [~T] (A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me4"},
+    {"op": "forEachItem", "target": "me4", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "me4"},
+    {"op": "invoke", "target": "m4", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtd4"},
+    {"op": "forEachItem", "target": "mtd4", "bind": "td", "maxItems": 32, "body": [
+      {"op": "invoke", "target": "td", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "td", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtd4"},
+    {"op": "invoke", "target": "m4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO [~T] (A) VALUES (7)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m4", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m4"},
+    {"op": "observeFiles", "label": "mdb-p4-tilde", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "mh4", "file": "work:q88-ddl-4stops.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "mh4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "mh4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m5"},
+    {"op": "invoke", "target": "m5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Dt72 (K LONG, C NUMERIC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me5"},
+    {"op": "forEachItem", "target": "me5", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "me5"},
+    {"op": "invoke", "target": "m5", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtd5"},
+    {"op": "invoke", "target": "mtd5", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Dt72"}], "bind": "mtdDt"},
+    {"op": "invoke", "target": "mtdDt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mfDt"},
+    {"op": "forEachItem", "target": "mfDt", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mfDt"},
+    {"op": "release", "target": "mtdDt"},
+    {"op": "release", "target": "mtd5"},
+    {"op": "invoke", "target": "m5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Dt72 (K, C) VALUES (1, 123456789012345678)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Dt72 (K, C) VALUES (2, 12.34)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m5", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, C FROM Dt72 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "mrsDt"},
+    {"op": "loopUntil", "target": "mrsDt", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "mrsDt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "mrsDt", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "mrsDt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mrsDt"},
+    {"op": "invoke", "target": "m5", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m5"},
+    {"op": "observeFiles", "label": "mdb-p5-dt72", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "mh5", "file": "work:q88-ddl-4stops.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "mh5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "mh5"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "a0"},
+    {"op": "invoke", "target": "a0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a0"},
+    {"op": "observeFiles", "label": "accdb-p0", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ah0", "file": "work:q88-ddl-4stops.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ah0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ah0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a1"},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE At (ID LONG CONSTRAINT PK_At PRIMARY KEY, A TEXT(10), B LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (1, 'abc', 1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (2, 'def', 2)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (3, NULL, 3)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a1"},
+    {"op": "observeFiles", "label": "accdb-p1-at", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ah1", "file": "work:q88-ddl-4stops.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ah1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ah1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a2"},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At ADD COLUMN X8 COUNTER"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae2"},
+    {"op": "forEachItem", "target": "ae2", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae2"},
+    {"op": "invoke", "target": "a2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atd2"},
+    {"op": "invoke", "target": "atd2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "At"}], "bind": "atdAt"},
+    {"op": "invoke", "target": "atdAt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "afAt"},
+    {"op": "forEachItem", "target": "afAt", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "afAt"},
+    {"op": "release", "target": "atdAt"},
+    {"op": "release", "target": "atd2"},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (4, 'ghi', 4)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, A, B, X8 FROM At ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "arsAt"},
+    {"op": "loopUntil", "target": "arsAt", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "arsAt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "arsAt", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "arsAt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "arsAt"},
+    {"op": "invoke", "target": "a2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a2"},
+    {"op": "observeFiles", "label": "accdb-p2-counter", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ah2", "file": "work:q88-ddl-4stops.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ah2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ah2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a3"},
+    {"op": "invoke", "target": "a3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Cc11 (A LONG NOT NULL UNIQUE)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae3"},
+    {"op": "forEachItem", "target": "ae3", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae3"},
+    {"op": "invoke", "target": "a3", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atd3"},
+    {"op": "invoke", "target": "atd3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Cc11"}], "bind": "atdCc"},
+    {"op": "invoke", "target": "atdCc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "afCc"},
+    {"op": "forEachItem", "target": "afCc", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "afCc"},
+    {"op": "invoke", "target": "atdCc", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "aixCc"},
+    {"op": "forEachItem", "target": "aixCc", "bind": "ix", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix", "member": "IgnoreNulls", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "aixCc"},
+    {"op": "release", "target": "atdCc"},
+    {"op": "release", "target": "atd3"},
+    {"op": "invoke", "target": "a3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Cc11 (A) VALUES (NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Cc11 (A) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Cc11 (A) VALUES (1)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a3"},
+    {"op": "observeFiles", "label": "accdb-p3-cc11", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ah3", "file": "work:q88-ddl-4stops.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ah3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ah3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a4"},
+    {"op": "invoke", "target": "a4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [~T] (A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae4"},
+    {"op": "forEachItem", "target": "ae4", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae4"},
+    {"op": "invoke", "target": "a4", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atd4"},
+    {"op": "forEachItem", "target": "atd4", "bind": "td", "maxItems": 32, "body": [
+      {"op": "invoke", "target": "td", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "td", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atd4"},
+    {"op": "invoke", "target": "a4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO [~T] (A) VALUES (7)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a4", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a4"},
+    {"op": "observeFiles", "label": "accdb-p4-tilde", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ah4", "file": "work:q88-ddl-4stops.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ah4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ah4"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q88-ddl-4stops.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a5"},
+    {"op": "invoke", "target": "a5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Dt72 (K LONG, C NUMERIC)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae5"},
+    {"op": "forEachItem", "target": "ae5", "bind": "er", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "er", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "er", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae5"},
+    {"op": "invoke", "target": "a5", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atd5"},
+    {"op": "invoke", "target": "atd5", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Dt72"}], "bind": "atdDt"},
+    {"op": "invoke", "target": "atdDt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "afDt"},
+    {"op": "forEachItem", "target": "afDt", "bind": "f", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Size", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Required", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "afDt"},
+    {"op": "release", "target": "atdDt"},
+    {"op": "release", "target": "atd5"},
+    {"op": "invoke", "target": "a5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Dt72 (K, C) VALUES (1, 123456789012345678)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a5", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Dt72 (K, C) VALUES (2, 12.34)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a5", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT K, C FROM Dt72 ORDER BY K"}, {"type": "i4", "value": 4}], "bind": "arsDt"},
+    {"op": "loopUntil", "target": "arsDt", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "arsDt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl"},
+      {"op": "forEachItem", "target": "fl", "bind": "f", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl"},
+      {"op": "invoke", "target": "arsDt", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "arsDt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "arsDt"},
+    {"op": "invoke", "target": "a5", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a5"},
+    {"op": "observeFiles", "label": "accdb-p5-dt72", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ah5", "file": "work:q88-ddl-4stops.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ah5", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ah5"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
