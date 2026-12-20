@@ -137,6 +137,16 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
             Assert.Equal("abc", single[0][0]);
             Assert.Equal("2", single[0][1]);
 
+            // Single-table General-collation >= 16-row GROUP BY on Dynaset or derived Filter/Sort stays refused (Gate 4 Finding 3).
+            AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S ORDER BY S", "NotModelled.RepresentativeSpelling", ResultKind.Dynaset);
+            using (BoundSelect derivedGrpPlan = Prepare(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S ORDER BY S"))
+            {
+                using SelectCursor? derivedGrpCur = SelectCursor.Open(derivedGrpPlan, db, ResultKind.Snapshot, parameters: null, out SqlFailure? derivedGrpFail, derived: true);
+                Assert.Null(derivedGrpCur);
+                Assert.NotNull(derivedGrpFail);
+                Assert.Equal("NotModelled.RepresentativeSpelling", derivedGrpFail!.NotModelled);
+            }
+
             // Joined >= 16-row GROUP BY differing spelling stays refused.
             AssertOpenNotModelled(db, "SELECT G1.S, Count(*) AS C FROM G1 INNER JOIN G2 ON G1.K = G2.K GROUP BY G1.S", "NotModelled.RepresentativeSpelling");
 
@@ -178,6 +188,19 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
                 Assert.True(ActionExecutor.Execute($"INSERT INTO Eq2 VALUES ({i}, {i % 2})", db).Succeeded);
             }
             AssertRowOrderRefused(db, "SELECT Eq1.ID, Eq2.ID FROM Eq1 INNER JOIN Eq2 ON Eq1.K = Eq2.K ORDER BY Eq1.K", ResultKind.Snapshot);
+
+            // Unindexed inner table < 16 rows (4 x 8 -> 32 joined rows) keeps NotModelled.RowOrder (Gate 4 Finding 1).
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Sm1 (ID LONG CONSTRAINT PK_SM1 PRIMARY KEY, K LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Sm2 (ID LONG CONSTRAINT PK_SM2 PRIMARY KEY, K LONG)", db).Succeeded);
+            for (int i = 1; i <= 4; i++)
+            {
+                Assert.True(ActionExecutor.Execute($"INSERT INTO Sm1 VALUES ({i}, 1)", db).Succeeded);
+            }
+            for (int i = 1; i <= 8; i++)
+            {
+                Assert.True(ActionExecutor.Execute($"INSERT INTO Sm2 VALUES ({i}, 1)", db).Succeeded);
+            }
+            AssertRowOrderRefused(db, "SELECT Sm1.ID, Sm2.ID FROM Sm1 INNER JOIN Sm2 ON Sm1.K = Sm2.K ORDER BY Sm1.K", ResultKind.Snapshot);
         }
 
         // Non-General collation (German 1031/0) >= 16-row GROUP BY differing spelling stays refused.
@@ -194,10 +217,12 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
 
         // --- Target 2 negative boundaries on r-par-1-fold2, r-par-1-order, and r-par-1-error ---
         var foldDb = new SqlFixture(Par1Fold2Sha);
-        // Derived ORDER BY + GROUP BY refuses Dynaset, inner WHERE, and First/Last.
+        // Derived ORDER BY + GROUP BY refuses Dynaset, inner WHERE, First/Last, HAVING, and TOP (Gate 4 Finding 4).
         AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived", ResultKind.Dynaset);
         AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI WHERE g >= 1 ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
         AssertOpenNotModelled(foldDb, "SELECT g, First(d) AS f FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
+        AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g HAVING Count(*) > 0", "NotModelled.FeedOrderDerived");
+        AssertOpenNotModelled(foldDb, "SELECT TOP 2 g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g ORDER BY g", "NotModelled.FeedOrderDerived");
         // Min/Max over computed Double derived expression (non-base column) stays refused.
         AssertBindNotModelled(foldDb, "SELECT Min(d2) AS mn FROM (SELECT d + 0 AS d2 FROM FO)", "NotModelled.AggregateArgumentType");
         // Join feed order refuses Var/StDev, First/Last, RIGHT JOIN, and Dynaset over 27-row FOI/FOV join.

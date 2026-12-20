@@ -1182,11 +1182,24 @@ internal static unsafe class AdoAdtgCodec
     internal static OwnedVariant[] CloneVariants(OwnedVariant[] src)
     {
         var copy = new OwnedVariant[src.Length];
-        for (int i = 0; i < src.Length; i++)
+        int copied = 0;
+        try
         {
-            copy[i] = CloneVariant(src[i]);
+            for (int i = 0; i < src.Length; i++)
+            {
+                copy[i] = CloneVariant(src[i]);
+                copied = i + 1;
+            }
+            return copy;
         }
-        return copy;
+        catch
+        {
+            for (int i = 0; i < copied; i++)
+            {
+                copy[i].Dispose();
+            }
+            throw;
+        }
     }
 
     internal static OwnedVariant CloneVariant(OwnedVariant v)

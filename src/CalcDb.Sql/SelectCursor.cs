@@ -3766,7 +3766,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 // UNION ALL derived subquery (no ORDER BY) stops pulling once N rows are collected, so an
                 // unreached late failing arm is never evaluated.
                 int? subRowLimit = kind == ResultKind.Snapshot
-                    && plan.Top is { Percent: false, Count: > 0 and <= int.MaxValue } topLimit
+                    && plan.Top is { Percent: false, Count: >= 1 and <= int.MaxValue } topLimit
                     && plan.Order.Count == 0
                     && plan.Where is null
                     && !plan.Grouped
@@ -3774,7 +3774,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && sub.IsUnion
                     && sub.Order.Count == 0
                     && sub.ArmAll.All(static all => all)
-                        ? (int)topLimit.Count
+                        ? (int)Math.Floor(topLimit.Count)
                         : null;
                 SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, derivedRowLimit: subRowLimit, cancellationToken: cancellationToken);
                 if (child is null)
@@ -5240,6 +5240,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             Format.PhysicalIndex? innerIndex = innerSlot == 0 ? two.LeftIndex : two.RightIndex;
             bool innerAmbiguous = innerSlot == 0 ? two.AmbiguousLeftIndex : two.AmbiguousRightIndex;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
             bool isRecordedOrderedTwoTableInnerLongJoin = kind == ResultKind.Snapshot
                 && !derived
                 && !plan.Grouped
@@ -5247,6 +5248,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Where is null
                 && plan.Order.Count > 0
                 && !plan.Order.Any(static o => o.MemoPrefix)
+                && plan.Top is not { Percent: true }
                 && plan.Tree is JoinNode { Kind: JoinKind.Inner }
                 && two.Form == TwoTableJoinForm.InnerEquality
                 && !two.HasExtraWhere
@@ -5254,8 +5256,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && two.RightKey!.TypeCode == Format.NativeTypes.Long
                 && singlePage
                 && count0 < count1
-                && ((two.LeftIndex is null && two.RightIndex is null)
-                    || (two.LeftIndex is not null && two.RightIndex is not null && !innerAmbiguous && innerIndex is { Columns: [{ Ascending: true }, ..] }));
+                && ((two.LeftIndex is null && two.RightIndex is null && innerStorage.Count >= 16)
+                    || (two.LeftIndex is { Columns: [{ Ascending: true }] } leftSingle
+                        && !leftSingle.IgnoreNulls(idxRules)
+                        && two.RightIndex is { Columns: [{ Ascending: true }] } rightSingle
+                        && !rightSingle.IgnoreNulls(idxRules)
+                        && !innerAmbiguous
+                        && innerIndex is { Columns: [{ Ascending: true }] } innerSingle
+                        && !innerSingle.IgnoreNulls(idxRules)));
             List<RowId> innerRows;
             bool innerOrderKnown;
             if (innerIndex is not null)
@@ -9436,7 +9444,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 NewGroup(states);
                 sorted.Add(0);
             }
-            bool derived = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
+            bool hasDerivedSource = plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null;
             // r-q-expr-sql/fold-scan-FLG (#7/#40), fold-scan-FLI (#7/#40), r-par-1/fold-double-large-groups,
             // fold-double-large-var (#15), order-groupby-output-order, -mdb: unfiltered Snapshot GROUP BY over a
             // single base table scans in physical page order even when the GROUP BY key is indexed (FLI's rotated
@@ -9445,7 +9453,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // multi-page filtered (WHERE) or non-Snapshot indexed GROUP BY stays guarded via NotModelled.FeedOrderIndex.
             bool checkIndexedGroupKeys = kind != ResultKind.Snapshot
                 || (plan.Where is not null && (readers.Length != 1 || readers[0] is null || readers[0]!.Scan.Navigator.PageCount > 1));
-            if ((keys > 0 || plan.Tree is not null || derived) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: checkIndexedGroupKeys, rowCount: roots.Count) is { } feedOpen)
+            if ((keys > 0 || plan.Tree is not null || hasDerivedSource) && roots.Count > 0 && FeedOrderOpen(checkIndexedKeys: checkIndexedGroupKeys, rowCount: roots.Count) is { } feedOpen)
             {
                 failure = feedOpen;
                 return null;
@@ -9482,10 +9490,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             // (unlike SELECT DISTINCT, which uses ApplyAceQuicksort). Joined, derived, complex, and non-General >= 16-row
             // differing spellings stay refused as NotModelled.RepresentativeSpelling.
             bool allowGroupByAllLengths = isGeneral
+                && kind == ResultKind.Snapshot
                 && !derived
+                && !hasDerivedSource
                 && plan.Tree is null
                 && plan.Sources.Count == 1
-                && plan.Sources[0].Subquery is null
                 && plan.ComplexExpansionList.Count == 0;
             bool admitGroupByDifferingSpelling = roots.Count <= 15 || allowGroupByAllLengths;
             var groupCompositeKeys = new GroupCompositeKeyStore();
@@ -10983,6 +10992,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
         private static bool CanElideDerivedOrderForAggregate(BoundSelect plan, ResultKind kind) =>
             plan.Grouped
+            && !plan.IsCrosstab
             && plan.Where is null
             && plan.Aggregates.Count > 0
             && plan.Tree is null
@@ -10992,6 +11002,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             && inner.Order.All(static o => o.Program.BareField is not null)
             && (plan.Keys.Count == 0
                 || (kind == ResultKind.Snapshot
+                    && plan.Having is null
+                    && plan.Top is null
                     && inner.Where is null
                     && !plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last)));
 
@@ -11042,8 +11054,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool hasStrictOrderAgg = plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last
                     || (a.Kind is AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
                 const int MaxRecordedJoinSumAvgRows = 16;
+                IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
                 bool isRecordedIndexedLongTwoTableJoin = kind == ResultKind.Snapshot
+                    && !plan.IsCrosstab
                     && plan.Where is null
+                    && plan.Tree is JoinNode
                     && plan.TwoTable is { Form: TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality, HasExtraWhere: false } two
                     && two.LeftKey!.TypeCode == Format.NativeTypes.Long
                     && two.RightKey!.TypeCode == Format.NativeTypes.Long
@@ -11054,8 +11069,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     && readers[1]!.Scan.Navigator.PageCount <= 1
                     && _twoTableMaxSideRows is > 0 and <= 9
                     && rowCount is <= 27
-                    && ((two.LeftIndex is null && two.RightIndex is { Columns: [{ Ascending: true }, ..] } && !two.AmbiguousRightIndex)
-                        || (two.Form == TwoTableJoinForm.InnerEquality && two.RightIndex is null && two.LeftIndex is { Columns: [{ Ascending: true }, ..] } && !two.AmbiguousLeftIndex));
+                    && ((two.LeftIndex is null
+                            && two.RightIndex is { Columns: [{ Ascending: true }] } rightSingle
+                            && !rightSingle.IgnoreNulls(idxRules)
+                            && !two.AmbiguousRightIndex)
+                        || (two.Form == TwoTableJoinForm.InnerEquality
+                            && two.RightIndex is null
+                            && two.LeftIndex is { Columns: [{ Ascending: true }] } leftSingle
+                            && !leftSingle.IgnoreNulls(idxRules)
+                            && !two.AmbiguousLeftIndex));
                 if (!hasStrictOrderAgg && !ContainsRightJoin(plan.Tree) && (rowCount is <= MaxRecordedJoinSumAvgRows || isRecordedIndexedLongTwoTableJoin))
                 {
                     return null;
