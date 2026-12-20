@@ -1335,6 +1335,11 @@ internal static unsafe class AdoXmlPersistCodec
         sb.Append("</s:Schema>\r\n");
         sb.Append("<rs:data>\r\n");
 
+        // evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb (6b6ddc9645.a1 q68-xml.xml 2400B) and
+        // evidence/r-ado-1b/persist-reconnect-xml (9a8c688f98.a1 pending.xml 2395B):
+        // MS-Persist XML emits Clean, Modified (<rs:update> with delta-only current <z:row>), and New (<rs:insert>)
+        // rows first, followed by Deleted (<rs:delete>) rows at the end of <rs:data>.
+        bool hasDeleted = false;
         foreach (PersistedRow row in data.Rows)
         {
             switch (row.State)
@@ -1348,7 +1353,7 @@ internal static unsafe class AdoXmlPersistCodec
                     sb.Append("\t<rs:update>\r\n\t\t<rs:original>\r\n\t\t\t");
                     if (!TryAppendRowElement(sb, data.Columns, row.Original, out refusal)) return "";
                     sb.Append("\r\n\t\t</rs:original>\r\n\t\t");
-                    if (!TryAppendRowElement(sb, data.Columns, row.Current, out refusal)) return "";
+                    if (!TryAppendUpdatedRowElement(sb, data.Columns, row, out refusal)) return "";
                     sb.Append("\r\n\t</rs:update>\r\n");
                     break;
                 case ClientRowState.New:
@@ -1357,10 +1362,21 @@ internal static unsafe class AdoXmlPersistCodec
                     sb.Append("\r\n\t</rs:insert>\r\n");
                     break;
                 case ClientRowState.Deleted:
-                    sb.Append("\t<rs:delete>\r\n\t\t");
-                    if (!TryAppendRowElement(sb, data.Columns, row.Original, out refusal)) return "";
-                    sb.Append("\r\n\t</rs:delete>\r\n");
+                    hasDeleted = true;
                     break;
+            }
+        }
+        if (hasDeleted)
+        {
+            foreach (PersistedRow row in data.Rows)
+            {
+                if (row.State != ClientRowState.Deleted)
+                {
+                    continue;
+                }
+                sb.Append("\t<rs:delete>\r\n\t\t");
+                if (!TryAppendRowElement(sb, data.Columns, row.Original, out refusal)) return "";
+                sb.Append("\r\n\t</rs:delete>\r\n");
             }
         }
 
@@ -1482,7 +1498,7 @@ internal static unsafe class AdoXmlPersistCodec
                     OwnedVariant[] curVals;
                     try
                     {
-                        curVals = ParseXmlRowElement(curEl, columns);
+                        curVals = ParseXmlUpdatedRowElement(curEl, origVals, columns);
                     }
                     catch
                     {
@@ -1709,6 +1725,44 @@ internal static unsafe class AdoXmlPersistCodec
         return true;
     }
 
+    private static bool TryAppendUpdatedRowElement(StringBuilder sb, PersistedColumn[] columns, PersistedRow row, out Failure? refusal)
+    {
+        refusal = null;
+        sb.Append("<z:row");
+        for (int i = 0; i < columns.Length; i++)
+        {
+            bool changed = (i < row.ModifiedColumns.Length && row.ModifiedColumns[i])
+                || !ArePersistedValuesEqual(row.Original[i], row.Current[i]);
+            if (!changed)
+            {
+                continue;
+            }
+            OwnedVariant val = row.Current[i];
+            if (val.Type is VarType.Null or VarType.Empty)
+            {
+                if (row.Original[i].Type is not (VarType.Null or VarType.Empty))
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoPersistXmlUpdateToNull",
+                        $"XML persistence for updating non-null column '{columns[i].Name}' to Null is not recorded");
+                    return false;
+                }
+                continue;
+            }
+            if (!TryFormatXmlValue(columns[i], val, out string? formatted, out refusal))
+            {
+                return false;
+            }
+            if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out string escaped, out refusal))
+            {
+                return false;
+            }
+            sb.Append(' ').Append(columns[i].Name).Append("='").Append(escaped).Append('\'');
+        }
+        sb.Append("/>");
+        return true;
+    }
+
     private static bool TryFormatXmlValue(PersistedColumn col, OwnedVariant val, out string? formatted, out Failure? refusal)
     {
         refusal = null;
@@ -1910,6 +1964,32 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 vals[i].Dispose();
             }
+            throw;
+        }
+    }
+
+    private static OwnedVariant[] ParseXmlUpdatedRowElement(XElement curEl, OwnedVariant[] origVals, List<PersistedColumn> columns)
+    {
+        OwnedVariant[] curVals = AdoAdtgCodec.CloneVariants(origVals);
+        try
+        {
+            for (int i = 0; i < columns.Count; i++)
+            {
+                PersistedColumn col = columns[i];
+                XAttribute? attr = curEl.Attribute(col.Name);
+                if (attr is null)
+                {
+                    continue;
+                }
+                OwnedVariant parsed = ParseXmlValue(col, attr.Value);
+                curVals[i].Dispose();
+                curVals[i] = parsed;
+            }
+            return curVals;
+        }
+        catch
+        {
+            AdoAdtgCodec.DisposeVariants(curVals);
             throw;
         }
     }

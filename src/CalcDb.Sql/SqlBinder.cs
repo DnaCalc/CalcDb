@@ -8054,6 +8054,9 @@ public sealed class BoundSelect : IDisposable
                     // r-q2-expr-sql/fold-many-FG calls 19, 23[0].1[2..3]; evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
                     // Min/Max over a Long base, aggregate, or GroupKey column from a derived subquery returns Long (Type 4, Size 4).
                     (AggregateKind.Min or AggregateKind.Max, 4) when inner.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.Aggregate or ColumnOrigin.GroupKey => (VarType.I4, 4, false, false),
+                    // r-par-1/fold-double-routes-var-minmax (928e360f9b.a1 calls 35..85):
+                    // Min/Max over a Double base column from a derived subquery return Double (Type 7, Size 8).
+                    (AggregateKind.Min or AggregateKind.Max, 7) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.R8, 7, false, false),
                     // evidence/r-q79-ready-gate/derived-table-aggregates-truth-table (64115f5026.a1 calls 13, 17):
                     // Min/Max over DateTime (Type 8, Size 8) and Text (Type 10, Size 0) base columns from a derived subquery or saved query.
                     (AggregateKind.Min or AggregateKind.Max, 8) when inner.Origin == ColumnOrigin.BaseColumn => (VarType.Date, 8, false, false),

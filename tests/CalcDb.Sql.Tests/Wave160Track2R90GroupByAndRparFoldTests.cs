@@ -1,0 +1,357 @@
+using System.Text.Json;
+using CalcDb.Corpus;
+using CalcDb.Evidence;
+using CalcDb.Foundation;
+using CalcDb.Isam;
+using CalcDb.Sql.Spill;
+using CalcDb.Values;
+
+namespace CalcDb.Sql.Tests;
+
+/// <summary>
+/// Wave 160 Track 2 (<c>R-SORT-3</c>, <c>R-SQL-1</c>, <c>PAR-FOLD</c>, <c>PAR-ORDER</c>, <c>PAR-ERROR</c>, <c>SQL-EQ</c>):
+/// <list type="bullet">
+///   <item>Target 1: replays all 22 queries of
+///     <c>evidence/r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb</c> (<c>f5b159bb3b.a1</c>) —
+///     16 <c>ORDER BY</c> queries (<c>N = 16, 17, 20, 32</c>), 3 <c>SELECT DISTINCT S</c> queries, and 3
+///     <c>GROUP BY S ORDER BY S</c> queries verifying first-seen scan spelling <c>("a", "ae", "b")</c>.</item>
+///   <item>Target 2: closes the 7 remaining <c>r-par-1</c> SQL stops (<c>fold-double-groups-interleaved</c>,
+///     <c>fold-double-join-union-fed</c>, <c>fold-double-many-groups</c>, <c>fold-double-null-mixed</c>,
+///     <c>fold-double-routes-var-minmax</c>, <c>order-join-ties-top-and-group-ties</c>, and
+///     <c>err-union-bad-late-arm</c> call 93).</item>
+///   <item>Verifies every unrecorded negative boundary stays honestly refused by name.</item>
+/// </list>
+/// </summary>
+public sealed class Wave160Track2R90GroupByAndRparFoldTests
+{
+    private const string EmptyAccdbSha = "ea467b4c6d6472bc6819b0ddbe535612db76cc9d6bf2bf581d08f149c3765df8";
+    private const string Sort3bLocaleGermanSha = "6724a04ce9fdd8012863119d239a22aeca39032908d1091dc7811d27cfb07296";
+    private const string Par1Fold2Sha = "625d3ab4b8527cd1d7dfe8f23e73436c58618ca104ca30733ec50b785fffa57e";
+    private const string Par1OrderSha = "4c5b5b2f7749e6bf94d2725f63b2f224bbffed751e1d154af2b2f20a220560b8";
+    private const string Par1ErrorSha = "4100848678f01a94f57d313b3d3d95161cbcc8d130d4b4af32deb3ad6364b016";
+
+    [Fact]
+    public void R_q90_all_22_queries_match_sealed_record_verbatim()
+    {
+        // evidence/r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (f5b159bb3b.a1):
+        // Open kept handle h1 (q90-p3.accdb after all 32 inserts) and replay all 22 SELECTs verbatim.
+        string recordPath = Path.Combine(
+            SqlFixture.Root(),
+            "evidence",
+            "r-q90-ready-gate",
+            "sort-n16-distinct-key-ties-discriminator-accdb",
+            "r-q90-ready-gate.sort-n16-distinct-key-ties-discriminator-accdb.f5b159bb3b.a1.json");
+        byte[] dbBytes = LoadKeptHandleBytes(recordPath, "h1");
+        using var db = new WritableSqlFixture(dbBytes, readOnly: true);
+
+        EvidenceRecord rec = EvidenceJson.Read<EvidenceRecord>(recordPath);
+        IReadOnlyList<InvokeEvent> invokes = [.. rec.Capture!.Events.OfType<InvokeEvent>()];
+        int verifiedSelects = 0;
+        int groupBySelects = 0;
+        int distinctSelects = 0;
+
+        for (int i = 0; i < invokes.Count; i++)
+        {
+            InvokeEvent call = invokes[i];
+            if (call.ExcepInfo is not null || call.Target != "db2" || call.Member != "OpenRecordset" || call.Args.Count == 0 || call.Args[0].Text is not { } sql)
+            {
+                continue;
+            }
+            string rsHandle = call.Bind!;
+            List<string[]> expectedRows = ExtractCursorRows(invokes, i + 1, rsHandle);
+            Assert.NotEmpty(expectedRows);
+
+            List<string[]> actualRows = ReadAllColumnsFormatted(db, sql, ResultKind.Snapshot);
+            Assert.Equal(expectedRows.Count, actualRows.Count);
+            for (int r = 0; r < expectedRows.Count; r++)
+            {
+                Assert.Equal(expectedRows[r], actualRows[r]);
+            }
+
+            if (sql.Contains("GROUP BY", StringComparison.OrdinalIgnoreCase))
+            {
+                Assert.Equal(["a", "ae", "b"], actualRows.Select(static row => row[0]).ToArray());
+                groupBySelects++;
+            }
+            else if (sql.Contains("DISTINCT", StringComparison.OrdinalIgnoreCase))
+            {
+                distinctSelects++;
+            }
+            verifiedSelects++;
+        }
+
+        Assert.Equal(22, verifiedSelects);
+        Assert.Equal(3, distinctSelects);
+        Assert.Equal(3, groupBySelects);
+    }
+
+    public static TheoryData<string, bool> RPar1TargetRecords() => new()
+    {
+        // (recordPath, expectZeroOpen)
+        { "r-par-1/fold-double-groups-interleaved/r-par-1.fold-double-groups-interleaved.0703ac2ef3.a1.json", true },
+        { "r-par-1/fold-double-join-union-fed/r-par-1.fold-double-join-union-fed.84a017faf8.a1.json", true },
+        { "r-par-1/fold-double-many-groups/r-par-1.fold-double-many-groups.47b07be2be.a1.json", true },
+        { "r-par-1/fold-double-null-mixed/r-par-1.fold-double-null-mixed.184d3eec19.a1.json", true },
+        { "r-par-1/fold-double-routes-var-minmax/r-par-1.fold-double-routes-var-minmax.928e360f9b.a1.json", true },
+        { "r-par-1/order-join-ties-top-and-group-ties/r-par-1.order-join-ties-top-and-group-ties.061eb7d967.a1.json", true },
+        // err-union-bad-late-arm: call 93 (u4) now replays cleanly with 0 UnionAllRowFailure open;
+        // remaining open lines in SelectReplayTests are GetRows harness limits covered by CalcDb.Com.Tests.
+        { "r-par-1/err-union-bad-late-arm/r-par-1.err-union-bad-late-arm.f656b5c036.a1.json", false },
+    };
+
+    [Theory]
+    [MemberData(nameof(RPar1TargetRecords))]
+    public void R_par_1_target_records_replay_with_zero_mismatches_and_zero_target_refusals(string record, bool expectZeroOpen)
+    {
+        var replay = new SelectReplayTests.Replay(record);
+        replay.Run();
+        Assert.Empty(replay.Mismatches);
+        Assert.True(replay.Matched > 0, $"{record}: expected matched observations");
+        if (expectZeroOpen)
+        {
+            Assert.Empty(replay.Open);
+        }
+        else
+        {
+            Assert.DoesNotContain(replay.Open, static o => o.Contains("NotModelled.UnionAllRowFailure", StringComparison.Ordinal));
+        }
+    }
+
+    [Fact]
+    public void Unrecorded_groupby_fold_join_order_and_union_top_neighbours_stay_honestly_refused()
+    {
+        // --- Target 1 negative boundaries: >= 16-row GROUP BY differing spelling outside General single-table ---
+        using (var db = new WritableSqlFixture(EmptyAccdbSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE G1 (ID LONG CONSTRAINT PK_G1 PRIMARY KEY, K LONG, S TEXT(10))", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE G2 (ID LONG CONSTRAINT PK_G2 PRIMARY KEY, K LONG)", db).Succeeded);
+            for (int i = 1; i <= 16; i++)
+            {
+                string s = i == 1 ? "abc" : i == 2 ? "ABC" : $"v{i:00}";
+                Assert.True(ActionExecutor.Execute($"INSERT INTO G1 VALUES ({i}, {i}, '{s}')", db).Succeeded);
+                Assert.True(ActionExecutor.Execute($"INSERT INTO G2 VALUES ({i}, {i})", db).Succeeded);
+            }
+
+            // Single-table General-collation >= 16-row GROUP BY admits first-seen spelling ("abc").
+            List<string[]> single = ReadAllColumnsFormatted(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S ORDER BY S", ResultKind.Snapshot);
+            Assert.Equal("abc", single[0][0]);
+            Assert.Equal("2", single[0][1]);
+
+            // Joined >= 16-row GROUP BY differing spelling stays refused.
+            AssertOpenNotModelled(db, "SELECT G1.S, Count(*) AS C FROM G1 INNER JOIN G2 ON G1.K = G2.K GROUP BY G1.S", "NotModelled.RepresentativeSpelling");
+
+            // Derived-table >= 16-row GROUP BY differing spelling stays refused.
+            AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM (SELECT S FROM G1) GROUP BY S", "NotModelled.RepresentativeSpelling");
+
+            // Spilled >= 16-row GROUP BY differing spelling stays refused.
+            using (BoundSelect spilledPlan = Prepare(db, "SELECT S, Count(*) AS C FROM G1 GROUP BY S"))
+            {
+                using var tempStore = new MemorySqlTempStore();
+                var options = new SqlExecutionOptions
+                {
+                    Budget = new SqlExecutionBudget(ordinaryLimitBytes: 1024, cleanupReserveBytes: 8192, residentDirectoryLimitBytes: 2048),
+                    TempStore = tempStore,
+                    MaxDirectoryEntries = 4,
+                    MaxMergeFanIn = 2,
+                };
+                using SelectCursor? cur = SelectCursor.Open(spilledPlan, db, ResultKind.Snapshot, null, options, out SqlFailure? spilledFail);
+                Assert.Null(cur);
+                Assert.NotNull(spilledFail);
+                Assert.Equal("NotModelled.RepresentativeSpelling", spilledFail!.NotModelled);
+            }
+
+            // Non-ASCII casing ('ä'/'Ä') stays refused even on single-table General-collation GROUP BY.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE GUml (ID LONG CONSTRAINT PK_GU PRIMARY KEY, S TEXT(10))", db).Succeeded);
+            for (int i = 1; i <= 16; i++)
+            {
+                string s = i == 1 ? "\u00E4" : i == 2 ? "\u00C4" : $"u{i:00}";
+                Assert.True(ActionExecutor.Execute($"INSERT INTO GUml VALUES ({i}, '{s}')", db).Succeeded);
+            }
+            AssertOpenNotModelled(db, "SELECT S, Count(*) AS C FROM GUml GROUP BY S", "NotModelled.RepresentativeSpelling");
+
+            // Equal-size (16 x 16) two-table INNER JOIN ORDER BY stays refused as NotModelled.RowOrder.
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Eq1 (ID LONG CONSTRAINT PK_EQ1 PRIMARY KEY, K LONG)", db).Succeeded);
+            Assert.True(ActionExecutor.Execute("CREATE TABLE Eq2 (ID LONG CONSTRAINT PK_EQ2 PRIMARY KEY, K LONG)", db).Succeeded);
+            for (int i = 1; i <= 16; i++)
+            {
+                Assert.True(ActionExecutor.Execute($"INSERT INTO Eq1 VALUES ({i}, {i % 2})", db).Succeeded);
+                Assert.True(ActionExecutor.Execute($"INSERT INTO Eq2 VALUES ({i}, {i % 2})", db).Succeeded);
+            }
+            AssertRowOrderRefused(db, "SELECT Eq1.ID, Eq2.ID FROM Eq1 INNER JOIN Eq2 ON Eq1.K = Eq2.K ORDER BY Eq1.K", ResultKind.Snapshot);
+        }
+
+        // Non-General collation (German 1031/0) >= 16-row GROUP BY differing spelling stays refused.
+        using (var germanDb = new WritableSqlFixture(Sort3bLocaleGermanSha))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE GG16 (ID LONG CONSTRAINT PK_GG16 PRIMARY KEY, S TEXT(10))", germanDb).Succeeded);
+            for (int i = 1; i <= 16; i++)
+            {
+                string s = i == 1 ? "abc" : i == 2 ? "ABC" : $"g{i:00}";
+                Assert.True(ActionExecutor.Execute($"INSERT INTO GG16 VALUES ({i}, '{s}')", germanDb).Succeeded);
+            }
+            AssertOpenNotModelled(germanDb, "SELECT S, Count(*) AS C FROM GG16 GROUP BY S", "NotModelled.RepresentativeSpelling");
+        }
+
+        // --- Target 2 negative boundaries on r-par-1-fold2, r-par-1-order, and r-par-1-error ---
+        var foldDb = new SqlFixture(Par1Fold2Sha);
+        // Derived ORDER BY + GROUP BY refuses Dynaset, inner WHERE, and First/Last.
+        AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived", ResultKind.Dynaset);
+        AssertOpenNotModelled(foldDb, "SELECT g, Sum(d) AS s FROM (SELECT g, d FROM FOI WHERE g >= 1 ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
+        AssertOpenNotModelled(foldDb, "SELECT g, First(d) AS f FROM (SELECT g, d FROM FOI ORDER BY id DESC) GROUP BY g", "NotModelled.FeedOrderDerived");
+        // Min/Max over computed Double derived expression (non-base column) stays refused.
+        AssertBindNotModelled(foldDb, "SELECT Min(d2) AS mn FROM (SELECT d + 0 AS d2 FROM FO)", "NotModelled.AggregateArgumentType");
+        // Join feed order refuses Var/StDev, First/Last, RIGHT JOIN, and Dynaset over 27-row FOI/FOV join.
+        AssertOpenNotModelled(foldDb, "SELECT Var(a.d) AS v FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin");
+        AssertOpenNotModelled(foldDb, "SELECT First(a.d) AS f FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin");
+        AssertOpenNotModelled(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a RIGHT JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin");
+        AssertOpenNotModelled(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin", ResultKind.Dynaset);
+
+        var orderDb = new SqlFixture(Par1OrderSha);
+        // Unordered JL INNER JOIN JR, LEFT JOIN ORDER BY, and Dynaset ORDER BY stay refused as NotModelled.RowOrder.
+        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot);
+        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL LEFT JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Snapshot);
+        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Dynaset);
+
+        var errDb = new SqlFixture(Par1ErrorSha);
+        // Derived UNION ALL under TOP PERCENT, TOP with outer ORDER BY, or TOP reaching arm 2 bad row stays refused.
+        AssertOpenNotModelled(errDb, "SELECT TOP 5 PERCENT v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)", "NotModelled.UnionAllRowFailure");
+        AssertOpenNotModelled(errDb, "SELECT TOP 5 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER) ORDER BY v", "NotModelled.UnionAllRowFailure");
+        AssertOpenNotModelled(errDb, "SELECT TOP 120 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)", "NotModelled.UnionAllRowFailure");
+    }
+
+    private static List<string[]> ExtractCursorRows(IReadOnlyList<InvokeEvent> invokes, int startIndex, string rsHandle)
+    {
+        var rows = new List<string[]>();
+        string? fieldsHandle = null;
+        var fieldHandles = new Dictionary<string, int>(StringComparer.Ordinal);
+        string?[]? currentRow = null;
+
+        for (int j = startIndex; j < invokes.Count; j++)
+        {
+            InvokeEvent c = invokes[j];
+            if (c.Target == rsHandle && c.Member == "Close")
+            {
+                break;
+            }
+            if (c.Target == rsHandle && c.Member == "Fields" && c.Bind is { } fh)
+            {
+                fieldsHandle = fh;
+            }
+            else if (fieldsHandle is not null && c.Target == fieldsHandle && c.Member == "Item" && c.Args.Count > 0 && c.Args[0].Integer is { } ordStr && c.Bind is { } fBind)
+            {
+                fieldHandles[fBind] = int.Parse(ordStr);
+            }
+            else if (c.Member == "Value" && fieldHandles.TryGetValue(c.Target, out int ord) && c.Result is { } val)
+            {
+                currentRow ??= new string?[fieldHandles.Count];
+                currentRow[ord] = FormatCapturedValue(val);
+            }
+            else if (c.Target == rsHandle && c.Member == "MoveNext" && currentRow is not null)
+            {
+                rows.Add(currentRow.Select(static s => s ?? "<null>").ToArray());
+                currentRow = null;
+            }
+        }
+        return rows;
+    }
+
+    private static string FormatCapturedValue(CapturedValue v) => v.Vt switch
+    {
+        1 => "<null>",
+        8 => v.Text ?? "",
+        _ => v.Integer ?? v.Text ?? "",
+    };
+
+    private static List<string[]> ReadAllColumnsFormatted(ISqlDatabase db, string sql, ResultKind kind)
+    {
+        using BoundSelect plan = Prepare(db, sql);
+        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, null, out SqlFailure? openFail);
+        Assert.True(openFail is null, $"{sql}: {openFail}");
+        Assert.NotNull(cur);
+        int width = plan.Columns.Count;
+        var rows = new List<string[]>();
+        while (!cur!.Eof)
+        {
+            var row = new string[width];
+            for (int c = 0; c < width; c++)
+            {
+                Assert.True(cur.Read(c, out NativeVariant v, out SqlFailure? readFail), $"{sql} col {c}: {readFail}");
+                row[c] = v.Type switch
+                {
+                    VarType.Null => "<null>",
+                    VarType.Bstr => Bstrs.Chars(v.Pointer).ToString(),
+                    VarType.I4 => ((int)v.Int64).ToString(),
+                    _ => v.Int64.ToString(),
+                };
+            }
+            rows.Add(row);
+            cur.MoveNext();
+        }
+        return rows;
+    }
+
+    private static byte[] LoadKeptHandleBytes(string recordPath, string handleName)
+    {
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(recordPath));
+        foreach (JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+        {
+            if (ev.TryGetProperty("event", out JsonElement ek) && ek.GetString() == "handle"
+                && ev.TryGetProperty("op", out JsonElement op) && op.GetString() == "read"
+                && ev.TryGetProperty("handle", out JsonElement h) && h.GetString() == handleName)
+            {
+                return Convert.FromHexString(ev.GetProperty("bytes").GetString()!);
+            }
+        }
+        throw new InvalidOperationException($"Kept handle '{handleName}' not found in {recordPath}.");
+    }
+
+    private static BoundSelect Prepare(ISqlDatabase db, string sql)
+    {
+        BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? fail);
+        Assert.True(fail is null, $"{sql}: {fail}");
+        Assert.NotNull(plan);
+        return plan!;
+    }
+
+    private static void AssertBindNotModelled(ISqlDatabase db, string sql, string expected)
+    {
+        BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? fail);
+        plan?.Dispose();
+        Assert.Null(plan);
+        Assert.NotNull(fail);
+        Assert.Equal(expected, fail!.NotModelled);
+    }
+
+    private static void AssertOpenNotModelled(ISqlDatabase db, string sql, string expected, ResultKind kind = ResultKind.Snapshot)
+    {
+        using BoundSelect plan = Prepare(db, sql);
+        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, null, out SqlFailure? openFail);
+        Assert.Null(cur);
+        Assert.NotNull(openFail);
+        Assert.Equal(expected, openFail!.NotModelled);
+    }
+
+    private static void AssertRowOrderRefused(ISqlDatabase db, string sql, ResultKind kind)
+    {
+        using BoundSelect plan = Prepare(db, sql);
+        using SelectCursor? cur = SelectCursor.Open(plan, db, kind, null, out SqlFailure? openFail);
+        if (openFail is not null)
+        {
+            Assert.Equal("NotModelled.RowOrder", openFail.NotModelled);
+            return;
+        }
+        Assert.NotNull(cur);
+        bool sawRowOrder = false;
+        while (!cur!.Eof)
+        {
+            if (!cur.Read(0, out _, out SqlFailure? readFail))
+            {
+                Assert.Equal("NotModelled.RowOrder", readFail?.NotModelled);
+                sawRowOrder = true;
+                break;
+            }
+            cur.MoveNext();
+        }
+        Assert.True(sawRowOrder, $"{sql}: expected NotModelled.RowOrder");
+    }
+}

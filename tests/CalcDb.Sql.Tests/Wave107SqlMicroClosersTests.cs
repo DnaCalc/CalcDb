@@ -259,9 +259,15 @@ public sealed unsafe class Wave107SqlMicroClosersTests
             Assert.Equal("NotModelled.UnionAllRowFailure", openFail!.NotModelled);
         }
 
-        // Call 93 (u4): derived-table UNION ALL under outer TOP 5 keeps NotModelled.UnionAllRowFailure.
+        // Call 93 (u4): derived-table UNION ALL under outer Snapshot TOP 5 stops before arm 2 and returns [1..5].
         using (BoundSelect u4 = Prepare(db, "SELECT TOP 5 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)"))
-        using (SelectCursor? cur = SelectCursor.Open(u4, db, ResultKind.Snapshot, out SqlFailure? openFail))
+        {
+            Assert.Equal([1, 2, 3, 4, 5], ReadSingleColumnInts(db, u4, parameters: null));
+        }
+
+        // Refused neighbour: outer TOP reaching the failing row in arm 2 still refuses as NotModelled.UnionAllRowFailure.
+        using (BoundSelect u4Deep = Prepare(db, "SELECT TOP 120 v FROM (SELECT id AS v FROM ER WHERE id < 50 UNION ALL SELECT CLng(tx) AS v FROM ER)"))
+        using (SelectCursor? cur = SelectCursor.Open(u4Deep, db, ResultKind.Snapshot, out SqlFailure? openFail))
         {
             Assert.Null(cur);
             Assert.NotNull(openFail);

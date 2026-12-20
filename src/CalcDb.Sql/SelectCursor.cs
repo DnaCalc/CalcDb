@@ -723,7 +723,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         && (fn.Equals("VarType", StringComparison.OrdinalIgnoreCase) || fn.Equals("TypeName", StringComparison.OrdinalIgnoreCase))
         && IsParameterName(root.Items[0], parameter);
 
-    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, CancellationToken cancellationToken = default)
+    internal static SelectCursor? OpenCore(BoundSelect plan, ISqlDatabase database, ResultKind kind, IReadOnlyList<NativeVariant?>? parameters, bool[]? observableColumns, out SqlFailure? failure, bool derived = false, bool queryTextRoundTrip = true, SqlExecutionOptions? executionOptions = null, bool elideOrderBy = false, bool isDerivedTable = false, bool allowRecordedDaoBigIntParameters = false, int? derivedRowLimit = null, CancellationToken cancellationToken = default)
     {
         if (!CheckOwnerAccessAndParametersFailure(plan, out failure))
         {
@@ -837,7 +837,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 HashOperatorId = executionOptions.HashOperatorId,
             }
             : executionOptions;
-        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, cancellationToken);
+        var preparing = new Preparer(plan, readers, kind, values, database, observableColumns, outerValues: [], isSubquery: false, derived, effectiveOptions, elideOrderBy, isDerivedTable, forceEmptyRows, derivedRowLimit, cancellationToken);
         Prepared? prepared = preparing.Run(out failure);
         if (prepared is null)
         {
@@ -2368,6 +2368,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         bool elideOrderBy = false,
         bool isDerivedTable = false,
         bool forceEmptyRows = false,
+        int? derivedRowLimit = null,
         CancellationToken cancellationToken = default) : IExpressionRow
     {
         private bool UseSpill => executionOptions is not null && (executionOptions.Budget is not null || executionOptions.TempStore is not null);
@@ -2407,6 +2408,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private int _group = -1;
         private int _derivedRow = -1;
         private bool _joinOrderIdentified;
+        private bool _recordedOrderedTwoTableInnerLongJoin;
+        private int _twoTableMaxSideRows;
         private int _distinctRowSource = -1;
         private string? _joinOrderOpenReason;
         private TextCollation? Collation => plan.Context.DatabaseOrder;
@@ -3757,8 +3760,23 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 bool[] referenced = plan.Sources[0].ReferencedColumns!;
                 bool anyReferenced = referenced.Any(r => r);
                 _derivedWidth = anyReferenced ? referenced.Length : 0;
-                bool elideInnerOrder = CanElideDerivedOrderForAggregate(plan);
-                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, cancellationToken: cancellationToken);
+                bool elideInnerOrder = CanElideDerivedOrderForAggregate(plan, kind);
+                // evidence/r-par-1/err-union-bad-late-arm (f656b5c036.a1 call 93):
+                // outer Snapshot non-percent TOP N (no ORDER BY, WHERE, GROUP BY, or DISTINCT) over a pure
+                // UNION ALL derived subquery (no ORDER BY) stops pulling once N rows are collected, so an
+                // unreached late failing arm is never evaluated.
+                int? subRowLimit = kind == ResultKind.Snapshot
+                    && plan.Top is { Percent: false, Count: > 0 and <= int.MaxValue } topLimit
+                    && plan.Order.Count == 0
+                    && plan.Where is null
+                    && !plan.Grouped
+                    && plan.Predicate == SelectPredicate.All
+                    && sub.IsUnion
+                    && sub.Order.Count == 0
+                    && sub.ArmAll.All(static all => all)
+                        ? (int)topLimit.Count
+                        : null;
+                SelectCursor? child = OpenCore(sub, database, ResultKind.Snapshot, CopyNullableParameters(), referenced, out failure, executionOptions: executionOptions, elideOrderBy: elideInnerOrder, isDerivedTable: true, derivedRowLimit: subRowLimit, cancellationToken: cancellationToken);
                 if (child is null)
                 {
                     return null;
@@ -5146,6 +5164,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 return null;
             }
             int count0 = rows0.Count, count1 = rows1.Count;
+            _twoTableMaxSideRows = Math.Max(count0, count1);
             if ((long)count0 * count1 > PairBudget)
             {
                 string kindText = two.Form == TwoTableJoinForm.Cross ? "the cross product" : "the nested loop";
@@ -5221,6 +5240,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
 
             Format.PhysicalIndex? innerIndex = innerSlot == 0 ? two.LeftIndex : two.RightIndex;
             bool innerAmbiguous = innerSlot == 0 ? two.AmbiguousLeftIndex : two.AmbiguousRightIndex;
+            bool isRecordedOrderedTwoTableInnerLongJoin = kind == ResultKind.Snapshot
+                && !derived
+                && !plan.Grouped
+                && plan.Predicate == SelectPredicate.All
+                && plan.Where is null
+                && plan.Order.Count > 0
+                && !plan.Order.Any(static o => o.MemoPrefix)
+                && plan.Tree is JoinNode { Kind: JoinKind.Inner }
+                && two.Form == TwoTableJoinForm.InnerEquality
+                && !two.HasExtraWhere
+                && two.LeftKey!.TypeCode == Format.NativeTypes.Long
+                && two.RightKey!.TypeCode == Format.NativeTypes.Long
+                && singlePage
+                && count0 < count1
+                && ((two.LeftIndex is null && two.RightIndex is null)
+                    || (two.LeftIndex is not null && two.RightIndex is not null && !innerAmbiguous && innerIndex is { Columns: [{ Ascending: true }, ..] }));
             List<RowId> innerRows;
             bool innerOrderKnown;
             if (innerIndex is not null)
@@ -5265,12 +5300,57 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     innerOrderKnown = false;
                 }
             }
+            else if (isRecordedOrderedTwoTableInnerLongJoin && innerStorage.Count >= 16)
+            {
+                // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1 calls g1..g5: JL INNER JOIN JR):
+                // for an unindexed >= 16-row inner side of a LONG INNER equality join, ACE 16 sorts the inner table
+                // on its join key with ApplyAceQuicksort (temp index build) before probing each outer row.
+                ColumnDescriptor innerKeyCol = innerSlot == 0 ? two.LeftKey! : two.RightKey!;
+                RowReader innerReader = readers[innerSlot]!;
+                var innerKeys = new long[innerStorage.Count];
+                bool allNonNullLong = true;
+                for (int r = 0; r < innerStorage.Count; r++)
+                {
+                    innerReader.Position(innerStorage[r]);
+                    FieldResult kr = innerReader.Read(innerKeyCol);
+                    if (!kr.Succeeded || kr.Value.Kind != NativeKind.Long)
+                    {
+                        allNonNullLong = false;
+                        break;
+                    }
+                    innerKeys[r] = kr.Value.Integer;
+                }
+                if (allNonNullLong)
+                {
+                    int[] innerOrder = new int[innerStorage.Count];
+                    for (int r = 0; r < innerOrder.Length; r++)
+                    {
+                        innerOrder[r] = r;
+                    }
+                    bool unusedRefused = false;
+                    ApplyAceQuicksort(innerOrder, (int x, int y, ref bool _) => innerKeys[x].CompareTo(innerKeys[y]), ref unusedRefused);
+                    innerRows = new List<RowId>(innerStorage.Count);
+                    for (int r = 0; r < innerOrder.Length; r++)
+                    {
+                        innerRows.Add(innerStorage[innerOrder[r]]);
+                    }
+                    innerOrderKnown = true;
+                }
+                else
+                {
+                    isRecordedOrderedTwoTableInnerLongJoin = false;
+                    innerStorage.Reverse();
+                    innerRows = innerStorage;
+                    innerOrderKnown = true;
+                }
+            }
             else
             {
                 innerStorage.Reverse();
                 innerRows = innerStorage;
                 innerOrderKnown = true;
             }
+            _recordedOrderedTwoTableInnerLongJoin = isRecordedOrderedTwoTableInnerLongJoin && innerOrderKnown;
 
             bool textUnindexedSnapshot = kind == ResultKind.Snapshot
                 && two.Form is TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality
@@ -6484,6 +6564,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             var unordered = new List<(int Start, int Count)>();
             for (int a = 0; a < arms.Count; a++)
             {
+                if (derivedRowLimit is int armLimit && current.Count >= armLimit)
+                {
+                    break;
+                }
                 SelectCursor? cursor = OpenCore(arms[a], database, ResultKind.Snapshot, values, observableColumns: null, out failure, executionOptions: executionOptions, isDerivedTable: isDerivedTable, cancellationToken: cancellationToken);
                 if (cursor is null)
                 {
@@ -6496,6 +6580,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     cursor.MoveFirst();
                     while (!cursor.Eof)
                     {
+                        if (derivedRowLimit is int rowLimit && current.Count >= rowLimit)
+                        {
+                            break;
+                        }
                         if (cursor.FetchFailure is { } fetch)
                         {
                             failure = fetch;
@@ -6520,8 +6608,8 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     // r-sql-1/union-error-order (706a77244a.a1 ue2 #16..#24, ue3 #26..#34):
                                     // a top-level pure UNION ALL (no ORDER BY) opens when a non-first row fails evaluation;
                                     // MoveNext into that row raises ACE 3071 (DAO.Recordset), then Value reads Null.
-                                    // Derived-table / subquery UNION ALL keeps NotModelled.UnionAllRowFailure because outer
-                                    // TOP may stop before reaching a late failing arm (r-par-1/err-union-bad-late-arm #93).
+                                    // Derived-table / subquery UNION ALL keeps NotModelled.UnionAllRowFailure when a failing
+                                    // row is actually reached (outer non-percent TOP N stops before unreached late arms via derivedRowLimit).
                                     _unionRowMoveFailures ??= [];
                                     _unionRowMoveFailures[current.Count] = SqlFailure.Ace(SqlPhase.Fetch, AceError.ExpressionTooComplex, AceError.Describe(AceError.ExpressionTooComplex));
                                     _slots.Add(new NativeVariant { Vt = (ushort)VarType.Null });
@@ -6559,6 +6647,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             _slots.Add(converted);
                         }
                         current.Add(row);
+                        if (derivedRowLimit is int postLimit && current.Count >= postLimit)
+                        {
+                            break;
+                        }
                         cursor.MoveNext();
                     }
                     if (cursor.FetchFailure is { } last)
@@ -8005,8 +8097,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         /// </summary>
         private (int Ties, TieDisposition Disposition, string? Open) TieRule(int count)
         {
-            if (plan.IsUnion || plan.Tree is not null)
+            if (plan.IsUnion)
             {
+                return (1, TieDisposition.OpenRefusal, "the order of tied joined or union rows is not recorded");
+            }
+            if (plan.Tree is not null)
+            {
+                if (_recordedOrderedTwoTableInnerLongJoin && count >= 16)
+                {
+                    // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1 calls g1..g10):
+                    // single-page Snapshot two-table LONG INNER equality join (count0 < count1, both unindexed via
+                    // ApplyAceQuicksort temp index or both indexed via ascending index) feeds ApplyAceQuicksort for ORDER BY / TOP.
+                    return (1, TieDisposition.AceQuicksortOrRefuse, null);
+                }
                 return (1, TieDisposition.OpenRefusal, "the order of tied joined or union rows is not recorded");
             }
             if (_derivedTableUnordered)
@@ -9372,6 +9475,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     ? TextKeyExtent.IndexedPrefix
                     : TextKeyExtent.WholeSeekArgument;
             }
+            bool isGeneral = IsGeneralCollation();
+            // evidence/r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (f5b159bb3b.a1 calls 213, 223, 233)
+            // and evidence/r-def-expr-sql/str-group-distinct-order-union (1b97fd21ef.a1 calls 7, 28, 49, 91, 105):
+            // General-collation single-table GROUP BY keeps first-seen scan spelling across both <= 15 and >= 16 input rows
+            // (unlike SELECT DISTINCT, which uses ApplyAceQuicksort). Joined, derived, complex, and non-General >= 16-row
+            // differing spellings stay refused as NotModelled.RepresentativeSpelling.
+            bool allowGroupByAllLengths = isGeneral
+                && !derived
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.Sources[0].Subquery is null
+                && plan.ComplexExpansionList.Count == 0;
+            bool admitGroupByDifferingSpelling = roots.Count <= 15 || allowGroupByAllLengths;
             var groupCompositeKeys = new GroupCompositeKeyStore();
             NativeVariant[] probe = new NativeVariant[Math.Max(keys, 1)];
             SqlFailure? unprobedMixedBigInt = null;
@@ -9452,9 +9568,14 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                                     bool isMemo = plan.KeyMemoPrefix[k]
                                         || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
                                     // r-q-expr-sql/eq-repr-order (#18/#73/#128), r-sql-1/eq-distinct-text (#16),
-                                    // r-def-expr-sql/str-group-distinct-order-union (#7, #28, #49, #91, #105):
-                                    // GROUP BY under General collation (1033/0) keeps first-seen spelling for equal Text and <= 255-unit Memo keys.
-                                    if (plan.KeyReferenced[k] && !SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: IsGeneralCollation()))
+                                    // r-def-expr-sql/str-group-distinct-order-union (#7, #28, #49, #91, #105),
+                                    // r-q90-ready-gate/sort-n16-distinct-key-ties-discriminator-accdb (#213, #223, #233):
+                                    // GROUP BY keeps first-seen scan spelling for <= 15 rows and for >= 16 rows on
+                                    // single-table General-collation scans; unrecorded >= 16-row neighbours stay refused.
+                                    bool spellingOk = admitGroupByDifferingSpelling
+                                        ? SameOrAdmittedGroupBySpelling(probe[k], _slots[(group * _slotWidth) + k], isMemo, isGeneralCollation: isGeneral)
+                                        : Same(probe[k], _slots[(group * _slotWidth) + k]);
+                                    if (plan.KeyReferenced[k] && !spellingOk)
                                     {
                                         ClearProbe(probe, keys);
                                         failure = Spelling();
@@ -9686,7 +9807,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     {
                         bool isMemo = plan.KeyMemoPrefix[k]
                             || (plan.Keys[k].BareField?.Column is { } kc && BoundSelect.EffectiveType(kc) == NativeTypes.Memo);
-                        if (plan.KeyReferenced[k] && !SameOrAdmittedGroupBySpelling(probe[k], group!.Keys[k], isMemo, isGeneralCollation: IsGeneralCollation()))
+                        bool spellingOk = roots.Count <= 15
+                            ? SameOrAdmittedGroupBySpelling(probe[k], group!.Keys[k], isMemo, isGeneralCollation: IsGeneralCollation())
+                            : Same(probe[k], group!.Keys[k]);
+                        if (plan.KeyReferenced[k] && !spellingOk)
                         {
                             ClearProbe(probe, keys);
                             failure = Spelling();
@@ -10857,16 +10981,19 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             return true;
         }
 
-        private static bool CanElideDerivedOrderForAggregate(BoundSelect plan) =>
+        private static bool CanElideDerivedOrderForAggregate(BoundSelect plan, ResultKind kind) =>
             plan.Grouped
-            && plan.Keys.Count == 0
             && plan.Where is null
             && plan.Aggregates.Count > 0
             && plan.Tree is null
             && plan.Sources.Count == 1
             && plan.Sources[0].Subquery is { Order.Count: > 0, Top: null, Grouped: false, Predicate: SelectPredicate.All, Arms: null, Tree: null, Sources.Count: 1 } inner
             && inner.Sources[0].Subquery is null
-            && inner.Order.All(static o => o.Program.BareField is not null);
+            && inner.Order.All(static o => o.Program.BareField is not null)
+            && (plan.Keys.Count == 0
+                || (kind == ResultKind.Snapshot
+                    && inner.Where is null
+                    && !plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last)));
 
         private bool HasOrderSensitiveAggregate() =>
             plan.Aggregates.Any(a => a.Kind is AggregateKind.First or AggregateKind.Last
@@ -10905,14 +11032,31 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             if (plan.Tree is not null)
             {
                 // evidence/r-q75-lab-ready-gate/createquerydef-params-joins-groupby-accdb (0d71580177.a1 QGroupMulti),
-                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1), and
-                // evidence/r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb (803ab4daf6.a1):
-                // floating Sum/Avg over small (<= 16 joined rows) INNER/LEFT joins match left-major scan order;
-                // First/Last/Var/StDev, RIGHT JOINs, and larger join feeds keep PAR-ORDER refusal.
+                // evidence/r-q75-lab-ready-gate/maketable-computed-join-aggs-and-derived-join-accdb (f3a72f48de.a1),
+                // evidence/r-q84-ready-gate/sql-floating-sum-avg-over-join-accdb (803ab4daf6.a1), and
+                // evidence/r-par-1/fold-double-join-union-fed (84a017faf8.a1 calls 25, 35, 45, 55, 65):
+                // floating Sum/Avg over small (<= 16 joined rows) INNER/LEFT joins, or single-page Snapshot two-table
+                // LONG equality joins (<= 27 joined rows, one side unindexed outer and other side unambiguous ascending
+                // index inner, no extra WHERE), match ProduceTwoTable's exact join scan order; First/Last/Var/StDev,
+                // RIGHT JOINs, and larger or unrecorded join feeds keep PAR-ORDER refusal.
                 bool hasStrictOrderAgg = plan.Aggregates.Any(static a => a.Kind is AggregateKind.First or AggregateKind.Last
                     || (a.Kind is AggregateKind.Var or AggregateKind.VarP or AggregateKind.StDev or AggregateKind.StDevP && a.FloatingInput));
                 const int MaxRecordedJoinSumAvgRows = 16;
-                if (!hasStrictOrderAgg && !ContainsRightJoin(plan.Tree) && rowCount is <= MaxRecordedJoinSumAvgRows)
+                bool isRecordedIndexedLongTwoTableJoin = kind == ResultKind.Snapshot
+                    && plan.Where is null
+                    && plan.TwoTable is { Form: TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality, HasExtraWhere: false } two
+                    && two.LeftKey!.TypeCode == Format.NativeTypes.Long
+                    && two.RightKey!.TypeCode == Format.NativeTypes.Long
+                    && readers.Length == 2
+                    && readers[0] is not null
+                    && readers[1] is not null
+                    && readers[0]!.Scan.Navigator.PageCount <= 1
+                    && readers[1]!.Scan.Navigator.PageCount <= 1
+                    && _twoTableMaxSideRows is > 0 and <= 9
+                    && rowCount is <= 27
+                    && ((two.LeftIndex is null && two.RightIndex is { Columns: [{ Ascending: true }, ..] } && !two.AmbiguousRightIndex)
+                        || (two.Form == TwoTableJoinForm.InnerEquality && two.RightIndex is null && two.LeftIndex is { Columns: [{ Ascending: true }, ..] } && !two.AmbiguousLeftIndex));
+                if (!hasStrictOrderAgg && !ContainsRightJoin(plan.Tree) && (rowCount is <= MaxRecordedJoinSumAvgRows || isRecordedIndexedLongTwoTableJoin))
                 {
                     return null;
                 }
@@ -10922,11 +11066,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             SourceSlot s = plan.Sources[0];
             if (s.Subquery is { Order.Count: > 0 })
             {
-                if (CanElideDerivedOrderForAggregate(plan))
+                if (CanElideDerivedOrderForAggregate(plan, kind))
                 {
                     // r-sql-1/agg-first-last (#26), r-sql-1/agg-order (#26, #36), r-par-1/fold-double-large-reordered (#5..#115),
-                    // and r-par-1/fold-double-large-var (#25..#55): ACE elides bare-column ORDER BY on a non-TOP, non-DISTINCT,
-                    // non-grouped, single-base-table derived subquery feeding an outer aggregate, scanning the base table in physical order.
+                    // r-par-1/fold-double-large-var (#25..#55), r-par-1/fold-double-groups-interleaved (#35, #45, #105, #115),
+                    // r-par-1/fold-double-many-groups (#45, #105), and r-par-1/fold-double-null-mixed (#45, #55):
+                    // ACE elides bare-column ORDER BY on a non-TOP, non-DISTINCT, non-grouped, single-base-table derived
+                    // subquery feeding an outer ungrouped aggregate or grouped Snapshot numeric aggregate.
                     return null;
                 }
                 return SqlFailure.Open(SqlPhase.Open, "NotModelled.FeedOrderDerived", "an order-sensitive aggregate (First, Last, or a floating Sum, Avg, Var, VarP, StDev, StDevP) over a derived table with ORDER BY");
