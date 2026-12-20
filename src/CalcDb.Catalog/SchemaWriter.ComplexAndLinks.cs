@@ -39,6 +39,15 @@ public sealed partial class SchemaWriter
     private const byte FlatFkScalarColumnFlags = 0x06;
     private const byte FlatSecondaryIndexFlags = 0x88;
 
+    // R-COMPLEX-1 (evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr 354891b4ce.a1
+    // pages 42/59/61, evidence/r-fix-cat-txn/create-cx-history-accdb f1375ec3f6.a1, and
+    // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb pages 59/61):
+    // ACE 16 emits fixed VersionHistory and Modified GUIDs (with exact lowercase '4c59' in Modified_*),
+    // while randomizing only MSysComplexTypeVH_<32hex>, f_<32hex>_VersionHistory_*, and the host index suffix.
+    private const string AceVersionHistoryGuid36 = "F5F8918F-0A3F-4DA9-AE71-184EE5012880";
+    private const string AceVersionHistoryModifiedGuid36 = "F9B5E312-4155-4c59-9AAE-391C1B295827";
+    private static readonly Guid AceVersionHistoryModifiedGuid = Guid.Parse(AceVersionHistoryModifiedGuid36);
+
     private static readonly StoredProperty DaoAppendOnlyTrue = new("AppendOnly", 0x01, NativeTypes.Boolean, [0x01, 0x00, 0x00, 0x00]);
     private static readonly StoredProperty DaoAppendOnlyFalse = new("AppendOnly", 0x01, NativeTypes.Boolean, [0x00, 0x00, 0x00, 0x00]);
 
@@ -760,9 +769,13 @@ public sealed partial class SchemaWriter
         }
 
         int nextComplexId = existingComplexRows.Count == 0 ? 1 : existingComplexRows.Max(r => (int)r[0].Integer) + 1;
-        string vhGuid36 = (vhGuidOverride ?? Guid.NewGuid()).ToString("D").ToUpperInvariant();
+        string vhGuid36 = vhGuidOverride is { } vhOv
+            ? vhOv.ToString("D").ToUpperInvariant()
+            : AceVersionHistoryGuid36;
         string vhTypeGuid32 = (vhTypeGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
-        string vhModifiedGuid36 = (vhModifiedGuidOverride ?? Guid.NewGuid()).ToString("D").ToUpperInvariant();
+        string vhModifiedGuid36 = vhModifiedGuidOverride is null || vhModifiedGuidOverride.Value == AceVersionHistoryModifiedGuid
+            ? AceVersionHistoryModifiedGuid36
+            : vhModifiedGuidOverride.Value.ToString("D").ToUpperInvariant();
         string flatGuid32 = (flatGuidOverride ?? Guid.NewGuid()).ToString("N").ToUpperInvariant();
         if (existingVhRow is null)
         {
@@ -1647,8 +1660,8 @@ public sealed partial class SchemaWriter
         }
         else
         {
-            if (!AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhTypeEntry!, existingVhTypeTable!, memoName, colIdExplicit: null, dateUpdateBits)
-                || !AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhFlatEntry!, existingVhFlatTable!, memoName, colIdExplicit: 1, dateUpdateBits))
+            if (!AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhTypeEntry!, existingVhTypeTable!, memoName, colIdExplicit: 0, insertBeforeTrailingColumn: false, dateUpdateBits)
+                || !AppendMemoToExistingVersionHistoryTable(work, allocator, existingVhFlatEntry!, existingVhFlatTable!, memoName, colIdExplicit: 0, insertBeforeTrailingColumn: true, dateUpdateBits))
             {
                 return work.NotWritten();
             }
@@ -1919,12 +1932,17 @@ public sealed partial class SchemaWriter
             FreeMap: new RowLocator(mapPage, 1),
             Columns:
             [
-                new(modifiedColName, NativeTypes.DateTime, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 8),
-                new(memoName, NativeTypes.Memo, 1, 1, 1, 0, VariableColumnFlags, 0x00, 0, 0),
+                // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 page 59),
+                // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1), and
+                // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (page 59):
+                // MSysComplexTypeVH_* stores Modified_* at PhysicalNumber=1, VariableIndex=1, ColumnId=0
+                // and the first Memo column at PhysicalNumber=0, VariableIndex=0, ColumnId=0 (LvalColumnMaps phys=0).
+                new(modifiedColName, NativeTypes.DateTime, 1, 1, 0, 0, VariableColumnFlags, 0x00, 0, 8),
+                new(memoName, NativeTypes.Memo, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 0),
             ],
             PhysicalIndexes: [],
             LogicalIndexes: [],
-            LvalColumnMaps: [new(1, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
+            LvalColumnMaps: [new(0, new RowLocator(mapPage, 2), new RowLocator(mapPage, 3))]);
 
         byte[] tdefBytes = new byte[_d.PageSize];
         TableDefEncoder.Encode(tdefBytes, spec, _d);
@@ -1962,7 +1980,11 @@ public sealed partial class SchemaWriter
         }
         vhFlatPage = tdefPage;
 
-        string idColName = Truncate64($"h_{vhColBase}");
+        // evidence/r-q77-lab-ready-gate/compactor-complex-self-fk-insert-select-and-group-expr (354891b4ce.a1 page 61),
+        // evidence/r-fix-cat-txn/create-cx-history-accdb (f1375ec3f6.a1), and
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (page 61):
+        // flat ID column & secondary logical index are named _VersionHistory_<GUID>, all columns use ColumnId=0 and FixedOffset=0.
+        string idColName = Truncate64($"_{vhColBase}");
         string fkColName = Truncate64($"{hostTableName}_{vhColBase}");
         TableDefSpec spec = new(
             TableType: UserTableType,
@@ -1974,10 +1996,10 @@ public sealed partial class SchemaWriter
             FreeMap: new RowLocator(mapPage, 1),
             Columns:
             [
-                new(idColName, NativeTypes.Long, 3, 3, 0, 0, VariableColumnFlags, 0x08, 8, 4),
+                new(idColName, NativeTypes.Long, 3, 3, 0, 0, VariableColumnFlags, 0x08, 0, 4),
                 new(modifiedColName, NativeTypes.DateTime, 0, 0, 0, 0, VariableColumnFlags, 0x00, 0, 8),
-                new(memoName, NativeTypes.Memo, 1, 1, 1, 0, VariableColumnFlags, 0x00, 0, 0),
-                new(fkColName, NativeTypes.Long, 2, 2, 2, 0, FlatFkScalarColumnFlags, 0x04, 4, 4),
+                new(memoName, NativeTypes.Memo, 1, 1, 0, 0, VariableColumnFlags, 0x00, 0, 0),
+                new(fkColName, NativeTypes.Long, 2, 2, 0, 0, FlatFkScalarColumnFlags, 0x04, 0, 4),
             ],
             PhysicalIndexes:
             [
@@ -2017,6 +2039,7 @@ public sealed partial class SchemaWriter
         TableDefinition def,
         string memoName,
         ushort? colIdExplicit,
+        bool insertBeforeTrailingColumn,
         ulong dateUpdateBits)
     {
         if (TableDefEncoder.SpecOf(def, out string? specFail) is not { } spec)
@@ -2031,7 +2054,7 @@ public sealed partial class SchemaWriter
         }
         byte[] mapDry = mapPage.ToArray();
         ushort nextColId = colIdExplicit ?? (ushort)(spec.Columns.Max(c => c.ColumnId) + 1);
-        if (!TryAppendLvalColumnToTableDef(work, allocator, mapDry, def.OwnedMap.Page, spec, memoName, nextColId, colIdExplicit, out TableDefSpec updatedSpec, out string? fail))
+        if (!TryAppendLvalColumnToTableDef(work, allocator, mapDry, def.OwnedMap.Page, spec, memoName, nextColId, colIdExplicit, out TableDefSpec updatedSpec, out string? fail, insertBeforeTrailingColumn))
         {
             work.Fail(fail!);
             return false;
@@ -2049,7 +2072,8 @@ public sealed partial class SchemaWriter
         ushort nextColId,
         ushort? colIdExplicit,
         out TableDefSpec updatedSpec,
-        out string? failure)
+        out string? failure,
+        bool insertBeforeTrailingColumn = false)
     {
         updatedSpec = spec;
         failure = null;
@@ -2073,11 +2097,27 @@ public sealed partial class SchemaWriter
         ushort nextColNum = spec.MaxColumns;
         ushort colId = colIdExplicit ?? nextColId;
         var memoCol = new ColumnSpec(columnName, NativeTypes.Memo, nextColNum, spec.VariableColumns, colId, 0, VariableColumnFlags, 0x00, 0, 0);
+        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (pg4 page 59 MSysComplexTypeVH_*,
+        // page 61 f_*_VersionHistory_*): all columns carry ColumnId = 0, so SortColumnsForTableDef (which sorts by
+        // (ColumnId, PhysicalNumber)) would scramble ACE 16's descriptor order. Preserve ACE's order directly:
+        // MSysComplexTypeVH_* appends after existing memos ([Modified_*, Notes, NotesPre]); f_*_VersionHistory_*
+        // inserts before the trailing <Host>_VersionHistory_* FK column ([_VersionHistory_*, Modified_*, Notes, NotesPre, T_VersionHistory_*]).
+        IReadOnlyList<ColumnSpec> updatedColumns;
+        if (colIdExplicit == 0)
+        {
+            updatedColumns = insertBeforeTrailingColumn && spec.Columns.Count > 0
+                ? [.. spec.Columns.Take(spec.Columns.Count - 1), memoCol, spec.Columns[^1]]
+                : [.. spec.Columns, memoCol];
+        }
+        else
+        {
+            updatedColumns = SortColumnsForTableDef([.. spec.Columns, memoCol]);
+        }
         updatedSpec = spec with
         {
             MaxColumns = checked((ushort)(spec.MaxColumns + 1)),
             VariableColumns = checked((ushort)(spec.VariableColumns + 1)),
-            Columns = SortColumnsForTableDef([.. spec.Columns, memoCol]),
+            Columns = updatedColumns,
             LvalColumnMaps = [.. spec.LvalColumnMaps, new LvalColumnMapSpec(nextColNum, new RowLocator(mapPageNumber, ownedSlot), new RowLocator(mapPageNumber, freeSlot))],
         };
         return true;

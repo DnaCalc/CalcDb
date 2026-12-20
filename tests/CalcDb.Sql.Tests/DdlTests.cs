@@ -720,7 +720,15 @@ public sealed class DdlTests
         Assert.Equal(510, db.Table("Tz")!.Columns[0].Length);
         AssertNotModelled(db, "CREATE TABLE TzAdo (s TEXT(0))", "NotModelled.DdlTextZeroSize", ActionErrorSource.Ado);
         AssertNotModelled(db, "CREATE TABLE TzNn (s TEXT(0) NOT NULL)", "NotModelled.DdlTextZeroSize");
-        AssertNotModelled(db, "CREATE TABLE Nm (n NUMERIC)", "NotModelled.DdlFieldType");
+        // evidence/r-q88-ready-gate/ddl-add-counter-notnull-uq-tilde-numeric-accdb-mdb (6b9988aeca.a1 mdb-p5-dt72, accdb-p5-dt72):
+        // bare SQL NUMERIC maps to Double (0x07, 8 bytes); NOT NULL / ALTER TABLE / PRIMARY KEY NUMERIC remain refused.
+        Assert.True(ActionExecutor.Execute("CREATE TABLE Nm (n NUMERIC)", db).Succeeded);
+        ColumnDescriptor nmCol = Assert.Single(db.Table("Nm")!.Columns);
+        Assert.Equal(NativeTypes.Double, nmCol.TypeCode);
+        Assert.Equal(8, nmCol.Length);
+        AssertNotModelled(db, "CREATE TABLE NmNn (n NUMERIC NOT NULL)", "NotModelled.DdlColumnNotNull");
+        AssertNotModelled(db, "CREATE TABLE NmPk (n NUMERIC PRIMARY KEY)", "NotModelled.DdlFieldType");
+        AssertNotModelled(db, "ALTER TABLE Nm ADD COLUMN m NUMERIC", "NotModelled.DdlAlterTable");
         AssertNotModelled(db, "CREATE TABLE Vb (b VARBINARY)", "NotModelled.DdlVarBinaryDefaultSize");
         AssertNotModelled(db, "CREATE TABLE B0 (b BINARY(0))", "NotModelled.DdlBinarySize");
         AssertNotModelled(db, "CREATE TABLE B511 (b BINARY(511))", "NotModelled.DdlBinarySize");
