@@ -463,6 +463,45 @@ public sealed class Wave158R89PwdLvalAndR76MdbCatalogTests
             Assert.False(secondNull.Succeeded);
             Assert.Contains("earlier allocation, free, or page-1 reservation", secondNull.Failure?.Message ?? "");
         }
+
+        // 4. Single multi-row chain-freeing SQL UPDATE (WHERE ID IN (1, 2)) stays refused by name on row 2
+        // (Gate 4 Finding 3a: records only show separate single-row chain-freeing UPDATEs).
+        using (var dbMulti = new WritableSqlFixture(EncMdbPwdSha, password: "secret1"))
+        {
+            ActionOutcome multi = ActionExecutor.Execute($"UPDATE T SET M = '{new string('x', 3000)}' WHERE ID IN (1, 2)", dbMulti, DbFailOnError);
+            Assert.False(multi.Succeeded);
+            Assert.Contains("earlier allocation, free, or page-1 reservation", multi.Failure?.Message ?? "");
+        }
+
+        // 5. Multi-row INSERT ... SELECT starting after the first reusable 32-page extent is completely exhausted
+        // (_sessionReservedExtent empty, HasReusableExtentSession == true) publishes cleanly without false
+        // SharedRollbackExtent conflict (Gate 4 Finding 1).
+        using (var dbExhausted = new WritableSqlFixture(EncMdbPwdSha, password: "secret1"))
+        {
+            // EncMdbPwdSha starts at 160 pages (byte 20 bit 0 -> 32-page block [160..191]).
+            // First UPDATE allocates 160,161 and reserves 162..191 (30 pages).
+            // Insert 10 rows × 3-page 6,000-char memos = 30 pages -> exhausts 162..191 completely!
+            Assert.True(ActionExecutor.Execute($"UPDATE T SET M = '{new string('a', 3000)}' WHERE ID = 1", dbExhausted, DbFailOnError).Succeeded);
+            string m6000 = new('e', 6000);
+            for (int k = 0; k < 10; k++)
+            {
+                ActionOutcome fill = ActionExecutor.Execute($"INSERT INTO T (ID, S, M) VALUES ({200 + k}, 'fill{k}', '{m6000}')", dbExhausted, DbFailOnError);
+                Assert.True(fill.Succeeded, $"fill[{k}]: {fill.Failure}");
+            }
+            Assert.Empty(dbExhausted.Workspace.SessionReservedPages(dbExhausted.Cache));
+            Assert.True(dbExhausted.Workspace.HasReusableExtentSession(dbExhausted.Cache));
+
+            ActionOutcome bulk = ActionExecutor.Execute("INSERT INTO T (ID, S, M) SELECT ID + 2000, 'b' & ID, M FROM T WHERE ID <= 10", dbExhausted, DbFailOnError);
+            Assert.True(bulk.Succeeded, $"bulk after exhausted extent failed: {bulk.Failure}");
+            Assert.Equal(10, bulk.RecordsAffected);
+
+            Assert.Equal(MutationOpen.None, dbExhausted.Workspace.PublishCloseCommit(dbExhausted.Cache).Open);
+            NativeImageReport rep = NativeImageInspector.VerifyStandalone(
+                dbExhausted.Image.Snapshot(),
+                D,
+                new NativeImageInspectionOptions(Passwords: ["secret1"]));
+            Assert.True(rep.IsValid && rep.Findings.Count == 0, string.Join("; ", rep.Findings.Take(10).Select(f => $"{f.Code}@{f.Path}: {f.Message}")));
+        }
     }
 
     private static void AssertPostEditReadbacks(WritableSqlFixture db)

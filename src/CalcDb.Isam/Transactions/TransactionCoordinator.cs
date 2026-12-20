@@ -1003,7 +1003,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     private readonly HashSet<PageCache> _reservedExtent = [];
     private readonly HashSet<PageCache> _reusableExtentSession = [];
     private readonly Dictionary<PageCache, List<uint>> _sessionReservedExtent = [];
-    private Func<PageCache, int>? _activeBatchConsumedReserved;
+    private Action<PageCache, List<PhysicalChange>>? _activeBatchExtentChanges;
     private readonly HashSet<PageCache> _rollbackExtentPending = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingGroup2AllocatedPages = [];
     private readonly HashSet<PageCache> _closeCommitRequired = [];
@@ -1796,55 +1796,96 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (!SharedSessionExtent.HasActive(cache)
             && !(_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPages) && sessionPages.Count > 0)
             && !(includeSharedRollbackExtent && SharedRollbackExtent.IsActiveShared(cache))
-            && !_unpublishedExtentChanges.ContainsKey(cache))
+            && !_unpublishedExtentChanges.ContainsKey(cache)
+            && _activeBatchExtentChanges is null)
         {
             return [];
         }
-        return EffectiveSessionReservedPages(cache, includeSharedRollbackExtent, priorInBatch: 0, includeBatchCallback: true);
+        return EffectiveSessionReservedPages(cache, includeSharedRollbackExtent, includeActiveBatch: true);
     }
 
     private List<uint> EffectiveSessionReservedPages(
         PageCache cache,
         bool includeSharedRollbackExtent,
-        int priorInBatch,
-        bool includeBatchCallback)
+        bool includeActiveBatch)
     {
         List<uint> pool = [];
-        int replayStart = 0;
-        bool hasUnpublished = _unpublishedExtentChanges.TryGetValue(cache, out List<PhysicalChange>? extChanges) && extChanges.Count > 0;
-        if (hasUnpublished)
+        List<PhysicalChange>? batchChanges = null;
+        if (includeActiveBatch && _activeBatchExtentChanges is { } collector)
         {
-            for (int i = extChanges!.Count - 1; i >= 0; i--)
+            batchChanges = [];
+            collector(cache, batchChanges);
+        }
+
+        int batchReplayStart = 0;
+        bool resetInBatch = false;
+        if (batchChanges is { Count: > 0 })
+        {
+            for (int i = batchChanges.Count - 1; i >= 0; i--)
             {
-                if (extChanges[i].ReservedExtentPages.Count > 0)
+                if (batchChanges[i].ReservedExtentPages.Count > 0)
                 {
-                    pool.AddRange(extChanges[i].ReservedExtentPages);
-                    replayStart = i + 1;
+                    pool.AddRange(batchChanges[i].ReservedExtentPages);
+                    batchReplayStart = i + 1;
+                    resetInBatch = true;
                     break;
                 }
             }
         }
-        if (replayStart == 0)
+
+        if (!resetInBatch)
         {
-            if (SharedSessionExtent.HasActive(cache))
+            int replayStart = 0;
+            bool hasUnpublished = _unpublishedExtentChanges.TryGetValue(cache, out List<PhysicalChange>? extChanges) && extChanges.Count > 0;
+            if (hasUnpublished)
             {
-                pool.AddRange(SharedSessionExtent.SnapshotRemaining(cache));
+                for (int i = extChanges!.Count - 1; i >= 0; i--)
+                {
+                    if (extChanges[i].ReservedExtentPages.Count > 0)
+                    {
+                        pool.AddRange(extChanges[i].ReservedExtentPages);
+                        replayStart = i + 1;
+                        break;
+                    }
+                }
             }
-            else if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPages) && sessionPages.Count > 0)
+            if (replayStart == 0)
             {
-                pool.AddRange(sessionPages);
+                if (SharedSessionExtent.HasActive(cache))
+                {
+                    pool.AddRange(SharedSessionExtent.SnapshotRemaining(cache));
+                }
+                else if (_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPages) && sessionPages.Count > 0)
+                {
+                    pool.AddRange(sessionPages);
+                }
+                else if (includeSharedRollbackExtent && SharedRollbackExtent.IsActiveShared(cache))
+                {
+                    pool.AddRange(SharedRollbackExtent.SnapshotRemaining(cache));
+                }
             }
-            else if (includeSharedRollbackExtent && SharedRollbackExtent.IsActiveShared(cache))
+
+            if (hasUnpublished)
             {
-                pool.AddRange(SharedRollbackExtent.SnapshotRemaining(cache));
+                for (int i = replayStart; i < extChanges!.Count; i++)
+                {
+                    IReadOnlyList<uint> consumed = extChanges[i].ConsumedReservedPages;
+                    if (consumed.Count > 0 && pool.Count > 0)
+                    {
+                        for (int ci = 0; ci < consumed.Count; ci++)
+                        {
+                            pool.Remove(consumed[ci]);
+                        }
+                    }
+                }
             }
         }
 
-        if (hasUnpublished)
+        if (batchChanges is { Count: > 0 })
         {
-            for (int i = replayStart; i < extChanges!.Count; i++)
+            for (int i = batchReplayStart; i < batchChanges.Count; i++)
             {
-                IReadOnlyList<uint> consumed = extChanges[i].ConsumedReservedPages;
+                IReadOnlyList<uint> consumed = batchChanges[i].ConsumedReservedPages;
                 if (consumed.Count > 0 && pool.Count > 0)
                 {
                     for (int ci = 0; ci < consumed.Count; ci++)
@@ -1855,24 +1896,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             }
         }
 
-        int batchTrim = priorInBatch + (includeBatchCallback ? (_activeBatchConsumedReserved?.Invoke(cache) ?? 0) : 0);
-        if (batchTrim > 0)
-        {
-            if (batchTrim >= pool.Count)
-            {
-                pool.Clear();
-            }
-            else
-            {
-                pool.RemoveRange(0, batchTrim);
-            }
-        }
         return pool;
     }
 
-    private string? ValidateConsumedReservedPages(PageCache file, IReadOnlyList<uint> consumed, int priorInBatch = 0)
+    private string? ValidateConsumedReservedPages(PageCache file, IReadOnlyList<uint> consumed, bool includeActiveBatch = false)
     {
-        List<uint> available = EffectiveSessionReservedPages(file, includeSharedRollbackExtent: true, priorInBatch, includeBatchCallback: false);
+        List<uint> available = EffectiveSessionReservedPages(file, includeSharedRollbackExtent: true, includeActiveBatch);
         if (consumed.Count > available.Count)
         {
             return "consuming pages from a session page-1 extent reservation that is not active or has fewer pages remaining is not recorded (r-q37-valrule-put, r-q42-field-rule-and)";
@@ -1914,10 +1943,32 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// <summary>Clear the unreturned global-map flag after an immediate rollback freed every page it allocated.</summary>
     public void ClearAllocatedGlobalMapForImmediateDrop(PageCache cache) => _allocatedGlobalMap.Remove(cache);
 
+    /// <summary>Whether this Workspace currently holds unpublished global-map activity on <paramref name="cache"/> within the active statement or transaction.</summary>
+    public bool HasUnpublishedGlobalMapActivity(PageCache cache) =>
+        _unpublishedGlobalMapActivity.TryGetValue(cache, out int count) && count > 0;
+
     /// <summary>Whether this session has taken a reusable 32-page page-1 extent on <paramref name="cache"/> (even if its current block is exhausted).</summary>
-    public bool HasReusableExtentSession(PageCache cache) =>
-        _reusableExtentSession.Contains(cache)
-        || (_unpublishedReusableExtent.TryGetValue(cache, out int count) && count > 0);
+    public bool HasReusableExtentSession(PageCache cache)
+    {
+        if (_reusableExtentSession.Contains(cache)
+            || (_unpublishedReusableExtent.TryGetValue(cache, out int count) && count > 0))
+        {
+            return true;
+        }
+        if (_activeBatchExtentChanges is { } collector)
+        {
+            List<PhysicalChange> batchChanges = [];
+            collector(cache, batchChanges);
+            for (int i = 0; i < batchChanges.Count; i++)
+            {
+                if (batchChanges[i].ReservedExtentPages.Count > 0 || batchChanges[i].AllocatedNextExtent)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     /// <summary>Whether the active depth-1 BeginTrans level already freed <see cref="PendingRetiredChainPages"/> in its overlay for <paramref name="cache"/>.</summary>
     public bool HasPropertyTxnFreedRetiredChain(PageCache cache) =>
@@ -1944,7 +1995,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             ? ((anchor / 8) * 8) + 32
             : null;
 
-    private bool HasActiveExtentReservation(PageCache cache, int priorInBatch = 0)
+    private bool HasActiveExtentReservation(PageCache cache, bool includeActiveBatch = false)
     {
         if ((_reservedExtent.Contains(cache) && !_reusableExtentSession.Contains(cache))
             || _rollbackExtentPending.Contains(cache))
@@ -1953,8 +2004,9 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         if ((SharedSessionExtent.HasActive(cache)
                 || (_sessionReservedExtent.TryGetValue(cache, out List<uint>? sessionPool) && sessionPool.Count > 0)
-                || _unpublishedExtentChanges.ContainsKey(cache))
-            && EffectiveSessionReservedPages(cache, includeSharedRollbackExtent: false, priorInBatch, includeBatchCallback: false).Count > 0)
+                || _unpublishedExtentChanges.ContainsKey(cache)
+                || (includeActiveBatch && _activeBatchExtentChanges is not null))
+            && EffectiveSessionReservedPages(cache, includeSharedRollbackExtent: false, includeActiveBatch).Count > 0)
         {
             return true;
         }
@@ -1965,12 +2017,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         return false;
     }
 
-    private bool ExhaustsSessionReservedExtent(PageCache cache, IReadOnlyList<uint> consumed, int priorInBatch = 0)
+    private bool ExhaustsSessionReservedExtent(PageCache cache, IReadOnlyList<uint> consumed, bool includeActiveBatch = false)
     {
-        List<uint> pool = EffectiveSessionReservedPages(cache, includeSharedRollbackExtent: true, priorInBatch, includeBatchCallback: false);
+        List<uint> pool = EffectiveSessionReservedPages(cache, includeSharedRollbackExtent: true, includeActiveBatch);
         return pool.Count > 0
             && consumed.Count == pool.Count
-            && ValidateConsumedReservedPages(cache, consumed, priorInBatch) is null;
+            && ValidateConsumedReservedPages(cache, consumed, includeActiveBatch) is null;
     }
 
     private static bool TouchesGlobalMapPage(IReadOnlyList<PageEdit> edits)
@@ -3913,10 +3965,19 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         List<uint>? sharedConsumedForCache = null;
                         for (int ci = 0; ci < _pending.Count; ci++)
                         {
-                            if (_pending[ci].Physical is { ConsumedReservedPages.Count: > 0 } phys && ReferenceEquals(phys.File, p.Cache))
+                            if (_pending[ci].Physical is { } phys && ReferenceEquals(phys.File, p.Cache))
                             {
-                                sharedConsumedForCache ??= [];
-                                sharedConsumedForCache.AddRange(phys.ConsumedReservedPages);
+                                if (phys.ConsumedReservedPages.Count > 0)
+                                {
+                                    sharedConsumedForCache ??= [];
+                                    sharedConsumedForCache.AddRange(phys.ConsumedReservedPages);
+                                }
+                                if (phys.ReservedExtentPages.Count > 0)
+                                {
+                                    // Subsequent ConsumedReservedPages in _pending consume from this statement's own
+                                    // unpublished extent rather than any prior SharedSessionExtent / SharedRollbackExtent.
+                                    break;
+                                }
                             }
                         }
                         if (sharedConsumedForCache is { Count: > 0 })
@@ -4730,9 +4791,12 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             _reservedExtent.Add(physical.File);
         }
-        if (physical.ReservedExtentPages.Count > 0)
+        if (physical.ReservedExtentPages.Count > 0 || physical.AllocatedNextExtent)
         {
             _reusableExtentSession.Add(physical.File);
+        }
+        if (physical.ReservedExtentPages.Count > 0)
+        {
             _sessionReservedExtent[physical.File] = [.. physical.ReservedExtentPages];
             SharedSessionExtent.Set(physical.File, physical.ReservedExtentPages);
         }
@@ -7076,28 +7140,29 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             return new AcceptOutcome(false, refused);
         }
         List<AcceptedRowChange>? accepted = null;
-        int CountInBatchConsumedReserved(PageCache file)
+        void CollectInBatchExtentChanges(PageCache file, List<PhysicalChange> target)
         {
-            int count = 0;
-            if (op.DeferredSingle?.Physical is { } dp && ReferenceEquals(dp.File, file))
+            if (op.DeferredSingle?.Physical is { } dp && ReferenceEquals(dp.File, file)
+                && (dp.ConsumedReservedPages.Count > 0 || dp.ReservedExtentPages.Count > 0 || dp.AllocatedNextExtent))
             {
-                count += dp.ConsumedReservedPages.Count;
+                target.Add(dp);
             }
-            if (op.PromotedSingle?.Physical is { } pp && ReferenceEquals(pp.File, file))
+            if (op.PromotedSingle?.Physical is { } pp && ReferenceEquals(pp.File, file)
+                && (pp.ConsumedReservedPages.Count > 0 || pp.ReservedExtentPages.Count > 0 || pp.AllocatedNextExtent))
             {
-                count += pp.ConsumedReservedPages.Count;
+                target.Add(pp);
             }
             if (accepted is not null)
             {
                 for (int ai = 0; ai < accepted.Count; ai++)
                 {
-                    if (accepted[ai].Physical is { } ap && ReferenceEquals(ap.File, file))
+                    if (accepted[ai].Physical is { } ap && ReferenceEquals(ap.File, file)
+                        && (ap.ConsumedReservedPages.Count > 0 || ap.ReservedExtentPages.Count > 0 || ap.AllocatedNextExtent))
                     {
-                        count += ap.ConsumedReservedPages.Count;
+                        target.Add(ap);
                     }
                 }
             }
-            return count;
         }
         AcceptOutcome ApplyOne(AcceptedRowChange change)
         {
@@ -7135,14 +7200,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                         MutationOpen.Publication,
                         physical.File.HasOtherRollbackExtentOwner(Locker) ? OtherWorkspaceRollbackExtentDetail : PendingRollbackExtentWriteDetail);
                 }
-                int priorInBatch = physical.ConsumedReservedPages.Count > 0
-                    ? CountInBatchConsumedReserved(physical.File)
-                    : 0;
                 bool exhaustsPriorBlock = physical.ConsumedReservedPages.Count > 0
-                    && ExhaustsSessionReservedExtent(physical.File, physical.ConsumedReservedPages, priorInBatch);
+                    && ExhaustsSessionReservedExtent(physical.File, physical.ConsumedReservedPages, includeActiveBatch: true);
                 if (AllocatesGlobalMapPage(physical)
-                    && ((HasActiveExtentReservation(physical.File, priorInBatch) && !exhaustsPriorBlock)
-                        || (HasReusableExtentSession(physical.File) && !physical.HasReservedExtent && physical.ReservedExtentPages.Count == 0)))
+                    && ((HasActiveExtentReservation(physical.File, includeActiveBatch: true) && !exhaustsPriorBlock)
+                        || (HasReusableExtentSession(physical.File) && !physical.AllocatedNextExtent && physical.ReservedExtentPages.Count == 0)))
                 {
                     return new AcceptOutcome(false, null, MutationOpen.Publication, "allocating a page while a session page-1 extent reservation is pending is not recorded (R-CRASH-1 extent reservation Open)");
                 }
@@ -7152,7 +7214,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation inside BeginTrans is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-accdb)");
                     }
-                    if (HasActiveExtentReservation(physical.File, priorInBatch) && !exhaustsPriorBlock)
+                    if (HasActiveExtentReservation(physical.File, includeActiveBatch: true) && !exhaustsPriorBlock)
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "taking a second session page-1 extent reservation while unused reserved pages remain is not recorded (r-q54-excl-ddl-ix-cmd/second-32page-extent-accdb)");
                     }
@@ -7167,7 +7229,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, "consuming pages from a session page-1 extent reservation inside BeginTrans is not recorded (r-q42-field-rule-and)");
                     }
-                    if (ValidateConsumedReservedPages(physical.File, physical.ConsumedReservedPages, priorInBatch) is { } reserveError)
+                    if (ValidateConsumedReservedPages(physical.File, physical.ConsumedReservedPages, includeActiveBatch: true) is { } reserveError)
                     {
                         return new AcceptOutcome(false, null, MutationOpen.Publication, reserveError);
                     }
@@ -7225,8 +7287,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
 
         AcceptOutcome result;
-        Func<PageCache, int>? prevBatchConsumed = _activeBatchConsumedReserved;
-        _activeBatchConsumedReserved = CountInBatchConsumedReserved;
+        Action<PageCache, List<PhysicalChange>>? prevBatchExtent = _activeBatchExtentChanges;
+        _activeBatchExtentChanges = CollectInBatchExtentChanges;
         try
         {
             result = run(ApplyOne);
@@ -7238,7 +7300,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
         finally
         {
-            _activeBatchConsumedReserved = prevBatchConsumed;
+            _activeBatchExtentChanges = prevBatchExtent;
         }
         if (op.DeferredFailure is { } failedDeferred)
         {
@@ -7465,7 +7527,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             if (AllocatesGlobalMapPage(physical)
                 && !(allowDepth1ExtentInRollback && _frames.Count == 1)
                 && ((HasActiveExtentReservation(file) && !exhaustsPriorBlock)
-                    || (HasReusableExtentSession(file) && !physical.HasReservedExtent && physical.ReservedExtentPages.Count == 0)))
+                    || (HasReusableExtentSession(file) && !physical.AllocatedNextExtent && physical.ReservedExtentPages.Count == 0)))
             {
                 op.Abandon();
                 return new AcceptOutcome(false, null, MutationOpen.Publication, "allocating a page while a page-1 extent reservation is pending in this session is not recorded (R-CRASH-1 extent reservation Open)");
@@ -8115,7 +8177,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 IncrementCount(_unpublishedReservedExtent, physical.File);
             }
-            if (physical.ReservedExtentPages.Count > 0)
+            if (physical.ReservedExtentPages.Count > 0 || physical.AllocatedNextExtent)
             {
                 IncrementCount(_unpublishedReusableExtent, physical.File);
             }
@@ -8161,7 +8223,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 DecrementCount(_unpublishedReservedExtent, physical.File);
             }
-            if (physical.ReservedExtentPages.Count > 0)
+            if (physical.ReservedExtentPages.Count > 0 || physical.AllocatedNextExtent)
             {
                 DecrementCount(_unpublishedReusableExtent, physical.File);
             }

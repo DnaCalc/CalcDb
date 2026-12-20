@@ -1050,9 +1050,12 @@ public sealed class PageAllocator
     /// </list>
     /// Refused by name where no record decides the anchor or block boundary:
     /// <list type="bullet">
-    /// <item>Allocating branch: <c>maxAllocated / 8 != firstFreeBefore / 8</c> (in every recorded case both 49 and 50 lie
-    /// in byte 6 [48..55], so the records do not decide between anchoring on <c>firstFreeBefore / 8</c> vs
-    /// <c>maxAllocated / 8</c> nor what ACE reserves when new chain pages spill into the next map byte).</item>
+    /// <item>Allocating branch: when <paramref name="allowCrossByteWithinBlock"/> is <c>false</c>,
+    /// <c>maxAllocated / 8 != firstFreeBefore / 8</c>; when <c>true</c> (as recorded for catalog allocations in
+    /// <c>SchemaWriter</c> and chain-freeing SQL UPDATE in <c>evidence/r-enc-link/update-pwd-accdb</c>
+    /// <c>a5b498d7f4.a1</c> call 48: <c>firstFreeBefore=183</c> byte 22 allocating pages <c>183, 184</c> byte 23),
+    /// cross-byte allocations within <c>[firstFreeBefore .. blockEnd)</c> are admitted while <c>maxAllocated &gt;= blockEnd</c>
+    /// remains refused by name.</item>
     /// <item>0-allocation branch: <c>firstFreeBefore % 8 == 0</c> (no record observes a 0-allocation reservation at byte
     /// offset 0; all recorded cases start at 49, offset 1) and <c>firstFreeBefore % 8 == 7</c> (<c>(firstFreeBefore + 1) / 8
     /// != firstFreeBefore / 8</c>, where the range leaves its byte and would reserve 3 bytes instead of 4).</item>

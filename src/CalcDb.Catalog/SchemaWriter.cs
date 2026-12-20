@@ -13867,11 +13867,12 @@ public sealed partial class SchemaWriter
         return work.Change(
             _cache,
             releasedAtClose,
-            hasReservedExtent: reservedExtentPages is { Count: > 0 },
+            hasReservedExtent: reservedExtentPages is { Count: > 0 } || allocator.AllocatedNextExtent,
             reservedExtentPages: reservedExtentPages,
             consumedReservedPages: allocator.ConsumedReservedPages,
             allocatedGlobalMapPages: unreservedAlloc ? [.. allocator.AllocatedPages] : null,
-            baseExtentPages: unreservedAlloc ? (usePageCountFloorForBaseExtent ? maxExtent : extent) : 0);
+            baseExtentPages: unreservedAlloc ? (usePageCountFloorForBaseExtent ? maxExtent : extent) : 0,
+            allocatedNextExtent: allocator.AllocatedNextExtent);
     }
 
     /// <summary>MSysObjects as the change set names the table a catalog change writes (no rules: it has no property blob).</summary>
@@ -20634,7 +20635,8 @@ public sealed partial class SchemaWriter
             bool replacesPendingRetiredChain = false,
             IReadOnlyList<uint>? nextPendingRetiredChainPages = null,
             IReadOnlyList<uint>? allocatedGlobalMapPages = null,
-            ulong baseExtentPages = 0)
+            ulong baseExtentPages = 0,
+            bool allocatedNextExtent = false)
         {
             ulong mergedBaseExtent = baseExtentPages;
             if (_baseExtentPages > 0 && (mergedBaseExtent == 0 || _baseExtentPages < mergedBaseExtent))
@@ -20647,6 +20649,7 @@ public sealed partial class SchemaWriter
                 BaseExtentPages = mergedBaseExtent,
                 ReleasedAtClose = MergePages(releasedAtClose, _releasedAtClose),
                 HasReservedExtent = hasReservedExtent || _hasReservedExtent,
+                AllocatedNextExtent = allocatedNextExtent,
                 ReservedExtentPages = MergePages(reservedExtentPages, _reservedExtentPages),
                 ConsumedReservedPages = MergePages(consumedReservedPages, _consumedReservedPages),
                 ReleasedFromPendingClose = MergePages(releasedFromPendingClose, _releasedFromPendingClose),
