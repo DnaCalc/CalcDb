@@ -1,0 +1,112 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q92-ready-gate/dao-foreach-indexes-and-fields-lifetime-mdb",
+  "bookRefs": ["R-DAO-1", "DAO-COLL", "DAO-ID", "R-ACT-1"],
+  "description": "Jet 4 MDB (64) lifetime and release-order probe mirroring VBA For Each ix In db.TableDefs(\"Master\").Indexes: TableDef released before IEnumVARIANT enumeration of Indexes, Indexes released inside enumeration (1-index table T1), Index objects outliving both TableDef and Indexes, TableDefs(\"Master\").Fields and Indexes(\"Code\").Fields enumeration and child lifetime after parent releases, and two consecutive For Each passes over Master.Indexes.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q92-p4-lifetime.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "m0"},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Master (Code TEXT(20), Name TEXT(50), CurrencyCode TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX Code ON Master (Code)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_Name ON Master (Name)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, Label TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q92-p4-lifetime.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "Master"}], "bind": "td1"},
+    {"op": "invoke", "target": "td1", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixs1"},
+    {"op": "release", "target": "td1"},
+    {"op": "enumerate", "target": "ixs1", "bind": "ix1", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix1", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix1", "member": "Unique", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix1", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix1", "member": "IgnoreNulls", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixs1"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "T1"}], "bind": "td2"},
+    {"op": "invoke", "target": "td2", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixs2"},
+    {"op": "release", "target": "td2"},
+    {"op": "enumerate", "target": "ixs2", "bind": "ix2", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix2", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ix2", "member": "Primary", "kind": "propertyGet", "args": []},
+      {"op": "release", "target": "ixs2"}
+    ]},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "Master"}], "bind": "td3"},
+    {"op": "invoke", "target": "td3", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixs3"},
+    {"op": "invoke", "target": "ixs3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Code"}], "bind": "ix3a"},
+    {"op": "invoke", "target": "ixs3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "IX_Name"}], "bind": "ix3b"},
+    {"op": "release", "target": "td3"},
+    {"op": "release", "target": "ixs3"},
+    {"op": "invoke", "target": "ix3a", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ix3a", "member": "Unique", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ix3b", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ix3b", "member": "Unique", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "ix3a"},
+    {"op": "release", "target": "ix3b"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "Master"}], "bind": "td4"},
+    {"op": "invoke", "target": "td4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "flds4"},
+    {"op": "release", "target": "td4"},
+    {"op": "enumerate", "target": "flds4", "bind": "f4", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "f4", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f4", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "f4", "member": "Size", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "flds4", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Code"}], "bind": "f4a"},
+    {"op": "release", "target": "flds4"},
+    {"op": "invoke", "target": "f4a", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "f4a", "member": "Type", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "f4a"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "Master"}], "bind": "td5"},
+    {"op": "invoke", "target": "td5", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixs5"},
+    {"op": "invoke", "target": "ixs5", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Code"}], "bind": "ix5"},
+    {"op": "invoke", "target": "ix5", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "iflds5"},
+    {"op": "release", "target": "td5"},
+    {"op": "release", "target": "ixs5"},
+    {"op": "release", "target": "ix5"},
+    {"op": "enumerate", "target": "iflds5", "bind": "if5", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "if5", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "if5", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "iflds5", "member": "Item", "kind": "methodOrGet", "args": [{"type": "i4", "value": 0}], "bind": "if5a"},
+    {"op": "release", "target": "iflds5"},
+    {"op": "invoke", "target": "if5a", "member": "Name", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "if5a", "member": "Attributes", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "if5a"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "Master"}], "bind": "td6a"},
+    {"op": "invoke", "target": "td6a", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixs6a"},
+    {"op": "release", "target": "td6a"},
+    {"op": "enumerate", "target": "ixs6a", "bind": "ix6a", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix6a", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixs6a"},
+
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [{"type": "bstr", "text": "Master"}], "bind": "td6b"},
+    {"op": "invoke", "target": "td6b", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "ixs6b"},
+    {"op": "release", "target": "td6b"},
+    {"op": "enumerate", "target": "ixs6b", "bind": "ix6b", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ix6b", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ixs6b"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": false}
+  ]
+}

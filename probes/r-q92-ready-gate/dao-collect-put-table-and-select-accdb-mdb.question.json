@@ -1,0 +1,347 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb",
+  "bookRefs": ["R-DAO-1", "DAO-COLL", "DAO-ID", "CUR-EDIT", "R-FMT-1", "R-ERR-1"],
+  "description": "On both ACCDB (128) and Jet 4 MDB (64) with full kept nativeRead snapshots before and after writes: Recordset.Collect (DISPID -8) and Recordset.Fields (DISPID 0 / DISPID_VALUE) PROPERTYPUT on table-type recordsets (Edit+CancelUpdate, Edit+Update, AddNew+Update, ordinal index, no-edit error, missing field error, over-length value error, 1-arg Fields put), read-only table snapshot, SELECT dynaset (Edit+CancelUpdate, Edit+Update, AddNew+Update, AddNew+CancelUpdate, missing field, over-length value), and SELECT snapshot.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q92-p1-collect.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "a0"},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Master (Code TEXT(20), CurrencyCode TEXT(10), Include TEXT(1), Type TEXT(10), Name TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX Code ON Master (Code)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Master (Code, CurrencyCode, Include, Type, Name) VALUES ('NED.JO', 'ZAc', 'Y', 'Share', 'Nedbank')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Master (Code, CurrencyCode, Include, Type, Name) VALUES ('ABG.JO', 'ZAc', 'Y', 'Share', 'Absa')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a0"},
+    {"op": "observeFiles", "label": "accdb-before-writes", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha0", "file": "work:q92-p1-collect.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q92-p1-collect.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "adb"},
+
+    {"op": "invoke", "target": "adb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Master"}, {"type": "i4", "value": 1}], "bind": "atbl"},
+    {"op": "invoke", "target": "atbl", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}]},
+    {"op": "invoke", "target": "atbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}], "bind": "afchk"},
+    {"op": "invoke", "target": "afchk", "member": "Value", "kind": "propertyGet", "args": []},
+    {"op": "release", "target": "afchk"},
+
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "NOEDIT"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae1"},
+    {"op": "forEachItem", "target": "ae1", "bind": "ae1i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae1i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae1i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae1i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae1"},
+
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae2"},
+    {"op": "forEachItem", "target": "ae2", "bind": "ae2i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae2i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae2i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae2i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae2"},
+
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "NOEDIT"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae3"},
+    {"op": "forEachItem", "target": "ae3", "bind": "ae3i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae3i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae3i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae3i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae3"},
+
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae4"},
+    {"op": "forEachItem", "target": "ae4", "bind": "ae4i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae4i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae4i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae4i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae4"},
+
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "X"}]},
+
+    {"op": "invoke", "target": "atbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZZ"}]},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+    {"op": "invoke", "target": "atbl", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "atbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZZ"}]},
+    {"op": "invoke", "target": "atbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "atbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "12345678901"}]},
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "12345678901"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae5"},
+    {"op": "forEachItem", "target": "ae5", "bind": "ae5i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae5i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae5i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae5i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae5"},
+    {"op": "invoke", "target": "atbl", "member": "CancelUpdate", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "atbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZY"}]},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+    {"op": "invoke", "target": "atbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "atbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}, {"type": "bstr", "text": "ZZW"}]},
+    {"op": "invoke", "target": "atbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+
+    {"op": "invoke", "target": "atbl", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZTEST.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "USD"}]},
+    {"op": "invoke", "target": "atbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "ZZTEST.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "atbl", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZLATE.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "GBP"}]},
+    {"op": "invoke", "target": "atbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "ZZLATE.JO"}]},
+    {"op": "invoke", "target": "atbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "atbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "atbl", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "atbl"},
+
+    {"op": "invoke", "target": "adb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Master"}, {"type": "i4", "value": 4}], "bind": "asnap"},
+    {"op": "invoke", "target": "asnap", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae6"},
+    {"op": "forEachItem", "target": "ae6", "bind": "ae6i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae6i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae6i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae6i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae6"},
+    {"op": "invoke", "target": "asnap", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "asnap", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "asnap", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "asnap"},
+
+    {"op": "invoke", "target": "adb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM Master WHERE Code='NED.JO'"}, {"type": "i4", "value": 2}], "bind": "asel"},
+    {"op": "invoke", "target": "asel", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZX"}]},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+    {"op": "invoke", "target": "asel", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "asel", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZE"}]},
+    {"op": "invoke", "target": "asel", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "asel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZTEST2.JO"}]},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "EUR"}]},
+    {"op": "invoke", "target": "asel", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "asel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZCANCEL.JO"}]},
+    {"op": "invoke", "target": "asel", "member": "CancelUpdate", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "asel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZLATE2.JO"}]},
+    {"op": "invoke", "target": "asel", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "JPY"}]},
+    {"op": "invoke", "target": "asel", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "asel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae7"},
+    {"op": "forEachItem", "target": "ae7", "bind": "ae7i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae7i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae7i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae7i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae7"},
+    {"op": "invoke", "target": "asel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "123456789012345678901"}]},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "ae8"},
+    {"op": "forEachItem", "target": "ae8", "bind": "ae8i", "maxItems": 8, "body": [
+      {"op": "invoke", "target": "ae8i", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae8i", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ae8i", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ae8"},
+    {"op": "invoke", "target": "asel", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "asel", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "asel"},
+
+    {"op": "invoke", "target": "adb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM Master WHERE Code='NED.JO'"}, {"type": "i4", "value": 4}], "bind": "aselsnap"},
+    {"op": "invoke", "target": "aselsnap", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "aselsnap", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "aselsnap", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "aselsnap"},
+
+    {"op": "invoke", "target": "adb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Code, CurrencyCode FROM Master ORDER BY Code ASC"}, {"type": "i4", "value": 4}], "bind": "achk"},
+    {"op": "loopUntil", "target": "achk", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "achk", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "achk", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "achk", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "achk", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "achk"},
+
+    {"op": "invoke", "target": "adb", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "adb"},
+    {"op": "observeFiles", "label": "accdb-after-writes", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha1", "file": "work:q92-p1-collect.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha1"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q92-p1-collect.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "m0"},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE Master (Code TEXT(20), CurrencyCode TEXT(10), Include TEXT(1), Type TEXT(10), Name TEXT(50))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE UNIQUE INDEX Code ON Master (Code)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Master (Code, CurrencyCode, Include, Type, Name) VALUES ('NED.JO', 'ZAc', 'Y', 'Share', 'Nedbank')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO Master (Code, CurrencyCode, Include, Type, Name) VALUES ('ABG.JO', 'ZAc', 'Y', 'Share', 'Absa')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m0"},
+    {"op": "observeFiles", "label": "mdb-before-writes", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm0", "file": "work:q92-p1-collect.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q92-p1-collect.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "mdb"},
+
+    {"op": "invoke", "target": "mdb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Master"}, {"type": "i4", "value": 1}], "bind": "mtbl"},
+    {"op": "invoke", "target": "mtbl", "member": "Index", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "NOEDIT"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "NOEDIT"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "X"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZZ"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+    {"op": "invoke", "target": "mtbl", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZZ"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZY"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "NED.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZTEST.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "USD"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "ZZTEST.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZLATE.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "GBP"}]},
+    {"op": "invoke", "target": "mtbl", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Seek", "kind": "method", "args": [{"type": "bstr", "text": "="}, {"type": "bstr", "text": "ZZLATE.JO"}]},
+    {"op": "invoke", "target": "mtbl", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "mtbl", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "mtbl", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mtbl"},
+
+    {"op": "invoke", "target": "mdb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "Master"}, {"type": "i4", "value": 4}], "bind": "msnap"},
+    {"op": "invoke", "target": "msnap", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "msnap", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "msnap", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "msnap"},
+
+    {"op": "invoke", "target": "mdb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM Master WHERE Code='NED.JO'"}, {"type": "i4", "value": 2}], "bind": "msel"},
+    {"op": "invoke", "target": "msel", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZX"}]},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+    {"op": "invoke", "target": "msel", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "msel", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "ZZE"}]},
+    {"op": "invoke", "target": "msel", "member": "Update", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "CurrencyCode"}]},
+
+    {"op": "invoke", "target": "msel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZTEST2.JO"}]},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "EUR"}]},
+    {"op": "invoke", "target": "msel", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "msel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZCANCEL.JO"}]},
+    {"op": "invoke", "target": "msel", "member": "CancelUpdate", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "msel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "ZZLATE2.JO"}]},
+    {"op": "invoke", "target": "msel", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "JPY"}]},
+    {"op": "invoke", "target": "msel", "member": "Update", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "msel", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "NoSuch"}, {"type": "bstr", "text": "X"}]},
+    {"op": "invoke", "target": "msel", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Code"}, {"type": "bstr", "text": "123456789012345678901"}]},
+    {"op": "invoke", "target": "msel", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "msel", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "msel"},
+
+    {"op": "invoke", "target": "mdb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM Master WHERE Code='NED.JO'"}, {"type": "i4", "value": 4}], "bind": "mselsnap"},
+    {"op": "invoke", "target": "mselsnap", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "mselsnap", "member": "Fields", "kind": "propertyPut", "args": [{"type": "bstr", "text": "CurrencyCode"}, {"type": "bstr", "text": "RO"}]},
+    {"op": "invoke", "target": "mselsnap", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mselsnap"},
+
+    {"op": "invoke", "target": "mdb", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Code, CurrencyCode FROM Master ORDER BY Code ASC"}, {"type": "i4", "value": 4}], "bind": "mchk"},
+    {"op": "loopUntil", "target": "mchk", "member": "EOF", "maxIterations": 16, "body": [
+      {"op": "invoke", "target": "mchk", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "mchk", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "mchk", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "mchk", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mchk"},
+
+    {"op": "invoke", "target": "mdb", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mdb"},
+    {"op": "observeFiles", "label": "mdb-after-writes", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm1", "file": "work:q92-p1-collect.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm1"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
