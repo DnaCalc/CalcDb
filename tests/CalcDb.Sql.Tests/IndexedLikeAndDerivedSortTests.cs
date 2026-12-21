@@ -266,8 +266,10 @@ public sealed class IndexedLikeAndDerivedSortTests(ITestOutputHelper output)
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_A_K ON A (K)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("INSERT INTO A (ID, K, P) VALUES (1, 'a-b', 'a*')", db).Succeeded);
 
-        // Unique, compound, and Memo leading indexes refuse at bind time with NotModelled.IndexedLike.
-        AssertBindNotModelled(db, "SELECT ID FROM U WHERE K LIKE 'a*'", "NotModelled.IndexedLike");
+        // Single-column ascending unique Text index now admits prefix LIKE (evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb),
+        // while prefix NOT LIKE on U, compound indexes (C), and Memo leading indexes (M) refuse at bind time with NotModelled.IndexedLike.
+        Assert.Equal([], ReadIds(db, "SELECT ID FROM U WHERE K LIKE 'a*'", ResultKind.Snapshot));
+        AssertBindNotModelled(db, "SELECT ID FROM U WHERE K NOT LIKE 'a*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT ID FROM C WHERE K LIKE 'a*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT ID FROM M WHERE K LIKE 'a*'", "NotModelled.IndexedLike");
 
