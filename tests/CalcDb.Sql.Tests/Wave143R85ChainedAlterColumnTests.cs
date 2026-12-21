@@ -169,7 +169,7 @@ public sealed class Wave143R85ChainedAlterColumnTests
         // Unrecorded Memo conversions:
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M TEXT(20)", "NotModelled.SchemaWriter"); // MEMO -> TEXT
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M LONG", "NotModelled.SchemaWriter"); // MEMO -> LONG
-        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M DOUBLE", "NotModelled.SchemaWriter"); // MEMO -> DOUBLE
+        ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M DOUBLE", "NotModelled.SchemaWriter"); // MEMO -> DOUBLE on non-numeric 'memo'
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M MEMO", "NotModelled.DdlAlterTable"); // MEMO -> MEMO no-op
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M MEMO NOT NULL", "NotModelled.SchemaWriter"); // MEMO SetRequired
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN M MEMO NULL", "NotModelled.SchemaWriter"); // MEMO ClearRequired
@@ -180,7 +180,9 @@ public sealed class Wave143R85ChainedAlterColumnTests
         ExpectRefused(db, "ALTER TABLE T ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter", ActionErrorSource.Ado); // ADO route TEXT -> MEMO
         ExpectRefused(db, "ALTER TABLE TComp ALTER COLUMN C MEMO", "NotModelled.SchemaWriter"); // compressed TEXT -> MEMO
         ExpectRefused(db, "ALTER TABLE TBig ALTER COLUMN BigTxt MEMO", "NotModelled.SchemaWriter"); // >64 raw bytes TEXT -> off-page LVAL MEMO
-        ExpectRefused(db, "ALTER TABLE TLv ALTER COLUMN Code MEMO", "NotModelled.SchemaWriter"); // existing LvProp + TEXT -> MEMO
+        // ColumnValues-only LvProp + TEXT -> MEMO is now recorded in evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1 p2->p3);
+        // ObjectValues LvProp (CHECK constraint) + TEXT -> MEMO stays refused by name.
+        ExpectRefused(db, "ALTER TABLE TChk ALTER COLUMN Code MEMO", "NotModelled.SchemaWriter"); // existing ObjectValues LvProp + TEXT -> MEMO
         ExpectRefused(db, "ALTER TABLE TFixedTxt ALTER COLUMN FixCode MEMO", "NotModelled.SchemaWriter"); // fixed-width NCHAR -> MEMO
         ExpectRefused(db, "ALTER TABLE TDelMap ALTER COLUMN [Note] MEMO", "NotModelled.SchemaWriter"); // map page with deleted slot + TEXT -> MEMO
 

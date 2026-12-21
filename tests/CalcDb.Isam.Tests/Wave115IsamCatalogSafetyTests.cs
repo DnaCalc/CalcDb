@@ -20,7 +20,7 @@ namespace CalcDb.Isam.Tests;
 /// <list type="bullet">
 ///   <item><c>BUG-CRB-054</c> (<c>W-04/cursor-algorithms</c>, <c>W-05/shared-write</c>, <c>II-03 §3</c>, <c>II-05 §7</c>,
 ///   <c>II-07 §11</c>, <c>II-09 §§21–24</c>, <c>R-CURSOR-1 CUR-POP</c>): non-finite <c>PercentPosition</c> guards,
-///   <see cref="IndexNavigator"/> stale-ordinal &amp; <c>AtLeafFraction</c> guards, <see cref="UsageMaps"/> indirect bitmap
+///   <see cref="IndexNavigator"/> stale-ordinal &amp; <c>AtLeafPosition24</c> guards, <see cref="UsageMaps"/> indirect bitmap
 ///   header &amp; duplicate/cyclic pointer validation, <see cref="SharedWriteCoordinator.PreparePublicationProgram"/> local
 ///   lock leak cleanup, and <see cref="ExternalCursorLifetime.InvokeWithRevalidation"/> stale <c>BoundSchemaGeneration</c> check.</item>
 ///   <item>CP31 <c>SchemaTableFlagsMismatch</c> (<c>R-COMPLEX-1</c>): ACE 16 <c>MSysObjects.Flags</c> (<c>0x800A0000</c> for
@@ -285,7 +285,7 @@ public sealed class Wave115IsamCatalogSafetyTests
     }
 
     [Fact]
-    public void BUG_CRB_054_IndexNavigator_stale_ordinals_interior_page_and_AtLeafFraction_infinity_clamp()
+    public void BUG_CRB_054_IndexNavigator_stale_ordinals_interior_page_and_AtLeafPosition24_bounds_clamp()
     {
         byte[] db = BuildSimpleTableDb(5);
         using var mem = new MemoryDatabaseFile(db, D.PageSize);
@@ -334,17 +334,14 @@ public sealed class Wave115IsamCatalogSafetyTests
         Assert.Equal(first, nav.Revalidate(first));
         Assert.Null(nav.LastFailure);
 
-        // AtLeafFraction guards non-finite values and clamps large finite doubles >= 2^31 to last non-empty entry.
-        Assert.Null(nav.AtLeafFraction(double.NaN));
-        Assert.Null(nav.AtLeafFraction(double.PositiveInfinity));
-        Assert.Null(nav.AtLeafFraction(double.NegativeInfinity));
+        // AtLeafPosition24 clamps out-of-range leaf ordinals and 24-bit remainders safely without wrapping.
+        Assert.Equal(first, nav.AtLeafPosition24(-1, 0));
+        Assert.Equal(first, nav.AtLeafPosition24(int.MinValue, -1));
+        Assert.Equal(first, nav.AtLeafPosition24(0, -100));
 
-        IndexPosition? clampedHigh = nav.AtLeafFraction(3_000_000_000.0); // >= 2^31 (previously wrapped to int.MinValue -> leaf 0)
+        IndexPosition? clampedHigh = nav.AtLeafPosition24(int.MaxValue, 0xFFFFFF);
         Assert.Equal(last, clampedHigh);
-        Assert.Equal(last, nav.AtLeafFraction(double.MaxValue));
-
-        IndexPosition? clampedLow = nav.AtLeafFraction(-1e20);
-        Assert.Equal(first, clampedLow);
+        Assert.Equal(last, nav.AtLeafPosition24(1_000_000, long.MaxValue));
     }
 
     [Fact]

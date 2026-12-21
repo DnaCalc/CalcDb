@@ -995,7 +995,9 @@ internal static class TextKeys
                     // General – Legacy writes one placeholder per primary letter in an expansion (Æé, æé, Œé, ße, ĳé keep two
                     // before é's 0E, r-sort-3c/create-accdb), whereas 2-byte single punctuation/symbol weights such as '_' (2B 03,
                     // first byte < 0x4A) write one placeholder (r-q63-ready-gate 0185fad55b.a1 TBig P53/P54).
-                    // General (1033/1) always writes one (r-sort-3/create-version-256).
+                    // General (1033/1) writes one placeholder per 2-byte primary weight in a multi-weight expansion (Æé, Œé keep
+                    // two 02 placeholders before é's 0E: evidence/r-q90-ready-gate/sort-kana-and-general97-write-keys-accdb-mdb
+                    // 72f3b3a08e.a1 p1-256).
                     int placeholders = sort.SimplePlaceholderCount(in r);
                     secondary.Slice(s, placeholders).Fill(Placeholder);
                     s += placeholders;

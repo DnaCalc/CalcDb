@@ -174,7 +174,9 @@ public sealed class SortDescriptor
     /// <summary>
     /// Number of positional offsets and secondary placeholders emitted for a <see cref="TextRecordClass.Simple"/> unit:
     /// General – Legacy writes one per primary letter in a Latin expansion (0x4A..0x78), whereas 2-byte punctuation/symbol
-    /// weights (e.g. '_') and General (1033/1) write 1.
+    /// weights (e.g. '_') write 1; General (1033/1) writes one per 2-byte primary weight in a multi-weight expansion
+    /// (e.g. Æ 0E 02 0E 21 and Œ 0E 7C 0E 21 write 2 placeholders before é's 0E:
+    /// <c>evidence/r-q90-ready-gate/sort-kana-and-general97-write-keys-accdb-mdb</c> <c>72f3b3a08e.a1</c> <c>p1-256</c>).
     /// </summary>
     public int SimplePlaceholderCount(char c) => SimplePlaceholderCount(in RecordOf(c));
 
@@ -187,6 +189,10 @@ public sealed class SortDescriptor
             {
                 return r.InlineLength;
             }
+        }
+        else if (Family == TextSortFamily.General && r.InlineLength >= 4 && (r.InlineLength & 1) == 0)
+        {
+            return r.InlineLength / 2;
         }
         return 1;
     }

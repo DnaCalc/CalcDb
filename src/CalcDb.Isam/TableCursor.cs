@@ -1033,7 +1033,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             }
             if (dLeaves > 1)
             {
-                return (float)(100.0 * (dLeafOrd + ((double)Math.Max(dEntryOrd - 1, 0) / dLeafCount)) / dLeaves);
+                return MultiLeafPercentPosition(dLeafOrd, dEntryOrd, dLeafCount, dLeaves);
             }
             return SingleLeafPercentPosition(dEntryOrd, dLeafCount, RecordCount);
         }
@@ -1051,9 +1051,7 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             }
             if (leafCount > 1)
             {
-                // R-CURSOR-1 CUR-POP (evidence/r-q55-cat-pct/pct-sparse-and-indexed, DL.IX_K):
-                // multi-leaf indexed scale is 100 * (k + max(r - 1, 0) / l) / N_leaves.
-                return (float)(100.0 * (leafOrdinal + ((double)Math.Max(entryOrdinal - 1, 0) / leafEntryCount)) / leafCount);
+                return MultiLeafPercentPosition(leafOrdinal, entryOrdinal, leafEntryCount, leafCount);
             }
             return SingleLeafPercentPosition(entryOrdinal, leafEntryCount, RecordCount);
         }
@@ -1064,6 +1062,25 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             return null;
         }
         return (float)(100.0 * ((double)page * live + rank) / ((double)scan.PageCount * live));
+    }
+
+    // R-CURSOR-1 CUR-POP (evidence/r-q90-ready-gate/percent-position-multileaf-index-accdb a9f9988558.a1 p1 TMulti.IX_K,
+    // evidence/r-q55-cat-pct/pct-sparse-and-indexed DL.IX_K): on a multi-leaf index, ACE 16 computes the 24-bit fixed-point
+    // B-tree position pos24 = (leafOrdinal * 0xFFFFFF) / N_leaves + (entryOrdinal * (0xFFFFFF / N_leaves)) / leafEntryCount,
+    // then quantizes to totalScale = N_leaves * leafEntryCount via rank = (pos24 * totalScale) / 0xFFFFFF.
+    private static float MultiLeafPercentPosition(int leafOrdinal, int entryOrdinal, int leafEntryCount, int leafCount)
+    {
+        if (leafCount <= 0 || leafEntryCount <= 0)
+        {
+            return 0f;
+        }
+        long leafSpan = 0xFFFFFFL / leafCount;
+        long pLeaf = ((long)leafOrdinal * 0xFFFFFFL) / leafCount;
+        long pEntry = ((long)entryOrdinal * leafSpan) / leafEntryCount;
+        long pos24 = pLeaf + pEntry;
+        long totalScale = (long)leafCount * leafEntryCount;
+        long rank = (pos24 * totalScale) / 0xFFFFFFL;
+        return (float)(100.0 * rank / totalScale);
     }
 
     // R-CURSOR-1 CUR-POP (evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb 6f38ad30ea.a1 S3-S10,
@@ -1114,12 +1131,30 @@ public sealed class TableCursor : IRecordCursor, IRowPositioned, IMutableCursor
             }
             if (leafCount > 1)
             {
-                double t = percent * (double)leafCount / 100.0;
-                if (t < 0 || t > leafCount)
+                double target = Math.Truncate(percent * (double)recordCount / 100.0);
+                if (percent < 0f || percent > 100f || target < 0 || target > recordCount)
                 {
                     return CursorFailure.OutOfRange;
                 }
-                IndexPosition? leafHit = percent >= 100f ? index.Last() : index.AtLeafFraction(t);
+                // R-CURSOR-1 CUR-POP (evidence/r-q90-ready-gate/percent-position-multileaf-index-accdb a9f9988558.a1,
+                // evidence/r-q55-cat-pct/pct-sparse-and-indexed DL.IX_K):
+                // ACE 16 quantizes m = trunc(percent * RecordCount / 100) into 24-bit fixed point
+                // p24 = (m << 24) / RecordCount, selects leaf k = (p24 * N_leaves) >> 24, and lands on entry
+                // min((rem24 * (2 * leafEntries + 1)) >> 25, leafEntries - 1) where rem24 = (p24 * N_leaves) & 0xFFFFFF.
+                long m = (long)target;
+                IndexPosition? leafHit;
+                if (m >= recordCount)
+                {
+                    leafHit = index.Last();
+                }
+                else
+                {
+                    long p24 = (m << 24) / recordCount;
+                    long scaled = p24 * leafCount;
+                    int leafOrd = (int)(scaled >> 24);
+                    long rem24 = scaled & 0xFFFFFFL;
+                    leafHit = index.AtLeafPosition24(leafOrd, rem24);
+                }
                 if (leafHit is null && index.LastFailure is null)
                 {
                     return CursorFailure.OutOfRange;
