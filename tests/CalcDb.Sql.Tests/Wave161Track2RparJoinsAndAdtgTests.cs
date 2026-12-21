@@ -151,10 +151,14 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         AssertDerivedRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k");
 
         var errDb = new SqlFixture(Par1ErrorSha);
-        // Multi-page unrecorded neighbours: RIGHT JOIN, comma join, LEFT JOIN with extra WHERE, unordered TOP, DISTINCTROW, ForwardOnly, Dynaset with extra WHERE.
+        // Multi-page unrecorded neighbours: RIGHT JOIN, comma join, LEFT JOIN with extra WHERE, single-page-outer LEFT JOIN,
+        // multi-page LEFT JOIN where outer PK order != physical storage order (OT2 LEFT JOIN JL), unordered TOP, DISTINCTROW,
+        // ForwardOnly, and Dynaset with extra WHERE.
         AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER RIGHT JOIN SM ON ER.id = SM.id", ResultKind.Snapshot);
         AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER, SM WHERE ER.id = SM.id", ResultKind.Snapshot);
         AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER LEFT JOIN SM ON ER.id = SM.id WHERE ER.zm > 0", ResultKind.Snapshot);
+        AssertRowOrderRefused(errDb, "SELECT SM.id, ER.id FROM SM LEFT JOIN ER ON SM.id = ER.id", ResultKind.Snapshot);
+        AssertRowOrderRefused(orderDb, "SELECT OT2.pk, JL.id FROM OT2 LEFT JOIN JL ON OT2.pk = JL.id", ResultKind.Snapshot);
         AssertOpenNotModelled(errDb, "SELECT TOP 5 ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", "NotModelled.JoinTop");
         AssertRowOrderRefused(errDb, "SELECT DISTINCTROW ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.Snapshot);
         AssertRowOrderRefused(errDb, "SELECT ER.id, SM.id FROM ER INNER JOIN SM ON ER.id = SM.id", ResultKind.ForwardOnly);
@@ -185,16 +189,34 @@ public sealed class Wave161Track2RparJoinsAndAdtgTests
         }
         AssertRowOrderRefused(db, "SELECT S4.ID, S8.ID FROM S4 INNER JOIN S8 ON S4.K = S8.K", ResultKind.Snapshot);
 
-        // 3. Unindexed >= 16-row inner containing a Null join key stays refused.
+        // 3. Unindexed >= 16-row inner with outer < 16 rows (4 x 16) or containing a Null join key stays refused (Gate 4 Finding 2).
+        Assert.True(ActionExecutor.Execute("CREATE TABLE U16 (ID LONG CONSTRAINT PK_U16 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE TABLE N16 (ID LONG CONSTRAINT PK_N16 PRIMARY KEY, K LONG)", db).Succeeded);
         for (int i = 1; i <= 16; i++)
         {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO U16 VALUES ({i}, {i % 2})", db).Succeeded);
             string kv = i == 16 ? "Null" : (i % 2).ToString();
             Assert.True(ActionExecutor.Execute($"INSERT INTO N16 VALUES ({i}, {kv})", db).Succeeded);
         }
+        AssertRowOrderRefused(db, "SELECT S4.ID, U16.ID FROM S4 INNER JOIN U16 ON S4.K = U16.K", ResultKind.Snapshot);
         AssertRowOrderRefused(db, "SELECT S4.ID, N16.ID FROM S4 INNER JOIN N16 ON S4.K = N16.K", ResultKind.Snapshot);
 
-        // 4. Descending index on inner side stays refused.
+        // 4. Multi-page non-PK UNIQUE index join stays refused (Gate 4 Finding 1).
+        Assert.True(ActionExecutor.Execute("CREATE TABLE MP1 (ID LONG, U LONG, PAD TEXT(120))", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX IX_MP1_U ON MP1 (U)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE TABLE SP1 (ID LONG, U LONG)", db).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX IX_SP1_U ON SP1 (U)", db).Succeeded);
+        for (int i = 1; i <= 40; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO MP1 VALUES ({i}, {i}, Space(100))", db).Succeeded);
+        }
+        for (int i = 1; i <= 10; i++)
+        {
+            Assert.True(ActionExecutor.Execute($"INSERT INTO SP1 VALUES ({i}, {i})", db).Succeeded);
+        }
+        AssertRowOrderRefused(db, "SELECT MP1.U, SP1.U FROM MP1 INNER JOIN SP1 ON MP1.U = SP1.U", ResultKind.Snapshot);
+
+        // 5. Descending index on inner side stays refused.
         Assert.True(ActionExecutor.Execute("CREATE TABLE D16 (ID LONG CONSTRAINT PK_D16 PRIMARY KEY, K LONG)", db).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_D16_K ON D16 (K DESC)", db).Succeeded);
         for (int i = 1; i <= 16; i++)

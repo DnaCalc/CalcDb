@@ -198,7 +198,6 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
 
         int exactMatches = 0;
         int outerMatches = 0;
-        int unindexedInnerDiffs = 0;
 
         foreach (string bind in bindOrder)
         {
@@ -229,7 +228,6 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
 
         Assert.Equal(20, outerMatches);
         Assert.Equal(20, exactMatches);
-        Assert.Equal(0, unindexedInnerDiffs);
     }
 
     private static string[] ReadPairs(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)

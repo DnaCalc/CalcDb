@@ -5297,10 +5297,12 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     || count0 != count1);
             // evidence/r-par-1/err-join-excludes-bad-row (f95939f5c0.a1 calls j1..j4):
             // unordered Snapshot two-table LONG INNER/LEFT equality JoinNode (no TOP/DISTINCTROW/GROUP BY/ORDER BY/subqueries)
-            // where both sides have unique ascending single-column non-IgnoreNulls indexes on the join key, at least one side
-            // is single-page, INNER has distinct row counts (with optional single-table unindexed WHERE), and LEFT has no extra WHERE.
-            bool oneSideSinglePage = readers[0]!.Scan.Navigator.PageCount <= 1 || readers[1]!.Scan.Navigator.PageCount <= 1;
-            bool isRecordedMultiPageUniquePkTwoTableLongJoin = kind == ResultKind.Snapshot
+            // where both sides have single-column ascending non-IgnoreNulls PRIMARY KEY indexes on the join key,
+            // INNER has single-page outer (smaller row count) with multi-page inner (optional single-table unindexed WHERE),
+            // and LEFT has multi-page outer whose PK order matches physical storage order with single-page inner and no extra WHERE.
+            bool outerSinglePage = readers[outerSlot]!.Scan.Navigator.PageCount <= 1;
+            bool innerSinglePage = readers[innerSlot]!.Scan.Navigator.PageCount <= 1;
+            bool isRecordedMultiPagePkTwoTableLongJoin = kind == ResultKind.Snapshot
                 && !derived
                 && !plan.Grouped
                 && plan.Predicate == SelectPredicate.All
@@ -5308,20 +5310,30 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Order.Count == 0
                 && plan.Subqueries.Count == 0
                 && !singlePage
-                && oneSideSinglePage
                 && plan.Tree is JoinNode
                 && isNonCalcLongEquality
                 && !two.WhereTouchesBothOrIndexed
                 && two.LeftIndex is { Columns: [{ Ascending: true }] } leftPk
                 && !two.AmbiguousLeftIndex
-                && leftPk.Unique(idxRules)
                 && !leftPk.IgnoreNulls(idxRules)
+                && IsPrimaryKeyIndex(plan.Sources[0].Table, leftPk, idxRules)
                 && two.RightIndex is { Columns: [{ Ascending: true }] } rightPk
                 && !two.AmbiguousRightIndex
-                && rightPk.Unique(idxRules)
                 && !rightPk.IgnoreNulls(idxRules)
-                && ((two.Form == TwoTableJoinForm.InnerEquality && count0 != count1)
-                    || (two.Form == TwoTableJoinForm.LeftEquality && !two.HasExtraWhere));
+                && IsPrimaryKeyIndex(plan.Sources[1].Table, rightPk, idxRules)
+                && ((two.Form == TwoTableJoinForm.InnerEquality && count0 != count1 && outerSinglePage && !innerSinglePage)
+                    || (two.Form == TwoTableJoinForm.LeftEquality && !two.HasExtraWhere && !outerSinglePage && innerSinglePage));
+            if (isRecordedMultiPagePkTwoTableLongJoin && two.Form == TwoTableJoinForm.LeftEquality)
+            {
+                if (!IndexMatchesPhysicalOrder(outerSlot, two.LeftIndex!, outerRows, out failure))
+                {
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
+                    isRecordedMultiPagePkTwoTableLongJoin = false;
+                }
+            }
             List<RowId> innerRows;
             bool innerOrderKnown;
             bool unindexedInnerTempSorted = false;
@@ -5367,12 +5379,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     innerOrderKnown = false;
                 }
             }
-            else if ((isRecordedOrderedTwoTableInnerLongJoin || isRecordedSinglePageTwoTableLongJoin) && innerStorage.Count >= 16)
+            else if ((isRecordedOrderedTwoTableInnerLongJoin || (isRecordedSinglePageTwoTableLongJoin && outerRows.Count >= 16))
+                && innerStorage.Count >= 16)
             {
                 // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1 calls g1..g5: JL INNER JOIN JR)
                 // and evidence/r-par-1/order-join-duplicate-matches (eb3683de21.a1 calls j1..j5, j8, j14):
-                // for an unindexed >= 16-row inner side of a LONG equality join, ACE 16 sorts the inner table
-                // on its join key with ApplyAceQuicksort (temp index build) before probing each outer row.
+                // for an unindexed >= 16-row inner side of a LONG equality join (with >= 16-row outer side),
+                // ACE 16 sorts the inner table on its join key with ApplyAceQuicksort (temp index build) before probing.
                 ColumnDescriptor innerKeyCol = innerSlot == 0 ? two.LeftKey! : two.RightKey!;
                 RowReader innerReader = readers[innerSlot]!;
                 var innerKeys = new long[innerStorage.Count];
@@ -5449,7 +5462,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             bool identifiedRecordedSinglePageLong = isRecordedSinglePageTwoTableLongJoin
                 && innerOrderKnown
                 && (innerIndex is not null ? innerIndexValidAsc : unindexedInnerTempSorted);
-            bool identifiedRecordedMultiPagePk = isRecordedMultiPageUniquePkTwoTableLongJoin && innerOrderKnown;
+            bool identifiedRecordedMultiPagePk = isRecordedMultiPagePkTwoTableLongJoin && innerOrderKnown;
             _joinOrderIdentified = identifiedSmallSinglePage
                 || identifiedRecordedSinglePageLong
                 || identifiedRecordedMultiPagePk;
@@ -11759,6 +11772,43 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 default:
                     return ScalarLiterals.Null;
             }
+        }
+
+        private static bool IsPrimaryKeyIndex(TableDefinition table, PhysicalIndex index, IndexDescriptorRules idxRules)
+        {
+            foreach (LogicalIndex li in table.LogicalIndexes)
+            {
+                if (li.IndexType == idxRules.PrimaryKeyType && li.PhysicalNumber == index.Number)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool IndexMatchesPhysicalOrder(int slot, PhysicalIndex index, IReadOnlyList<RowId> physicalRows, out SqlFailure? failure)
+        {
+            failure = null;
+            if (physicalRows.Count <= 1)
+            {
+                return true;
+            }
+            if (!WalkIndexRows(slot, index, physicalRows.Count, out List<RowId>? indexRows, out failure))
+            {
+                return false;
+            }
+            if (indexRows is null || indexRows.Count != physicalRows.Count)
+            {
+                return false;
+            }
+            for (int i = 0; i < physicalRows.Count; i++)
+            {
+                if (indexRows[i] != physicalRows[i])
+                {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 }

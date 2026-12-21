@@ -266,12 +266,14 @@ internal static unsafe class AdoAdtgCodec
     {
         refusal = null;
         bool hasBaseTable = data.IsUpdatable && !string.IsNullOrEmpty(data.BaseTableName);
-        if (hasBaseTable)
+        if (data.IsUpdatable)
         {
             foreach (PersistedColumn col in data.Columns)
             {
-                if (string.IsNullOrEmpty(col.BaseTableName)
-                    || !string.Equals(col.BaseTableName, data.BaseTableName, StringComparison.OrdinalIgnoreCase))
+                if (hasBaseTable
+                    ? (string.IsNullOrEmpty(col.BaseTableName)
+                        || !string.Equals(col.BaseTableName, data.BaseTableName, StringComparison.OrdinalIgnoreCase))
+                    : !string.IsNullOrEmpty(col.BaseTableName))
                 {
                     refusal = Failure.NotModelled(
                         "NotModelled.AdoPersistAdtgMultiTable",
@@ -544,6 +546,10 @@ internal static unsafe class AdoAdtgCodec
                     {
                         sawResultDescriptor = true;
                     }
+                    else if (token == TokenRowsetProperties && TryParseRowsetPropertiesUpdatable(bytes.Slice(pos, len)))
+                    {
+                        isUpdatable = true;
+                    }
                     pos += len;
                     continue;
                 }
@@ -614,10 +620,20 @@ internal static unsafe class AdoAdtgCodec
                     {
                         goto Invalid;
                     }
+                    OwnedVariant[] orig;
+                    try
+                    {
+                        orig = CloneVariants(vals!);
+                    }
+                    catch
+                    {
+                        DisposeVariants(vals!);
+                        throw;
+                    }
                     rows.Add(new PersistedRow(
                         ClientRowState.Clean,
                         vals!,
-                        CloneVariants(vals!),
+                        orig,
                         new bool[columns.Count],
                         stagingOrder: 0));
                     continue;
@@ -629,11 +645,9 @@ internal static unsafe class AdoAdtgCodec
                     {
                         goto Invalid;
                     }
+                    // Transfer Clean row's Current/Original ownership directly into Deleted (zero re-clone, zero leak).
                     PersistedRow prev = rows[^1];
-                    OwnedVariant[] orig = CloneVariants(prev.Original);
-                    OwnedVariant[] cur = CloneVariants(prev.Original);
-                    prev.Dispose();
-                    rows[^1] = new PersistedRow(ClientRowState.Deleted, cur, orig, new bool[columns.Count], ++stagingOrder);
+                    rows[^1] = new PersistedRow(ClientRowState.Deleted, prev.Current, prev.Original, new bool[columns.Count], ++stagingOrder);
                     isUpdatable = true;
                     continue;
                 }
@@ -649,33 +663,56 @@ internal static unsafe class AdoAdtgCodec
                     {
                         goto Invalid;
                     }
-                    PersistedRow prev = rows[^1];
-                    OwnedVariant[] orig = CloneVariants(prev.Original);
-                    OwnedVariant[] current = CloneVariants(prev.Original);
-                    bool[] modified = new bool[columns.Count];
                     for (int i = 0; i < columns.Count; i++)
                     {
-                        if (nonNullMask![i])
+                        if (nonNullMask![i] && nullMask![i])
                         {
+                            goto Invalid;
+                        }
+                        if (nullMask![i])
+                        {
+                            DisposeRows(rows);
+                            error = Failure.NotModelled(
+                                "NotModelled.AdoPersistAdtgUpdateToNull",
+                                $"ADTG decode of pending update setting column '{columns[i].Name}' to Null is not recorded");
+                            return false;
+                        }
+                    }
+                    PersistedRow prev = rows[^1];
+                    OwnedVariant[]? current = null;
+                    try
+                    {
+                        current = CloneVariants(prev.Original);
+                        bool[] modified = new bool[columns.Count];
+                        for (int i = 0; i < columns.Count; i++)
+                        {
+                            if (!nonNullMask![i])
+                            {
+                                continue;
+                            }
                             if (!TryReadValue(bytes, ref pos, columns[i], out OwnedVariant? v))
                             {
-                                DisposeVariants(orig);
                                 DisposeVariants(current);
+                                current = null;
                                 goto Invalid;
                             }
                             current[i].Dispose();
                             current[i] = v!;
                             modified[i] = true;
                         }
-                        else if (nullMask![i])
-                        {
-                            current[i].Dispose();
-                            current[i] = OwnedVariant.Null();
-                            modified[i] = true;
-                        }
+                        // Transfer prev.Original ownership; dispose only superseded prev.Current.
+                        DisposeVariants(prev.Current);
+                        rows[^1] = new PersistedRow(ClientRowState.Modified, current, prev.Original, modified, ++stagingOrder);
+                        current = null;
                     }
-                    prev.Dispose();
-                    rows[^1] = new PersistedRow(ClientRowState.Modified, current, orig, modified, ++stagingOrder);
+                    catch
+                    {
+                        if (current is not null)
+                        {
+                            DisposeVariants(current);
+                        }
+                        throw;
+                    }
                     isUpdatable = true;
                     continue;
                 }
@@ -692,22 +729,39 @@ internal static unsafe class AdoAdtgCodec
                         goto Invalid;
                     }
                     var vals = new OwnedVariant[columns.Count];
-                    for (int i = 0; i < columns.Count; i++)
+                    int populated = 0;
+                    OwnedVariant[]? orig = null;
+                    try
                     {
-                        if (!nonNullMask![i])
+                        for (int i = 0; i < columns.Count; i++)
                         {
-                            vals[i] = OwnedVariant.Null();
-                            continue;
+                            if (!nonNullMask![i])
+                            {
+                                vals[i] = OwnedVariant.Null();
+                                populated = i + 1;
+                                continue;
+                            }
+                            if (!TryReadValue(bytes, ref pos, columns[i], out OwnedVariant? v))
+                            {
+                                DisposeVariants(vals, populated);
+                                goto Invalid;
+                            }
+                            vals[i] = v!;
+                            populated = i + 1;
                         }
-                        if (!TryReadValue(bytes, ref pos, columns[i], out OwnedVariant? v))
+                        orig = CreateNullVariants(columns.Count);
+                    }
+                    catch
+                    {
+                        DisposeVariants(vals, populated);
+                        if (orig is not null)
                         {
-                            DisposeVariants(vals, i);
-                            goto Invalid;
+                            DisposeVariants(orig);
                         }
-                        vals[i] = v!;
+                        throw;
                     }
                     isUpdatable = true;
-                    rows.Add(new PersistedRow(ClientRowState.New, vals, CreateNullVariants(columns.Count), new bool[columns.Count], ++stagingOrder));
+                    rows.Add(new PersistedRow(ClientRowState.New, vals, orig, new bool[columns.Count], ++stagingOrder));
                     continue;
                 }
 
@@ -1124,6 +1178,7 @@ internal static unsafe class AdoAdtgCodec
                 byte scale = bytes[pos++];
                 if (scale > 28) return false;
                 byte sign = bytes[pos++];
+                if (sign > 1) return false;
                 ulong lo = BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(pos, 8));
                 pos += 8;
                 uint hi = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(pos, 4));
@@ -1471,6 +1526,47 @@ internal static unsafe class AdoAdtgCodec
             }
             w.Write(mask);
         }
+    }
+
+    private static bool TryParseRowsetPropertiesUpdatable(ReadOnlySpan<byte> body)
+    {
+        if (body.Length < 2)
+        {
+            return false;
+        }
+        ushort propSetCount = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(0, 2));
+        int pos = 2;
+        for (int s = 0; s < propSetCount; s++)
+        {
+            if (pos + 18 > body.Length)
+            {
+                return false;
+            }
+            bool isRowsetPropSet = body.Slice(pos, 16).SequenceEqual(PropSetRowsetGuid);
+            pos += 16;
+            ushort propCount = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
+            pos += 2;
+            for (int p = 0; p < propCount; p++)
+            {
+                if (pos + 6 > body.Length)
+                {
+                    return false;
+                }
+                uint propId = BinaryPrimitives.ReadUInt32LittleEndian(body.Slice(pos, 4));
+                ushort propLen = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos + 4, 2));
+                pos += 6;
+                if (pos + propLen > body.Length)
+                {
+                    return false;
+                }
+                if (isRowsetPropSet && propId is 0x7F or 0x86 && propLen == 2 && BinaryPrimitives.ReadInt16LittleEndian(body.Slice(pos, 2)) != 0)
+                {
+                    return true;
+                }
+                pos += propLen;
+            }
+        }
+        return false;
     }
 }
 

@@ -267,7 +267,7 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
 
         int baseColDescPos = FindAdtgColumnDescriptorOffset(validBaseAdtg);
         ushort bodyLen = BinaryPrimitives.ReadUInt16LittleEndian(validBaseAdtg.AsSpan(baseColDescPos + 1, 2));
-        // Locate propId = 0x0001 ("Tab", 6 bytes) and mutate propLen to 5 (odd) with body shrunk by 1 byte.
+        // Inject synthetic column properties (0x0001 / 0x0002) with odd propLen = 5 to verify decoder rejects odd UTF-16 byte lengths.
         byte[] oddBaseTable = SpliceOddColumnProp(validBaseAdtg, baseColDescPos, bodyLen, propId: 0x0001);
         Assert.False(AdoAdtgCodec.TryDecode(oddBaseTable, out _, out Failure? oddTblErr));
         Assert.NotNull(oddTblErr);

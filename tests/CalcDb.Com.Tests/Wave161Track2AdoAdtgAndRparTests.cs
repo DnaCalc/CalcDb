@@ -240,17 +240,90 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
         OkVoid(Method(rs, "Close"));
         OkVoid(Method(cn, "Close"));
 
-        // Direct codec check for mixed base-table updatable snapshot.
+        // Direct codec check for mixed base-table updatable snapshot (and BaseTableName==null with non-empty column BaseTableName, Gate 4 Finding 3).
         PersistedColumn[] mixedCols =
         [
             new("ID", 3, 4, 10, 255, 122, "W", "ID", true),
             new("Other", 3, 4, 10, 255, 122, "T", "ID", false),
         ];
-        using var mixedData = new PersistedRecordsetData(mixedCols, [], "W", isUpdatable: true);
-        _ = AdoAdtgCodec.Encode(mixedData, out Failure? multiTableRefusal);
-        Assert.NotNull(multiTableRefusal);
-        Assert.Equal(FailureKind.NotModelled, multiTableRefusal!.Kind);
-        Assert.StartsWith("NotModelled.AdoPersistAdtgMultiTable:", multiTableRefusal.Description, StringComparison.Ordinal);
+        using (var mixedData = new PersistedRecordsetData(mixedCols, [], "W", isUpdatable: true))
+        {
+            _ = AdoAdtgCodec.Encode(mixedData, out Failure? multiTableRefusal);
+            Assert.NotNull(multiTableRefusal);
+            Assert.Equal(FailureKind.NotModelled, multiTableRefusal!.Kind);
+            Assert.StartsWith("NotModelled.AdoPersistAdtgMultiTable:", multiTableRefusal.Description, StringComparison.Ordinal);
+        }
+
+        PersistedColumn[] orphanBaseCols = [new("ID", 3, 4, 10, 255, 122, "W", "ID", true)];
+        using (var orphanBaseData = new PersistedRecordsetData(orphanBaseCols, [], baseTableName: null, isUpdatable: true))
+        {
+            _ = AdoAdtgCodec.Encode(orphanBaseData, out Failure? orphanRefusal);
+            Assert.NotNull(orphanRefusal);
+            Assert.Equal(FailureKind.NotModelled, orphanRefusal!.Kind);
+            Assert.StartsWith("NotModelled.AdoPersistAdtgMultiTable:", orphanRefusal.Description, StringComparison.Ordinal);
+        }
+
+        // Clean updatable snapshot with BaseTableName == null preserves IsUpdatable == true via TokenRowsetProperties 0x7F/0x86 (Gate 4 Finding 3).
+        PersistedColumn[] noBaseCols = [new("ID", 3, 4, 10, 255, 122, null, null, false)];
+        using (var cleanUpdatable = new PersistedRecordsetData(
+            noBaseCols,
+            [new(ClientRowState.Clean, [OwnedVariant.FromInt32(7)], [OwnedVariant.FromInt32(7)], [false], 0)],
+            baseTableName: null,
+            isUpdatable: true))
+        {
+            byte[] encoded = AdoAdtgCodec.Encode(cleanUpdatable, out Failure? encFail);
+            Assert.Null(encFail);
+            Assert.True(AdoAdtgCodec.TryDecode(encoded, out PersistedRecordsetData? decoded, out Failure? decFail));
+            Assert.Null(decFail);
+            Assert.NotNull(decoded);
+            using (decoded!)
+            {
+                Assert.True(decoded!.IsUpdatable);
+                Assert.Null(decoded.BaseTableName);
+            }
+        }
+
+        // TokenChangeRow (0x0A) with non-zero second mask (nullMask) refuses NotModelled.AdoPersistAdtgUpdateToNull on decode (Gate 4 Finding 4).
+        using (var modData = new PersistedRecordsetData(
+            noBaseCols,
+            [new(ClientRowState.Modified, [OwnedVariant.FromInt32(9)], [OwnedVariant.FromInt32(7)], [true], 1)],
+            baseTableName: null,
+            isUpdatable: true))
+        {
+            byte[] encodedMod = AdoAdtgCodec.Encode(modData, out Failure? modEncFail);
+            Assert.Null(modEncFail);
+            // Tail: [0x0A][nonNullMask=0x80][nullMask=0x00][4B int=9][0x0F]
+            int changeTokIdx = encodedMod.Length - 8;
+            Assert.Equal(0x0A, encodedMod[changeTokIdx]);
+            byte[] nullMaskPayload = new byte[changeTokIdx + 4];
+            encodedMod.AsSpan(0, changeTokIdx + 1).CopyTo(nullMaskPayload);
+            nullMaskPayload[changeTokIdx + 1] = 0x00; // nonNullMask = 0
+            nullMaskPayload[changeTokIdx + 2] = 0x80; // nullMask = col 0
+            nullMaskPayload[changeTokIdx + 3] = 0x0F; // TokenDone
+            Assert.False(AdoAdtgCodec.TryDecode(nullMaskPayload, out _, out Failure? decNullMaskErr));
+            Assert.NotNull(decNullMaskErr);
+            Assert.Equal(FailureKind.NotModelled, decNullMaskErr!.Kind);
+            Assert.StartsWith("NotModelled.AdoPersistAdtgUpdateToNull:", decNullMaskErr.Description, StringComparison.Ordinal);
+        }
+
+        // DB_NUMERIC sign byte > 1 rejected as malformed (Gate 4 Finding 4).
+        PersistedColumn[] decCols = [new("N", 131, 19, 18, 2, 122)];
+        using (var decData = new PersistedRecordsetData(
+            decCols,
+            [new(ClientRowState.Clean, [OwnedVariant.FromDecimal(DecimalValue.FromDecimal(1.23m))], [OwnedVariant.FromDecimal(DecimalValue.FromDecimal(1.23m))], [false], 0)],
+            baseTableName: null,
+            isUpdatable: false))
+        {
+            byte[] decBytes = AdoAdtgCodec.Encode(decData, out Failure? decEncFail);
+            Assert.Null(decEncFail);
+            // Tail: [precision][scale][sign=1][lo64][hi32][hi2][0x0F] -> sign is at Length - 1 - 17 = Length - 18.
+            byte[] badSign = (byte[])decBytes.Clone();
+            Assert.Equal(1, badSign[^18]);
+            badSign[^18] = 2;
+            Assert.False(AdoAdtgCodec.TryDecode(badSign, out _, out Failure? badSignErr));
+            Assert.NotNull(badSignErr);
+            Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, badSignErr!.Description);
+        }
     }
 
     [Fact]
@@ -532,4 +605,5 @@ public sealed unsafe class Wave161Track2AdoAdtgAndRparTests : IDisposable
         result.Value?.Dispose();
         return s;
     }
+
 }
