@@ -360,6 +360,8 @@ public sealed class PooledCloseObligations
 
     public bool PendingReservedGap { get; set; }
 
+    public bool PendingSql3010ReservedGap { get; set; }
+
     public bool Jet4MdbRollbackPending { get; set; }
 
     public bool RollbackExtentPending { get; set; }
@@ -386,6 +388,7 @@ public sealed class PooledCloseObligations
         || CloseCommitRequired
         || SplitDeferredCloseEdits
         || PendingReservedGap
+        || PendingSql3010ReservedGap
         || Jet4MdbRollbackPending
         || RollbackExtentPending
         || SessionReservedExtent.Count > 0
@@ -405,6 +408,7 @@ public sealed class PooledCloseObligations
         CloseCommitRequired = false;
         SplitDeferredCloseEdits = false;
         PendingReservedGap = false;
+        PendingSql3010ReservedGap = false;
         Jet4MdbRollbackPending = false;
         RollbackExtentPending = false;
         SessionReservedExtent.Clear();
@@ -1069,6 +1073,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
     }
     private readonly HashSet<PageCache> _pendingReservedGap = [];
+    private readonly HashSet<PageCache> _pendingSql3010ReservedGap = [];
     private readonly Dictionary<PageCache, List<uint>> _pendingRetiredChainPages = [];
     private readonly Dictionary<(PageCache Cache, ulong Page), PageRole> _sideEffectRoles = [];
     private readonly HashSet<PageCache> _pendingCloseCommit = [];
@@ -1274,6 +1279,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         {
             target.PendingReservedGap = true;
         }
+        if (_pendingSql3010ReservedGap.Remove(cache))
+        {
+            target.PendingSql3010ReservedGap = true;
+        }
         foreach ((PageCache Cache, uint Page) key in _pendingDdlRollbackRowCountDeltas.Keys.Where(k => ReferenceEquals(k.Cache, cache)).ToArray())
         {
             int delta = _pendingDdlRollbackRowCountDeltas[key];
@@ -1344,6 +1353,10 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (source.PendingReservedGap)
         {
             _pendingReservedGap.Add(cache);
+        }
+        if (source.PendingSql3010ReservedGap)
+        {
+            _pendingSql3010ReservedGap.Add(cache);
         }
         foreach ((uint page, int delta) in source.PendingDdlRollbackRowCountDeltas)
         {
@@ -1555,6 +1568,18 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             _pendingRolledBackPages[cache] = [.. pages];
         }
     }
+
+    /// <summary>
+    /// Mark the session's reserved page-1 extent as having a leading rolled-back gap produced by a SQL
+    /// <c>CREATE TABLE</c> 3010 failure so a subsequent same-session plain SQL <c>CREATE TABLE</c> skips the freed
+    /// rolled-back pages (zero-filling them) without widening <see cref="AllowNonContiguousReserved"/> to DML
+    /// (<c>evidence/r-q91-ready-gate/ddl-same-session-surrogate-3010-then-tilde-accdb</c> <c>60519135b0.a1</c>
+    /// <c>db2-p1-after-tilde</c>).
+    /// </summary>
+    public void MarkPendingSql3010ReservedGap(PageCache cache) => _pendingSql3010ReservedGap.Add(cache);
+
+    /// <summary>Whether <paramref name="cache"/> has a leading rolled-back gap from a same-session SQL <c>CREATE TABLE</c> 3010 failure.</summary>
+    public bool HasPendingSql3010ReservedGap(PageCache cache) => _pendingSql3010ReservedGap.Contains(cache);
 
     /// <summary>Remove pages already freed mid-session from <paramref name="cache"/>'s Close-time release list.</summary>
     public void RemoveReleasedAtClose(PageCache cache, IReadOnlyList<uint> freedPages)
@@ -8010,6 +8035,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         _pendingRolledBackPages.Remove(cache);
         _stagedCommitRemovals.Remove(cache);
         _pendingReservedGap.Remove(cache);
+        _pendingSql3010ReservedGap.Remove(cache);
         _pendingRetiredChainPages.Remove(cache);
         cache.UnregisterRollbackExtentOwner(Locker);
         if (ownedRollbackExtent && !cache.HasPendingRollbackExtent)
