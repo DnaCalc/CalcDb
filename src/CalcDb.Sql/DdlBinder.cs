@@ -2533,7 +2533,13 @@ public static class DdlBinder
 
                 // ALTER TABLE ADD CONSTRAINT UNIQUE / PRIMARY KEY lowers to SchemaWriter.CreateIndex
                 // (evidence/r-q34-ddl-sweep/alt-uq-*, alt-pk-*, evidence/r-q55-cat-pct/ddl-unnamed-pk-accdb).
-                if (tc.Name is null && tc.Kind != DdlConstraintKind.PrimaryKey)
+                // evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb (p3->p4).
+                bool isRecordedUnnamedUniqueDateTime = tc.Name is null
+                    && tc.Kind == DdlConstraintKind.Unique
+                    && route == SchemaRoute.Sql
+                    && boundCols.Count == 1
+                    && boundCols[0].TypeCode == NativeTypes.DateTime;
+                if (tc.Name is null && tc.Kind != DdlConstraintKind.PrimaryKey && !isRecordedUnnamedUniqueDateTime)
                 {
                     return BindOpen("NotModelled.DdlUnnamedConstraint", $"unnamed {tc.Kind} constraint in ALTER TABLE is not modelled in SchemaWriter");
                 }
@@ -2548,7 +2554,7 @@ public static class DdlBinder
                 }
                 foreach (ColumnDescriptor col in boundCols)
                 {
-                    if (col.TypeCode is not (NativeTypes.Long or NativeTypes.Text))
+                    if (col.TypeCode is not (NativeTypes.Long or NativeTypes.Text) && !isRecordedUnnamedUniqueDateTime)
                     {
                         return BindOpen("NotModelled.DdlIndexKeyType", $"ALTER TABLE ADD CONSTRAINT on native type 0x{col.TypeCode:X2} is not modelled in SchemaWriter (r-q11/r-q21/r-q34 record Long and Text)");
                     }
@@ -3278,6 +3284,7 @@ public static class DdlExecutor
         3281 => "Cannot delete this index or table. It is either the current index or is used in a relationship.",
         3355 => FormatUnrecognizedDefaultMessage(plan),
         3372 => SqlMessages.NoSuchIndex(plan.DropIndex?.IndexName ?? "", plan.DropIndex?.Table ?? ""),
+        3464 => SqlMessages.DataTypeMismatch,
         3755 => SqlMessages.CheckConstraintDoesNotExist(plan.DropCheckConstraint?.ConstraintName ?? ""),
         _ => $"ACE schema error {errNum}",
     };

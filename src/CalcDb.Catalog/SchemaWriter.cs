@@ -3179,6 +3179,14 @@ public sealed partial class SchemaWriter
                         workspace.RemoveReleasedAtClose(_cache, priorSqlRolledBack);
                     }
                     workspace.SetPendingRolledBackPages(_cache, newlyRolledBack);
+                    if (newlyRolledBack.Count > 0)
+                    {
+                        // evidence/r-q91-ready-gate/ddl-same-session-surrogate-3010-then-tilde-accdb (60519135b0.a1
+                        // db2-p1-after-tilde): after a SQL CREATE TABLE 3010 consumes 2 pages from the active extent,
+                        // a subsequent same-session CREATE TABLE flushes those 2 rolled-back pages free on page 1
+                        // (all-zero on disk) and skips past them to the next reserved pages.
+                        workspace.MarkPendingReservedGap(_cache);
+                    }
                     return new SchemaOutcome(refused, sqlDupStep, _pageCount, PublishedAny: true);
                 }
             }
@@ -4927,7 +4935,21 @@ public sealed partial class SchemaWriter
                         return new SchemaOutcome(new SchemaRefusal(errNum, null), default, _pageCount, PublishedAny: false);
                     }
                 }
-                if (reserveExtent || priorRolledBack.Count > 0)
+                // evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb (d9d4fff664.a1
+                // p3-after-dt -> p4-after-uq-3022) & evidence/r-def-expr-sql/ddl-alter-column-forms (35853bfb43.a1 call 312):
+                // shared ACCDB SQL ALTER TABLE ... ADD UNIQUE (B) on duplicate DateTime values fails 3022 via
+                // CompileRelationMismatch3368Rollback (reserving a 32-page extent when no extent is active, or consuming
+                // 1 rolled-back page from an active extent).
+                bool allowDateTimeUnique3022 = duplicateUnique
+                    && !nullInDisallowOrPrimary
+                    && request.Route == SchemaRoute.Sql
+                    && !isJet4Mdb
+                    && index.Unique
+                    && !index.PrimaryKey
+                    && index.Fields.Count == 1
+                    && isExtendedKeyType
+                    && !hasNonDateTimeExtendedKeyType;
+                if (reserveExtent || priorRolledBack.Count > 0 || allowDateTimeUnique3022)
                 {
                     // r-q57-ready-gate/idx-disallow-null-3058-accdb (df99dec5f1): fresh ACCDB DISALLOW NULL runs
                     // CompileRelationMismatch3368Rollback (32-page extent reservation + 1 rolled-back page + 0xE02 +1).
@@ -4990,11 +5012,12 @@ public sealed partial class SchemaWriter
                     // SQL CREATE UNIQUE INDEX (3022, with or without dbFailOnError) and post-reservation WITH DISALLOW NULL (3058)
                     // reserve a 32-page page-1 extent on first activity, consume 1 rolled-back page (flushed on the next
                     // failing statement or Close), and step 0xE02 +1.
+                    bool effectiveReserveExtent = reserveExtent || (allowDateTimeUnique3022 && failReserved.Count == 0);
                     List<uint> newlyRolledBack = [];
                     AcceptOutcome rollbackStep = workspace.AcceptSchemaChange(
                         _cache,
                         ObjectSemantics,
-                        p => CompileRelationMismatch3368Rollback(p, priorRolledBack, failReserved, reserveExtent, pagesToRollBack: 1, newlyRolledBack));
+                        p => CompileRelationMismatch3368Rollback(p, priorRolledBack, failReserved, effectiveReserveExtent, pagesToRollBack: 1, newlyRolledBack));
                     if (!Published(rollbackStep))
                     {
                         return new SchemaOutcome(null, rollbackStep, _pageCount);
@@ -5069,6 +5092,13 @@ public sealed partial class SchemaWriter
                     _pageCount);
             }
             return new SchemaOutcome(null, new AcceptOutcome(false, null, MutationOpen.Publication, buildFailure), _pageCount);
+        }
+        if (index.IsGeneratedName && !index.PrimaryKey && index.Unique)
+        {
+            return new SchemaOutcome(
+                new SchemaRefusal(null, $"NotModelled.DdlUnnamedConstraint: succeeding unnamed ALTER TABLE ADD UNIQUE '{index.Name}' on '{entry.Name}' is not recorded (evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb records duplicate-key 3022 only)"),
+                default,
+                _pageCount);
         }
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
         IReadOnlyList<uint> rawPendingRolledBack = (!fromDraftTableCreate
@@ -7385,7 +7415,8 @@ public sealed partial class SchemaWriter
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Text && !col.IsFixed && targetType == NewFieldType.Memo)
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Memo && targetType == NewFieldType.Double)
                     || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Double && targetType == NewFieldType.YesNo)
-                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Boolean && targetType == NewFieldType.DateTime));
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Boolean && targetType == NewFieldType.DateTime)
+                    || (requiredOnlyColumnValuesLvProp && !isJet4Mdb && !isExclusive && col.TypeCode == NativeTypes.Long && targetType == NewFieldType.DateTime));
             if (!preserveExistingTableLvProp)
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' type/size change without DEFAULT on '{entry.Name}' with existing MSysObjects.LvProp is not recorded"), default, _pageCount);
@@ -7517,7 +7548,7 @@ public sealed partial class SchemaWriter
             int droppedVarCols = spec.VariableColumns - table.Columns.Count(c => !c.IsFixed);
             int fixedEnd = 0;
             bool checkFixedGap = droppedCols != droppedVarCols
-                && ((targetType == NewFieldType.DateTime && col.TypeCode == NativeTypes.Boolean)
+                && ((targetType == NewFieldType.DateTime && col.TypeCode is NativeTypes.Boolean or NativeTypes.Long)
                     || (targetType == NewFieldType.Double && col.TypeCode == NativeTypes.Memo));
             List<(int Start, int End)>? liveFixedForGap = checkFixedGap ? [] : null;
             foreach (ColumnDescriptor existingCol in table.Columns)
@@ -7563,6 +7594,13 @@ public sealed partial class SchemaWriter
                         && col.TypeCode == NativeTypes.Memo
                         && droppedCols - droppedVarCols == 1
                         && interiorGapBytes is > 0 and < 8
+                        && !hasLargeFixedGap)
+                    || (targetType == NewFieldType.DateTime
+                        && col.TypeCode == NativeTypes.Long
+                        && !isJet4Mdb
+                        && !isExclusive
+                        && droppedCols - droppedVarCols == 1
+                        && interiorGapBytes == 0
                         && !hasLargeFixedGap)))
             {
                 return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' to fixed {targetType} after an earlier dropped/altered fixed column (MaxColumns={spec.MaxColumns}, Columns={spec.Columns.Count}, DroppedVar={droppedVarCols}) is not recorded"), default, _pageCount);
@@ -7684,6 +7722,26 @@ public sealed partial class SchemaWriter
                     }
                     if (!TryConvertAlteredColumnValue(oldVal, targetType, request.TargetSize, out EncodedField newEncoded, out string? convFail))
                     {
+                        // evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb
+                        // (d9d4fff664.a1 p0-base -> p1-after-3464) & evidence/r-def-expr-sql/ddl-alter-column-forms
+                        // (35853bfb43.a1 call 150): shared ACCDB SQL ALTER COLUMN Text -> Long on non-numeric text
+                        // ('abc', 'def') fails ACE 3464 with 0 bytes changed across all pages and RecordsAffected = 0.
+                        if (col.TypeCode == NativeTypes.Text
+                            && targetType == NewFieldType.Long
+                            && !isJet4Mdb
+                            && !isExclusive
+                            && request.Route == SchemaRoute.Sql
+                            && oldVal.Kind == NativeKind.Text
+                            && oldVal.Text is { } rawText
+                            && !string.IsNullOrWhiteSpace(rawText)
+                            && !double.TryParse(
+                                rawText,
+                                System.Globalization.NumberStyles.Float | System.Globalization.NumberStyles.AllowThousands,
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                out _))
+                        {
+                            return new SchemaOutcome(new SchemaRefusal(3464, null), default, _pageCount, PublishedAny: false);
+                        }
                         return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE ALTER COLUMN '{col.Name}' row ({pageNum}, {slot}): {convFail}"), default, _pageCount);
                     }
                     if (!RowEncoder.TryRewriteAlteredColumn(rowView.Body, table, newTable, newColDesc, newEncoded, _d, workBuffer, out int writtenLen, out string? rewriteFail))
@@ -8033,9 +8091,26 @@ public sealed partial class SchemaWriter
         bool tableHasCalculated = table.Columns.Any(c => ScalarCodecs.IsCalculated(c, _d.Payload));
         // evidence/r-q67-ready-gate/calc-recompute-and-text-date-accdb (69ae3fe147.a1 call 430): ALTER TABLE CD2 DROP COLUMN C drops calculated C when remaining SingleRow LvProp stays > InlinePayloadMax.
         bool allowSqlCalculatedLvPropUpdate = !isDao && hasColumnValuesForDropped && hasOnlyAllowedObjectValues && tableHasCalculated;
+        bool requiredOnlyColumnValues = oldPlan is not null
+            && baseMaps.Where(m => m.Kind == PropertySectionKind.ColumnValues)
+                .All(m => m.Properties.All(p => string.Equals(p.Name, "Required", StringComparison.Ordinal)));
+        // evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb (d9d4fff664.a1 p1-after-3464 -> p2-after-drop-notnull)
+        // & evidence/r-def-expr-sql/ddl-alter-column-forms (35853bfb43.a1 call 231):
+        // shared ACCDB SQL ALTER TABLE DROP COLUMN on a Required-only ColumnValues LvProp removes ONLY the dropped column's
+        // ColumnValues chunk while retaining the MR2 Names dictionary (including "Required" when 0 maps remain -> 28-byte
+        // inline blob, or shrinking SingleRow -> Inline per evidence/r-q37-valrule-put/remove-rule-shrink-inline-accdb).
+        bool allowSqlRequiredOnlyLvPropUpdate = !isDao
+            && !isJet4Mdb
+            && !workspace.IsExclusiveSession(_cache)
+            && request.Route == SchemaRoute.Sql
+            && hasColumnValuesForDropped
+            && hasOnlyAllowedObjectValues
+            && !tableHasCalculated
+            && requiredOnlyColumnValues
+            && oldPlan is { Form: LongValueForm.Inline or LongValueForm.SingleRow };
         if (oldPlan is not null
             && (!hasOnlyAllowedObjectValues
-                || (!isDao && hasColumnValuesForDropped && !allowSqlCalculatedLvPropUpdate)))
+                || (!isDao && hasColumnValuesForDropped && !allowSqlCalculatedLvPropUpdate && !allowSqlRequiredOnlyLvPropUpdate)))
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN '{col.Name}' on '{entry.Name}' when MSysObjects.LvProp holds non-ColumnValues sections or a ColumnValues section for '{col.Name}' is not recorded"), default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
@@ -8145,10 +8220,22 @@ public sealed partial class SchemaWriter
             sqlLvPropUpdate = (oldPage, oldSlot, newSlot, filteredBlob, newLvPropField);
         }
 
+        (IReadOnlyList<string> Names, PropertyMap[] FilteredMaps)? sqlRequiredLvPropUpdate = null;
+        if (allowSqlRequiredOnlyLvPropUpdate)
+        {
+            PropertyMap[] filteredMaps = [.. baseMaps.Where(m => !(m.Kind == PropertySectionKind.ColumnValues && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase)))];
+            int filteredLen = PropertyBlob.Encode(lvNames, filteredMaps).Length;
+            if (filteredLen == LongValuePlan.InlinePayloadMax + 1 || filteredLen > LongValuePlan.SingleRowPayloadMax)
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"ALTER TABLE DROP COLUMN '{col.Name}' whose MSysObjects.LvProp blob becomes {filteredLen} bytes is not recorded"), default, _pageCount, PublishedAny: flushedPriorDeferred);
+            }
+            sqlRequiredLvPropUpdate = (lvNames, filteredMaps);
+        }
+
         AcceptOutcome accepted = workspace.AcceptSchemaChange(
             _cache,
             ObjectSemantics,
-            p => CompileAlterDropColumn(p, entry, table, newTdefBytes, lvalMapsToDelete, dateUpdateBits, sqlLvPropUpdate));
+            p => CompileAlterDropColumn(p, entry, table, newTdefBytes, lvalMapsToDelete, dateUpdateBits, sqlLvPropUpdate, sqlRequiredLvPropUpdate));
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: Published(accepted) || flushedPriorDeferred);
     }
 
@@ -8240,7 +8327,8 @@ public sealed partial class SchemaWriter
         byte[] newTdefBytes,
         (uint MapPage, byte OwnedSlot, byte FreeSlot)? memoMapsToDelete,
         ulong dateUpdateBits,
-        (uint OldPage, byte OldSlot, byte NewSlot, byte[] FilteredBlob, byte[] NewLvPropField)? lvPropUpdate = null)
+        (uint OldPage, byte OldSlot, byte NewSlot, byte[] FilteredBlob, byte[] NewLvPropField)? lvPropUpdate = null,
+        (IReadOnlyList<string> Names, PropertyMap[] FilteredMaps)? requiredLvPropUpdate = null)
     {
         var work = new Work(p);
         if (memoMapsToDelete is { } mm)
@@ -8254,6 +8342,26 @@ public sealed partial class SchemaWriter
         if (!work.Apply(new PageEdit(table.FirstPage, new WholePage(newTdefBytes), PageRole.Catalog)))
         {
             return work.NotWritten();
+        }
+        if (requiredLvPropUpdate is { } reqLv)
+        {
+            var allocator = new PageAllocator(_cache, _d, _pageCount);
+            List<uint> releasedAtClose = [];
+            if (!ApplyObjectProperties(
+                work,
+                p.Overlay,
+                allocator,
+                entry.Root,
+                reqLv.FilteredMaps,
+                dateUpdateBits,
+                releasedAtClose,
+                explicitNames: reqLv.Names,
+                allowShrinkToInline: true,
+                allowSharedLvalPage: true))
+            {
+                return work.NotWritten();
+            }
+            return work.Change(_cache, releasedAtClose);
         }
         if (lvPropUpdate is { } lv)
         {

@@ -1556,6 +1556,14 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         }
     }
 
+    /// <summary>
+    /// Mark the session's reserved page-1 extent as having a leading rolled-back gap so a subsequent same-session
+    /// allocation skips the freed rolled-back pages (zero-filling them) instead of refusing non-contiguous reuse
+    /// (<c>evidence/r-q91-ready-gate/ddl-same-session-surrogate-3010-then-tilde-accdb</c> <c>60519135b0.a1</c>
+    /// <c>db2-p1-after-tilde</c>).
+    /// </summary>
+    public void MarkPendingReservedGap(PageCache cache) => _pendingReservedGap.Add(cache);
+
     /// <summary>Remove pages already freed mid-session from <paramref name="cache"/>'s Close-time release list.</summary>
     public void RemoveReleasedAtClose(PageCache cache, IReadOnlyList<uint> freedPages)
     {

@@ -532,9 +532,9 @@ public sealed class Wave160R90DdlAndB999Tests
             ("ALTER TABLE At ALTER COLUMN B DEFAULT 5", 3293),
             ("ALTER TABLE At ALTER COLUMN B SET DEFAULT 5", 3293),
             ("ALTER TABLE At ALTER COLUMN B DROP DEFAULT", 3293),
-            // Step 150 ("ALTER TABLE At ALTER COLUMN A LONG" -> 3464) has no kept-page record showing its
-            // rollback/counter bytes, so it remains refused as NotModelled (0).
-            ("ALTER TABLE At ALTER COLUMN A LONG", 0),
+            // Step 150 ("ALTER TABLE At ALTER COLUMN A LONG" -> 3464) is now recorded in
+            // evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb (d9d4fff664.a1 p0->p1).
+            ("ALTER TABLE At ALTER COLUMN A LONG", 3464),
             ("ALTER TABLE At ALTER COLUMN B TEXT(10)", null),
             ("ALTER TABLE At ALTER COLUMN B MEMO", null),
             ("ALTER TABLE At ALTER COLUMN B DOUBLE", null),
@@ -552,9 +552,9 @@ public sealed class Wave160R90DdlAndB999Tests
             ("ALTER TABLE At DROP PRIMARY KEY", 3293),
             ("ALTER TABLE At DROP CONSTRAINT PK_At", null),
             ("ALTER TABLE At ADD CONSTRAINT UQ_A UNIQUE (A)", null),
-            // Step 312 ("ALTER TABLE At ADD UNIQUE (B)" -> 3022) is unnamed ADD UNIQUE on DateTime and has no
-            // kept-page record for its generated name or 3022 rollback bytes, so it remains refused as NotModelled (0).
-            ("ALTER TABLE At ADD UNIQUE (B)", 0),
+            // Step 312 ("ALTER TABLE At ADD UNIQUE (B)" -> 3022) is now recorded in
+            // evidence/r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb (d9d4fff664.a1 p3->p4).
+            ("ALTER TABLE At ADD UNIQUE (B)", 3022),
             ("ALTER TABLE At ADD INDEX IXB (B)", 3292),
             ("ALTER TABLE At ADD COLUMN XB LONG REFERENCES One (ID)", null),
             ("ALTER TABLE Nope ADD COLUMN Z LONG", 3371),
