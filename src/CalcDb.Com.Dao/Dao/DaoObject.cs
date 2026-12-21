@@ -628,7 +628,7 @@ internal sealed unsafe class DaoEnumVariant : ComObject
         result is null || iid is null ? HResults.E_POINTER : Recover<DaoEnumVariant>(self).QueryInterface(*iid, result);
 
     [UnmanagedCallersOnly]
-    private static uint AddRefEntry(nint self) => Recover<DaoEnumVariant>(self).AddRef();
+    private static uint AddRefEntry(nint self) => Recover<DaoEnumVariant>(self).AddRefNative();
 
     [UnmanagedCallersOnly]
     private static uint ReleaseEntry(nint self) => Recover<DaoEnumVariant>(self).Release();

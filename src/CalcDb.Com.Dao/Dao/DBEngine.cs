@@ -1617,8 +1617,8 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     /// <summary>The open Databases in open order.</summary>
     public IReadOnlyList<DatabaseObject> Databases => _databases;
 
-    /// <summary>An appended Workspace that was closed: every member 3420 (CAT-V). The default one stays usable (DAO-BOOT).</summary>
-    public override bool Invalid => _closed;
+    /// <summary>An appended Workspace that was closed or final-released: every member 3420 (CAT-V). The default one stays usable (DAO-BOOT).</summary>
+    public override bool Invalid => _closed || IsFinalReleased;
 
     protected override OperationTable Table => Operations;
 

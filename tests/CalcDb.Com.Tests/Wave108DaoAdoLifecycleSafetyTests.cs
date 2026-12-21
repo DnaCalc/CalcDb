@@ -262,43 +262,45 @@ public sealed unsafe class Wave108DaoAdoLifecycleSafetyTests : ComManagedTestBas
         (DispatchObject fldNameProp, nint fldNamePropPtr) = TakeUnowned<DispatchObject>(Get(fldProps, "Item", "Name"));
         Assert.Equal("ID", TextValue(Ok(Get(fldNameProp, "Value"))));
 
-        // Final-release fld while fldProps & fldNameProp are still held!
-        Assert.Equal(0, Marshal.Release(fldPtr));
-        AssertDao3420(Get(fldProps, "Count"));
-        AssertDao3420(Get(fldProps, "Item", "Name"));
-        AssertDao3420(Get(fldNameProp, "Value"));
+        // Releasing fld while fldProps & fldNameProp are held keeps fld alive via child-owns-parent COM lifetime
+        // (supporting VBA transient-parent For Each without UAF or cycles); releasing fldNameProp & fldProps then drops all to 0.
+        Assert.Equal(1, Marshal.Release(fldPtr));
+        Assert.True(IntValue(Ok(Get(fldProps, "Count"))) > 0);
+        Assert.Equal("ID", TextValue(Ok(Get(fldNameProp, "Value"))));
         Assert.Equal(0, Marshal.Release(fldNamePropPtr));
         Assert.Equal(0, Marshal.Release(fldPropsPtr));
 
-        // Release flds, then final-release tdf while tdfProps & tdfNameProp are still held!
+        // Release flds, then release tdf while tdfProps & tdfNameProp are held: tdf stays alive until its Properties release.
         Marshal.Release(fldsPtr);
-        Assert.Equal(0, Marshal.Release(tdfPtr));
-        AssertDao3420(Get(tdfProps, "Count"));
-        AssertDao3420(Get(tdfProps, "Item", "Name"));
-        AssertDao3420(Get(tdfNameProp, "Value"));
+        Assert.Equal(1, Marshal.Release(tdfPtr));
+        Assert.True(IntValue(Ok(Get(tdfProps, "Count"))) > 0);
+        Assert.Equal("T", TextValue(Ok(Get(tdfNameProp, "Value"))));
         Assert.Equal(0, Marshal.Release(tdfNamePropPtr));
         Assert.Equal(0, Marshal.Release(tdfPropsPtr));
         Marshal.Release(tdfsPtr);
 
-        // QueryDef Properties & Parameters lifetime across QueryDef final release (no UAF or COM resurrection).
+        // QueryDef Properties lifetime: child-owns-parent keeps qd alive while qdProps/qdNameProp are held, then drops cleanly to 0.
         (DispatchObject qdfs, nint qdfsPtr) = TakeUnowned<DispatchObject>(Get(db, "QueryDefs"));
         (QueryDefObject qd, nint qdPtr) = TakeUnowned<QueryDefObject>(Get(qdfs, "Item", "Q1"));
         (DispatchObject qdProps, nint qdPropsPtr) = TakeUnowned<DispatchObject>(Get(qd, "Properties"));
         (DispatchObject qdNameProp, nint qdNamePropPtr) = TakeUnowned<DispatchObject>(Get(qdProps, "Item", "Name"));
         Assert.Equal("Q1", TextValue(Ok(Get(qdNameProp, "Value"))));
-        Assert.Equal(0, Marshal.Release(qdPtr));
-        AssertDao3420(Get(qdProps, "Count"));
-        AssertDao3420(Get(qdNameProp, "Value"));
+        Assert.Equal(1, Marshal.Release(qdPtr));
+        Assert.True(IntValue(Ok(Get(qdProps, "Count"))) > 0);
+        Assert.Equal("Q1", TextValue(Ok(Get(qdNameProp, "Value"))));
         Assert.Equal(0, Marshal.Release(qdNamePropPtr));
         Assert.Equal(0, Marshal.Release(qdPropsPtr));
 
-        // Parameterized QueryDef final release while Parameters collection is held (without holding any Parameter).
+        // Parameterized QueryDef Parameters lifetime: Parameters keeps QueryDef alive (For Each p In db.QueryDefs("Q").Parameters),
+        // then releases cleanly to refcount 0 with zero cycles when Parameters is released.
         (QueryDefObject paramQd, nint paramQdPtr) = TakeUnowned<QueryDefObject>(Method(db, "CreateQueryDef", "", "PARAMETERS p1 Long; SELECT ID FROM T WHERE ID = p1"));
         (DispatchObject paramQdsPrms, nint paramQdsPrmsPtr) = TakeUnowned<DispatchObject>(Get(paramQd, "Parameters"));
         Assert.Equal(1, IntValue(Ok(Get(paramQdsPrms, "Count"))));
-        Assert.Equal(0, Marshal.Release(paramQdPtr));
-        AssertDao3420(Get(paramQdsPrms, "Count"));
-        AssertDao3420(Get(paramQdsPrms, "Item", 0));
+        Assert.Equal(1, Marshal.Release(paramQdPtr));
+        Assert.Equal(1, IntValue(Ok(Get(paramQdsPrms, "Count"))));
+        (DispatchObject p0, nint p0Ptr) = TakeUnowned<DispatchObject>(Get(paramQdsPrms, "Item", 0));
+        Assert.Equal("p1", TextValue(Ok(Get(p0, "Name"))));
+        Assert.Equal(0, Marshal.Release(p0Ptr));
         Assert.Equal(0, Marshal.Release(paramQdsPrmsPtr));
         Marshal.Release(qdfsPtr);
 

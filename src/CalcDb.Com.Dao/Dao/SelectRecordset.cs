@@ -64,9 +64,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         .Put("Sort", (self, args) => { nint value = args[^1]; return Live(self, r => r.SetText(ref r._sort, value)); })
         // r-def-cursor-dao/recordset-closed-member-inventory (call 28): Recordset.Fields still returns its Fields
         // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
-        .Get("Fields", (self, args) => Object(((SelectRecordsetObject)self).FieldsCollection))
+        .Get("Fields", (self, args) => ((SelectRecordsetObject)self).FieldsCollectionResult())
         .Method("MoveFirst", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MoveFirst()))
-        .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Live(self, r => r.DiscardPendingEdit() ?? r.MoveLast()))
+        .Method("MoveLast", (self, args) => RecordsetObject.HasNonZeroMoveLastOptions(args) ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Live(self, r => r.DiscardPendingEdit() ?? r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MoveNext()))
         .Method("MovePrevious", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MovePrevious()))
         .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Live(self, r => r.DiscardPendingEdit() ?? r.Move(rows, start)); })
@@ -886,11 +886,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         .Get("RecordCount", (self, args) => ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
         .Get("AbsolutePosition", (self, args) => ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
         .Get("Bookmark", (self, args) => ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid))
-        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        .Get("Fields", (self, args) => Live(self, r => r.FieldsCollectionResult()))
         .Method("MoveFirst", (self, args) => ((SelectRecordsetObject)self) is { RecordsetType: 2 } r
             ? r.Fail(3420, DaoErrors.ObjectInvalid)
             : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.MoveFirst"))
-        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0)
+        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0 || TypedCall.IsMissing(Args.Cell(args[1])))
             ? ((SelectRecordsetObject)self).Fail(3420, DaoErrors.ObjectInvalid)
             : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.Move"))
         .Method("Requery", (self, args) => args.Length == 0 || args[0] == 0 || TypedCall.IsMissing(Args.Cell(args[0]))
@@ -913,8 +913,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         .Get("RecordCount", (self, args) => Int32(1))
         .Get("AbsolutePosition", (self, args) => Int32(-1))
         .Get("Bookmark", (self, args) => ((SelectRecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord))
-        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
-        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0)
+        .Get("Fields", (self, args) => Live(self, r => r.FieldsCollectionResult()))
+        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0 || TypedCall.IsMissing(Args.Cell(args[1])))
             ? ((SelectRecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord)
             : ((SelectRecordsetObject)self).AfterRollbackNamed("Recordset.Move"))
         .Method("Close", (self, args) => Live(self, r => r.Close()));
@@ -1141,17 +1141,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotImplemented("Recordset.Properties when the query's property blob cannot be read: " + failure));
             }
-            _properties ??= new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Recordset, stored));
-            return Object(_properties);
+            return PropertiesObject.CachedResult(
+                ref _properties,
+                () => new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Recordset, stored), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
         }
         if (!IsMdb && !_isDerived && _queryEntry is null && _isSingleTableRowSelect && RecordsetType == 4 && _options == 0 && Database.ReadOnly)
         {
             // r-wire/ident-properties calls 28-29, r-wire/ident-clone-sharing calls 10-11:
             // ad-hoc single-table SELECT snapshot (type 4) on read-only ACCDB exposes the 32 built-in Recordset properties.
-            _properties ??= new PropertiesObject(this, BuiltInProperties.Recordset);
-            return Object(_properties);
+            return PropertiesObject.CachedResult(
+                ref _properties,
+                () => new PropertiesObject(this, BuiltInProperties.Recordset, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
         }
         return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetProperties", $"Recordset.Properties on type {RecordsetType} SELECT (not recorded)"));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     private CallResult Transactions() => RecordsetType == 2
@@ -3750,7 +3760,26 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         return (((IExpressionRow)Cursor).Source(0) as RowReader)?.Current;
     }
 
-    private SelectFieldsObject FieldsCollection => _fields ??= new SelectFieldsObject(this);
+    private CallResult FieldsCollectionResult()
+    {
+        if (_fields is { } existing)
+        {
+            return Object(existing);
+        }
+        var created = new SelectFieldsObject(this);
+        _fields = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
+    internal void FieldsReleased(SelectFieldsObject fields)
+    {
+        if (ReferenceEquals(_fields, fields))
+        {
+            _fields = null;
+        }
+    }
 
     private static CallResult Live(ComObject self, Func<SelectRecordsetObject, CallResult> op)
     {
@@ -6890,10 +6919,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             Database.Forget(this);
         }
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
-        _fields?.Release();
+        _fields = null;
         Database.Release();
     }
 
@@ -7019,6 +7046,7 @@ internal sealed unsafe class SelectFieldsObject : DaoObject, IDaoEnumerableColle
     public SelectFieldsObject(SelectRecordsetObject recordset) : base(Decl, Vtable, recordset.Engine, "DAO.Fields")
     {
         Recordset = recordset;
+        recordset.AddRef();
     }
 
     public SelectRecordsetObject Recordset { get; }
@@ -7071,6 +7099,12 @@ internal sealed unsafe class SelectFieldsObject : DaoObject, IDaoEnumerableColle
     }
 
     public void Released(int ordinal) => _held.Remove(ordinal);
+
+    protected override void OnFinalRelease()
+    {
+        Recordset.FieldsReleased(this);
+        Recordset.Release();
+    }
 
     bool IDaoEnumerableCollection.IsEnumInvalid => Recordset.Closed;
     string IDaoEnumerableCollection.EnumClosedSource => Recordset.Source;
@@ -7897,8 +7931,17 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             return refused;
         }
-        _properties ??= new PropertiesObject(this, BuildPropertySpecs((short)fieldType));
-        return Object(_properties);
+        return PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, BuildPropertySpecs((short)fieldType), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     private CallResult? HasStoredColumnProperties(string tableName, string columnName)
@@ -8756,8 +8799,6 @@ internal sealed unsafe class SelectFieldObject : DaoObject
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _fields.Released(_ordinal);
         _fields.Release();

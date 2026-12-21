@@ -34,9 +34,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("Name", (self, args) => Live(self, r => Text(r.TableName)))
         // r-def-cursor-dao/recordset-closed-member-inventory (call 28): Recordset.Fields still returns its Fields
         // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
-        .Get("Fields", (self, args) => Object(((RecordsetObject)self).FieldsCollection))
+        .Get("Fields", (self, args) => ((RecordsetObject)self).FieldsCollectionResult())
         .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.MoveTableBoundary(first: true)))
-        .Method("MoveLast", (self, args) => args.Length > 0 && args[0] != 0 ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
+        .Method("MoveLast", (self, args) => HasNonZeroMoveLastOptions(args) ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
         .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r.MoveStep(forward: true)))
         .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r.MoveStep(forward: false)))
         .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.RefuseIfStaleSetIndexFlags("Move") ?? r.Move(rows, start, wasAddNew)); })
@@ -572,6 +572,25 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         return p is null ? Text("") : PropertyObject.StoredValue(p);
     }
 
+    /// <summary>
+    /// True when <c>Recordset.MoveLast(Options)</c> carries a non-zero <c>Options</c> value (currently unimplemented).
+    /// Early-bound VBA passes the IDL default <c>Options = 0</c> via vtable as a non-null pointer to <c>VT_I4 0</c>,
+    /// so omitted, <c>Missing</c>, and numeric <c>0</c> all run plain <c>MoveLast</c>.
+    /// </summary>
+    internal static bool HasNonZeroMoveLastOptions(ReadOnlySpan<nint> args)
+    {
+        if (args.Length == 0 || args[0] == 0)
+        {
+            return false;
+        }
+        NativeVariant* cell = Args.Cell(args[0]);
+        if (TypedCall.IsMissing(cell))
+        {
+            return false;
+        }
+        return Args.Int32(args[0], omitted: 0) is not 0;
+    }
+
     /// <summary>The 32 built-ins, then the table's own stored properties (r-dao-1b/recordset-properties-table and -dynaset: Description).</summary>
     private CallResult PropertiesCollection()
     {
@@ -580,8 +599,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotImplemented("Recordset.Properties when the table's property blob cannot be read: " + failure));
         }
-        _properties ??= new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Recordset, stored));
-        return Object(_properties);
+        return PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Recordset, stored), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     public DatabaseObject Database { get; }
@@ -714,7 +742,18 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 
     private const ushort VariantAlphaBool = 0x2;
 
-    private FieldsObject FieldsCollection => _fields ??= new FieldsObject(this);
+    private CallResult FieldsCollectionResult()
+    {
+        if (_fields is { } existing)
+        {
+            return Object(existing);
+        }
+        var created = new FieldsObject(this);
+        _fields = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
 
     private bool EffectiveBof => !_noCurrentAfterDeletedBookmark && (Cursor.Bof || _staleBofAfterSetIndex);
 
@@ -2291,14 +2330,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return;
         }
-        bool clientHoldsRef = existing.AddRef() > 2;
-        existing.Release();
-        if (clientHoldsRef)
-        {
-            existing.MarkHeldBeforeRollback();
-            _fields = null;
-            existing.Release();
-        }
+        // _fields is a non-owning cache slot: if non-null, a client/Field/enumerator still holds a COM reference.
+        existing.MarkHeldBeforeRollback();
+        _fields = null;
     }
 
     /// <summary>A recordset that a Rollback changed answers only what the records show (TXN-CLOSE); every other member is named.</summary>
@@ -2355,10 +2389,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("AbsolutePosition", (self, args) => Live(self, r => r.Cursor is TableCursor
             ? r.Fail(3251, DaoErrors.NotSupportedForType)
             : r.AfterRollbackNamed(Decl.Member("AbsolutePosition", InvokeKind.PropertyGet))(r, default)))
-        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection)))
+        .Get("Fields", (self, args) => Live(self, r => r.FieldsCollectionResult()))
         .Method("Move", (self, args) =>
         {
-            bool isMoveZero = Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0);
+            bool isMoveZero = Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0 || TypedCall.IsMissing(Args.Cell(args[1])));
             return Live(self, r => isMoveZero
                 ? r.Fail(3420, DaoErrors.ObjectInvalid)
                 : r.AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(r, default));
@@ -2385,7 +2419,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("RecordCount", (self, args) => Operations.Find(Decl.Member("RecordCount", InvokeKind.PropertyGet))!(self, args))
         .Get("AbsolutePosition", (self, args) => Operations.Find(Decl.Member("AbsolutePosition", InvokeKind.PropertyGet))!(self, args))
         .Get("Bookmark", (self, args) => ((RecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord))
-        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0) ? ((RecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord) : ((RecordsetObject)self).AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(self, args))
+        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0 || TypedCall.IsMissing(Args.Cell(args[1]))) ? ((RecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord) : ((RecordsetObject)self).AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(self, args))
         .Method("MoveFirst", (self, args) => RepositionAfterRollback((RecordsetObject)self, "MoveFirst", args, RecordsetAfterRollback.Valid))
         .Method("MoveLast", (self, args) => RepositionAfterRollback((RecordsetObject)self, "MoveLast", args, RecordsetAfterRollback.Valid))
         .Get("LastModified", (self, args) => NullArray)
@@ -2400,7 +2434,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     private static readonly OperationTable LostCurrentPureNavigationOperations = new OperationTable(Decl)
         .Get("EditMode", (self, args) => Int16(0))
-        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0) ? ((RecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord) : ((RecordsetObject)self).AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(self, args))
+        .Method("Move", (self, args) => Args.Int32(args[0], omitted: null) == 0 && (args.Length < 2 || args[1] == 0 || TypedCall.IsMissing(Args.Cell(args[1]))) ? ((RecordsetObject)self).Fail(3021, DaoErrors.NoCurrentRecord) : ((RecordsetObject)self).AfterRollbackNamed(Decl.Member("Move", InvokeKind.Method))(self, args))
         .Method("MoveFirst", (self, args) => RepositionAfterRollback((RecordsetObject)self, "MoveFirst", args, RecordsetAfterRollback.AfterMoveFirstPureNavigation))
         .Get("LastModified", (self, args) => NullArray)
         .Method("Close", (self, args) => Live(self, r => r.Close()));
@@ -2433,7 +2467,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// and row-0 Field.Value) and Close are recorded; every other member and any pre-rollback handle refuses by name.
     /// </summary>
     private static readonly OperationTable AfterMoveFirstAfterEditOperations = new OperationTable(Decl)
-        .Get("Fields", (self, args) => Live(self, r => { r._fieldsTakenAfterMoveFirst = true; return Object(r.FieldsCollection); }))
+        .Get("Fields", (self, args) => Live(self, r => { r._fieldsTakenAfterMoveFirst = true; return r.FieldsCollectionResult(); }))
         .Method("Close", (self, args) => Live(self, r => r.Close()));
 
     private static CallResult RepositionAfterRollback(RecordsetObject r, string moveName, ReadOnlySpan<nint> args, RecordsetAfterRollback nextState)
@@ -3210,7 +3244,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
     }
 
-    public void FieldsReleased() => _fields = null;
+    public void FieldsReleased(FieldsObject fields)
+    {
+        if (ReferenceEquals(_fields, fields))
+        {
+            _fields = null;
+        }
+    }
 
     /// <summary>The edit frame when an edit member has made it, else null (EditMode 0, ValidateOnSet False).</summary>
     public EditFrame? FrameIfMade => _frame;
@@ -3267,10 +3307,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             }
         }
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
-        _fields?.Release();
         _fields = null;
         Database.Release();
     }
@@ -3303,6 +3340,7 @@ internal sealed unsafe class FieldsObject : DaoObject, IDaoEnumerableCollection
     public FieldsObject(RecordsetObject recordset) : base(Decl, Vtable, recordset.Engine, "DAO.Fields")
     {
         Recordset = recordset;
+        recordset.AddRef();
     }
 
     public RecordsetObject Recordset { get; }
@@ -3417,6 +3455,8 @@ internal sealed unsafe class FieldsObject : DaoObject, IDaoEnumerableCollection
             field.Discard();
         }
         _parked.Clear();
+        Recordset.FieldsReleased(this);
+        Recordset.Release();
         base.OnFinalRelease();
     }
 }
@@ -3638,8 +3678,17 @@ internal sealed unsafe class FieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.Properties of native type {Column.TypeCode}"));
         }
-        _properties ??= new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), blob?.Map(PropertySectionKind.ColumnValues, Column.Name)));
-        return Object(_properties);
+        return PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), blob?.Map(PropertySectionKind.ColumnValues, Column.Name)), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     private int? Size() => ColumnFacts.Size(Column);
@@ -4198,8 +4247,6 @@ internal sealed unsafe class FieldObject : DaoObject
 
     protected override void OnFinalRelease()
     {
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _fields.Released(_ordinal);
     }

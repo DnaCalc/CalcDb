@@ -305,7 +305,7 @@ internal sealed unsafe class ConnectionPointObject : ComObject
         result is null || iid is null ? HResults.E_POINTER : Recover<ConnectionPointObject>(self).QueryInterface(*iid, result);
 
     [UnmanagedCallersOnly]
-    private static uint AddRefEntry(nint self) => Recover<ConnectionPointObject>(self).AddRef();
+    private static uint AddRefEntry(nint self) => Recover<ConnectionPointObject>(self).AddRefNative();
 
     [UnmanagedCallersOnly]
     private static uint ReleaseEntry(nint self) => Recover<ConnectionPointObject>(self).Release();
@@ -443,7 +443,7 @@ internal sealed unsafe class EnumConnectionPointsObject : ComObject
         result is null || iid is null ? HResults.E_POINTER : Recover<EnumConnectionPointsObject>(self).QueryInterface(*iid, result);
 
     [UnmanagedCallersOnly]
-    private static uint AddRefEntry(nint self) => Recover<EnumConnectionPointsObject>(self).AddRef();
+    private static uint AddRefEntry(nint self) => Recover<EnumConnectionPointsObject>(self).AddRefNative();
 
     [UnmanagedCallersOnly]
     private static uint ReleaseEntry(nint self) => Recover<EnumConnectionPointsObject>(self).Release();
@@ -564,7 +564,7 @@ internal sealed unsafe class EnumConnectionsObject : ComObject
         result is null || iid is null ? HResults.E_POINTER : Recover<EnumConnectionsObject>(self).QueryInterface(*iid, result);
 
     [UnmanagedCallersOnly]
-    private static uint AddRefEntry(nint self) => Recover<EnumConnectionsObject>(self).AddRef();
+    private static uint AddRefEntry(nint self) => Recover<EnumConnectionsObject>(self).AddRefNative();
 
     [UnmanagedCallersOnly]
     private static uint ReleaseEntry(nint self) => Recover<EnumConnectionsObject>(self).Release();

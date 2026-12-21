@@ -24,6 +24,7 @@ public static class ModuleLifetime
     private static long _locks;
     private static long _lockUnderflows;
     private static long _abortedConstructions;
+    private static long _lifecycleViolations;
 
     public static long Objects => Interlocked.Read(ref _objects);
 
@@ -35,11 +36,16 @@ public static class ModuleLifetime
     /// <summary>Number of failed <see cref="ComObject"/> constructions cleanly rolled back via <see cref="ComObject.AbortConstruction"/>.</summary>
     public static long AbortedConstructions => Interlocked.Read(ref _abortedConstructions);
 
+    /// <summary>Number of prevented <see cref="ComObject"/> lifecycle violations (double-Discard, Release/AddRef/Revive after Discard, or Release underflow).</summary>
+    public static long LifecycleViolations => Interlocked.Read(ref _lifecycleViolations);
+
     public static void ObjectCreated() => Interlocked.Increment(ref _objects);
 
     public static void ObjectFreed() => Interlocked.Decrement(ref _objects);
 
     public static void ConstructionAborted() => Interlocked.Increment(ref _abortedConstructions);
+
+    internal static void LifecycleViolation() => Interlocked.Increment(ref _lifecycleViolations);
 
     public static void Lock() => Interlocked.Increment(ref _locks);
 
@@ -66,11 +72,12 @@ public static class ModuleLifetime
 /// </summary>
 public abstract unsafe class ComObject
 {
-    private readonly InterfaceHead* _heads;
+    private InterfaceHead* _heads;
     private readonly int _headCount;
     private readonly bool _trackModuleLifetime;
     private GCHandle _self;
     private int _references = 1;
+    private int _discarded;
 
     /// <summary>The controlling outer of an aggregated wrapper, not referenced; 0 when not aggregated.</summary>
     private nint _outer;
@@ -140,18 +147,63 @@ public abstract unsafe class ComObject
         return HResults.S_OK;
     }
 
-    /// <summary>AddRef of every head: the outer's count when aggregated.</summary>
-    public uint AddRef() =>
-        _outer != 0 ? ((delegate* unmanaged<nint, uint>)(*(nint**)_outer)[1])(_outer) : (uint)Interlocked.Increment(ref _references);
+    /// <summary>AddRef of every head: the outer's count when aggregated. Throws if managed code attempts to revive a discarded wrapper.</summary>
+    public uint AddRef()
+    {
+        if (_outer != 0)
+        {
+            return ((delegate* unmanaged<nint, uint>)(*(nint**)_outer)[1])(_outer);
+        }
+        if (Volatile.Read(ref _discarded) != 0)
+        {
+            ModuleLifetime.LifecycleViolation();
+            throw new ObjectDisposedException(GetType().Name, "Cannot AddRef a discarded ComObject.");
+        }
+        return (uint)Interlocked.Increment(ref _references);
+    }
+
+    /// <summary>
+    /// Non-throwing AddRef for <c>[UnmanagedCallersOnly]</c> COM entrypoints (<see cref="DualEntries.AddRef"/>):
+    /// never throws across native boundaries and never revives a discarded wrapper.
+    /// </summary>
+    public uint AddRefNative()
+    {
+        if (_outer != 0)
+        {
+            return ((delegate* unmanaged<nint, uint>)(*(nint**)_outer)[1])(_outer);
+        }
+        return AddRefOwnNative();
+    }
+
+    private uint AddRefOwnNative()
+    {
+        if (Volatile.Read(ref _discarded) != 0)
+        {
+            ModuleLifetime.LifecycleViolation();
+            return 0;
+        }
+        return (uint)Interlocked.Increment(ref _references);
+    }
 
     /// <summary>Release of every head: the outer's count when aggregated.</summary>
     public uint Release() =>
         _outer != 0 ? ((delegate* unmanaged<nint, uint>)(*(nint**)_outer)[2])(_outer) : ReleaseOwn();
 
-    /// <summary>The wrapper's own count: the final release runs the cleanup once.</summary>
+    /// <summary>The wrapper's own count: the final release runs the cleanup once and never double-frees or throws across native Release.</summary>
     private uint ReleaseOwn()
     {
+        if (Volatile.Read(ref _discarded) != 0)
+        {
+            ModuleLifetime.LifecycleViolation();
+            return 0;
+        }
         int left = Interlocked.Decrement(ref _references);
+        if (left < 0)
+        {
+            Interlocked.CompareExchange(ref _references, 0, left);
+            ModuleLifetime.LifecycleViolation();
+            return 0;
+        }
         if (left == 0)
         {
             OnFinalRelease();
@@ -249,7 +301,7 @@ public abstract unsafe class ComObject
         }
 
         [UnmanagedCallersOnly]
-        private static uint AddRefEntry(nint self) => (uint)Interlocked.Increment(ref Recover<ComObject>(self)._references);
+        private static uint AddRefEntry(nint self) => Recover<ComObject>(self).AddRefOwnNative();
 
         [UnmanagedCallersOnly]
         private static uint ReleaseEntry(nint self) => Recover<ComObject>(self).ReleaseOwn();
@@ -265,6 +317,11 @@ public abstract unsafe class ComObject
     /// <summary>Hand a parked wrapper out again with the construction reference.</summary>
     protected void Revive()
     {
+        if (Volatile.Read(ref _discarded) != 0 || !_self.IsAllocated)
+        {
+            ModuleLifetime.LifecycleViolation();
+            throw new ObjectDisposedException(GetType().Name, "Cannot Revive a discarded ComObject.");
+        }
         _references = 1;
         if (_trackModuleLifetime)
         {
@@ -275,7 +332,7 @@ public abstract unsafe class ComObject
     /// <summary>Roll back base construction accounting and native allocations if a subclass constructor throws.</summary>
     protected void AbortConstruction()
     {
-        if (_self.IsAllocated)
+        if (Volatile.Read(ref _discarded) == 0 && _self.IsAllocated)
         {
             if (_trackModuleLifetime)
             {
@@ -286,15 +343,27 @@ public abstract unsafe class ComObject
         }
     }
 
-    internal bool HasLiveHandle => _self.IsAllocated;
+    internal bool HasLiveHandle => Volatile.Read(ref _discarded) == 0 && _self.IsAllocated;
 
     internal bool TracksModuleLifetime => _trackModuleLifetime;
 
-    /// <summary>Free the heads and the handle: at the final release, or when a parent drops a parked wrapper.</summary>
+    /// <summary>Free the heads and the handle: at the final release, or when a parent drops a parked wrapper. Idempotent.</summary>
     public void Discard()
     {
-        _self.Free();
-        NativeMemory.Free(_heads);
+        if (Interlocked.Exchange(ref _discarded, 1) != 0)
+        {
+            ModuleLifetime.LifecycleViolation();
+            return;
+        }
+        if (_self.IsAllocated)
+        {
+            _self.Free();
+        }
+        if (_heads is not null)
+        {
+            NativeMemory.Free(_heads);
+            _heads = null;
+        }
         if (_inner is not null)
         {
             NativeMemory.Free(_inner);

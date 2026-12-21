@@ -233,6 +233,8 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         .Method("Refresh", (self, args) => Live(self, p => CallResult.Nothing));
 
     private DaoObject? _owner;
+    private readonly bool _holdsOwner;
+    private readonly Action<PropertiesObject>? _onOwnerReleased;
     private Func<(PropertiesObject? Target, CallResult? Error)>? _forwardTarget;
     private readonly List<PropertySpec> _specs;
     private CollectionNames _names;
@@ -241,31 +243,87 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
 
     private readonly string? _entriesNotRecorded;
 
-    public PropertiesObject(DaoObject owner, PropertySpec[] specs, PropertyMutationHost? host = null) : base(Decl, Vtable, owner.Engine, "DAO.Properties")
+    public PropertiesObject(
+        DaoObject owner,
+        PropertySpec[] specs,
+        PropertyMutationHost? host = null,
+        bool holdsOwner = false,
+        Action<PropertiesObject>? onOwnerReleased = null) : base(Decl, Vtable, owner.Engine, "DAO.Properties")
     {
         _owner = owner;
+        _holdsOwner = holdsOwner;
+        _onOwnerReleased = onOwnerReleased;
         _specs = [.. specs];
         _names = new CollectionNames([.. _specs.Select(s => s.Name)]);
         _host = host;
+        if (holdsOwner)
+        {
+            owner.AddRef();
+        }
     }
 
     /// <summary>
     /// A collection whose records show only its Count (<paramref name="count"/>): Item is named with
     /// <paramref name="entriesNotRecorded"/>, as the entries' names and types are not recorded.
     /// </summary>
-    public PropertiesObject(DaoObject owner, int count, string entriesNotRecorded) : this(owner, [.. Enumerable.Range(0, count).Select(i => new PropertySpec($"#{i}", 0))])
+    public PropertiesObject(
+        DaoObject owner,
+        int count,
+        string entriesNotRecorded,
+        bool holdsOwner = false,
+        Action<PropertiesObject>? onOwnerReleased = null)
+        : this(owner, [.. Enumerable.Range(0, count).Select(i => new PropertySpec($"#{i}", 0))], host: null, holdsOwner, onOwnerReleased)
     {
         _entriesNotRecorded = entriesNotRecorded;
     }
 
+    /// <summary>
+    /// Return a cached non-owning <see cref="PropertiesObject"/> slot as a COM result, creating it once while held
+    /// and releasing its construction reference so only the caller (and live children/enumerators) own it.
+    /// </summary>
+    internal static CallResult CachedResult(ref PropertiesObject? slot, Func<PropertiesObject> create)
+    {
+        if (slot is { } existing)
+        {
+            return Object(existing);
+        }
+        PropertiesObject created = create();
+        slot = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
     public DaoObject? Owner => _owner;
 
-    private PropertiesObject? Forwarded => _forwardTarget?.Invoke().Target;
+    public bool IsOwnerInvalid
+    {
+        get
+        {
+            if (_owner is null || _owner.IsFinalReleased || _owner.Invalid)
+            {
+                return true;
+            }
+            if (_forwardTarget is { } resolve)
+            {
+                (PropertiesObject? target, _) = resolve();
+                if (target is not null)
+                {
+                    try
+                    {
+                        return target.IsOwnerInvalid;
+                    }
+                    finally
+                    {
+                        target.Release();
+                    }
+                }
+            }
+            return false;
+        }
+    }
 
-    public bool IsOwnerInvalid => _owner is null || _owner.IsFinalReleased || _owner.Invalid
-        || (_forwardTarget is not null && (_forwardTarget().Target is { IsOwnerInvalid: true }));
-
-    /// <summary>Forward all collection operations to the attached owner's <see cref="PropertiesObject"/> once a draft TableDef/Field attaches (II-12, BUG-CRB-090).</summary>
+    /// <summary>Forward all collection operations to an acquired attached owner's <see cref="PropertiesObject"/> once a draft TableDef/Field attaches (II-12, BUG-CRB-090).</summary>
     internal void SetForwardTarget(Func<(PropertiesObject? Target, CallResult? Error)> target) => _forwardTarget = target;
 
     /// <summary>Update built-in Value/Precision/Scale property types when a draft Field's Type changes before Append (BUG-CRB-090).</summary>
@@ -295,19 +353,63 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
         _host = null;
     }
 
+    protected override void OnFinalRelease()
+    {
+        if (_holdsOwner && _owner is { } owner)
+        {
+            _onOwnerReleased?.Invoke(this);
+            _owner = null;
+            _forwardTarget = null;
+            _host = null;
+            owner.Release();
+        }
+    }
+
     protected override OperationTable Table => Operations;
 
     bool IDaoEnumerableCollection.IsEnumInvalid => IsOwnerInvalid;
     string IDaoEnumerableCollection.EnumClosedSource => Source;
-    int IDaoEnumerableCollection.EnumCount => Forwarded is { } fwd ? fwd._specs.Count : _specs.Count;
+    int IDaoEnumerableCollection.EnumCount
+    {
+        get
+        {
+            if (_forwardTarget is { } resolve)
+            {
+                (PropertiesObject? fwd, _) = resolve();
+                if (fwd is not null)
+                {
+                    try
+                    {
+                        return fwd._specs.Count;
+                    }
+                    finally
+                    {
+                        fwd.Release();
+                    }
+                }
+            }
+            return _specs.Count;
+        }
+    }
     void IDaoEnumerableCollection.AddRefCollection() => AddRef();
     void IDaoEnumerableCollection.ReleaseCollection() => Release();
 
     nint IDaoEnumerableCollection.EnumDispatchAt(int index)
     {
-        if (Forwarded is { } fwd)
+        if (_forwardTarget is { } resolve)
         {
-            return ((IDaoEnumerableCollection)fwd).EnumDispatchAt(index);
+            (PropertiesObject? fwd, _) = resolve();
+            if (fwd is not null)
+            {
+                try
+                {
+                    return ((IDaoEnumerableCollection)fwd).EnumDispatchAt(index);
+                }
+                finally
+                {
+                    fwd.Release();
+                }
+            }
         }
         nint dispatch;
         if (_held.TryGetValue(index, out PropertyObject? held))
@@ -336,7 +438,14 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
             {
                 return error ?? p.Fail(3420, DaoErrors.ObjectInvalid);
             }
-            return fwd.IsOwnerInvalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(fwd);
+            try
+            {
+                return fwd.IsOwnerInvalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(fwd);
+            }
+            finally
+            {
+                fwd.Release();
+            }
         }
         return op(p);
     }

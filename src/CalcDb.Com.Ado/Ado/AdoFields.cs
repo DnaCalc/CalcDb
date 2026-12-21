@@ -1918,7 +1918,7 @@ internal sealed unsafe class AdoEnumVariant : ComObject
         iid is null || result is null ? HResults.E_POINTER : Recover<AdoEnumVariant>(self).QueryInterface(*iid, result);
 
     [UnmanagedCallersOnly]
-    private static uint AddRefEntry(nint self) => Recover<AdoEnumVariant>(self).AddRef();
+    private static uint AddRefEntry(nint self) => Recover<AdoEnumVariant>(self).AddRefNative();
 
     [UnmanagedCallersOnly]
     private static uint ReleaseEntry(nint self) => Recover<AdoEnumVariant>(self).Release();
