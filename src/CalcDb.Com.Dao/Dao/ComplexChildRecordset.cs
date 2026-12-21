@@ -42,7 +42,7 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
         .Get("ParentRecordset", (self, args) => ((ComplexChildRecordsetObject)self).ParentRecordsetResult())
         .Method("Clone", (self, args) => Live(self, r => r.Clone()))
         .Method("MoveFirst", (self, args) => Live(self, r => r.MoveFirst()))
-        .Method("MoveLast", (self, args) => Live(self, r => r.MoveLast()))
+        .Method("MoveLast", (self, args) => RecordsetObject.HasNonZeroMoveLastOptions(args) ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Live(self, r => r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.MoveNext()))
         .Method("MovePrevious", (self, args) => Live(self, r => r.MovePrevious()))
         .Method("Move", (self, args) => { nint rowsArg = args.Length > 0 ? args[0] : 0; return Live(self, r => r.Move(rowsArg)); })
@@ -239,6 +239,13 @@ internal sealed unsafe class ComplexChildRecordsetObject : DaoObject
     protected override OperationTable Table => Operations;
 
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => (member.Name, parameter) switch
+    {
+        ("MoveLast", 0) when sourceType is not (VarType.I4 or VarType.I2) =>
+            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded)"),
+        _ => null,
+    };
 
     public override bool Invalid => Closed;
 
@@ -2000,15 +2007,22 @@ internal sealed unsafe class ComplexChildFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented($"Field.Properties of {Column.Name}"));
         }
-        _properties ??= new PropertiesObject(this, BuiltInProperties.TableDefField((short)type));
-        return Object(_properties);
+        return PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, BuiltInProperties.TableDefField((short)type), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _fields.Released(_ordinal);
         _fields.Release();

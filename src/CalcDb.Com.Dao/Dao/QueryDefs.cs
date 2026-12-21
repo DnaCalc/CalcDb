@@ -54,7 +54,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
         .Get("CacheSize", (self, args) => Live(self, q => q.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("Prepare", (self, args) => Live(self, q => q.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("hStmt", (self, args) => Live(self, q => q.Fail(3251, DaoErrors.NotSupportedForType)))
-        .Get("Parameters", (self, args) => Live(self, q => Object(q.ParametersCollection())))
+        .Get("Parameters", (self, args) => Live(self, q => q.ParametersCollectionResult()))
         .Get("Fields", (self, args) => Live(self, q => q.FieldsCollection()))
         .Get("Properties", (self, args) => Live(self, q => q.PropertiesCollection()))
         .Method("CreateProperty", (self, args) =>
@@ -268,7 +268,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _savedSqlOverride = null;
         _catalogEpoch = _database.ExternalCatalogEpoch;
         _stored = _database.StoredProperties(saved.Entry, out _storedFailure);
-        _properties?.Release();
         _properties = null;
         ResetPlan();
         AttachCollectionOwner(owner);
@@ -296,7 +295,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
     {
         _query = updated;
         _stored = _database.StoredProperties(updated.Entry, out _storedFailure);
-        _properties?.Release();
         _properties = null;
     }
 
@@ -313,7 +311,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _sessionTypeOverride = null;
         _catalogEpoch = catalogEpoch;
         _stored = _database.StoredProperties(updated.Entry, out _storedFailure);
-        _properties?.Release();
         _properties = null;
         Opened = false;
         ResetPlan();
@@ -326,7 +323,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
         _savedSqlOverride = verbatimSql;
         _catalogEpoch = _database.ExternalCatalogEpoch;
         _stored = _database.StoredProperties(updated.Entry, out _storedFailure);
-        _properties?.Release();
         _properties = null;
         Opened = false;
         _sqlGeneration++;
@@ -753,7 +749,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             param.Invalidate();
         }
-        _parameters.Release();
         _parameters = null;
     }
 
@@ -1390,11 +1385,25 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (family is QueryFamily.Update or QueryFamily.Delete or QueryFamily.Append or QueryFamily.MakeTable
             or QueryFamily.DataDefinition or QueryFamily.PassThrough)
         {
-            _emptyFields ??= new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", Database, [], (c, i) => throw new InvalidOperationException("no fields"))
+            if (_emptyFields is { } existingEmpty)
+            {
+                return Object(existingEmpty);
+            }
+            var createdEmpty = new DefinitionCollection(
+                DaoTypes.Fields,
+                "DAO.Fields",
+                Database,
+                [],
+                (c, i) => throw new InvalidOperationException("no fields"),
+                parentOwner: this,
+                onParentReleased: ClearEmptyFieldsCache)
             {
                 IsOwnerInvalid = () => Invalid,
             };
-            return Object(_emptyFields);
+            _emptyFields = createdEmpty;
+            CallResult emptyResult = Object(createdEmpty);
+            createdEmpty.Release();
+            return emptyResult;
         }
         if (!Opened && _planMade && !ReferenceEquals(_planHostContext, Database.EffectiveHostContext))
         {
@@ -1469,6 +1478,30 @@ internal sealed unsafe class QueryDefObject : DaoObject
         if (ReferenceEquals(_fields, fields))
         {
             _fields = null;
+        }
+    }
+
+    private void ClearEmptyFieldsCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_emptyFields, collection))
+        {
+            _emptyFields = null;
+        }
+    }
+
+    private void ClearParametersCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_parameters, collection))
+        {
+            _parameters = null;
+        }
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
         }
     }
 
@@ -1564,20 +1597,36 @@ internal sealed unsafe class QueryDefObject : DaoObject
     /// Parameters (qualified.md R-DAO-1 DAO-QUERY, R-SQL-3 SQL-META parameters): works on both Saved and Temporary
     /// QueryDefs. Pass-through and DDL queries have none (Count 0).
     /// </summary>
-    private DefinitionCollection ParametersCollection()
+    private CallResult ParametersCollectionResult()
     {
-        if (_parameters is not null)
+        if (_parameters is { } existing)
         {
             if (_planMade && (_planGeneration != Database.SqlSchemaGeneration || !ReferenceEquals(_planHostContext, Database.EffectiveHostContext)))
             {
                 Plan();
             }
-            return _parameters;
+            return Object(existing);
         }
+        DefinitionCollection created = CreateParametersCollection();
+        _parameters = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
+    private DefinitionCollection CreateParametersCollection()
+    {
         QueryFamily? family = EffectiveFamily;
         if (family is QueryFamily.PassThrough or QueryFamily.DataDefinition)
         {
-            return _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [], (c, i) => throw new InvalidOperationException("no parameters"))
+            return new DefinitionCollection(
+                DaoTypes.Parameters,
+                "DAO.Parameters",
+                Database,
+                [],
+                (c, i) => throw new InvalidOperationException("no parameters"),
+                parentOwner: this,
+                onParentReleased: ClearParametersCache)
             {
                 ClosedSource = "DAO.QueryDef", // 3420 after Close from the owner (r-dao-1-err-1/life-database-workspace-close)
                 IsOwnerInvalid = () => Invalid,
@@ -1589,7 +1638,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
             // evidence/r-expr-1/a-optional-arguments (7b1e2e3cf6.a1 #84.count, #85, #123.count, #124):
             // Both Crosstab and Select QueryDefs surface deterministic ACE bind failures on Parameters.Count / Item.
             bool deny = family is QueryFamily.Crosstab or QueryFamily.Select && _planFailure is { IsNotModelled: false };
-            return _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [], (c, i) => throw new InvalidOperationException("no parameters"))
+            return new DefinitionCollection(
+                DaoTypes.Parameters,
+                "DAO.Parameters",
+                Database,
+                [],
+                (c, i) => throw new InvalidOperationException("no parameters"),
+                parentOwner: this,
+                onParentReleased: ClearParametersCache)
             {
                 ClosedSource = "DAO.QueryDef",
                 IsOwnerInvalid = () => Invalid,
@@ -1601,8 +1657,14 @@ internal sealed unsafe class QueryDefObject : DaoObject
         }
         SqlFailure? declarations = _plan?.ParametersFailure ?? _action?.ParametersFailure;
         var exactParamNames = new CollectionNames([.. parameters.Select(p => p.Name)]);
-        _parameters = new DefinitionCollection(DaoTypes.Parameters, "DAO.Parameters", Database, [.. parameters.Select(p => Unbracketed(p.Name))],
-            (c, i) => new ParameterObject(c, this, parameters[i], i))
+        return new DefinitionCollection(
+            DaoTypes.Parameters,
+            "DAO.Parameters",
+            Database,
+            [.. parameters.Select(p => Unbracketed(p.Name))],
+            (c, i) => new ParameterObject(c, this, parameters[i], i),
+            parentOwner: this,
+            onParentReleased: ClearParametersCache)
         {
             ClosedSource = "DAO.QueryDef", // 3420 after Close from the owner (r-dao-1-err-1/life-database-workspace-close)
             IsOwnerInvalid = () => Invalid,
@@ -1613,7 +1675,6 @@ internal sealed unsafe class QueryDefObject : DaoObject
             CountDenied = declarations is { IsNotModelled: false } ace ? (ace.Number, ace.Message) : null,
             ItemGap = declarations is { IsNotModelled: false } ? "Parameters.Item of a statement declaring one name with two types (Count fails 3060; Item is not recorded)" : null,
         };
-        return _parameters;
     }
 
     /// <summary>The name a parameter is looked up by: without outer brackets on a single bracketed segment (multi-segment bracketed paths stay intact).</summary>
@@ -1629,8 +1690,9 @@ internal sealed unsafe class QueryDefObject : DaoObject
     {
         if (_mode != QueryDefMode.Saved)
         {
-            _properties ??= new PropertiesObject(this, BuiltInProperties.QueryDef);
-            return Object(_properties);
+            return PropertiesObject.CachedResult(
+                ref _properties,
+                () => new PropertiesObject(this, BuiltInProperties.QueryDef, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
         }
         if (_storedFailure is { } failure)
         {
@@ -1641,15 +1703,19 @@ internal sealed unsafe class QueryDefObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("QueryDef.Properties when the source table's property blob cannot be read: " + inheritedFailure));
         }
-        if (_properties is null)
+        return PropertiesObject.CachedResult(ref _properties, () =>
         {
             var host = new PropertyMutationHost(
                 Append: prop => MutateUserProperty(prop.Name, prop, isAppend: true),
                 Update: prop => MutateUserProperty(prop.Name, prop, isAppend: false),
                 Delete: name => MutateUserProperty(name, propertyValue: null, isAppend: false));
-            _properties = new PropertiesObject(this, BuiltInProperties.WithInherited(BuiltInProperties.QueryDef, _stored, inherited), host);
-        }
-        return Object(_properties);
+            return new PropertiesObject(
+                this,
+                BuiltInProperties.WithInherited(BuiltInProperties.QueryDef, _stored, inherited),
+                host,
+                holdsOwner: true,
+                onOwnerReleased: ClearPropertiesCache);
+        });
     }
 
     private CallResult MutateUserProperty(string propertyName, StoredProperty? propertyValue, bool isAppend)
@@ -1667,10 +1733,7 @@ internal sealed unsafe class QueryDefObject : DaoObject
     {
         MarkFinalReleased();
         _released = true;
-        _emptyFields?.Release();
         _emptyFields = null;
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         ResetPlan(detachParameters: true);
         if (_owner is not null)
@@ -1713,7 +1776,7 @@ internal sealed unsafe class ParameterObject : DaoObject
             ? p.Fail(3420, DaoErrors.ObjectInvalid)
             : value is { } existing ? SqlResults.Of(existing, "Parameter.Value") : CallResult.OfScalar(VarType.Empty, 0)))
         .Put("Value", (self, args) => { nint value = args[^1]; return Live(self, p => p.Assign(value)); })
-        .Get("Properties", (self, args) => Live(self, p => Object(p._properties ??= new PropertiesObject(p, BuiltInProperties.Parameter((short)p._parameter.DaoType)))));
+        .Get("Properties", (self, args) => Live(self, p => p.PropertiesCollection()));
 
     private readonly DefinitionCollection _owner;
     private readonly QueryDefObject _query;
@@ -1943,11 +2006,22 @@ internal sealed unsafe class ParameterObject : DaoObject
         return p.Invalid ? p.Fail(3420, DaoErrors.ObjectInvalid) : op(p);
     }
 
+    private CallResult PropertiesCollection() =>
+        PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, BuiltInProperties.Parameter((short)_parameter.DaoType), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
+    }
+
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _owner.Released(this);
         _owner.Release();
@@ -2384,30 +2458,38 @@ internal sealed unsafe class QueryFieldObject : DaoObject
         {
             return CallResult.Fail(Failure.NotModelled(Column.TypeOpen ?? "NotModelled.QueryFieldProperties", $"QueryDef Field.Properties of {Column.Origin} column {Column.Name} is not recorded"));
         }
-        if (_properties is null)
+        if (_properties is { } existing)
         {
-            PropertyMap? columnMap = null;
-            if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
-            {
-                PropertyBlob? blob = BaseTableBlob(sc.TableName, out string? failure);
-                if (failure is not null)
-                {
-                    return CallResult.Fail(Failure.NotImplemented($"QueryDef Field.Properties when table '{sc.TableName}' property blob cannot be read: {failure}"));
-                }
-                columnMap = blob?.Map(PropertySectionKind.ColumnValues, sc.Column.Name);
-            }
-            // r-dao-1b/querydef-fields-members only reads fProperties.Count (24/25/24); entries are not enumerated.
-            int count = BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), columnMap).Length;
-            _properties = new PropertiesObject(this, count, "QueryDef.Field.Properties entries are not enumerated in r-dao-1b/querydef-fields-members");
+            return Object(existing);
         }
-        return Object(_properties);
+        PropertyMap? columnMap = null;
+        if (Column.Origin is ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey && Column.SourceColumn is { } sc)
+        {
+            PropertyBlob? blob = BaseTableBlob(sc.TableName, out string? failure);
+            if (failure is not null)
+            {
+                return CallResult.Fail(Failure.NotImplemented($"QueryDef Field.Properties when table '{sc.TableName}' property blob cannot be read: {failure}"));
+            }
+            columnMap = blob?.Map(PropertySectionKind.ColumnValues, sc.Column.Name);
+        }
+        // r-dao-1b/querydef-fields-members only reads fProperties.Count (24/25/24); entries are not enumerated.
+        int count = BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), columnMap).Length;
+        return PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, count, "QueryDef.Field.Properties entries are not enumerated in r-dao-1b/querydef-fields-members", holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _fields.Released(_ordinal, this);
         _fields.Release();

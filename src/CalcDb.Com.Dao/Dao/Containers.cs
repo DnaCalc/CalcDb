@@ -24,8 +24,8 @@ internal sealed unsafe class ContainerObject : DaoObject
         .Get("Permissions", (self, args) => Live(self, c => c._permissionsPutAttempted ? Int32(0) : c.Fail(3358, DaoErrors.NoWorkgroupFile)))
         .Get("AllPermissions", (self, args) => Live(self, c => c._permissionsPutAttempted ? Int32(0) : c.Fail(3358, DaoErrors.NoWorkgroupFile)))
         .Put("Permissions", (self, args) => Live(self, c => c.PutPermissions()))
-        .Get("Documents", (self, args) => Live(self, c => Object(c.DocumentsCollection())))
-        .Get("Properties", (self, args) => Live(self, c => Object(c._properties ??= new PropertiesObject(c, BuiltInProperties.Container))));
+        .Get("Documents", (self, args) => Live(self, c => c.DocumentsCollectionResult()))
+        .Get("Properties", (self, args) => Live(self, c => c.PropertiesCollection()));
 
     private readonly DefinitionCollection _owner;
     private readonly CatalogEntry _entry;
@@ -65,18 +65,48 @@ internal sealed unsafe class ContainerObject : DaoObject
         return Fail(3358, DaoErrors.NoWorkgroupFile);
     }
 
-    private DefinitionCollection DocumentsCollection()
+    private CallResult DocumentsCollectionResult()
     {
-        if (_documents is null)
+        if (_documents is { } existing)
         {
-            (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, _) = DocumentsMembership();
-            _documents = new DefinitionCollection(DaoTypes.Documents, "DAO.Documents", Database, names, make)
-            {
-                Membership = DocumentsMembership,
-                Refreshed = (_, held) => DocumentsRefreshed(held),
-            };
+            return Object(existing);
         }
-        return _documents;
+        (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, _) = DocumentsMembership();
+        var created = new DefinitionCollection(
+            DaoTypes.Documents,
+            "DAO.Documents",
+            Database,
+            names,
+            make,
+            parentOwner: this,
+            onParentReleased: ClearDocumentsCache)
+        {
+            Membership = DocumentsMembership,
+            Refreshed = (_, held) => DocumentsRefreshed(held),
+        };
+        _documents = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
+    private void ClearDocumentsCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_documents, collection))
+        {
+            _documents = null;
+        }
+    }
+
+    private CallResult PropertiesCollection() =>
+        PropertiesObject.CachedResult(ref _properties, () => new PropertiesObject(this, BuiltInProperties.Container, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) DocumentsMembership()
@@ -119,9 +149,7 @@ internal sealed unsafe class ContainerObject : DaoObject
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _documents?.Release();
-        _properties?.DetachOwner();
-        _properties?.Release();
+        _documents = null;
         _properties = null;
         _owner.Released(this);
         _owner.Release();
@@ -202,15 +230,22 @@ internal sealed unsafe class DocumentObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("Document.Properties when the property blob cannot be read: " + failure));
         }
-        _properties ??= new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Document, stored));
-        return Object(_properties);
+        return PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Document, stored), holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _container.Release();
         _owner.Released(this);
@@ -220,8 +255,7 @@ internal sealed unsafe class DocumentObject : DaoObject
     internal void Rebind(CatalogEntry updated)
     {
         _entry = updated;
-        _properties?.Release();
-        _properties = null;
+        _properties = null; // non-owning cache; any held PropertiesObject keeps this Document alive until its OnFinalRelease
     }
 }
 
@@ -239,8 +273,8 @@ internal sealed unsafe class RelationObject : DaoObject
         .Get("ForeignTable", (self, args) => Live(self, r => Text(r._relationship.ForeignTable)))
         .Get("Attributes", (self, args) => Live(self, r => Int32(r._relationship.Attributes)))
         .Get("PartialReplica", (self, args) => Live(self, r => r.Fail(3032, DaoErrors.CannotPerform)))
-        .Get("Fields", (self, args) => Live(self, r => Object(r.FieldsCollection())))
-        .Get("Properties", (self, args) => Live(self, r => Object(r._properties ??= new PropertiesObject(r, BuiltInProperties.Relation))));
+        .Get("Fields", (self, args) => Live(self, r => r.FieldsCollectionResult()))
+        .Get("Properties", (self, args) => Live(self, r => r.PropertiesCollection()));
 
     private readonly DefinitionCollection _owner;
     private readonly Relationship _relationship;
@@ -267,20 +301,53 @@ internal sealed unsafe class RelationObject : DaoObject
         return r.Invalid ? r.Fail(3420, DaoErrors.ObjectInvalid) : op(r);
     }
 
-    private DefinitionCollection FieldsCollection() =>
-        _fields ??= new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _owner.Database, [.. _relationship.Columns.Select(c => c.Referenced)],
-            (c, i) => new RelationFieldObject(c, _relationship.Columns[i], i))
+    private CallResult FieldsCollectionResult()
+    {
+        if (_fields is { } existing)
+        {
+            return Object(existing);
+        }
+        var created = new DefinitionCollection(
+            DaoTypes.Fields,
+            "DAO.Fields",
+            _owner.Database,
+            [.. _relationship.Columns.Select(c => c.Referenced)],
+            (c, i) => new RelationFieldObject(c, _relationship.Columns[i], i),
+            parentOwner: this,
+            onParentReleased: ClearFieldsCache)
         {
             IsOwnerInvalid = () => Invalid,
             Deleter = static (c, _) => c.Fail(3219, DaoErrors.InvalidOperation), // r-dao-1b/coll-append-delete-unsupported call 37
         };
+        _fields = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
+    private void ClearFieldsCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_fields, collection))
+        {
+            _fields = null;
+        }
+    }
+
+    private CallResult PropertiesCollection() =>
+        PropertiesObject.CachedResult(ref _properties, () => new PropertiesObject(this, BuiltInProperties.Relation, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
+    }
 
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _fields?.Release();
-        _properties?.DetachOwner();
-        _properties?.Release();
+        _fields = null;
         _properties = null;
         _owner.Released(this);
         _owner.Release();
@@ -334,7 +401,7 @@ internal sealed unsafe class RelationFieldObject : DaoObject
             // Field.Value failures publish an IErrorInfo (R-ERR-1 ERR-EXCEP; relationfield-members-each).
             .Get("Value", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation, publishesErrorInfo: true)))
             // Count 24 as recorded (relationfield-members-each); the entries are not recorded and are named.
-            .Get("Properties", (self, args) => Live(self, f => Object(f._properties ??= new PropertiesObject(f, 24, "the Properties entries of a relation field (relationfield-members-each records only Count 24)"))));
+            .Get("Properties", (self, args) => Live(self, f => f.PropertiesCollection()));
         foreach (string name in (string[])["AllowZeroLength", "Attributes", "CollatingOrder", "ComplexType", "DataUpdatable", "DefaultValue", "Expression",
                      "OrdinalPosition", "Required", "Size", "SourceField", "SourceTable", "Type", "ValidateOnSet", "ValidationRule", "ValidationText"])
         {
@@ -349,11 +416,22 @@ internal sealed unsafe class RelationFieldObject : DaoObject
         return f.Invalid ? f.Fail(3420, DaoErrors.ObjectInvalid) : op(f);
     }
 
+    private CallResult PropertiesCollection() =>
+        PropertiesObject.CachedResult(
+            ref _properties,
+            () => new PropertiesObject(this, 24, "the Properties entries of a relation field (relationfield-members-each records only Count 24)", holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
+    }
+
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _owner.Released(this);
         _owner.Release();

@@ -855,7 +855,7 @@ public static unsafe class DualEntries
     public static uint AddRef(nint self)
     {
         CostCounters.Current.AddRefs++;
-        return ComObject.Recover<ComObject>(self).AddRef();
+        return ComObject.Recover<ComObject>(self).AddRefNative();
     }
 
     [UnmanagedCallersOnly]

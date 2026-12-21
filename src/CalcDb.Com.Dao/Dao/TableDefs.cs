@@ -200,12 +200,33 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
 
     /// <param name="holdsDatabase">False for the Database's own TableDefs, which the Database keeps (a reference back would be a cycle).</param>
     /// <param name="normalizeComposed">True for NFC-normalized lookups (Fields, etc.); false for TableDefs, which matches ordinal case-insensitively without composing NFD names (r-cat-1/names #150).</param>
-    public DefinitionCollection(InterfaceDecl decl, string source, DatabaseObject database, IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, bool holdsDatabase = true, bool normalizeComposed = true)
-        : this(decl, Shape(decl), source, database, names, make, holdsDatabase, normalizeComposed)
+    /// <param name="parentOwner">Optional parent DAO wrapper kept alive via AddRef for this collection's lifetime (non-owning cache on parent, no COM cycle).</param>
+    /// <param name="onParentReleased">Optional callback run in <see cref="OnFinalRelease"/> before releasing <paramref name="parentOwner"/> to clear the parent's cache slot.</param>
+    public DefinitionCollection(
+        InterfaceDecl decl,
+        string source,
+        DatabaseObject database,
+        IReadOnlyList<string> names,
+        Func<DefinitionCollection, int, DaoObject> make,
+        bool holdsDatabase = true,
+        bool normalizeComposed = true,
+        DaoObject? parentOwner = null,
+        Action<DefinitionCollection>? onParentReleased = null)
+        : this(decl, Shape(decl), source, database, names, make, holdsDatabase, normalizeComposed, parentOwner, onParentReleased)
     {
     }
 
-    private DefinitionCollection(InterfaceDecl decl, (nint Vtable, OperationTable Operations) shape, string source, DatabaseObject database, IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, bool holdsDatabase, bool normalizeComposed)
+    private DefinitionCollection(
+        InterfaceDecl decl,
+        (nint Vtable, OperationTable Operations) shape,
+        string source,
+        DatabaseObject database,
+        IReadOnlyList<string> names,
+        Func<DefinitionCollection, int, DaoObject> make,
+        bool holdsDatabase,
+        bool normalizeComposed,
+        DaoObject? parentOwner,
+        Action<DefinitionCollection>? onParentReleased)
         : base(decl, shape.Vtable, database.Engine, source)
     {
         _shape = shape;
@@ -215,14 +236,19 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
         _lookup = new CollectionNames(names, normalizeComposed);
         _make = make;
         _holdsDatabase = holdsDatabase;
+        _parentOwner = parentOwner;
+        _onParentReleased = onParentReleased;
         if (holdsDatabase)
         {
             database.AddRef();
         }
+        _parentOwner?.AddRef();
     }
 
     private readonly bool _holdsDatabase;
     private readonly bool _normalizeComposed;
+    private readonly DaoObject? _parentOwner;
+    private readonly Action<DefinitionCollection>? _onParentReleased;
     private int _activeEnumerators;
 
     /// <summary>The collection's Append (TableDefs.Append, QueryDefs.Append); null where the slice has none.</summary>
@@ -434,6 +460,8 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
 
     protected override void OnFinalRelease()
     {
+        _onParentReleased?.Invoke(this);
+        _parentOwner?.Release();
         if (_holdsDatabase)
         {
             _database.Release();
@@ -693,8 +721,7 @@ internal sealed unsafe class TableDefObject : DaoObject
                 _sessionConnect = null;
                 _pendingConnect = null;
                 LoadLinkedOrLocalMetadata();
-                _properties?.Release();
-                _properties = null;
+                _properties = null; // non-owning cache; any held PropertiesObject keeps this TableDef alive until its OnFinalRelease
                 _suppressReloadOnRelist = true;
                 try
                 {
@@ -842,8 +869,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         LoadLinkedOrLocalMetadata();
         if (!preserveProperties)
         {
-            _properties?.Release();
-            _properties = null;
+            _properties = null; // non-owning cache; any held PropertiesObject keeps this TableDef alive until its OnFinalRelease
         }
     }
 
@@ -913,50 +939,83 @@ internal sealed unsafe class TableDefObject : DaoObject
     }
 
     /// <summary>The 12 built-ins, then the table's own stored properties (r-dao-1b/tabledef-properties-enumerated: Description, r-q51-codecs-props-compact/prop-tdf-lifecycle-accdb).</summary>
-    private CallResult PropertiesCollection() =>
-        EnsurePropertiesCollection(out CallResult? error) is { } props ? Object(props) : error!.Value;
+    private CallResult PropertiesCollection()
+    {
+        if (AcquirePropertiesCollection(out CallResult? error) is not { } props)
+        {
+            return error!.Value;
+        }
+        CallResult result = Object(props);
+        props.Release();
+        return result;
+    }
 
     private CallResult CreateField(nint name, nint type, nint size) =>
         NewFieldObject.Create(Engine, forAttachedTable: true, isJet4: _owner.Database.Profile.Format == FileFormat.Jet4, name, type, size);
 
-    private CallResult FieldsCollection() => InitializeFieldsCollection() ?? Object(_fields!);
-
-    internal DefinitionCollection? EnsureFieldsCollection()
+    private CallResult FieldsCollection()
     {
-        InitializeFieldsCollection();
-        return _fields;
+        if (AcquireFieldsCollection(out CallResult? error) is not { } fields)
+        {
+            return error!.Value;
+        }
+        CallResult result = Object(fields);
+        fields.Release();
+        return result;
     }
 
-    private CallResult? InitializeFieldsCollection()
+    internal DefinitionCollection? AcquireFieldsCollection() => AcquireFieldsCollection(out _);
+
+    private DefinitionCollection? AcquireFieldsCollection(out CallResult? error)
     {
+        error = null;
         RebindIfRecreated();
         if (!LocallyDropped && !IsLinked && Definition is not { } d)
         {
-            return DefinitionFailure();
+            error = DefinitionFailure();
+            return null;
         }
-        if (_fields is null)
+        if (_fields is { } existing)
         {
-            (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, _) = FieldsMembership(reload: false);
-            _fields = new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _owner.Database, names, make)
-            {
-                ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-q-wire/retain-tabledef-after-db-close call 19)
-                EmptyNameSource = "DAO.TableDef", // r-dao-1-err-1/coll-name-variants: Item("") of a TableDef's Fields
-                Membership = () => FieldsMembership(reload: !_relistFieldsFromCache),
-                Refreshed = (_, _) => RefreshHeldFieldsFromDefinition(),
-                PreserveHeldByName = true,
-                Appender = (c, arg) => c.Database.AppendField(this, c, arg),
-                Deleter = (c, nameArg) => IsLinked
-                    ? LinkedNotModelled("TableDef.Fields.Delete")
-                    : c.Database.DeleteField(this, c, nameArg),
-                Gap = IsLinked && Definition is null && _linkedTargetError != LinkedTargetError.UnrecognizedFormat
-                    ? $"NotModelled.LinkedTableDefFields: TableDef.Fields membership on linked table '{_entry.Name}' is not modelled (Track B)"
-                    : null,
-                IsOwnerInvalid = () => _dropped,
-                OwnerInvalidSource = "DAO.TableDef", // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 125
-                ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 30
-            };
+            existing.AddRef();
+            return existing;
         }
-        return null;
+        (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, _) = FieldsMembership(reload: false);
+        var created = new DefinitionCollection(
+            DaoTypes.Fields,
+            "DAO.Fields",
+            _owner.Database,
+            names,
+            make,
+            parentOwner: this,
+            onParentReleased: ClearFieldsCache)
+        {
+            ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-q-wire/retain-tabledef-after-db-close call 19)
+            EmptyNameSource = "DAO.TableDef", // r-dao-1-err-1/coll-name-variants: Item("") of a TableDef's Fields
+            Membership = () => FieldsMembership(reload: !_relistFieldsFromCache),
+            Refreshed = (_, _) => RefreshHeldFieldsFromDefinition(),
+            PreserveHeldByName = true,
+            Appender = (c, arg) => c.Database.AppendField(this, c, arg),
+            Deleter = (c, nameArg) => IsLinked
+                ? LinkedNotModelled("TableDef.Fields.Delete")
+                : c.Database.DeleteField(this, c, nameArg),
+            Gap = IsLinked && Definition is null && _linkedTargetError != LinkedTargetError.UnrecognizedFormat
+                ? $"NotModelled.LinkedTableDefFields: TableDef.Fields membership on linked table '{_entry.Name}' is not modelled (Track B)"
+                : null,
+            IsOwnerInvalid = () => _dropped,
+            OwnerInvalidSource = "DAO.TableDef", // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 125
+            ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 30
+        };
+        _fields = created;
+        return created;
+    }
+
+    private void ClearFieldsCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_fields, collection))
+        {
+            _fields = null;
+        }
     }
 
     internal void RelistFieldsFromCache((string OldName, string NewName)? renamed = null)
@@ -1112,55 +1171,81 @@ internal sealed unsafe class TableDefObject : DaoObject
         return ([.. ordered.Select(c => c.Column.Name)], (c, i) => new DefinitionFieldObject(c, this, ordered[i].Column, null, i, cachedBlob: Blob, cachedComplexDaoType: ordered[i].CachedComplexDaoType), null);
     }
 
-    private CallResult IndexesCollection() => InitializeIndexesCollection() ?? Object(_indexes!);
-
-    internal DefinitionCollection? EnsureIndexesCollection()
+    private CallResult IndexesCollection()
     {
-        InitializeIndexesCollection();
-        return _indexes;
+        if (AcquireIndexesCollection(out CallResult? error) is not { } indexes)
+        {
+            return error!.Value;
+        }
+        CallResult result = Object(indexes);
+        indexes.Release();
+        return result;
     }
 
-    private CallResult? InitializeIndexesCollection()
+    internal DefinitionCollection? AcquireIndexesCollection() => AcquireIndexesCollection(out _);
+
+    private DefinitionCollection? AcquireIndexesCollection(out CallResult? error)
     {
+        error = null;
         RebindIfRecreated();
         if (Definition is not { } d)
         {
-            return DefinitionFailure();
+            error = DefinitionFailure();
+            return null;
         }
-        if (_indexes is null)
+        if (_indexes is { } existing)
         {
-            (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, string? fail) = IndexesMembership(reload: false);
-            if (fail is not null)
-            {
-                string detail = fail.StartsWith("NotModelled.IndexNameOrder:", StringComparison.Ordinal)
-                    ? fail["NotModelled.IndexNameOrder:".Length..].TrimStart()
-                    : fail;
-                return CallResult.Fail(Failure.NotModelled("NotModelled.IndexNameOrder", detail));
-            }
-            _indexes = new DefinitionCollection(DaoTypes.Indexes, "DAO.Indexes", _owner.Database, names, make)
-            {
-                Denied = IsSystem ? (3110, DaoErrors.NoReadDefinitions(_entry.Name)) : null,
-                ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-dao-1-err-1/life-database-workspace-close)
-                ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 36
-                Membership = () => IndexesMembership(reload: true),
-                Refreshed = static (_, held) =>
-                {
-                    foreach ((string _, DaoObject wrapper) in held)
-                    {
-                        if (wrapper is NewIndexObject nix)
-                        {
-                            nix.MarkRefreshed();
-                        }
-                    }
-                },
-                PreserveHeldByName = true,
-                Appender = (c, arg) => c.Database.AppendIndex(this, c, arg),
-                Deleter = (c, nameArg) => c.Database.DeleteIndex(this, c, nameArg),
-                IsOwnerInvalid = () => _dropped, // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 137: 3420 from DAO.TableDef
-                OwnerInvalidSource = "DAO.TableDef",
-            };
+            existing.AddRef();
+            return existing;
         }
-        return null;
+        (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, string? fail) = IndexesMembership(reload: false);
+        if (fail is not null)
+        {
+            string detail = fail.StartsWith("NotModelled.IndexNameOrder:", StringComparison.Ordinal)
+                ? fail["NotModelled.IndexNameOrder:".Length..].TrimStart()
+                : fail;
+            error = CallResult.Fail(Failure.NotModelled("NotModelled.IndexNameOrder", detail));
+            return null;
+        }
+        var created = new DefinitionCollection(
+            DaoTypes.Indexes,
+            "DAO.Indexes",
+            _owner.Database,
+            names,
+            make,
+            parentOwner: this,
+            onParentReleased: ClearIndexesCache)
+        {
+            Denied = IsSystem ? (3110, DaoErrors.NoReadDefinitions(_entry.Name)) : null,
+            ClosedSource = "DAO.TableDef", // 3420 after Close from the owner (r-dao-1-err-1/life-database-workspace-close)
+            ObjectIndexFailure = (3421, DaoErrors.ConversionError), // r-q-cursor-dao/errorder-dispatch-ordinal-by-collection call 36
+            Membership = () => IndexesMembership(reload: true),
+            Refreshed = static (_, held) =>
+            {
+                foreach ((string _, DaoObject wrapper) in held)
+                {
+                    if (wrapper is NewIndexObject nix)
+                    {
+                        nix.MarkRefreshed();
+                    }
+                }
+            },
+            PreserveHeldByName = true,
+            Appender = (c, arg) => c.Database.AppendIndex(this, c, arg),
+            Deleter = (c, nameArg) => c.Database.DeleteIndex(this, c, nameArg),
+            IsOwnerInvalid = () => _dropped, // r-q47-bigint-expr-edges/mh-held-tdf-after-drop-* call 137: 3420 from DAO.TableDef
+            OwnerInvalidSource = "DAO.TableDef",
+        };
+        _indexes = created;
+        return created;
+    }
+
+    private void ClearIndexesCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_indexes, collection))
+        {
+            _indexes = null;
+        }
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) IndexesMembership(bool reload)
@@ -1277,17 +1362,15 @@ internal sealed unsafe class TableDefObject : DaoObject
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _fields?.Release();
-        _indexes?.Release();
-        _properties?.DetachOwner();
-        _properties?.Release();
+        _fields = null;
+        _indexes = null;
         _properties = null;
         _owner.Database.UntrackTableDef(this);
         _owner.Released(this);
         _owner.Release();
     }
 
-    internal PropertiesObject? EnsurePropertiesCollection(out CallResult? error)
+    internal PropertiesObject? AcquirePropertiesCollection(out CallResult? error)
     {
         error = null;
         if (IsLinked)
@@ -1300,17 +1383,33 @@ internal sealed unsafe class TableDefObject : DaoObject
             error = BlobFailure();
             return null;
         }
-        if (_properties is null)
+        if (_properties is { } existing)
         {
-            PropertyMutationHost? host = IsSystem
-                ? null
-                : new PropertyMutationHost(
-                    Append: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true, tableDef: this),
-                    Update: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false, tableDef: this),
-                    Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this));
-            _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap), host);
+            existing.AddRef();
+            return existing;
         }
-        return _properties;
+        PropertyMutationHost? host = IsSystem
+            ? null
+            : new PropertyMutationHost(
+                Append: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true, tableDef: this),
+                Update: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false, tableDef: this),
+                Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this));
+        var created = new PropertiesObject(
+            this,
+            BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap),
+            host,
+            holdsOwner: true,
+            onOwnerReleased: ClearPropertiesCache);
+        _properties = created;
+        return created;
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 }
 
@@ -1458,7 +1557,7 @@ internal sealed unsafe class IndexObject : DaoObject
         .Put("Clustered", (self, args) => Live(self, x => x.Fail(3268, DaoErrors.CannotSetOnceInCollection)))
         .Get("DistinctCount", (self, args) => Live(self, x => x.DistinctCount()))
         .Get("Fields", (self, args) => Live(self, x => x.FieldsCollection()))
-        .Get("Properties", (self, args) => Live(self, x => Object(x._properties ??= new PropertiesObject(x, BuiltInProperties.Index))))
+        .Get("Properties", (self, args) => Live(self, x => x.PropertiesCollection()))
         .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, x => NewIndexFieldObject.Create(x.Engine, name)); });
 
     private readonly TableDefObject _tableDef;
@@ -1611,24 +1710,53 @@ internal sealed unsafe class IndexObject : DaoObject
 
     private CallResult FieldsCollection()
     {
+        if (_fields is { } existing)
+        {
+            return Object(existing);
+        }
         ColumnDescriptor[] columns = [.. _physical.Columns.Select(ic => _table.Columns.First(c => c.PhysicalNumber == ic.PhysicalNumber))];
-        _fields ??= new DefinitionCollection(DaoTypes.IndexFields, "DAO.Fields", // an index field's Item(99) is 3265 from DAO.Fields (r-dao-1b/coll-item-table-family)
-             _owner.Database, [.. columns.Select(c => c.Name)],
-            (c, i) => new DefinitionFieldObject(c, null, columns[i], _physical.Columns[i], i))
+        var created = new DefinitionCollection(
+            DaoTypes.IndexFields,
+            "DAO.Fields", // an index field's Item(99) is 3265 from DAO.Fields (r-dao-1b/coll-item-table-family)
+            _owner.Database,
+            [.. columns.Select(c => c.Name)],
+            (c, i) => new DefinitionFieldObject(c, null, columns[i], _physical.Columns[i], i),
+            parentOwner: this,
+            onParentReleased: ClearFieldsCache)
         {
             Appender = static (c, _) => c.Fail(3219, DaoErrors.InvalidOperation), // r-q52-ddl-make-domain/dao-idx-errors-accdb, dao-idx-errors-mdb call 369
             Deleter = static (c, _) => c.Fail(3219, DaoErrors.InvalidOperation), // r-dao-1b/coll-append-delete-unsupported call 36
             IsOwnerInvalid = () => Invalid,
         };
-        return Object(_fields);
+        _fields = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
+    private void ClearFieldsCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_fields, collection))
+        {
+            _fields = null;
+        }
+    }
+
+    private CallResult PropertiesCollection() =>
+        PropertiesObject.CachedResult(ref _properties, () => new PropertiesObject(this, BuiltInProperties.Index, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _fields?.Release();
-        _properties?.DetachOwner();
-        _properties?.Release();
+        _fields = null;
         _properties = null;
         _owner.Released(this);
         _owner.Release();
@@ -2023,8 +2151,7 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
 
     internal void InvalidateProperties()
     {
-        _properties?.Release();
-        _properties = null;
+        _properties = null; // non-owning cache; any held PropertiesObject keeps this Field alive until its OnFinalRelease
     }
 
     private CallResult PutName(nint valueArg)
@@ -2061,44 +2188,77 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
     /// lists Description, 25). An index field's collection has Count 24, its entries named (r-dao-1b/indexfield-members-each
     /// records only the Count).
     /// </summary>
-    private CallResult PropertiesCollection(TableDefObject? t) =>
-        EnsurePropertiesCollection(out CallResult? error) is { } props ? Object(props) : error!.Value;
+    private CallResult PropertiesCollection(TableDefObject? t)
+    {
+        if (AcquirePropertiesCollection(out CallResult? error) is not { } props)
+        {
+            return error!.Value;
+        }
+        CallResult result = Object(props);
+        props.Release();
+        return result;
+    }
 
     protected override void OnFinalRelease()
     {
         MarkFinalReleased();
-        _properties?.DetachOwner();
-        _properties?.Release();
         _properties = null;
         _table?.Release();
         _owner.Released(this);
         _owner.Release();
     }
 
-    internal PropertiesObject? EnsurePropertiesCollection(out CallResult? error)
+    internal PropertiesObject? AcquirePropertiesCollection(out CallResult? error)
     {
         error = null;
         if (_table is not { } t)
         {
-            _properties ??= new PropertiesObject(this, 24, "the Properties entries of an index field (indexfield-members-each records only Count 24)");
-            return _properties;
+            if (_properties is { } existingIndexProps)
+            {
+                existingIndexProps.AddRef();
+                return existingIndexProps;
+            }
+            var createdIndexProps = new PropertiesObject(
+                this,
+                24,
+                "the Properties entries of an index field (indexfield-members-each records only Count 24)",
+                holdsOwner: true,
+                onOwnerReleased: ClearPropertiesCache);
+            _properties = createdIndexProps;
+            return createdIndexProps;
         }
         if (ResolveDaoType(t) is not int type)
         {
             error = CallResult.Fail(Failure.NotImplemented($"Field.Properties of native type {_column.TypeCode}"));
             return null;
         }
-        if (_properties is null)
+        if (_properties is { } existing)
         {
-            PropertyMutationHost? host = t.IsSystem
-                ? null
-                : new PropertyMutationHost(
-                    Append: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: true, tableDef: t),
-                    Update: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: false, tableDef: t),
-                    Delete: name => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, name, propertyValue: null, isAppend: false, tableDef: t));
-            _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), ColumnMap(t)), host);
+            existing.AddRef();
+            return existing;
         }
-        return _properties;
+        PropertyMutationHost? host = t.IsSystem
+            ? null
+            : new PropertyMutationHost(
+                Append: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: true, tableDef: t),
+                Update: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: false, tableDef: t),
+                Delete: name => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, name, propertyValue: null, isAppend: false, tableDef: t));
+        var created = new PropertiesObject(
+            this,
+            BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), ColumnMap(t)),
+            host,
+            holdsOwner: true,
+            onOwnerReleased: ClearPropertiesCache);
+        _properties = created;
+        return created;
+    }
+
+    private void ClearPropertiesCache(PropertiesObject properties)
+    {
+        if (ReferenceEquals(_properties, properties))
+        {
+            _properties = null;
+        }
     }
 }
 
@@ -2276,20 +2436,39 @@ internal sealed unsafe class ComplexTypeObject : DaoObject
 
     private CallResult FieldsCollection()
     {
-        if (_fields is null)
+        if (_fields is { } existing)
         {
-            (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, string? fail) = ResolveFields();
-            if (fail is not null)
-            {
-                return CallResult.Fail(Failure.NotImplemented(fail));
-            }
-            _fields = new DefinitionCollection(DaoTypes.Fields, "DAO.Fields", _database, names, make)
-            {
-                IsOwnerInvalid = () => _table.Invalid || (_isHostFieldDeleted?.Invoke() ?? false),
-                OwnerInvalidSource = "DAO.TableDef",
-            };
+            return Object(existing);
         }
-        return Object(_fields);
+        (IReadOnlyList<string> names, Func<DefinitionCollection, int, DaoObject> make, string? fail) = ResolveFields();
+        if (fail is not null)
+        {
+            return CallResult.Fail(Failure.NotImplemented(fail));
+        }
+        var created = new DefinitionCollection(
+            DaoTypes.Fields,
+            "DAO.Fields",
+            _database,
+            names,
+            make,
+            parentOwner: this,
+            onParentReleased: ClearFieldsCache)
+        {
+            IsOwnerInvalid = () => _table.Invalid || (_isHostFieldDeleted?.Invoke() ?? false),
+            OwnerInvalidSource = "DAO.TableDef",
+        };
+        _fields = created;
+        CallResult result = Object(created);
+        created.Release();
+        return result;
+    }
+
+    private void ClearFieldsCache(DefinitionCollection collection)
+    {
+        if (ReferenceEquals(_fields, collection))
+        {
+            _fields = null;
+        }
     }
 
     private (IReadOnlyList<string> Names, Func<DefinitionCollection, int, DaoObject> Make, string? Failure) ResolveFields()
@@ -2305,7 +2484,7 @@ internal sealed unsafe class ComplexTypeObject : DaoObject
 
     protected override void OnFinalRelease()
     {
-        _fields?.Release();
+        _fields = null;
         _table.Release();
         _database.Release();
     }

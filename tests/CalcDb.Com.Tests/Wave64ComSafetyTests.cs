@@ -279,13 +279,13 @@ public sealed unsafe class Wave64ComSafetyTests : IDisposable
         nint rsDisp;
         Assert.Equal(HResults.S_OK, rs.QueryInterface(ComIids.IDispatch, &rsDisp));
 
-        // 1. Access rs.Properties, release client's ref to rs.Properties, then close and release rs:
-        //    RecordsetObject.OnFinalRelease must release _properties (no leaked GCHandle / native heads).
+        // 1. Access rs.Properties and release client's ref: child-owns-parent COM lifetime (non-owning cache on rs)
+        //    discards rsProps immediately once the caller releases its last ref (no leaked GCHandle / native heads).
         CallResult propsCall = Ok(Get(rs, "Properties"));
         DaoPropertiesObject rsProps = ComObject.Recover<DaoPropertiesObject>(propsCall.Scalar.Pointer);
         Assert.True(rsProps.HasLiveHandle);
         Marshal.Release(propsCall.Scalar.Pointer);
-        Assert.True(rsProps.HasLiveHandle); // held by rs._properties
+        Assert.False(rsProps.HasLiveHandle); // non-owning cache on rs: freed immediately on client's final Release
 
         // 2. Hold Field.Properties, Property("Name"), and _NewEnum across rs.Close:
         //    FieldObject.Invalid and FieldsObject.Invalid must return true so all fail DAO 3420.

@@ -60,8 +60,9 @@ internal sealed unsafe class NewTableDefObject : DaoObject
                 {
                     return t.Fail(3420, DaoErrors.ObjectInvalid);
                 }
-                if (attached.EnsurePropertiesCollection(out CallResult? error) is not null)
+                if (attached.AcquirePropertiesCollection(out CallResult? error) is { } attachedProps)
                 {
+                    attachedProps.Release();
                     return Object(existing);
                 }
                 return error!.Value;
@@ -140,48 +141,62 @@ internal sealed unsafe class NewTableDefObject : DaoObject
         _attachedTableDef = attachedTable;
         _attachedTableDefs = ownerCollection;
         _properties?.SetForwardTarget(() => _attachedTableDef is { } t
-            ? (t.EnsurePropertiesCollection(out CallResult? err), err)
+            ? (t.AcquirePropertiesCollection(out CallResult? err), err)
             : (null, null));
         Fields.Attach(attachedTable);
         Indexes.Attach(attachedTable);
         if (attachedTable.Definition is { } attachedDef)
         {
-            if (Fields.Members.Count > 0 && attachedTable.EnsureFieldsCollection() is { } attachedFields)
+            if (Fields.Members.Count > 0 && attachedTable.AcquireFieldsCollection() is { } attachedFields)
             {
-                for (int i = 0; i < Fields.Members.Count; i++)
+                try
                 {
-                    NewFieldObject df = Fields.Members[i];
-                    int colIdx = i < attachedDef.Columns.Count && string.Equals(attachedDef.Columns[i].Name, df.Name, StringComparison.OrdinalIgnoreCase)
-                        ? i
-                        : -1;
-                    if (colIdx < 0)
+                    for (int i = 0; i < Fields.Members.Count; i++)
                     {
-                        for (int c = 0; c < attachedDef.Columns.Count; c++)
+                        NewFieldObject df = Fields.Members[i];
+                        int colIdx = i < attachedDef.Columns.Count && string.Equals(attachedDef.Columns[i].Name, df.Name, StringComparison.OrdinalIgnoreCase)
+                            ? i
+                            : -1;
+                        if (colIdx < 0)
                         {
-                            if (string.Equals(attachedDef.Columns[c].Name, df.Name, StringComparison.OrdinalIgnoreCase))
+                            for (int c = 0; c < attachedDef.Columns.Count; c++)
                             {
-                                colIdx = c;
-                                break;
+                                if (string.Equals(attachedDef.Columns[c].Name, df.Name, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    colIdx = c;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if (colIdx >= 0)
-                    {
-                        ColumnDescriptor col = attachedDef.Columns[colIdx];
-                        df.Attach(attachedTable, attachedFields, col, col.Ordinal);
-                        attachedFields.RegisterHeld(col.Name, df);
+                        if (colIdx >= 0)
+                        {
+                            ColumnDescriptor col = attachedDef.Columns[colIdx];
+                            df.Attach(attachedTable, attachedFields, col, col.Ordinal);
+                            attachedFields.RegisterHeld(col.Name, df);
+                        }
                     }
                 }
-            }
-            if (Indexes.Members.Count > 0 && attachedTable.EnsureIndexesCollection() is { } attachedIndexes)
-            {
-                foreach (NewIndexObject dx in Indexes.Members)
+                finally
                 {
-                    if (attachedDef.LogicalIndexes.FirstOrDefault(li => string.Equals(li.Name, dx.Name, StringComparison.OrdinalIgnoreCase)) is { } logical)
+                    attachedFields.Release();
+                }
+            }
+            if (Indexes.Members.Count > 0 && attachedTable.AcquireIndexesCollection() is { } attachedIndexes)
+            {
+                try
+                {
+                    foreach (NewIndexObject dx in Indexes.Members)
                     {
-                        dx.Attach(attachedTable, attachedIndexes, attachedDef, logical);
-                        attachedIndexes.RegisterHeld(logical.Name, dx);
+                        if (attachedDef.LogicalIndexes.FirstOrDefault(li => string.Equals(li.Name, dx.Name, StringComparison.OrdinalIgnoreCase)) is { } logical)
+                        {
+                            dx.Attach(attachedTable, attachedIndexes, attachedDef, logical);
+                            attachedIndexes.RegisterHeld(logical.Name, dx);
+                        }
                     }
+                }
+                finally
+                {
+                    attachedIndexes.Release();
                 }
             }
         }
@@ -355,9 +370,16 @@ internal sealed unsafe class NewFieldsObject : DaoObject
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewFieldsObject, CallResult> draftOp)
     {
         var c = (NewFieldsObject)self;
-        if ((c._attachedTableDef ?? c._table.AttachedTableDef) is { } attached && attached.EnsureFieldsCollection() is { } attachedFields)
+        if ((c._attachedTableDef ?? c._table.AttachedTableDef) is { } attached && attached.AcquireFieldsCollection() is { } attachedFields)
         {
-            return attachedFields.Run(Decl.Member(memberName, kind), args);
+            try
+            {
+                return attachedFields.Run(Decl.Member(memberName, kind), args);
+            }
+            finally
+            {
+                attachedFields.Release();
+            }
         }
         return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(c);
     }
@@ -495,8 +517,9 @@ internal sealed unsafe class NewFieldObject : DaoObject
                 {
                     return f.Fail(3420, DaoErrors.ObjectInvalid);
                 }
-                if (attached.EnsurePropertiesCollection(out CallResult? error) is not null)
+                if (attached.AcquirePropertiesCollection(out CallResult? error) is { } attachedProps)
                 {
+                    attachedProps.Release();
                     return Object(existing);
                 }
                 return error!.Value;
@@ -1064,7 +1087,7 @@ internal sealed unsafe class NewFieldObject : DaoObject
         _attachedOwner = owner;
         _attachedField = new DefinitionFieldObject(owner, table, column, indexColumn: null, ordinal, cachedComplexDaoType: cachedComplexDaoType);
         _properties?.SetForwardTarget(() => _attachedField is { } fld
-            ? (fld.EnsurePropertiesCollection(out CallResult? err), err)
+            ? (fld.AcquirePropertiesCollection(out CallResult? err), err)
             : (null, null));
     }
 

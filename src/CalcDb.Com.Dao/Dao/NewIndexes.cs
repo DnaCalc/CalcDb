@@ -212,9 +212,16 @@ internal sealed unsafe class NewIndexesObject : DaoObject
     private static CallResult ForwardOrDraft(ComObject self, string memberName, InvokeKind kind, ReadOnlySpan<nint> args, Func<NewIndexesObject, CallResult> draftOp)
     {
         var c = (NewIndexesObject)self;
-        if ((c._attachedTableDef ?? c._table.AttachedTableDef) is { } attached && attached.EnsureIndexesCollection() is { } attachedIndexes)
+        if ((c._attachedTableDef ?? c._table.AttachedTableDef) is { } attached && attached.AcquireIndexesCollection() is { } attachedIndexes)
         {
-            return attachedIndexes.Run(Decl.Member(memberName, kind), args);
+            try
+            {
+                return attachedIndexes.Run(Decl.Member(memberName, kind), args);
+            }
+            finally
+            {
+                attachedIndexes.Release();
+            }
         }
         return c.Invalid ? c.Fail(3420, DaoErrors.ObjectInvalid) : draftOp(c);
     }
