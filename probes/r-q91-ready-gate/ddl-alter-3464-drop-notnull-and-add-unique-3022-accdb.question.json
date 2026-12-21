@@ -1,0 +1,113 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q91-ready-gate/ddl-alter-3464-drop-notnull-and-add-unique-3022-accdb",
+  "bookRefs": ["R-SQL-2", "SQL-ACT-DDL", "R-CAT-1", "CAT-D", "R-FMT-1"],
+  "description": "Kept-page ACCDB DDL mirroring r-def-expr-sql/ddl-alter-column-forms for three unrecorded edges: (1) failed ALTER COLUMN A LONG (3464) on text rows, (2) DROP COLUMN X2 where X2 was added as LONG NOT NULL (ColumnValues LvProp), and (3) ALTER COLUMN B DATETIME followed by failed ADD UNIQUE (B) (3022) on duplicate DateTime values.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-p2-alter.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "a0"},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE At (ID LONG CONSTRAINT PK_At PRIMARY KEY, A TEXT(10), B LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (1, 'abc', 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO At (ID, A, B) VALUES (2, 'def', 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At ADD COLUMN X2 LONG NOT NULL"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "a0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a0"},
+    {"op": "observeFiles", "label": "p0-base", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h0", "file": "work:q91-p2-alter.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h0"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-p2-alter.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a1"},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At ALTER COLUMN A LONG"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e1", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+    {"op": "invoke", "target": "a1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a1"},
+    {"op": "observeFiles", "label": "p1-after-3464", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h1", "file": "work:q91-p2-alter.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h1"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-p2-alter.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a2"},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At DROP COLUMN X2"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "a2", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM At ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "r2"},
+    {"op": "loopUntil", "target": "r2", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "r2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl2"},
+      {"op": "forEachItem", "target": "fl2", "bind": "f2", "maxItems": 8, "body": [
+        {"op": "invoke", "target": "f2", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f2", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f2", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl2"},
+      {"op": "invoke", "target": "r2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "r2"},
+    {"op": "invoke", "target": "a2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a2"},
+    {"op": "observeFiles", "label": "p2-after-drop-notnull", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h2", "file": "work:q91-p2-alter.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h2"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-p2-alter.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a3"},
+    {"op": "invoke", "target": "a3", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At ALTER COLUMN B DATETIME"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a3", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "a3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, B FROM At ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "r3"},
+    {"op": "loopUntil", "target": "r3", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "r3", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "fl3"},
+      {"op": "forEachItem", "target": "fl3", "bind": "f3", "maxItems": 4, "body": [
+        {"op": "invoke", "target": "f3", "member": "Name", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f3", "member": "Type", "kind": "propertyGet", "args": []},
+        {"op": "invoke", "target": "f3", "member": "Value", "kind": "propertyGet", "args": []}
+      ]},
+      {"op": "release", "target": "fl3"},
+      {"op": "invoke", "target": "r3", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "r3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "r3"},
+    {"op": "invoke", "target": "a3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a3"},
+    {"op": "observeFiles", "label": "p3-after-dt", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h3", "file": "work:q91-p2-alter.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h3"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-p2-alter.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a4"},
+    {"op": "invoke", "target": "a4", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE At ADD UNIQUE (B)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a4", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs4"},
+    {"op": "forEachItem", "target": "errs4", "bind": "e4", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e4", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e4", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e4", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs4"},
+    {"op": "invoke", "target": "a4", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a4"},
+    {"op": "observeFiles", "label": "p4-after-uq-3022", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h4", "file": "work:q91-p2-alter.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h4"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}

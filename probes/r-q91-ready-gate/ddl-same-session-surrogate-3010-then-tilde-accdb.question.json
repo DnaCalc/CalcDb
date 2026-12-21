@@ -1,0 +1,84 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q91-ready-gate/ddl-same-session-surrogate-3010-then-tilde-accdb",
+  "bookRefs": ["R-SQL-2", "SQL-ACT-DDL", "R-CAT-1", "CAT-D", "R-FMT-1"],
+  "description": "Kept-page ACCDB DDL deciding whether a same-session CREATE TABLE after a failed lone-surrogate CREATE TABLE (3010) reuses or skips the 2 rolled-back pages (r-def-expr-sql/ddl-name-and-size-limits call 352). DB1 runs [T\\uD834\\uDD1E] then failed [T\\uD800] (3010) and closes; DB2 runs [T\\uD834\\uDD1E], failed [T\\uD800] (3010), [~T], and [MSysT] all in one open shared session without closing, then closes.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-db1-after3010.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "d1a"},
+    {"op": "invoke", "target": "d1a", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "d1a"},
+    {"op": "observeFiles", "label": "db1-p0-empty", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h10", "file": "work:q91-db1-after3010.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h10", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h10"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-db1-after3010.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "d1b"},
+    {"op": "invoke", "target": "d1b", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [T\uD834\uDD1E] (A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d1b", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "d1b", "member": "Execute", "kind": "method", "args": [{"type": "bstrBytes", "hex": "43005200450041005400450020005400410042004c00450020005b00540000d85d0020002800410020004c004f004e0047002900"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d1b", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs1"},
+    {"op": "forEachItem", "target": "errs1", "bind": "e1", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e1", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e1", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs1"},
+    {"op": "invoke", "target": "d1b", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "d1b"},
+    {"op": "observeFiles", "label": "db1-p1-after-3010", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h11", "file": "work:q91-db1-after3010.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h11", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h11"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-db2-samesess.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "d2a"},
+    {"op": "invoke", "target": "d2a", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "d2a"},
+    {"op": "observeFiles", "label": "db2-p0-empty", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h20", "file": "work:q91-db2-samesess.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h20", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h20"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q91-db2-samesess.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "d2b"},
+    {"op": "invoke", "target": "d2b", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [T\uD834\uDD1E] (A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d2b", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "d2b", "member": "Execute", "kind": "method", "args": [{"type": "bstrBytes", "hex": "43005200450041005400450020005400410042004c00450020005b00540000d85d0020002800410020004c004f004e0047002900"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d2b", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "errs2"},
+    {"op": "forEachItem", "target": "errs2", "bind": "e2", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "e2", "member": "Number", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e2", "member": "Description", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "e2", "member": "Source", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "errs2"},
+    {"op": "invoke", "target": "d2b", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [~T] (A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d2b", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "d2b", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE [MSysT] (A LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "d2b", "member": "RecordsAffected", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "d2b", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tds"},
+    {"op": "forEachItem", "target": "tds", "bind": "td", "maxItems": 32, "body": [
+      {"op": "invoke", "target": "td", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "td", "member": "Attributes", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "tds"},
+    {"op": "invoke", "target": "d2b", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "d2b"},
+    {"op": "observeFiles", "label": "db2-p1-after-tilde", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "h21", "file": "work:q91-db2-samesess.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "h21", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "h21"},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": true, "pageSize": 4096}
+  ]
+}
