@@ -83,14 +83,28 @@ public sealed unsafe class Wave130GetRowsCellAndComSessionTests : ComManagedTest
         DatabaseObject errDb = OpenDaoPath(errPath, exclusive: false, readOnly: true, engine: eng);
         try
         {
-            // r-par-1/err-join-excludes-bad-row call 6: join order is NotModelled.RowOrder, NOT NotModelled.GetRowsCell.
+            // r-par-1/err-join-excludes-bad-row call 6: Wave 161 Track 2 admitted Snapshot two-table unique-PK
+            // LONG equality joins (ER INNER JOIN SM), so GetRows(300) now returns all 49 matched rows with EOF=True.
             SelectRecordsetObject rsJoin = Recover<SelectRecordsetObject>(Ok(Method(
                 errDb,
                 "OpenRecordset",
                 "SELECT ER.id, 1 / ER.zm AS e FROM ER INNER JOIN SM ON ER.id = SM.id",
                 4)));
-            AssertNotModelled(Method(rsJoin, "GetRows", 300), "NotModelled.RowOrder");
+            using (OwnedVariant joinRows = TakeArray(Ok(Method(rsJoin, "GetRows", 300))))
+            {
+                Assert.Equal([(0, 2), (0, 49)], SafeArrays.Shape(joinRows.Pointer->Pointer));
+            }
+            Assert.True(BoolValue(Ok(Get(rsJoin, "EOF"))));
             Ok(Method(rsJoin, "Close"));
+
+            // Unrecorded multi-page RIGHT JOIN still preserves NotModelled.RowOrder (never masked as NotModelled.GetRowsCell).
+            SelectRecordsetObject rsRightJoin = Recover<SelectRecordsetObject>(Ok(Method(
+                errDb,
+                "OpenRecordset",
+                "SELECT ER.id, 1 / ER.zm AS e FROM ER RIGHT JOIN SM ON ER.id = SM.id",
+                4)));
+            AssertNotModelled(Method(rsRightJoin, "GetRows", 300), "NotModelled.RowOrder");
+            Ok(Method(rsRightJoin, "Close"));
 
             // r-par-1/err-snapshot-first-bad-row & err-getrows-chunks (zf = 0 at id 3):
             // ACCDB projected expression error stops before the failing row (returning rows 1..2 on first GetRows,

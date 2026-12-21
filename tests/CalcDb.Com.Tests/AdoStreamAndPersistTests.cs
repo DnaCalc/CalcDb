@@ -1041,7 +1041,7 @@ public sealed unsafe class AdoStreamAndPersistTests
 
         using var input = new PersistedRecordsetData(cols, rows, "AllTypes", isUpdatable: true);
 
-        // ADTG roundtrip + verify MS-ADTG row tokens (F5: 0x08 Insert, 0x09 Delete, 0x0A Change)
+        // ADTG roundtrip + verify real MS-ADTG row order & tokens (q68-adtg.dat: Deleted 0x0C first, then Clean 0x07 / Modified 0x0A, then New 0x0D)
         byte[] adtg = AdoAdtgCodec.Encode(input, out Failure? adtgEncFail);
         Assert.Null(adtgEncFail);
         Assert.True(AdoAdtgCodec.TryDecode(adtg, out PersistedRecordsetData? fromAdtg, out Failure? adtgDecFail));
@@ -1051,13 +1051,13 @@ public sealed unsafe class AdoStreamAndPersistTests
         {
             Assert.Equal(15, fromAdtg.Columns.Length);
             Assert.Equal(4, fromAdtg.Rows.Count);
-            Assert.Equal(ClientRowState.Clean, fromAdtg.Rows[0].State);
-            Assert.Equal(ClientRowState.Modified, fromAdtg.Rows[1].State);
-            Assert.True(fromAdtg.Rows[1].ModifiedColumns[1]);
-            Assert.False(fromAdtg.Rows[1].ModifiedColumns[2]);
-            Assert.Equal(ClientRowState.New, fromAdtg.Rows[2].State);
-            Assert.All(fromAdtg.Rows[2].Original, v => Assert.Equal(VarType.Null, v.Type)); // F7
-            Assert.Equal(ClientRowState.Deleted, fromAdtg.Rows[3].State);
+            Assert.Equal(ClientRowState.Deleted, fromAdtg.Rows[0].State);
+            Assert.Equal(ClientRowState.Clean, fromAdtg.Rows[1].State);
+            Assert.Equal(ClientRowState.Modified, fromAdtg.Rows[2].State);
+            Assert.True(fromAdtg.Rows[2].ModifiedColumns[1]);
+            Assert.False(fromAdtg.Rows[2].ModifiedColumns[2]);
+            Assert.Equal(ClientRowState.New, fromAdtg.Rows[3].State);
+            Assert.All(fromAdtg.Rows[3].Original, v => Assert.Equal(VarType.Null, v.Type)); // F7
         }
 
         // XML roundtrip (including F2 narrow-scalar diff detection and F7 null Original on New)

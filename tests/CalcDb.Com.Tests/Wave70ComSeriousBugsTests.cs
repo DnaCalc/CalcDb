@@ -548,11 +548,11 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         using var decData = new PersistedRecordsetData(decCols, [decRow], null, false);
         byte[] decBytes = AdoAdtgCodec.Encode(decData, out Failure? decEncErr);
         Assert.Null(decEncErr);
-        // Layout at end: [scale=2][sign=0][high32=0][low64=123][TokenDone=0x0F] -> scale is at Length - 1 - 14.
+        // Layout at end (19-byte OLE DB DB_NUMERIC): [precision=18][scale=2][sign=1][lo64=123][hi32=0][hi2=0][TokenDone=0x0F] -> scale is at Length - 1 - 18.
         byte[] badScaleBytes = (byte[])decBytes.Clone();
-        Assert.Equal(2, badScaleBytes[badScaleBytes.Length - 15]);
+        Assert.Equal(2, badScaleBytes[badScaleBytes.Length - 19]);
         Assert.Equal(0x0F, badScaleBytes[^1]);
-        badScaleBytes[badScaleBytes.Length - 15] = 29;
+        badScaleBytes[badScaleBytes.Length - 19] = 29;
         Assert.False(AdoAdtgCodec.TryDecode(badScaleBytes, out _, out Failure? badScaleErr));
         Assert.Equal(AdoPersistence.InvalidSourceFormatMessage, badScaleErr!.Description);
 

@@ -232,8 +232,8 @@ public sealed class Wave160Track2R90GroupByAndRparFoldTests
         AssertOpenNotModelled(foldDb, "SELECT Sum(a.d) AS s FROM FOI AS a INNER JOIN FOV AS b ON a.g = b.g", "NotModelled.FeedOrderJoin", ResultKind.Dynaset);
 
         var orderDb = new SqlFixture(Par1OrderSha);
-        // Unordered JL INNER JOIN JR, LEFT JOIN ORDER BY, and Dynaset ORDER BY stay refused as NotModelled.RowOrder.
-        AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k", ResultKind.Snapshot);
+        // Unordered JL INNER JOIN JR is now admitted by Wave 161 Track 2 (r-par-1/order-join-duplicate-matches);
+        // LEFT JOIN ORDER BY and Dynaset ORDER BY stay refused as NotModelled.RowOrder.
         AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL LEFT JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Snapshot);
         AssertRowOrderRefused(orderDb, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k ORDER BY JL.k", ResultKind.Dynaset);
 

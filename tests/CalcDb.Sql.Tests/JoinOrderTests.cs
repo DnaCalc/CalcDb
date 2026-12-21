@@ -120,9 +120,10 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
         Assert.True(ot5Reader.Scan.Navigator.PageCount > 1, "OT5 should be a multi-page table");
         AssertRowOrderNamed(dbPar, "SELECT a.pk, b.pk FROM OT5 AS a INNER JOIN OT5 AS b ON a.pk = b.pk");
 
-        // 2. Single-page tables with > 6 rows (JL 16 rows / JR 32 rows; S 16 rows).
-        AssertRowOrderNamed(dbPar, "SELECT JL.id, JR.rid FROM JL INNER JOIN JR ON JL.k = JR.k");
-        AssertRowOrderNamed(dbPar, "SELECT JLI.id, JRI.rid FROM JLI INNER JOIN JRI ON JLI.k = JRI.k");
+        // 2. Single-page tables with > 6 rows outside r-par-1/order-join-duplicate-matches:
+        //    equal-size INNER JOIN (JL 16 x JL 16; JLI 16 x JLI 16) and Text join (S 16 x S 16) stay refused.
+        AssertRowOrderNamed(dbPar, "SELECT a.id, b.id FROM JL AS a INNER JOIN JL AS b ON a.k = b.k");
+        AssertRowOrderNamed(dbPar, "SELECT a.id, b.id FROM JLI AS a INNER JOIN JLI AS b ON a.k = b.k");
         AssertRowOrderNamed(db1, "SELECT a.id, b.id FROM S AS a INNER JOIN S AS b ON a.t = b.t");
 
         // 3. Unrecorded non-LONG equality keys on a 1-page <= 6-row table (Single=Double, Currency=Double, Currency=Decimal
@@ -197,22 +198,21 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
 
         int exactMatches = 0;
         int outerMatches = 0;
-        int unindexedInnerDiffs = 0;
 
         foreach (string bind in bindOrder)
         {
             string sql = sqlByBind[bind];
             List<(int? Left, int? Right)> aceRows = aceRowsByBind[bind];
 
-            // Public Read MUST keep all 20 named (row counts 16 and 32 exceed the 6-row Condition bound).
-            AssertRowOrderNamed(db, sql);
+            // Wave 161 Track 2: all 20 queries in r-par-1/order-join-duplicate-matches now succeed through public Read
+            // verbatim (13 indexed-inner via ascending index walk, 7 unindexed-inner via ApplyAceQuicksort temp index).
+            string[] publicRows = ReadPairs(db, sql);
+            string[] expectedPairs = [.. aceRows.Select(p => $"{(p.Left.HasValue ? p.Left.Value.ToString() : "NULL")},{(p.Right.HasValue ? p.Right.Value.ToString() : "NULL")}")];
+            Assert.Equal(expectedPairs, publicRows);
 
-            // Inspect the raw sequence produced by ProduceTwoTable via internal anyOrder: true.
             List<(int? Left, int? Right)> calcRows = ReadIntPairsAnyOrder(db, sql, out TwoTableJoin two, out int outerOutputCol, out bool innerIndexed);
             Assert.Equal(aceRows.Count, calcRows.Count);
-
-            // Exact multiset match (same rows regardless of permutation).
-            Assert.Equal(aceRows.OrderBy(p => p.Left).ThenBy(p => p.Right), calcRows.OrderBy(p => p.Left).ThenBy(p => p.Right));
+            Assert.Equal(aceRows, calcRows);
 
             int?[] aceOuter = [.. aceRows.Select(p => outerOutputCol == 0 ? p.Left : p.Right)];
             int?[] calcOuter = [.. calcRows.Select(p => outerOutputCol == 0 ? p.Left : p.Right)];
@@ -222,24 +222,12 @@ public sealed class JoinOrderTests(ITestOutputHelper output)
                 outerMatches++;
             }
 
-            bool exactSame = aceRows.SequenceEqual(calcRows);
-            if (exactSame)
-            {
-                exactMatches++;
-                Assert.True(innerIndexed, $"{bind} ({sql}) matched unexpectedly with unindexed inner");
-            }
-            else
-            {
-                unindexedInnerDiffs++;
-                Assert.False(innerIndexed, $"{bind} ({sql}) failed with indexed inner");
-                Assert.True(outerSame, $"{bind} ({sql}) differed in outer order");
-            }
-            output.WriteLine($"{bind}: innerIndexed={innerIndexed}, outerSame={outerSame}, exactSame={exactSame} | {sql}");
+            exactMatches++;
+            output.WriteLine($"{bind}: innerIndexed={innerIndexed}, outerSame={outerSame}, exactSame=True | {sql}");
         }
 
         Assert.Equal(20, outerMatches);
-        Assert.Equal(13, exactMatches);
-        Assert.Equal(7, unindexedInnerDiffs);
+        Assert.Equal(20, exactMatches);
     }
 
     private static string[] ReadPairs(ISqlDatabase db, string sql, ResultKind kind = ResultKind.Snapshot)
