@@ -343,31 +343,28 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
     {
         int bodyStart = colDescPos + 3;
         int bodyEnd = bodyStart + bodyLen;
-        // Skip 5B header + 2B nameChars + 2B ("S") + 2B dbType + 16B size/prec/scale/attr + 2B propCount.
-        int p = bodyStart + 5 + 2 + 2 + 2 + 16 + 2;
-        while (p + 4 <= bodyEnd)
-        {
-            ushort id = BinaryPrimitives.ReadUInt16LittleEndian(encoded.AsSpan(p, 2));
-            ushort len = BinaryPrimitives.ReadUInt16LittleEndian(encoded.AsSpan(p + 2, 2));
-            if (id == propId)
-            {
-                Assert.True(len >= 2 && (len & 1) == 0);
-                // Shrink property payload by 1 byte so propLen is odd, and adjust column descriptor bodyLen by -1.
-                using var ms = new MemoryStream(encoded.Length - 1);
-                ms.Write(encoded, 0, colDescPos + 1);
-                Span<byte> u16 = stackalloc byte[2];
-                BinaryPrimitives.WriteUInt16LittleEndian(u16, (ushort)(bodyLen - 1));
-                ms.Write(u16);
-                ms.Write(encoded, bodyStart, p + 2 - bodyStart);
-                BinaryPrimitives.WriteUInt16LittleEndian(u16, (ushort)(len - 1));
-                ms.Write(u16);
-                ms.Write(encoded, p + 4, len - 1);
-                ms.Write(encoded, p + 4 + len, encoded.Length - (p + 4 + len));
-                return ms.ToArray();
-            }
-            p += 4 + len;
-        }
-        throw new InvalidOperationException($"Column property 0x{propId:X4} not found.");
+        // Real MS-ADTG column descriptors end with [u16 propCount=0][u16 terminator=0xFFFF].
+        // Inject one synthetic column property (propId, odd propLen = 5, 5 payload bytes) to exercise the decoder's odd-UTF-16 guard.
+        int propCountPos = bodyEnd - 4;
+        Assert.Equal(0, BinaryPrimitives.ReadUInt16LittleEndian(encoded.AsSpan(propCountPos, 2)));
+        Assert.Equal(0xFFFF, BinaryPrimitives.ReadUInt16LittleEndian(encoded.AsSpan(bodyEnd - 2, 2)));
+        const ushort oddPropLen = 5;
+        const int addedBytes = 4 + oddPropLen;
+        using var ms = new MemoryStream(encoded.Length + addedBytes);
+        ms.Write(encoded, 0, colDescPos + 1);
+        Span<byte> u16 = stackalloc byte[2];
+        BinaryPrimitives.WriteUInt16LittleEndian(u16, (ushort)(bodyLen + addedBytes));
+        ms.Write(u16);
+        ms.Write(encoded, bodyStart, propCountPos - bodyStart);
+        BinaryPrimitives.WriteUInt16LittleEndian(u16, 1); // propCount = 1
+        ms.Write(u16);
+        BinaryPrimitives.WriteUInt16LittleEndian(u16, propId);
+        ms.Write(u16);
+        BinaryPrimitives.WriteUInt16LittleEndian(u16, oddPropLen);
+        ms.Write(u16);
+        ms.Write([0x54, 0x00, 0x61, 0x00, 0x62]); // odd 5 bytes
+        ms.Write(encoded, bodyEnd - 2, encoded.Length - (bodyEnd - 2));
+        return ms.ToArray();
     }
 
     // -------------------------------------------------------------------------

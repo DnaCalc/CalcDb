@@ -5239,8 +5239,22 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
 
             Format.PhysicalIndex? innerIndex = innerSlot == 0 ? two.LeftIndex : two.RightIndex;
+            Format.PhysicalIndex? outerIndex = outerSlot == 0 ? two.LeftIndex : two.RightIndex;
             bool innerAmbiguous = innerSlot == 0 ? two.AmbiguousLeftIndex : two.AmbiguousRightIndex;
+            bool outerAmbiguous = outerSlot == 0 ? two.AmbiguousLeftIndex : two.AmbiguousRightIndex;
             IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            bool isLongEquality = two.LeftKey!.TypeCode == Format.NativeTypes.Long
+                && two.RightKey!.TypeCode == Format.NativeTypes.Long;
+            bool isNonCalcLongEquality = isLongEquality
+                && two.LeftKey!.CalculatedResultType is null
+                && two.RightKey!.CalculatedResultType is null;
+            bool innerIndexValidAsc = !innerAmbiguous
+                && innerIndex is { Columns: [{ Ascending: true }] } innerSingleCheck
+                && !innerSingleCheck.IgnoreNulls(idxRules);
+            bool outerIndexValidAsc = outerIndex is null
+                || (!outerAmbiguous
+                    && outerIndex is { Columns: [{ Ascending: true }] } outerSingleCheck
+                    && !outerSingleCheck.IgnoreNulls(idxRules));
             bool isRecordedOrderedTwoTableInnerLongJoin = kind == ResultKind.Snapshot
                 && !derived
                 && !plan.Grouped
@@ -5252,8 +5266,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && plan.Tree is JoinNode { Kind: JoinKind.Inner }
                 && two.Form == TwoTableJoinForm.InnerEquality
                 && !two.HasExtraWhere
-                && two.LeftKey!.TypeCode == Format.NativeTypes.Long
-                && two.RightKey!.TypeCode == Format.NativeTypes.Long
+                && isNonCalcLongEquality
                 && singlePage
                 && count0 < count1
                 && ((two.LeftIndex is null && two.RightIndex is null && innerStorage.Count >= 16)
@@ -5261,11 +5274,57 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         && !leftSingle.IgnoreNulls(idxRules)
                         && two.RightIndex is { Columns: [{ Ascending: true }] } rightSingle
                         && !rightSingle.IgnoreNulls(idxRules)
-                        && !innerAmbiguous
-                        && innerIndex is { Columns: [{ Ascending: true }] } innerSingle
-                        && !innerSingle.IgnoreNulls(idxRules)));
+                        && innerIndexValidAsc));
+            // evidence/r-par-1/order-join-duplicate-matches (eb3683de21.a1 calls j1..j20):
+            // unordered single-page Snapshot two-table LONG equality joins (INNER, reversed INNER, LEFT, RIGHT, and comma WHERE)
+            // with no extra WHERE, no TOP/DISTINCTROW/GROUP BY/ORDER BY/subqueries, and distinct row counts when both sides
+            // share index presence: indexed inner uses its ascending non-IgnoreNulls index; unindexed >= 16-row non-Null inner
+            // builds ACE 16's ApplyAceQuicksort temp index.
+            bool isRecordedSinglePageTwoTableLongJoin = kind == ResultKind.Snapshot
+                && !derived
+                && !plan.Grouped
+                && plan.Predicate == SelectPredicate.All
+                && plan.Top is null
+                && plan.Order.Count == 0
+                && plan.Subqueries.Count == 0
+                && singlePage
+                && isNonCalcLongEquality
+                && !two.HasExtraWhere
+                && !two.WhereTouchesBothOrIndexed
+                && outerIndexValidAsc
+                && (two.Form != TwoTableJoinForm.InnerEquality
+                    || (two.LeftIndex is not null) != (two.RightIndex is not null)
+                    || count0 != count1);
+            // evidence/r-par-1/err-join-excludes-bad-row (f95939f5c0.a1 calls j1..j4):
+            // unordered Snapshot two-table LONG INNER/LEFT equality JoinNode (no TOP/DISTINCTROW/GROUP BY/ORDER BY/subqueries)
+            // where both sides have unique ascending single-column non-IgnoreNulls indexes on the join key, at least one side
+            // is single-page, INNER has distinct row counts (with optional single-table unindexed WHERE), and LEFT has no extra WHERE.
+            bool oneSideSinglePage = readers[0]!.Scan.Navigator.PageCount <= 1 || readers[1]!.Scan.Navigator.PageCount <= 1;
+            bool isRecordedMultiPageUniquePkTwoTableLongJoin = kind == ResultKind.Snapshot
+                && !derived
+                && !plan.Grouped
+                && plan.Predicate == SelectPredicate.All
+                && plan.Top is null
+                && plan.Order.Count == 0
+                && plan.Subqueries.Count == 0
+                && !singlePage
+                && oneSideSinglePage
+                && plan.Tree is JoinNode
+                && isNonCalcLongEquality
+                && !two.WhereTouchesBothOrIndexed
+                && two.LeftIndex is { Columns: [{ Ascending: true }] } leftPk
+                && !two.AmbiguousLeftIndex
+                && leftPk.Unique(idxRules)
+                && !leftPk.IgnoreNulls(idxRules)
+                && two.RightIndex is { Columns: [{ Ascending: true }] } rightPk
+                && !two.AmbiguousRightIndex
+                && rightPk.Unique(idxRules)
+                && !rightPk.IgnoreNulls(idxRules)
+                && ((two.Form == TwoTableJoinForm.InnerEquality && count0 != count1)
+                    || (two.Form == TwoTableJoinForm.LeftEquality && !two.HasExtraWhere));
             List<RowId> innerRows;
             bool innerOrderKnown;
+            bool unindexedInnerTempSorted = false;
             if (innerIndex is not null)
             {
                 if (innerStorage.Count <= 1)
@@ -5308,10 +5367,11 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     innerOrderKnown = false;
                 }
             }
-            else if (isRecordedOrderedTwoTableInnerLongJoin && innerStorage.Count >= 16)
+            else if ((isRecordedOrderedTwoTableInnerLongJoin || isRecordedSinglePageTwoTableLongJoin) && innerStorage.Count >= 16)
             {
-                // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1 calls g1..g5: JL INNER JOIN JR):
-                // for an unindexed >= 16-row inner side of a LONG INNER equality join, ACE 16 sorts the inner table
+                // evidence/r-par-1/order-join-ties-top-and-group-ties (061eb7d967.a1 calls g1..g5: JL INNER JOIN JR)
+                // and evidence/r-par-1/order-join-duplicate-matches (eb3683de21.a1 calls j1..j5, j8, j14):
+                // for an unindexed >= 16-row inner side of a LONG equality join, ACE 16 sorts the inner table
                 // on its join key with ApplyAceQuicksort (temp index build) before probing each outer row.
                 ColumnDescriptor innerKeyCol = innerSlot == 0 ? two.LeftKey! : two.RightKey!;
                 RowReader innerReader = readers[innerSlot]!;
@@ -5343,6 +5403,7 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                         innerRows.Add(innerStorage[innerOrder[r]]);
                     }
                     innerOrderKnown = true;
+                    unindexedInnerTempSorted = true;
                 }
                 else
                 {
@@ -5378,15 +5439,20 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 && two.RightIndex is null
                 && !two.HasExtraWhere
                 && IsRecordedCrossNumericJoinPair(two.LeftKey!, two.RightKey!);
-            _joinOrderIdentified = singlePage
+            bool identifiedSmallSinglePage = singlePage
                 && count0 <= 6 && count1 <= 6
-                && ((kind is ResultKind.Snapshot or ResultKind.Dynaset
-                        && two.LeftKey!.TypeCode == Format.NativeTypes.Long
-                        && two.RightKey!.TypeCode == Format.NativeTypes.Long)
+                && ((kind is ResultKind.Snapshot or ResultKind.Dynaset && isLongEquality)
                     || textUnindexedSnapshot
                     || numericCrossTypeUnindexedSnapshot)
                 && !two.WhereTouchesBothOrIndexed
                 && innerOrderKnown;
+            bool identifiedRecordedSinglePageLong = isRecordedSinglePageTwoTableLongJoin
+                && innerOrderKnown
+                && (innerIndex is not null ? innerIndexValidAsc : unindexedInnerTempSorted);
+            bool identifiedRecordedMultiPagePk = isRecordedMultiPageUniquePkTwoTableLongJoin && innerOrderKnown;
+            _joinOrderIdentified = identifiedSmallSinglePage
+                || identifiedRecordedSinglePageLong
+                || identifiedRecordedMultiPagePk;
 
             if (plan.Tree is CrossNode)
             {

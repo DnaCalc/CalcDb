@@ -228,20 +228,27 @@ internal static class AdoPersistence
 
 /// <summary>
 /// Independent MS-ADTG TableGram codec ([MS-ADTG] §2.2.3.14; II-12 §24; W-09/events-persistence-inventory).
-/// Verified byte-for-byte against the 568-byte read-only <c>T</c> TableGram in <c>evidence/r-ado-1b/persist-stream-roundtrip</c>,
-/// <c>evidence/r-ado-1b/persist-overwrite-flags</c>, <c>evidence/r-fix-wire-ado/persist-save-two-parameter</c>,
-/// and <c>evidence/r-q45-querydef-stream-rollback/stream-save-into-open</c> (<c>sha256 03cdca6d816d...</c>).
-/// Pending-change (<c>New</c>/<c>Modified</c>/<c>Deleted</c>) and multi-type shapes use [MS-ADTG] §2.2.3.14.3 row tokens
-/// as an interim roundtrip encoding pending byte-kept captures (W-04).
+/// Verified byte-for-byte against:
+/// <list type="bullet">
+///   <item>the 568-byte read-only <c>T</c> TableGram in <c>evidence/r-ado-1b/persist-stream-roundtrip</c>,
+///     <c>evidence/r-ado-1b/persist-overwrite-flags</c>, <c>evidence/r-fix-wire-ado/persist-save-two-parameter</c>,
+///     and <c>evidence/r-q45-querydef-stream-rollback/stream-save-into-open</c> (<c>sha256 03cdca6d816d...</c>);</item>
+///   <item>the 861-byte updatable/pending-change <c>W</c> TableGram retained via <c>nativeRead keep: true</c> in
+///     <c>evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb</c> (<c>q68-adtg.dat</c>, <c>sha256 c6d383d7188f...</c>)
+///     and the 851-byte <c>pending.adtg</c> in <c>evidence/r-ado-1b/persist-reconnect-adtg</c> (<c>sha256 7f3a6ac0434f...</c>);</item>
+///   <item>the 1156-byte 15-type read-only <c>T</c> TableGram (<c>t.adtg</c>) in <c>evidence/r-ado-1b/persist-roundtrip-typed</c>
+///     (<c>sha256 8f7d64581c20...</c>, 19-byte OLE DB <c>DB_NUMERIC</c> payload for <c>adNumeric</c>).</item>
+/// </list>
 /// </summary>
 internal static unsafe class AdoAdtgCodec
 {
     private const byte TokenHeader = 0x01;
+    private const byte TokenTableDescriptor = 0x05;
     private const byte TokenColumnDescriptor = 0x06;
     private const byte TokenUnchangedRow = 0x07;
-    private const byte TokenInsertRow = 0x08;
-    private const byte TokenDeleteRow = 0x09;
     private const byte TokenChangeRow = 0x0A;
+    private const byte TokenDeleteRow = 0x0C;
+    private const byte TokenInsertRow = 0x0D;
     private const byte TokenDone = 0x0F;
     private const byte TokenRowsetProperties = 0x10;
 
@@ -258,6 +265,44 @@ internal static unsafe class AdoAdtgCodec
     public static byte[] Encode(PersistedRecordsetData data, out Failure? refusal)
     {
         refusal = null;
+        bool hasBaseTable = data.IsUpdatable && !string.IsNullOrEmpty(data.BaseTableName);
+        if (hasBaseTable)
+        {
+            foreach (PersistedColumn col in data.Columns)
+            {
+                if (string.IsNullOrEmpty(col.BaseTableName)
+                    || !string.Equals(col.BaseTableName, data.BaseTableName, StringComparison.OrdinalIgnoreCase))
+                {
+                    refusal = Failure.NotModelled(
+                        "NotModelled.AdoPersistAdtgMultiTable",
+                        $"ADTG persistence for updatable Recordset with mixed or missing base tables ('{col.Name}') is not recorded");
+                    return [];
+                }
+            }
+        }
+
+        uint originalRowCount = 0;
+        foreach (PersistedRow row in data.Rows)
+        {
+            if (row.State != ClientRowState.New)
+            {
+                originalRowCount++;
+            }
+            if (row.State == ClientRowState.Modified)
+            {
+                for (int c = 0; c < data.Columns.Length; c++)
+                {
+                    if (row.ModifiedColumns[c] && row.Current[c].Type is VarType.Null or VarType.Empty)
+                    {
+                        refusal = Failure.NotModelled(
+                            "NotModelled.AdoPersistAdtgUpdateToNull",
+                            $"ADTG persistence for pending update setting column '{data.Columns[c].Name}' to Null is not recorded");
+                        return [];
+                    }
+                }
+            }
+        }
+
         using var ms = new MemoryStream(512);
         using var w = new BinaryWriter(ms, Encoding.Unicode, leaveOpen: true);
 
@@ -278,6 +323,8 @@ internal static unsafe class AdoAdtgCodec
         w.Write((byte)0); // cHandlerOptions
 
         // 3. adtgTokenResultDescriptor (03, len 103)
+        // evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb (q68-adtg.dat 861B):
+        // cTables = 1 when single base table metadata is present, cRows = count of original rows (excluding New).
         w.Write((byte)0x03);
         w.Write((ushort)103);
         w.Write(ResultDescriptorGuid);
@@ -287,8 +334,8 @@ internal static unsafe class AdoAdtgCodec
         w.Write((ushort)data.Columns.Length);
         w.Write((ushort)data.Columns.Length);
         w.Write((ushort)0);
-        w.Write(0u);
-        w.Write((uint)data.Rows.Count);
+        w.Write(hasBaseTable ? 1u : 0u);
+        w.Write(originalRowCount);
         w.Write((ushort)1); // 1 property set (DBPROPSET_ADC)
         w.Write(PropSetAdcGuid);
         w.Write((ushort)7);
@@ -301,13 +348,15 @@ internal static unsafe class AdoAdtgCodec
         WritePropEmpty(w, 0x12);
 
         // 4. adtgTokenRowsetProperties (10, len 124)
+        // q68-adtg.dat offsets 0x00A6/0x00AE: props 0x7F and 0x86 are -1 (0xFFFF) for updatable, 0 for read-only.
+        short updatableFlag = data.IsUpdatable ? (short)-1 : (short)0;
         w.Write(TokenRowsetProperties);
         w.Write((ushort)124);
         w.Write((ushort)2); // 2 property sets: DBPROPSET_ROWSET + DBPROPSET_ADC
         w.Write(PropSetRowsetGuid);
         w.Write((ushort)4);
-        WritePropI2(w, 0x7F, 0);
-        WritePropI2(w, 0x86, 0);
+        WritePropI2(w, 0x7F, updatableFlag);
+        WritePropI2(w, 0x86, updatableFlag);
         WritePropI4(w, 0x22, 0);
         WritePropI4(w, 0x49, 0);
         w.Write(PropSetAdcGuid);
@@ -317,6 +366,15 @@ internal static unsafe class AdoAdtgCodec
         WritePropI4(w, 3, 15);
         WritePropI4(w, 7, 50);
         WritePropI4(w, 8, 3);
+
+        // 4b. adtgTokenTableDescriptor (05) when updatable with a base table (q68-adtg.dat offset 0x010E..0x0126).
+        if (hasBaseTable)
+        {
+            byte[] tableBody = BuildTableDescriptorBody(data.BaseTableName!, data.Columns);
+            w.Write(TokenTableDescriptor);
+            w.Write((ushort)tableBody.Length);
+            w.Write(tableBody);
+        }
 
         // 5. adtgTokenColumnDescriptor (06) for each column
         for (int i = 0; i < data.Columns.Length; i++)
@@ -328,13 +386,30 @@ internal static unsafe class AdoAdtgCodec
                 return [];
             }
 
-            byte[] colBody = BuildColumnDescriptorBody(col, (ushort)(i + 1), dbType, data.IsUpdatable);
+            byte[] colBody = BuildColumnDescriptorBody(col, (ushort)(i + 1), dbType, hasBaseTable);
             w.Write(TokenColumnDescriptor);
             w.Write((ushort)colBody.Length);
             w.Write(colBody);
         }
 
-        // 6. Row operations
+        // 6. Row operations (q68-adtg.dat offsets 0x020B..0x035B):
+        // Pass 1: Deleted rows first (0x07 original + 0x0C delete marker).
+        // Pass 2: Clean (0x07) and Modified (0x07 original + 0x0A change delta) rows in order.
+        // Pass 3: New rows last (0x0D insert + presence mask + null mask + non-null values).
+        foreach (PersistedRow row in data.Rows)
+        {
+            if (row.State != ClientRowState.Deleted)
+            {
+                continue;
+            }
+            w.Write(TokenUnchangedRow);
+            if (!TryWriteRowValues(w, data.Columns, row.Original, out refusal))
+            {
+                return [];
+            }
+            w.Write(TokenDeleteRow);
+        }
+
         foreach (PersistedRow row in data.Rows)
         {
             switch (row.State)
@@ -347,31 +422,63 @@ internal static unsafe class AdoAdtgCodec
                     }
                     break;
                 case ClientRowState.Modified:
+                    w.Write(TokenUnchangedRow);
+                    if (!TryWriteRowValues(w, data.Columns, row.Original, out refusal))
+                    {
+                        return [];
+                    }
                     w.Write(TokenChangeRow);
-                    if (!TryWriteRowValues(w, data.Columns, row.Original, out refusal))
+                    bool[] changedNonNull = new bool[data.Columns.Length];
+                    bool[] changedNull = new bool[data.Columns.Length];
+                    for (int c = 0; c < data.Columns.Length; c++)
                     {
-                        return [];
+                        if (row.ModifiedColumns[c])
+                        {
+                            changedNonNull[c] = true;
+                        }
                     }
-                    WritePresenceMask(w, row.ModifiedColumns);
-                    if (!TryWriteMaskedRowValues(w, data.Columns, row.Current, row.ModifiedColumns, out refusal))
+                    WriteBitMask(w, changedNonNull, trailingUnusedOnes: false);
+                    WriteBitMask(w, changedNull, trailingUnusedOnes: false);
+                    for (int c = 0; c < data.Columns.Length; c++)
                     {
-                        return [];
+                        if (!changedNonNull[c])
+                        {
+                            continue;
+                        }
+                        if (!TryWriteValue(w, data.Columns[c], row.Current[c], out refusal))
+                        {
+                            return [];
+                        }
                     }
                     break;
-                case ClientRowState.New:
-                    w.Write(TokenInsertRow);
-                    if (!TryWriteRowValues(w, data.Columns, row.Current, out refusal))
-                    {
-                        return [];
-                    }
-                    break;
-                case ClientRowState.Deleted:
-                    w.Write(TokenDeleteRow);
-                    if (!TryWriteRowValues(w, data.Columns, row.Original, out refusal))
-                    {
-                        return [];
-                    }
-                    break;
+            }
+        }
+
+        foreach (PersistedRow row in data.Rows)
+        {
+            if (row.State != ClientRowState.New)
+            {
+                continue;
+            }
+            w.Write(TokenInsertRow);
+            bool[] insertedNonNull = new bool[data.Columns.Length];
+            bool[] insertedNull = new bool[data.Columns.Length];
+            for (int c = 0; c < data.Columns.Length; c++)
+            {
+                insertedNonNull[c] = row.Current[c].Type is not (VarType.Null or VarType.Empty);
+            }
+            WriteBitMask(w, insertedNonNull, trailingUnusedOnes: false);
+            WriteBitMask(w, insertedNull, trailingUnusedOnes: false);
+            for (int c = 0; c < data.Columns.Length; c++)
+            {
+                if (!insertedNonNull[c])
+                {
+                    continue;
+                }
+                if (!TryWriteValue(w, data.Columns[c], row.Current[c], out refusal))
+                {
+                    return [];
+                }
             }
         }
 
@@ -397,6 +504,8 @@ internal static unsafe class AdoAdtgCodec
 
         var columns = new List<PersistedColumn>();
         var rows = new List<PersistedRow>();
+        var tableNames = new Dictionary<ushort, string>();
+        var tableKeyOrdinals = new Dictionary<ushort, HashSet<ushort>>();
         bool sawResultDescriptor = false;
         bool isUpdatable = false;
         string? baseTableName = null;
@@ -439,6 +548,30 @@ internal static unsafe class AdoAdtgCodec
                     continue;
                 }
 
+                if (token == TokenTableDescriptor)
+                {
+                    if (!sawResultDescriptor || columns.Count > 0 || rows.Count > 0 || pos + 2 > bytes.Length)
+                    {
+                        goto Invalid;
+                    }
+                    ushort len = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(pos, 2));
+                    pos += 2;
+                    if (pos + len > bytes.Length)
+                    {
+                        goto Invalid;
+                    }
+                    if (!TryParseTableDescriptor(bytes.Slice(pos, len), out ushort tableOrd, out string? rawTableName, out HashSet<ushort>? keyOrds))
+                    {
+                        goto Invalid;
+                    }
+                    tableNames[tableOrd] = rawTableName!;
+                    tableKeyOrdinals[tableOrd] = keyOrds!;
+                    baseTableName ??= rawTableName;
+                    isUpdatable = true;
+                    pos += len;
+                    continue;
+                }
+
                 if (token == TokenColumnDescriptor)
                 {
                     if (rows.Count > 0 || pos + 2 > bytes.Length)
@@ -451,7 +584,7 @@ internal static unsafe class AdoAdtgCodec
                     {
                         goto Invalid;
                     }
-                    if (!TryParseColumnDescriptor(bytes.Slice(pos, len), out PersistedColumn? col, out Failure? colRefusal))
+                    if (!TryParseColumnDescriptor(bytes.Slice(pos, len), tableNames, tableKeyOrdinals, out PersistedColumn? col, out Failure? colRefusal))
                     {
                         if (colRefusal is not null)
                         {
@@ -471,7 +604,7 @@ internal static unsafe class AdoAdtgCodec
                     continue;
                 }
 
-                if (token is TokenUnchangedRow or TokenInsertRow or TokenDeleteRow)
+                if (token == TokenUnchangedRow)
                 {
                     if (!sawResultDescriptor || columns.Count == 0)
                     {
@@ -481,52 +614,100 @@ internal static unsafe class AdoAdtgCodec
                     {
                         goto Invalid;
                     }
-                    ClientRowState state = token switch
-                    {
-                        TokenInsertRow => ClientRowState.New,
-                        TokenDeleteRow => ClientRowState.Deleted,
-                        _ => ClientRowState.Clean,
-                    };
-                    OwnedVariant[] orig = state == ClientRowState.New
-                        ? CreateNullVariants(columns.Count)
-                        : CloneVariants(vals!);
-                    if (state != ClientRowState.Clean)
-                    {
-                        isUpdatable = true;
-                    }
                     rows.Add(new PersistedRow(
-                        state,
+                        ClientRowState.Clean,
                         vals!,
-                        orig,
+                        CloneVariants(vals!),
                         new bool[columns.Count],
-                        state == ClientRowState.Clean ? 0 : ++stagingOrder));
+                        stagingOrder: 0));
+                    continue;
+                }
+
+                if (token == TokenDeleteRow)
+                {
+                    if (!sawResultDescriptor || columns.Count == 0 || rows.Count == 0 || rows[^1].State != ClientRowState.Clean)
+                    {
+                        goto Invalid;
+                    }
+                    PersistedRow prev = rows[^1];
+                    OwnedVariant[] orig = CloneVariants(prev.Original);
+                    OwnedVariant[] cur = CloneVariants(prev.Original);
+                    prev.Dispose();
+                    rows[^1] = new PersistedRow(ClientRowState.Deleted, cur, orig, new bool[columns.Count], ++stagingOrder);
+                    isUpdatable = true;
                     continue;
                 }
 
                 if (token == TokenChangeRow)
                 {
+                    if (!sawResultDescriptor || columns.Count == 0 || rows.Count == 0 || rows[^1].State != ClientRowState.Clean)
+                    {
+                        goto Invalid;
+                    }
+                    if (!TryReadPresenceMask(bytes, ref pos, columns.Count, out bool[]? nonNullMask)
+                        || !TryReadPresenceMask(bytes, ref pos, columns.Count, out bool[]? nullMask))
+                    {
+                        goto Invalid;
+                    }
+                    PersistedRow prev = rows[^1];
+                    OwnedVariant[] orig = CloneVariants(prev.Original);
+                    OwnedVariant[] current = CloneVariants(prev.Original);
+                    bool[] modified = new bool[columns.Count];
+                    for (int i = 0; i < columns.Count; i++)
+                    {
+                        if (nonNullMask![i])
+                        {
+                            if (!TryReadValue(bytes, ref pos, columns[i], out OwnedVariant? v))
+                            {
+                                DisposeVariants(orig);
+                                DisposeVariants(current);
+                                goto Invalid;
+                            }
+                            current[i].Dispose();
+                            current[i] = v!;
+                            modified[i] = true;
+                        }
+                        else if (nullMask![i])
+                        {
+                            current[i].Dispose();
+                            current[i] = OwnedVariant.Null();
+                            modified[i] = true;
+                        }
+                    }
+                    prev.Dispose();
+                    rows[^1] = new PersistedRow(ClientRowState.Modified, current, orig, modified, ++stagingOrder);
+                    isUpdatable = true;
+                    continue;
+                }
+
+                if (token == TokenInsertRow)
+                {
                     if (!sawResultDescriptor || columns.Count == 0)
                     {
                         goto Invalid;
                     }
-                    if (!TryReadRowValues(bytes, ref pos, columns, out OwnedVariant[]? orig))
+                    if (!TryReadPresenceMask(bytes, ref pos, columns.Count, out bool[]? nonNullMask)
+                        || !TryReadPresenceMask(bytes, ref pos, columns.Count, out bool[]? _))
                     {
                         goto Invalid;
                     }
-                    if (!TryReadPresenceMask(bytes, ref pos, columns.Count, out bool[]? modMask))
+                    var vals = new OwnedVariant[columns.Count];
+                    for (int i = 0; i < columns.Count; i++)
                     {
-                        DisposeVariants(orig!);
-                        goto Invalid;
-                    }
-                    OwnedVariant[] current = CloneVariants(orig!);
-                    if (!TryReadMaskedRowValues(bytes, ref pos, columns, modMask!, current))
-                    {
-                        DisposeVariants(orig!);
-                        DisposeVariants(current);
-                        goto Invalid;
+                        if (!nonNullMask![i])
+                        {
+                            vals[i] = OwnedVariant.Null();
+                            continue;
+                        }
+                        if (!TryReadValue(bytes, ref pos, columns[i], out OwnedVariant? v))
+                        {
+                            DisposeVariants(vals, i);
+                            goto Invalid;
+                        }
+                        vals[i] = v!;
                     }
                     isUpdatable = true;
-                    rows.Add(new PersistedRow(ClientRowState.Modified, current, orig!, modMask!, ++stagingOrder));
+                    rows.Add(new PersistedRow(ClientRowState.New, vals, CreateNullVariants(columns.Count), new bool[columns.Count], ++stagingOrder));
                     continue;
                 }
 
@@ -551,56 +732,46 @@ internal static unsafe class AdoAdtgCodec
         using var ms = new MemoryStream(64);
         using var w = new BinaryWriter(ms, Encoding.Unicode, leaveOpen: true);
 
-        w.Write((byte)0x80);
-        w.Write((ushort)1);
-        w.Write(ordinal);
-        w.Write((ushort)col.Name.Length);
-        w.Write(Encoding.Unicode.GetBytes(col.Name));
+        if (includeBaseMetadata && !string.IsNullOrEmpty(col.BaseTableName))
+        {
+            // q68-adtg.dat offsets 0x0127..0x020A: presence 0xF0 emits inline base table ordinal, base column ordinal, and base column name.
+            string baseColName = !string.IsNullOrEmpty(col.BaseColumnName) ? col.BaseColumnName : col.Name;
+            w.Write((byte)0xF0);
+            w.Write((ushort)1);
+            w.Write(ordinal);
+            w.Write((ushort)col.Name.Length);
+            w.Write(Encoding.Unicode.GetBytes(col.Name));
+            w.Write((ushort)1); // base table ordinal (1-based)
+            w.Write(ordinal);   // base column ordinal (1-based)
+            w.Write((ushort)baseColName.Length);
+            w.Write(Encoding.Unicode.GetBytes(baseColName));
+        }
+        else
+        {
+            w.Write((byte)0x80);
+            w.Write((ushort)1);
+            w.Write(ordinal);
+            w.Write((ushort)col.Name.Length);
+            w.Write(Encoding.Unicode.GetBytes(col.Name));
+        }
+
         w.Write(dbType);
         w.Write((uint)col.DefinedSize);
         w.Write((uint)col.Precision);
         w.Write((uint)col.NumericScale);
         w.Write((uint)col.Attributes);
-
-        if (includeBaseMetadata && (!string.IsNullOrEmpty(col.BaseTableName) || !string.IsNullOrEmpty(col.BaseColumnName) || col.IsKeyColumn))
-        {
-            ushort propCount = 0;
-            if (!string.IsNullOrEmpty(col.BaseTableName)) propCount++;
-            if (!string.IsNullOrEmpty(col.BaseColumnName)) propCount++;
-            if (col.IsKeyColumn) propCount++;
-            w.Write(propCount);
-            if (!string.IsNullOrEmpty(col.BaseTableName))
-            {
-                byte[] tb = Encoding.Unicode.GetBytes(col.BaseTableName);
-                w.Write(ColPropBaseTable);
-                w.Write((ushort)tb.Length);
-                w.Write(tb);
-            }
-            if (!string.IsNullOrEmpty(col.BaseColumnName))
-            {
-                byte[] cb = Encoding.Unicode.GetBytes(col.BaseColumnName);
-                w.Write(ColPropBaseColumn);
-                w.Write((ushort)cb.Length);
-                w.Write(cb);
-            }
-            if (col.IsKeyColumn)
-            {
-                w.Write(ColPropIsKeyColumn);
-                w.Write((ushort)1);
-                w.Write((byte)1);
-            }
-        }
-        else
-        {
-            w.Write((ushort)0);
-        }
-
+        w.Write((ushort)0); // propCount
         w.Write((ushort)0xFFFF);
         w.Flush();
         return ms.ToArray();
     }
 
-    private static bool TryParseColumnDescriptor(ReadOnlySpan<byte> body, out PersistedColumn? column, out Failure? refusal)
+    private static bool TryParseColumnDescriptor(
+        ReadOnlySpan<byte> body,
+        Dictionary<ushort, string> tableNames,
+        Dictionary<ushort, HashSet<ushort>> tableKeyOrdinals,
+        out PersistedColumn? column,
+        out Failure? refusal)
     {
         column = null;
         refusal = null;
@@ -608,16 +779,42 @@ internal static unsafe class AdoAdtgCodec
         {
             return false;
         }
-        int pos = 5; // skip presence byte (0x80), flags (u16), ordinal (u16)
-        ushort nameChars = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
-        pos += 2;
-        int nameBytes = nameChars * 2;
-        if (pos + nameBytes + 22 > body.Length)
+        byte presence = body[0];
+        ushort ordinal = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(3, 2));
+        int pos = 5;
+        string name = "";
+        if ((presence & 0x80) != 0)
+        {
+            if (!TryReadLengthPrefixedUtf16(body, ref pos, out string? friendly))
+            {
+                return false;
+            }
+            name = friendly!;
+        }
+        ushort baseTableOrdinal = 0;
+        if ((presence & 0x40) != 0)
+        {
+            if (pos + 2 > body.Length) return false;
+            baseTableOrdinal = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
+            pos += 2;
+        }
+        if ((presence & 0x20) != 0)
+        {
+            if (pos + 2 > body.Length) return false;
+            pos += 2; // base column ordinal
+        }
+        string? baseColumn = null;
+        if ((presence & 0x10) != 0)
+        {
+            if (!TryReadLengthPrefixedUtf16(body, ref pos, out baseColumn))
+            {
+                return false;
+            }
+        }
+        if (pos + 22 > body.Length)
         {
             return false;
         }
-        string name = Encoding.Unicode.GetString(body.Slice(pos, nameBytes));
-        pos += nameBytes;
         ushort dbType = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
         pos += 2;
         int definedSize = BinaryPrimitives.ReadInt32LittleEndian(body.Slice(pos, 4));
@@ -631,9 +828,10 @@ internal static unsafe class AdoAdtgCodec
         ushort propCount = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
         pos += 2;
 
-        string? baseTable = null;
-        string? baseColumn = null;
-        bool isKey = false;
+        string? baseTable = baseTableOrdinal > 0 && tableNames.TryGetValue(baseTableOrdinal, out string? tn) ? tn : null;
+        bool isKey = baseTableOrdinal > 0
+            && tableKeyOrdinals.TryGetValue(baseTableOrdinal, out HashSet<ushort>? keys)
+            && keys.Contains(ordinal);
         for (int p = 0; p < propCount; p++)
         {
             if (pos + 4 > body.Length)
@@ -708,30 +906,6 @@ internal static unsafe class AdoAdtgCodec
         return true;
     }
 
-    private static bool TryWriteMaskedRowValues(
-        BinaryWriter w,
-        PersistedColumn[] columns,
-        OwnedVariant[] values,
-        bool[] mask,
-        out Failure? refusal)
-    {
-        refusal = null;
-        for (int i = 0; i < columns.Length; i++)
-        {
-            if (!mask[i])
-            {
-                continue;
-            }
-            bool nonNull = values[i].Type is not (VarType.Null or VarType.Empty);
-            w.Write(nonNull ? (byte)1 : (byte)0);
-            if (nonNull && !TryWriteValue(w, columns[i], values[i], out refusal))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static bool TryWriteValue(BinaryWriter w, PersistedColumn col, OwnedVariant val, out Failure? refusal)
     {
         refusal = null;
@@ -767,15 +941,17 @@ internal static unsafe class AdoAdtgCodec
                     w.Write(Guid.Parse(s).ToByteArray());
                     return true;
                 }
-            case 131: // adNumeric (VT_DECIMAL)
+            case 131: // adNumeric (OLE DB DB_NUMERIC: 19 bytes — precision, scale, sign [1=non-negative, 0=negative], 16-byte LE val)
                 {
                     DecimalValue d = ReadDecimalValue(val);
-                    // r-str-ado-act/ado-persist #41[3].1[9].0: ADTG normalizes zero Decimal sign to 0x00.
+                    // r-str-ado-act/ado-persist #41[3].1[9].0: ADTG normalizes zero Decimal sign to positive (1).
                     bool neg = d.Negative && (d.High32 != 0 || d.Low64 != 0);
+                    w.Write(col.Precision);
                     w.Write(d.Scale);
-                    w.Write(neg ? (byte)0x80 : (byte)0x00);
-                    w.Write(d.High32);
+                    w.Write(neg ? (byte)0x00 : (byte)0x01);
                     w.Write(d.Low64);
+                    w.Write(d.High32);
+                    w.Write(0u);
                     return true;
                 }
             case 202: // adVarWChar
@@ -893,40 +1069,6 @@ internal static unsafe class AdoAdtgCodec
         return true;
     }
 
-    private static bool TryReadMaskedRowValues(
-        ReadOnlySpan<byte> bytes,
-        ref int pos,
-        List<PersistedColumn> columns,
-        bool[] mask,
-        OwnedVariant[] target)
-    {
-        for (int i = 0; i < columns.Count; i++)
-        {
-            if (!mask[i])
-            {
-                continue;
-            }
-            if (pos >= bytes.Length)
-            {
-                return false;
-            }
-            byte nonNull = bytes[pos++];
-            target[i].Dispose();
-            if (nonNull == 0)
-            {
-                target[i] = OwnedVariant.Null();
-                continue;
-            }
-            if (!TryReadValue(bytes, ref pos, columns[i], out OwnedVariant? v))
-            {
-                target[i] = OwnedVariant.Null();
-                return false;
-            }
-            target[i] = v!;
-        }
-        return true;
-    }
-
     private static bool TryReadValue(ReadOnlySpan<byte> bytes, ref int pos, PersistedColumn col, out OwnedVariant? value)
     {
         value = null;
@@ -977,15 +1119,20 @@ internal static unsafe class AdoAdtgCodec
                 pos += 16;
                 return true;
             case 131:
-                if (pos + 14 > bytes.Length) return false;
+                if (pos + 19 > bytes.Length) return false;
+                _ = bytes[pos++]; // precision
                 byte scale = bytes[pos++];
                 if (scale > 28) return false;
-                bool neg = bytes[pos++] != 0;
-                uint hi = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(pos, 4));
-                pos += 4;
+                byte sign = bytes[pos++];
                 ulong lo = BinaryPrimitives.ReadUInt64LittleEndian(bytes.Slice(pos, 8));
                 pos += 8;
-                value = OwnedVariant.FromDecimal(new DecimalValue(scale, neg && (hi != 0 || lo != 0), hi, lo));
+                uint hi = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(pos, 4));
+                pos += 4;
+                uint hi2 = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(pos, 4));
+                pos += 4;
+                if (hi2 != 0) return false;
+                bool neg = sign == 0 && (hi != 0 || lo != 0);
+                value = OwnedVariant.FromDecimal(new DecimalValue(scale, neg, hi, lo));
                 return true;
             case 202:
             case 203:
@@ -1056,25 +1203,8 @@ internal static unsafe class AdoAdtgCodec
         }
     }
 
-    private static void WritePresenceMask(BinaryWriter w, bool[] bits)
-    {
-        int byteCount = (bits.Length + 7) / 8;
-        for (int b = 0; b < byteCount; b++)
-        {
-            byte mask = 0;
-            for (int bit = 0; bit < 8; bit++)
-            {
-                int colIdx = (b * 8) + bit;
-                // Unused trailing bits are 1 (matching 0xFF and 0xCF in r-ado-1b/persist-stream-roundtrip).
-                bool isSet = colIdx >= bits.Length || bits[colIdx];
-                if (isSet)
-                {
-                    mask |= (byte)(1 << (7 - bit));
-                }
-            }
-            w.Write(mask);
-        }
-    }
+    private static void WritePresenceMask(BinaryWriter w, bool[] bits) =>
+        WriteBitMask(w, bits, trailingUnusedOnes: true);
 
     private static bool TryReadPresenceMask(ReadOnlySpan<byte> bytes, ref int pos, int count, out bool[]? bits)
     {
@@ -1239,6 +1369,107 @@ internal static unsafe class AdoAdtgCodec
         for (int i = 0; i < n; i++)
         {
             arr[i]?.Dispose();
+        }
+    }
+
+    private static byte[] BuildTableDescriptorBody(string baseTableName, PersistedColumn[] columns)
+    {
+        using var ms = new MemoryStream(64);
+        using var w = new BinaryWriter(ms, Encoding.Unicode, leaveOpen: true);
+
+        string quoted = $"\"{baseTableName}\"";
+        w.Write((ushort)1); // table ordinal (1-based)
+        w.Write((ushort)quoted.Length);
+        w.Write(Encoding.Unicode.GetBytes(quoted));
+        w.Write((ushort)baseTableName.Length);
+        w.Write(Encoding.Unicode.GetBytes(baseTableName));
+        w.Write((ushort)0); // catalog name (empty)
+        w.Write((ushort)columns.Length);
+
+        var keyOrdinals = new List<ushort>();
+        for (int i = 0; i < columns.Length; i++)
+        {
+            if (columns[i].IsKeyColumn)
+            {
+                keyOrdinals.Add((ushort)(i + 1));
+            }
+        }
+        w.Write((ushort)keyOrdinals.Count);
+        foreach (ushort k in keyOrdinals)
+        {
+            w.Write(k);
+        }
+
+        w.Flush();
+        return ms.ToArray();
+    }
+
+    private static bool TryParseTableDescriptor(
+        ReadOnlySpan<byte> body,
+        out ushort tableOrdinal,
+        out string? rawTableName,
+        out HashSet<ushort>? keyOrdinals)
+    {
+        tableOrdinal = 0;
+        rawTableName = null;
+        keyOrdinals = null;
+        int pos = 0;
+        if (pos + 2 > body.Length) return false;
+        tableOrdinal = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
+        pos += 2;
+
+        if (!TryReadLengthPrefixedUtf16(body, ref pos, out _)) return false; // quoted table name
+        if (!TryReadLengthPrefixedUtf16(body, ref pos, out string? rawName)) return false;
+        if (!TryReadLengthPrefixedUtf16(body, ref pos, out _)) return false; // catalog name
+
+        if (pos + 4 > body.Length) return false;
+        _ = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2)); // cCols
+        ushort keyCount = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos + 2, 2));
+        pos += 4;
+        if (pos + (keyCount * 2) > body.Length) return false;
+
+        var keys = new HashSet<ushort>();
+        for (int i = 0; i < keyCount; i++)
+        {
+            keys.Add(BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2)));
+            pos += 2;
+        }
+        rawTableName = rawName;
+        keyOrdinals = keys;
+        return true;
+    }
+
+    private static bool TryReadLengthPrefixedUtf16(ReadOnlySpan<byte> body, ref int pos, out string? text)
+    {
+        text = null;
+        if (pos + 2 > body.Length) return false;
+        ushort chars = BinaryPrimitives.ReadUInt16LittleEndian(body.Slice(pos, 2));
+        pos += 2;
+        int byteLen = chars * 2;
+        if (pos + byteLen > body.Length) return false;
+        text = chars == 0 ? "" : Encoding.Unicode.GetString(body.Slice(pos, byteLen));
+        pos += byteLen;
+        return true;
+    }
+
+    private static void WriteBitMask(BinaryWriter w, bool[] bits, bool trailingUnusedOnes)
+    {
+        int byteCount = (bits.Length + 7) / 8;
+        for (int b = 0; b < byteCount; b++)
+        {
+            byte mask = 0;
+            for (int bit = 0; bit < 8; bit++)
+            {
+                int colIdx = (b * 8) + bit;
+                // Token 0x07 pads trailing unused bits with 1 (0xFF/0xCF in r-ado-1b/persist-stream-roundtrip);
+                // tokens 0x0A/0x0D pad trailing unused bits with 0 (0x08/0xC0 in q68-adtg.dat).
+                bool isSet = colIdx >= bits.Length ? trailingUnusedOnes : bits[colIdx];
+                if (isSet)
+                {
+                    mask |= (byte)(1 << (7 - bit));
+                }
+            }
+            w.Write(mask);
         }
     }
 }
