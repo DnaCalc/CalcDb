@@ -350,8 +350,9 @@ public sealed class Wave161R91FinalRdefDdlTests
             Assert.Contains("NotModelled.DdlUnnamedConstraint", okUq.Failure?.NotModelled);
         }
 
-        // 2. ALTER TABLE ALTER COLUMN Text -> Long on numeric overflow, fractional string, or empty string stays refused.
-        foreach (string edgeVal in new[] { "99999999999", "1.5", "" })
+        // 2. ALTER TABLE ALTER COLUMN Text -> Long on numeric overflow, fractional string, empty string, or
+        // OLEAUT32-coercible / boolean / currency / hex / date strings stays refused (not falsely mapped to 3464).
+        foreach (string edgeVal in new[] { "99999999999", "1.5", "", "True", "False", "$10", "&H10", "(5)", "2025-01-01" })
         {
             using var db = new WritableSqlFixture(emptyAccdb);
             Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG PRIMARY KEY, A TEXT(20))", db, DbFailOnError).Succeeded);
@@ -372,6 +373,50 @@ public sealed class Wave161R91FinalRdefDdlTests
             ActionOutcome mdbAlt = ActionExecutor.Execute("ALTER TABLE T ALTER COLUMN A LONG", mdb, DbFailOnError);
             Assert.False(mdbAlt.Succeeded);
             Assert.Equal(0, mdbAlt.Failure?.Number);
+        }
+
+        // 4. Same-session DML INSERT and indexed CREATE TABLE after SQL CREATE TABLE 3010 stay refused
+        // (MarkPendingSql3010ReservedGap does NOT widen AllowNonContiguousReserved to EditFrame or indexed tables).
+        using (var db = new WritableSqlFixture((byte[])emptyAccdb.Clone()))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE [T\uD834\uDD1E] (A LONG)", db, DbFailOnError).Succeeded);
+            ActionOutcome dup = ActionExecutor.Execute("CREATE TABLE [T\uD800] (A LONG)", db, DbFailOnError);
+            Assert.False(dup.Succeeded);
+            Assert.Equal(3010, dup.Failure?.Number);
+
+            ActionOutcome dml = ActionExecutor.Execute("INSERT INTO [T\uD834\uDD1E] (A) VALUES (1)", db, DbFailOnError);
+            Assert.False(dml.Succeeded);
+            Assert.Equal(0, dml.Failure?.Number);
+
+            ActionOutcome idxTbl = ActionExecutor.Execute("CREATE TABLE [~T2] (ID LONG PRIMARY KEY)", db, DbFailOnError);
+            Assert.False(idxTbl.Succeeded);
+            Assert.Equal(0, idxTbl.Failure?.Number);
+        }
+
+        // 5. ALTER TABLE DROP COLUMN leaving a > 64 B Required-only SingleRow LvProp stays refused (only <= 64 B inline
+        // transitions are recorded in r-q91 p1->p2 and r-def-expr-sql/ddl-alter-column-forms call 231).
+        using (var db = new WritableSqlFixture((byte[])emptyAccdb.Clone()))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE T (ID LONG PRIMARY KEY)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN C1 LONG NOT NULL", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN C2 LONG NOT NULL", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("ALTER TABLE T ADD COLUMN C3 LONG NOT NULL", db, DbFailOnError).Succeeded);
+            ActionOutcome dropKeepLval = ActionExecutor.Execute("ALTER TABLE T DROP COLUMN C3", db, DbFailOnError);
+            Assert.False(dropKeepLval.Succeeded);
+            Assert.Equal(0, dropKeepLval.Failure?.Number);
+        }
+
+        // 6. Named CREATE UNIQUE INDEX on duplicate DateTime mid-session after direct Page 1 allocation stays refused
+        // (allowDateTimeUnique3022 applies only to unnamed ALTER TABLE ADD UNIQUE).
+        byte[] mainBytes = ArtifactStore.ForRepository(RepoRoot()).ReadAll(DefExprSqlMainSha);
+        using (var db = new WritableSqlFixture((byte[])mainBytes.Clone()))
+        {
+            Assert.True(ActionExecutor.Execute("CREATE TABLE DtDup (ID LONG PRIMARY KEY, D DATETIME)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO DtDup (ID, D) VALUES (1, #2025-01-01#)", db, DbFailOnError).Succeeded);
+            Assert.True(ActionExecutor.Execute("INSERT INTO DtDup (ID, D) VALUES (2, #2025-01-01#)", db, DbFailOnError).Succeeded);
+            ActionOutcome namedUq = ActionExecutor.Execute("CREATE UNIQUE INDEX UX_D ON DtDup (D)", db, DbFailOnError);
+            Assert.False(namedUq.Succeeded);
+            Assert.Equal(0, namedUq.Failure?.Number);
         }
     }
 

@@ -588,8 +588,8 @@ public sealed class Wave160R90DdlAndB999Tests
         Assert.True(ActionExecutor.Execute("CREATE TABLE One (ID LONG)", db, DbFailOnError).Succeeded);
 
         // Split across the same session boundary as f9cdda17fc.a1 (n1 closes after [T\uD800] 3010; n2 opens for [~T]..).
-        // Same-session CREATE TABLE immediately after a SQL CREATE TABLE 3010 with PendingRolledBackPages has no
-        // kept-page record deciding whether freed rolled-back pages are reused or zero-gapped.
+        // Same-session CREATE TABLE after SQL 3010 is separately covered by Wave161R91FinalRdefDdlTests
+        // (evidence/r-q91-ready-gate/ddl-same-session-surrogate-3010-then-tilde-accdb).
         (string Sql, int? ExpectedError)[] session1 =
         [
             ("CREATE TABLE [a\r\nb] (A LONG)", 3125),
