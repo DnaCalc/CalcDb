@@ -147,24 +147,24 @@ public abstract unsafe class ComObject
         return HResults.S_OK;
     }
 
-    /// <summary>AddRef of every head: the outer's count when aggregated. Throws if managed code attempts to revive a discarded wrapper.</summary>
+    /// <summary>AddRef of every head: the outer's count when aggregated. Throws if managed code attempts to revive a zero-ref or discarded wrapper.</summary>
     public uint AddRef()
     {
         if (_outer != 0)
         {
             return ((delegate* unmanaged<nint, uint>)(*(nint**)_outer)[1])(_outer);
         }
-        if (Volatile.Read(ref _discarded) != 0)
+        uint next = AddRefOwnNative();
+        if (next == 0)
         {
-            ModuleLifetime.LifecycleViolation();
-            throw new ObjectDisposedException(GetType().Name, "Cannot AddRef a discarded ComObject.");
+            throw new ObjectDisposedException(GetType().Name, "Cannot AddRef a finalized or discarded ComObject.");
         }
-        return (uint)Interlocked.Increment(ref _references);
+        return next;
     }
 
     /// <summary>
     /// Non-throwing AddRef for <c>[UnmanagedCallersOnly]</c> COM entrypoints (<see cref="DualEntries.AddRef"/>):
-    /// never throws across native boundaries and never revives a discarded wrapper.
+    /// never throws across native boundaries and never revives a zero-ref or discarded wrapper.
     /// </summary>
     public uint AddRefNative()
     {
@@ -177,12 +177,24 @@ public abstract unsafe class ComObject
 
     private uint AddRefOwnNative()
     {
-        if (Volatile.Read(ref _discarded) != 0)
+        while (true)
         {
-            ModuleLifetime.LifecycleViolation();
-            return 0;
+            if (Volatile.Read(ref _discarded) != 0)
+            {
+                ModuleLifetime.LifecycleViolation();
+                return 0;
+            }
+            int current = Volatile.Read(ref _references);
+            if (current <= 0)
+            {
+                ModuleLifetime.LifecycleViolation();
+                return 0;
+            }
+            if (Interlocked.CompareExchange(ref _references, current + 1, current) == current)
+            {
+                return (uint)(current + 1);
+            }
         }
-        return (uint)Interlocked.Increment(ref _references);
     }
 
     /// <summary>Release of every head: the outer's count when aggregated.</summary>
@@ -248,7 +260,11 @@ public abstract unsafe class ComObject
     {
         if (iid == ComIids.IUnknown)
         {
-            Interlocked.Increment(ref _references);
+            if (AddRefOwnNative() == 0)
+            {
+                *result = 0;
+                return HResults.E_UNEXPECTED;
+            }
             *result = (nint)_inner;
             return HResults.S_OK;
         }

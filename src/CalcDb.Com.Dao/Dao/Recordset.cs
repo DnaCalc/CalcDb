@@ -705,6 +705,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// </summary>
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => (member.Name, parameter) switch
     {
+        ("MoveLast", 0) when sourceType is not (VarType.I4 or VarType.I2) =>
+            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded)"),
         ("Move", 0) when sourceType is not (VarType.I4 or VarType.I2 or VarType.UI1 or VarType.Bool or VarType.Empty or VarType.Null or VarType.R8 or VarType.Bstr) =>
             Failure.NotModelled("NotModelled.MoveArgumentType", $"Recordset.Move with {sourceType} argument (only I4, I2, UI1, Bool, Empty, Null, R8 and BSTR are recorded)"),
         ("PercentPosition", 0) when member.Kind == InvokeKind.PropertyPut && sourceType is not (VarType.I4 or VarType.R4 or VarType.R8 or VarType.Bstr or VarType.Empty or VarType.Null) =>
@@ -2317,12 +2319,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         && pop.PositionTag is not (PositionTag.Deleted or PositionTag.DeletedBySibling or PositionTag.BookmarkInvalid);
 
     /// <summary>
-    /// When a client holds a pre-rollback <see cref="FieldsObject"/> (or any live <see cref="FieldObject"/>, which
-    /// AddRefs its <see cref="FieldsObject"/>), mark it held-before-rollback and detach <see cref="_fields"/> so only a
-    /// fresh <c>Fields</c> retrieved after <c>MoveFirst</c> is admitted in
-    /// <see cref="RecordsetAfterRollback.AfterMoveFirstAfterEdit"/>. When no client holds it (as in
-    /// <c>r-fix-cat-txn/clone-close-update-only</c>, where <c>flds</c> is released before <c>Rollback</c>), keep
-    /// <see cref="_fields"/> so COM identity matches the recorded object.
+    /// When a client holds a pre-rollback <see cref="FieldsObject"/> (or any live <see cref="FieldObject"/> or
+    /// enumerator, each of which AddRefs its <see cref="FieldsObject"/>), mark it held-before-rollback and clear the
+    /// non-owning <see cref="_fields"/> cache slot so only a fresh <c>Fields</c> retrieved after <c>MoveFirst</c> is
+    /// admitted in <see cref="RecordsetAfterRollback.AfterMoveFirstAfterEdit"/>. When no client holds it, the
+    /// non-owning <see cref="_fields"/> slot is already null.
     /// </summary>
     private void DetachHeldFieldsBeforeRollback()
     {
@@ -3314,7 +3315,8 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
 }
 
 /// <summary>
-/// Fields of a recordset: one collection object per recordset, kept by it (ACE's Release of a held Fields returns 2).
+/// Fields of a recordset: cached non-owningly on the recordset while held, keeping its owning
+/// <see cref="RecordsetObject"/> alive via AddRef so transient-parent <c>For Each</c> enumeration never orphans it.
 /// A Field wrapper is shared while a client holds it (R-DAO-1 DAO-ID) and made anew after its last release. Lookup
 /// follows DAO-COLL. After the recordset closes, members fail 3420 with source DAO.Recordset, as ACE reports it.
 /// </summary>

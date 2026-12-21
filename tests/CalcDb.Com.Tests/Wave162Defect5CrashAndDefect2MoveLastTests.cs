@@ -703,6 +703,35 @@ public sealed unsafe class Wave162Defect5CrashAndDefect2MoveLastTests : ComManag
                 Assert.Equal(FailureKind.NotImplemented, dispNonZero.Kind);
                 Assert.Equal(HResults.E_NOTIMPL, dispNonZero.Scode);
 
+                // 4C. Unrecorded non-integer VarTypes (Empty, "0", 0.0, False, ByRef 0) stay refused before IDispatch coercion.
+                int byRefZero = 0;
+                nint zeroBstr = Marshal.StringToBSTR("0");
+                try
+                {
+                    NativeVariant[] refusedForms =
+                    [
+                        new NativeVariant { Vt = (ushort)VarType.Empty },
+                        new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = zeroBstr },
+                        new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 },
+                        new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0 },
+                        new NativeVariant { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&byRefZero) },
+                    ];
+                    foreach (NativeVariant refusedArg in refusedForms)
+                    {
+                        (int refusedHr, NativeVariant refusedRes, ExcepInfo refusedEi) = RawDispatchInvoke(
+                            rsPtr, "MoveLast", InvokeKind.Method, refusedArg);
+                        ClearVariant(ref refusedRes);
+                        int scode = refusedEi.Scode;
+                        ClearExcepInfo(ref refusedEi);
+                        Assert.Equal(HResults.DISP_E_EXCEPTION, refusedHr);
+                        Assert.Equal(HResults.E_NOTIMPL, scode);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeBSTR(zeroBstr);
+                }
+
                 Ok(Method(rs, "Close"));
             }
             finally

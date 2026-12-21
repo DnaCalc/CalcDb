@@ -301,8 +301,22 @@ internal sealed unsafe class ConnectionPointObject : ComObject
     }
 
     [UnmanagedCallersOnly]
-    private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result) =>
-        result is null || iid is null ? HResults.E_POINTER : Recover<ConnectionPointObject>(self).QueryInterface(*iid, result);
+    private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result)
+    {
+        if (result is null || iid is null)
+        {
+            return HResults.E_POINTER;
+        }
+        try
+        {
+            return Recover<ConnectionPointObject>(self).QueryInterface(*iid, result);
+        }
+        catch (Exception)
+        {
+            *result = 0;
+            return HResults.E_UNEXPECTED;
+        }
+    }
 
     [UnmanagedCallersOnly]
     private static uint AddRefEntry(nint self) => Recover<ConnectionPointObject>(self).AddRefNative();
@@ -439,8 +453,22 @@ internal sealed unsafe class EnumConnectionPointsObject : ComObject
     }
 
     [UnmanagedCallersOnly]
-    private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result) =>
-        result is null || iid is null ? HResults.E_POINTER : Recover<EnumConnectionPointsObject>(self).QueryInterface(*iid, result);
+    private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result)
+    {
+        if (result is null || iid is null)
+        {
+            return HResults.E_POINTER;
+        }
+        try
+        {
+            return Recover<EnumConnectionPointsObject>(self).QueryInterface(*iid, result);
+        }
+        catch (Exception)
+        {
+            *result = 0;
+            return HResults.E_UNEXPECTED;
+        }
+    }
 
     [UnmanagedCallersOnly]
     private static uint AddRefEntry(nint self) => Recover<EnumConnectionPointsObject>(self).AddRefNative();
@@ -560,8 +588,22 @@ internal sealed unsafe class EnumConnectionsObject : ComObject
     }
 
     [UnmanagedCallersOnly]
-    private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result) =>
-        result is null || iid is null ? HResults.E_POINTER : Recover<EnumConnectionsObject>(self).QueryInterface(*iid, result);
+    private static int QueryInterfaceEntry(nint self, Guid* iid, nint* result)
+    {
+        if (result is null || iid is null)
+        {
+            return HResults.E_POINTER;
+        }
+        try
+        {
+            return Recover<EnumConnectionsObject>(self).QueryInterface(*iid, result);
+        }
+        catch (Exception)
+        {
+            *result = 0;
+            return HResults.E_UNEXPECTED;
+        }
+    }
 
     [UnmanagedCallersOnly]
     private static uint AddRefEntry(nint self) => Recover<EnumConnectionsObject>(self).AddRefNative();

@@ -1388,6 +1388,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// </summary>
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => (member.Name, parameter) switch
     {
+        ("MoveLast", 0) when sourceType is not (VarType.I4 or VarType.I2) =>
+            Failure.NotModelled(
+                "NotModelled.MoveLastOptionsType",
+                $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded)"),
         ("Move", 0) when sourceType is not (
             VarType.I4 or VarType.I2 or VarType.UI1 or VarType.Bool or
             VarType.Empty or VarType.Null or VarType.R8 or VarType.Bstr) =>
