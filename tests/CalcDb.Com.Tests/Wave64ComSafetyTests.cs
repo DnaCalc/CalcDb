@@ -115,20 +115,22 @@ public sealed unsafe class Wave64ComSafetyTests : IDisposable
 
         // 1. Open with adCmdTable | adAsyncExecute (18): immediately enters adStateExecuting (4).
         int cursorType = cursorLocation == 3 ? 3 : 1;
-        Ok(Method(rs, "Open", "T", cn, cursorType, 1, 18));
-        // Wait briefly so Task.Run(OpenRowSource) completes (~1 ms) while still inside minPendingMs (80 ms).
-        Thread.Sleep(15);
-        Assert.Equal(4, Int32Value(Ok(Get(rs, "State"))));
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope asyncGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(rs, "Open", "T", cn, cursorType, 1, 18));
+            Assert.Equal(4, Int32Value(Ok(Get(rs, "State"))));
 
-        // 2. While rs.State == 4, Connection operations must fail 0x800A0E7F (CannotPerformWhileExecuting)
-        //    and must not dispose AdoOpenSession / PageCache underneath InstallForAsyncOpen.
-        AssertCannotPerformWhileExecuting(Fail(Method(cn, "Close")));
-        AssertCannotPerformWhileExecuting(Fail(Method(cn, "BeginTrans")));
-        AssertCannotPerformWhileExecuting(Fail(Method(cn, "Execute", "SELECT COUNT(*) FROM T", null, 1)));
-        AssertCannotPerformWhileExecuting(Fail(Method(cn, "OpenSchema", 20)));
-        AdoRecordsetObject guardRs = CreateAdoRecordset();
-        AssertCannotPerformWhileExecuting(Fail(Method(guardRs, "Open", "T", cn, 1, 1, 2)));
-        Assert.True(cn.IsOpen);
+            // 2. While rs.State == 4, Connection operations must fail 0x800A0E7F (CannotPerformWhileExecuting)
+            //    and must not dispose AdoOpenSession / PageCache underneath InstallForAsyncOpen.
+            AssertCannotPerformWhileExecuting(Fail(Method(cn, "Close")));
+            AssertCannotPerformWhileExecuting(Fail(Method(cn, "BeginTrans")));
+            AssertCannotPerformWhileExecuting(Fail(Method(cn, "Execute", "SELECT COUNT(*) FROM T", null, 1)));
+            AssertCannotPerformWhileExecuting(Fail(Method(cn, "OpenSchema", 20)));
+            AdoRecordsetObject guardRs = CreateAdoRecordset();
+            AssertCannotPerformWhileExecuting(Fail(Method(guardRs, "Open", "T", cn, 1, 1, 2)));
+            Assert.True(cn.IsOpen);
+            asyncGate.Release();
+        }
 
         // 3. Once minPendingMs elapses, rs transitions to adStateOpen (1), reads rows cleanly, and cn.Close succeeds.
         PollRecordsetReady(rs, 15_000);
