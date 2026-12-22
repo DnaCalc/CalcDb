@@ -311,7 +311,7 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         _databases.Add(db);
 
         Ok(Method(db, "Execute",
-            "CREATE TABLE TDef (ID LONG CONSTRAINT PK_TDef PRIMARY KEY, DConst LONG, DDate DATETIME, DNow DATETIME, DTime DATETIME, DExpr TEXT(30), DRnd DOUBLE, DBad LONG)",
+            "CREATE TABLE TDef (ID LONG CONSTRAINT PK_TDef PRIMARY KEY, DConst LONG, DDate DATETIME, DNow DATETIME, DTime DATETIME, DExpr TEXT(30), DRnd DOUBLE, DBad LONG, DBadInt SHORT)",
             128));
         DispatchObject td = Item(Recover<DispatchObject>(Ok(Get(db, "TableDefs"))), "TDef");
 
@@ -362,10 +362,13 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Assert.Equal(-1, divZero.HelpContext);
         Assert.False(divZero.PublishesErrorInfo);
 
-        // Host-clock Now() on an unrecorded non-DateTime/Text column keeps NotModelled.Function.
-        Failure nowOnLong = Fail(Put(fBad, "DefaultValue", "Now()"));
-        Assert.Equal(FailureKind.NotModelled, nowOnLong.Kind);
-        Assert.StartsWith("NotModelled.Function:", nowOnLong.Description);
+        // Host-clock Now() is now admitted on LONG columns (evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231),
+        // while unrecorded non-DateTime/Text/Memo/Long column types (e.g. Integer) keep NotModelled.Function.
+        Ok(Put(fBad, "DefaultValue", "Now()"));
+        Assert.Equal("Now()", TextValue(Ok(Get(fBad, "DefaultValue"))));
+        Failure nowOnInt = Fail(Put(FieldObj(td, "DBadInt"), "DefaultValue", "Now()"));
+        Assert.Equal(FailureKind.NotModelled, nowOnInt.Kind);
+        Assert.StartsWith("NotModelled.Function:", nowOnInt.Description);
     }
 
     [Fact]

@@ -232,7 +232,7 @@ internal static class AdoSqlErrors
         null,
         AdoObject.IidTransactionLocal);
 
-    /// <summary>Optimistic write conflict on server keyset Update (3197; r-ado-1b/values-keyset-conflict #46-54, r-q-ado-misc/values-witness-keyset #65-75).</summary>
+    /// <summary>Optimistic write conflict on server keyset Update (3197; r-ado-1b/values-keyset-conflict #46-54, r-q-ado-misc/values-witness-keyset #65-75, evidence/r-oledb-odbc/update-optimistic-conflict call 24, evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb call 166).</summary>
     public static MappedProviderError WriteConflict() => Make(
         AdoObject.HResultErrorsOccurred,
         "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.",
@@ -240,6 +240,33 @@ internal static class AdoSqlErrors
         "3197",
         -105514571,
         AdoObject.IidRowsetUpdate);
+
+    /// <summary>Optimistic write conflict on Field.Value put against an externally deleted server keyset row (3197 on IID_IRowset, 0x80004005; evidence/r-oledb-odbc/update-optimistic-conflict call 55, evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb call 177).</summary>
+    public static MappedProviderError WriteConflictOnRowset() => Make(
+        AdoObject.HResultFail,
+        "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.",
+        5003197,
+        "3197",
+        -105514571,
+        AdoObject.IidRowset);
+
+    /// <summary>TableDirect Index put naming a non-existent index (0x80040E35, SQLState 3800; evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 calls 122-126).</summary>
+    public static MappedProviderError IndexNotInTable(string indexName) => Make(
+        AdoObject.HResultNoIndex,
+        $"'{indexName}' is not an index in this table.",
+        5003015,
+        "3800",
+        -544343420,
+        AdoObject.IidRowsetCurrentIndex);
+
+    /// <summary>TableDirect Index put after Seek while row handles remain held (0x80040E25; evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 call 73).</summary>
+    public static MappedProviderError RowsMustBeReleased() => Make(
+        AdoObject.HResultRowsNotReleased,
+        "Row handles must all be released before new ones can be obtained.",
+        5000000,
+        null,
+        null,
+        AdoObject.IidRowsetCurrentIndex);
 
     /// <summary>Lock conflict on server keyset Update/Delete (3218 vs peer ADO, 3260 vs DAO; r-ado-1b/errors-lock-timeout, r-q50-jk44-ddl-vis/vis-cross-conflict-accdb, vis-two-ado-txn-accdb).</summary>
     public static MappedProviderError CurrentlyLockedOnRowset(ComDatabaseSession? session = null)

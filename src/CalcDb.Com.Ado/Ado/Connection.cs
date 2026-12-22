@@ -2340,7 +2340,11 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             // adAsyncConnect (b4f49df021.a1 calls 55..61, 168..173): emit WillConnect synchronously, transition State to 2, and open on a worker task.
             EmitWillConnect(request);
-            _asyncConnect = new AsyncConnectOperation(request, Task.Run(() => RunAceOpenWork(request)));
+            _asyncConnect = new AsyncConnectOperation(request, Task.Run(() =>
+            {
+                AdoAsyncTestHooks.WaitIfPaused();
+                return RunAceOpenWork(request);
+            }));
             return CallResult.Nothing;
         }
 
@@ -3806,6 +3810,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         _asyncExecute = op;
         op.Task = Task.Run(() =>
         {
+            AdoAsyncTestHooks.WaitIfPaused(cts.Token);
             IAdoRowSource? rowSource = RecordsetObject.OpenRowSource(
                 session,
                 originalText,
@@ -4120,6 +4125,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         bool canRetryLock = !DdlParser.IsDdlLeadingKeyword(effectiveSql);
         op.Task = Task.Factory.StartNew(() =>
         {
+            AdoAsyncTestHooks.WaitIfPaused(cts.Token);
             const double AsyncLockWaitMs = 2150.0;
             long waitStart = op.StartTimestamp;
             ActionOutcome outcome;

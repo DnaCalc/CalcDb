@@ -4505,7 +4505,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 {
                     4 => 5000,
                     2 => 1500,
-                    8 => 30,
+                    // evidence/r-par-1/order-recordset-types/r-par-1.order-recordset-types.e232632274.a1.json (calls 69..88):
+                    // 1-column ACCDB dbOpenForwardOnly (type 8, options 0) SELECT admits GetRows(<= 300).
+                    8 => colCount == 1 && _options == 0 ? 300 : 30,
                     _ => 0,
                 };
             if (count > countCeiling)
@@ -8882,15 +8884,22 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         {
             if (fromCollect)
             {
-                if (!(recordset.IsSingleTableRowSelect && sc.SourceIndex == 0 && frame.Mode == EditMode.Edit))
+                // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb/r-q93-ready-gate.expr-financial-math-bitexact-and-notmodelled-accdb.b4ce3ced09.a1.json
+                // (calls 234..254): single-table ACCDB SELECT dynaset (type 2, non-appendOnly) AddNew Collect GET
+                // reads VT_NULL or evaluated DefaultValue before put, staged values after put, and restores row on CancelUpdate.
+                bool recordedCollectEdit = recordset.IsSingleTableRowSelect
+                    && sc.SourceIndex == 0
+                    && (frame.Mode == EditMode.Edit
+                        || (frame.Mode == EditMode.AddNew && recordset.RecordsetType == 2 && !recordset.IsMdb && !recordset.IsAppendOnly));
+                if (!recordedCollectEdit)
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEdit", "Recordset.Collect while an edit is pending outside single-table Edit on a SELECT recordset (not recorded)"));
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEdit", "Recordset.Collect while an edit is pending outside single-table Edit or ACCDB dynaset AddNew on a SELECT recordset (not recorded)"));
                 }
                 FieldResult buffered = frame.Read(sc.Column);
                 if (!buffered.Succeeded
                     || (sc.Column.TypeCode == NativeTypes.Numeric && sc.Column.CalculatedResultType is null && sc.Column.NumericPrecision == 38 && buffered.Value.Kind != NativeKind.Null))
                 {
-                    return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEditFailure", $"Recordset.Collect read failure during Edit on column {sc.Column.Name} (not recorded)"));
+                    return CallResult.Fail(Failure.NotModelled("NotModelled.CollectDuringEditFailure", $"Recordset.Collect read failure during {frame.Mode} on column {sc.Column.Name} (not recorded)"));
                 }
                 return FieldObject.Published(buffered, sc.Column);
             }

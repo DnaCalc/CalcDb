@@ -1391,7 +1391,10 @@ internal sealed class MemoryRowSource : IAdoRowSource
         {
             // Yield long enough that an immediate Recordset.State / RecordCount probe observes adStateFetching (9)
             // and partial fetched count, then complete cleanly well within oracle's 200ms pause window.
-            ct.WaitHandle.WaitOne(35);
+            if (!AdoAsyncTestHooks.WaitIfPaused(ct))
+            {
+                ct.WaitHandle.WaitOne(35);
+            }
             if (ct.IsCancellationRequested)
             {
                 return;
@@ -2000,6 +2003,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
     private const int AdNotify = 262144;
     private const int AdFind = 524288;
     private const int AdSeek = 4194304;
+    private const int AdIndex = 8388608;
     private const int AdAddNew = 16778240;
     private const int AdDelete = 16779264;
     private const int AdUpdate = 16809984;
@@ -2043,7 +2047,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         .Get("Status", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetStatus())
         .Get("MarshalOptions", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? Int32(((RecordsetObject)self)._marshalOptions))
         .Put("MarshalOptions", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).PutMarshalOptions(args[0]))
-        .Get("Collect", (self, args) => NotImplemented("Recordset.Collect (not recorded for ADO)"))
+        .Get("Collect", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).GetCollect(args[0]))
         .Put("Collect", (self, args) => NotImplemented("Recordset.Collect (not recorded for ADO)"))
         .Method("Supports", (self, args) => ((RecordsetObject)self).EnsureReadyForRead() ?? ((RecordsetObject)self).Supports(args[0]))
         .Method("Open", (self, args) => ((RecordsetObject)self).Open(args))
@@ -3443,6 +3447,66 @@ internal sealed unsafe class RecordsetObject : AdoObject
 
     private CallResult OpenOrRefuse(string what) => IsOpen ? NotImplemented(what) : FailAdo(AdoErrors.ObjectClosed);
 
+    private CallResult GetCollect(nint indexArg)
+    {
+        if (!IsOpen)
+        {
+            return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (HasActiveChunkState)
+        {
+            return FailChunkNavigation("Collect");
+        }
+        if (_isMdb
+            || _effectiveCursorLocation != 2
+            || _effectiveCursorType != 1
+            || _effectiveLockType != 3
+            || _openedCommandType is not (AdoSqlText.AdCmdTableDirect or AdoSqlText.AdCmdText)
+            || _rows is not KeysetRowSource
+            || _viewMap is not null
+            || IsEditing)
+        {
+            return NotImplemented("Recordset.Collect (only ACCDB server keyset (2, 1, 3) TableDirect/Text on a non-editing row is recorded in evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb)");
+        }
+        if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.Bstr)
+        {
+            return NotImplemented("Recordset.Collect with non-BSTR index (only by-value VT_BSTR field name is recorded)");
+        }
+        if (!TryResolveFieldOrdinal(indexArg, allowEmptyAsItemNotFound: false, out int ordinal, out Failure? fieldRefusal))
+        {
+            return fieldRefusal is not null
+                ? CallResult.Fail(fieldRefusal)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoCollectError",
+                    "Recordset.Collect with an unknown field name has no retained ADO error record"));
+        }
+        EnsureInitialPositionRealized();
+        if (_bof || _eof || _suspendedAfterForwardMoveLast)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCollectError",
+                "Recordset.Collect at BOF/EOF has no retained ADO error record"));
+        }
+        if (!TrySeekView(_position, out Failure? seekFail))
+        {
+            return seekFail is not null ? CallResult.Fail(seekFail) : FailAdo(AdoErrors.NoCurrentRecord);
+        }
+        CallResult val = ReadCurrentRowCellResultChecked(
+            ordinal,
+            isFieldValueCall: true,
+            out MappedProviderError? providerError,
+            out Failure? readFail);
+        if (readFail is not null)
+        {
+            if (providerError is { } pe)
+            {
+                ReportProviderError(pe);
+            }
+            return CallResult.Fail(readFail);
+        }
+        return val;
+    }
+
     private CallResult GetIndex()
     {
         if (!IsOpen)
@@ -3490,13 +3554,22 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoTableDirectIndexSeekMdb",
                 "Recordset.Index put on Jet 4 MDB is not recorded"));
         }
+        if (_openedCommandType == AdoSqlText.AdCmdText
+            && _effectiveCursorLocation == 2
+            && _effectiveCursorType == 1
+            && _effectiveLockType == 3)
+        {
+            // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 134-137):
+            // non-TableDirect (adCmdText) Index put fails 0x800A0CB3 (ADODB.Recordset) without adding to Connection.Errors.
+            return FailAdo(AdoErrors.IndexNotSupported);
+        }
         if (_openedCommandType != AdoSqlText.AdCmdTableDirect
             || _effectiveCursorLocation != 2
             || _effectiveCursorType != 1
             || _effectiveLockType != 3
             || _rows is not KeysetRowSource ks)
         {
-            return NotImplemented("Recordset.Index put (only ACCDB server TableDirect (2, 1, 3, 512) is recorded in evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb)");
+            return NotImplemented("Recordset.Index put (only ACCDB server TableDirect (2, 1, 3, 512) and adCmdText (2, 1, 3, 1) are recorded)");
         }
         if (_viewMap is not null)
         {
@@ -3530,8 +3603,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoTableDirectIndexWhitespace",
                 $"Recordset.Index put with leading or trailing whitespace '{raw}' is not recorded"));
         }
-        if (!ks.TrySetIndex(raw, out Failure? refusal))
+        if (!ks.TrySetIndex(raw, out MappedProviderError? providerError, out Failure? refusal))
         {
+            if (providerError is { } pe)
+            {
+                ReportProviderError(pe);
+                return CallResult.Fail(pe.ComFailure);
+            }
             return CallResult.Fail(refusal!);
         }
         ResetServerValueReadState();
@@ -3576,13 +3654,22 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoTableDirectIndexSeekMdb",
                 "Recordset.Seek on Jet 4 MDB is not recorded"));
         }
+        if (_openedCommandType == AdoSqlText.AdCmdText
+            && _effectiveCursorLocation == 2
+            && _effectiveCursorType == 1
+            && _effectiveLockType == 3)
+        {
+            // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 138-141):
+            // non-TableDirect (adCmdText) Seek fails 0x800A0CB3 (ADODB.Recordset) without adding to Connection.Errors.
+            return FailAdo(AdoErrors.IndexNotSupported);
+        }
         if (_openedCommandType != AdoSqlText.AdCmdTableDirect
             || _effectiveCursorLocation != 2
             || _effectiveCursorType != 1
             || _effectiveLockType != 3
             || _rows is not KeysetRowSource ks)
         {
-            return NotImplemented("Recordset.Seek (only ACCDB server TableDirect (2, 1, 3, 512) is recorded in evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb)");
+            return NotImplemented("Recordset.Seek (only ACCDB server TableDirect (2, 1, 3, 512) and adCmdText (2, 1, 3, 1) are recorded)");
         }
         if (_viewMap is not null)
         {
@@ -7952,6 +8039,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             ConnectionObject activeConn = _activeConnection;
             op.Task = Task.Run(() =>
             {
+                AdoAsyncTestHooks.WaitIfPaused(cts.Token);
                 IAdoRowSource? asyncRows = OpenRowSource(
                     session,
                     originalSource,
@@ -8618,10 +8706,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
             if (!connectionReadOnly && requestedCursor == 1 && requestedLock == 3)
             {
                 // evidence/r-oledb-odbc/prop-rowset-requests (2862dd72da.a1 q8 #256-276): writable TableDirect Keyset+Optimistic.
+                // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 32-33):
+                // TableDirect (2, 1, 3, 512) reports Supports(adIndex=8388608)=True and Supports(adSeek=4194304)=True.
                 effectiveCursor = 1;
                 effectiveLock = 3;
                 hasBookmarks = true;
-                supportedOptions = ((ServerScrollBase & ~AdNotify) | AdSeek) | EditBits;
+                supportedOptions = ((ServerScrollBase & ~AdNotify) | AdSeek | AdIndex) | EditBits;
                 return true;
             }
             refusal = Failure.NotModelled(
@@ -8987,6 +9077,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return FailAdo(AdoErrors.NoCurrentRecord);
         }
         AdoEvents.WillMove(_events, AdoEventReason.MoveFirst, AdoEventStatus.Ok, this);
+        if (_rows is KeysetRowSource ksFirst)
+        {
+            ksFirst.InvalidateFetchedRow();
+        }
         if (!TrySeekView(0, out Failure? fail))
         {
             return fail is not null ? CallResult.Fail(fail) : FailAdo(AdoErrors.NoCurrentRecord);
@@ -9070,6 +9164,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (last < 0)
         {
             return FailAdo(AdoErrors.NoCurrentRecord);
+        }
+        if (_rows is KeysetRowSource ksLast)
+        {
+            ksLast.InvalidateFetchedRow();
         }
         if (!TrySeekView(last, out Failure? fail))
         {
