@@ -1,0 +1,314 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb",
+  "bookRefs": ["R-TXN-1", "R-CAT-1", "R-FMT-1", "R-DAO-1", "R-SQL-1"],
+  "description": "On both ACCDB (dbVersion120=128) and Jet 4 MDB (dbVersion40=64) with full kept nativeRead pages before BeginTrans, after DDL inside txn, and after Rollback and CommitTrans: executes CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE INDEX, DROP INDEX, and DROP TABLE inside Workspace.BeginTrans, inspects TableDefs/Fields/Indexes visibility while inside the transaction, tests Rollback (checking whether DDL rolls back or persists on disk + kept pages + fresh reopen), then runs a second round with CommitTrans and verifies kept pages and fresh reopen.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": true, "pageSize": 4096},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "Workspaces", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}], "bind": "ws"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "a0"},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TBase (Id LONG CONSTRAINT PK_TBase PRIMARY KEY, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBase (Id, V) VALUES (1, 100)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDropMe (Id LONG CONSTRAINT PK_TDropMe PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_DropMe ON TDropMe (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDropMe (Id, K) VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a0"},
+    {"op": "observeFiles", "label": "accdb-before-txn", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha0", "file": "work:q94-p2-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha0"},
+
+    {"op": "invoke", "target": "ws", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a1"},
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TNew (Id LONG CONSTRAINT PK_TNew PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TBase ADD COLUMN Extra TEXT(20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_BaseV ON TBase (V)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP INDEX IX_DropMe ON TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNew (Id, Name) VALUES (1, 'in-txn')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE TBase SET Extra = 'x' WHERE Id = 1"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "a1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atds1"},
+    {"op": "invoke", "target": "atds1", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "atds1", "bind": "atd1i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "atd1i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "atds1", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TBase"}], "bind": "atb1"},
+    {"op": "invoke", "target": "atb1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "atb1f"},
+    {"op": "forEachItem", "target": "atb1f", "bind": "atb1fi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atb1fi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atb1f"},
+    {"op": "invoke", "target": "atb1", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "atb1ix"},
+    {"op": "forEachItem", "target": "atb1ix", "bind": "atb1ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atb1ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atb1ix"},
+    {"op": "release", "target": "atb1"},
+    {"op": "release", "target": "atds1"},
+
+    {"op": "observeFiles", "label": "accdb-in-txn-before-rollback", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha1", "file": "work:q94-p2-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha1"},
+
+    {"op": "invoke", "target": "ws", "member": "Rollback", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "a1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atds2"},
+    {"op": "invoke", "target": "atds2", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "atds2", "bind": "atd2i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "atd2i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "atds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TBase"}], "bind": "atb2"},
+    {"op": "invoke", "target": "atb2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "atb2f"},
+    {"op": "forEachItem", "target": "atb2f", "bind": "atb2fi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atb2fi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atb2f"},
+    {"op": "invoke", "target": "atb2", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "atb2ix"},
+    {"op": "forEachItem", "target": "atb2ix", "bind": "atb2ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atb2ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atb2ix"},
+    {"op": "release", "target": "atb2"},
+    {"op": "release", "target": "atds2"},
+
+    {"op": "invoke", "target": "a1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TBase"}, {"type": "i4", "value": 4}], "bind": "arb1"},
+    {"op": "invoke", "target": "arb1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "arb1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "arb1"},
+    {"op": "invoke", "target": "a1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TDropMe"}, {"type": "i4", "value": 4}], "bind": "arb2"},
+    {"op": "invoke", "target": "arb2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "arb2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "arb2"},
+    {"op": "invoke", "target": "a1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TNew"}, {"type": "i4", "value": 4}], "bind": "arb3"},
+    {"op": "invoke", "target": "arb3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "arb3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "arb3"},
+
+    {"op": "invoke", "target": "a1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a1"},
+    {"op": "observeFiles", "label": "accdb-after-rollback", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha2", "file": "work:q94-p2-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha2"},
+
+    {"op": "invoke", "target": "ws", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a2"},
+    {"op": "invoke", "target": "a2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atds3"},
+    {"op": "forEachItem", "target": "atds3", "bind": "atd3i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "atd3i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "atds3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TDropMe"}], "bind": "atdm3"},
+    {"op": "invoke", "target": "atdm3", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "atdm3ix"},
+    {"op": "forEachItem", "target": "atdm3ix", "bind": "atdm3ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atdm3ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atdm3ix"},
+    {"op": "release", "target": "atdm3"},
+    {"op": "release", "target": "atds3"},
+
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TCommit (Id LONG CONSTRAINT PK_TCommit PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TBase ADD COLUMN ExtraC TEXT(20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_BaseVC ON TBase (V)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP INDEX IX_DropMe ON TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "a2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TCommit (Id, Name) VALUES (1, 'committed')"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "accdb-in-txn-before-commit", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha3", "file": "work:q94-p2-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha3"},
+    {"op": "invoke", "target": "ws", "member": "CommitTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "a2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a2"},
+    {"op": "observeFiles", "label": "accdb-after-commit", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "ha4", "file": "work:q94-p2-txnddl.accdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "ha4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "ha4"},
+
+    {"op": "invoke", "target": "ws", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "a3"},
+    {"op": "invoke", "target": "a3", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "atds4"},
+    {"op": "forEachItem", "target": "atds4", "bind": "atd4i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "atd4i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "atds4", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TBase"}], "bind": "atb4"},
+    {"op": "invoke", "target": "atb4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "atb4f"},
+    {"op": "forEachItem", "target": "atb4f", "bind": "atb4fi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atb4fi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atb4f"},
+    {"op": "invoke", "target": "atb4", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "atb4ix"},
+    {"op": "forEachItem", "target": "atb4ix", "bind": "atb4ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "atb4ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "atb4ix"},
+    {"op": "release", "target": "atb4"},
+    {"op": "release", "target": "atds4"},
+    {"op": "invoke", "target": "a3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TCommit"}, {"type": "i4", "value": 4}], "bind": "ac1"},
+    {"op": "invoke", "target": "ac1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "ac1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "ac1"},
+    {"op": "invoke", "target": "a3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "a3"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.mdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 64}], "bind": "m0"},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TBase (Id LONG CONSTRAINT PK_TBase PRIMARY KEY, V LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TBase (Id, V) VALUES (1, 100)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDropMe (Id LONG CONSTRAINT PK_TDropMe PRIMARY KEY, K LONG)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_DropMe ON TDropMe (K)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDropMe (Id, K) VALUES (1, 10)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m0"},
+    {"op": "observeFiles", "label": "mdb-before-txn", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm0", "file": "work:q94-p2-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm0", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm0"},
+
+    {"op": "invoke", "target": "ws", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m1"},
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TNew (Id LONG CONSTRAINT PK_TNew PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TBase ADD COLUMN Extra TEXT(20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_BaseV ON TBase (V)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP INDEX IX_DropMe ON TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TNew (Id, Name) VALUES (1, 'in-txn')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m1", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE TBase SET Extra = 'x' WHERE Id = 1"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "m1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtds1"},
+    {"op": "invoke", "target": "mtds1", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "mtds1", "bind": "mtd1i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "mtd1i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "mtds1", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TBase"}], "bind": "mtb1"},
+    {"op": "invoke", "target": "mtb1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mtb1f"},
+    {"op": "forEachItem", "target": "mtb1f", "bind": "mtb1fi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtb1fi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtb1f"},
+    {"op": "invoke", "target": "mtb1", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mtb1ix"},
+    {"op": "forEachItem", "target": "mtb1ix", "bind": "mtb1ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtb1ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtb1ix"},
+    {"op": "release", "target": "mtb1"},
+    {"op": "release", "target": "mtds1"},
+
+    {"op": "observeFiles", "label": "mdb-in-txn-before-rollback", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm1", "file": "work:q94-p2-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm1", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm1"},
+
+    {"op": "invoke", "target": "ws", "member": "Rollback", "kind": "method", "args": []},
+
+    {"op": "invoke", "target": "m1", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtds2"},
+    {"op": "invoke", "target": "mtds2", "member": "Refresh", "kind": "method", "args": []},
+    {"op": "forEachItem", "target": "mtds2", "bind": "mtd2i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "mtd2i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "mtds2", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TBase"}], "bind": "mtb2"},
+    {"op": "invoke", "target": "mtb2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mtb2f"},
+    {"op": "forEachItem", "target": "mtb2f", "bind": "mtb2fi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtb2fi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtb2f"},
+    {"op": "invoke", "target": "mtb2", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mtb2ix"},
+    {"op": "forEachItem", "target": "mtb2ix", "bind": "mtb2ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtb2ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtb2ix"},
+    {"op": "release", "target": "mtb2"},
+    {"op": "release", "target": "mtds2"},
+
+    {"op": "invoke", "target": "m1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TBase"}, {"type": "i4", "value": 4}], "bind": "mrb1"},
+    {"op": "invoke", "target": "mrb1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mrb1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mrb1"},
+    {"op": "invoke", "target": "m1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TDropMe"}, {"type": "i4", "value": 4}], "bind": "mrb2"},
+    {"op": "invoke", "target": "mrb2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mrb2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mrb2"},
+    {"op": "invoke", "target": "m1", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TNew"}, {"type": "i4", "value": 4}], "bind": "mrb3"},
+    {"op": "invoke", "target": "mrb3", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mrb3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mrb3"},
+
+    {"op": "invoke", "target": "m1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m1"},
+    {"op": "observeFiles", "label": "mdb-after-rollback", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm2", "file": "work:q94-p2-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm2", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm2"},
+
+    {"op": "invoke", "target": "ws", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m2"},
+    {"op": "invoke", "target": "m2", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtds3"},
+    {"op": "forEachItem", "target": "mtds3", "bind": "mtd3i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "mtd3i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "mtds3", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TDropMe"}], "bind": "mtdm3"},
+    {"op": "invoke", "target": "mtdm3", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mtdm3ix"},
+    {"op": "forEachItem", "target": "mtdm3ix", "bind": "mtdm3ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtdm3ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtdm3ix"},
+    {"op": "release", "target": "mtdm3"},
+    {"op": "release", "target": "mtds3"},
+
+    {"op": "invoke", "target": "ws", "member": "BeginTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TCommit (Id LONG CONSTRAINT PK_TCommit PRIMARY KEY, Name TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE TBase ADD COLUMN ExtraC TEXT(20)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE INDEX IX_BaseVC ON TBase (V)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP INDEX IX_DropMe ON TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "DROP TABLE TDropMe"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "m2", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TCommit (Id, Name) VALUES (1, 'committed')"}, {"type": "i4", "value": 128}]},
+    {"op": "observeFiles", "label": "mdb-in-txn-before-commit", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm3", "file": "work:q94-p2-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm3", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm3"},
+    {"op": "invoke", "target": "ws", "member": "CommitTrans", "kind": "method", "args": []},
+    {"op": "invoke", "target": "m2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m2"},
+    {"op": "observeFiles", "label": "mdb-after-commit", "keep": true, "pageSize": 4096},
+    {"op": "nativeOpen", "bind": "hm4", "file": "work:q94-p2-txnddl.mdb", "access": 2147483648, "share": 7, "disposition": 3},
+    {"op": "nativeRead", "handle": "hm4", "offset": 0, "count": 4194304, "keep": true},
+    {"op": "nativeClose", "handle": "hm4"},
+
+    {"op": "invoke", "target": "ws", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q94-p2-txnddl.mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "m3"},
+    {"op": "invoke", "target": "m3", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "mtds4"},
+    {"op": "forEachItem", "target": "mtds4", "bind": "mtd4i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "mtd4i", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "invoke", "target": "mtds4", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "TBase"}], "bind": "mtb4"},
+    {"op": "invoke", "target": "mtb4", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mtb4f"},
+    {"op": "forEachItem", "target": "mtb4f", "bind": "mtb4fi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtb4fi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtb4f"},
+    {"op": "invoke", "target": "mtb4", "member": "Indexes", "kind": "propertyGet", "args": [], "bind": "mtb4ix"},
+    {"op": "forEachItem", "target": "mtb4ix", "bind": "mtb4ixi", "maxItems": 10, "body": [
+      {"op": "invoke", "target": "mtb4ixi", "member": "Name", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "mtb4ix"},
+    {"op": "release", "target": "mtb4"},
+    {"op": "release", "target": "mtds4"},
+    {"op": "invoke", "target": "m3", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM TCommit"}, {"type": "i4", "value": 4}], "bind": "mc1"},
+    {"op": "invoke", "target": "mc1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 10}]},
+    {"op": "invoke", "target": "mc1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "mc1"},
+    {"op": "invoke", "target": "m3", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "m3"},
+
+    {"op": "release", "target": "ws"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after", "keep": false},
+    {"op": "observeModules", "label": "end"}
+  ]
+}
