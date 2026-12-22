@@ -431,7 +431,20 @@ internal static unsafe class AdoBulk
         }
         if (vt == VarType.Bstr)
         {
-            value = deref.Pointer == 0 ? "" : Bstrs.Chars(deref.Pointer).ToString();
+            // Early-bound ADODB._Recordset::GetString declares defaultvalue("") for ColumnDelimeter, RowDelimeter,
+            // and NullExpr (Ado.g.cs:250): empty or null BSTR selects ADO's default ("\t", "\r", ""), matching
+            // DispInvoke's filling of omitted arguments (evidence/r-str-ado-act/ado-bulk call 23,
+            // evidence/r-fix-wire-ado/ado-bulk-elements call 44).
+            if (deref.Pointer == 0)
+            {
+                return true;
+            }
+            ReadOnlySpan<char> chars = Bstrs.Chars(deref.Pointer);
+            if (chars.Length == 0)
+            {
+                return true;
+            }
+            value = chars.ToString();
             return true;
         }
         refusal = Failure.NotImplemented($"Recordset.GetString({paramName} of VarType {vt}) (only omitted or BSTR is recorded)");

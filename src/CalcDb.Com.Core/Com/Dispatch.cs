@@ -1165,6 +1165,34 @@ public static unsafe class TypedCall
                     args[k] = IsMissing((NativeVariant*)raw[k]) ? 0 : (nint)raw[k];
                     continue;
                 }
+                if (type == "PTR VT_VARIANT")
+                {
+                    if (raw[k] == 0)
+                    {
+                        if (!member.Parameters[k].Optional)
+                        {
+                            return HResults.E_POINTER;
+                        }
+                        args[k] = 0;
+                    }
+                    else if (IsMissing((NativeVariant*)raw[k]))
+                    {
+                        args[k] = 0;
+                    }
+                    else if ((member.Parameters[k].Flags & 0x02) != 0)
+                    {
+                        // [out, optional] VARIANT* (e.g. ADODB Connection.Execute / Command.Execute / Recordset.NextRecordset
+                        // RecordsAffected): present as VT_BYREF | VT_VARIANT so write-back matches late-bound IDispatch (II-13 §3).
+                        cells[k].Vt = (ushort)(VarType.Variant | VarType.ByRef);
+                        cells[k].Pointer = (nint)raw[k];
+                        args[k] = (nint)(cells + k);
+                    }
+                    else
+                    {
+                        args[k] = (nint)raw[k];
+                    }
+                    continue;
+                }
                 if (!Box(type, raw[k], cells + k))
                 {
                     return ErrorPublication.ToErrorInfo(Failure.NotImplemented($"{declaration.Name}.{member.Name} with a {type} argument"), declaration.Iid);

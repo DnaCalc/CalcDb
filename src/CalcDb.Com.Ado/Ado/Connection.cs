@@ -2135,15 +2135,32 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return Fail(AdoErrors.ObjectOpen);
         }
-        bool hasConnArg = args[0] != 0 && !TypedCall.IsMissing(Args.Cell(args[0]));
-        bool hasUserArg = args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1]));
-        bool hasPasswordArg = args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2]));
-        bool hasOptionsArg = args[3] != 0 && !TypedCall.IsMissing(Args.Cell(args[3]));
-        string? openText = !hasConnArg ? null : Args.Text(args[0]);
-        if (hasConnArg && openText is null)
+        // Early-bound ADODB._Connection::Open declares defaultvalue("") for ConnectionString, UserID, and Password
+        // (Ado.g.cs:162); a COM null BSTR (VT_BSTR with Pointer == 0) or empty BSTR "" is the IDL default (omitted).
+        static bool TryReadOpenBstr(nint arg, out string? text)
+        {
+            if (arg == 0 || TypedCall.IsMissing(Args.Cell(arg)))
+            {
+                text = null;
+                return true;
+            }
+            if (Args.TypeOf(arg) == VarType.Bstr && Args.Cell(arg)->Pointer == 0)
+            {
+                text = "";
+                return true;
+            }
+            text = Args.Text(arg);
+            return text is not null;
+        }
+
+        if (!TryReadOpenBstr(args[0], out string? rawOpenText))
         {
             return NotImplemented("Connection.Open with a ConnectionString that is not text");
         }
+        string? openText = string.IsNullOrEmpty(rawOpenText) ? null : rawOpenText;
+        bool hasUserArg = args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1]));
+        bool hasPasswordArg = args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2]));
+        bool hasOptionsArg = args[3] != 0 && !TypedCall.IsMissing(Args.Cell(args[3]));
         EffectiveProvider effective = Effective(openText);
         if (effective.Route == ProviderRoute.Refused)
         {
@@ -2153,8 +2170,10 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             // r-str-ado-act/ado-persist #60-63: Provider="MSPersist"; Open() -> State=1, Provider="MSPersist.1".
             // r-q63-ready-gate/ado-batch-and-cursor-visibility-accdb d02599cf7d.a1 calls 55..57: Options=16 -> State=2 (connecting).
+            bool persistUserNonEmpty = !TryReadOpenBstr(args[1], out string? persistUser) || !string.IsNullOrEmpty(persistUser);
+            bool persistPasswordNonEmpty = !TryReadOpenBstr(args[2], out string? persistPassword) || !string.IsNullOrEmpty(persistPassword);
             int persistOptions = !hasOptionsArg ? -1 : (AdoArgs.Int32(args[3]) ?? int.MinValue);
-            if (hasUserArg || hasPasswordArg || persistOptions is not (-1 or 16))
+            if (persistUserNonEmpty || persistPasswordNonEmpty || persistOptions is not (-1 or 16))
             {
                 return NotImplemented("Connection.Open of MSPersist with UserID, Password, or non-default Options (not recorded)");
             }
@@ -2198,13 +2217,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         {
             return NotImplemented("Connection.Open: " + effective.Why);
         }
-        if (openText is not null && openText.Length == 0)
-        {
-            return NotImplemented("Connection.Open with an empty ConnectionString argument (not asked)");
-        }
 
-        string? userArg = !hasUserArg ? null : Args.Text(args[1]);
-        if (hasUserArg && userArg is null)
+        if (!TryReadOpenBstr(args[1], out string? rawUserArg))
         {
             if (!TryComposePreOpenConnectionStringIfUnset(effective.Name))
             {
@@ -2214,8 +2228,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 HResultTypeMismatch, ProviderSource, "Type mismatch.", "", ProviderHelpContext, "", HResultTypeMismatch));
             return CallResult.Fail(ProviderFailure(HResultTypeMismatch, "Type mismatch.", Decl.Iid));
         }
-        string? passwordArg = !hasPasswordArg ? null : Args.Text(args[2]);
-        if (hasPasswordArg && passwordArg is null)
+        if (!TryReadOpenBstr(args[2], out string? rawPasswordArg))
         {
             if (!TryComposePreOpenConnectionStringIfUnset(effective.Name))
             {
@@ -2225,6 +2238,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 HResultTypeMismatch, ProviderSource, "Type mismatch.", "", ProviderHelpContext, "", HResultTypeMismatch));
             return CallResult.Fail(ProviderFailure(HResultTypeMismatch, "Type mismatch.", Decl.Iid));
         }
+        string? userArg = string.IsNullOrEmpty(rawUserArg) ? null : rawUserArg;
+        string? passwordArg = string.IsNullOrEmpty(rawPasswordArg) ? null : rawPasswordArg;
 
         int options = -1;
         if (hasOptionsArg)

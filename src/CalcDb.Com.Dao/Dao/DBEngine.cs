@@ -1388,7 +1388,6 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private bool _lastDmlDatabaseClosed;
     private bool _lastDmlSourceAllowed;
     private ulong _lastDmlClosedSequence;
-    private string? _lastDmlFilePath;
 
     internal ulong WorkspaceId { get; }
 
@@ -1403,7 +1402,6 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         _lastDmlDatabaseClosed = false;
         _lastDmlSourceAllowed = source.Profile.IsAce && (!source.Exclusive || source.CreatedByCreateDatabase);
         _lastDmlClosedSequence = 0;
-        _lastDmlFilePath = NormalizeIdentityPath(source.Name);
     }
 
     /// <summary>
@@ -1419,18 +1417,19 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         _lastDmlDatabaseClosed = false;
         _lastDmlSourceAllowed = false;
         _lastDmlClosedSequence = 0;
-        _lastDmlFilePath = null;
     }
 
     /// <summary>
     /// Resolve the inherited DML <c>RecordsAffected</c> for a preserving DDL (<see cref="ActionOutcome.PreservesRecordsAffected"/>)
     /// executed on <paramref name="reader"/> before <paramref name="reader"/> has run its own DML.
     /// <c>evidence/r-q89-ready-gate/ddl-alter-col-datetime-drop-constraint-and-fk-accdb</c> (<c>5fb76f825f.a1</c>
-    /// calls 18, 42, 58, 60, 79, 81): on the default Workspace, a shared read/write close-then-reopen of the same ACCDB
-    /// file preserves the prior session's last <c>Database.Execute</c> DML (or row-rewriting <c>ALTER COLUMN</c>)
-    /// affected count (from <c>CreateDatabase</c> or shared read/write <c>OpenDatabase</c>) across subsequent preserving
-    /// DDL statements. Unrecorded cross-file, MDB, non-default Workspace, exclusive <c>OpenDatabase</c>,
-    /// <c>QueryDef.Execute</c>, or concurrent-handle cases stay at 0.
+    /// calls 18, 42, 58, 60, 79, 81) and <c>evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb</c>
+    /// (<c>f9cdda17fc.a1</c> calls 135, 137, 146, 148, 150): on the default Workspace, a shared read/write
+    /// <c>OpenDatabase</c> of an ACCDB (same file or another ACCDB on the same default Workspace) after closing the
+    /// prior ACCDB session preserves that prior session's last <c>Database.Execute</c> DML (or row-rewriting
+    /// <c>ALTER COLUMN</c>) affected count (from <c>CreateDatabase</c> or shared read/write <c>OpenDatabase</c>) across
+    /// subsequent preserving DDL statements. Unrecorded <c>CreateDatabase</c> reader, MDB, non-default Workspace,
+    /// exclusive <c>OpenDatabase</c>, <c>QueryDef.Execute</c>, or concurrent-handle cases stay at 0.
     /// </summary>
     internal int ResolveInheritedDdlRecordsAffected(DatabaseObject reader)
     {
@@ -1446,8 +1445,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             && !reader.Exclusive
             && _lastDmlDatabaseClosed
             && reader.OpenSequence > _lastDmlClosedSequence
-            && soleOpenDatabase
-            && string.Equals(_lastDmlFilePath, NormalizeIdentityPath(reader.Name), StringComparison.OrdinalIgnoreCase))
+            && soleOpenDatabase)
         {
             return _lastDmlAffected;
         }

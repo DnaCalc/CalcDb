@@ -1891,10 +1891,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return MapTraversalFailure(traversal, "OpenRecordset when the table cannot be traversed: ");
         }
-        if (recordsetType == 4)
-        {
-            _workspace.Transactions.EndLazyBurst(Cache);
-        }
+        // Opening a local-table snapshot (OpenRecordset("Table", dbOpenSnapshot)) does NOT end ACE's lazy commit
+        // burst at p0+0xE02 (evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb 89b44ef035.a1
+        // calls 86/225: both ACCDB and Jet 4 MDB keep the surrounding table + query edits in one burst, p0+0xE02 = 0x02).
+        // SQL SELECT snapshots (evidence/r-q10-commit-counter-edits/two-edits-snapshot-between call 12;
+        // evidence/r-fix-cursor-dao/edit-validation-errors-per-failure call 47) continue to end the burst in DatabaseSql.cs.
         EnsureReadOnlyFirstView();
         var recordset = new RecordsetObject(this, entry, cursor, recordsetType, effectiveOptions, lockEdit != 3, tempStartPage, bookmarkBaseRefusal, readOnlyByLockEdit: lockEdit == 4);
         if (tempStartPage is uint claimedStart)
