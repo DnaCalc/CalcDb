@@ -1067,12 +1067,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         bool startedImplicitEdit = false;
         if (_frame.Mode == EditMode.None)
         {
-            if (!_lockPessimistic && _session.Transactions.Depth == 0)
-            {
-                // Detect external OS-process writes (evidence/r-oledb-odbc/update-optimistic-conflict)
-                // before loading the current stored row image.
-                _session.Core.RefreshExternallyModifiedPages(filterPages: null);
-            }
             EditOutcome editRes = _frame.Edit();
             if (!editRes.Succeeded)
             {

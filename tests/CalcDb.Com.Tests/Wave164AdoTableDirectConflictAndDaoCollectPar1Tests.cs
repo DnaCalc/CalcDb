@@ -573,6 +573,67 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Ado_two_unpooled_connections_stale_cache_update_without_prior_read_still_raises_3197(bool isAccdb)
+    {
+        // Regression guard for CrossEngineVisibilityTests.VerifyTwoAdoConnections (vis-two-ado-txn-accdb / -mdb):
+        // when cn1 commits an update to row 3 while cn2 holds a stale cache, rs2k moving to row 3 and writing
+        // Field.Value without a prior Field.Value read must capture cn2's stale row in Edit() and fail 3197 on Update().
+        string path = Path.Combine(_tempDir, isAccdb ? "stale-two-conn.accdb" : "stale-two-conn.mdb");
+        DBEngineObject eng = CreateDaoEngine();
+        DatabaseObject db0 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, ";LANGID=0x0409;CP=1252;COUNTRY=0", isAccdb ? 128 : 64)));
+        try
+        {
+            OkVoid(Method(db0, "Execute", "CREATE TABLE T (ID LONG CONSTRAINT PK_T PRIMARY KEY, V LONG, S TEXT(20))", 128));
+            OkVoid(Method(db0, "Execute", "INSERT INTO T (ID, V, S) VALUES (1, 10, 'a1')", 128));
+            OkVoid(Method(db0, "Execute", "INSERT INTO T (ID, V, S) VALUES (2, 20, 'a2')", 128));
+            OkVoid(Method(db0, "Execute", "INSERT INTO T (ID, V, S) VALUES (3, 30, 'a3')", 128));
+            OkVoid(Method(db0, "Execute", "INSERT INTO T (ID, V, S) VALUES (4, 40, 'a4')", 128));
+        }
+        finally
+        {
+            OkVoid(Method(db0, "Close"));
+        }
+
+        // Open two separate unpooled ADO sessions (distinct HostBindings, Mode=3).
+        AdoConnectionObject cn1 = OpenAdoIsolated(path, mode: 3);
+        AdoConnectionObject cn2 = OpenAdoIsolated(path, mode: 3);
+        try
+        {
+            AdoRecordsetObject rs2k = CreateAdoRecordset();
+            OkVoid(Put(rs2k, "CursorLocation", AdUseServer));
+            OkVoid(Method(rs2k, "Open", "SELECT ID, V, S FROM T ORDER BY ID", cn2, AdOpenKeyset, AdLockOptimistic, AdCmdText));
+
+            OkVoid(Method(cn1, "BeginTrans"));
+            OkVoid(Method(cn1, "Execute", "UPDATE T SET V = 503 WHERE ID = 3", Missing(), 129));
+            OkVoid(Method(cn1, "CommitTrans"));
+
+            // Move to row 3 on rs2k without reading Field.Value first, stage 633, and Update -> must fail 0x80040E21 (3197).
+            OkVoid(Method(rs2k, "MoveFirst"));
+            OkVoid(Method(rs2k, "Move", 2));
+            DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs2k, "Fields")));
+            DispatchObject fV = Recover<DispatchObject>(Ok(Get(flds, "Item", "V")));
+            OkVoid(Put(fV, "Value", 633));
+
+            Failure staleUpd = Fail(Method(rs2k, "Update"));
+            Assert.Equal(unchecked((int)0x80040E21), staleUpd.Scode);
+            Assert.Equal(AceSource, staleUpd.Source);
+            Assert.Equal(5003197, staleUpd.HelpContext);
+            Assert.Equal(IidRowsetUpdate, staleUpd.ErrorInfoIid);
+            AssertConnectionError0(cn2, -2147217887, "3197", -105514571, AceSource, null, 5003197);
+
+            OkVoid(Method(rs2k, "CancelUpdate"));
+            OkVoid(Method(rs2k, "Close"));
+        }
+        finally
+        {
+            OkVoid(Method(cn2, "Close"));
+            OkVoid(Method(cn1, "Close"));
+        }
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================
@@ -645,6 +706,22 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
         _held.Add(ptr);
         AdoConnectionObject cn = ComObject.Recover<AdoConnectionObject>(ptr);
         OkVoid(Put(cn, "Provider", AceProvider));
+        DispatchObject props = Recover<DispatchObject>(Ok(Get(cn, "Properties")));
+        DispatchObject ds = Recover<DispatchObject>(Ok(Get(props, "Item", "Data Source")));
+        OkVoid(Put(ds, "Value", dbPath));
+        OkVoid(Method(cn, "Open"));
+        return cn;
+    }
+
+    private AdoConnectionObject OpenAdoIsolated(string dbPath, int mode)
+    {
+        var isolatedBinding = new HostBinding(unchecked((uint)(0xAD16_5000 + Interlocked.Increment(ref s_nextIdentity))), Standalone: true, 0, 0, 0, 0, 0);
+        nint ptr;
+        Assert.Equal(HResults.S_OK, AdoConnectionObject.Create(isolatedBinding, 0, ComIids.IDispatch, &ptr));
+        _held.Add(ptr);
+        AdoConnectionObject cn = ComObject.Recover<AdoConnectionObject>(ptr);
+        OkVoid(Put(cn, "Provider", AceProvider));
+        OkVoid(Put(cn, "Mode", mode));
         DispatchObject props = Recover<DispatchObject>(Ok(Get(cn, "Properties")));
         DispatchObject ds = Recover<DispatchObject>(Ok(Get(props, "Item", "Data Source")));
         OkVoid(Put(ds, "Value", dbPath));
