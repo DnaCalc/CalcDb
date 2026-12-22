@@ -66,7 +66,14 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
         .Get("Fields", (self, args) => ((SelectRecordsetObject)self).FieldsCollectionResult())
         .Method("MoveFirst", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MoveFirst()))
-        .Method("MoveLast", (self, args) => RecordsetObject.HasNonZeroMoveLastOptions(args) ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Live(self, r => r.DiscardPendingEdit() ?? r.MoveLast()))
+        .Method("MoveLast", (self, args) => RecordsetObject.HasNonZeroMoveLastOptions(args)
+            ? Live(self, r => r.RecordsetType is 2 or 4
+                && (r._options & 256) == 0
+                && !(r.IsAtBof && r.IsAtEof)
+                && !r.HasPendingEditMode
+                ? r.Fail(3001, DaoErrors.InvalidArgument)
+                : CallResult.Fail(Failure.NotImplemented("MoveLast with Options")))
+            : Live(self, r => r.DiscardPendingEdit() ?? r.MoveLast()))
         .Method("MoveNext", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MoveNext()))
         .Method("MovePrevious", (self, args) => Live(self, r => r.DiscardPendingEdit() ?? r.MovePrevious()))
         .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Live(self, r => r.DiscardPendingEdit() ?? r.Move(rows, start)); })
@@ -121,14 +128,17 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     }
 
     /// <summary>
-    /// Collect(Item) = value (<c>r-def-cursor-dao/recordset-collect-member</c> calls 16, 21, 22, 35):
+    /// Collect(Item) = value (<c>r-def-cursor-dao/recordset-collect-member</c> calls 16, 21, 22, 35;
+    /// <c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c> 89b44ef035.a1):
     /// resolves the field first (missing name/ordinal fails 3265 from <c>DAO.Fields</c> without <c>IErrorInfo</c>);
-    /// when no edit is pending on a dynaset, fails 3020 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
-    /// during a pending edit on a single-table SELECT dynaset, assigns the base column's edit buffer cell.
+    /// snapshot (4) fails 3027 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
+    /// when no edit is pending on an updatable dynaset (2), fails 3020 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
+    /// during a pending <c>Edit</c> or <c>AddNew</c> on a single-table SELECT dynaset, assigns the base column's edit
+    /// buffer cell (over-length fails 3163 from <c>DAO.Field</c> without <c>IErrorInfo</c>).
     /// </summary>
     private CallResult SetCollect(nint item, nint value)
     {
-        if (RecordsetType != 2)
+        if (RecordsetType is not (2 or 4))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetEdit", $"Collect put on a type {RecordsetType} query recordset (not recorded)"));
         }
@@ -141,12 +151,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return CallResult.Fail(Failure.Dao(3265, "DAO.Fields", DaoErrors.ItemNotFound));
         }
-        if (_frame is { Mode: not EditMode.None } frame)
+        if (RecordsetType == 4)
         {
-            if (frame.Mode != EditMode.Edit)
-            {
-                return CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetEditCollectPut", "Collect put during AddNew on a SELECT recordset (not recorded)"));
-            }
+            return CallResult.Fail(Failure.Dao(MutationError.ReadOnly, "DAO.Field", "Cannot update. Database or object is read-only."));
+        }
+        if (_frame is { Mode: EditMode.Edit or EditMode.AddNew } frame)
+        {
             if (!_isSingleTableRowSelect
                 || Cursor.Columns[i] is not { Origin: ColumnOrigin.BaseColumn, SourceColumn: { SourceIndex: 0 } sc })
             {
@@ -156,17 +166,60 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetEditCollectPutFailure",
-                    "Collect put with Missing argument during Edit on a SELECT recordset (not recorded)"));
+                    $"Collect put with Missing argument during {frame.Mode} on a SELECT recordset (not recorded)"));
             }
-            NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
-            EditOutcome outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset);
-            if (!outcome.Succeeded)
+            if (sc.Column.TypeCode == NativeTypes.Complex)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetEditCollectPutFailure",
-                    $"Collect put failure during Edit on a SELECT recordset ({outcome.Error?.Number.ToString() ?? outcome.Detail ?? outcome.Open.ToString()}; not recorded)"));
+                    $"Collect put on a complex column during {frame.Mode} on a SELECT recordset (not recorded)"));
             }
-            return CallResult.Nothing;
+            NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
+            if (sc.Column is { TypeCode: NativeTypes.Numeric, CalculatedResultType: null, NumericPrecision: 38, NumericScale: 0 }
+                && incoming.Type != VarType.Null)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetEditCollectPutFailure",
+                    $"Collect put on Decimal(38, 0) during {frame.Mode} on a SELECT recordset (not recorded)"));
+            }
+            EditOutcome outcome;
+            if (DaoLongValueChunks.TryWrapBinaryBstr(sc.Column, incoming, out OwnedVariant? binaryWrapped))
+            {
+                using (binaryWrapped)
+                {
+                    outcome = frame.Assign(sc.Column, *binaryWrapped!.Pointer, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+                }
+            }
+            else
+            {
+                outcome = frame.Assign(sc.Column, incoming, ExtendedDateTimeWriteMode.SqlUpdateOrDynaset, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+            }
+            if (outcome.Succeeded)
+            {
+                if (frame.Mode == EditMode.AddNew && sc.Column.IsAutoNumber)
+                {
+                    MarkExplicitAutoNumberInAddNew();
+                }
+                return CallResult.Nothing;
+            }
+            if (outcome.Error is { Number: MutationError.FieldTooSmall } tooSmall)
+            {
+                return CallResult.Fail(Failure.Dao(MutationError.FieldTooSmall, "DAO.Field", tooSmall.Describe()));
+            }
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetEditCollectPutFailure",
+                $"Collect put failure during {frame.Mode} on a SELECT recordset ({outcome.Error?.Number.ToString() ?? outcome.Detail ?? outcome.Open.ToString()}; not recorded)"));
+        }
+        if (IsKnownNonUpdatable
+            || !_isSingleTableRowSelect
+            || Cursor.Updatable != true
+            || _appendOnly
+            || HasPendingEditMode
+            || Cursor.Columns[i].Origin != ColumnOrigin.BaseColumn)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.QueryRecordsetEdit",
+                "Collect put on this SELECT dynaset shape or state (not recorded)"));
         }
         return CallResult.Fail(Failure.Dao(3020, "DAO.Field", "Update or CancelUpdate without AddNew or Edit."));
     }
@@ -311,7 +364,20 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private string _filter = "";
     private string _sort = "";
     private bool _noMatch;
-    private int _selectOrdinal;
+    private int _selectOrdinalValue;
+    private int _maxVisitedOrdinal = -1;
+    private int _selectOrdinal
+    {
+        get => _selectOrdinalValue;
+        set
+        {
+            _selectOrdinalValue = value;
+            if (value > _maxVisitedOrdinal && !IsOnAddedRow)
+            {
+                _maxVisitedOrdinal = value;
+            }
+        }
+    }
 
     internal int CurrentSelectOrdinal => _selectOrdinal;
     private int _addedRowIndex = -1;
@@ -1291,7 +1357,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // Recordsets opened with dbForwardOnly (256) fetch the first row on open (RecordCount = 1 when non-empty).
             return Int32(Cursor.Bof && Cursor.Eof ? 0 : 1);
         }
-        if (IsMdb && !(_isSingleTableRowSelect && RecordsetType is 2 or 4))
+        bool isSingleTableDistinctSelect = IsSingleTableDistinctSelect();
+        if (IsMdb && !((_options & 256) == 0 && (_isSingleTableRowSelect || isSingleTableDistinctSelect) && RecordsetType is 2 or 4))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.QueryRecordCount.Mdb",
@@ -1299,7 +1366,66 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         EnsureFamilyPopulation();
         long count;
-        if (!Cursor.TryRecordCount(out count, out string? openName, out string? openDetail))
+        bool hasUnpopulatedMutation = _deletedCurrent
+            || IsOnAddedRow
+            || _deletedRows is { Count: > 0 }
+            || _keyset.HasAnyAddedSlots;
+        if (IsMdb && (_options & 256) == 0 && isSingleTableDistinctSelect && RecordsetType is 2 or 4)
+        {
+            if (!TryMdbDistinctRecordCount(out count, out string? distinctOpenName, out string? distinctOpenDetail))
+            {
+                return CallResult.Fail(Failure.NotModelled(distinctOpenName!, "RecordCount: " + distinctOpenDetail));
+            }
+        }
+        else if (IsMdb
+            && (_options & 256) == 0
+            && _isSingleTableRowSelect
+            && RecordsetType == 2
+            && _hasOrderBy
+            && Plan.Sources[0].Table is { PhysicalIndexes.Count: 0 }
+            && !_lostCurrentAfterWhereFailure)
+        {
+            // evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount (1e6fc7047b.a1 q1d1/q1d2 calls 85..98):
+            // Jet 4 MDB single-table ORDER BY dynaset on an unindexed table eagerly materializes its sorted rows at open.
+            if (hasUnpopulatedMutation && !_familyPopulatedHere && !Cursor.Eof)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordCount.Mdb",
+                    "RecordCount: RecordCount after Delete/AddNew on an unpopulated unindexed MDB ORDER BY dynaset is not recorded (CUR-POP)"));
+            }
+            if (!TryPopulateFullCountPreservingPosition(out count, out string? ordOpenName, out string? ordOpenDetail))
+            {
+                return CallResult.Fail(Failure.NotModelled(ordOpenName!, "RecordCount: " + ordOpenDetail));
+            }
+        }
+        else if (IsMdb
+            && (_options & 256) == 0
+            && _isSingleTableRowSelect
+            && RecordsetType == 2
+            && !_hasOrderBy
+            && _hasWhere
+            && Plan.Sources[0].Table is { PhysicalIndexes.Count: 0 }
+            && !_familyPopulatedHere
+            && !Cursor.Eof
+            && Cursor.FetchFailure is null
+            && !_lostCurrentAfterWhereFailure)
+        {
+            // evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount (1e6fc7047b.a1 q0d1 calls 71..73):
+            // Jet 4 MDB single-table unordered WHERE-filtered dynaset on an unindexed table reports its visited high-water mark (1 -> 2 -> 3).
+            if (hasUnpopulatedMutation)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordCount.Mdb",
+                    "RecordCount: RecordCount after Delete/AddNew on an unpopulated unordered MDB WHERE dynaset is not recorded (CUR-POP)"));
+            }
+            if (!Cursor.TryRecordCount(out _, out string? fetchCheckName, out string? fetchCheckDetail)
+                && string.Equals(fetchCheckName, "NotModelled.QueryRecordCount.FetchFailure", StringComparison.Ordinal))
+            {
+                return CallResult.Fail(Failure.NotModelled(fetchCheckName!, "RecordCount: " + fetchCheckDetail));
+            }
+            count = Cursor.Bof && Cursor.Eof ? 0 : Math.Max(1, _maxVisitedOrdinal + 1);
+        }
+        else if (!Cursor.TryRecordCount(out count, out string? openName, out string? openDetail))
         {
             // Derived Filter/Sort OpenRecordset walked to EOF, unordered SELECT dynaset reached full population via MoveLast/EOF,
             // or ACCDB saved single-table Snapshot with a mid-scan WHERE fetch failure walked to EOF/MoveLast cleanly
@@ -1355,6 +1481,149 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     protected override OperationTable Table => Operations;
 
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
+    protected override bool IsCollectionPropertyPut(MemberDecl member) => member.Name == "Fields";
+
+    protected override CallResult? CollectionPropertyPutSingleArgFailure(DispatchObject collection) =>
+        Closed
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.ClosedFieldsPropertyPut", "1-arg Fields PropertyPut on a closed SELECT Recordset (not recorded)"))
+            : TransactionRefusal("Fields PropertyPut")
+                ?? CallResult.Fail(Failure.NotModelled("NotModelled.FieldsPropertyPutSingleArg", "1-arg Fields PropertyPut on a SELECT Recordset (only table-type 1 is recorded)"));
+
+    private bool IsSingleTableDistinctSelect() =>
+        Plan.Sources.Count == 1
+        && Plan.Sources[0].Table is not null
+        && !Plan.IsUnion
+        && !Plan.IsCrosstab
+        && !HasGroupBy
+        && Plan.Predicate == SelectPredicate.Distinct
+        && Plan.Top is null
+        && !Plan.Columns.Any(static c => c.Origin is ColumnOrigin.GroupKey or ColumnOrigin.Aggregate || c.IsScalarSubquery)
+        && !Plan.ChildSelects().Any();
+
+    private bool TryMdbDistinctRecordCount(out long count, out string? openName, out string? openDetail)
+    {
+        if (!Cursor.TryRecordCount(out _, out string? fetchCheckName, out string? fetchCheckDetail)
+            && string.Equals(fetchCheckName, "NotModelled.QueryRecordCount.FetchFailure", StringComparison.Ordinal))
+        {
+            count = 0;
+            openName = fetchCheckName;
+            openDetail = fetchCheckDetail;
+            return false;
+        }
+        if (_lostCurrentAfterWhereFailure || Cursor.FetchFailure is not null)
+        {
+            count = 0;
+            openName = "NotModelled.QueryRecordCount.FetchFailure";
+            openDetail = "RecordCount after a fetch failure during streaming is not modelled";
+            return false;
+        }
+        if (Cursor.Bof && Cursor.Eof)
+        {
+            count = 0;
+            openName = null;
+            openDetail = null;
+            return true;
+        }
+        if (_familyPopulatedHere || Cursor.Eof)
+        {
+            count = Cursor.RecordCount;
+            openName = null;
+            openDetail = null;
+            return true;
+        }
+        if (Plan.Sources[0].Table is { PhysicalIndexes.Count: 0 }
+            && Plan.Columns.Count == 1
+            && Plan.Columns[0].Origin == ColumnOrigin.BaseColumn)
+        {
+            // evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount (1e6fc7047b.a1 q2*/q3* calls 114..160):
+            // Jet 4 MDB single-column base SELECT DISTINCT on an unindexed table materializes its distinct rows eagerly at open.
+            return TryPopulateFullCountPreservingPosition(out count, out openName, out openDetail);
+        }
+        count = 0;
+        openName = "NotModelled.QueryRecordCount.Mdb";
+        openDetail = "RecordCount before MoveLast/EOF on an indexed, multi-column, or expression MDB DAO SELECT DISTINCT recordset is not recorded (CUR-POP)";
+        return false;
+    }
+
+    private bool TryPopulateFullCountPreservingPosition(out long count, out string? openName, out string? openDetail)
+    {
+        if (!Cursor.TryRecordCount(out _, out string? fetchCheckName, out string? fetchCheckDetail)
+            && string.Equals(fetchCheckName, "NotModelled.QueryRecordCount.FetchFailure", StringComparison.Ordinal))
+        {
+            count = 0;
+            openName = fetchCheckName;
+            openDetail = fetchCheckDetail;
+            return false;
+        }
+        if (_lostCurrentAfterWhereFailure || Cursor.FetchFailure is not null)
+        {
+            count = 0;
+            openName = "NotModelled.QueryRecordCount.FetchFailure";
+            openDetail = "RecordCount after a fetch failure during streaming is not modelled";
+            return false;
+        }
+        if (Cursor.Bof && Cursor.Eof)
+        {
+            count = 0;
+            openName = null;
+            openDetail = null;
+            return true;
+        }
+        if (_familyPopulatedHere || Cursor.Eof)
+        {
+            count = Cursor.RecordCount;
+            openName = null;
+            openDetail = null;
+            return true;
+        }
+        if (_deletedCurrent || IsOnAddedRow || _deletedRows is { Count: > 0 } || _keyset.HasAnyAddedSlots)
+        {
+            count = 0;
+            openName = "NotModelled.QueryRecordCount.Mdb";
+            openDetail = "RecordCount on a mutated unpopulated MDB SELECT recordset is not recorded (CUR-POP)";
+            return false;
+        }
+        bool wasBof = Cursor.Bof;
+        int savedOrdinal = _selectOrdinal;
+        Database.Sql.ClearLastLinkedError();
+        _ = Cursor.MoveLast();
+        if (Cursor.FetchFailure is { } fetch)
+        {
+            // Mid-scan WHERE fetch failure makes the cursor unrecoverable for RecordCount; best-effort restore position if possible.
+            if (wasBof)
+            {
+                _ = Cursor.MoveFirst();
+                _ = Cursor.MovePrevious();
+            }
+            else if (savedOrdinal >= 0)
+            {
+                _ = MoveCursorToOrdinal(savedOrdinal);
+            }
+            count = 0;
+            openName = "NotModelled.QueryRecordCount.FetchFailure";
+            openDetail = "RecordCount after a fetch failure during streaming is not modelled: " + fetch.Message;
+            return false;
+        }
+        _familyPopulatedHere = true;
+        if (_selectFamily is not null)
+        {
+            _selectFamily.FullyPopulated = true;
+        }
+        if (wasBof)
+        {
+            _ = Cursor.MoveFirst();
+            _ = Cursor.MovePrevious();
+        }
+        else if (savedOrdinal >= 0)
+        {
+            _ = MoveCursorToOrdinal(savedOrdinal);
+        }
+        count = Cursor.RecordCount;
+        openName = null;
+        openDetail = null;
+        return true;
+    }
 
     protected override Failure? ArgumentCountFailure(MemberDecl member) => InvalidArgumentCount();
 
@@ -4230,13 +4499,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return Fail(3035, DaoErrors.SystemResourceExceeded);
             }
-            int countCeiling = IsMdb ? 300 : RecordsetType switch
-            {
-                4 => 5000,
-                2 => 1500,
-                8 => 30,
-                _ => 0,
-            };
+            int countCeiling = IsMdb
+                ? (colCount == 1 && RecordsetType is 2 or 4 && (_options & 256) == 0 ? 10_000 : 300)
+                : RecordsetType switch
+                {
+                    4 => 5000,
+                    2 => 1500,
+                    8 => 30,
+                    _ => 0,
+                };
             if (count > countCeiling)
             {
                 return CallResult.Fail(Failure.NotModelled(
@@ -4891,6 +5162,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         _addedRowBof = false;
         _addedRowEof = false;
         _noMatch = false;
+        _maxVisitedOrdinal = -1;
         _selectOrdinal = next.Bof || next.Eof ? -1 : 0;
         ClearSnapshotRows();
         CaptureNewlyPopulatedSnapshotRows(_selectOrdinal);

@@ -36,7 +36,14 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         // collection object after Close; subsequent Fields.Count/Item fail 3420 from DAO.Recordset.
         .Get("Fields", (self, args) => ((RecordsetObject)self).FieldsCollectionResult())
         .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.MoveTableBoundary(first: true)))
-        .Method("MoveLast", (self, args) => HasNonZeroMoveLastOptions(args) ? CallResult.Fail(Failure.NotImplemented("MoveLast with Options")) : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
+        .Method("MoveLast", (self, args) => HasNonZeroMoveLastOptions(args)
+            ? Live(self, r => r.RecordsetType == 1
+                && (r._options & 256) == 0
+                && !(r.Cursor.Bof && r.Cursor.Eof)
+                && r._frame is not { Mode: not EditMode.None }
+                ? r.Fail(3001, DaoErrors.InvalidArgument)
+                : CallResult.Fail(Failure.NotImplemented("MoveLast with Options")))
+            : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
         .Method("MoveNext", (self, args) => Moving(self, "MoveNext", r => r.MoveStep(forward: true)))
         .Method("MovePrevious", (self, args) => Moving(self, "MovePrevious", r => r.MoveStep(forward: false)))
         .Method("Move", (self, args) => { nint rows = args[0], start = args.Length > 1 ? args[1] : 0; return Moving(self, "Move", (r, wasAddNew) => r.RefuseIfStaleSetIndexFlags("Move") ?? r.Move(rows, start, wasAddNew)); })
@@ -84,7 +91,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Method("FillCache", (self, args) => { nint rows = args.Length > 0 ? args[0] : 0, start = args.Length > 1 ? args[1] : 0; return Live(self, r => r.FillCache(rows, start)); })
         .Method("GetRows", (self, args) => { nint count = args.Length > 0 ? args[0] : 0; return Live(self, r => r.RefuseIfStaleSetIndexFlags("GetRows") ?? r.GetRows(count)); })
         .Get("Collect", (self, args) => { nint item = args[0]; return Live(self, r => r.Collect(item)); })
-        .Put("Collect", (self, args) => Live(self, r => SetCollect()))
+        .Put("Collect", (self, args) => { nint item = args[0], value = args[^1]; return Live(self, r => r.SetCollect(item, value)); })
         .Get("DateCreated", (self, args) => Live(self, r => r.RecordsetType == 1 ? CatalogDates.Date(r._entry.DateCreateBits) : r.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("LastUpdated", (self, args) => Live(self, r => r.RecordsetType == 1 ? CatalogDates.Date(r._entry.DateUpdateBits) : r.Fail(3251, DaoErrors.NotSupportedForType)))
         .Get("ValidationRule", (self, args) => Live(self, r => r.TableStored("ValidationRule")))
@@ -573,7 +580,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     }
 
     /// <summary>
-    /// True when <c>Recordset.MoveLast(Options)</c> carries a non-zero <c>Options</c> value (currently unimplemented).
+    /// True when <c>Recordset.MoveLast(Options)</c> carries a non-zero integer <c>Options</c> value
+    /// (<c>evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount</c> 1e6fc7047b.a1:
+    /// nonzero integer options fail DAO 3001 on table-type 1, SELECT dynaset 2, and SELECT snapshot 4).
     /// Early-bound VBA passes the IDL default <c>Options = 0</c> via vtable as a non-null pointer to <c>VT_I4 0</c>,
     /// so omitted, <c>Missing</c>, and numeric <c>0</c> all run plain <c>MoveLast</c>.
     /// </summary>
@@ -665,6 +674,17 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     protected override OperationTable Table => Operations;
 
     protected override bool IsCollectionPropertyGet(MemberDecl member) => member.Name == "Fields";
+
+    protected override bool IsCollectionPropertyPut(MemberDecl member) => member.Name == "Fields";
+
+    protected override CallResult? CollectionPropertyPutSingleArgFailure(DispatchObject collection) =>
+        Closed
+            ? CallResult.Fail(Failure.NotModelled("NotModelled.ClosedFieldsPropertyPut", "1-arg Fields PropertyPut on a closed Recordset (not recorded)"))
+            : AfterRollback != RecordsetAfterRollback.Valid
+                ? FieldsObject.AfterRollbackNamed("Fields PropertyPut")
+                : RecordsetType != 1
+                    ? CallResult.Fail(Failure.NotModelled("NotModelled.FieldsPropertyPutSingleArg", $"1-arg Fields PropertyPut on type {RecordsetType} Recordset (only table-type 1 is recorded)"))
+                    : CallResult.Fail(Failure.Dao(3251, "DAO.Fields", DaoErrors.NotSupportedForType) with { PublishesErrorInfo = true });
 
     protected override Failure? ArgumentCountFailure(MemberDecl member) => InvalidArgumentCount();
 
@@ -1848,8 +1868,86 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// Collect(Item) = value on a table-type, dynaset, snapshot or forward-only recordset of a table: not recorded (the
     /// one record, r-def-cursor-dao/recordset-collect-member, puts through a SELECT dynaset), so it is named.
     /// </summary>
-    private static CallResult SetCollect() =>
-        CallResult.Fail(Failure.NotModelled("NotModelled.CollectPut", "Collect put on a recordset of a table (recorded on a SELECT dynaset only)"));
+    /// <summary>
+    /// Collect(Item) = value (<c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c> 89b44ef035.a1):
+    /// resolves the field first (missing fails 3265 from <c>DAO.Fields</c> without <c>IErrorInfo</c>);
+    /// table snapshot (4) fails 3027 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
+    /// table-type (1) with no pending edit fails 3020 from <c>DAO.Field</c> without <c>IErrorInfo</c>;
+    /// table-type (1) during <c>Edit</c> or <c>AddNew</c> assigns through the shared <see cref="EditFrame"/>
+    /// (over-length fails 3163 from <c>DAO.Field</c> without <c>IErrorInfo</c>).
+    /// Table-opened dynaset (2), forward-only (8), and read-only table-type recordsets stay refused by name.
+    /// </summary>
+    private CallResult SetCollect(nint item, nint value)
+    {
+        if (AfterRollback != RecordsetAfterRollback.Valid)
+        {
+            return FieldsObject.AfterRollbackNamed("Collect put");
+        }
+        if (RecordsetType is not (1 or 4))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CollectPut",
+                $"Collect put on a type {RecordsetType} table-opened recordset (recorded on table-type 1, table snapshot 4, and SELECT dynaset/snapshot only)"));
+        }
+        if (CollectColumn(item, out CallResult refused) is not { } column)
+        {
+            return refused;
+        }
+        if (RecordsetType == 4)
+        {
+            return CallResult.Fail(Failure.Dao(MutationError.ReadOnly, "DAO.Field", "Cannot update. Database or object is read-only."));
+        }
+        if (Database.ReadOnly || ReadOnlyByOption)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CollectPutReadOnly",
+                "Collect put on a read-only table-type recordset (not recorded)"));
+        }
+        if (_frame is not { Mode: EditMode.Edit or EditMode.AddNew } frame)
+        {
+            return CallResult.Fail(Failure.Dao(MutationError.NoEdit, "DAO.Field", "Update or CancelUpdate without AddNew or Edit."));
+        }
+        if (value == 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CollectPutFailure",
+                "Collect put with Missing argument on a table-type recordset (not recorded)"));
+        }
+        if (column.TypeCode == NativeTypes.Complex)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CollectPutFailure",
+                "Collect put on a complex column of a table-type recordset (not recorded)"));
+        }
+        NativeVariant incoming = ByRefValues.Dereference(Args.Cell(value));
+        EditOutcome outcome;
+        if (DaoLongValueChunks.TryWrapBinaryBstr(column, incoming, out OwnedVariant? binaryWrapped))
+        {
+            using (binaryWrapped)
+            {
+                outcome = frame.Assign(column, *binaryWrapped!.Pointer, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+            }
+        }
+        else
+        {
+            outcome = frame.Assign(column, incoming, allowEmptyBstrBinaryNull: true, allowDaoConversions: true);
+        }
+        if (outcome.Succeeded)
+        {
+            if (frame.Mode == EditMode.AddNew && column.IsAutoNumber)
+            {
+                MarkExplicitAutoNumberInAddNew();
+            }
+            return CallResult.Nothing;
+        }
+        if (outcome.Error is { Number: MutationError.FieldTooSmall } tooSmall)
+        {
+            return CallResult.Fail(Failure.Dao(MutationError.FieldTooSmall, "DAO.Field", tooSmall.Describe()));
+        }
+        return CallResult.Fail(Failure.NotModelled(
+            "NotModelled.CollectPutFailure",
+            $"Collect put failure during {frame.Mode} on a table-type recordset ({outcome.Error?.Number.ToString() ?? outcome.Detail ?? outcome.Open.ToString()}; not recorded)"));
+    }
 
     private ColumnDescriptor? CollectColumn(nint item, out CallResult refused)
     {
