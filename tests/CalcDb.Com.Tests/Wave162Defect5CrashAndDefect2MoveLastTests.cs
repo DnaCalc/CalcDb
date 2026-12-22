@@ -25,7 +25,8 @@ namespace CalcDb.Com.Tests;
 ///   post-discard <see cref="ComObject.AddRef"/>, and post-discard <see cref="ComObject.Release"/>.</item>
 ///   <item>Early-bound vtable and <c>IDispatch</c> <c>MoveLast()</c> / <c>MoveLast(0)</c> / <c>MoveLast(Missing)</c>
 ///   on table-type <c>Recordset</c>, dynaset <c>SelectRecordset</c>, and snapshot <c>SelectRecordset</c> (ACCDB
-///   and Jet 4 MDB), plus honest <c>E_NOTIMPL</c> refusal for nonzero <c>Options</c>.</item>
+///   and Jet 4 MDB), plus DAO <c>3001</c> (<c>"Invalid argument."</c>) for nonzero integer <c>Options</c>
+///   (<c>evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount</c>).</item>
 /// </list>
 /// </summary>
 public sealed unsafe class Wave162Defect5CrashAndDefect2MoveLastTests : ComManagedTestBase
@@ -696,12 +697,20 @@ public sealed unsafe class Wave162Defect5CrashAndDefect2MoveLastTests : ComManag
                 Assert.Equal(HResults.S_OK, dispHrMissing);
                 Assert.Equal(expectedLastCode, TextValue(Ok(Get(codeFld, "Value"))));
 
-                // 4B. Nonzero Options MUST stay refused honestly (E_NOTIMPL) via both vtable and IDispatch.
-                int vtableHr1 = ((delegate* unmanaged<nint, int, int>)(*(nint**)rsPtr)[moveLastSlot])(rsPtr, 1);
-                Assert.Equal(HResults.E_NOTIMPL, vtableHr1);
-                Failure dispNonZero = Fail(Method(rs, "MoveLast", 1));
-                Assert.Equal(FailureKind.NotImplemented, dispNonZero.Kind);
-                Assert.Equal(HResults.E_NOTIMPL, dispNonZero.Scode);
+                // 4B. Nonzero integer Options (1, 1024, -1) fail DAO 3001 ("Invalid argument.", source "DAO.Recordset",
+                // no IErrorInfo) via both vtable and IDispatch
+                // (evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount 1e6fc7047b.a1).
+                foreach (int badOpt in new[] { 1, 1024, -1 })
+                {
+                    int vtableHrBad = ((delegate* unmanaged<nint, int, int>)(*(nint**)rsPtr)[moveLastSlot])(rsPtr, badOpt);
+                    Assert.Equal(unchecked((int)0x800A0BB9), vtableHrBad);
+                    Failure dispNonZero = Fail(Method(rs, "MoveLast", badOpt));
+                    Assert.Equal(FailureKind.Dao, dispNonZero.Kind);
+                    Assert.Equal(3001, dispNonZero.Number);
+                    Assert.Equal("DAO.Recordset", dispNonZero.Source);
+                    Assert.Equal("Invalid argument.", dispNonZero.Description);
+                    Assert.False(dispNonZero.PublishesErrorInfo);
+                }
 
                 // 4C. Unrecorded non-integer VarTypes (Empty, "0", 0.0, False, ByRef 0) stay refused before IDispatch coercion.
                 int byRefZero = 0;

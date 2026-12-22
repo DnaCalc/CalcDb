@@ -446,6 +446,22 @@ public abstract unsafe class DispatchObject : ComObject
         MemberDecl? member = Choose(dispId, flags) ?? ChooseLive(dispId, flags);
         if (member is null)
         {
+            if (flags == (ushort)InvokeKind.PropertyPut
+                && Choose(dispId, (ushort)InvokeKind.PropertyGet) is { } getMember
+                && IsCollectionPropertyPut(getMember))
+            {
+                uint putCount = parameters is null ? 0 : parameters->ArgCount;
+                uint putNamed = parameters is null ? 0 : parameters->NamedArgCount;
+                if (putNamed > putCount)
+                {
+                    return HResults.E_INVALIDARG;
+                }
+                if ((putCount > 0 && parameters->Args == 0) || (putNamed > 0 && parameters->NamedArgs == 0))
+                {
+                    return HResults.E_POINTER;
+                }
+                return Publish(RunCollectionItemPut(getMember, parameters, putCount, putNamed), result, info);
+            }
             if (WrongInvokeKindFailure(dispId, flags) is { } wrongKind)
             {
                 OnFailure(wrongKind);
@@ -614,6 +630,177 @@ public abstract unsafe class DispatchObject : ComObject
     /// collection's <c>Item</c> member.
     /// </summary>
     protected virtual bool IsCollectionPropertyGet(MemberDecl member) => false;
+
+    /// <summary>
+    /// Whether <paramref name="member"/> (a zero-parameter collection property get, e.g., <c>Recordset.Fields</c>)
+    /// also admits late-bound <c>DISPATCH_PROPERTYPUT</c> (<c>evidence/r-q92-ready-gate/dao-collect-put-table-and-select-accdb-mdb</c>):
+    /// 2 arguments (<c>item, value</c>) forward to <c>collection.Item(item)</c> then the returned item's default
+    /// <c>DISPID_VALUE</c> <c>PropertyPut</c>; 1 argument delegates to <see cref="CollectionPropertyPutSingleArgFailure"/>.
+    /// </summary>
+    protected virtual bool IsCollectionPropertyPut(MemberDecl member) => false;
+
+    /// <summary>
+    /// The failure returned when a collection property admitted by <see cref="IsCollectionPropertyPut"/> is invoked
+    /// with <c>DISPATCH_PROPERTYPUT</c> and a single argument (no index), or null to refuse as unimplemented.
+    /// </summary>
+    protected virtual CallResult? CollectionPropertyPutSingleArgFailure(DispatchObject collection) => null;
+
+    private CallResult RunCollectionItemPut(MemberDecl propertyMember, DispParams* parameters, uint count, uint named)
+    {
+        if (named > 1 || (named == 1 && ((int*)parameters->NamedArgs)[0] != -3))
+        {
+            Failure badNamed = Failure.NotModelled(
+                "NotModelled.CollectionPropertyPutNamedArg",
+                $"{Declaration.Name}.{propertyMember.Name} PropertyPut with non-PROPERTYPUT named arguments (not recorded)");
+            OnFailure(badNamed);
+            return CallResult.Fail(badNamed);
+        }
+        if (count is not (1 or 2))
+        {
+            Failure arity = Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name} PropertyPut with {count} arguments (only 1 or 2 are recorded)");
+            OnFailure(arity);
+            return CallResult.Fail(arity);
+        }
+        CallResult collectionResult;
+        try
+        {
+            if (Find(propertyMember) is not { } getCollection)
+            {
+                Failure missing = Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name}");
+                OnFailure(missing);
+                return CallResult.Fail(missing);
+            }
+            collectionResult = getCollection(this, []);
+        }
+        catch (Exception e)
+        {
+            Failure defect = Failure.Defect(e);
+            OnFailure(defect);
+            return CallResult.Fail(defect);
+        }
+        if (collectionResult.Failure is { } getFailure)
+        {
+            OnFailure(getFailure);
+            return collectionResult;
+        }
+
+        nint dispatch = 0;
+        OwnedVariant? ownedCollection = collectionResult.Value;
+        try
+        {
+            if (ownedCollection is not null)
+            {
+                if (ownedCollection.Type == VarType.Dispatch)
+                {
+                    dispatch = ownedCollection.Pointer->Pointer;
+                }
+            }
+            else if (collectionResult.HasScalar && collectionResult.Scalar.Vt == (ushort)VarType.Dispatch)
+            {
+                dispatch = collectionResult.Scalar.Pointer;
+            }
+            if (dispatch == 0)
+            {
+                Failure notColl = Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name} did not return a Dispatch collection");
+                OnFailure(notColl);
+                return CallResult.Fail(notColl);
+            }
+            DispatchObject collection = Recover<DispatchObject>(dispatch);
+            if (count == 1)
+            {
+                CallResult singleArg = CollectionPropertyPutSingleArgFailure(collection)
+                    ?? CallResult.Fail(Failure.NotImplemented($"{Declaration.Name}.{propertyMember.Name} PropertyPut with 1 argument"));
+                if (singleArg.Failure is { } singleFailure)
+                {
+                    collection.OnFailure(singleFailure);
+                }
+                return singleArg;
+            }
+            MemberDecl? itemMember = FindItemMember(collection.Declaration);
+            if (itemMember is null || collection.Find(itemMember) is not { } itemOp)
+            {
+                Failure noItem = Failure.NotImplemented($"{collection.Declaration.Name}.Item");
+                OnFailure(noItem);
+                return CallResult.Fail(noItem);
+            }
+            NativeVariant* rgvarg = (NativeVariant*)parameters->Args;
+            nint valueArg = (nint)rgvarg;
+            nint itemArg = (nint)(rgvarg + 1);
+            CallResult itemResult = collection.RunOperation(itemOp, [itemArg]);
+            if (itemResult.Failure is not null)
+            {
+                return itemResult;
+            }
+            nint itemDispatch = 0;
+            OwnedVariant? ownedItem = itemResult.Value;
+            try
+            {
+                if (ownedItem is not null)
+                {
+                    if (ownedItem.Type == VarType.Dispatch)
+                    {
+                        itemDispatch = ownedItem.Pointer->Pointer;
+                    }
+                }
+                else if (itemResult.HasScalar && itemResult.Scalar.Vt == (ushort)VarType.Dispatch)
+                {
+                    itemDispatch = itemResult.Scalar.Pointer;
+                }
+                if (itemDispatch == 0)
+                {
+                    Failure notItem = Failure.NotImplemented($"{collection.Declaration.Name}.Item did not return a Dispatch object");
+                    OnFailure(notItem);
+                    return CallResult.Fail(notItem);
+                }
+                DispatchObject itemObj = Recover<DispatchObject>(itemDispatch);
+                MemberDecl? defaultPut = FindDefaultPutMember(itemObj.Declaration);
+                if (defaultPut is null || itemObj.Find(defaultPut) is not { } putOp)
+                {
+                    Failure noPut = Failure.NotImplemented($"{itemObj.Declaration.Name} default PropertyPut");
+                    OnFailure(noPut);
+                    return CallResult.Fail(noPut);
+                }
+                nint normalizedValue = TypedCall.IsMissing((NativeVariant*)valueArg) ? 0 : valueArg;
+                return itemObj.RunOperation(putOp, [normalizedValue]);
+            }
+            finally
+            {
+                ownedItem?.Dispose();
+                if (ownedItem is null && itemResult.HasScalar)
+                {
+                    itemResult.ReleaseUntaken();
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Failure defect = Failure.Defect(e);
+            OnFailure(defect);
+            return CallResult.Fail(defect);
+        }
+        finally
+        {
+            ownedCollection?.Dispose();
+            if (ownedCollection is null && collectionResult.HasScalar)
+            {
+                collectionResult.ReleaseUntaken();
+            }
+        }
+    }
+
+    private static MemberDecl? FindDefaultPutMember(InterfaceDecl declaration)
+    {
+        IReadOnlyList<MemberDecl> members = declaration.Members;
+        for (int i = 0; i < members.Count; i++)
+        {
+            MemberDecl m = members[i];
+            if (m.MemberId == 0 && m.Kind == InvokeKind.PropertyPut && m.Parameters.Count == 1)
+            {
+                return m;
+            }
+        }
+        return null;
+    }
 
     private CallResult RunCollectionItemGet(MemberDecl propertyMember, DispParams* parameters, uint count)
     {
