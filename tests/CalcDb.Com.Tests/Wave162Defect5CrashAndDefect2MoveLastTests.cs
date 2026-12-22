@@ -29,6 +29,7 @@ namespace CalcDb.Com.Tests;
 ///   (<c>evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount</c>).</item>
 /// </list>
 /// </summary>
+[Collection("ModuleLifetimeViolations")]
 public sealed unsafe class Wave162Defect5CrashAndDefect2MoveLastTests : ComManagedTestBase
 {
     private static void ClearVariant(ref NativeVariant v)

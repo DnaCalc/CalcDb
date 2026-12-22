@@ -21,6 +21,7 @@ namespace CalcDb.Com.Tests;
 /// zero crashes, zero <see cref="ModuleLifetime.LifecycleViolations"/>, and zero leaked COM wrappers.
 /// </para>
 /// </summary>
+[Collection("ModuleLifetimeViolations")]
 public sealed unsafe class ComAdversarialLifetimeSweepTests : ComManagedTestBase
 {
     private static int s_nextFreshHost = 0x0A65_9900;
