@@ -123,13 +123,13 @@ public enum IndexedTextLikeKind : byte
     AscendingSingleNonUnique,
 
     /// <summary>
-    /// At least one single-column ascending unique (non-PK, PK, or unique IgnoreNulls) Text index, and no compound,
-    /// non-unique, descending, or Memo leading index
+    /// At least one single-column ascending unique (non-PK plain unique, PK, or non-PK unique IgnoreNulls) Text index,
+    /// with exactly one leading index on the column
     /// (evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb).
     /// </summary>
     AscendingSingleUnique,
 
-    /// <summary>Unrecorded index shape (compound, non-unique IgnoreNulls, descending unique/IgnoreNulls, mixed unique/non-unique, or indexed Memo): refuse with <c>NotModelled.IndexedLike</c>.</summary>
+    /// <summary>Unrecorded index shape (compound, non-unique IgnoreNulls, descending unique/IgnoreNulls, non-PK DisallowNull/0x8B unique, multiple/mixed unique, or indexed Memo): refuse with <c>NotModelled.IndexedLike</c>.</summary>
     Unrecorded,
 }
 
@@ -182,7 +182,7 @@ public class ExpressionSchema
         IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
         bool hasAny = false;
         bool hasAscendingNonUnique = false;
-        bool hasAscendingUnique = false;
+        int ascendingUniqueCount = 0;
         bool hasDescendingNonUnique = false;
         foreach (PhysicalIndex pi in table.PhysicalIndexes)
         {
@@ -208,9 +208,29 @@ public class ExpressionSchema
             }
             if (unique)
             {
-                // Recorded in evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb:
-                // ascending single-column UNIQUE (non-PK, PK, or WITH IGNORE NULL).
-                hasAscendingUnique = true;
+                // Recorded in evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb (38d083008c.a1 calls 38..57):
+                // exactly three single-column ascending UNIQUE shapes:
+                // 1. non-PK plain unique (Master: Unique=-1, Primary=0, IgnoreNulls=0, Required=false),
+                // 2. primary key (MasterPk: Unique=-1, Primary=-1, IgnoreNulls=0, Required=true),
+                // 3. non-PK unique WITH IGNORE NULL (MasterIgn: Unique=-1, Primary=0, IgnoreNulls=-1, Required=false).
+                bool required = pi.Required(idxRules);
+                bool isPrimary = false;
+                foreach (LogicalIndex li in table.LogicalIndexes)
+                {
+                    if (li.PhysicalNumber == pi.Number && li.IndexType == idxRules.PrimaryKeyType)
+                    {
+                        isPrimary = true;
+                        break;
+                    }
+                }
+                bool recordedUniqueShape = (!ignoreNulls && !required && !isPrimary)
+                    || (!ignoreNulls && required && isPrimary)
+                    || (ignoreNulls && !required && !isPrimary);
+                if (!recordedUniqueShape)
+                {
+                    return IndexedTextLikeKind.Unrecorded;
+                }
+                ascendingUniqueCount++;
             }
             else if (ignoreNulls)
             {
@@ -225,9 +245,9 @@ public class ExpressionSchema
         {
             return IndexedTextLikeKind.None;
         }
-        if (hasAscendingUnique)
+        if (ascendingUniqueCount > 0)
         {
-            return (hasAscendingNonUnique || hasDescendingNonUnique)
+            return (ascendingUniqueCount > 1 || hasAscendingNonUnique || hasDescendingNonUnique)
                 ? IndexedTextLikeKind.Unrecorded
                 : IndexedTextLikeKind.AscendingSingleUnique;
         }
@@ -3036,6 +3056,20 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
         private Bound Unary(SyntaxNode node, int at)
         {
+            if (Query && node.Operation == ScalarOperation.Not)
+            {
+                SyntaxNode? inner = node.Left;
+                while (inner is { Kind: SyntaxKind.Unary, Operation: ScalarOperation.Not })
+                {
+                    inner = inner.Left;
+                }
+                if (inner is { Kind: SyntaxKind.Like, Left: { Kind: SyntaxKind.Name } likeName }
+                    && Indexed(likeName) is { } indexedCol
+                    && schema.QueryIndexedLike(indexedCol) != IndexedTextLikeKind.None)
+                {
+                    throw Open("NotModelled.IndexedLike", "NOT (<indexed Text> LIKE ...) is not recorded, in a query");
+                }
+            }
             if (node.Operation == ScalarOperation.Negate
                 && node.Left is { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number, Value.Vt: (ushort)VarType.Decimal, Text: { } text }
                 && ScalarLiterals.TryNegateInt32Min(text, out NativeVariant minInt32))
@@ -3249,16 +3283,66 @@ public sealed unsafe partial class BoundExpression : IDisposable
 
             if (queryIndexed == IndexedTextLikeKind.Unrecorded)
             {
-                // qualified.md R-SORT-3 LIKE-RANGE-01/05 Open: compound indexes, non-unique IgnoreNulls, descending unique/IgnoreNulls, mixed unique/non-unique, and indexed Memo.
-                throw Open("NotModelled.IndexedLike", "LIKE on a Text/Memo field that leads a compound, non-unique IgnoreNulls, descending unique/IgnoreNulls, mixed unique/non-unique, or Memo index, in a query");
+                // qualified.md R-SORT-3 LIKE-RANGE-01/05 Open: compound indexes, non-unique IgnoreNulls, descending unique/IgnoreNulls,
+                // non-PK DisallowNull/0x8B unique indexes, multiple/mixed unique leading indexes, and indexed Memo.
+                throw Open("NotModelled.IndexedLike", "LIKE on a Text/Memo field that leads an unrecorded index shape, in a query");
             }
-            if (queryIndexed is IndexedTextLikeKind.AscendingSingleNonUnique or IndexedTextLikeKind.AscendingSingleUnique)
+            if (queryIndexed == IndexedTextLikeKind.AscendingSingleUnique)
             {
-                bool isUnique = queryIndexed == IndexedTextLikeKind.AscendingSingleUnique;
-                if (isUnique && effectiveAnsi92)
+                // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb (38d083008c.a1):
+                // recorded only for DAO Jet LIKE (*) under GeneralLegacy (1033/0) with pure-ASCII literal patterns:
+                // - positive prefix '<ascii>*' ('NED*', 'NOPE*') via Op.LikeCollationPrefix,
+                // - positive suffix '*<ascii>' ('*.JO') and contains '*<ascii>*' ('*bank*') via Op.LikeConstant,
+                // - negated suffix NOT LIKE '*<ascii>' ('*.JO') via Op.LikeConstant + Op.Unary(Not).
+                if (effectiveAnsi92)
                 {
-                    // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb records DAO Jet LIKE (*), not ANSI-92 / ALIKE (%).
                     throw Open("NotModelled.IndexedLike", "ANSI-92/ALIKE on a Text field that leads a unique ascending index, in a query");
+                }
+                if (databaseOrder is not DatabaseCollation uniqueCollation
+                    || uniqueCollation.Sort?.Family != TextSortFamily.GeneralLegacy)
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE on a Text field that leads a unique ascending index with unrecorded collation, in a query");
+                }
+                if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on a Text field that leads a unique ascending index, in a query");
+                }
+                if (!System.Text.Ascii.IsValid(literalText))
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with a non-ASCII pattern on a Text field that leads a unique ascending index, in a query");
+                }
+                if (literalText.Contains("**", StringComparison.Ordinal))
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with consecutive '*' wildcards on a Text field that leads a unique ascending index, in a query");
+                }
+                if (node.Negated)
+                {
+                    if (!IsLeadingStarSuffixLiteral(literalText))
+                    {
+                        throw Open("NotModelled.IndexedLike", "NOT LIKE pattern outside recorded '*<literal>' suffix on a Text field that leads a unique ascending index, in a query");
+                    }
+                }
+                else if (IsCollationPrefixPattern(literalText, ansi92Like: false, out string prefix))
+                {
+                    if (!CollationLikePrefix.IsSupportedPrefix(uniqueCollation, prefix))
+                    {
+                        throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
+                    }
+                    Bound indexedSubject = Bind(node.Left!, at);
+                    Program.Add(new Instruction(Op.LikeCollationPrefix, CollationLikePrefixes.Count, Descriptor(ScalarOperation.Like, node.Offset, 2, indexedSubject.Contract, OperandContract.Literal)));
+                    CollationLikePrefixes.Add(prefix);
+                    return new Bound(StaticType.Boolean, BooleanExpression, indexedSubject.Depth);
+                }
+                else if (!IsLeadingStarSuffixLiteral(literalText) && !IsContainsStarLiteral(literalText))
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE pattern outside recorded '<prefix>*', '*<literal>', or '*<literal>*' on a Text field that leads a unique ascending index, in a query");
+                }
+            }
+            else if (queryIndexed == IndexedTextLikeKind.AscendingSingleNonUnique)
+            {
+                if (node.Negated)
+                {
+                    throw Open("NotModelled.IndexedLike", "NOT LIKE on a Text field that leads an ascending index, in a query");
                 }
                 if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
                 {
@@ -3268,21 +3352,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     throw Open("NotModelled.IndexedLike", $"LIKE with consecutive '{(effectiveAnsi92 ? '%' : '*')}' wildcards on a Text field that leads an ascending index, in a query");
                 }
-                if (node.Negated)
+                if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
                 {
-                    // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb (38d083008c.a1) records
-                    // NOT LIKE '*.JO' (leading-wildcard Jet literal, non-prefix) on ascending single-column unique/PK/IgnoreNulls Text indexes.
-                    // Prefix NOT LIKE (e.g. 'a*', 'NED*'), non-leading-wildcard NOT LIKE, and NOT LIKE on non-unique ascending indexes stay refused.
-                    if (!isUnique || literalText.Length < 2 || literalText[0] != '*')
-                    {
-                        throw Open("NotModelled.IndexedLike", "NOT LIKE on a Text field that leads an ascending index, in a query");
-                    }
-                }
-                else if (IsCollationPrefixPattern(literalText, effectiveAnsi92, out string prefix))
-                {
-                    if (databaseOrder is not DatabaseCollation collation
-                        || (isUnique && collation.Sort?.Family != TextSortFamily.GeneralLegacy)
-                        || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
+                    if (databaseOrder is not DatabaseCollation collation || !CollationLikePrefix.IsSupportedPrefix(collation, prefix))
                     {
                         throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Text field with unrecorded collation or prefix characters, in a query");
                     }
@@ -3291,11 +3363,9 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     CollationLikePrefixes.Add(prefix);
                     return new Bound(StaticType.Boolean, BooleanExpression, indexedSubject.Depth);
                 }
-                // All other recorded constant literal patterns on an ascending single-column Text index
-                // ('*.JO', '*bank*', '*', no-wildcard literals, 'a?', '?a', '*e*', 'a[a-b]*', 'a*b', '[a-c]*', '[!a-c]*')
-                // match unit-by-unit (evidence/r-q-fmt-sort/like-index-accdb, r-sort-3/like-prefix-accdb,
-                // r-sort-3b/lg-like-vs-range, r-sort-3b/lu-like-vs-range,
-                // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb).
+                // All other recorded constant literal patterns on an ascending single-column non-unique Text index
+                // ('*', no-wildcard literals, 'a?', '?a', '*e*', 'a[a-b]*', 'a*b', '[a-c]*', '[!a-c]*') match unit-by-unit
+                // (evidence/r-q-fmt-sort/like-index-accdb, r-sort-3/like-prefix-accdb, r-sort-3b/lg-like-vs-range, lu-like-vs-range).
             }
 
             Bound subject = Bind(node.Left!, at);
@@ -3332,6 +3402,17 @@ public sealed unsafe partial class BoundExpression : IDisposable
             prefix = "";
             return false;
         }
+
+        private static bool IsLeadingStarSuffixLiteral(string pattern) =>
+            pattern.Length >= 2
+            && pattern[0] == '*'
+            && pattern.AsSpan(1).IndexOfAny("*?#[") < 0;
+
+        private static bool IsContainsStarLiteral(string pattern) =>
+            pattern.Length >= 3
+            && pattern[0] == '*'
+            && pattern[^1] == '*'
+            && pattern.AsSpan(1, pattern.Length - 2).IndexOfAny("*?#[") < 0;
 
         private Bound In(SyntaxNode node, int at)
         {

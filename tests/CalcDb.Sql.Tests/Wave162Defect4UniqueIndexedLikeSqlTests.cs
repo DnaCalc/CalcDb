@@ -121,6 +121,7 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         PhysicalIndex masterPi = master.PhysicalOf(master.LogicalIndexes[0])!;
         Assert.True(masterPi.Unique(idxRules));
         Assert.False(masterPi.IgnoreNulls(idxRules));
+        Assert.False(masterPi.Required(idxRules));
         Assert.Single(masterPi.Columns);
         Assert.True(masterPi.Columns[0].Ascending);
 
@@ -131,6 +132,7 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         PhysicalIndex masterPkPi = masterPk.PhysicalOf(masterPk.LogicalIndexes[0])!;
         Assert.True(masterPkPi.Unique(idxRules));
         Assert.False(masterPkPi.IgnoreNulls(idxRules));
+        Assert.True(masterPkPi.Required(idxRules));
         Assert.Single(masterPkPi.Columns);
         Assert.True(masterPkPi.Columns[0].Ascending);
 
@@ -141,6 +143,7 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         PhysicalIndex masterIgnPi = masterIgn.PhysicalOf(masterIgn.LogicalIndexes[0])!;
         Assert.True(masterIgnPi.Unique(idxRules));
         Assert.True(masterIgnPi.IgnoreNulls(idxRules));
+        Assert.False(masterIgnPi.Required(idxRules));
         Assert.Single(masterIgnPi.Columns);
         Assert.True(masterIgnPi.Columns[0].Ascending);
 
@@ -221,17 +224,41 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         Assert.True(ActionExecutor.Execute("CREATE TABLE TNonUniqIgn (Code TEXT(20))", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE INDEX IX_TNonUniqIgn ON TNonUniqIgn (Code) WITH IGNORE NULL", db, DbFailOnError).Succeeded);
 
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TDisallow (Code TEXT(20))", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TDisallow ON TDisallow (Code) WITH DISALLOW NULL", db, DbFailOnError).Succeeded);
+
+        Assert.True(ActionExecutor.Execute("CREATE TABLE TMultiU (Code TEXT(20))", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TMultiU1 ON TMultiU (Code)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TMultiU2 ON TMultiU (Code) WITH IGNORE NULL", db, DbFailOnError).Succeeded);
+
         // Unrecorded index shapes refuse with NotModelled.IndexedLike.
         AssertBindNotModelled(db, "SELECT Code FROM TCmp WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM TMemo WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM TDescU WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM TNonUniqIgn WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM TDisallow WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM TMultiU WHERE Code LIKE '*.JO'", "NotModelled.IndexedLike");
 
         // Unrecorded pattern/operator forms on Master (ascending unique Text index) refuse with NotModelled.IndexedLike.
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE ''", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'NED.JO'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'a?'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE 'a*b'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '[a-c]*'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*a?b*'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '\u00E9*'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*\u00E9*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE 'NED*'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*bank*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE 'NED.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE 'a?'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*?'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*[a-z]'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code NOT LIKE '*\u00E9'", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE NOT (Code LIKE 'NED*')", "NotModelled.IndexedLike");
+        AssertBindNotModelled(db, "SELECT Code FROM Master WHERE NOT (Code LIKE '*.JO')", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE Name", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '*' & '.JO'", "NotModelled.IndexedLike");
         AssertBindNotModelled(db, "SELECT Code FROM Master WHERE Code LIKE '**.JO'", "NotModelled.IndexedLike");
