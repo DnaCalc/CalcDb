@@ -82,12 +82,25 @@ public sealed class ExpressionFunctionsTests
     }
 
     [Theory]
-    [InlineData("IIf(False, 'a')", "NotModelled.IIfMissingFalsePart")]
-    [InlineData("IIf(Null, 'a')", "NotModelled.IIfMissingFalsePart")]
     [InlineData("IIf('False', 'T', 'F')", "NotModelled.ConditionValue")]
     public void IIf_names_unrecorded_evaluation_cases(string text, string expectedOpen)
     {
         AssertEvalOpen(text, expectedOpen);
+    }
+
+    [Theory]
+    [InlineData("IIf(False, 'a')")]
+    [InlineData("IIf(Null, 'a')")]
+    public void IIf_two_argument_false_or_null_returns_null_in_query_and_find(string text)
+    {
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 154..157, 173..175):
+        // 2-argument IIf(False, x) and IIf(Null, x) return VT_NULL in SQL Query and Find criteria.
+        AssertNull(text);
+        using BoundExpression? findExpr = BoundExpression.Compile(text, new EmptySchema(), FindContext, out ExpressionFailure? findFail);
+        Assert.Null(findFail);
+        Assert.NotNull(findExpr);
+        Assert.True(findExpr!.Evaluate(EmptyRow.Instance), findExpr.LastFailure?.ToString());
+        Assert.Equal((ushort)VarType.Null, findExpr.Value.Vt);
     }
 
     [Theory]

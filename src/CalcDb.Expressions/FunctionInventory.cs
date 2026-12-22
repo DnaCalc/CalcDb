@@ -284,8 +284,10 @@ public static class FunctionInventory
         // evidence/r-wire/expr-clock-random (calls 4..5, 9..10), r-expr-1/runtime-rnd-now (calls 37..39),
         // r-expr-1b/meta-conversion-field-types (calls 157..162), r-expr-1b/info-result-vartype-text-date (calls 171..182),
         // r-def-cursor-dao/query-field-metadata-expressions (call 5, 7[7].*), r-fix-cursor-dao/field-metadata-rw (call 22),
-        // r-ado-1b/fields-meta-expressions (calls 15..19, 32..36): Date(), Now(), Time() bind in Query, Find, and
-        // DefaultValue (DateTime/Text/Memo); ValidationRule keeps NotModelled.Function and CalculatedColumn fails 3859.
+        // r-ado-1b/fields-meta-expressions (calls 15..19, 32..36),
+        // r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (calls 184..231): Date(), Now(), Time()
+        // bind in Query, Find, ValidationRule (field & table), and DefaultValue (DateTime/Text/Memo/Long);
+        // CalculatedColumn fails 3859.
         Expr("Date", ExprFunction.Date);
         Expr("Now", ExprFunction.Now);
         Expr("Time", ExprFunction.Time);
@@ -324,8 +326,9 @@ public static class FunctionInventory
         // r-expr-1b/sandbox-access-hosted-names, r-expr-1b/sandbox-vba-library;
         // r-def-expr-sql/expr-filehandle-functions-unopened; r-def-cat-txn/fmt-guid-genguid-values;
         // r-expr-1b/str-chr-asc-range (ChrB); r-expr-1b/num-sqr-exp-log-trig (Atan2..Cot).
-        // ColumnHistory is handled query-only (3085) in BoundExpression.Builder.Call per
-        // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125; non-query stays NotModelled.Function.
+        // ColumnHistory is handled in Query (3085, evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125)
+        // and Find (3072, evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb call 144);
+        // other contexts (DefaultValue/ValidationRule) stay NotModelled.Function.
         foreach (string name in new[]
         {
             "Environ", "Environ$", "CurDir", "CurDir$", "Dir", "Dir$",
@@ -381,7 +384,8 @@ public static class FunctionInventory
 
     /// <summary>
     /// Non-Jet SQL function names recorded as 3085 ("Undefined function '…' in expression.") in queries by
-    /// <c>evidence/r-def-expr-sql/expr-nonjet-function-names</c> (kept query-only so unprobed Find criteria
+    /// <c>evidence/r-def-expr-sql/expr-nonjet-function-names</c> and <c>evidence/r-fix-expr-sql/array-functions-split-only</c>
+    /// (kept query-only unless also recorded in <see cref="FindRecordedUnknownFunctions"/> so unprobed Find criteria
     /// retain <c>NotModelled.Function</c>).
     /// </summary>
     private static readonly HashSet<string> QueryOnlyUnknownFunctions = new(StringComparer.OrdinalIgnoreCase)
@@ -398,9 +402,22 @@ public static class FunctionInventory
         // r-def-expr-sql/params-undeclared-host-names (80b9661c4f.a1 calls 333.count, 335: SELECT ID FROM Dm WHERE ID = NoSuch(1) -> 3085).
         "NoSuchFunc", "NoSuch",
         // r-fix-expr-sql/array-functions-split-only (0b22e64004.a1 calls 51, 95, 216, 227, 238):
-        // LBound, IRR, NPV, MIRR fail 3085 in standalone queries; unprobed Find criteria retain NotModelled.Function.
+        // LBound, IRR, NPV, MIRR fail 3085 in standalone queries; unprobed Find criteria (LBound) retain NotModelled.Function.
         "LBound", "IRR", "NPV", "MIRR",
     };
 
+    /// <summary>
+    /// Subset of standalone-unknown function names additionally recorded as 3072 (<c>"Unknown function name"</c>)
+    /// in <c>FindFirst</c> criteria by
+    /// <c>evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb</c> (calls 144..149).
+    /// Non-Find non-Query contexts (e.g. <c>DefaultValue</c>/<c>ValidationRule</c>) remain <c>NotModelled.Function</c>.
+    /// </summary>
+    private static readonly HashSet<string> FindRecordedUnknownFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ColumnHistory", "COALESCE", "SQRT", "IRR", "NPV", "MIRR",
+    };
+
     public static bool IsQueryOnlyUnknownFunction(string name) => QueryOnlyUnknownFunctions.Contains(name);
+
+    public static bool IsFindRecordedUnknownFunction(string name) => FindRecordedUnknownFunctions.Contains(name);
 }

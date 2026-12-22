@@ -392,7 +392,8 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
         var binder = new ExpressionRuleBinder(QueryContext());
         ColumnDescriptor dtCol = MakeCol(0, "Dt", NativeTypes.DateTime, 8);
         ColumnDescriptor longCol = MakeCol(1, "N", NativeTypes.Long, 4);
-        TableDefinition table = MakeMinimalTable(dtCol, longCol);
+        ColumnDescriptor intCol = MakeCol(2, "S", NativeTypes.Integer, 2);
+        TableDefinition table = MakeMinimalTable(dtCol, longCol, intCol);
 
         // Bracketed [Date] is a field reference, not a paren-less host clock call.
         using (IFieldDefault? bracketed = binder.BindDefault(table, dtCol, "[Date]", out string? bracketErr))
@@ -401,16 +402,21 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
             Assert.Contains("NotModelled.DefaultName", bracketErr, StringComparison.Ordinal);
         }
 
-        // Paren-ful Date() still binds on DateTime and refuses NotModelled.Function on Long.
+        // Paren-ful Date() binds on DateTime and Long (r-q93 calls 184..195, 225..231) and refuses NotModelled.Function on unprobed Integer.
         using (IFieldDefault? okDt = binder.BindDefault(table, dtCol, "Date()", out string? okErr))
         {
             Assert.Null(okErr);
             Assert.NotNull(okDt);
         }
-        using (IFieldDefault? badLong = binder.BindDefault(table, longCol, "Date()", out string? longErr))
+        using (IFieldDefault? okLong = binder.BindDefault(table, longCol, "Date()", out string? longErr))
         {
-            Assert.Null(badLong);
-            Assert.StartsWith("NotModelled.Function:", longErr, StringComparison.Ordinal);
+            Assert.Null(longErr);
+            Assert.NotNull(okLong);
+        }
+        using (IFieldDefault? badInt = binder.BindDefault(table, intCol, "Date()", out string? intErr))
+        {
+            Assert.Null(badInt);
+            Assert.StartsWith("NotModelled.Function:", intErr, StringComparison.Ordinal);
         }
     }
 

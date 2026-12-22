@@ -102,11 +102,11 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                         : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
                     return null;
                 }
-                if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo))
+                if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long))
                 {
                     notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
                         ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn.Name}() in DefaultValue on DATETIME2 column '{column.Name}'"
-                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on non-DateTime/Text column '{column.Name}'";
+                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on non-DateTime/Text/Long column '{column.Name}'";
                     return null;
                 }
             }

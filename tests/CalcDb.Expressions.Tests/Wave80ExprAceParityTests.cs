@@ -125,7 +125,7 @@ public sealed unsafe class Wave80ExprAceParityTests
     [InlineData("LAST_INSERT_ID()", "LAST_INSERT_ID")]
     [InlineData("DB_NAME()", "DB_NAME")]
     [InlineData("OBJECT_ID('One')", "OBJECT_ID")]
-    public void Recorded_nonjet_functions_fail_3085_in_query_and_stay_not_modelled_in_find(string exprText, string fnName)
+    public void Recorded_nonjet_functions_fail_3085_in_query_and_3072_or_not_modelled_in_find(string exprText, string fnName)
     {
         // r-def-expr-sql/expr-nonjet-function-names (d5108985ae.a1)
         using (BoundExpression? q = BoundExpression.Compile(exprText, new EmptySchema(), QueryContext(), out ExpressionFailure? qf))
@@ -137,12 +137,22 @@ public sealed unsafe class Wave80ExprAceParityTests
             Assert.Equal($"Undefined function '{fnName}' in expression.", qf.Message);
         }
 
-        // Unprobed in Find criteria: stays refused honestly as NotModelled.Function.
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 145..146):
+        // COALESCE and SQRT in FindFirst fail 3072 "Unknown function name"; remaining 42 unprobed names stay NotModelled.Function.
         using (BoundExpression? f = BoundExpression.Compile(exprText, new EmptySchema(), FindContext(), out ExpressionFailure? ff))
         {
             Assert.Null(f);
             Assert.NotNull(ff);
-            Assert.Equal("NotModelled.Function", ff!.NotModelled);
+            if (fnName is "COALESCE" or "SQRT")
+            {
+                Assert.False(ff!.IsNotModelled, ff.ToString());
+                Assert.Equal(3072, ff.Number);
+                Assert.Equal(ExpressionMessages.UnknownFunction, ff.Message);
+            }
+            else
+            {
+                Assert.Equal("NotModelled.Function", ff!.NotModelled);
+            }
         }
     }
 

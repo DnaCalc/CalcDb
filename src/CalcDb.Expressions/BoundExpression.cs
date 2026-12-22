@@ -3690,6 +3690,12 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 CheckNestedWrongArityInUnknownCall(node);
                 throw new BindError(ExpressionFailure.Ace(ExpressionPhase.Bind, 3085, ExpressionMessages.UndefinedFunction(node.Text!)) with { Site = node.Offset, Subject = node.Text });
             }
+            if (maybeEntry is null && use == ExpressionUse.Find && !calculatedColumn && FunctionInventory.IsFindRecordedUnknownFunction(node.Text!))
+            {
+                // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 144..149):
+                // ColumnHistory, COALESCE, SQRT, IRR, NPV, and MIRR in FindFirst fail 3072 "Unknown function name".
+                throw Fail(3072, ExpressionMessages.UnknownFunction);
+            }
             FunctionInventory.Entry entry = maybeEntry is { } e ? e : throw Open("NotModelled.Function", $"function {node.Text} is not in CalcDb's inventory yet");
             if (calculatedColumn && entry.Availability != FunctionAvailability.Available)
             {
@@ -3718,10 +3724,6 @@ public sealed unsafe partial class BoundExpression : IDisposable
             if (calculatedColumn && fn is ExprFunction.IMEStatus or ExprFunction.IsMissing or ExprFunction.IsObject)
             {
                 throw Open("NotModelled.CalculatedColumnFunction", $"function '{node.Text}' in a calculated column");
-            }
-            if (fn is ExprFunction.Date or ExprFunction.Now or ExprFunction.Time && use == ExpressionUse.ValidationRule)
-            {
-                throw Open("NotModelled.Function", $"host-clock function {node.Text}() in ValidationRule stays NotModelled.Function (not recorded)");
             }
             if (fn is ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan && (!Query || calculatedColumn))
             {
@@ -3758,18 +3760,15 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     throw WrongArity(node.Text!, n, node.Offset);
                 }
-                if (!(Query && hostContext is null && !node.Bracketed))
+                if (!((Query || use == ExpressionUse.Find) && hostContext is null && !node.Bracketed))
                 {
-                    throw Open("NotModelled.Function", "2-argument CDec outside standalone Query expressions without a VBA host is not recorded");
+                    throw Open("NotModelled.Function", "2-argument CDec outside standalone Query/Find expressions without a VBA host is not recorded");
                 }
-                if (node.Items[1].Kind != SyntaxKind.Literal)
-                {
-                    throw Open("NotModelled.Function", "2-argument CDec with non-literal second argument is not recorded (r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg)");
-                }
-                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29) &
-                // r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 88..99):
-                // standalone 2-arg SQL CDec(arg1, arg2) validates arg1 numeric (Null -> 94, non-numeric -> 3464),
-                // ignores arg2 of any type, and returns dbLong (Size 4) VT_I4 0.
+                // r-fix-expr-sql/cdec-argument-forms (952cd70a13.a1 call 29),
+                // r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 88..99), &
+                // r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 150..153, 160..170):
+                // standalone 2-arg CDec(arg1, arg2) in Query and Find (literal or non-literal arg2) validates arg1 numeric
+                // (Null -> 94, non-numeric -> 3464), ignores arg2 of any type, and returns dbLong (Size 4) VT_I4 0.
             }
             var contracts = new OperandContract[Math.Max(n, 2)];
             int depth = 1;
@@ -4068,6 +4067,14 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 if (n == 3)
                 {
                     falseDepth = Bind(node.Items[2], at).Depth;
+                }
+                else if ((Query || use == ExpressionUse.Find) && !calculatedColumn)
+                {
+                    // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 154..157, 173..175):
+                    // 2-argument IIf(False, x) and IIf(Null, x) return VT_NULL in SQL Query and Find criteria.
+                    Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
+                    Constants.Add(ScalarLiterals.Null);
+                    falseDepth = 1;
                 }
                 else
                 {
