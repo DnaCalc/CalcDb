@@ -751,9 +751,10 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
         NativeVariant vExtra = BstrVar("EXTRA");
         try
         {
-            // Table-opened dynaset (2) and forward-only (8) Collect put stay refused with NotModelled.CollectPut.
+            // Table-opened dynaset (2) and forward-only (8) Collect put & MoveLast(1) stay refused.
             RecordsetObject tblDyn = Recover<RecordsetObject>(Ok(Method(mdb, "OpenRecordset", "Groups", 2)));
             AssertNotModelled(Put(tblDyn, "Collect", "Code", "X"), "NotModelled.CollectPut");
+            Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblDyn, "MoveLast", 1)).Kind);
             Ok(Method(tblDyn, "Close"));
 
             RecordsetObject tblFwd = Recover<RecordsetObject>(Ok(Method(mdb, "OpenRecordset", "Groups", 8)));
@@ -761,7 +762,7 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(tblFwd, "MoveLast", 1)).Kind);
             Ok(Method(tblFwd, "Close"));
 
-            // SELECT forward-only (8) Collect put, MoveLast(1), RecordCount, and GetRows(301) stay refused.
+            // SELECT forward-only (8) and dbForwardOnly option (256) stay refused.
             SelectRecordsetObject selFwd = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 8)));
             AssertNotModelled(Put(selFwd, "Collect", "Code", "X"), "NotModelled.QueryRecordsetEdit");
             Assert.Equal(FailureKind.NotImplemented, Fail(Method(selFwd, "MoveLast", 1)).Kind);
@@ -769,12 +770,31 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             AssertNotModelled(Method(selFwd, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
             Ok(Method(selFwd, "Close"));
 
-            // SELECT dynaset expression column Collect put during Edit stays refused with NotModelled.QueryRecordsetEditCollectPut.
+            SelectRecordsetObject selOpt256 = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT DISTINCT [Group] FROM Groups", 4, 256)));
+            Ok(Method(selOpt256, "MoveNext"));
+            AssertNotModelled(Get(selOpt256, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            AssertNotModelled(Method(selOpt256, "GetRows", 301), "NotModelled.GetRowsCountCeiling");
+            Ok(Method(selOpt256, "Close"));
+
+            // SELECT dynaset expression column Collect put stays refused both without Edit and during Edit.
             SelectRecordsetObject selExpr = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code, Code & '!' AS Tagged FROM Groups", 2)));
+            AssertNotModelled(Put(selExpr, "Collect", "Tagged", "X"), "NotModelled.QueryRecordsetEdit");
             Ok(Method(selExpr, "Edit"));
             AssertNotModelled(Put(selExpr, "Collect", "Tagged", "X"), "NotModelled.QueryRecordsetEditCollectPut");
             Ok(Method(selExpr, "CancelUpdate"));
             Ok(Method(selExpr, "Close"));
+
+            // Multi-column MDB SELECT DISTINCT before MoveLast stays refused with NotModelled.QueryRecordCount.Mdb.
+            SelectRecordsetObject multiDistinct = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT DISTINCT Code, [Group] FROM Groups", 2)));
+            AssertNotModelled(Get(multiDistinct, "RecordCount"), "NotModelled.QueryRecordCount.Mdb");
+            Ok(Method(multiDistinct, "Close"));
+
+            // 1-arg Fields PropertyPut on SELECT Recordset stays refused (only table-type 1 is recorded).
+            SelectRecordsetObject sel1Arg = Recover<SelectRecordsetObject>(Ok(Method(mdb, "OpenRecordset", "SELECT Code FROM Groups", 2)));
+            RawInvokeOutcome sel1ArgPut = InvokeRaw(sel1Arg, 0, InvokeKind.PropertyPut, vCode);
+            Assert.Equal(HResults.DISP_E_EXCEPTION, sel1ArgPut.HResult);
+            Assert.Equal(HResults.E_NOTIMPL, sel1ArgPut.Scode);
+            Ok(Method(sel1Arg, "Close"));
 
             // Fields PropertyPut with 3 arguments stays refused (E_NOTIMPL).
             RecordsetObject tbl = Recover<RecordsetObject>(Ok(Method(mdb, "OpenRecordset", "Groups", 1)));

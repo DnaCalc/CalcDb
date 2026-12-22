@@ -37,7 +37,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         .Get("Fields", (self, args) => ((RecordsetObject)self).FieldsCollectionResult())
         .Method("MoveFirst", (self, args) => Moving(self, "MoveFirst", r => r.MoveTableBoundary(first: true)))
         .Method("MoveLast", (self, args) => HasNonZeroMoveLastOptions(args)
-            ? Live(self, r => r.RecordsetType is 1 or 2 or 4
+            ? Live(self, r => r.RecordsetType == 1
+                && (r._options & 256) == 0
+                && !(r.Cursor.Bof && r.Cursor.Eof)
+                && r._frame is not { Mode: not EditMode.None }
                 ? r.Fail(3001, DaoErrors.InvalidArgument)
                 : CallResult.Fail(Failure.NotImplemented("MoveLast with Options")))
             : Moving(self, "MoveLast", r => r.MoveTableBoundary(first: false)))
@@ -577,7 +580,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     }
 
     /// <summary>
-    /// True when <c>Recordset.MoveLast(Options)</c> carries a non-zero <c>Options</c> value (currently unimplemented).
+    /// True when <c>Recordset.MoveLast(Options)</c> carries a non-zero integer <c>Options</c> value
+    /// (<c>evidence/r-q92-ready-gate/dao-movelast-options-and-mdb-select-recordcount</c> 1e6fc7047b.a1:
+    /// nonzero integer options fail DAO 3001 on table-type 1, SELECT dynaset 2, and SELECT snapshot 4).
     /// Early-bound VBA passes the IDL default <c>Options = 0</c> via vtable as a non-null pointer to <c>VT_I4 0</c>,
     /// so omitted, <c>Missing</c>, and numeric <c>0</c> all run plain <c>MoveLast</c>.
     /// </summary>
@@ -675,7 +680,11 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     protected override CallResult? CollectionPropertyPutSingleArgFailure(DispatchObject collection) =>
         Closed
             ? CallResult.Fail(Failure.NotModelled("NotModelled.ClosedFieldsPropertyPut", "1-arg Fields PropertyPut on a closed Recordset (not recorded)"))
-            : CallResult.Fail(Failure.Dao(3251, "DAO.Fields", DaoErrors.NotSupportedForType) with { PublishesErrorInfo = true });
+            : AfterRollback != RecordsetAfterRollback.Valid
+                ? FieldsObject.AfterRollbackNamed("Fields PropertyPut")
+                : RecordsetType != 1
+                    ? CallResult.Fail(Failure.NotModelled("NotModelled.FieldsPropertyPutSingleArg", $"1-arg Fields PropertyPut on type {RecordsetType} Recordset (only table-type 1 is recorded)"))
+                    : CallResult.Fail(Failure.Dao(3251, "DAO.Fields", DaoErrors.NotSupportedForType) with { PublishesErrorInfo = true });
 
     protected override Failure? ArgumentCountFailure(MemberDecl member) => InvalidArgumentCount();
 
