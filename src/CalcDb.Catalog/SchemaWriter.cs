@@ -20634,6 +20634,9 @@ public sealed partial class SchemaWriter
     /// is true (SQL/ADO CREATE TABLE and SQL CREATE INDEX: evidence/r-q11-ddl-closure/mdb-create-one-long,
     /// evidence/r-q34-ddl-sweep/*-mdb-*).
     /// </summary>
+    /// <summary>Whether the attached database file header identifies an ACCDB format (as opposed to Jet 4 MDB or other).</summary>
+    public bool IsVerifiedAccdb => DatabaseHeader.IsAccdb(PinCopy(0) ?? [], _d);
+
     private SchemaRefusal? FileRefusal(bool allowJet4Mdb = false) => FileRefusal(allowJet4Mdb, out _);
 
     private SchemaRefusal? FileRefusal(bool allowJet4Mdb, out bool isJet4Mdb)
