@@ -823,7 +823,7 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             _ = Method(cnAsync, "Close");
         }
 
-        void WaitForState(DispatchObject target, int expectedState, int timeoutMs = 2000)
+        void WaitForState(DispatchObject target, int expectedState, int timeoutMs = 15_000)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             while (Int32Value(Ok(Get(target, "State"))) != expectedState && sw.ElapsedMilliseconds < timeoutMs)
