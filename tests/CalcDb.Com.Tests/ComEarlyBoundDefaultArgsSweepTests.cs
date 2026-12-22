@@ -22,6 +22,7 @@ namespace CalcDb.Com.Tests;
 /// <c>NULL</c>/<c>Missing</c>/live <c>VARIANT*</c>).
 /// </para>
 /// </summary>
+[Collection("ModuleLifetimeViolations")]
 public sealed unsafe class ComEarlyBoundDefaultArgsSweepTests : ComManagedTestBase
 {
     [DllImport("oleaut32.dll")]

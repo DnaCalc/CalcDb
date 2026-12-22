@@ -61,6 +61,9 @@ internal static class AdoErrors
     /// <summary>0x800A0CB3 (Connection.OpenSchema unsupported SchemaEnum or scalar/byte[] Restrictions; r-q54-excl-ddl-ix-cmd/ado-openschema-*, r-q-ado-misc/schema-ids-no-restrictions, r-oledb-odbc/schema-others).</summary>
     public static readonly AdoError OperationNotSupported = BookmarksNotSupported.WithText("Object or provider is not capable of performing requested operation.");
 
+    /// <summary>0x800A0CB3 (Recordset.Index put or Recordset.Seek on a non-TableDirect cursor; evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 calls 134, 138).</summary>
+    public static readonly AdoError IndexNotSupported = BookmarksNotSupported.WithText("Current provider does not support the necessary interface for Index functionality.");
+
     /// <summary>0x800A0CAE (Connection.Close while inside an open transaction; r-oledb-odbc/txn-held-rows #248).</summary>
     public static readonly AdoError CannotCloseInTransaction = new(0x0CAE, 1240647, "Connection object cannot be explicitly closed while in a transaction.");
 
@@ -136,6 +139,9 @@ internal abstract class AdoObject : DispatchObject
     /// <summary>OLE DB IAccessor IID reported by ACE when Command.Execute fails binding Output/InputOutput/ReturnValue parameters (r-oledb-odbc/param-edge #55, #77, #99).</summary>
     public static readonly Guid IidAccessor = new("0C733A8C-2A1C-11CE-ADE5-00AA0044773D");
 
+    /// <summary>OLE DB IRowsetCurrentIndex IID reported by ACE on TableDirect Index failures (0x80040E25, 0x80040E35; evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 calls 73, 122).</summary>
+    public static readonly Guid IidRowsetCurrentIndex = new("0C733ABD-2A1C-11CE-ADE5-00AA0044773D");
+
     /// <summary>Source string reported by ACE engine failures (EXCEPINFO, IErrorInfo, and Error.Source).</summary>
     public const string AceEngineSource = "Microsoft Access Database Engine";
 
@@ -183,6 +189,12 @@ internal abstract class AdoObject : DispatchObject
 
     /// <summary>DB_E_CANNOTFETCHBACKWARDS / 0x80040E24.</summary>
     public const int HResultCannotFetchBackwards = unchecked((int)0x80040E24);
+
+    /// <summary>DB_E_ROWSNOTRELEASED / 0x80040E25 (TableDirect Index change after Seek; evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 call 73).</summary>
+    public const int HResultRowsNotReleased = unchecked((int)0x80040E25);
+
+    /// <summary>DB_E_NOINDEX / 0x80040E35 (TableDirect unknown Index name; evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 call 122).</summary>
+    public const int HResultNoIndex = unchecked((int)0x80040E35);
 
     /// <summary>DB_E_CANTCONVERTVALUE / 0x80040E07 (Data type mismatch in criteria expression 3464; r-oledb-odbc/error-record-channels #173-183, r-q2-expr-sql/act-ado-failure-lane #62).</summary>
     public const int HResultCantConvertValue = unchecked((int)0x80040E07);

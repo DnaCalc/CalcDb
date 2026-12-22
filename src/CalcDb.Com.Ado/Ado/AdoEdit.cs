@@ -10,6 +10,7 @@ using CalcDb.Isam.Transactions;
 using CalcDb.Sql;
 using CalcDb.Storage;
 using CalcDb.Values;
+using System.Buffers.Binary;
 
 namespace CalcDb.Com.Ado;
 
@@ -56,7 +57,14 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private HashSet<int>? _corruptDateTime2ReadOrdinals;
     private bool _hasKeysetShapeMutated;
     private int _recordStatus;
-    private OwnedVariant[]? _originalSnapshot;
+    private OwnedVariant?[]? _originalSnapshot;
+    private PageHold? _fetchHold;
+    private byte[]? _fetchedRawRow;
+    private int _fetchedRawRowLen;
+    private int _fetchedRowIndex = -1;
+    private RowId _fetchedRowId;
+    private bool _staleFetchedConflict;
+    private bool _hasSeeked;
     private string? _activeIndexName;
     private LogicalIndex? _activeLogicalIndex;
     private PhysicalIndex? _activePhysicalIndex;
@@ -360,19 +368,29 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     /// <summary>
     /// Switch a server-side <c>adCmdTableDirect</c> keyset to the named logical index and repopulate
     /// <see cref="_rowIds"/> in index walk order, resetting the current row to the first row of the index
-    /// (evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb, c092001e29.a1 seq 35-93).
+    /// (evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb, c092001e29.a1 seq 35-93;
+    /// evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 calls 35, 73, 80, 122).
     /// </summary>
-    public bool TrySetIndex(string indexName, out Failure? refusal)
+    public bool TrySetIndex(string indexName, out MappedProviderError? providerError, out Failure? refusal)
     {
+        providerError = null;
         refusal = null;
+        if (_hasSeeked)
+        {
+            // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 73-74):
+            // changing Index after Seek fails 0x80040E25 (DB_E_ROWSNOTRELEASED) on IID_IRowsetCurrentIndex and leaves Index unchanged.
+            providerError = AdoSqlErrors.RowsMustBeReleased();
+            return false;
+        }
         string tableName = _heldTables.Length > 0 ? _heldTables[0] : "";
         LogicalIndex? logical = _table.FindIndex(indexName);
         PhysicalIndex? physical = logical is null ? null : _table.PhysicalOf(logical);
         if (logical is null || physical is null)
         {
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoTableDirectUnknownIndex",
-                $"Recordset.Index '{indexName}' is not an index on table '{tableName}' (ADO error for unknown Index name is not recorded)");
+            // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 122-126):
+            // unknown Index name fails 0x80040E35 (DB_E_NOINDEX, SQLState 3800, NativeError -544343420, HelpContext 5003015)
+            // on IID_IRowsetCurrentIndex and leaves Index unchanged.
+            providerError = AdoSqlErrors.IndexNotInTable(indexName);
             return false;
         }
         if (!string.Equals(logical.Name, indexName, StringComparison.Ordinal))
@@ -425,6 +443,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
 
         DisposeOriginalSnapshot();
+        DisposeFetchedRow();
         _rowIds.Clear();
         _rowIds.AddRange(newRowIds);
         _rowDepths.Clear();
@@ -447,11 +466,12 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     /// <summary>
     /// Seek on the active <c>adCmdTableDirect</c> index using CalcDb's single ISAM <see cref="TableCursor.Seek"/>
-    /// (evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb, c092001e29.a1 seq 98-121).
-    /// Admits <c>adSeekFirstEQ(1)</c> (hit and miss -&gt; EOF), <c>adSeekAfterEQ(4)</c>, <c>adSeekAfter(8)</c>, and
-    /// <c>adSeekBeforeEQ(16)</c> with a by-value <c>VT_BSTR</c> scalar key on a single-column Text index; refuses
-    /// unrecorded seek modes, multi-column/SAFEARRAY keys, non-Text keys, non-unique <c>adSeekBeforeEQ</c>, and
-    /// unrecorded non-EQ misses by name.
+    /// (evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb, c092001e29.a1 seq 98-121;
+    /// evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 calls 38-72, 82-116).
+    /// Admits all six <c>SeekEnum</c> modes (<c>1=FirstEQ</c>, <c>2=LastEQ</c>, <c>4=AfterEQ</c>, <c>8=After</c>,
+    /// <c>16=BeforeEQ</c>, <c>32=Before</c>) with by-value <c>VT_I4</c> on a single-column ascending <c>LONG</c> index
+    /// or by-value <c>VT_BSTR</c> on a single-column ascending <c>TEXT</c> index (unique or non-unique); refuses
+    /// unrecorded seek options, multi-column/descending/SAFEARRAY/ByRef keys, and other index/key types by name.
     /// </summary>
     public bool TrySeekIndex(nint keyArg, int seekOption, out bool found, out int foundIndex, out Failure? refusal)
     {
@@ -469,23 +489,25 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         SeekOperator? op = seekOption switch
         {
             1 => SeekOperator.Equal,          // adSeekFirstEQ
+            2 => SeekOperator.Equal,          // adSeekLastEQ (resolved to last duplicate below)
             4 => SeekOperator.GreaterOrEqual, // adSeekAfterEQ
             8 => SeekOperator.Greater,        // adSeekAfter
-            16 => SeekOperator.LessOrEqual,   // adSeekBeforeEQ
+            16 => SeekOperator.LessOrEqual,   // adSeekBeforeEQ (lands on first matching duplicate)
+            32 => SeekOperator.Less,          // adSeekBefore
             _ => null,
         };
         if (op is null)
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoTableDirectSeekOption",
-                $"Recordset.Seek with SeekOption={seekOption} is not recorded (only adSeekFirstEQ=1, adSeekAfterEQ=4, adSeekAfter=8, and adSeekBeforeEQ=16 are recorded)");
+                $"Recordset.Seek with SeekOption={seekOption} is not recorded (only SeekEnum 1, 2, 4, 8, 16, 32 are recorded)");
             return false;
         }
         if (_activePhysicalIndex.Columns.Count != 1)
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoTableDirectSeekMultiColumn",
-                $"Recordset.Seek on {_activePhysicalIndex.Columns.Count}-column index '{_activeIndexName}' is not recorded (only single-column Text index is recorded)");
+                $"Recordset.Seek on {_activePhysicalIndex.Columns.Count}-column index '{_activeIndexName}' is not recorded (only single-column Long/Text index is recorded)");
             return false;
         }
         if (!_activePhysicalIndex.Columns[0].Ascending)
@@ -496,18 +518,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
         ColumnDescriptor? keyCol = _table.Columns.FirstOrDefault(c => c.PhysicalNumber == _activePhysicalIndex.Columns[0].PhysicalNumber);
-        if (keyCol is not { TypeCode: NativeTypes.Text })
+        if (keyCol is not { TypeCode: NativeTypes.Text or NativeTypes.Long })
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoTableDirectSeekKeyType",
-                $"Recordset.Seek on index '{_activeIndexName}' with native column type {keyCol?.TypeCode} is not recorded (only Text index is recorded)");
-            return false;
-        }
-        if (seekOption == 16 && !_activePhysicalIndex.Unique(_session.Format.IndexDescriptor))
-        {
-            refusal = Failure.NotModelled(
-                "NotModelled.AdoTableDirectSeekNonUnique",
-                $"Recordset.Seek with adSeekBeforeEQ(16) on non-unique index '{_activeIndexName}' is not recorded");
+                $"Recordset.Seek on index '{_activeIndexName}' with native column type {keyCol?.TypeCode} is not recorded (only Long and Text indexes are recorded)");
             return false;
         }
         if (keyArg == 0 || TypedCall.IsMissing(Args.Cell(keyArg)))
@@ -533,14 +548,23 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 $"Recordset.Seek with SAFEARRAY KeyValues ({rawVt}) is not recorded");
             return false;
         }
-        if (rawVt != VarType.Bstr)
+        KeyValue keyValue;
+        if (keyCol.TypeCode == NativeTypes.Text && rawVt == VarType.Bstr)
+        {
+            string text = cell->Pointer == 0 ? "" : Bstrs.Chars(cell->Pointer).ToString();
+            keyValue = KeyValue.OfText(text.AsMemory());
+        }
+        else if (keyCol.TypeCode == NativeTypes.Long && rawVt == VarType.I4)
+        {
+            keyValue = new KeyValue(KeyValueKind.Integer, Integer: (int)cell->Int64);
+        }
+        else
         {
             refusal = Failure.NotModelled(
                 "NotModelled.AdoTableDirectSeekKeyType",
-                $"Recordset.Seek with {rawVt} KeyValues is not recorded (only by-value VT_BSTR on a Text index is recorded)");
+                $"Recordset.Seek with {rawVt} KeyValues on column type {keyCol.TypeCode} is not recorded (only VT_BSTR on Text and VT_I4 on Long are recorded)");
             return false;
         }
-        string text = cell->Pointer == 0 ? "" : Bstrs.Chars(cell->Pointer).ToString();
 
         PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
         ulong extent = PageAllocator.ExtentOf(_session.Cache, _session.PageCount, overlay);
@@ -563,7 +587,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
 
-        ReadOnlySpan<SeekKey> keys = [new SeekKey(KeyValue.OfText(text.AsMemory()))];
+        ReadOnlySpan<SeekKey> keys = [new SeekKey(keyValue)];
         IndexRefusal seekRef = cursor.Seek(op.Value, keys, out bool matched);
         if (seekRef != IndexRefusal.None)
         {
@@ -572,15 +596,31 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 : Failure.NotImplemented($"Recordset.Seek failed: {seekRef} {cursor.LastTraversalFailure?.Predicate}");
             return false;
         }
-        if (!matched)
+        _hasSeeked = true;
+        if (seekOption == 2 && matched)
         {
-            if (seekOption != 1)
+            // adSeekLastEQ (2): advance to the final matching duplicate (0102a9877d.a1 calls 43-45, 86-89).
+            IndexRefusal afterRef = cursor.Seek(SeekOperator.Greater, keys, out bool hasAfter);
+            if (afterRef != IndexRefusal.None)
             {
-                refusal = Failure.NotModelled(
-                    "NotModelled.AdoTableDirectSeekMiss",
-                    $"Recordset.Seek miss with SeekOption={seekOption} is not recorded (only adSeekFirstEQ=1 miss -> EOF is recorded)");
+                refusal = afterRef == IndexRefusal.SortOrderNotModelled
+                    ? Failure.NotModelled("NotModelled.SortOrder", "ADO Recordset.Seek on a Text index sort order outside General/General-Legacy/General-97 is not modelled")
+                    : Failure.NotImplemented($"Recordset.Seek LastEQ upper-bound failed: {afterRef} {cursor.LastTraversalFailure?.Predicate}");
                 return false;
             }
+            MoveOutcome tailMove = hasAfter ? cursor.MovePrevious() : cursor.MoveLast();
+            if (tailMove != MoveOutcome.Moved)
+            {
+                refusal = Failure.NotImplemented($"Recordset.Seek LastEQ tail move failed: {tailMove} {cursor.LastTraversalFailure?.Predicate}");
+                return false;
+            }
+        }
+        if (!matched)
+        {
+            // evidence/r-q85-ready-gate/ado-tabledirect-index-seek-and-absolutepage-accdb (c092001e29.a1 seq 104-106),
+            // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 46-48, 58-60, 70-72, 102-104, 111-116):
+            // Seek miss across all SeekEnum modes positions at EOF (BOF=False, EOF=True).
+            DisposeFetchedRow();
             found = false;
             foundIndex = -1;
             _currentIndex = -1;
@@ -593,6 +633,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         found = true;
         foundIndex = idx;
+        DisposeFetchedRow();
         TrySeek(idx, out _);
         return true;
     }
@@ -621,6 +662,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             _hasKeysetShapeMutated = true;
         }
         DisposeOriginalSnapshot();
+        DisposeFetchedRow();
         _deletedCurrent = false;
         _deletedAtDepth = -1;
         _failedDelete = false;
@@ -644,6 +686,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         if (index != _currentIndex)
         {
             DisposeOriginalSnapshot();
+            DisposeFetchedRow();
             if (_frame is null || _frame.Mode == EditMode.None)
             {
                 _pendingDateTime2BstrColumns?.Clear();
@@ -692,6 +735,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         ColumnDescriptor col = _columnMap[ordinal];
         bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        if (!editing && !isClientCursor && IsOptimisticKeyset)
+        {
+            if (TryReadBufferedFetchedVariant(ordinal, out OwnedVariant? bufferedVal))
+            {
+                return bufferedVal;
+            }
+        }
         if (!editing && col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
         {
             // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo bytes directly into BSTR.
@@ -756,6 +806,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         ColumnDescriptor col = _columnMap[ordinal];
         bool editing = _frame is not null && _frame.Mode != EditMode.None;
+        if (!editing && !isClientCursor && IsOptimisticKeyset)
+        {
+            if (TryReadBufferedFetchedVariant(ordinal, out OwnedVariant? bufferedVal))
+            {
+                return CallResult.Of(bufferedVal!);
+            }
+        }
         if (!editing && col.TypeCode is NativeTypes.Text or NativeTypes.Memo)
         {
             // D-STRING-1 / RQ-PERF-01 (perf-text-borrowed-consumers): decode borrowed Text/Memo bytes directly into inline owned BSTR.
@@ -792,7 +849,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         return AdoFieldValues.CallResultFromNative(raw.Value, desc, isClientCursor, out failure);
     }
 
+    private bool IsOptimisticKeyset => _frame is not null && !_lockPessimistic && _session.Profile.Format != FileFormat.Jet4;
+
     private bool IsRecordedOptimisticSelectKeyset => _frame is not null && !_lockPessimistic && !_fromTable && !_fromSavedQuery;
+
+    public void InvalidateFetchedRow() => DisposeFetchedRow();
 
     private bool TryFailServerDateTime2Read(int ordinal, AdoFieldDescriptor desc, NativeValue rawValue, out Failure? failure)
     {
@@ -879,7 +940,18 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         failure = null;
         if (_originalSnapshot is not null)
         {
-            return AdoFieldValues.Clone(_originalSnapshot[ordinal]);
+            if (_originalSnapshot[ordinal] is { } snapVal)
+            {
+                return AdoFieldValues.Clone(snapVal);
+            }
+            failure = Failure.NotModelled(
+                "NotModelled.AdoStaleConflictOriginalValue",
+                $"Field.OriginalValue on column '{_columns[ordinal].Name}' (type {_columnMap[ordinal].TypeCode}) during a stale-fetched optimistic conflict is not modelled");
+            return null;
+        }
+        if (!isClientCursor && IsOptimisticKeyset && TryReadBufferedFetchedVariant(ordinal, out OwnedVariant? bufferedOrig))
+        {
+            return bufferedOrig;
         }
         if (_deletedCurrent)
         {
@@ -998,10 +1070,29 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             EditOutcome editRes = _frame.Edit();
             if (!editRes.Succeeded)
             {
-                MapEditOutcome(editRes, out providerError, out refusal);
+                DisposeFetchedRow();
+                MapEditOutcome(editRes, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
                 return false;
             }
-            CaptureOriginalSnapshot(fromFrame: false);
+            bool staleFetched = false;
+            if (IsOptimisticKeyset
+                && _fetchedRowIndex == _currentIndex
+                && _currentIndex >= 0
+                && _currentIndex < _rowIds.Count
+                && _fetchedRowId == _rowIds[_currentIndex]
+                && _fetchedRawRow is not null)
+            {
+                staleFetched = !TryRowBytesEqual(_fetchedRowId, _fetchedRawRow.AsSpan(0, _fetchedRawRowLen));
+            }
+            _staleFetchedConflict = staleFetched;
+            if (staleFetched && _fetchedRawRow is not null)
+            {
+                CaptureOriginalSnapshotFromFetchedBytes(_fetchedRawRow.AsSpan(0, _fetchedRawRowLen));
+            }
+            else
+            {
+                CaptureOriginalSnapshot(fromFrame: false);
+            }
             _pendingDateTime2BstrColumns?.Clear();
             startedImplicitEdit = true;
         }
@@ -1405,9 +1496,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         EditOutcome res = _frame.AddNew();
         if (!res.Succeeded)
         {
-            MapEditOutcome(res, out providerError, out refusal);
+            MapEditOutcome(res, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
             return false;
         }
+        DisposeFetchedRow();
         _deletedCurrent = false;
         _deletedAtDepth = -1;
         _failedAddPut = false;
@@ -1459,6 +1551,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
 
         bool wasAddNew = _frame.Mode == EditMode.AddNew;
+        if (!wasAddNew && _staleFetchedConflict)
+        {
+            // evidence/r-oledb-odbc/update-optimistic-conflict calls 24-27,
+            // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 calls 166-171):
+            // row changed externally after fetch and before implicit Edit -> 0x80040E21 (3197 on IID_IRowsetUpdate),
+            // keep EditMode=1 and proposed Value, refresh OriginalValue to stored row, set Status=16.
+            _recordStatus = 16;
+            CaptureOriginalSnapshot(fromFrame: false);
+            providerError = AdoSqlErrors.WriteConflict();
+            return false;
+        }
+        if (!wasAddNew && !_lockPessimistic && _session.Transactions.Depth == 0)
+        {
+            _session.Core.RefreshExternallyModifiedPages(filterPages: null);
+        }
         UpdateOutcome res = _frame.Update();
         if (!res.Succeeded)
         {
@@ -1501,6 +1608,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
 
         DisposeOriginalSnapshot();
+        DisposeFetchedRow();
         _recordStatus = 0;
         _deletedCurrent = false;
         _deletedAtDepth = -1;
@@ -1547,6 +1655,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             _frame.CancelUpdate();
         }
         DisposeOriginalSnapshot();
+        DisposeFetchedRow();
+        if (!_lockPessimistic && _session.Transactions.Depth == 0)
+        {
+            _session.Core.RefreshExternallyModifiedPages(filterPages: null);
+        }
         _failedAddPut = false;
         _failedAddPutOrdinal = -1;
         _failedAddPutRead = false;
@@ -1566,6 +1679,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
         DisposeOriginalSnapshot();
+        DisposeFetchedRow();
         _recordStatus = 0;
         _failedDelete = false;
         UpdateOutcome res = _frame.Delete();
@@ -1679,6 +1793,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             // TransactionCoordinator.Rollback() already dropped active EditFrames at outer rollback (and refuses inner rollback with a pending edit).
             DisposeOriginalSnapshot();
+            DisposeFetchedRow();
             _pendingDateTime2BstrColumns?.Clear();
             _failedAddPut = false;
             _failedAddPutOrdinal = -1;
@@ -1701,6 +1816,9 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     public void Dispose()
     {
         DisposeOriginalSnapshot();
+        DisposeFetchedRow();
+        _fetchHold?.Dispose();
+        _fetchHold = null;
         _frame?.Dispose();
         _reader?.Dispose();
         _reader = null;
@@ -1818,15 +1936,307 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     private void DisposeOriginalSnapshot()
     {
+        _staleFetchedConflict = false;
         if (_originalSnapshot is null)
         {
             return;
         }
-        foreach (OwnedVariant v in _originalSnapshot)
+        foreach (OwnedVariant? v in _originalSnapshot)
         {
             v?.Dispose();
         }
         _originalSnapshot = null;
+    }
+
+    private void DisposeFetchedRow()
+    {
+        _fetchedRowIndex = -1;
+        _fetchedRawRowLen = 0;
+        _staleFetchedConflict = false;
+    }
+
+    /// <summary>
+    /// Zero-allocation optimistic fetched-row baseline: on the first read of a row, copies the raw data-page row bytes
+    /// into a single reusable buffer (0 B/row steady-state allocation); on repeat reads of the same row, returns true
+    /// with the decoded buffered variant ONLY if the stored row bytes changed externally while positioned on this row.
+    /// </summary>
+    private bool TryReadBufferedFetchedVariant(int ordinal, out OwnedVariant? variant)
+    {
+        variant = null;
+        if (_deletedCurrent
+            || _currentIndex < 0
+            || _currentIndex >= _rowIds.Count
+            || (_frame is not null && _frame.Mode != EditMode.None))
+        {
+            return false;
+        }
+        RowId rid = _rowIds[_currentIndex];
+        if (_fetchedRowIndex != _currentIndex || _fetchedRowId != rid || _fetchedRawRow is null)
+        {
+            _fetchedRawRow ??= new byte[_session.Format.PageSize];
+            if (TrySnapshotRowBytes(rid, _fetchedRawRow, out int len))
+            {
+                _fetchedRawRowLen = len;
+                _fetchedRowIndex = _currentIndex;
+                _fetchedRowId = rid;
+            }
+            return false;
+        }
+        ReadOnlySpan<byte> fetched = _fetchedRawRow.AsSpan(0, _fetchedRawRowLen);
+        if (TryRowBytesEqual(rid, fetched))
+        {
+            return false;
+        }
+        return TryDecodeFetchedColumnVariant(fetched, ordinal, out variant);
+    }
+
+    private bool TrySnapshotRowBytes(RowId root, Span<byte> destination, out int length)
+    {
+        length = 0;
+        FormatDescriptor d = _session.Format;
+        PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
+        RowId at = root;
+        bool atRoot = true;
+        for (int hop = 0; hop < 8; hop++)
+        {
+            PagePin? ownedPin = null;
+            ReadOnlySpan<byte> page;
+            if (overlay is null)
+            {
+                _fetchHold ??= new PageHold(_session.Cache);
+                if (!_fetchHold.TryGetLease(at.Page, out ReadOnlyMemory<byte> mem, out _, out _, out _))
+                {
+                    return false;
+                }
+                page = mem.Span;
+            }
+            else
+            {
+                PinResult pinned = new PageSource(_session.Cache, overlay).Pin(at.Page);
+                if (pinned.Pin is not { } p)
+                {
+                    return false;
+                }
+                ownedPin = p;
+                page = p.Bytes;
+            }
+            try
+            {
+                if ((atRoot && page[d.DataPage.Kind.Offset] == d.DataPage.ReleasedDataKind)
+                    || page[d.DataPage.Kind.Offset] != 0x01
+                    || DataPages.IsLvalPage(page, d))
+                {
+                    return false;
+                }
+                if (DataPages.CheckedSlot(page, at.Row, d, out _) is not { } slot)
+                {
+                    return false;
+                }
+                if (atRoot && slot.Deleted)
+                {
+                    return false;
+                }
+                if (!slot.Overflow)
+                {
+                    if (slot.Length > destination.Length)
+                    {
+                        return false;
+                    }
+                    page.Slice(slot.Start, slot.Length).CopyTo(destination);
+                    length = slot.Length;
+                    return true;
+                }
+                if (slot.Length < 4)
+                {
+                    return false;
+                }
+                RowLocator next = RowLocator.Decode(page.Slice(slot.Start, 4));
+                at = RowId.From(next);
+                atRoot = false;
+            }
+            finally
+            {
+                ownedPin?.Dispose();
+            }
+        }
+        return false;
+    }
+
+    private bool TryRowBytesEqual(RowId root, ReadOnlySpan<byte> expected)
+    {
+        FormatDescriptor d = _session.Format;
+        PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
+        RowId at = root;
+        bool atRoot = true;
+        for (int hop = 0; hop < 8; hop++)
+        {
+            PagePin? ownedPin = null;
+            ReadOnlySpan<byte> page;
+            if (overlay is null)
+            {
+                _fetchHold ??= new PageHold(_session.Cache);
+                if (!_fetchHold.TryGetLease(at.Page, out ReadOnlyMemory<byte> mem, out _, out _, out _))
+                {
+                    return false;
+                }
+                page = mem.Span;
+            }
+            else
+            {
+                PinResult pinned = new PageSource(_session.Cache, overlay).Pin(at.Page);
+                if (pinned.Pin is not { } p)
+                {
+                    return false;
+                }
+                ownedPin = p;
+                page = p.Bytes;
+            }
+            try
+            {
+                if ((atRoot && page[d.DataPage.Kind.Offset] == d.DataPage.ReleasedDataKind)
+                    || page[d.DataPage.Kind.Offset] != 0x01
+                    || DataPages.IsLvalPage(page, d))
+                {
+                    return false;
+                }
+                if (DataPages.CheckedSlot(page, at.Row, d, out _) is not { } slot)
+                {
+                    return false;
+                }
+                if (atRoot && slot.Deleted)
+                {
+                    return false;
+                }
+                if (!slot.Overflow)
+                {
+                    return page.Slice(slot.Start, slot.Length).SequenceEqual(expected);
+                }
+                if (slot.Length < 4)
+                {
+                    return false;
+                }
+                RowLocator next = RowLocator.Decode(page.Slice(slot.Start, 4));
+                at = RowId.From(next);
+                atRoot = false;
+            }
+            finally
+            {
+                ownedPin?.Dispose();
+            }
+        }
+        return false;
+    }
+
+    private bool TryDecodeFetchedColumnVariant(ReadOnlySpan<byte> rowBody, int ordinal, out OwnedVariant? variant)
+    {
+        variant = null;
+        AdoFieldDescriptor desc = _columns[ordinal];
+        ColumnDescriptor col = _columnMap[ordinal];
+        FormatDescriptor d = _session.Format;
+        if (desc.MetadataRefusal is not null
+            || ScalarCodecs.IsCalculated(col, d.Payload)
+            || col.TypeCode is NativeTypes.Complex or NativeTypes.ExtendedDateTime or NativeTypes.Ole)
+        {
+            return false;
+        }
+        if (!RowEnvelope.TryOpen(rowBody, d, out RowEnvelope env, out _))
+        {
+            return false;
+        }
+        FieldRead field = env.ReadField(col, _table.KnownFixedEnd(env.ColumnCount, d));
+        NativeValue val;
+        switch (field.Outcome)
+        {
+            case FieldOutcome.Null:
+                val = NativeValue.Null;
+                break;
+            case FieldOutcome.Boolean:
+                val = new NativeValue(NativeKind.Boolean) { Boolean = field.Value };
+                break;
+            case FieldOutcome.Bytes:
+                {
+                    ReadOnlySpan<byte> bytes = rowBody[field.Start..field.End];
+                    if (col.TypeCode == NativeTypes.Text)
+                    {
+                        bool allowCompressed = FieldDecoder.AllowCompressedText(col, bytes);
+                        TextDecode td = TextCodec.Decode(bytes, allowCompressed: allowCompressed);
+                        if (!td.Succeeded)
+                        {
+                            return false;
+                        }
+                        val = new NativeValue(NativeKind.Text) { Text = td.Text };
+                    }
+                    else if (col.TypeCode == NativeTypes.Memo)
+                    {
+                        LongValuePlan? plan = LongValuePlan.Inspect(bytes, out _);
+                        if (plan is null || plan.Form != LongValueForm.Inline)
+                        {
+                            return false;
+                        }
+                        ReadOnlySpan<byte> inline = bytes.Slice(plan.InlineStart, (int)plan.Length);
+                        TextDecode td = TextCodec.Decode(inline, allowCompressed: true);
+                        if (!td.Succeeded)
+                        {
+                            return false;
+                        }
+                        val = new NativeValue(NativeKind.Text) { Text = td.Text };
+                    }
+                    else
+                    {
+                        val = col.TypeCode switch
+                        {
+                            NativeTypes.Byte when bytes.Length == 1 => new NativeValue(NativeKind.Byte) { Integer = bytes[0], Bits = bytes[0] },
+                            NativeTypes.Integer when bytes.Length == 2 => new NativeValue(NativeKind.Integer) { Integer = BinaryPrimitives.ReadInt16LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt16LittleEndian(bytes) },
+                            NativeTypes.Long when bytes.Length == 4 => new NativeValue(NativeKind.Long) { Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt32LittleEndian(bytes) },
+                            NativeTypes.Currency when bytes.Length == 8 => new NativeValue(NativeKind.Currency) { Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt64LittleEndian(bytes) },
+                            NativeTypes.Single when bytes.Length == 4 => new NativeValue(NativeKind.Single) { Bits = BinaryPrimitives.ReadUInt32LittleEndian(bytes) },
+                            NativeTypes.Double when bytes.Length == 8 => new NativeValue(NativeKind.Double) { Bits = BinaryPrimitives.ReadUInt64LittleEndian(bytes) },
+                            NativeTypes.DateTime when bytes.Length == 8 => new NativeValue(NativeKind.DateTime) { Bits = BinaryPrimitives.ReadUInt64LittleEndian(bytes) },
+                            NativeTypes.BigInt when bytes.Length == 8 => new NativeValue(NativeKind.BigInt) { Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes), Bits = BinaryPrimitives.ReadUInt64LittleEndian(bytes) },
+                            NativeTypes.Guid when bytes.Length == 16 => new NativeValue(NativeKind.Guid) { Bytes = bytes.ToArray() },
+                            NativeTypes.Binary => new NativeValue(NativeKind.Binary) { Bytes = bytes.ToArray() },
+                            NativeTypes.Numeric when ScalarCodecs.TryDecodeNumeric(bytes, d.Payload, col.NumericScale, out NativeDecimal dec, out _) => NativeValue.Of(dec),
+                            _ => NativeValue.Fail("unhandled"),
+                        };
+                        if (val.Kind == NativeKind.Failed)
+                        {
+                            return false;
+                        }
+                    }
+                    break;
+                }
+            default:
+                return false;
+        }
+        variant = AdoFieldValues.FromNative(val, desc, isClientCursor: false, out _);
+        return variant is not null;
+    }
+
+    private void CaptureOriginalSnapshotFromFetchedBytes(ReadOnlySpan<byte> rowBody)
+    {
+        bool keepStale = _staleFetchedConflict;
+        DisposeOriginalSnapshot();
+        _staleFetchedConflict = keepStale;
+        var snap = new OwnedVariant?[_columns.Length];
+        try
+        {
+            for (int i = 0; i < _columns.Length; i++)
+            {
+                if (TryDecodeFetchedColumnVariant(rowBody, i, out OwnedVariant? decoded))
+                {
+                    snap[i] = decoded;
+                }
+            }
+            _originalSnapshot = snap;
+        }
+        catch
+        {
+            foreach (OwnedVariant? v in snap)
+            {
+                v?.Dispose();
+            }
+            throw;
+        }
     }
 
     private static Failure MapReadFailure(FieldResult raw) => raw.Failure switch
@@ -1836,7 +2246,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _ => Failure.NotImplemented($"ADO Field.Value keyset read failed: {raw.Failure} {raw.Detail}"),
     };
 
-    private static void MapEditOutcome(EditOutcome outcome, out MappedProviderError? providerError, out Failure? refusal)
+    private static void MapEditOutcome(EditOutcome outcome, bool isAccdbOptimistic, out MappedProviderError? providerError, out Failure? refusal)
     {
         providerError = null;
         refusal = null;
@@ -1847,7 +2257,16 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 refusal = AdoObject.AdoFailure(AdoErrors.NoCurrentRecord, "ADODB.Recordset", AdoTypes.Recordset.Iid);
                 return;
             }
-            // Finding #8: pessimistic Field.Value put lock conflict and RecordDeleted on Edit have no retained ADO record.
+            if (mutErr.Number == MutationError.RecordDeleted && isAccdbOptimistic)
+            {
+                // evidence/r-oledb-odbc/update-optimistic-conflict call 55,
+                // evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb (0102a9877d.a1 call 177):
+                // Field.Value put on an externally deleted ACCDB optimistic server keyset row fails 0x80004005 (3197 on IID_IRowset)
+                // and leaves EditMode=0 so subsequent Update() is a no-op.
+                providerError = AdoSqlErrors.WriteConflictOnRowset();
+                return;
+            }
+            // Finding #8: pessimistic Field.Value put lock conflict and MDB/pessimistic RecordDeleted on Edit have no retained ADO record.
             refusal = Failure.NotModelled(
                 "NotModelled.AdoProviderError",
                 $"ADO OLE DB rowset edit mapping for ACE error {mutErr.Number} ('{mutErr.Describe()}') is not recorded");

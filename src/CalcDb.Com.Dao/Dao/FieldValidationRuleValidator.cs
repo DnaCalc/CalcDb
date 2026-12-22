@@ -203,12 +203,13 @@ internal static class FieldValidationRuleValidator
             return null;
         }
 
-        // Date(), Now(), and Time() evaluate at DefaultValue runtime on DateTime/Text/Memo fields
+        // Date(), Now(), and Time() evaluate at DefaultValue runtime on DateTime/Text/Memo/Long fields
         // (evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
-        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255);
-        // other column types keep NotModelled.Function (Wave45ComAdoDaoR63Tests DBad).
+        // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255;
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231);
+        // other column types keep NotModelled.Function (Wave45ComAdoDaoR63Tests DBadInt).
         if (FindHostClockFunction(syntax.Root) is { } hostClockFn
-            && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo))
+            && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long))
         {
             if (column.TypeCode == NativeTypes.ExtendedDateTime)
             {

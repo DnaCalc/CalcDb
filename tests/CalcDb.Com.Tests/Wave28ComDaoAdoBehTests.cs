@@ -368,10 +368,14 @@ public sealed unsafe class Wave28ComDaoAdoBehTests : IDisposable
 
         // r-q67-ready-gate/ado-provider-async-and-errors-accdb (de045d3da9.a1 calls 200-203):
         // adCmdText | adAsyncExecute | adExecuteNoRecords (145) runs asynchronously: returns null Recordset and State 5 -> 1.
-        CallResult asyncExec = Method(cn, "Execute", "UPDATE K SET L = L WHERE ID <= 2", null, 145);
-        Assert.Null(asyncExec.Failure);
-        Assert.True(asyncExec.HasScalar && (VarType)asyncExec.Scalar.Vt == VarType.Dispatch && asyncExec.Scalar.Pointer == 0);
-        Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope asyncGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            CallResult asyncExec = Method(cn, "Execute", "UPDATE K SET L = L WHERE ID <= 2", null, 145);
+            Assert.Null(asyncExec.Failure);
+            Assert.True(asyncExec.HasScalar && (VarType)asyncExec.Scalar.Vt == VarType.Dispatch && asyncExec.Scalar.Pointer == 0);
+            Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
+            asyncGate.Release();
+        }
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (Int32Value(Ok(Get(cn, "State"))) == 5 && sw.ElapsedMilliseconds < 5_000)
         {

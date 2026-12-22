@@ -729,35 +729,23 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Ok(Put(cmd, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
             DispatchObject prms = Recover<DispatchObject>(Ok(Get(cmd, "Parameters")));
 
-            bool guardedAction = false;
-            for (int attempt = 0; attempt < 5 && !guardedAction; attempt++)
+            using (AdoAsyncTestHooks.PauseScope actionGate = AdoAsyncTestHooks.PauseAsyncCompletion())
             {
                 // Start an async action execute (adCmdText | adAsyncExecute | adExecuteNoRecords = 1 | 16 | 128 = 145).
                 Ok(Method(cn, "Execute", "UPDATE Items SET Label = Label WHERE ID = -1", Missing(), 145));
-                if (Int32Value(Ok(Get(cn, "State"))) != 5)
-                {
-                    WaitForState(cn, expectedState: 1);
-                    continue;
-                }
+                Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
 
                 CallResult countRes = Get(prms, "Count");
                 CallResult itemRes = Get(prms, "Item", 0);
                 CallResult deleteRes = Method(prms, "Delete", 0);
                 CallResult refreshRes = Method(prms, "Refresh");
-                if (countRes.Failure is not null
-                    && itemRes.Failure is not null
-                    && deleteRes.Failure is not null
-                    && refreshRes.Failure is not null)
-                {
-                    Assert.Equal(unchecked((int)0x800A0E7F), countRes.Failure.Scode);
-                    Assert.Equal(unchecked((int)0x800A0E7F), itemRes.Failure.Scode);
-                    Assert.Equal(unchecked((int)0x800A0E7F), deleteRes.Failure.Scode);
-                    Assert.Equal(unchecked((int)0x800A0E7F), refreshRes.Failure.Scode);
-                    guardedAction = true;
-                }
-                WaitForState(cn, expectedState: 1);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(countRes).Scode);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(itemRes).Scode);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(deleteRes).Scode);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(refreshRes).Scode);
+                actionGate.Release();
             }
-            Assert.True(guardedAction, "Expected Parameters.Count/Item/Delete/Refresh to fail 0x800A0E7F while Connection.Execute(adAsyncExecute) is in progress.");
+            WaitForState(cn, expectedState: 1);
 
             Ok(Put(cmd, "CommandText", "SELECT ID FROM Items WHERE ID = ? "));
             Assert.Equal(1, Int32Value(Ok(Get(prms, "Count"))));
@@ -778,36 +766,24 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
             Ok(Put(cmdRs, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
             DispatchObject prmsRs = Recover<DispatchObject>(Ok(Get(cmdRs, "Parameters")));
 
-            bool guardedRs = false;
-            for (int attempt = 0; attempt < 5 && !guardedRs; attempt++)
+            AdoRecordsetObject rsAsync = CreateAdoRecordset();
+            using (AdoAsyncTestHooks.PauseScope rsGate = AdoAsyncTestHooks.PauseAsyncCompletion())
             {
-                AdoRecordsetObject rsAsync = CreateAdoRecordset();
                 Ok(Put(rsAsync, "CursorLocation", 3));
                 // 18 = adCmdTable (2) | adAsyncExecute (16) (r-q67-ready-gate/ado-provider-async-and-errors-accdb)
                 Ok(Method(rsAsync, "Open", "Items", cnRs, 3, 1, 18));
-                if (Int32Value(Ok(Get(rsAsync, "State"))) != 4)
-                {
-                    WaitForState(rsAsync, expectedState: 1);
-                    Ok(Method(rsAsync, "Close"));
-                    continue;
-                }
+                Assert.Equal(4, Int32Value(Ok(Get(rsAsync, "State"))));
 
                 CallResult countRes = Get(prmsRs, "Count");
                 CallResult itemRes = Get(prmsRs, "Item", 0);
                 CallResult refreshRes = Method(prmsRs, "Refresh");
-                if (countRes.Failure is not null
-                    && itemRes.Failure is not null
-                    && refreshRes.Failure is not null)
-                {
-                    Assert.Equal(unchecked((int)0x800A0E7F), countRes.Failure.Scode);
-                    Assert.Equal(unchecked((int)0x800A0E7F), itemRes.Failure.Scode);
-                    Assert.Equal(unchecked((int)0x800A0E7F), refreshRes.Failure.Scode);
-                    guardedRs = true;
-                }
-                WaitForState(rsAsync, expectedState: 1);
-                Ok(Method(rsAsync, "Close"));
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(countRes).Scode);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(itemRes).Scode);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(refreshRes).Scode);
+                rsGate.Release();
             }
-            Assert.True(guardedRs, "Expected Parameters.Count/Item/Refresh to fail 0x800A0E7F while Recordset.Open(adAsyncExecute) is in progress.");
+            WaitForState(rsAsync, expectedState: 1);
+            Ok(Method(rsAsync, "Close"));
 
             Ok(Put(cmdRs, "CommandText", "SELECT ID FROM Items WHERE ID = ? "));
             Assert.Equal(1, Int32Value(Ok(Get(prmsRs, "Count"))));
@@ -820,44 +796,34 @@ public sealed unsafe class Wave123AdoPersistAsyncOverflowByRefTests : ComManaged
         }
 
         // (c) Guard during active adAsyncConnect (16): Command.ActiveConnection fails 0x800A0E81 (CannotPerformWhileConnecting).
-        bool guardedConnect = false;
-        for (int attempt = 0; attempt < 5 && !guardedConnect; attempt++)
+        AdoConnectionObject cnAsync = CreateAdoConnection();
+        try
         {
-            AdoConnectionObject cnAsync = CreateAdoConnection();
-            try
+            AdoCommandObject cmdConnect = CreateAdoCommand();
+            using (AdoAsyncTestHooks.PauseScope connectGate = AdoAsyncTestHooks.PauseAsyncCompletion())
             {
                 Ok(Put(cnAsync, "Provider", "Microsoft.ACE.OLEDB.12.0"));
                 Ok(Method(cnAsync, "Open", $"Provider=Microsoft.ACE.OLEDB.12.0;Data Source={dbPath}", Missing(), Missing(), 16));
-                if (Int32Value(Ok(Get(cnAsync, "State"))) != 2)
-                {
-                    WaitForState(cnAsync, expectedState: 1);
-                    Ok(Method(cnAsync, "Close"));
-                    continue;
-                }
+                Assert.Equal(2, Int32Value(Ok(Get(cnAsync, "State"))));
 
-                AdoCommandObject cmdConnect = CreateAdoCommand();
                 CallResult bindRes = PutRef(cmdConnect, "ActiveConnection", cnAsync);
-                if (bindRes.Failure is not null)
-                {
-                    Assert.Equal(unchecked((int)0x800A0E81), bindRes.Failure.Scode);
-                    guardedConnect = true;
-                }
+                Assert.Equal(unchecked((int)0x800A0E81), Fail(bindRes).Scode);
+                connectGate.Release();
+            }
 
-                WaitForState(cnAsync, expectedState: 1);
-                Ok(PutRef(cmdConnect, "ActiveConnection", cnAsync));
-                Ok(Put(cmdConnect, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
-                DispatchObject prmsConnect = Recover<DispatchObject>(Ok(Get(cmdConnect, "Parameters")));
-                Assert.Equal(1, Int32Value(Ok(Get(prmsConnect, "Count"))));
-                Ok(Method(cnAsync, "Close"));
-            }
-            finally
-            {
-                _ = Method(cnAsync, "Close");
-            }
+            WaitForState(cnAsync, expectedState: 1);
+            Ok(PutRef(cmdConnect, "ActiveConnection", cnAsync));
+            Ok(Put(cmdConnect, "CommandText", "SELECT ID FROM Items WHERE ID = ?"));
+            DispatchObject prmsConnect = Recover<DispatchObject>(Ok(Get(cmdConnect, "Parameters")));
+            Assert.Equal(1, Int32Value(Ok(Get(prmsConnect, "Count"))));
+            Ok(Method(cnAsync, "Close"));
         }
-        Assert.True(guardedConnect, "Expected Command.ActiveConnection to fail 0x800A0E81 while Connection.Open(adAsyncConnect) is in progress.");
+        finally
+        {
+            _ = Method(cnAsync, "Close");
+        }
 
-        void WaitForState(DispatchObject target, int expectedState, int timeoutMs = 2000)
+        void WaitForState(DispatchObject target, int expectedState, int timeoutMs = 15_000)
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             while (Int32Value(Ok(Get(target, "State"))) != expectedState && sw.ElapsedMilliseconds < timeoutMs)

@@ -6,6 +6,7 @@ using AdoRecordsetObject = CalcDb.Com.Ado.RecordsetObject;
 using CalcDb.Com.Com;
 using CalcDb.Com.Dao;
 using CalcDb.Foundation;
+using CalcDb.Com.Ado;
 
 namespace CalcDb.Com.Tests;
 
@@ -101,16 +102,20 @@ public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTest
             try
             {
                 Ok(Put(rf2, "CursorLocation", 3));
-                Ok(Method(rf2, "Open", crossJoinSql, cn, 3, 1, 65));
-                Assert.Equal([15, 16], ev2.Calls.Select(c => c.DispId).ToArray());
-                Assert.Equal(10, ev2.Calls[0].Args[0].Value);
-                Assert.Equal(3, ev2.Calls[0].Args[1].Value); // adStatusCantDeny
-                Assert.Equal(10, ev2.Calls[1].Args[0].Value);
-                Assert.Equal(1, ev2.Calls[1].Args[2].Value); // adStatusOK
+                using (AdoAsyncTestHooks.PauseScope fetchGate = AdoAsyncTestHooks.PauseAsyncCompletion())
+                {
+                    Ok(Method(rf2, "Open", crossJoinSql, cn, 3, 1, 65));
+                    Assert.Equal([15, 16], ev2.Calls.Select(c => c.DispId).ToArray());
+                    Assert.Equal(10, ev2.Calls[0].Args[0].Value);
+                    Assert.Equal(3, ev2.Calls[0].Args[1].Value); // adStatusCantDeny
+                    Assert.Equal(10, ev2.Calls[1].Args[0].Value);
+                    Assert.Equal(1, ev2.Calls[1].Args[2].Value); // adStatusOK
 
-                Assert.Equal(9, Int32Value(Ok(Get(rf2, "State")))); // adStateOpen | adStateFetching
-                int partial = Int32Value(Ok(Get(rf2, "RecordCount")));
-                Assert.InRange(partial, 1, 9999);
+                    Assert.Equal(9, Int32Value(Ok(Get(rf2, "State")))); // adStateOpen | adStateFetching
+                    int partial = Int32Value(Ok(Get(rf2, "RecordCount")));
+                    Assert.InRange(partial, 1, 9999);
+                    fetchGate.Release();
+                }
 
                 var sw = Stopwatch.StartNew();
                 while (Int32Value(Ok(Get(rf2, "State"))) != 1 && sw.ElapsedMilliseconds < 5000)

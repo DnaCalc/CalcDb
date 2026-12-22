@@ -421,40 +421,41 @@ public sealed unsafe class Wave142AdoTableDirectSeekAbsPageFabricatedTests : IDi
 
         // Seek before setting Index refuses by name.
         AssertNotModelled(Method(rsTd, "Seek", "A", AdSeekFirstEQ), "NotModelled.AdoTableDirectSeekNoIndex");
-        // Unknown Index, case-variant Index, empty Index clear, and whitespace-padded Index refuse by name.
-        AssertNotModelled(Put(rsTd, "Index", "no_such_index"), "NotModelled.AdoTableDirectUnknownIndex");
+        // Unknown Index fails ACE 0x80040E35 (DB_E_NOINDEX, SQLState 3800; r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb, 0102a9877d.a1 calls 122-126);
+        // case-variant Index, empty Index clear, and whitespace-padded Index remain refused by name.
+        Failure unknownIx = Fail(Put(rsTd, "Index", "no_such_index"));
+        Assert.Equal(unchecked((int)0x80040E35), unknownIx.Scode);
+        Assert.Equal(5003015, unknownIx.HelpContext);
+        Assert.Equal("'no_such_index' is not an index in this table.", unknownIx.Description);
         AssertNotModelled(Put(rsTd, "Index", "IX_CODE"), "NotModelled.AdoTableDirectIndexCase");
         AssertNotModelled(Put(rsTd, "Index", ""), "NotModelled.AdoTableDirectIndexClear");
         AssertNotModelled(Put(rsTd, "Index", "ix_code "), "NotModelled.AdoTableDirectIndexWhitespace");
 
         // Set valid unique Text index ix_code and verify unprobed Seek options/key forms refuse by name.
         OkVoid(Put(rsTd, "Index", "ix_code"));
-        AssertNotModelled(Method(rsTd, "Seek", "A", AdSeekLastEQ), "NotModelled.AdoTableDirectSeekOption");
-        AssertNotModelled(Method(rsTd, "Seek", "A", AdSeekBefore), "NotModelled.AdoTableDirectSeekOption");
         AssertNotModelled(Method(rsTd, "Seek", "A", 99), "NotModelled.AdoTableDirectSeekOption");
         AssertNotModelled(Method(rsTd, "Seek", "A", "1"), "NotModelled.AdoTableDirectSeekOption");
         AssertNotModelled(Method(rsTd, "Seek", "A"), "NotModelled.AdoTableDirectSeekOptionOmitted");
         AssertNotModelled(Method(rsTd, "Seek", 1, AdSeekFirstEQ), "NotModelled.AdoTableDirectSeekKeyType");
         AssertNotModelled(Method(rsTd, "Seek", new byte[] { 0x41 }, AdSeekFirstEQ), "NotModelled.AdoTableDirectSeekKeyArray");
-        AssertNotModelled(Method(rsTd, "Seek", "Z", AdSeekAfter), "NotModelled.AdoTableDirectSeekMiss");
-        AssertNotModelled(Method(rsTd, "Seek", "Z", AdSeekAfterEQ), "NotModelled.AdoTableDirectSeekMiss");
-        AssertNotModelled(Method(rsTd, "Seek", "0", AdSeekBeforeEQ), "NotModelled.AdoTableDirectSeekMiss");
 
         // Descending Text index refuses Seek by name (Gate 4 Finding 2).
         OkVoid(Put(rsTd, "Index", "ix_code_desc"));
         AssertNotModelled(Method(rsTd, "Seek", "A", AdSeekAfterEQ), "NotModelled.AdoTableDirectSeekDescending");
 
-        // Non-unique Text index refuses adSeekBeforeEQ (16) by name.
-        OkVoid(Put(rsTd, "Index", "ix_tag"));
-        AssertNotModelled(Method(rsTd, "Seek", "X", AdSeekBeforeEQ), "NotModelled.AdoTableDirectSeekNonUnique");
-
         // Multi-column index refuses Seek by name.
         OkVoid(Put(rsTd, "Index", "ix_pair"));
         AssertNotModelled(Method(rsTd, "Seek", "A", AdSeekFirstEQ), "NotModelled.AdoTableDirectSeekMultiColumn");
 
-        // Non-Text index (Long PK) refuses Seek by name.
+        // Long PK refuses mismatched VT_BSTR key by name (VT_I4 is admitted per 0102a9877d.a1 calls 38-72).
         OkVoid(Put(rsTd, "Index", "pk_items"));
         AssertNotModelled(Method(rsTd, "Seek", "1", AdSeekFirstEQ), "NotModelled.AdoTableDirectSeekKeyType");
+        // Changing Index after a Seek fails 0x80040E25 (DB_E_ROWSNOTRELEASED; 0102a9877d.a1 call 73).
+        OkVoid(Method(rsTd, "Seek", 1, AdSeekFirstEQ));
+        Failure postSeekIx = Fail(Put(rsTd, "Index", "ix_code"));
+        Assert.Equal(unchecked((int)0x80040E25), postSeekIx.Scode);
+        Assert.Equal(5000000, postSeekIx.HelpContext);
+        Assert.Equal("pk_items", NullableStr(Get(rsTd, "Index")));
         OkVoid(Method(rsTd, "Close"));
 
         // Gate 4 Finding 4: deleting row 0 of a 3-row keyset (PageSize=2) and navigating AbsolutePage=2
