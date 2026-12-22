@@ -351,3 +351,29 @@ entries (NativeTextKeyTests: 15,097 of 15,133 match, the rest the kana residual 
   index root becomes an empty leaf (R-FMT-2). A predicate that selects every row keeps the row-by-row form." In
   T-SQL-69, replace "no table truncation substitute" with "the whole-table form only for a predicate-free single-table
   DELETE, with every constraint still applied".
+
+## II-13 §§2, 15–18 (COM Identity, TypeLibs, and Host Resolution): separate own-LIBID TypeLibs for per-user registration from unregistered compatibility TypeLibs (2026-12-22)
+
+- **Book.** II-13 §2 emits one pair of type libraries (`CalcDb.DAO.tlb` and `CalcDb.ADODB.tlb`) carrying ACE DAO's and
+  ADODB's compatibility LIBIDs (`{4AC9E1DA-...}`, `{B691E011-...}`) and interface IIDs. Under per-user registration
+  ([activation-routes.md](activation-routes.md)), both `TypeLib` keys must therefore be skipped whenever ACE/MDAC is
+  installed so `LoadRegTypeLib` does not shadow ACE.
+- **Gap / Finding.** Skipping TypeLib registration on machines with Office/ACE means Excel VBA `Tools → References`
+  cannot early-bind to CalcDb under CalcDb's own identity (`CalcDb.DBEngine`), and compatibility-LIBID coclasses point
+  to ACE's CLSIDs rather than CalcDb's own CLSIDs. Meanwhile, in DNA Calc / CalcVBA (`calcvba-com`), Windows hosts
+  should resolve `ACEDAO` references to real ACE by default when present, falling back to CalcDb when ACE is absent or
+  on non-Windows platforms, or under an explicit opt-in Windows override.
+- **Proposed design (detailed in [libid-architecture.md](libid-architecture.md)).**
+  1. Keep all COM interface **IIDs identical** to DAO and ADODB so binary vtable layout, `QueryInterface`, marshaling,
+     and host interop (`Range.CopyFromRecordset`) stay invariant.
+  2. Emit two **own-LIBID** type libraries (`CalcDb.OwnDAO.tlb` named `CalcDbDAO`, `CalcDb.OwnADODB.tlb` named
+     `CalcDbADODB`, separated to avoid `Recordset`/`Field`/`Error`/`Property`/`Parameter` collisions) using CalcDb's
+     own coclass CLSIDs and fresh LIBIDs, registered safely under `HKCU\Software\Classes\TypeLib` alongside ACE/MDAC
+     (writing `Interface\{iid}` only where absent in `HKCR`).
+  3. Keep `CalcDb.DAO.tlb` and `CalcDb.ADODB.tlb` (compatibility LIBIDs) **unregistered** on ACE-present Windows hosts,
+     serving in-process `GetTypeInfo`, `CalcDb.Compat.manifest`, and DNA Calc / CalcVBA host-controlled fallback or
+     opt-in override (`PreferAce` default on Windows; `CalcDbOnly` on Linux/macOS/WASM; opt-in `PreferCalcDb` on
+     Windows).
+- **Open empirical check before v1.2.** Verify in live 64-bit Excel VBA that single-reference `CalcDbDAO` works with
+  `Range.CopyFromRecordset` without loading `ACEDAO.DLL`, and test dual-reference coexistence (`DAO` + `CalcDbDAO`
+  checked together in one VBA project) to confirm VBE7's handling of identical interface IIDs across two loaded TypeLibs.
