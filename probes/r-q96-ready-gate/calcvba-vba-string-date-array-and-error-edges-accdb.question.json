@@ -1,0 +1,192 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb",
+  "bookRefs": ["R-EXPR-1", "EXPR-FN", "EXPR-CONV", "R-ERR-1", "R-DAO-1"],
+  "description": "Complements r-q95/calcvba-shared-values with the remaining shared VBA/ACE scalar functions on ACCDB (dbVersion120=128) for 100% CalcDb <-> CalcVBA sealed ground truth: (A) DateAdd, DateDiff, DatePart, Weekday, WeekdayName, MonthName, DateSerial, TimeSerial, DateValue, TimeValue (edge intervals ww/w/q/y/yyyy/m/d/h/n/s, firstDayOfWeek and firstWeekOfYear args, leap years 2000/1900/2024, negative OLE DATE serials around 1899-12-30, 2-digit year pivot, rollover, Null propagation, and out-of-range/invalid overflow errors); (B) InStr, InStrRev, InStrB, Mid, Left, Right, Len, LenB, Replace, StrReverse, StrConv (1/2/3/4/8/16/32/64/128), Space, String, Trim/LTrim/RTrim (ASCII space vs TAB/NBSP/fullwidth), Hex, Oct, Partition, Switch, Choose, RGB, QBColor with boundary args, Null propagation vs 3464/94/5/6 errors, UTF-16 surrogate pairs, and negative/zero lengths.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q96-p4-vba-edges.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE V (Id LONG CONSTRAINT PK_V PRIMARY KEY, Surr TEXT(10), Euro TEXT(10))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "V"}, {"type": "i4", "value": 1}], "bind": "rv"},
+    {"op": "invoke", "target": "rv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rvf"},
+    {"op": "invoke", "target": "rvf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Id"}], "bind": "rv_id"},
+    {"op": "invoke", "target": "rvf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Surr"}], "bind": "rv_surr"},
+    {"op": "invoke", "target": "rvf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Euro"}], "bind": "rv_euro"},
+    {"op": "invoke", "target": "rv", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rv_id", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rv_surr", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "A\uD83D\uDE00B"}]},
+    {"op": "invoke", "target": "rv_euro", "member": "Value", "kind": "propertyPut", "args": [{"type": "bstr", "text": "a\u20ACb"}]},
+    {"op": "invoke", "target": "rv", "member": "Update", "kind": "method", "args": []},
+    {"op": "release", "target": "rv_euro"}, {"op": "release", "target": "rv_surr"}, {"op": "release", "target": "rv_id"}, {"op": "release", "target": "rvf"},
+    {"op": "invoke", "target": "rv", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rv"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateAdd('m', 1, #2024-01-31#) AS da_leap, DateAdd('m', 1, #2023-01-31#) AS da_nonleap, DateAdd('m', 1, #2000-01-31#) AS da_2000, DateAdd('m', 1, #1900-01-31#) AS da_1900, DateAdd('yyyy', 1, #2024-02-29#) AS da_y, DateAdd('q', 1, #2024-01-31#) AS da_q, DateAdd('ww', 2, #2024-02-20#) AS da_ww, DateAdd('w', 3, #2024-02-28#) AS da_w, DateAdd('y', 5, #2024-02-27#) AS da_doy, DateAdd('h', -6, #1899-12-30#) AS da_neg1, DateAdd('h', 6, #1899-12-29#) AS da_neg2, DateAdd('d', -2, #1899-12-31#) AS da_neg3, DateAdd('n', 90, #2024-12-31 23:00:00#) AS da_min, DateAdd('s', -1, #2024-01-01 00:00:00#) AS da_sec, DateAdd('d', 1, Null) AS da_n1 FROM V"}, {"type": "i4", "value": 4}], "bind": "q_da"},
+    {"op": "invoke", "target": "q_da", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_da_f"},
+    {"op": "forEachItem", "target": "q_da_f", "bind": "q_da_i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "q_da_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_da_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_da_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_da_f"}, {"op": "invoke", "target": "q_da", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_da"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateDiff('d', #1899-12-28#, #1900-01-02#) AS dd_d, DateDiff('d', #1900-02-28#, #1900-03-01#) AS dd_1900, DateDiff('d', #2000-02-28#, #2000-03-01#) AS dd_2000, DateDiff('ww', #2024-01-06#, #2024-01-07#) AS dd_ww_sun, DateDiff('ww', #2024-01-06#, #2024-01-07#, 2) AS dd_ww_mon, DateDiff('ww', #2024-01-07#, #2024-01-08#, 2) AS dd_ww_mon2, DateDiff('w', #2024-01-01#, #2024-01-07#) AS dd_w6, DateDiff('w', #2024-01-01#, #2024-01-08#) AS dd_w7, DateDiff('q', #2024-03-31#, #2024-04-01#) AS dd_q, DateDiff('y', #2023-12-31#, #2024-01-01#) AS dd_y, DateDiff('yyyy', #2023-12-31#, #2024-01-01#) AS dd_yyyy, DateDiff('m', #2024-01-31#, #2024-02-01#) AS dd_m, DateDiff('h', #1899-12-29 18:00:00#, #1899-12-30 06:00:00#) AS dd_neg_h, DateDiff('d', Null, #2024-01-01#) AS dd_n1, DateDiff('d', #2024-01-01#, Null) AS dd_n2 FROM V"}, {"type": "i4", "value": 4}], "bind": "q_dd"},
+    {"op": "invoke", "target": "q_dd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_dd_f"},
+    {"op": "forEachItem", "target": "q_dd_f", "bind": "q_dd_i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "q_dd_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_dd_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_dd_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_dd_f"}, {"op": "invoke", "target": "q_dd", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_dd"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DatePart('ww', #2024-01-01#, 1, 1) AS dp_ww11, DatePart('ww', #2024-01-01#, 2, 2) AS dp_ww22, DatePart('ww', #2024-01-01#, 2, 3) AS dp_ww23, DatePart('ww', #2023-01-01#, 2, 2) AS dp_23_22, DatePart('ww', #2023-01-01#, 2, 3) AS dp_23_23, DatePart('ww', #2024-12-30#, 2, 2) AS dp_24end, DatePart('w', #2024-01-01#) AS dp_w_def, DatePart('w', #2024-01-01#, 2) AS dp_w_mon, DatePart('q', #2024-07-01#) AS dp_q, DatePart('y', #2024-03-01#) AS dp_y24, DatePart('y', #2023-03-01#) AS dp_y23, DatePart('d', Null) AS dp_n, Weekday(#2024-01-01#) AS wd_def, Weekday(#2024-01-01#, 2) AS wd_mon, Weekday(Null) AS wd_n, WeekdayName(1) AS wdn1, WeekdayName(1, True) AS wdn1a, WeekdayName(1, False, 2) AS wdn1m, WeekdayName(7, True, 2) AS wdn7m, MonthName(2) AS mn2, MonthName(12, True) AS mn12a FROM V"}, {"type": "i4", "value": 4}], "bind": "q_dp"},
+    {"op": "invoke", "target": "q_dp", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_dp_f"},
+    {"op": "forEachItem", "target": "q_dp_f", "bind": "q_dp_i", "maxItems": 26, "body": [
+      {"op": "invoke", "target": "q_dp_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_dp_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_dp_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_dp_f"}, {"op": "invoke", "target": "q_dp", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_dp"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateSerial(2000, 2, 29) AS ds_2000, DateSerial(1900, 2, 29) AS ds_1900, DateSerial(2024, 2, 29) AS ds_2024, DateSerial(2024, 0, 1) AS ds_m0, DateSerial(2024, 13, 0) AS ds_m13d0, DateSerial(2024, 2, -5) AS ds_dneg, DateSerial(29, 1, 1) AS ds_y29, DateSerial(30, 1, 1) AS ds_y30, DateSerial(99, 1, 1) AS ds_y99, DateSerial(100, 1, 1) AS ds_y100, DateSerial(1899, 12, 29) AS ds_neg, TimeSerial(14, 30, 45) AS ts1, TimeSerial(25, 61, 61) AS ts_roll, TimeSerial(-1, -30, 0) AS ts_neg, TimeSerial(0, 0, 0) AS ts0, DateValue('2024-02-29') AS dv_24, DateValue('Feb 29, 2000') AS dv_2000, DateValue('2024-03-15 14:30:00') AS dv_strip, TimeValue('14:30:45') AS tv1, TimeValue('2:30 PM') AS tv2, TimeValue('2024-03-15 14:30:00') AS tv_strip FROM V"}, {"type": "i4", "value": 4}], "bind": "q_ser"},
+    {"op": "invoke", "target": "q_ser", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_ser_f"},
+    {"op": "forEachItem", "target": "q_ser_f", "bind": "q_ser_i", "maxItems": 26, "body": [
+      {"op": "invoke", "target": "q_ser_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_ser_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_ser_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_ser_f"}, {"op": "invoke", "target": "q_ser", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_ser"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateAdd('x', 1, #2024-01-01#) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateAdd('yyyy', 9000, #2024-01-01#) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateAdd('d', Null, #2024-01-01#) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateDiff('x', #2024-01-01#, #2024-01-02#) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DatePart('x', #2024-01-01#) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Weekday(#2024-01-01#, 9) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(8) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT WeekdayName(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MonthName(0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MonthName(13) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MonthName(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateSerial(10000, 1, 1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateSerial(32768, 1, 1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateSerial(Null, 1, 1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TimeSerial(32768, 0, 0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateValue('1900-02-29') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DateValue(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TimeValue('25:00:00') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT TimeValue(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr('aBcAbc', 'bc') AS i2, InStr(1, 'aBcAbc', 'bc', 0) AS i4b, InStr(1, 'aBcAbc', 'bc', 1) AS i4t, InStr(3, 'aBcAbc', 'bc', 1) AS i4t3, InStr(2, 'abc', '') AS i_emp, InStr(10, 'abc', '') AS i_emp_gt, InStr(1, '', '') AS i_both_emp, InStr(1, Null, 'a') AS i_nh, InStr(1, 'abc', Null) AS i_nn, InStrRev('aBcAbc', 'bc') AS ir2, InStrRev('aBcAbc', 'bc', -1, 0) AS ir4b, InStrRev('aBcAbc', 'bc', -1, 1) AS ir4t, InStrRev('aBcAbc', 'bc', 4, 1) AS ir4t4, InStrRev('abc', '', -1) AS ir_emp, InStrRev('abc', 'a', 99) AS ir_gt, InStrRev('', '', -1) AS ir_both_emp, InStrB(1, Euro, 'b', 0) AS ib1, InStrB(1, 'aBc', 'B', 0) AS ib2, InStrB(1, 'aBc', 'B', 1) AS ib3, InStrB(1, Null, 'a') AS ib_n FROM V"}, {"type": "i4", "value": 4}], "bind": "q_ins"},
+    {"op": "invoke", "target": "q_ins", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_ins_f"},
+    {"op": "forEachItem", "target": "q_ins_f", "bind": "q_ins_i", "maxItems": 28, "body": [
+      {"op": "invoke", "target": "q_ins_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_ins_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_ins_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_ins_f"}, {"op": "invoke", "target": "q_ins", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_ins"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Mid('abcdef', 2, 3) AS m1, Mid('abcdef', 2) AS m2, Mid('abcdef', 2, 0) AS m3, Mid('abcdef', 10, 3) AS m4, Mid('abcdef', 2, 99) AS m5, Mid(Null, 1, 2) AS m_n1, Left('abcdef', 3) AS l1, Left('abcdef', 0) AS l2, Left('abcdef', 99) AS l3, Left(Null, 2) AS l_n, Right('abcdef', 3) AS r1, Right('abcdef', 0) AS r2, Right('abcdef', 99) AS r3, Right(Null, 2) AS r_n, Len('abc') AS ln1, Len(Euro) AS ln_eu, Len(Surr) AS ln_su, Len('') AS ln_emp, Len(Null) AS ln_n, Len(12345) AS ln_num, LenB('abc') AS lnb1, LenB(Euro) AS lnb_eu, LenB(Surr) AS lnb_su, LenB('') AS lnb_emp, LenB(Null) AS lnb_n, LenB(12345) AS lnb_num, Left(Surr, 2) AS l_su, Mid(Surr, 2, 2) AS m_su, Right(Surr, 2) AS r_su, StrReverse('abc') AS sr1, StrReverse(Surr) AS sr_su, StrReverse('') AS sr_emp FROM V"}, {"type": "i4", "value": 4}], "bind": "q_str"},
+    {"op": "invoke", "target": "q_str", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_str_f"},
+    {"op": "forEachItem", "target": "q_str_f", "bind": "q_str_i", "maxItems": 36, "body": [
+      {"op": "invoke", "target": "q_str_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_str_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_str_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_str_f"}, {"op": "invoke", "target": "q_str", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_str"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('aBaBaB', 'b', 'X', 1, -1, 1) AS rp1, Replace('aBaBaB', 'B', 'X', 1, 2, 0) AS rp2, Replace('aBaBaB', 'B', 'X', 3, -1, 0) AS rp3, Replace('aBaBaB', 'B', 'X', 1, 0, 0) AS rp4, Replace('abc', '', 'X') AS rp_emp, Replace('abc', 'b', '') AS rp_del, Replace('abc', 'a', 'X', 10) AS rp_gt, Space(0) AS sp0, Space(4) AS sp4, String(0, 'a') AS sg0, String(4, 'abc') AS sg4, String(3, 65) AS sg65, String(3, 8364) AS sg_eu, String(3, Null) AS sg_n2, Trim('  ab  ') AS tr1, LTrim('  ab  ') AS tr2, RTrim('  ab  ') AS tr3, Len(Trim(Chr(9) & 'a' & Chr(9))) AS tr_tab, Len(Trim(ChrW(160) & 'a' & ChrW(160))) AS tr_nbsp, Len(Trim(ChrW(12288) & 'a' & ChrW(12288))) AS tr_fw, Trim(Null) AS tr_n, LTrim(Null) AS ltr_n, RTrim(Null) AS rtr_n FROM V"}, {"type": "i4", "value": 4}], "bind": "q_str2"},
+    {"op": "invoke", "target": "q_str2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_str2_f"},
+    {"op": "forEachItem", "target": "q_str2_f", "bind": "q_str2_i", "maxItems": 30, "body": [
+      {"op": "invoke", "target": "q_str2_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_str2_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_str2_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_str2_f"}, {"op": "invoke", "target": "q_str2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_str2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('hello WORLD', 1) AS sc1, StrConv('hello WORLD', 2) AS sc2, StrConv('hello WORLD-test', 3) AS sc3, StrConv('AB', 64) AS sc64, StrConv('AB', 128) AS sc128, StrConv(Null, 1) AS sc_n FROM V"}, {"type": "i4", "value": 4}], "bind": "q_sc"},
+    {"op": "invoke", "target": "q_sc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_sc_f"},
+    {"op": "forEachItem", "target": "q_sc_f", "bind": "q_sc_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "q_sc_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_sc_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_sc_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_sc_f"}, {"op": "invoke", "target": "q_sc", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_sc"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Hex(0) AS hx0, Hex(255) AS hx255, Hex(-1) AS hxm1, Hex(CInt(-1)) AS hx_i2, Hex(CLng(-1)) AS hx_i4, Hex(2147483647) AS hx_max, Hex(-2147483648) AS hx_min, Hex(1e12) AS hx_1e12, Hex(1.5) AS hx_15, Hex(2.5) AS hx_25, Hex(Null) AS hx_n, Oct(0) AS oc0, Oct(8) AS oc8, Oct(-1) AS ocm1, Oct(CInt(-1)) AS oc_i2, Oct(CLng(-1)) AS oc_i4, Oct(1.5) AS oc_15, Oct(Null) AS oc_n, Partition(0, 0, 100, 10) AS pt0, Partition(-1, 0, 100, 10) AS ptm1, Partition(100, 0, 100, 10) AS pt100, Partition(101, 0, 100, 10) AS pt101, Partition(5, 0, 99, 10) AS pt5, Partition(5, 1, 10, 1) AS pt_i1, Partition(Null, 0, 100, 10) AS pt_n FROM V"}, {"type": "i4", "value": 4}], "bind": "q_ho"},
+    {"op": "invoke", "target": "q_ho", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_ho_f"},
+    {"op": "forEachItem", "target": "q_ho_f", "bind": "q_ho_i", "maxItems": 28, "body": [
+      {"op": "invoke", "target": "q_ho_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_ho_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_ho_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_ho_f"}, {"op": "invoke", "target": "q_ho", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_ho"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Switch(False, 1, True, 2, True, 3) AS sw1, Switch(False, 1, Null, 2) AS sw_none, Switch(Null, 1, True, 'ok') AS sw_nc, Choose(1, 'a', 'b') AS ch1, Choose(2, 'a', 'b') AS ch2, Choose(0, 'a', 'b') AS ch0, Choose(3, 'a', 'b') AS ch3, Choose(-1, 'a', 'b') AS chm1, Choose(1.5, 'a', 'b', 'c') AS ch15, Choose(2.5, 'a', 'b', 'c') AS ch25, Choose(2.9, 'a', 'b', 'c') AS ch29, RGB(0, 0, 0) AS rgb0, RGB(255, 0, 0) AS rgb_r, RGB(0, 255, 0) AS rgb_g, RGB(0, 0, 255) AS rgb_b, RGB(1, 2, 3) AS rgb123, RGB(300, 0, 0) AS rgb_clamp, QBColor(0) AS qb0, QBColor(1) AS qb1, QBColor(7) AS qb7, QBColor(15) AS qb15 FROM V"}, {"type": "i4", "value": 4}], "bind": "q_misc"},
+    {"op": "invoke", "target": "q_misc", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "q_misc_f"},
+    {"op": "forEachItem", "target": "q_misc_f", "bind": "q_misc_i", "maxItems": 28, "body": [
+      {"op": "invoke", "target": "q_misc_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_misc_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "q_misc_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "q_misc_f"}, {"op": "invoke", "target": "q_misc", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "q_misc"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(0, 'abc', 'a') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(-1, 'abc', 'a') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(1, 'abc', 'a', 2) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStr(Null, 'abc', 'a') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('abc', 'a', 0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('abc', 'a', -2) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev(Null, 'a') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('abc', Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT InStrRev('abc', 'a', Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Mid('abc', 0, 1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Mid('abc', 1, -1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Mid('abc', Null, 1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Mid('abc', 1, Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Left('abc', -1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Left('abc', Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Right('abc', -1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Right('abc', Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace(Null, 'a', 'b') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Replace('abc', 'a', 'b', 0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrReverse(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('AB12', 4) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv(ChrW(65313) & ChrW(65314), 8) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv(ChrW(12354) & ChrW(12356), 16) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv(ChrW(12450) & ChrW(12452), 32) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT StrConv('ab', -1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Space(-1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Space(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT String(-1, 'a') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT String(Null, 'a') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT String(3, '') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Hex(1e20) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Choose(Null, 'a', 'b') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Hex('') AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 0, 100, 0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, -1, 100, 10) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Partition(5, 10, 10, 5) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Switch(True, 1, True) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Switch(True, 1, True, 1/0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Choose(1, 'ok', 1/0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT RGB(-1, 0, 0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT RGB(Null, 0, 0) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT QBColor(-1) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT QBColor(16) AS x FROM V"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT QBColor(Null) AS x FROM V"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after"}
+  ]
+}
