@@ -1,0 +1,386 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb",
+  "bookRefs": ["R-EXPR-1", "EXPR-FN", "EXPR-MATH", "EXPR-FIND", "R-DAO-1", "CUR-EDIT", "R-ERR-1"],
+  "description": "Seals ACE 16 bit-exact VT_R8 IEEE-754 hex bits, VarTypes, and error codes for financial functions (FV, PV, Pmt, IPmt, PPmt, NPer, Rate, DDB, SLN, SYD: valid vectors, zero-rate edges, isolated Null-arg errors, domain errors; plus IRR/MIRR/NPV errors in SQL and FindFirst), math/trig/rounding bit-exact discriminators (Sqr, Exp, Log, Sin, Cos, Tan, Atn, Round on literals/Double/Currency/Decimal column/CDec), remaining NotModelled.Function contexts (ColumnHistory/COALESCE/SQRT/IRR/NPV/MIRR in FindFirst vs SQL, Date()/Now()/Time() in field & table ValidationRule and LONG DefaultValue, 1-arg vs 2-arg CDec in SQL and FindFirst with literal and non-literal 2nd arg, 2-arg IIf(False,1)/IIf(Null,1)), and Recordset.Collect(0) GET during SELECT AddNew before Update (plain & DefaultValue tables).",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [],
+  "program": [
+    {"op": "observeFiles", "label": "before", "keep": false},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+    {"op": "invoke", "target": "eng", "member": "Version", "kind": "propertyGet", "args": []},
+
+    {"op": "invoke", "target": "eng", "member": "CreateDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q93-p1-expr.accdb"}, {"type": "bstr", "text": ";LANGID=0x0409;CP=1252;COUNTRY=0"}, {"type": "i4", "value": 128}], "bind": "db"},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE T1 (ID LONG CONSTRAINT PK_T1 PRIMARY KEY, N LONG, D DOUBLE, C CURRENCY, S TEXT(20))"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 (ID, N, D, C, S) VALUES (1, 1, 2.5, 2.5, 'alpha')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 (ID, N, D, C, S) VALUES (2, 2, 3.5, 3.5, 'beta')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 (ID, N, D, C, S) VALUES (3, 0, -2.5, -2.5, 'gamma')"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO T1 (ID, N, D, C, S) VALUES (4, NULL, NULL, NULL, NULL)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+
+    {"op": "create", "progId": "ADODB.Connection", "bind": "acn"},
+    {"op": "invoke", "target": "acn", "member": "Provider", "kind": "propertyPut", "args": [{"type": "bstr", "text": "Microsoft.ACE.OLEDB.12.0"}]},
+    {"op": "invoke", "target": "acn", "member": "Properties", "kind": "propertyGet", "args": [], "bind": "acnp"},
+    {"op": "invoke", "target": "acnp", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "Data Source"}], "bind": "acnds"},
+    {"op": "invoke", "target": "acnds", "member": "Value", "kind": "propertyPut", "args": [{"type": "outputPath", "fileName": "q93-p1-expr.accdb"}]},
+    {"op": "release", "target": "acnds"},
+    {"op": "release", "target": "acnp"},
+    {"op": "invoke", "target": "acn", "member": "Open", "kind": "method", "args": []},
+    {"op": "invoke", "target": "acn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE TDEC (ID LONG PRIMARY KEY, X DECIMAL(10,4))"}]},
+    {"op": "invoke", "target": "acn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDEC (ID, X) VALUES (1, 2.5)"}]},
+    {"op": "invoke", "target": "acn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDEC (ID, X) VALUES (2, 3.5)"}]},
+    {"op": "invoke", "target": "acn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDEC (ID, X) VALUES (3, 2.55)"}]},
+    {"op": "invoke", "target": "acn", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDEC (ID, X) VALUES (4, -2.5)"}]},
+    {"op": "invoke", "target": "acn", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "acn"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "outputPath", "fileName": "q93-p1-expr.accdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "db"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FV(0.05, 10, -100) AS fv1, FV(0.05, 10, -100, -1000, 0) AS fv2, FV(0.05, 10, -100, -1000, 1) AS fv3, FV(0.05, 10, 100, 1000, 0) AS fv4, FV(0, 10, -100, -1000, 0) AS fv5, FV(0, 10, -100, -1000, 1) AS fv6 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rfv"},
+    {"op": "invoke", "target": "rfv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rfv_f"},
+    {"op": "forEachItem", "target": "rfv_f", "bind": "rfv_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rfv_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rfv_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rfv_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rfv_f"},
+    {"op": "invoke", "target": "rfv", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rfv"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT PV(0.05, 10, -100) AS pv1, PV(0.05, 10, -100, -1000, 0) AS pv2, PV(0.05, 10, -100, -1000, 1) AS pv3, PV(0.05, 10, 100, 1000, 0) AS pv4, PV(0, 10, -100, -1000, 0) AS pv5, PV(0, 10, -100, -1000, 1) AS pv6 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rpv"},
+    {"op": "invoke", "target": "rpv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rpv_f"},
+    {"op": "forEachItem", "target": "rpv_f", "bind": "rpv_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rpv_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rpv_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rpv_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rpv_f"},
+    {"op": "invoke", "target": "rpv", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rpv"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Pmt(0.05, 10, 1000) AS p1, Pmt(0.05, 10, 1000, -500, 0) AS p2, Pmt(0.05, 10, 1000, -500, 1) AS p3, Pmt(0.05, 10, -1000, 0, 0) AS p4, Pmt(0, 10, 1000, 0, 0) AS p5 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rpmt"},
+    {"op": "invoke", "target": "rpmt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rpmt_f"},
+    {"op": "forEachItem", "target": "rpmt_f", "bind": "rpmt_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rpmt_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rpmt_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rpmt_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rpmt_f"},
+    {"op": "invoke", "target": "rpmt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rpmt"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT IPmt(0.05, 1, 10, 1000) AS i1, IPmt(0.05, 5, 10, 1000, -200, 0) AS i2, IPmt(0.05, 1, 10, 1000, 0, 1) AS i3, IPmt(0.05, 5, 10, 1000, -200, 1) AS i4, IPmt(0, 3, 10, 1000, 0, 0) AS i5 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "ripmt"},
+    {"op": "invoke", "target": "ripmt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "ripmt_f"},
+    {"op": "forEachItem", "target": "ripmt_f", "bind": "ripmt_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "ripmt_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ripmt_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "ripmt_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "ripmt_f"},
+    {"op": "invoke", "target": "ripmt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "ripmt"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT PPmt(0.05, 1, 10, 1000) AS pp1, PPmt(0.05, 5, 10, 1000, -200, 0) AS pp2, PPmt(0.05, 1, 10, 1000, 0, 1) AS pp3, PPmt(0.05, 5, 10, 1000, -200, 1) AS pp4, PPmt(0, 3, 10, 1000, 0, 0) AS pp5 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rppmt"},
+    {"op": "invoke", "target": "rppmt", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rppmt_f"},
+    {"op": "forEachItem", "target": "rppmt_f", "bind": "rppmt_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rppmt_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rppmt_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rppmt_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rppmt_f"},
+    {"op": "invoke", "target": "rppmt", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rppmt"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT NPer(0.05, -100, 1000) AS n1, NPer(0.05, -100, 1000, 200, 0) AS n2, NPer(0.05, -100, 1000, 200, 1) AS n3, NPer(0, -100, 1000, 0, 0) AS n4 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rnper"},
+    {"op": "invoke", "target": "rnper", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rnper_f"},
+    {"op": "forEachItem", "target": "rnper_f", "bind": "rnper_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rnper_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rnper_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rnper_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rnper_f"},
+    {"op": "invoke", "target": "rnper", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rnper"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Rate(10, -150, 1000) AS r1, Rate(10, -150, 1000, 0, 0, 0.1) AS r2, Rate(10, -150, 1000, 0, 1, 0.1) AS r3, Rate(10, -150, 1000, -200, 0) AS r5 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rrate"},
+    {"op": "invoke", "target": "rrate", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rrate_f"},
+    {"op": "forEachItem", "target": "rrate_f", "bind": "rrate_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rrate_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rrate_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rrate_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rrate_f"},
+    {"op": "invoke", "target": "rrate", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rrate"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Rate(10, -100, 1000, 0, 0, 0.05) AS r4 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rrate0"},
+    {"op": "invoke", "target": "rrate0", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rrate0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rrate0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DDB(1000, 100, 5, 1) AS d1, DDB(1000, 100, 5, 5) AS d2, DDB(1000, 100, 5, 2, 1.5) AS d3, SLN(1000, 100, 5) AS s1, SLN(1000, 1000, 5) AS s2, SYD(1000, 100, 5, 1) AS y1, SYD(1000, 100, 5, 3) AS y2, SYD(1000, 100, 5, 5) AS y3 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rdep"},
+    {"op": "invoke", "target": "rdep", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rdep_f"},
+    {"op": "forEachItem", "target": "rdep_f", "bind": "rdep_i", "maxItems": 16, "body": [
+      {"op": "invoke", "target": "rdep_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rdep_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rdep_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rdep_f"},
+    {"op": "invoke", "target": "rdep", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rdep"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FV(Null, 10, -100) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT PV(Null, 10, -100) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Pmt(0.05, Null, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT IPmt(0.05, Null, 10, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT PPmt(0.05, 1, Null, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT NPer(0.05, -100, Null) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Rate(10, Null, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DDB(Null, 100, 5, 1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SLN(Null, 100, 5) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SYD(1000, 100, Null, 1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT FV(0.05, 10, -100, 0, 2) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "efv"},
+    {"op": "invoke", "target": "efv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "efv", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "efv"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Pmt(0.05, 0, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT IPmt(0.05, 0, 10, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT IPmt(0.05, 11, 10, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT PPmt(0.05, 0, 10, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT NPer(0, 0, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Rate(0, -150, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Rate(10, 150, 1000) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DDB(-1000, 100, 5, 1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "eddb1"},
+    {"op": "invoke", "target": "eddb1", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "eddb1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "eddb1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT DDB(1000, 100, 5, 6) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SLN(1000, 100, 0) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SYD(1000, 100, 0, 1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SYD(1000, 100, 5, 6) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT IRR(1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT MIRR(1, 0.1, 0.1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT NPV(0.1, 1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Sqr(2) AS m_sqr2, Exp(1) AS m_exp1, Exp(-0.5) AS m_expm05, Log(2) AS m_log2, Log(10) AS m_log10, Sin(1) AS m_sin1, Sin(1.5707963267948966) AS m_sinpi2, Sin(100) AS m_sin100, Cos(1) AS m_cos1, Cos(1.5707963267948966) AS m_cospi2, Tan(0.7853981633974483) AS m_tanpi4, Atn(1) AS m_atn1, Atn(2) AS m_atn2 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rmath"},
+    {"op": "invoke", "target": "rmath", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rmath_f"},
+    {"op": "forEachItem", "target": "rmath_f", "bind": "rmath_i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "rmath_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rmath_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rmath_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rmath_f"},
+    {"op": "invoke", "target": "rmath", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rmath"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Round(2.5) AS rl1, Round(3.5) AS rl2, Round(2.55, 1) AS rl3, Round(-2.5) AS rl4, Round(CDbl(2.5)) AS rd1, Round(CDbl(3.5)) AS rd2, Round(CDbl(2.55), 1) AS rd3, Round(CDbl(-2.5)) AS rd4, Round(CCur(2.5)) AS rc1, Round(CCur(3.5)) AS rc2, Round(CCur(2.55), 1) AS rc3, Round(CCur(-2.5)) AS rc4 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rrnd"},
+    {"op": "invoke", "target": "rrnd", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rrnd_f"},
+    {"op": "forEachItem", "target": "rrnd_f", "bind": "rrnd_i", "maxItems": 20, "body": [
+      {"op": "invoke", "target": "rrnd_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rrnd_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rrnd_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rrnd_f"},
+    {"op": "invoke", "target": "rrnd", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rrnd"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Round(D) AS rd, Round(C) AS rc FROM T1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rrndc"},
+    {"op": "loopUntil", "target": "rrndc", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rrndc", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "rrndc", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "rrndc", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 2}]},
+      {"op": "invoke", "target": "rrndc", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rrndc", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rrndc"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, Round(X) AS r0, Round(X, 1) AS r1 FROM TDEC ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rrnddec"},
+    {"op": "invoke", "target": "rrnddec", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rrnddec_f"},
+    {"op": "forEachItem", "target": "rrnddec_f", "bind": "rrnddec_i", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "rrnddec_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rrnddec_i", "member": "Type", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rrnddec_f"},
+    {"op": "loopUntil", "target": "rrnddec", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rrnddec", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "rrnddec", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "rrnddec", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 2}]},
+      {"op": "invoke", "target": "rrnddec", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rrnddec", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rrnddec"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDec(2.5) AS c1 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rcdec0"},
+    {"op": "invoke", "target": "rcdec0", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rcdec0", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rcdec0"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT Round(CDec(2.5)) AS rx1 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT COALESCE(N, 1) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT SQRT(N) AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ColumnHistory('T1', 'S', 'ID=1') AS x FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, N, D, C, S FROM T1 ORDER BY ID"}, {"type": "i4", "value": 2}], "bind": "rfind"},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "ColumnHistory('T1', 'S', 'ID=1') = 'x'"}]},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "COALESCE(N, 1) = 1"}]},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "SQRT(N) = 1"}]},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "IRR(N) = 0"}]},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "NPV(0.1, N) = 0"}]},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "MIRR(N, 0.1, 0.1) = 0"}]},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "CDec(1.234, 2) = 1.23"}]},
+    {"op": "invoke", "target": "rfind", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "CDec(1.234, 2) = 0"}]},
+    {"op": "invoke", "target": "rfind", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "IIf(False, 1) = 1"}]},
+    {"op": "invoke", "target": "rfind", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rfind", "member": "FindFirst", "kind": "method", "args": [{"type": "bstr", "text": "IIf(Null, 1) = 1"}]},
+    {"op": "invoke", "target": "rfind", "member": "NoMatch", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rfind", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rfind"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT CDec(1.234, 2) AS lit2 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "rcdec1"},
+    {"op": "invoke", "target": "rcdec1", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rcdec1_f"},
+    {"op": "forEachItem", "target": "rcdec1_f", "bind": "rcdec1_i", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "rcdec1_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rcdec1_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rcdec1_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rcdec1_f"},
+    {"op": "invoke", "target": "rcdec1", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rcdec1"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, CDec(1.234, N) AS dyn2 FROM T1 ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rcdec2"},
+    {"op": "invoke", "target": "rcdec2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rcdec2_f"},
+    {"op": "forEachItem", "target": "rcdec2_f", "bind": "rcdec2_i", "maxItems": 4, "body": [
+      {"op": "invoke", "target": "rcdec2_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "rcdec2_i", "member": "Type", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "rcdec2_f"},
+    {"op": "loopUntil", "target": "rcdec2", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rcdec2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "rcdec2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "rcdec2", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rcdec2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rcdec2"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT IIf(False, 1) AS f2, IIf(Null, 1) AS n2, IIf(True, 1) AS t2 FROM T1 WHERE ID = 1"}, {"type": "i4", "value": 4}], "bind": "riif2"},
+    {"op": "invoke", "target": "riif2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "riif2_f"},
+    {"op": "forEachItem", "target": "riif2_f", "bind": "riif2_i", "maxItems": 6, "body": [
+      {"op": "invoke", "target": "riif2_i", "member": "Name", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "riif2_i", "member": "Type", "kind": "propertyGet", "args": []},
+      {"op": "invoke", "target": "riif2_i", "member": "Value", "kind": "propertyGet", "args": []}
+    ]},
+    {"op": "release", "target": "riif2_f"},
+    {"op": "invoke", "target": "riif2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "riif2"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "TDV"}], "bind": "tdv"},
+    {"op": "invoke", "target": "tdv", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tdv_f"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "f_id"},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_id"}]},
+    {"op": "release", "target": "f_id"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "LDate"}, {"type": "i4", "value": 4}], "bind": "f_ld"},
+    {"op": "invoke", "target": "f_ld", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": "=Date()"}]},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_ld"}]},
+    {"op": "release", "target": "f_ld"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "LNow"}, {"type": "i4", "value": 4}], "bind": "f_ln"},
+    {"op": "invoke", "target": "f_ln", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": "=Now()"}]},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_ln"}]},
+    {"op": "release", "target": "f_ln"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "LTime"}, {"type": "i4", "value": 4}], "bind": "f_lt"},
+    {"op": "invoke", "target": "f_lt", "member": "DefaultValue", "kind": "propertyPut", "args": [{"type": "bstr", "text": "=Time()"}]},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_lt"}]},
+    {"op": "release", "target": "f_lt"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "VDate"}, {"type": "i4", "value": 8}], "bind": "f_vd"},
+    {"op": "invoke", "target": "f_vd", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "<=Date()"}]},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_vd"}]},
+    {"op": "release", "target": "f_vd"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "VNow"}, {"type": "i4", "value": 8}], "bind": "f_vn"},
+    {"op": "invoke", "target": "f_vn", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "<=Now()"}]},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_vn"}]},
+    {"op": "release", "target": "f_vn"},
+    {"op": "invoke", "target": "tdv", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "VTime"}, {"type": "i4", "value": 8}], "bind": "f_vt"},
+    {"op": "invoke", "target": "f_vt", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "<=Time() Or >=#00:00:00#"}]},
+    {"op": "invoke", "target": "tdv_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f_vt"}]},
+    {"op": "release", "target": "f_vt"},
+    {"op": "release", "target": "tdv_f"},
+    {"op": "invoke", "target": "db", "member": "TableDefs", "kind": "propertyGet", "args": [], "bind": "tdefs"},
+    {"op": "invoke", "target": "tdefs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tdv"}]},
+    {"op": "release", "target": "tdv"},
+
+    {"op": "invoke", "target": "db", "member": "CreateTableDef", "kind": "method", "args": [{"type": "bstr", "text": "TDV2"}], "bind": "tdv2"},
+    {"op": "invoke", "target": "tdv2", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "tdv2_f"},
+    {"op": "invoke", "target": "tdv2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "ID"}, {"type": "i4", "value": 4}], "bind": "f2_id"},
+    {"op": "invoke", "target": "tdv2_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f2_id"}]},
+    {"op": "release", "target": "f2_id"},
+    {"op": "invoke", "target": "tdv2", "member": "CreateField", "kind": "method", "args": [{"type": "bstr", "text": "VDate"}, {"type": "i4", "value": 8}], "bind": "f2_vd"},
+    {"op": "invoke", "target": "tdv2_f", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "f2_vd"}]},
+    {"op": "release", "target": "f2_vd"},
+    {"op": "invoke", "target": "tdv2", "member": "ValidationRule", "kind": "propertyPut", "args": [{"type": "bstr", "text": "[VDate] <= Date()"}]},
+    {"op": "release", "target": "tdv2_f"},
+    {"op": "invoke", "target": "tdefs", "member": "Append", "kind": "method", "args": [{"type": "object", "name": "tdv2"}]},
+    {"op": "release", "target": "tdefs"},
+    {"op": "release", "target": "tdv2"},
+
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDV (ID, VDate, VNow, VTime) VALUES (1, #2000-01-01#, #2000-01-01 00:00:00#, #00:00:01#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDV (ID, VDate, VNow, VTime) VALUES (2, #2099-01-01#, #2000-01-01 00:00:00#, #00:00:01#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDV (ID, VDate, VNow, VTime) VALUES (3, #2000-01-01#, #2099-01-01 00:00:00#, #00:00:01#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDV2 (ID, VDate) VALUES (1, #2000-01-01#)"}, {"type": "i4", "value": 128}]},
+    {"op": "invoke", "target": "db", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "INSERT INTO TDV2 (ID, VDate) VALUES (2, #2099-01-01#)"}, {"type": "i4", "value": 128}]},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, LDate, LNow, LTime, (LDate = CLng(Date())) AS d_eq, (LNow = CLng(Now())) AS n_eq, (LTime = CLng(Time())) AS t_eq FROM TDV ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "rtdv"},
+    {"op": "loopUntil", "target": "rtdv", "member": "EOF", "maxIterations": 8, "body": [
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 2}]},
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 3}]},
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 4}]},
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 5}]},
+      {"op": "invoke", "target": "rtdv", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 6}]},
+      {"op": "invoke", "target": "rtdv", "member": "MoveNext", "kind": "method", "args": []}
+    ]},
+    {"op": "invoke", "target": "rtdv", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rtdv"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, N, S FROM T1 ORDER BY ID"}, {"type": "i4", "value": 2}], "bind": "rcadd"},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rcadd", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rcadd", "member": "EditMode", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "S"}]},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyPut", "args": [{"type": "i4", "value": 0}, {"type": "i4", "value": 99}]},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyPut", "args": [{"type": "bstr", "text": "S"}, {"type": "bstr", "text": "staged"}]},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyGet", "args": [{"type": "bstr", "text": "S"}]},
+    {"op": "invoke", "target": "rcadd", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rcadd", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rcadd", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rcadd"},
+
+    {"op": "invoke", "target": "db", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, LDate FROM TDV ORDER BY ID"}, {"type": "i4", "value": 2}], "bind": "rcadd2"},
+    {"op": "invoke", "target": "rcadd2", "member": "AddNew", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rcadd2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 0}]},
+    {"op": "invoke", "target": "rcadd2", "member": "Collect", "kind": "propertyGet", "args": [{"type": "i4", "value": 1}]},
+    {"op": "invoke", "target": "rcadd2", "member": "CancelUpdate", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rcadd2", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "rcadd2"},
+
+    {"op": "invoke", "target": "db", "member": "Close", "kind": "method", "args": []},
+    {"op": "release", "target": "db"},
+    {"op": "release", "target": "eng"},
+    {"op": "observeFiles", "label": "after", "keep": false},
+    {"op": "observeModules", "label": "after"}
+  ]
+}
