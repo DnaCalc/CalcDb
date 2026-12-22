@@ -23,6 +23,8 @@ namespace CalcDb.Com.Tests;
 /// </summary>
 public sealed unsafe class ComAdversarialLifetimeSweepTests : ComManagedTestBase
 {
+    private static int s_nextFreshHost = 0x0A65_9900;
+
     private enum ReleaseOrder
     {
         ForwardEnumLast,
@@ -516,9 +518,9 @@ public sealed unsafe class ComAdversarialLifetimeSweepTests : ComManagedTestBase
         // 16. Deep root-released-first adversarial chains: release Recordset, Database, AND DBEngine BEFORE
         //     releasing child Fields, Field, Properties, and IEnumVARIANT (zero crash, zero LifecycleViolations).
         {
-            var freshState = new EngineState(new CalcDb.Com.Host.HostBinding(0x0A65_9901, Standalone: true, 0, 0, 0, 0, 0));
+            var freshBinding = new CalcDb.Com.Host.HostBinding(unchecked((uint)Interlocked.Increment(ref s_nextFreshHost)), Standalone: true, 0, 0, 0, 0, 0);
             nint pFreshEng = 0;
-            Assert.Equal(HResults.S_OK, DBEngineObject.Create(freshState.Binding, 0, NativeRoute.IidIDispatch, &pFreshEng));
+            Assert.Equal(HResults.S_OK, DBEngineObject.Create(freshBinding, 0, NativeRoute.IidIDispatch, &pFreshEng));
             DBEngineObject freshEng = ComObject.Recover<DBEngineObject>(pFreshEng);
             nint pFreshDb = TakeRawDispatch(Method(freshEng, "OpenDatabase", path, false, false));
             DatabaseObject freshDb = ComObject.Recover<DatabaseObject>(pFreshDb);

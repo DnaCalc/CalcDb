@@ -905,7 +905,8 @@ public sealed unsafe class Wave158Track2ComAndR76Tests : IDisposable
         // Wave 163 Track 1: evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1
         // calls 126..150): a shared read/write OpenDatabase of a DIFFERENT ACCDB on the default Workspace after
         // closing the prior ACCDB DML session inherits the prior DML RecordsAffected (3) across preserving DDL
-        // (CREATE TABLE), resets to 0 on a failed DDL (call 136/137), and inherits 3 again on the next reopen (calls 146..150).
+        // (CREATE TABLE), resets to 0 on a failed DDL (duplicate-table 3010 stand-in for call 136/137), and inherits
+        // 3 again on the next reopen (calls 146..150).
         string r90NamesPath = Path.Combine(_dir, "q90-p1-names.accdb");
         DatabaseObject n0 = As<DatabaseObject>(Method(eng, "CreateDatabase", r90NamesPath, DbLangGeneral, DbVersion120));
         Ok(Method(n0, "Close"));

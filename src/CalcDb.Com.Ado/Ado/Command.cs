@@ -302,7 +302,8 @@ internal sealed unsafe class CommandObject : AdoObject
         {
             bool hasNonDefaultArg = (args.Length > 0 && args[0] != 0 && !TypedCall.IsMissing(Args.Cell(args[0])))
                 || (args.Length > 1 && args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1])))
-                || (args.Length > 2 && args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2])) && AdoArgs.Int32(args[2]) != -1);
+                || (args.Length > 2 && args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2]))
+                    && !(Args.TypeOf(args[2]) == VarType.I4 && (int)Args.Cell(args[2])->Int64 == -1));
             if (hasNonDefaultArg)
             {
                 return NotImplemented("Command.Execute with arguments and no connection (not asked)");

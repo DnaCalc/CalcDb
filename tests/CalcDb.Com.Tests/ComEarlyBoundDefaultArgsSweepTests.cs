@@ -266,12 +266,22 @@ public sealed unsafe class ComEarlyBoundDefaultArgsSweepTests : ComManagedTestBa
             "DBEngine.Idle(&Missing)");
 
         // --- DBEngine.CreateWorkspace (late 3 args, late Missing, vtable &Missing) ---
-        nint wsLatePtr = 0;
-        Assert.Equal(HResults.S_OK, InvokeLate(eng, "CreateWorkspace", InvokeKind.Method, out NativeVariant wsLateVar, out string wsErr,
-            BstrVar("ws_late_sw"), BstrVar("Admin"), BstrVar("")));
-        Assert.Equal((ushort)VarType.Dispatch, wsLateVar.Vt);
-        wsLatePtr = wsLateVar.Pointer;
-        Marshal.Release(wsLatePtr);
+        NativeVariant vWsLateName = BstrVar("ws_late_sw");
+        NativeVariant vWsLateUser = BstrVar("Admin");
+        NativeVariant vWsLatePwd = BstrVar("");
+        try
+        {
+            Assert.Equal(HResults.S_OK, InvokeLate(eng, "CreateWorkspace", InvokeKind.Method, out NativeVariant wsLateVar, out _,
+                vWsLateName, vWsLateUser, vWsLatePwd));
+            Assert.Equal((ushort)VarType.Dispatch, wsLateVar.Vt);
+            Marshal.Release(wsLateVar.Pointer);
+        }
+        finally
+        {
+            ClearVar(ref vWsLateName);
+            ClearVar(ref vWsLateUser);
+            ClearVar(ref vWsLatePwd);
+        }
 
         nint bWsName = Marshal.StringToBSTR("ws_vt_sw");
         nint bAdmin = Marshal.StringToBSTR("Admin");
