@@ -364,14 +364,16 @@ public static unsafe class ActionExecutor
         {
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.TransactionalDdlOverlay", "SELECT ... INTO inside an active Workspace transaction is not yet visible to subsequent catalog reads"));
         }
-        if (schemaDb.PageCount >= 510)
-        {
-            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriterInlineMapRange", $"file has {schemaDb.PageCount} pages; SchemaWriter's inline map encoder only handles pages < 512"));
-        }
         SchemaWriter? writer = schemaDb.OpenSchemaWriter(out string? writerFailure);
         if (writer is null)
         {
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        if (schemaDb.PageCount >= 510
+            && (!writer.IsVerifiedAccdb
+                || plan.MakeTableFields.Any(static f => f.Type is NewFieldType.BigInt or NewFieldType.DateTime2)))
+        {
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriterInlineMapRange", $"file has {schemaDb.PageCount} pages; SELECT ... INTO past page 510 is only recorded on ACCDB without BigInt/DateTime2"));
         }
 
         SchemaRoute route = errorSource == ActionErrorSource.Ado ? SchemaRoute.Ado : SchemaRoute.Sql;
@@ -413,6 +415,7 @@ public static unsafe class ActionExecutor
 
         var sourceRows = new List<NativeVariant[]>();
         var sourceIsGuid = new List<bool[]>();
+        var sourceRowHadError = new List<bool>();
         var convertedRows = new List<NativeVariant[]>();
         try
         {
@@ -427,24 +430,42 @@ public static unsafe class ActionExecutor
                 {
                     var row = new NativeVariant[width];
                     var rowIsGuid = new bool[width];
+                    bool rowHadError = false;
                     for (int c = 0; c < width; c++)
                     {
                         if (!source.Read(c, out NativeVariant v, out SqlFailure? readFail))
                         {
-                            ClearAll(row);
                             if (readFail!.IsNotModelled)
                             {
+                                ClearAll(row);
                                 return ActionOutcome.Fail(readFail);
                             }
                             SqlFailure mapped = MapSelectReadFailure(readFail);
                             if (mapped.IsNotModelled)
                             {
+                                ClearAll(row);
                                 return ActionOutcome.Fail(mapped);
                             }
                             if (!failOnError)
                             {
+                                if (errorSource == ActionErrorSource.Database
+                                    && mapped.Number == 11
+                                    && writer.IsVerifiedAccdb
+                                    && plan.MakeTableFields[c].Type != NewFieldType.YesNo)
+                                {
+                                    // evidence/r-par-1/err-write-statements-bad-row (9d02c772fd.a1 calls 70..79):
+                                    // without dbFailOnError, a division-by-zero (11) expression error in ACCDB DAO
+                                    // Database.Execute SELECT ... INTO stores Null in the failing nullable column,
+                                    // still inserts the row (Count(*) = 240), and excludes it from RecordsAffected (239).
+                                    row[c] = new NativeVariant { Vt = (ushort)VarType.Null };
+                                    rowIsGuid[c] = false;
+                                    rowHadError = true;
+                                    continue;
+                                }
+                                ClearAll(row);
                                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.MakeTableExpressionErrorWithoutFailOnError", $"SELECT ... INTO read error without dbFailOnError: {mapped}"));
                             }
+                            ClearAll(row);
                             return ActionOutcome.Fail(mapped);
                         }
                         row[c] = SelectValues.Copy(v);
@@ -452,6 +473,7 @@ public static unsafe class ActionExecutor
                     }
                     sourceRows.Add(row);
                     sourceIsGuid.Add(rowIsGuid);
+                    sourceRowHadError.Add(rowHadError);
                 }
                 if (source.FetchFailure is { } fetchFail)
                 {
@@ -562,7 +584,7 @@ public static unsafe class ActionExecutor
                         statement.Abort();
                         return ActionOutcome.Fail(rowFail);
                     }
-                    if (inserted)
+                    if (inserted && !sourceRowHadError[r])
                     {
                         affected++;
                     }
@@ -1118,12 +1140,69 @@ public static unsafe class ActionExecutor
             // Multi-row INSERT ... SELECT with dbFailOnError rolls back all rows on failure (RecordsAffected 0).
             bool externalDepthZero = database.Workspace.Depth == 0;
             bool explicitAutoNumber = plan.InsertColumns.Any(c => c.IsAutoNumber);
-            if (lateReadFailure is not null
-                && !(failOnError
-                    && lateReadFailure.Number == 11
-                    && externalDepthZero
-                    && !explicitAutoNumber
-                    && editContext!.Semantics.AutoNumber is not null))
+            bool allowAutoNumberLateDivZero = failOnError
+                && lateReadFailure is { Number: 11 }
+                && externalDepthZero
+                && !explicitAutoNumber
+                && editContext!.Semantics.AutoNumber is not null;
+            // evidence/r-par-1/err-write-statements-bad-row (9d02c772fd.a1 calls 22..35):
+            // autocommit shared ACCDB DAO Database.Execute INSERT ... SELECT with dbFailOnError hitting division by
+            // zero (11) on an unconstrained non-AutoNumber table rolls back all earlier rows, returns ACE 11
+            // ("Division by zero"), and sets RecordsAffected = 0. When the target has no AutoNumber, indexes,
+            // constraints, rules, defaults, relationships, post-mutation hooks, or text/memo/binary/ole/complex
+            // columns (so no prefix row can fail a storage/constraint check once ConvertForColumn succeeds), validate
+            // all prefix conversions and fail cleanly before mutating pages.
+            bool allowNonAutoNumberLateDivZero = failOnError
+                && lateReadFailure is { Number: 11 }
+                && externalDepthZero
+                && errorSource == ActionErrorSource.Database
+                && editContext!.Writer is { } lateWriter
+                && lateWriter.IsVerifiedAccdb(database.Workspace.OverlayOf(lateWriter.File))
+                && !database.Workspace.IsExclusiveSession(lateWriter.File)
+                && editContext.AfterRowMutation is null
+                && editContext.Semantics.AutoNumber is null
+                && !editContext.Semantics.HasCheckConstraints
+                && !editContext.HasRelationships
+                && !editContext.Semantics.HasCalculatedColumns
+                && !editContext.Semantics.HasAppendOnlyColumns
+                && editContext.Semantics.TableRule is null
+                && editContext.Semantics.Indexes.Count == 0
+                && editContext.Semantics.Columns.All(static c =>
+                    !c.Required
+                    && c.Rule is null
+                    && c.DefaultText is null
+                    && c.Column.TypeCode is not (NativeTypes.Text or NativeTypes.Memo or NativeTypes.Binary or NativeTypes.Ole or NativeTypes.Complex));
+            if (lateReadFailure is not null && allowNonAutoNumberLateDivZero)
+            {
+                bool[] checkBigInt = new bool[plan.InsertColumns.Count];
+                for (int c = 0; c < checkBigInt.Length && c < plan.SourceSelect.ColumnList.Count; c++)
+                {
+                    checkBigInt[c] = ColumnUsesBigInt(plan.SourceSelect, c);
+                }
+                var checkConverted = new NativeVariant[plan.InsertColumns.Count];
+                for (int r = 0; r < sourceRows.Count; r++)
+                {
+                    NativeVariant[] rawRow = sourceRows[r];
+                    for (int c = 0; c < rawRow.Length; c++)
+                    {
+                        if (!ConvertForColumn(rawRow[c], plan.InsertColumns[c], plan.Context, errorSource, out checkConverted[c], out SqlFailure? convFail, r8OverflowAs6: checkBigInt[c], allowGuidLiteralText: sourceIsGuid[r][c]))
+                        {
+                            ClearAll(checkConverted);
+                            cursor!.Dispose();
+                            SqlFailure prefixConvFail = convFail!.IsNotModelled
+                                ? convFail
+                                : r > 0
+                                    ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertSelectLateExpressionFailure", $"INSERT SELECT conversion error on row {r + 1}: {convFail}")
+                                    : convFail;
+                            return ActionOutcome.Fail(prefixConvFail);
+                        }
+                    }
+                    ClearAll(checkConverted);
+                }
+                cursor!.Dispose();
+                return ActionOutcome.Fail(lateReadFailure);
+            }
+            if (lateReadFailure is not null && !allowAutoNumberLateDivZero)
             {
                 cursor!.Dispose();
                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.InsertSelectLateExpressionFailure", $"INSERT SELECT expression error after earlier source rows: {lateReadFailure}"));
@@ -1228,11 +1307,7 @@ public static unsafe class ActionExecutor
 
                     if (lateReadFailure is not null)
                     {
-                        if (failOnError
-                            && lateReadFailure.Number == 11
-                            && externalDepthZero
-                            && !explicitAutoNumber
-                            && editContext!.Semantics.AutoNumber is not null)
+                        if (allowAutoNumberLateDivZero)
                         {
                             if (!CallerAcceptsFailure(lateReadFailure, acceptsFailure))
                             {

@@ -3148,22 +3148,39 @@ public static class DdlExecutor
             // only depth-1 SQL CREATE TABLE and DROP TABLE are recorded inside BeginTrans.
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.TransactionalDdlOverlay", $"DDL {plan.Kind} inside Workspace transaction depth {database.Workspace.Depth} is not recorded (qualified.md R-TXN-1 4nfc Open)"));
         }
-        if (plan.Kind is BoundDdlKind.CreateTable
-            or BoundDdlKind.CreateIndex
-            or BoundDdlKind.AddCheckConstraint
-            or BoundDdlKind.AddForeignKey
-            or BoundDdlKind.AlterAddColumn
-            or BoundDdlKind.AlterModifyColumn
-            && schemaDb.PageCount >= 510)
+        if (schemaDb.PageCount >= 510)
         {
-            // SchemaWriter encodes inline maps with basePage=0 (MapPages.Initialize), which
-            // only admits page numbers < 512 (CalcDb.Format/IndexPages.cs EncodeInline). Refuse honestly instead of throwing.
-            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriterInlineMapRange", $"file has {schemaDb.PageCount} pages; SchemaWriter's inline map encoder only handles pages < 512"));
+            // Plain depth-0 ACCDB CreateTable (evidence/r-par-1/create-fold, evidence/r-par-1/create-fold2,
+            // evidence/r-q-expr-sql/create-fold) already uses SchemaWriter.TryInitializeMapPage (rebased inline maps)
+            // and PageAllocator's 0x01+0x05 global map past 512 pages. Keep non-CreateTable DDL and unrecorded
+            // CreateTable sub-shapes (BeginTrans, FK, CHECK, DEFAULT, NOT NULL, BigInt/DateTime2, Jet 4 MDB) refused
+            // past page 510 until recorded.
+            bool plainCreateTableShape = plan.Kind == BoundDdlKind.CreateTable
+                && database.Workspace.Depth == 0
+                && plan.CreateTable is { ForeignKey: null, CheckConstraint: null } createReq
+                && !createReq.Fields.Any(static f =>
+                    f.DefaultValue is not null
+                    || f.Required
+                    || f.Type is NewFieldType.BigInt or NewFieldType.DateTime2);
+            if (!plainCreateTableShape
+                && plan.Kind is BoundDdlKind.CreateTable
+                    or BoundDdlKind.CreateIndex
+                    or BoundDdlKind.AddCheckConstraint
+                    or BoundDdlKind.AddForeignKey
+                    or BoundDdlKind.AlterAddColumn
+                    or BoundDdlKind.AlterModifyColumn)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriterInlineMapRange", $"file has {schemaDb.PageCount} pages; SchemaWriter's inline map encoder only handles pages < 512"));
+            }
         }
         SchemaWriter? writer = schemaDb.OpenSchemaWriter(out string? writerFailure);
         if (writer is null)
         {
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriter", writerFailure ?? "SchemaWriter unavailable"));
+        }
+        if (plan.Kind == BoundDdlKind.CreateTable && schemaDb.PageCount >= 510 && !writer.IsVerifiedAccdb)
+        {
+            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaWriterInlineMapRange", $"file has {schemaDb.PageCount} pages; CREATE TABLE past page 510 is only recorded on ACCDB"));
         }
 
         Func<int, bool>? acceptsError = acceptsFailure is null
