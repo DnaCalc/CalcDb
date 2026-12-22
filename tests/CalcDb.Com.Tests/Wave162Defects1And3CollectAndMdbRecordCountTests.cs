@@ -467,14 +467,12 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
             Ok(Method(db, "Close"));
 
             // F. Kept-page byte parity against sealed ACE 16 after-writes snapshot:
-            // All 45 non-page-0 ACCDB pages (including changed TDEF/data/index pages 42, 44, 45), all 22 non-page-0
-            // Jet 4 MDB pages (including changed pages 19, 21, 22), and all page-0 bytes outside the lazy-burst
-            // commit counter at p0+0xE02 match ACE 16 bit-for-bit (0 findings). At p0+0xE02, Database.cs:1894
-            // calls EndLazyBurst on the intervening table-snapshot open (asnap/msnap), stepping 0x01 -> 0x02 -> 0x03
-            // while ACE 16 kept both write groups in one burst (0x01 -> 0x02; tracked under Open).
+            // Every byte of all 46 ACCDB pages (including p0+0xE02 = 0x02 and changed TDEF/data/index pages 42, 44, 45)
+            // and all 23 Jet 4 MDB pages (including p0+0xE02 = 0x02 and changed pages 19, 21, 22) matches ACE 16
+            // bit-for-bit (0 diffs) because opening an unmoved local-table snapshot (asnap/msnap) does not end the lazy burst.
             byte[] actualAfterBytes = File.ReadAllBytes(path);
             Assert.Equal(expectedAfterBytes.Length, actualAfterBytes.Length);
-            Assert.Equal((byte)(expectedAfterBytes[0xE02] + 1), actualAfterBytes[0xE02]);
+            Assert.Equal(expectedAfterBytes[0xE02], actualAfterBytes[0xE02]);
             List<string> diffs = [];
             int pageCount = expectedAfterBytes.Length / 4096;
             for (int p = 0; p < pageCount; p++)
@@ -482,10 +480,6 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
                 int pageBase = p * 4096;
                 for (int off = 0; off < 4096; off++)
                 {
-                    if (p == 0 && off == 0xE02)
-                    {
-                        continue;
-                    }
                     byte eb = expectedAfterBytes[pageBase + off];
                     byte ab = actualAfterBytes[pageBase + off];
                     if (eb != ab)
@@ -502,7 +496,7 @@ public sealed unsafe class Wave162Defects1And3CollectAndMdbRecordCountTests : Co
                     break;
                 }
             }
-            Assert.True(diffs.Count == 0, $"Byte diffs outside p0+0xE02 ({diffs.Count}+): " + string.Join(", ", diffs));
+            Assert.True(diffs.Count == 0, $"Byte diffs ({diffs.Count}+): " + string.Join(", ", diffs));
         }
         finally
         {

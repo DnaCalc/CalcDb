@@ -300,12 +300,13 @@ internal sealed unsafe class CommandObject : AdoObject
     {
         if (_activeConnection is null)
         {
-            foreach (nint a in args)
+            bool hasNonDefaultArg = (args.Length > 0 && args[0] != 0 && !TypedCall.IsMissing(Args.Cell(args[0])))
+                || (args.Length > 1 && args[1] != 0 && !TypedCall.IsMissing(Args.Cell(args[1])))
+                || (args.Length > 2 && args[2] != 0 && !TypedCall.IsMissing(Args.Cell(args[2]))
+                    && !(Args.TypeOf(args[2]) == VarType.I4 && (int)Args.Cell(args[2])->Int64 == -1));
+            if (hasNonDefaultArg)
             {
-                if (a != 0)
-                {
-                    return NotImplemented("Command.Execute with arguments and no connection (not asked)");
-                }
+                return NotImplemented("Command.Execute with arguments and no connection (not asked)");
             }
             return Fail(AdoErrors.ConnectionCannotBeUsed);
         }

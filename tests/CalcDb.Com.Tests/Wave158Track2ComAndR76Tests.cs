@@ -894,13 +894,37 @@ public sealed unsafe class Wave158Track2ComAndR76Tests : IDisposable
         Assert.Equal("XB", TextOf(Get(rf0, "ForeignName")));
         Ok(Method(a4, "Close"));
 
-        // Negative-boundary checks: unrecorded cross-file, exclusive reader/source, non-default workspace,
-        // concurrent handle, QueryDef.Execute cross-reopen, and MDB neighbours stay 0.
+        // Negative-boundary checks: unrecorded CreateDatabase cross-file reader, exclusive reader/source, non-default
+        // workspace, concurrent handle, QueryDef.Execute cross-reopen, and MDB neighbours stay 0.
         string otherPath = Path.Combine(_dir, "q89-other.accdb");
         DatabaseObject otherDb = As<DatabaseObject>(Method(eng, "CreateDatabase", otherPath, DbLangGeneral, DbVersion120));
         Ok(Method(otherDb, "Execute", "CREATE TABLE O (ID LONG)", DbFailOnError));
         Assert.Equal(0, Int32Of(Get(otherDb, "RecordsAffected")));
         Ok(Method(otherDb, "Close"));
+
+        // Wave 163 Track 1: evidence/r-q90-ready-gate/ddl-alter-long-null-and-surrogate-tilde-accdb (f9cdda17fc.a1
+        // calls 126..150): a shared read/write OpenDatabase of a DIFFERENT ACCDB on the default Workspace after
+        // closing the prior ACCDB DML session inherits the prior DML RecordsAffected (3) across preserving DDL
+        // (CREATE TABLE), resets to 0 on a failed DDL (duplicate-table 3010 stand-in for call 136/137), and inherits
+        // 3 again on the next reopen (calls 146..150).
+        string r90NamesPath = Path.Combine(_dir, "q90-p1-names.accdb");
+        DatabaseObject n0 = As<DatabaseObject>(Method(eng, "CreateDatabase", r90NamesPath, DbLangGeneral, DbVersion120));
+        Ok(Method(n0, "Close"));
+        DatabaseObject n1 = As<DatabaseObject>(Method(eng, "OpenDatabase", r90NamesPath, false, false));
+        Ok(Method(n1, "Execute", "CREATE TABLE [T\uD834\uDD1E] (A LONG)", DbFailOnError));
+        Assert.Equal(3, Int32Of(Get(n1, "RecordsAffected")));
+        CallResult dupFail = Method(n1, "Execute", "CREATE TABLE [T\uD834\uDD1E] (A LONG)", DbFailOnError);
+        Assert.NotNull(dupFail.Failure);
+        Assert.Equal(0, Int32Of(Get(n1, "RecordsAffected")));
+        Ok(Method(n1, "Close"));
+        DatabaseObject n2 = As<DatabaseObject>(Method(eng, "OpenDatabase", r90NamesPath, false, false));
+        Ok(Method(n2, "Execute", "CREATE TABLE [~T] (A LONG)", DbFailOnError));
+        Assert.Equal(3, Int32Of(Get(n2, "RecordsAffected")));
+        Ok(Method(n2, "Execute", "CREATE TABLE [MSysT] (A LONG)", DbFailOnError));
+        Assert.Equal(3, Int32Of(Get(n2, "RecordsAffected")));
+        Ok(Method(n2, "Execute", "CREATE TABLE [USysT] (A LONG)", DbFailOnError));
+        Assert.Equal(3, Int32Of(Get(n2, "RecordsAffected")));
+        Ok(Method(n2, "Close"));
 
         DatabaseObject exclDb = As<DatabaseObject>(Method(eng, "OpenDatabase", path, true, false));
         Ok(Method(exclDb, "Execute", "CREATE TABLE ExclT (ID LONG)", DbFailOnError));
