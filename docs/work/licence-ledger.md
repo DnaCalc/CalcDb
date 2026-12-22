@@ -47,5 +47,6 @@ exact SSE2 unfused `Sin`/`Cos`/`Tan` bit patterns (`evidence/r-q85-ready-gate/si
 
 | File | Upstream provenance | Bytes | SHA-256 | Kind | Used in |
 | --- | --- | ---: | --- | --- | --- |
-| `third_party/amd-win-libm/LICENSE` | `amd/win-libm` commit `6121d02aef0c775947d5dc655d7fc4ccfe2144ab` | 1388 | `bceb3fd1606773992646428ef1e17f894ed1c4b1d3a40712a1a55119823d6ae7` | licence | distributed with `TrigKernel.cs` |
+| `third_party/amd-win-libm/LICENSE` | `amd/win-libm` commit `6121d02aef0c775947d5dc655d7fc4ccfe2144ab` | 1388 | `bceb3fd1606773992646428ef1e17f894ed1c4b1d3a40712a1a55119823d6ae7` | licence | distributed with `TrigKernel.cs` and `MathKernel.cs` |
 | `src/CalcDb.Values/TrigKernel.cs` | SSE2 unfused `sin`/`cos` kernels & Payne-Hanek reducer (`6121d02aef0c775947d5dc655d7fc4ccfe2144ab` via CalcVBA `trig.rs`) | 14384 | `27c91a08b24ea916e71e06d50d2c0522dafe9c038b9953bba5c950ff90f9032e` | adapted code | `CalcDb.Values.TrigKernel` (`CalcDb.Expressions`: `Sin`, `Cos`, `Tan`) |
+| `src/CalcDb.Values/MathKernel.cs` | SSE2 unfused `exp`/`ln`/`atan` kernels (`6121d02aef0c775947d5dc655d7fc4ccfe2144ab` via CalcVBA `math.rs`) | 31159 | `0d18a8eef7d85c00c2f4c1c63a37d69e6189d2f938687294fcdee34898467405` | adapted code | `CalcDb.Values.MathKernel` (`CalcDb.Expressions`: `Exp`, `Log`, `Atn`; `CalcDb.Values.FinancialKernel`: `NPer`) |

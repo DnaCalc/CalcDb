@@ -621,11 +621,14 @@ try {
             while ($todo.Count) { $n = $todo.Pop(); if ($seen.Add($n) -and $projects[$n]) { foreach ($r in $projects[$n].Refs) { $todo.Push($r) } } }
             $seen
         }
-        # Tests from the graph: a test project runs when its closure holds a changed project. A change to the build
-        # files, evidence/ or probes/ (which the replay tests read) runs every test project.
+        # Tests from the graph: a test project runs when its closure holds a changed project. A change to build files
+        # runs every test project; under -Fast, a pure evidence/probes change scopes to the probe/hygiene/replay
+        # projects (Corpus, Evidence, Expressions, Isam, Sql) plus any changed projects' direct dependents.
         $explicitTests = @($Tests)
         $testProjects = @($projects.Keys | Where-Object { $projects[$_].Dir -like 'tests/*' -and $_ -match '^CalcDb\.(.+)\.Tests$' } | Sort-Object)
-        $everything = [bool] ($changed | Where-Object { $_ -match '^(Directory\.Build\.(props|targets)|Directory\.Packages\.props|global\.json|CalcDb\.slnx|NuGet\.config)$|^(evidence|probes)/' } | Select-Object -First 1)
+        $buildFilesChanged = [bool] ($changed | Where-Object { $_ -match '^(Directory\.Build\.(props|targets)|Directory\.Packages\.props|global\.json|CalcDb\.slnx|NuGet\.config)$' } | Select-Object -First 1)
+        $probesOrEvidenceChanged = [bool] ($changed | Where-Object { $_ -match '^(evidence|probes)/' } | Select-Object -First 1)
+        $everything = $buildFilesChanged -or ($probesOrEvidenceChanged -and -not $Fast)
         $changedProjects = @($changed | ForEach-Object {
                 $path = $_
                 $projects.Keys | Where-Object { $path.StartsWith($projects[$_].Dir, [StringComparison]::OrdinalIgnoreCase) } |
@@ -642,6 +645,10 @@ try {
                     (@($projects[$_].Refs | Where-Object { $_ -in $changedProjects }).Count -gt 0) -or
                     (@($projects[$_].Linked | Where-Object { $_ -in $changed }).Count -gt 0)
                 } | Where-Object { $daoOrComTestsChanged -or $_ -ne 'CalcDb.Com.Tests' } | ForEach-Object { $_ -replace '^CalcDb\.|\.Tests$', '' })
+            if ($probesOrEvidenceChanged) {
+                $probeSuites = @('Corpus', 'Evidence', 'Expressions', 'Isam', 'Sql')
+                $graphTests = @(@($graphTests) + $probeSuites | Sort-Object -Unique)
+            }
         }
         $inFilter = if ($Solution -ne "CalcDb.slnx") {
             @((Get-Content (Join-Path $work $Solution) -Raw | ConvertFrom-Json).solution.projects | ForEach-Object { $_ -replace '\\', '/' })
@@ -652,7 +659,7 @@ try {
             $graphTests = @($graphTests | Where-Object { "tests/CalcDb.$_.Tests/CalcDb.$_.Tests.csproj" -in $inFilter })
         }
         $Tests = @(@($graphTests) + @($explicitTests) | Sort-Object -Unique)
-        $why = if ($everything) { "build files, evidence or probes changed" } elseif ($Fast) { "fast direct deps of: $($changedProjects -join ', ')" } else { "changed projects: $($changedProjects -join ', ')" }
+        $why = if ($everything) { "build files, evidence or probes changed" } elseif ($Fast -and $probesOrEvidenceChanged) { "fast probe/evidence suites" + $(if ($changedProjects.Count) { " + direct deps of: $($changedProjects -join ', ')" } else { "" }) } elseif ($Fast) { "fast direct deps of: $($changedProjects -join ', ')" } else { "changed projects: $($changedProjects -join ', ')" }
         Step "tests from the project graph: $(if ($Tests.Count) { $Tests -join ', ' } else { 'none' }) ($why)"
 
         # Build everything needed in one dotnet build call (x38g). The tests run with --no-build: any selected test
