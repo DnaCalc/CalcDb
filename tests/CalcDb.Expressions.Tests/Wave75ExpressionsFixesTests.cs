@@ -389,7 +389,22 @@ public sealed unsafe class Wave75ExpressionsFixesTests
             IsFixed = true,
             Length = 4,
         };
-        TableDefinition table = MakeMinimalTable(dt2Col, longCol);
+        var intCol = new ColumnDescriptor
+        {
+            Ordinal = 2,
+            Name = "S",
+            TypeCode = NativeTypes.Integer,
+            PhysicalNumber = 2,
+            VariableIndex = 0,
+            ColumnId = 2,
+            TypeInfo = 0,
+            Flags = 0x03,
+            ExtendedFlags = 0,
+            FixedOffset = 46,
+            IsFixed = true,
+            Length = 2,
+        };
+        TableDefinition table = MakeMinimalTable(dt2Col, longCol, intCol);
         var binder = new ExpressionRuleBinder(ctx);
 
         using IFieldDefault? dt2Def = binder.BindDefault(table, dt2Col, "Now()", out string? dt2NotAdmitted);
@@ -398,10 +413,16 @@ public sealed unsafe class Wave75ExpressionsFixesTests
         Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dt2NotAdmitted, StringComparison.Ordinal);
         Assert.DoesNotContain("non-DateTime", dt2NotAdmitted, StringComparison.OrdinalIgnoreCase);
 
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 188..190, 230..231):
+        // Now() in DefaultValue binds on Long, while unprobed Integer stays NotModelled.Function.
         using IFieldDefault? longDef = binder.BindDefault(table, longCol, "Now()", out string? longNotAdmitted);
-        Assert.Null(longDef);
-        Assert.NotNull(longNotAdmitted);
-        Assert.StartsWith("NotModelled.Function:", longNotAdmitted, StringComparison.Ordinal);
+        Assert.NotNull(longDef);
+        Assert.Null(longNotAdmitted);
+
+        using IFieldDefault? intDef = binder.BindDefault(table, intCol, "Now()", out string? intNotAdmitted);
+        Assert.Null(intDef);
+        Assert.NotNull(intNotAdmitted);
+        Assert.StartsWith("NotModelled.Function:", intNotAdmitted, StringComparison.Ordinal);
     }
 
     // -------------------------------------------------------------------------

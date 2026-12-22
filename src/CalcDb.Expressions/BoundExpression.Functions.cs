@@ -1027,10 +1027,12 @@ public sealed unsafe partial class BoundExpression
     /// <summary>
     /// Sqr, Exp, Log, Sin, Cos, Tan, Atn (r-expr-1b/num-sqr-exp-log-trig, r-expr-1b/null-propagation-functions,
     /// r-err-1b/fn-sqr-negative, r-q3-sql/constant-phase, r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb,
-    /// r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb): returns VT_R8. Null fails 3464 for Sqr/Exp/Log/Sin/Cos/Tan
-    /// (named for Atn). Sqr(&lt; 0) fails 5; Exp overflow fails 6; Log(&lt;= 0) fails 5. Sin, Cos, and Tan use the bit-exact
-    /// <see cref="TrigKernel"/> (MIT AMD win-libm SSE2 unfused kernel + Payne-Hanek reducer), refuse non-finite inputs by name,
-    /// and fail 5 (<c>Invalid procedure call</c>) for <c>|x| &gt;= 9.223372E18</c> (<c>0x43DFFFFFFDDAD230</c>).
+    /// r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb,
+    /// r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb): returns VT_R8. Null fails 3464 for
+    /// Sqr/Exp/Log/Sin/Cos/Tan (named for Atn). Sqr(&lt; 0) fails 5; Exp overflow fails 6; Log(&lt;= 0) fails 5.
+    /// Exp, Log, and Atn use the bit-exact <see cref="MathKernel"/> and Sin, Cos, and Tan use <see cref="TrigKernel"/>
+    /// (MIT AMD win-libm SSE2 unfused kernels), with Sin/Cos/Tan refusing non-finite inputs by name and failing 5
+    /// (<c>Invalid procedure call</c>) for <c>|x| &gt;= 9.223372E18</c> (<c>0x43DFFFFFFDDAD230</c>).
     /// </summary>
     private bool MathFunction(ref int sp, Instruction ins, out ScalarOutcome result)
     {
@@ -1068,7 +1070,7 @@ public sealed unsafe partial class BoundExpression
                     y = x == 0.0 ? 0.0 : Math.Sqrt(x);
                     break;
                 case ExprFunction.Exp:
-                    y = Math.Exp(x);
+                    y = MathKernel.Exp(x);
                     if (double.IsInfinity(y))
                     {
                         result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.Overflow, site, ScalarOperation.CDbl));
@@ -1081,7 +1083,7 @@ public sealed unsafe partial class BoundExpression
                         result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.InvalidProcedureCall, site, ScalarOperation.CDbl));
                         return true;
                     }
-                    y = Math.Log(x);
+                    y = MathKernel.Log(x);
                     break;
                 case ExprFunction.Sin:
                 case ExprFunction.Cos:
@@ -1107,7 +1109,7 @@ public sealed unsafe partial class BoundExpression
                     };
                     break;
                 case ExprFunction.Atn:
-                    y = Math.Atan(x);
+                    y = MathKernel.Atn(x);
                     break;
                 default:
                     LastFailure = ExpressionFailure.Open(ExpressionPhase.Evaluate, "NotModelled.Function", $"unhandled math function {ins.Function}");

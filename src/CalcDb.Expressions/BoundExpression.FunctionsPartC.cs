@@ -1334,11 +1334,15 @@ public sealed unsafe partial class BoundExpression
         }
     }
 
-    // ---- Financial: PPmt / IPmt / Pmt ----
+    // ---- Financial: FV / PV / Pmt / IPmt / PPmt / NPer / Rate / DDB / SLN / SYD ----
 
     /// <summary>
-    /// <c>PPmt(rate, per, nper, pv[, fv[, due]])</c>, <c>IPmt(...)</c>, <c>Pmt(rate, nper, pv[, fv[, due]])</c>
-    /// (r-def-expr-sql/expr-financial-ppmt-ipmt-pmt).
+    /// Bit-exact VBA/ACE financial functions (<c>FV</c>, <c>PV</c>, <c>Pmt</c>, <c>IPmt</c>, <c>PPmt</c>,
+    /// <c>NPer</c>, <c>Rate</c>, <c>DDB</c>, <c>SLN</c>, <c>SYD</c>) backed by <see cref="FinancialKernel"/>
+    /// (<c>evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb</c>,
+    /// <c>evidence/r-def-expr-sql/expr-financial-ppmt-ipmt-pmt</c>,
+    /// <c>evidence/r-expr-1/inv-number-conversion-financial</c>,
+    /// <c>evidence/r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb</c>).
     /// </summary>
     private ScalarOutcome EvalFinancial(ref int sp, Instruction ins)
     {
@@ -1364,334 +1368,57 @@ public sealed unsafe partial class BoundExpression
                 }
             }
 
+            FinancialStatus status;
+            double value;
+            int errorSlot = d;
             switch (ins.Function)
             {
                 case ExprFunction.Pmt:
-                    {
-                        double rate = args[0];
-                        double nper = args[1];
-                        double pv = args[2];
-                        double fv = n >= 4 ? args[3] : 0.0;
-                        double due = n >= 5 ? args[4] : 0.0;
-                        if (nper == 0.0)
-                        {
-                            return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
-                        }
-                        double pmt = ComputePmt(rate, nper, pv, fv, due);
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = pmt });
-                    }
+                    errorSlot = d + 1;
+                    status = FinancialKernel.TryPmt(args[0], args[1], args[2], n >= 4 ? args[3] : 0.0, n >= 5 ? args[4] : 0.0, out value);
+                    break;
                 case ExprFunction.FV:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #165): FV(rate, nper, pmt[, pv[, type]]).
-                        double rate = args[0];
-                        double nper = args[1];
-                        double pmt = args[2];
-                        double pv = n >= 4 ? args[3] : 0.0;
-                        double due = n >= 5 ? args[4] : 0.0;
-                        if (rate <= -1.0)
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        double fv = ComputeFv(rate, nper, pmt, pv, due);
-                        if (!double.IsFinite(fv))
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = fv });
-                    }
+                    status = FinancialKernel.TryFv(args[0], args[1], args[2], n >= 4 ? args[3] : 0.0, n >= 5 ? args[4] : 0.0, out value);
+                    break;
                 case ExprFunction.PV:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #169): PV(rate, nper, pmt[, fv[, type]]).
-                        double rate = args[0];
-                        double nper = args[1];
-                        double pmt = args[2];
-                        double fv = n >= 4 ? args[3] : 0.0;
-                        double due = n >= 5 ? args[4] : 0.0;
-                        if (rate <= -1.0)
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        double pv = ComputePv(rate, nper, pmt, fv, due);
-                        if (!double.IsFinite(pv))
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = pv });
-                    }
+                    status = FinancialKernel.TryPv(args[0], args[1], args[2], n >= 4 ? args[3] : 0.0, n >= 5 ? args[4] : 0.0, out value);
+                    break;
                 case ExprFunction.NPer:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #173, #177): NPer(rate, pmt, pv[, fv[, type]]).
-                        double rate = args[0];
-                        double pmt = args[1];
-                        double pv = args[2];
-                        double fv = n >= 4 ? args[3] : 0.0;
-                        double due = n >= 5 ? args[4] : 0.0;
-                        if (rate <= -1.0)
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        double res;
-                        if (rate == 0.0)
-                        {
-                            if (pmt == 0.0)
-                            {
-                                return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
-                            }
-                            res = (-fv - pv) / pmt;
-                        }
-                        else
-                        {
-                            double dFactor = due != 0.0 ? 1.0 + rate : 1.0;
-                            double pmtRate = pmt * dFactor / rate;
-                            double num = -fv + pmtRate;
-                            double den = pv + pmtRate;
-                            if (!((num > 0.0 && den > 0.0) || (num < 0.0 && den < 0.0)))
-                            {
-                                return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                            }
-                            res = (Math.Log(Math.Abs(num)) - Math.Log(Math.Abs(den))) / Math.Log(1.0 + rate);
-                        }
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                    }
+                    status = FinancialKernel.TryNPer(args[0], args[1], args[2], n >= 4 ? args[3] : 0.0, n >= 5 ? args[4] : 0.0, out value);
+                    break;
                 case ExprFunction.Rate:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #181, #185): Rate(nper, pmt, pv[, fv[, type[, guess]]]).
-                        double nper = args[0];
-                        double pmt = args[1];
-                        double pv = args[2];
-                        double fv = n >= 4 ? args[3] : 0.0;
-                        double due = n >= 5 ? args[4] : 0.0;
-                        double guess = n >= 6 ? args[5] : 0.1;
-                        if (nper <= 0.0 || !TryComputeRate(nper, pmt, pv, fv, due, guess, out double rateResult))
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = rateResult });
-                    }
+                    status = FinancialKernel.TryRate(args[0], args[1], args[2], n >= 4 ? args[3] : 0.0, n >= 5 ? args[4] : 0.0, n >= 6 ? args[5] : 0.1, out value);
+                    break;
                 case ExprFunction.DDB:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #193): DDB(cost, salvage, life, period[, factor]).
-                        double cost = args[0];
-                        double salvage = args[1];
-                        double life = args[2];
-                        double period = args[3];
-                        double factor = n >= 5 ? args[4] : 2.0;
-                        if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life || factor <= 0.0)
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        double res = ComputeDdb(cost, salvage, life, period, factor);
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                    }
+                    status = FinancialKernel.TryDdb(args[0], args[1], args[2], args[3], n >= 5 ? args[4] : 2.0, out value);
+                    break;
                 case ExprFunction.SLN:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #197): SLN(cost, salvage, life).
-                        double cost = args[0];
-                        double salvage = args[1];
-                        double life = args[2];
-                        if (life <= 0.0)
-                        {
-                            return FailAce(_descriptors[d + 2], AceError.InvalidProcedureCall);
-                        }
-                        double res = (cost - salvage) / life;
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                    }
+                    errorSlot = d + 2;
+                    status = FinancialKernel.TrySln(args[0], args[1], args[2], out value);
+                    break;
                 case ExprFunction.SYD:
-                    {
-                        // r-expr-1/inv-number-conversion-financial (723a60fdb5.a1 #201): SYD(cost, salvage, life, period).
-                        double cost = args[0];
-                        double salvage = args[1];
-                        double life = args[2];
-                        double period = args[3];
-                        if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || period <= 0.0 || period > life)
-                        {
-                            return FailAce(_descriptors[d], AceError.InvalidProcedureCall);
-                        }
-                        double res = (cost - salvage) * (life - period + 1.0) * 2.0 / (life * (life + 1.0));
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                    }
+                    status = FinancialKernel.TrySyd(args[0], args[1], args[2], args[3], out value);
+                    break;
+                case ExprFunction.IPmt:
+                    errorSlot = d + 1;
+                    status = FinancialKernel.TryIPmt(args[0], args[1], args[2], args[3], n >= 5 ? args[4] : 0.0, n >= 6 ? args[5] : 0.0, out value);
+                    break;
                 default:
-                    {
-                        double rate = args[0];
-                        double per = args[1];
-                        double nper = args[2];
-                        double pv = args[3];
-                        double fv = n >= 5 ? args[4] : 0.0;
-                        double due = n >= 6 ? args[5] : 0.0;
-                        if (nper <= 0.0 || per <= 0.0 || per >= nper + 1.0)
-                        {
-                            return FailAce(_descriptors[d + 1], AceError.InvalidProcedureCall);
-                        }
-                        double pmt = ComputePmt(rate, nper, pv, fv, due);
-                        double ipmt = ComputeIPmt(rate, per, pv, pmt, due);
-                        double res = ins.Function == ExprFunction.IPmt ? ipmt : pmt - ipmt;
-                        return ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = res });
-                    }
+                    errorSlot = d + 1;
+                    status = FinancialKernel.TryPPmt(args[0], args[1], args[2], args[3], n >= 5 ? args[4] : 0.0, n >= 6 ? args[5] : 0.0, out value);
+                    break;
             }
+            return status switch
+            {
+                FinancialStatus.Ok => ScalarOutcome.Of(new NativeVariant { Vt = (ushort)VarType.R8, Double = value }),
+                FinancialStatus.Overflow => FailAce(_descriptors[errorSlot], AceError.Overflow),
+                FinancialStatus.DivisionByZero => FailAce(_descriptors[errorSlot], AceError.DivisionByZero),
+                _ => FailAce(_descriptors[errorSlot], AceError.InvalidProcedureCall),
+            };
         }
         finally
         {
             ReleaseArgs(ref sp, first);
-        }
-    }
-
-    private static double ComputeFv(double rate, double nper, double pmt, double pv, double due)
-    {
-        if (rate == 0.0)
-        {
-            return -pv - (pmt * nper);
-        }
-        double d = due != 0.0 ? 1.0 + rate : 1.0;
-        double factor = Math.Pow(1.0 + rate, nper);
-        return (-pv * factor) - (pmt * d * (factor - 1.0) / rate);
-    }
-
-    private static double ComputePv(double rate, double nper, double pmt, double fv, double due)
-    {
-        if (rate == 0.0)
-        {
-            return -fv - (pmt * nper);
-        }
-        double d = due != 0.0 ? 1.0 + rate : 1.0;
-        double factor = Math.Pow(1.0 + rate, nper);
-        return (-fv - (pmt * d * (factor - 1.0) / rate)) / factor;
-    }
-
-    private static double EvalRateResidual(double r, double nper, double pmt, double pv, double fv, double due)
-    {
-        if (r == 0.0)
-        {
-            return pv + (pmt * nper) + fv;
-        }
-        double factor = Math.Pow(r + 1.0, nper);
-        double dFactor = due != 0.0 ? 1.0 + r : 1.0;
-        return (pv * factor) + (pmt * dFactor * (factor - 1.0) / r) + fv;
-    }
-
-    private static bool TryComputeRate(double nper, double pmt, double pv, double fv, double due, double guess, out double rate)
-    {
-        rate = 0.0;
-        if (pmt == 0.0 && pv == 0.0 && fv == 0.0)
-        {
-            return false;
-        }
-        // VBA/ACE Rate uses the secant method (r-expr-1/inv-number-conversion-financial #181, #185).
-        // Stopping on scale-invariant |next - r1| < 1e-7 matches ACE's exact IEEE-754 bits (0x3f9dee162ada59c3
-        // for Rate(12, -100, 1000)) without failing on very large or very small cash flows.
-        double r0 = guess;
-        if (r0 <= -1.0)
-        {
-            return false;
-        }
-        double y0 = EvalRateResidual(r0, nper, pmt, pv, fv, due);
-        double r1 = y0 > 0.0
-            ? r0 / 2.0
-            : (r0 * 2.0 > -1.0 ? r0 * 2.0 : (r0 - 1.0) / 2.0);
-        if (r1 == r0)
-        {
-            r1 = r0 + 1e-5;
-        }
-        if (r1 <= -1.0)
-        {
-            return false;
-        }
-        double y1 = EvalRateResidual(r1, nper, pmt, pv, fv, due);
-        for (int iter = 0; iter < 40; iter++)
-        {
-            if (y1 == y0)
-            {
-                r0 = r1 > r0 ? r0 - 1e-5 : r0 + 1e-5;
-                if (r0 <= -1.0)
-                {
-                    return false;
-                }
-                y0 = EvalRateResidual(r0, nper, pmt, pv, fv, due);
-                if (y1 == y0)
-                {
-                    return false;
-                }
-            }
-            double next = r1 - ((r1 - r0) * y1 / (y1 - y0));
-            if (!double.IsFinite(next) || next <= -1.0)
-            {
-                return false;
-            }
-            double yNext = EvalRateResidual(next, nper, pmt, pv, fv, due);
-            if (!double.IsFinite(yNext))
-            {
-                return false;
-            }
-            if (Math.Abs(next - r1) < 1e-7)
-            {
-                rate = next;
-                return true;
-            }
-            r0 = r1;
-            y0 = y1;
-            r1 = next;
-            y1 = yNext;
-        }
-        return false;
-    }
-
-    private static double ComputeDdb(double cost, double salvage, double life, double period, double factor)
-    {
-        if (cost <= salvage)
-        {
-            return 0.0;
-        }
-        double rate = factor / life;
-        if (rate >= 1.0)
-        {
-            return period <= 1.0 ? cost - salvage : 0.0;
-        }
-        double priorTotal = cost * (1.0 - Math.Pow(1.0 - rate, period - 1.0));
-        double currentTotal = cost * (1.0 - Math.Pow(1.0 - rate, period));
-        double maxTotal = cost - salvage;
-        if (priorTotal >= maxTotal)
-        {
-            return 0.0;
-        }
-        if (currentTotal > maxTotal)
-        {
-            currentTotal = maxTotal;
-        }
-        return currentTotal - priorTotal;
-    }
-
-    private static double ComputePmt(double rate, double nper, double pv, double fv, double due)
-    {
-        if (rate == 0.0)
-        {
-            return (-fv - pv) / nper;
-        }
-        double d = due != 0.0 ? 1.0 + rate : 1.0;
-        double factor = Math.Pow(1.0 + rate, nper);
-        return (-fv - pv * factor) / (d * (factor - 1.0)) * rate;
-    }
-
-    private static double ComputeIPmt(double rate, double per, double pv, double pmt, double due)
-    {
-        if (rate == 0.0)
-        {
-            return 0.0;
-        }
-        if (due != 0.0)
-        {
-            if (per == 1.0)
-            {
-                return 0.0;
-            }
-            double f1 = Math.Pow(1.0 + rate, per - 2.0);
-            double f2 = Math.Pow(1.0 + rate, per - 1.0);
-            return (-pv * f1 * rate) - (pmt * (f2 - 1.0));
-        }
-        else
-        {
-            double f = Math.Pow(1.0 + rate, per - 1.0);
-            // r-def-expr-sql/expr-financial-ppmt-ipmt-pmt (#99, #183): avoid outer unary negation so
-            // PPmt(0.05/12, 1, 12, 0) keeps -0.0 and PPmt(1E-300, 1, 12, 10000) keeps -NaN (0xFFF8000000000000).
-            return (-pv * f * rate) - (pmt * (f - 1.0));
         }
     }
 

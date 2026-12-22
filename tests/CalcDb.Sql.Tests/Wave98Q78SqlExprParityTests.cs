@@ -199,11 +199,17 @@ public sealed unsafe class Wave98Q78SqlExprParityTests
         AssertOpenAceError(db, "SELECT CDec(Null, 2) AS V FROM One", 94);
         AssertOpenAceError(db, "SELECT CDec('abc', 2) AS V FROM One", 3464);
 
-        // Unprobed neighbours guarded cleanly per Gate 4 review: non-literal arg2 and Decimal overflow stay NotModelled.
-        using (BoundSelect? nonLitPlan = BoundSelect.Prepare("SELECT CDec(5, 1/0) AS V FROM One", db, out SqlFailure? nonLitFail))
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 166..170):
+        // non-literal arg2 in standalone SQL 2-arg CDec returns dbLong (Type 4) VT_I4 0; Decimal overflow stays NotModelled.
+        using (BoundSelect? nonLitPlan = BoundSelect.Prepare("SELECT CDec(5, 1 + 1) AS V FROM One", db, out SqlFailure? nonLitFail))
         {
-            Assert.Null(nonLitPlan);
-            Assert.True(nonLitFail!.IsNotModelled, nonLitFail.ToString());
+            Assert.Null(nonLitFail);
+            Assert.Equal(4, nonLitPlan!.Columns[0].FieldType);
+            using SelectCursor? nonLitRs = SelectCursor.Open(nonLitPlan, db, ResultKind.Snapshot, out SqlFailure? nonLitOpenFail);
+            Assert.Null(nonLitOpenFail);
+            Assert.True(nonLitRs!.Read(0, out NativeVariant v, out SqlFailure? rf), rf?.ToString());
+            Assert.Equal((ushort)VarType.I4, v.Vt);
+            Assert.Equal(0L, v.Int64);
         }
         using (BoundSelect? ovfPlan = BoundSelect.Prepare("SELECT CDec(1E30, 2) AS V FROM One", db, out SqlFailure? ovfBindFail))
         {

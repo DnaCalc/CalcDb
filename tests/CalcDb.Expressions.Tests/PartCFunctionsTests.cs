@@ -247,20 +247,29 @@ public sealed class PartCFunctionsTests
     }
 
     [Fact]
-    public void ColumnHistory_fails_3085_in_query_and_stays_NotModelled_in_Find()
+    public void ColumnHistory_fails_3085_in_query_and_3072_in_Find()
     {
         // evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb call 125: ColumnHistory in SQL query fails 3085.
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 call 144):
+        // ColumnHistory in FindFirst fails 3072 "Unknown function name"; unprobed DefaultValue stays NotModelled.Function.
         AssertBindAce("ColumnHistory('T', 'M', 'ID=1')", 3085, FreshQueryContext());
+        AssertBindAce("ColumnHistory('T', 'M', 'ID=1')", 3072, FreshFindContext());
 
+        var dvCtx = new ExpressionContext(
+            1033,
+            TextCompareMode.Database,
+            DatabaseCollation.For(new TextSortOrder(0x0409, 0, 0)),
+            ExpressionUse.DefaultValue,
+            HostTextOrder(1033));
         using ExpressionSyntax chSyntax = ExpressionSyntax.Parse("ColumnHistory('T', 'M', 'ID=1')");
         Assert.Null(chSyntax.Failure);
-        using BoundExpression? chFind = BoundExpression.Bind(chSyntax, Schema, FreshFindContext(), out ExpressionFailure? chFindFail);
-        Assert.Null(chFind);
-        Assert.Equal("NotModelled.Function", chFindFail?.NotModelled);
+        using BoundExpression? chDv = BoundExpression.Bind(chSyntax, Schema, dvCtx, out ExpressionFailure? chDvFail);
+        Assert.Null(chDv);
+        Assert.Equal("NotModelled.Function", chDvFail?.NotModelled);
     }
 
     [Fact]
-    public void Host_clock_Date_Now_Time_and_Timer_evaluate_deterministically_while_nonTimer_ValidationRule_stays_refused()
+    public void Host_clock_Date_Now_Time_and_Timer_evaluate_deterministically_including_ValidationRule()
     {
         // evidence/r-wire/expr-clock-random (calls 4..5, 9..10), r-expr-1b/info-result-vartype-text-date (calls 171..182):
         // Date(), Now(), Time() bind in Query and Find and return VT_DATE (VarType 7, TypeName "Date").
@@ -310,7 +319,8 @@ public sealed class PartCFunctionsTests
             Assert.Equal("NotModelled.FunctionArity", badFindFail?.NotModelled);
         }
 
-        // ExpressionUse.ValidationRule keeps Date()/Now()/Time() as NotModelled.Function (no ValidationRule clock record for them).
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 196..206, 220, 225..229):
+        // ExpressionUse.ValidationRule admits Date()/Now()/Time().
         var vrCtx = new ExpressionContext(
             1033,
             TextCompareMode.Database,
@@ -321,8 +331,10 @@ public sealed class PartCFunctionsTests
         {
             using ExpressionSyntax vrSyntax = ExpressionSyntax.Parse(call);
             using BoundExpression? vrExpr = BoundExpression.Bind(vrSyntax, Schema, vrCtx, out ExpressionFailure? vrFail);
-            Assert.Null(vrExpr);
-            Assert.Equal("NotModelled.Function", vrFail?.NotModelled);
+            Assert.Null(vrFail);
+            Assert.NotNull(vrExpr);
+            Assert.True(vrExpr!.Evaluate(EmptyRow.Instance), vrExpr.LastFailure?.ToString());
+            Assert.Equal((ushort)VarType.Date, vrExpr.Value.Vt);
         }
 
         // r-q72-polish-ready-gate/timer-find-ado-dao-defaults-accdb (#19/#27/#36/#41-#45/#58/#62/#74/#82-#93),
