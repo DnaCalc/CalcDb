@@ -37,8 +37,11 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
     private const string AceProvider = "Microsoft.ACE.OLEDB.12.0";
     private const string AceSource = "Microsoft Access Database Engine";
     private const int AdUseServer = 2;
+    private const int AdUseClient = 3;
     private const int AdOpenKeyset = 1;
+    private const int AdOpenStatic = 3;
     private const int AdLockOptimistic = 3;
+    private const int AdLockBatchOptimistic = 4;
     private const int AdCmdText = 1;
     private const int AdCmdTableDirect = 512;
     private const int AdSeek = 4194304;
@@ -689,6 +692,192 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             OkVoid(Method(db0, "Close"));
         }
         return path;
+    }
+
+    // =========================================================================
+    // Wave 170: ADO client-cursor batch-optimistic Clone() Collect(VT_I4) GET
+    // =========================================================================
+
+    [Fact]
+    public void Ado_client_batch_clone_collect_and_deleted_row_replay()
+    {
+        // Replays evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb/r-q93-ready-gate.ado-batch-edits-kept-pages-discriminator-accdb.1c60aa37fc.a1.json
+        // calls 4..106 (focusing on calls 49..105: Filter=1, Filter=3, Clone(), cl.Filter, cl.RecordCount, cl.Status, cl.Collect(0), cl.Collect(1)).
+        string accdbPath = Path.Combine(_tempDir, "q93-p4-batch.accdb");
+        DBEngineObject eng = CreateDaoEngine();
+        DatabaseObject db0 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", accdbPath, ";LANGID=0x0409;CP=1252;COUNTRY=0", 128)));
+        OkVoid(Method(db0, "Execute", "CREATE TABLE W (Id LONG CONSTRAINT PK_W PRIMARY KEY, V LONG, Name TEXT(20))", 128));
+        OkVoid(Method(db0, "Execute", "INSERT INTO W (Id, V, Name) VALUES (1, 10, 'one')", 128));
+        OkVoid(Method(db0, "Execute", "INSERT INTO W (Id, V, Name) VALUES (2, 20, 'two')", 128));
+        OkVoid(Method(db0, "Execute", "INSERT INTO W (Id, V, Name) VALUES (3, 30, 'three')", 128));
+        OkVoid(Method(db0, "Execute", "INSERT INTO W (Id, V, Name) VALUES (4, 40, 'four')", 128));
+        OkVoid(Method(db0, "Close"));
+
+        AdoConnectionObject cn = OpenAdo(accdbPath);
+        try
+        {
+            AdoRecordsetObject rs = CreateAdoRecordset();
+            OkVoid(Put(rs, "CursorLocation", AdUseClient));
+            OkVoid(Method(rs, "Open", "SELECT Id, V, Name FROM W ORDER BY Id", cn, AdOpenStatic, AdLockBatchOptimistic, AdCmdText));
+            Assert.Equal(4, Int32Val(Get(rs, "RecordCount")));
+
+            DispatchObject fs = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+            DispatchObject fId = Recover<DispatchObject>(Ok(Get(fs, "Item", "Id")));
+            DispatchObject fV = Recover<DispatchObject>(Ok(Get(fs, "Item", "V")));
+            DispatchObject fN = Recover<DispatchObject>(Ok(Get(fs, "Item", "Name")));
+
+            // Stage modified row 1, deleted row 2, modified row 3, new row 5 (calls 32..49).
+            OkVoid(Put(fV, "Value", 11));
+            OkVoid(Put(fN, "Value", "one_mod"));
+            OkVoid(Method(rs, "Update"));
+            Assert.Equal(2, Int32Val(Get(rs, "Status")));
+
+            OkVoid(Method(rs, "MoveNext"));
+            OkVoid(Method(rs, "Delete", 1));
+            Assert.Equal(4, Int32Val(Get(rs, "Status")));
+
+            OkVoid(Method(rs, "MoveNext"));
+            OkVoid(Put(fV, "Value", 33));
+            OkVoid(Put(fN, "Value", "three_mod"));
+            OkVoid(Method(rs, "Update"));
+            Assert.Equal(2, Int32Val(Get(rs, "Status")));
+
+            OkVoid(Method(rs, "AddNew"));
+            OkVoid(Put(fId, "Value", 5));
+            OkVoid(Put(fV, "Value", 50));
+            OkVoid(Put(fN, "Value", "five"));
+            OkVoid(Method(rs, "Update"));
+            Assert.Equal(1, Int32Val(Get(rs, "Status")));
+
+            // Filter = adFilterPendingRecords (1) (calls 50..76).
+            OkVoid(Put(rs, "Filter", 1));
+            Assert.Equal(4, Int32Val(Get(rs, "RecordCount")));
+
+            Assert.False(BoolVal(Get(rs, "EOF")));
+            Assert.Equal(2, Int32Val(Get(rs, "Status")));
+            Assert.Equal(1, Int32Val(Get(fId, "Value")));
+            Assert.Equal(11, Int32Val(Get(fV, "Value")));
+            Assert.Equal("one_mod", StrVal(Get(fN, "Value")));
+            OkVoid(Method(rs, "MoveNext"));
+
+            Assert.False(BoolVal(Get(rs, "EOF")));
+            Assert.Equal(4, Int32Val(Get(rs, "Status")));
+            Failure delFieldFail = Fail(Get(fId, "Value"));
+            Assert.Equal(unchecked((int)0x80040E23), delFieldFail.Scode);
+            Assert.Equal("Microsoft Cursor Engine", delFieldFail.Source);
+            Assert.Equal("Row handle referred to a deleted row or a row marked for deletion.", delFieldFail.Description);
+            Assert.True(delFieldFail.PublishesErrorInfo);
+            Failure delCollectFail = Fail(Get(rs, "Collect", 0));
+            Assert.Equal(unchecked((int)0x80040E23), delCollectFail.Scode);
+            Assert.Equal("Microsoft Cursor Engine", delCollectFail.Source);
+            Assert.Equal("Row handle referred to a deleted row or a row marked for deletion.", delCollectFail.Description);
+            Assert.True(delCollectFail.PublishesErrorInfo);
+            OkVoid(Method(rs, "MoveNext"));
+
+            Assert.False(BoolVal(Get(rs, "EOF")));
+            Assert.Equal(2, Int32Val(Get(rs, "Status")));
+            Assert.Equal(3, Int32Val(Get(fId, "Value")));
+            Assert.Equal(33, Int32Val(Get(fV, "Value")));
+            Assert.Equal("three_mod", StrVal(Get(fN, "Value")));
+            OkVoid(Method(rs, "MoveNext"));
+
+            Assert.False(BoolVal(Get(rs, "EOF")));
+            Assert.Equal(1, Int32Val(Get(rs, "Status")));
+            Assert.Equal(5, Int32Val(Get(fId, "Value")));
+            Assert.Equal(50, Int32Val(Get(fV, "Value")));
+            Assert.Equal("five", StrVal(Get(fN, "Value")));
+            OkVoid(Method(rs, "MoveNext"));
+            Assert.True(BoolVal(Get(rs, "EOF")));
+
+            // Filter = adFilterFetchedRecords (3), then back to 1 (calls 77..79).
+            OkVoid(Put(rs, "Filter", 3));
+            Assert.Equal(4, Int32Val(Get(rs, "RecordCount")));
+            OkVoid(Put(rs, "Filter", 1));
+
+            // Clone() and iterate cl.Status + cl.Collect(0) + cl.Collect(1) (calls 80..105).
+            AdoRecordsetObject cl = Recover<AdoRecordsetObject>(Ok(Method(rs, "Clone")));
+            Assert.Equal(0, Int32Val(Get(cl, "Filter")));
+            Assert.Equal(4, Int32Val(Get(cl, "RecordCount")));
+
+            (int status, int id, int v)[] expected =
+            [
+                (2, 1, 11),
+                (2, 3, 33),
+                (8, 4, 40),
+                (1, 5, 50),
+            ];
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert.False(BoolVal(Get(cl, "EOF")));
+                Assert.Equal(expected[i].status, Int32Val(Get(cl, "Status")));
+                Assert.Equal(expected[i].id, Int32Val(Get(cl, "Collect", 0)));
+                Assert.Equal(expected[i].v, Int32Val(Get(cl, "Collect", 1)));
+                OkVoid(Method(cl, "MoveNext"));
+            }
+            Assert.True(BoolVal(Get(cl, "EOF")));
+
+            // Negative boundary at EOF.
+            AssertNotModelled(Get(cl, "Collect", 0), "NotModelled.AdoCollectError");
+
+            // cl.Filter = 1 -> RecordCount = 4 (calls 104..105); deleted row at index 1 preserves 0x80040E23.
+            OkVoid(Put(cl, "Filter", 1));
+            Assert.Equal(4, Int32Val(Get(cl, "RecordCount")));
+            OkVoid(Method(cl, "MoveNext"));
+            Assert.Equal(4, Int32Val(Get(cl, "Status")));
+            Failure clDelFail = Fail(Get(cl, "Collect", 0));
+            Assert.Equal(unchecked((int)0x80040E23), clDelFail.Scode);
+            Assert.Equal("Microsoft Cursor Engine", clDelFail.Source);
+            Assert.Equal("Row handle referred to a deleted row or a row marked for deletion.", clDelFail.Description);
+
+            // Negative boundaries on cl: non-VT_I4 index, out-of-range ordinal, Put Collect, editing row.
+            OkVoid(Put(cl, "Filter", 0));
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(cl, "Collect", "Id")).Kind);
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(cl, "Collect", (short)0)).Kind);
+            AssertNotModelled(Get(cl, "Collect", 99), "NotModelled.AdoCollectError");
+            AssertNotModelled(Get(cl, "Collect", -1), "NotModelled.AdoCollectError");
+            Assert.Equal(FailureKind.NotImplemented, Fail(Put(cl, "Collect", 0, 123)).Kind);
+
+            DispatchObject clFs = Recover<DispatchObject>(Ok(Get(cl, "Fields")));
+            DispatchObject clFV = Recover<DispatchObject>(Ok(Get(clFs, "Item", "V")));
+            OkVoid(Put(clFV, "Value", 999));
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(cl, "Collect", 0)).Kind);
+            OkVoid(Method(cl, "CancelUpdate"));
+
+            OkVoid(Method(cl, "Close"));
+            OkVoid(Method(rs, "Close"));
+
+            // Negative boundary: client non-batch cursor (LockType=3 adLockOptimistic) stays refused.
+            AdoRecordsetObject rsOpt = CreateAdoRecordset();
+            OkVoid(Put(rsOpt, "CursorLocation", AdUseClient));
+            OkVoid(Method(rsOpt, "Open", "SELECT Id, V, Name FROM W ORDER BY Id", cn, AdOpenStatic, AdLockOptimistic, AdCmdText));
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(rsOpt, "Collect", 0)).Kind);
+            OkVoid(Method(rsOpt, "Close"));
+        }
+        finally
+        {
+            OkVoid(Method(cn, "Close"));
+        }
+
+        // Negative boundary: Jet 4 MDB client batch cursor (3, 3, 4) stays refused.
+        string mdbPath = Path.Combine(_tempDir, "q93-p4-batch.mdb");
+        DatabaseObject mdb0 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", mdbPath, ";LANGID=0x0409;CP=1252;COUNTRY=0", 64)));
+        OkVoid(Method(mdb0, "Execute", "CREATE TABLE W (Id LONG CONSTRAINT PK_W PRIMARY KEY, V LONG, Name TEXT(20))", 128));
+        OkVoid(Method(mdb0, "Execute", "INSERT INTO W (Id, V, Name) VALUES (1, 10, 'one')", 128));
+        OkVoid(Method(mdb0, "Close"));
+
+        AdoConnectionObject cnMdb = OpenAdo(mdbPath);
+        try
+        {
+            AdoRecordsetObject rsMdb = CreateAdoRecordset();
+            OkVoid(Put(rsMdb, "CursorLocation", AdUseClient));
+            OkVoid(Method(rsMdb, "Open", "SELECT Id, V, Name FROM W ORDER BY Id", cnMdb, AdOpenStatic, AdLockBatchOptimistic, AdCmdText));
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(rsMdb, "Collect", 0)).Kind);
+            OkVoid(Method(rsMdb, "Close"));
+        }
+        finally
+        {
+            OkVoid(Method(cnMdb, "Close"));
+        }
     }
 
     private DBEngineObject CreateDaoEngine()

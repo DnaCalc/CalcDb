@@ -169,11 +169,36 @@ public sealed class Wave101DaoOpenErrorsTests : ComManagedTestBase
         Assert.Equal(0, Int32Value(Ok(Get(db, "RecordsAffected"))));
         AssertLastEngineError(eng, 3251, "DAO.Database", msg3251);
 
-        // Refused unprobed neighbours: columnless INSERT INTO T IN '...' (r-def-cat-txn/link-select-in-clause-forms gave 3352),
-        // missing [;DATABASE=...].T, and non-snapshot OpenRecordset on IN '...'.
-        Failure noColsInsert = Fail(Method(db, "Execute", $"INSERT INTO T IN '{srcPath}' SELECT ID + 100, V, S FROM T IN '{srcPath}'"));
-        Assert.Equal(FailureKind.NotModelled, noColsInsert.Kind);
-        Assert.StartsWith("NotModelled.ExternalDatabaseAction:", noColsInsert.Description, StringComparison.Ordinal);
+        // evidence/r-def-cat-txn/link-select-in-clause-forms (9488b2e273.a1 call 57, programPath 32):
+        // Columnless INSERT INTO T IN '...' SELECT ID + 100, V, S FROM T IN '...' -> DAO 3352, RecordsAffected = 0.
+        const string msg3352 = "No destination field name in INSERT INTO statement (ID + 100).";
+        AssertExactDaoFailure(
+            Method(db, "Execute", $"INSERT INTO T IN '{srcPath}' SELECT ID + 100, V, S FROM T IN '{srcPath}'"),
+            3352,
+            "DAO.Database",
+            msg3352);
+        Assert.Equal(0, Int32Value(Ok(Get(db, "RecordsAffected"))));
+        AssertLastEngineError(eng, 3352, "DAO.Database", msg3352);
+
+        // Refused unprobed neighbours for columnless INSERT INTO ... IN '...':
+        // all bare field names, aliased expression, star projection, Options=128, and missing target file stay NotModelled.ExternalDatabaseAction.
+        string[] refusedColumnlessInserts =
+        [
+            $"INSERT INTO T IN '{srcPath}' SELECT ID, V, S FROM T IN '{srcPath}'",
+            $"INSERT INTO T IN '{srcPath}' SELECT ID + 100 AS ID, V, S FROM T IN '{srcPath}'",
+            $"INSERT INTO T IN '{srcPath}' SELECT * FROM T IN '{srcPath}'",
+            $"INSERT INTO T IN '{missingPath}' SELECT ID + 100, V, S FROM T IN '{srcPath}'",
+        ];
+        foreach (string sql in refusedColumnlessInserts)
+        {
+            Failure refusedInsert = Fail(Method(db, "Execute", sql));
+            Assert.Equal(FailureKind.NotModelled, refusedInsert.Kind);
+            Assert.StartsWith("NotModelled.ExternalDatabaseAction:", refusedInsert.Description, StringComparison.Ordinal);
+        }
+
+        Failure noColsOpt128 = Fail(Method(db, "Execute", $"INSERT INTO T IN '{srcPath}' SELECT ID + 100, V, S FROM T IN '{srcPath}'", 128));
+        Assert.Equal(FailureKind.NotModelled, noColsOpt128.Kind);
+        Assert.StartsWith("NotModelled.ExternalDatabaseAction:", noColsOpt128.Description, StringComparison.Ordinal);
 
         Failure missingBracketDot = Fail(Method(db, "OpenRecordset", $"SELECT * FROM [;DATABASE={missingPath}].T ORDER BY ID", DbOpenSnapshot));
         Assert.Equal(FailureKind.NotModelled, missingBracketDot.Kind);
@@ -208,6 +233,14 @@ public sealed class Wave101DaoOpenErrorsTests : ComManagedTestBase
         Failure mdbExternal = Fail(Method(db, "OpenRecordset", $"SELECT * FROM T IN '{mdbSrcPath}' ORDER BY ID", DbOpenSnapshot));
         Assert.Equal(FailureKind.NotModelled, mdbExternal.Kind);
         Assert.StartsWith("NotModelled.ExternalSource:", mdbExternal.Description, StringComparison.Ordinal);
+
+        // Refused neighbour: Jet 4 MDB host executing columnless INSERT INTO T IN '<mdb>' SELECT ID + 100 ... stays NotModelled.ExternalDatabaseAction.
+        string mdbHostPath = Path.Combine(dir, "ext-mdb-host.mdb");
+        DatabaseObject mdbHost = CreateDaoDatabase(mdbHostPath, options: DbVersion40, engine: eng);
+        Failure mdbNoColsInsert = Fail(Method(mdbHost, "Execute", $"INSERT INTO T IN '{mdbSrcPath}' SELECT ID + 100, V, S FROM T IN '{mdbSrcPath}'"));
+        Assert.Equal(FailureKind.NotModelled, mdbNoColsInsert.Kind);
+        Assert.StartsWith("NotModelled.ExternalDatabaseAction:", mdbNoColsInsert.Description, StringComparison.Ordinal);
+        Ok(Method(mdbHost, "Close"));
         Assert.False(File.Exists(mdbLockPath));
 
         // Refused neighbour: self-referencing IN '<hostPath>' stays NotModelled.ExternalSource.

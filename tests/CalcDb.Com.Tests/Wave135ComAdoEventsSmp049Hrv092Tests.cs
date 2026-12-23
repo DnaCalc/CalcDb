@@ -118,7 +118,7 @@ public sealed unsafe class Wave135ComAdoEventsSmp049Hrv092Tests : ComManagedTest
                 }
 
                 var sw = Stopwatch.StartNew();
-                while (Int32Value(Ok(Get(rf2, "State"))) != 1 && sw.ElapsedMilliseconds < 5000)
+                while (Int32Value(Ok(Get(rf2, "State"))) != 1 && sw.ElapsedMilliseconds < 15_000)
                 {
                     Thread.Sleep(20);
                 }

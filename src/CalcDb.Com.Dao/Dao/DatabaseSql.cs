@@ -2160,7 +2160,23 @@ file static class ExternalInClauseRoute
                 && TryOpenSameFormatTarget(database, targetPath, out _, out _)
                 && TryOpenSameFormatTarget(database, sourcePath, out _, out _))
             {
-                return FailExternal3251(database, caller, ref recordsAffected);
+                return FailExternalDao(database, caller, 3251, DaoErrors.NotSupportedForType, ref recordsAffected);
+            }
+            return null;
+        }
+        // evidence/r-def-cat-txn/link-select-in-clause-forms (9488b2e273.a1 call 57, programPath 32):
+        // Options=0 ACCDB columnless INSERT INTO T IN '<file>' SELECT <expr with unaliased non-field>, ... FROM T IN '<file>'
+        // fails DAO 3352 ("No destination field name in INSERT INTO statement (<expr>).", DAO.Database, jeterr40.chm, 5003352, no IErrorInfo).
+        if (options == 0
+            && database.Profile.IsAce
+            && TryParseInsertWithoutColumnsAndIn(sql, out string noColsTargetPath, out string noColsSourcePath, out string unnamedExpr))
+        {
+            if (IsExternalSameFormatTarget(database, noColsTargetPath, out _, out _, out _, out _, out _)
+                && IsExternalSameFormatTarget(database, noColsSourcePath, out _, out _, out _, out _, out _)
+                && TryOpenSameFormatTarget(database, noColsTargetPath, out _, out _)
+                && TryOpenSameFormatTarget(database, noColsSourcePath, out _, out _))
+            {
+                return FailExternalDao(database, caller, 3352, SqlMessages.NoDestinationFieldName(unnamedExpr), ref recordsAffected);
             }
             return null;
         }
@@ -2169,7 +2185,7 @@ file static class ExternalInClauseRoute
             if (IsExternalSameFormatTarget(database, makeSourcePath, out _, out _, out _, out _, out _)
                 && TryOpenSameFormatTarget(database, makeSourcePath, out _, out _))
             {
-                return FailExternal3251(database, caller, ref recordsAffected);
+                return FailExternalDao(database, caller, 3251, DaoErrors.NotSupportedForType, ref recordsAffected);
             }
             return null;
         }
@@ -2180,19 +2196,19 @@ file static class ExternalInClauseRoute
             && IsExternalSameFormatTarget(database, actionPath, out _, out _, out _, out _, out _)
             && TryOpenSameFormatTarget(database, actionPath, out _, out _))
         {
-            return FailExternal3251(database, caller, ref recordsAffected);
+            return FailExternalDao(database, caller, 3251, DaoErrors.NotSupportedForType, ref recordsAffected);
         }
         return null;
     }
 
-    private static CallResult FailExternal3251(DatabaseObject database, DaoObject caller, ref RecordsAffectedState recordsAffected)
+    private static CallResult FailExternalDao(DatabaseObject database, DaoObject caller, int number, string description, ref RecordsAffectedState recordsAffected)
     {
         recordsAffected.Fail();
         if (ReferenceEquals(caller, database))
         {
             database.ClearDdlRecordsAffectedOverride();
         }
-        return caller.Fail(3251, DaoErrors.NotSupportedForType);
+        return caller.Fail(number, description);
     }
 
     private static CallResult ResolveExternalTarget(DatabaseObject database, ExternalForm form, string path, bool allowMissing3024)
@@ -2344,7 +2360,7 @@ file static class ExternalInClauseRoute
         {
             return false;
         }
-        // Require a non-empty column list inside (...) so columnless INSERT INTO T IN '...' stays refused for 3352.
+        // Require a non-empty column list inside (...) so columnless INSERT INTO T IN '...' routes to TryParseInsertWithoutColumnsAndIn (3352).
         i++;
         if (!ScanColumnList(sql, ref i))
         {
@@ -2369,6 +2385,77 @@ file static class ExternalInClauseRoute
             SkipWs(sql, ref i);
         }
         return i == sql.Length;
+    }
+
+    private static bool TryParseInsertWithoutColumnsAndIn(string sql, out string targetPath, out string sourcePath, out string unnamedExpr)
+    {
+        targetPath = "";
+        sourcePath = "";
+        unnamedExpr = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "INSERT") || !TakeWord(sql, ref i, "INTO") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i >= sql.Length || sql[i] == '(')
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "SELECT"))
+        {
+            return false;
+        }
+        int projStart = i;
+        if (!ScanToTopLevelFromWithStart(sql, ref i, out int fromStart))
+        {
+            return false;
+        }
+        string projection = sql[projStart..fromStart].Trim();
+        if (projection.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeIdentifier(sql, ref i) || !TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out sourcePath) || sourcePath.Length == 0)
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i < sql.Length && sql[i] == ';')
+        {
+            i++;
+            SkipWs(sql, ref i);
+        }
+        if (i != sql.Length)
+        {
+            return false;
+        }
+        using SelectSyntax? parsedSelect = SqlParser.Parse($"SELECT {projection} FROM __t", out _);
+        if (parsedSelect is not { Predicate: SelectPredicate.All, Top: null, IsUnion: false, Items.Count: > 0 })
+        {
+            return false;
+        }
+        foreach (SelectItem item in parsedSelect.Items)
+        {
+            if (!item.Star
+                && item.Alias is null
+                && item.Expression is { } expr
+                && expr.Syntax.Root is not { Kind: SyntaxKind.Name })
+            {
+                string text = expr.Text(parsedSelect.Source).Trim();
+                if (text.Length > 0)
+                {
+                    unnamedExpr = text;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static bool TryParseSelectIntoFromIn(string sql, out string sourcePath)
@@ -2620,8 +2707,11 @@ file static class ExternalInClauseRoute
         return path.Length > 0;
     }
 
-    private static bool ScanToTopLevelFrom(string sql, ref int i)
+    private static bool ScanToTopLevelFrom(string sql, ref int i) => ScanToTopLevelFromWithStart(sql, ref i, out _);
+
+    private static bool ScanToTopLevelFromWithStart(string sql, ref int i, out int fromStart)
     {
+        fromStart = -1;
         int depth = 0;
         bool sawProjection = false;
         while (i < sql.Length)
@@ -2637,8 +2727,10 @@ file static class ExternalInClauseRoute
                 {
                     return false;
                 }
+                int candidateStart = i;
                 if (TakeWord(sql, ref i, "FROM"))
                 {
+                    fromStart = candidateStart;
                     return true;
                 }
             }

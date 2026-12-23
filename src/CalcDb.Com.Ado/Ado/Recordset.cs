@@ -3457,6 +3457,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailChunkNavigation("Collect");
         }
+        if (_rows is ClientBatchRowSource cb)
+        {
+            return GetClientBatchCollect(cb, indexArg);
+        }
         if (_isMdb
             || _effectiveCursorLocation != 2
             || _effectiveCursorType != 1
@@ -3466,7 +3470,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             || _viewMap is not null
             || IsEditing)
         {
-            return NotImplemented("Recordset.Collect (only ACCDB server keyset (2, 1, 3) TableDirect/Text on a non-editing row is recorded in evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb)");
+            return NotImplemented("Recordset.Collect (only ACCDB server keyset (2, 1, 3) TableDirect/Text and ACCDB client batch (3, 3, 4) Text on a non-editing row are recorded in evidence/r-q93-ready-gate/ado-tabledirect-seek-conflict-and-persist-bytes-accdb and evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
         }
         if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.Bstr)
         {
@@ -3505,6 +3509,63 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Fail(readFail);
         }
         return val;
+    }
+
+    /// <summary>
+    /// <c>ADODB.Recordset.Collect(VT_I4 ordinal)</c> GET on an ACCDB client-cursor batch-optimistic (<c>3, 3, 4</c>)
+    /// <c>adCmdText</c> recordset or <c>Clone()</c> (<c>evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb</c>
+    /// <c>1c60aa37fc.a1</c> calls 83–103, programPath <c>58[0..3].{1,2}</c>): returns staged current values for
+    /// modified, unchanged, and new rows, and preserves <c>0x80040E23</c> (<c>Microsoft Cursor Engine</c>) on deleted rows
+    /// (e.g., under <c>Filter = adFilterPendingRecords</c>).
+    /// </summary>
+    private CallResult GetClientBatchCollect(ClientBatchRowSource cb, nint indexArg)
+    {
+        if (_isMdb
+            || _effectiveCursorLocation != 3
+            || _effectiveCursorType != 3
+            || _effectiveLockType != 4
+            || _openedCommandType != AdoSqlText.AdCmdText
+            || !cb.IsBatchOptimistic
+            || cb.Buffer.IsFabricated
+            || cb.IsPersisted
+            || cb.IsSavedQuery
+            || IsEditing)
+        {
+            return NotImplemented("Recordset.Collect (only ACCDB client batch (3, 3, 4) adCmdText on a non-editing non-fabricated live row is recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
+        }
+        if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.I4)
+        {
+            return NotImplemented("Recordset.Collect on client batch cursor with non-VT_I4 index (only by-value VT_I4 0-based ordinal is recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
+        }
+        int ordinal = unchecked((int)Args.Cell(indexArg)->Int64);
+        if ((uint)ordinal >= (uint)cb.Columns.Length)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCollectError",
+                "Recordset.Collect with an out-of-range ordinal has no retained ADO error record"));
+        }
+        EnsureInitialPositionRealized();
+        SyncClientBatchPosition();
+        if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCollectError",
+                "Recordset.Collect at BOF/EOF has no retained ADO error record"));
+        }
+        if (cb.ActiveRow is { HasUnpostedPut: true })
+        {
+            return NotImplemented("Recordset.Collect on client batch cursor with unposted Field.Value put before Update (not recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
+        }
+        CallResult clientRes = cb.ReadCallResult(ordinal, isClientCursor: true, out Failure? clientFail);
+        if (clientFail is not null)
+        {
+            if (clientFail is { Scode: HResultDeletedRecord })
+            {
+                ReportProviderError(AdoSqlErrors.ClientDeletedRowHandle());
+            }
+            return CallResult.Fail(clientFail);
+        }
+        return clientRes;
     }
 
     private CallResult GetIndex()
