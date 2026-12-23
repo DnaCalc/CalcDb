@@ -30,8 +30,8 @@ public sealed class Wave159N16QSortRowOrderTests
         // lg-sql-order / lu-sql-order: all ORDER BY ties match (0 RowOrder open); q26 GROUP BY K keeps non-ASCII RepresentativeSpelling refusal.
         { "r-sort-3b/lg-sql-order/r-sort-3b.lg-sql-order.4a905bc2c8.a1.json", true, false },
         { "r-sort-3b/lu-sql-order/r-sort-3b.lu-sql-order.2d90b2b7cb.a1.json", true, false },
-        // memo-order-sql: Memo ORDER BY distinct-key ties (MK / MK DESC) stay refused as NotModelled.RowOrder; Text TK / TK DESC match.
-        { "r-sort-3b/memo-order-sql/r-sort-3b.memo-order-sql.b21d54e6b3.a1.json", false, true },
+        // memo-order-sql: single-key Memo ORDER BY (MK / MK DESC) preserves storage order (+1) for ties (r-sort-3b/memo-order-sql, r-q93).
+        { "r-sort-3b/memo-order-sql/r-sort-3b.memo-order-sql.b21d54e6b3.a1.json", true, true },
         { "r-sort-3b/mix-order-c/r-sort-3b.mix-order-c.4f01f1e3a2.a1.json", true, true },
         { "r-sort-3b/mix-order-d/r-sort-3b.mix-order-d.17cd9422c2.a1.json", true, true },
         { "r-sort-3b/mix-order-n/r-sort-3b.mix-order-n.4210196bc3.a1.json", true, true },
@@ -188,11 +188,12 @@ public sealed class Wave159N16QSortRowOrderTests
     [Fact]
     public void Unrecorded_roworder_and_representative_spelling_negative_boundaries_stay_honestly_refused()
     {
-        // 1. Memo ORDER BY distinct-key ties stay refused as NotModelled.RowOrder (r-sort-3b/memo-order-sql MK / MK DESC),
-        //    while non-Memo Text TK / TK DESC on the same table match ACE 16.
+        // 1. Single-key Memo ORDER BY (MK / MK DESC) matches ACE 16 storage-order ties (r-sort-3b/memo-order-sql b21d54e6b3.a1);
+        //    multi-key Memo ORDER BY with remaining distinct-key ties stays refused as NotModelled.RowOrder.
         var memoDb = new SqlFixture(Sort3bMemoSha);
-        AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK", ResultKind.Snapshot);
-        AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK DESC", ResultKind.Snapshot);
+        Assert.Equal([1, 2, 3, 4, 6, 7, 8, 9, 13, 14, 15, 10, 11, 12, 5, 17, 16], ReadInts(memoDb, "SELECT ID FROM MM ORDER BY MK", ResultKind.Snapshot));
+        Assert.Equal([16, 17, 5, 12, 10, 11, 6, 7, 8, 9, 13, 14, 15, 3, 4, 2, 1], ReadInts(memoDb, "SELECT ID FROM MM ORDER BY MK DESC", ResultKind.Snapshot));
+        AssertRowOrderRefused(memoDb, "SELECT ID FROM MM ORDER BY MK, TK", ResultKind.Snapshot);
         Assert.Equal(17, ReadInts(memoDb, "SELECT ID FROM MM ORDER BY TK", ResultKind.Snapshot).Count);
         Assert.Equal(17, ReadInts(memoDb, "SELECT ID FROM MM ORDER BY TK DESC", ResultKind.Snapshot).Count);
 

@@ -346,7 +346,7 @@ public sealed class Wave23CatSqlIdxDdlTests
         { "r-sort-3b/mix-order-r", Sort3bMixSha, ["SELECT ID FROM MR ORDER BY K, V1", "SELECT ID FROM MR ORDER BY V1, K", "SELECT ID FROM MR ORDER BY K DESC, V1", "SELECT ID FROM MR ORDER BY K, V1 DESC", "SELECT ID FROM MR ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/mix-order-y", Sort3bMixSha, ["SELECT ID FROM MY ORDER BY K, V1", "SELECT ID FROM MY ORDER BY V1, K", "SELECT ID FROM MY ORDER BY K DESC, V1", "SELECT ID FROM MY ORDER BY K, V1 DESC", "SELECT ID FROM MY ORDER BY K DESC, V1 DESC"] },
         { "r-sort-3b/lg-sql-order", Sort3bLgSha, ["SELECT ID FROM T ORDER BY K", "SELECT ID FROM T ORDER BY K DESC", "SELECT TOP 5 ID FROM T ORDER BY K", "SELECT TOP 5 ID FROM T ORDER BY K DESC", "SELECT ID FROM T0 ORDER BY K", "SELECT ID FROM T0 ORDER BY K DESC"] },
-        { "r-sort-3b/memo-order-sql", Sort3bMemoSha, ["SELECT ID FROM MM ORDER BY TK", "SELECT ID FROM MM ORDER BY TK DESC"] },
+        { "r-sort-3b/memo-order-sql", Sort3bMemoSha, ["SELECT ID FROM MM ORDER BY MK", "SELECT ID FROM MM ORDER BY MK DESC", "SELECT ID FROM MM ORDER BY TK", "SELECT ID FROM MM ORDER BY TK DESC"] },
         { "r-sort-3/keys-order-sql-accdb", Sort3KeysAccdbSha, ["SELECT ID FROM LK ORDER BY K, N", "SELECT ID FROM LK ORDER BY K DESC, N DESC", "SELECT ID FROM FR ORDER BY K, N"] },
         { "r-sort-3/keys-order-sql-mdb", Sort3KeysMdbSha, ["SELECT ID FROM LK ORDER BY K, N", "SELECT ID FROM LK ORDER BY K DESC, N DESC", "SELECT ID FROM FR ORDER BY K, N"] },
         { "r-sort-3/order-sql-accdb", Sort3CorpusAccdbSha, ["SELECT ID FROM T ORDER BY K", "SELECT ID FROM T ORDER BY K DESC", "SELECT ID FROM T2 ORDER BY K", "SELECT ID FROM U ORDER BY K", "SELECT ID FROM U ORDER BY K DESC"] },
@@ -399,9 +399,10 @@ public sealed class Wave23CatSqlIdxDdlTests
     [Fact]
     public void Memo_order_by_distinct_key_ties_still_stop_at_row_order_on_cursor_value_read()
     {
-        // r-sort-3b/memo-order-sql: Memo ORDER BY distinct-key ties do not use ACE quicksort and stay refused as NotModelled.RowOrder.
+        // Multi-key Memo ORDER BY with remaining distinct-key ties has no sealed record and stays refused as NotModelled.RowOrder
+        // (single-key ORDER BY MK / MK DESC matches storage order per r-sort-3b/memo-order-sql b21d54e6b3.a1).
         var db = new SqlFixture(Sort3bMemoSha);
-        foreach (string sql in new[] { "SELECT ID FROM MM ORDER BY MK", "SELECT ID FROM MM ORDER BY MK DESC" })
+        foreach (string sql in new[] { "SELECT ID FROM MM ORDER BY MK, TK", "SELECT ID FROM MM ORDER BY MK DESC, TK DESC" })
         {
             using BoundSelect? plan = BoundSelect.Prepare(sql, db, out SqlFailure? bindFail);
             Assert.True(bindFail is null, sql);

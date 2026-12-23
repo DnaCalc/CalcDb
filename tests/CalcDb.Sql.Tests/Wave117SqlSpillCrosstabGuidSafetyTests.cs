@@ -419,7 +419,18 @@ public sealed unsafe class Wave117SqlSpillCrosstabGuidSafetyTests
             Assert.Equal(MoveOutcome.ReachedBoundary, spCur.MoveNext());
         }
 
-        // 2. Non-grouped derived-table, saved-view, and scalar-subquery Memo/Binary/OLE/GUID are refused (never silently admitted).
+        // 1b. Recorded unfiltered derived-table SELECT DISTINCT Memo (r-q76 #172, r-q94 #20/#109) collapses to first row.
+        using (BoundSelect? derivedMemoPlan = BoundSelect.Prepare("SELECT DISTINCT M FROM (SELECT M FROM DTest) AS S", db, out SqlFailure? dmf))
+        {
+            Assert.Null(dmf);
+            using SelectCursor? dCur = SelectCursor.Open(derivedMemoPlan!, db, ResultKind.Snapshot, out SqlFailure? dof);
+            Assert.Null(dof);
+            Assert.Equal(MoveOutcome.Moved, dCur!.MoveFirst());
+            Assert.Equal("short-memo", ReadText(dCur, 0));
+            Assert.Equal(MoveOutcome.ReachedBoundary, dCur.MoveNext());
+        }
+
+        // 2. Unrecorded non-grouped derived-table (*), saved-view, and scalar-subquery Memo/Binary/OLE/GUID stay refused (never silently admitted).
         var viewDb = new SavedViewSqlDatabase(db, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["VMemo"] = "SELECT M FROM DTest",
@@ -432,7 +443,6 @@ public sealed unsafe class Wave117SqlSpillCrosstabGuidSafetyTests
         [
             ("SELECT DISTINCT B FROM DTest", "NotModelled.DistinctLongBinary"),
             ("SELECT DISTINCT G FROM DTest", "NotModelled.DistinctGuid"),
-            ("SELECT DISTINCT M FROM (SELECT M FROM DTest) AS S", "NotModelled.DistinctMemo"),
             ("SELECT DISTINCT * FROM (SELECT M FROM DTest) AS S", "NotModelled.DistinctMemo"),
             ("SELECT DISTINCT * FROM (SELECT B FROM DTest) AS S", "NotModelled.DistinctLongBinary"),
             ("SELECT DISTINCT * FROM (SELECT O FROM DTest) AS S", "NotModelled.DistinctLongBinary"),

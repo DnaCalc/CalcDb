@@ -157,20 +157,42 @@ public sealed class SelectFormsTests
         Assert.False(f3163!.IsNotModelled);
         Assert.Equal(3163, f3163.Number);
 
-        // General-collation GROUP BY on <= 255-unit Memo is now qualified by r-def-expr-sql/str-group-distinct-order-union call 28;
-        // projecting MK over all of MM (which includes > 255-unit rows) reaches NotModelled.GroupByLongValue.
+        // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 71, 166):
+        // GROUP BY over a plain Memo column groups on the 255-char prefix and returns 255-char truncated BSTRs.
         using (BoundSelect projectedAll = Prepare(db, "SELECT MK FROM MM GROUP BY MK"))
         using (SelectCursor? curAll = SelectCursor.Open(projectedAll, db, ResultKind.Snapshot, out SqlFailure? repFail))
         {
-            Assert.Null(curAll);
-            Assert.Equal("NotModelled.GroupByLongValue", repFail?.NotModelled);
+            Assert.Null(repFail);
+            Assert.NotNull(curAll);
+            int groups = 0;
+            while (!curAll!.Eof)
+            {
+                Assert.True(curAll.Read(0, out NativeVariant v, out _));
+                if (v.Vt == (ushort)VarType.Bstr)
+                {
+                    Assert.True(Bstrs.Chars(v.Pointer).Length <= 255);
+                }
+                groups++;
+                curAll.MoveNext();
+            }
+            Assert.Equal(9, groups);
         }
 
-        // Projecting a Memo GROUP BY key whose value exceeds 255 units stays NotModelled.GroupByLongValue.
+        // Projecting a plain Memo GROUP BY key whose values exceed 255 units returns 255-char truncated BSTRs.
         using BoundSelect projectedLong = Prepare(db, "SELECT MK FROM MM WHERE Len(MK) > 255 GROUP BY MK");
         using SelectCursor? curLong = SelectCursor.Open(projectedLong, db, ResultKind.Snapshot, out SqlFailure? longFail);
-        Assert.Null(curLong);
-        Assert.Equal("NotModelled.GroupByLongValue", longFail?.NotModelled);
+        Assert.Null(longFail);
+        Assert.NotNull(curLong);
+        int longGroups = 0;
+        while (!curLong!.Eof)
+        {
+            Assert.True(curLong.Read(0, out NativeVariant v, out _));
+            Assert.Equal((ushort)VarType.Bstr, v.Vt);
+            Assert.Equal(255, Bstrs.Chars(v.Pointer).Length);
+            longGroups++;
+            curLong.MoveNext();
+        }
+        Assert.Equal(4, longGroups);
     }
 
     [Fact]

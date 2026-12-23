@@ -8205,6 +8205,15 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Predicate != SelectPredicate.All)
             {
+                // evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb (8c2c193330.a1 calls 36, 125):
+                // SELECT DISTINCT M FROM (SELECT M FROM TDist) AS sub ORDER BY M on Snapshot preserves storage order (+1) for ties.
+                if (plan.IsRecordedDerivedMemoDistinct
+                    && kind == ResultKind.Snapshot
+                    && plan.Order.Count == 1
+                    && !plan.Order[0].Descending)
+                {
+                    return (1, TieDisposition.StorageOrder, null);
+                }
                 // evidence/r-q76-lab-ready-gate/calc-decimal00-avg-currency-and-joined-delete (6e2891041b.a1 calls 151-156):
                 // SELECT DISTINCT */T.* ... ORDER BY V on Snapshot preserves ascending DISTINCT output order (+1).
                 if (plan.Predicate == SelectPredicate.Distinct
@@ -8221,9 +8230,25 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             if (plan.Order.Any(o => o.MemoPrefix))
             {
-                // r-sql-13b/memo-order-scope (ddb04d905d.a1 qs5 #45: SELECT id, p FROM MMP ORDER BY m, 15 rows):
-                // single-key ascending Snapshot ORDER BY over Memo (non-derived, no TOP, <= 15 rows) preserves insertion/storage order (+1) for ties.
-                if (!plan.Grouped && !derived && plan.Top is null && kind == ResultKind.Snapshot && count <= 15 && plan.Order.Count == 1 && !plan.Order[0].Descending)
+                // r-sql-13b/memo-order-scope (ddb04d905d.a1 qs5 #45: 15 rows ASC),
+                // r-sort-3b/memo-order-sql (b21d54e6b3.a1 #10/#14: 17 rows distinct-key ties, ASC & DESC),
+                // r-q64-ready-gate/roworder-multikey-ties-and-derived-accdb (0a884ddbeb.a1 #61-#62: 18 rows, Snapshot ASC & ForwardOnly DESC),
+                // r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 #59/#154: indexed Memo ASC, ACCDB & MDB):
+                // single-key Snapshot ORDER BY over a plain base-table Memo column (non-derived, non-grouped, no TOP, no complex
+                // expansion) preserves storage order (+1) for ties in both ASC and DESC directions.
+                if (!plan.Grouped
+                    && !derived
+                    && !isDerivedTable
+                    && !isSubquery
+                    && plan.Top is null
+                    && kind == ResultKind.Snapshot
+                    && plan.Sources.Count == 1
+                    && plan.Sources[0].Subquery is null
+                    && plan.ComplexExpansionList.Count == 0
+                    && plan.Order.Count == 1
+                    && plan.Order[0].Program.BareField is { Column: { } memoCol }
+                    && memoCol.TypeCode == NativeTypes.Memo
+                    && memoCol.CalculatedResultType is null)
                 {
                     return (1, TieDisposition.StorageOrder, null);
                 }
@@ -8879,6 +8904,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         private List<ResultRow>? Distinct(List<ResultRow> roots, out SqlFailure? failure)
         {
             failure = null;
+            if (plan.IsRecordedDerivedMemoDistinct)
+            {
+                return DistinctDerivedMemo(roots, out failure);
+            }
             if (UseSpill && plan.ColumnList.Count > 0)
             {
                 return SpilledDistinct(roots, out failure);
@@ -8917,9 +8946,10 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             && v.Vt == (ushort)VarType.Bstr
                             && Bstrs.Chars(v.Pointer).Length > 255)
                         {
+                            int memoLen = Bstrs.Chars(v.Pointer).Length;
                             SelectValues.Clear(ref v);
                             ClearProbe(probe, c);
-                            failure = SqlFailure.Ace(SqlPhase.Open, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
+                            failure = DirectDistinctMemoOverflowFailure(memoLen);
                             return null;
                         }
                         probe[c] = v;
@@ -8998,6 +9028,48 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
         {
             failure = null;
             int n = plan.ColumnList.Count;
+            // Match resident Distinct() row-major error precedence: evaluate columns 0..n-1 per row so expression
+            // errors (e.g. 1/0) and direct Memo > 255 overflow (3163 / 3049 / NotModelled.DistinctMemoOverflowThreshold)
+            // fire in identical row-major, column-major order before duplicate-spelling validation during hash insertion.
+            bool hasDirectMemoColumn = false;
+            for (int c = 0; c < n; c++)
+            {
+                if (plan.ColumnList[c].Program.BareField is { Column: { } preMemoCol }
+                    && BoundSelect.EffectiveType(preMemoCol) == NativeTypes.Memo)
+                {
+                    hasDirectMemoColumn = true;
+                    break;
+                }
+            }
+            if (hasDirectMemoColumn)
+            {
+                for (int r = 0; r < roots.Count; r++)
+                {
+                    Stand(roots[r]);
+                    for (int c = 0; c < n; c++)
+                    {
+                        if (_constants[c].Vt != (ushort)VarType.Empty)
+                        {
+                            continue;
+                        }
+                        if (!EvaluateProjected(c, SqlPhase.Open, out NativeVariant mv, out failure))
+                        {
+                            return null;
+                        }
+                        bool overflow = plan.ColumnList[c].Program.BareField is { Column: { } preCol }
+                            && BoundSelect.EffectiveType(preCol) == NativeTypes.Memo
+                            && mv.Vt == (ushort)VarType.Bstr
+                            && Bstrs.Chars(mv.Pointer).Length > 255;
+                        int memoLen = overflow ? Bstrs.Chars(mv.Pointer).Length : 0;
+                        SelectValues.Clear(ref mv);
+                        if (overflow)
+                        {
+                            failure = DirectDistinctMemoOverflowFailure(memoLen);
+                            return null;
+                        }
+                    }
+                }
+            }
             var comparer = new SqlKeyComparer(Collation, BuildResultColumnKeySpecs(n));
             using var distinct = new SpillableHashDistinct(
                 comparer,
@@ -9025,16 +9097,6 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                     if (!EvaluateProjected(c, SqlPhase.Open, out NativeVariant v, out failure))
                     {
                         ClearProbe(tuple, c);
-                        return null;
-                    }
-                    if (plan.ColumnList[c].Program.BareField is { Column: { } spilledDistinctCol }
-                        && BoundSelect.EffectiveType(spilledDistinctCol) == NativeTypes.Memo
-                        && v.Vt == (ushort)VarType.Bstr
-                        && Bstrs.Chars(v.Pointer).Length > 255)
-                    {
-                        SelectValues.Clear(ref v);
-                        ClearProbe(tuple, c);
-                        failure = SqlFailure.Ace(SqlPhase.Open, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
                         return null;
                     }
                     tuple[c] = v;
@@ -9593,11 +9655,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = At(key.LastFailure!);
                             return null;
                         }
-                        if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                        if (plan.KeyMemoPrefix[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
                         {
-                            ClearProbe(probe, k);
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
-                            return null;
+                            bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
+                            if (plan.KeyReferenced[k])
+                            {
+                                if (isCalculatedMemo || !allowGroupByAllLengths || isDerivedTable || isSubquery)
+                                {
+                                    ClearProbe(probe, k);
+                                    failure = SqlFailure.Open(
+                                        SqlPhase.Open,
+                                        "NotModelled.GroupByLongValue",
+                                        isCalculatedMemo
+                                            ? "projected GROUP BY calculated Memo longer than 255 units (qualified.md R-SORT-3 Length510)"
+                                            : "projected GROUP BY plain Memo longer than 255 units outside single-table General-collation Snapshot is not recorded (r-q93 records Snapshot GeneralLegacy single-table only)");
+                                    return null;
+                                }
+                                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 71, 166 ACCDB & MDB):
+                                // GROUP BY over a plain Memo column on single-table General-collation Snapshot groups on the 255-character prefix and returns 255-character truncated BSTRs.
+                                probe[k] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = AllocBstrPrefix(key.Value.Pointer, 255) };
+                                continue;
+                            }
                         }
                         probe[k] = Copy(key.Value);
                     }
@@ -9796,6 +9874,13 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                 keyDescriptorId: 1,
                 cancellation: cancellationToken);
 
+            bool allowGroupByAllLengths = IsGeneralCollation()
+                && kind == ResultKind.Snapshot
+                && !derived
+                && !(plan.Sources.Count == 1 && plan.Sources[0].Subquery is not null)
+                && plan.Tree is null
+                && plan.Sources.Count == 1
+                && plan.ComplexExpansionList.Count == 0;
             NativeVariant[] probe = new NativeVariant[keys];
             SqlFailure? unprobedMixedBigInt = null;
             int preFallbackSpilledRuns = 0;
@@ -9816,11 +9901,27 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
                             failure = At(key.LastFailure!);
                             return null;
                         }
-                        if (plan.KeyMemoPrefix[k] && plan.KeyReferenced[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
+                        if (plan.KeyMemoPrefix[k] && key.Value.Vt == (ushort)VarType.Bstr && Bstrs.Chars(key.Value.Pointer).Length > 255)
                         {
-                            ClearProbe(probe, k);
-                            failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.GroupByLongValue", "projected GROUP BY Memo longer than 255 units (qualified.md R-SORT-3 Length510)");
-                            return null;
+                            bool isCalculatedMemo = key.BareField?.Column is { } memoCol && memoCol.CalculatedResultType == NativeTypes.Memo;
+                            if (plan.KeyReferenced[k])
+                            {
+                                if (isCalculatedMemo || !allowGroupByAllLengths || isDerivedTable || isSubquery)
+                                {
+                                    ClearProbe(probe, k);
+                                    failure = SqlFailure.Open(
+                                        SqlPhase.Open,
+                                        "NotModelled.GroupByLongValue",
+                                        isCalculatedMemo
+                                            ? "projected GROUP BY calculated Memo longer than 255 units (qualified.md R-SORT-3 Length510)"
+                                            : "projected GROUP BY plain Memo longer than 255 units outside single-table General-collation Snapshot is not recorded (r-q93 records Snapshot GeneralLegacy single-table only)");
+                                    return null;
+                                }
+                                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 71, 166 ACCDB & MDB):
+                                // GROUP BY over a plain Memo column on single-table General-collation Snapshot groups on the 255-character prefix and returns 255-character truncated BSTRs.
+                                probe[k] = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = AllocBstrPrefix(key.Value.Pointer, 255) };
+                                continue;
+                            }
                         }
                         probe[k] = Copy(key.Value);
                     }
@@ -11810,5 +11911,164 @@ public sealed unsafe class SelectCursor : IExpressionRow, IDisposable
             }
             return true;
         }
+
+        /// <summary>
+        /// Direct base-table <c>SELECT DISTINCT</c> Memo overflow error selection:
+        /// 256..1000 UTF-16 code units fail ACE 3163 (<c>r-q94</c> 260 chars, <c>r-sql-13b/memo-distinct-scope</c> 256..1000 chars,
+        /// <c>r-sql-2-3/dr-long-values</c>); &gt;= 4000 UTF-16 code units (multi-page chain LVAL) fail ACE 3049
+        /// (<c>r-q93</c> calls 67, 92 ACCDB &amp; 162 MDB, 4006 chars); the unprobed 1001..3999 transition range refuses honestly.
+        /// </summary>
+        private SqlFailure DirectDistinctMemoOverflowFailure(int memoLength)
+        {
+            if (memoLength <= 1000)
+            {
+                return SqlFailure.Ace(SqlPhase.Open, 3163, "The field is too small to accept the amount of data you attempted to add. Try inserting or pasting less data.");
+            }
+            if (memoLength >= 4002 && !derived && !isDerivedTable && !isSubquery)
+            {
+                return SqlFailure.Ace(SqlPhase.Open, 3049, $"Cannot open database '{plan.Source}'. It may not be a database that your application recognizes, or the file may be corrupt.");
+            }
+            return SqlFailure.Open(
+                SqlPhase.Open,
+                "NotModelled.DistinctMemoOverflowThreshold",
+                $"SELECT DISTINCT Memo length {memoLength} lies outside the recorded overflow domains (ACE 3163 for <= 1000 chars: r-q94, r-sql-13b/memo-distinct-scope; ACE 3049 for top-level >= 4002 chars: r-q93)");
+        }
+
+        /// <summary>
+        /// Sealed derived-table <c>SELECT DISTINCT M FROM (SELECT M FROM T [WHERE ...]) AS sub [ORDER BY M]</c> behaviour
+        /// (<c>r-q76</c> call 172; <c>r-q94</c> calls 20, 24, 28, 36 ACCDB &amp; 109, 113, 117, 125 Jet 4 MDB):
+        /// <list type="bullet">
+        /// <item>With outer <c>ORDER BY M</c> (and no inner <c>WHERE</c>): preserves all rows including duplicates and full &gt;255-char values for downstream <c>Sorted</c>.</item>
+        /// <item>Without inner <c>WHERE</c> and without outer <c>ORDER BY</c>: collapses to the first row (<c>roots[0]</c>) when non-empty.</item>
+        /// <item>With inner <c>WHERE</c> and without outer <c>ORDER BY</c>: preserves all pairwise-distinct full Memo rows in inner scan order (including full &gt;255-char values sharing a 255-char prefix); duplicate full Memo rows stay refused as <c>NotModelled.DistinctMemo</c>.</item>
+        /// </list>
+        /// </summary>
+        private List<ResultRow>? DistinctDerivedMemo(List<ResultRow> roots, out SqlFailure? failure)
+        {
+            failure = null;
+            if (kind != ResultKind.Snapshot)
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DistinctMemo", $"derived-table SELECT DISTINCT Memo on cursor kind {kind} is not recorded (r-q76/r-q94 record Snapshot only)");
+                return null;
+            }
+            if (!IsGeneralCollation())
+            {
+                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DistinctMemo", "derived-table SELECT DISTINCT Memo on non-General collation is not recorded (r-q76/r-q94 record GeneralLegacy only)");
+                return null;
+            }
+            if (roots.Count == 0)
+            {
+                return [];
+            }
+            BoundSelect inner = plan.Sources[0].Subquery!;
+            if (plan.Order.Count > 0)
+            {
+                var all = new List<ResultRow>(roots.Count);
+                for (int i = 0; i < roots.Count; i++)
+                {
+                    all.Add(roots[i] with { Index = i });
+                }
+                return all;
+            }
+            if (inner.Where is null)
+            {
+                return [roots[0] with { Index = 0 }];
+            }
+            // Inner WHERE without outer ORDER BY (r-q94 #24/#28 ACCDB & #113/#117 MDB):
+            // verify full Memo values are pairwise distinct; duplicate full values in this shape are unprobed.
+            if (UseSpill)
+            {
+                var fullMemoComparer = new SqlKeyComparer(
+                    Collation,
+                    [new SqlKeyColumnSpec(Descending: false, MemoPrefix: false, IsGuid: false, BareNativeType: null, UseIndexedPrefix: false)],
+                    useCompositeIndexKeys: false);
+                using var spillCheck = new SpillableHashDistinct(
+                    fullMemoComparer,
+                    keyCount: 1,
+                    payloadCount: 0,
+                    GetSpillBudget(),
+                    executionOptions!.TempStore,
+                    executionOptions,
+                    duplicateValidator: static (_, _) => SqlFailure.Open(
+                        SqlPhase.Open,
+                        "NotModelled.DistinctMemo",
+                        "derived-table SELECT DISTINCT Memo with inner WHERE and duplicate full Memo values is not recorded (r-q94 #24/#28/#113/#117 have pairwise-distinct full Memo values)"),
+                    cancellation: cancellationToken);
+                var singleKey = new NativeVariant[1];
+                for (int r = 0; r < roots.Count; r++)
+                {
+                    Stand(roots[r]);
+                    if (!EvaluateProjected(0, SqlPhase.Open, out NativeVariant v, out failure))
+                    {
+                        return null;
+                    }
+                    singleKey[0] = v;
+                    bool ok = spillCheck.TryInsert(singleKey, ReadOnlySpan<NativeVariant>.Empty, orderToken: r, provenanceHandle: (uint)r, out _, out failure);
+                    SelectValues.Clear(ref singleKey[0]);
+                    if (!ok)
+                    {
+                        return null;
+                    }
+                }
+                if (!spillCheck.TryDrainAscending(out HashDrainCursor? checkCursor, out failure))
+                {
+                    return null;
+                }
+                using (checkCursor!)
+                {
+                    while (checkCursor.TryNext(out SortSpillRecord rec, out failure))
+                    {
+                        rec.Dispose();
+                    }
+                    if (failure is not null)
+                    {
+                        return null;
+                    }
+                }
+            }
+            else
+            {
+                var seen = new List<NativeVariant>(roots.Count);
+                try
+                {
+                    for (int r = 0; r < roots.Count; r++)
+                    {
+                        Stand(roots[r]);
+                        if (!EvaluateProjected(0, SqlPhase.Open, out NativeVariant v, out failure))
+                        {
+                            return null;
+                        }
+                        for (int prev = 0; prev < seen.Count; prev++)
+                        {
+                            bool duplicate = v.Vt == (ushort)VarType.Null && seen[prev].Vt == (ushort)VarType.Null
+                                || (v.Vt == (ushort)VarType.Bstr
+                                    && seen[prev].Vt == (ushort)VarType.Bstr
+                                    && RelationalOrder.TryCompare(v, seen[prev], Collation, out int cmp)
+                                    && cmp == 0);
+                            if (duplicate)
+                            {
+                                SelectValues.Clear(ref v);
+                                failure = SqlFailure.Open(SqlPhase.Open, "NotModelled.DistinctMemo", "derived-table SELECT DISTINCT Memo with inner WHERE and duplicate full Memo values is not recorded (r-q94 #24/#28/#113/#117 have pairwise-distinct full Memo values)");
+                                return null;
+                            }
+                        }
+                        seen.Add(v);
+                    }
+                }
+                finally
+                {
+                    ClearSlots(seen);
+                }
+            }
+            var preserved = new List<ResultRow>(roots.Count);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                preserved.Add(roots[i] with { Index = i });
+            }
+            return preserved;
+        }
+
+        private static nint AllocBstrPrefix(nint sourceBstr, int length) =>
+            Bstrs.FromUnits(length, sourceBstr, static (dest, src) => Bstrs.Chars(src)[..dest.Length].CopyTo(dest));
     }
 }

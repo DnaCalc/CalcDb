@@ -216,7 +216,7 @@ public sealed class Wave162Defect4UniqueIndexedLikeSqlTests
         Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TCmp ON TCmp (Code, Sub)", db, DbFailOnError).Succeeded);
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE TMemo (ID LONG CONSTRAINT PK_TMemo PRIMARY KEY, Code MEMO)", db, DbFailOnError).Succeeded);
-        Assert.True(ActionExecutor.Execute("CREATE INDEX IX_TMemo ON TMemo (Code)", db, DbFailOnError).Succeeded);
+        Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TMemo ON TMemo (Code)", db, DbFailOnError).Succeeded);
 
         Assert.True(ActionExecutor.Execute("CREATE TABLE TDescU (Code TEXT(20))", db, DbFailOnError).Succeeded);
         Assert.True(ActionExecutor.Execute("CREATE UNIQUE INDEX UX_TDescU ON TDescU (Code DESC)", db, DbFailOnError).Succeeded);

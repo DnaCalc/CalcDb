@@ -129,7 +129,13 @@ public enum IndexedTextLikeKind : byte
     /// </summary>
     AscendingSingleUnique,
 
-    /// <summary>Unrecorded index shape (compound, non-unique IgnoreNulls, descending unique/IgnoreNulls, non-PK DisallowNull/0x8B unique, multiple/mixed unique, or indexed Memo): refuse with <c>NotModelled.IndexedLike</c>.</summary>
+    /// <summary>
+    /// Single-column ascending non-unique non-IgnoreNulls non-Required Memo index (possibly aliased by multiple logical indexes;
+    /// evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb): full-text unit-by-unit LIKE for recorded ASCII prefix/suffix patterns.
+    /// </summary>
+    AscendingSingleNonUniqueMemo,
+
+    /// <summary>Unrecorded index shape (compound, non-unique IgnoreNulls, descending unique/IgnoreNulls, non-PK DisallowNull/0x8B unique, multiple/mixed unique, or other indexed Memo shapes): refuse with <c>NotModelled.IndexedLike</c>.</summary>
     Unrecorded,
 }
 
@@ -191,12 +197,27 @@ public class ExpressionSchema
                 continue;
             }
             hasAny = true;
-            if (column.TypeCode == NativeTypes.Memo || pi.Columns.Count > 1)
+            if (pi.Columns.Count > 1)
             {
                 return IndexedTextLikeKind.Unrecorded;
             }
             bool unique = pi.Unique(idxRules);
             bool ignoreNulls = pi.IgnoreNulls(idxRules);
+            if (column.TypeCode == NativeTypes.Memo)
+            {
+                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 #75/#79/#83 ACCDB & #170/#174/#178 MDB):
+                // single-column ascending non-unique non-IgnoreNulls non-Required plain Memo index evaluates LIKE over full Memo text.
+                if (column.CalculatedResultType is not null
+                    || !pi.Columns[0].Ascending
+                    || unique
+                    || ignoreNulls
+                    || pi.Required(idxRules))
+                {
+                    return IndexedTextLikeKind.Unrecorded;
+                }
+                hasAscendingNonUnique = true;
+                continue;
+            }
             if (!pi.Columns[0].Ascending)
             {
                 if (unique || ignoreNulls)
@@ -251,7 +272,9 @@ public class ExpressionSchema
                 ? IndexedTextLikeKind.Unrecorded
                 : IndexedTextLikeKind.AscendingSingleUnique;
         }
-        return hasAscendingNonUnique ? IndexedTextLikeKind.AscendingSingleNonUnique : IndexedTextLikeKind.None;
+        return hasAscendingNonUnique
+            ? (column.TypeCode == NativeTypes.Memo ? IndexedTextLikeKind.AscendingSingleNonUniqueMemo : IndexedTextLikeKind.AscendingSingleNonUnique)
+            : IndexedTextLikeKind.None;
     }
 
     public ColumnDescriptor? Find(string name) => _columns.GetValueOrDefault(name);
@@ -3067,7 +3090,7 @@ public sealed unsafe partial class BoundExpression : IDisposable
                     && Indexed(likeName) is { } indexedCol
                     && schema.QueryIndexedLike(indexedCol) != IndexedTextLikeKind.None)
                 {
-                    throw Open("NotModelled.IndexedLike", "NOT (<indexed Text> LIKE ...) is not recorded, in a query");
+                    throw Open("NotModelled.IndexedLike", "NOT (<indexed Text/Memo> LIKE ...) is not recorded, in a query");
                 }
             }
             if (node.Operation == ScalarOperation.Negate
@@ -3287,7 +3310,50 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 // non-PK DisallowNull/0x8B unique indexes, multiple/mixed unique leading indexes, and indexed Memo.
                 throw Open("NotModelled.IndexedLike", "LIKE on a Text/Memo field that leads an unrecorded index shape, in a query");
             }
-            if (queryIndexed == IndexedTextLikeKind.AscendingSingleUnique)
+            if (queryIndexed == IndexedTextLikeKind.AscendingSingleNonUniqueMemo)
+            {
+                // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 75, 79, 83 ACCDB & 170, 174, 178 MDB):
+                // single-column ascending non-unique Memo index evaluates Jet LIKE ('<ascii>*' prefix and '*<ascii>' suffix)
+                // over the full >4000-char Memo text via Op.LikeConstant (never truncated at 255 chars).
+                if (effectiveAnsi92)
+                {
+                    throw Open("NotModelled.IndexedLike", "ANSI-92/ALIKE on an indexed Memo field is not recorded, in a query");
+                }
+                if (node.Negated)
+                {
+                    throw Open("NotModelled.IndexedLike", "NOT LIKE on an indexed Memo field is not recorded, in a query");
+                }
+                if (databaseOrder is not DatabaseCollation memoCollation
+                    || memoCollation.Sort?.Family != TextSortFamily.GeneralLegacy)
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE on an indexed Memo field with unrecorded collation, in a query");
+                }
+                if (pattern is not { Kind: SyntaxKind.Literal, Literal: LiteralKind.Text, Text: { } literalText })
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with a non-literal pattern on an indexed Memo field is not recorded, in a query");
+                }
+                if (!System.Text.Ascii.IsValid(literalText))
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with a non-ASCII pattern on an indexed Memo field is not recorded, in a query");
+                }
+                if (literalText.Contains("**", StringComparison.Ordinal))
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE with consecutive '*' wildcards on an indexed Memo field is not recorded, in a query");
+                }
+                if (IsCollationPrefixPattern(literalText, ansi92Like: false, out string memoPrefix))
+                {
+                    if (!CollationLikePrefix.IsSupportedPrefix(memoCollation, memoPrefix)
+                        || HasCollationIgnoredChar(memoCollation.Sort!, memoPrefix))
+                    {
+                        throw Open("NotModelled.IndexedLike", "LIKE prefix on an indexed Memo field with >255 chars, trailing space, or collation-ignored characters is not recorded, in a query");
+                    }
+                }
+                else if (!IsLeadingStarSuffixLiteral(literalText))
+                {
+                    throw Open("NotModelled.IndexedLike", "LIKE pattern outside recorded '<prefix>*' or '*<literal>' on an indexed Memo field, in a query");
+                }
+            }
+            else if (queryIndexed == IndexedTextLikeKind.AscendingSingleUnique)
             {
                 // evidence/r-q92-ready-gate/sql-like-on-unique-text-index-accdb-mdb (38d083008c.a1):
                 // recorded only for DAO Jet LIKE (*) under GeneralLegacy (1033/0) with pure-ASCII literal patterns:
@@ -4498,6 +4564,18 @@ public sealed unsafe partial class BoundExpression : IDisposable
             {
                 throw Open("NotModelled.FindIndexedText", $"{column.Column.Name} leads an index: a literal with a doubled delimiter, empty string, Like '*' or a non-ASCII pattern is answered by a rule not identified (qualified.md CUR-FIND indexed Text)");
             }
+        }
+
+        private static bool HasCollationIgnoredChar(SortDescriptor sort, string text)
+        {
+            foreach (char c in text)
+            {
+                if (sort.ClassOf(c) == TextRecordClass.Ignored)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

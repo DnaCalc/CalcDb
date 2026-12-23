@@ -254,8 +254,10 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
         // Unprobed neighbour: non-empty string concat with Memo stays NotModelled.LongValueOrder.
         AssertBindNotModelled(db, "SELECT id, p FROM MMP ORDER BY m & 'x', id", "NotModelled.LongValueOrder");
 
-        // Unprobed neighbour: non-all-equal Memo DESC ties without tiebreaker keep NotModelled.RowOrder.
-        using (BoundSelect descNoTie = Prepare(db, "SELECT id, p FROM MMP ORDER BY m DESC"))
+        // Single-key Memo DESC preserves storage-order ties (+1) per r-sort-3b/memo-order-sql (b21d54e6b3.a1 #14);
+        // unprobed neighbour: multi-key Memo DESC ties without a unique tiebreaker keep NotModelled.RowOrder.
+        Assert.Equal(expectedAsc.Length, ReadSingleColumnInts(db, "SELECT id, p FROM MMP ORDER BY m DESC").Length);
+        using (BoundSelect descNoTie = Prepare(db, "SELECT id, p FROM MMP ORDER BY m DESC, Left(m, 255) DESC"))
         using (SelectCursor cur = OpenSnapshot(db, descNoTie))
         {
             Assert.Equal(MoveOutcome.Moved, cur.MoveFirst());

@@ -4812,7 +4812,19 @@ public sealed partial class SchemaWriter
             && ((!hasNonMemoExtendedKeyType && !index.Unique)
                 || (!hasNonDateTimeExtendedKeyType && !index.Unique && !index.IgnoreNull)
                 || (!hasNonDoubleExtendedKeyType && index.Unique && index.IgnoreNull));
-        if (isExtendedKeyType && request.Route != SchemaRoute.Sql && !allowedDaoExtendedAccdb)
+        // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 113..120, mdb-after-ddl p19):
+        // DAO Indexes.Append admits non-unique ASC single-column Memo index on Jet 4 MDB only when aliasing an existing physical index on TM(M).
+        bool allowedDaoMemoMdb = request.Route == SchemaRoute.Dao
+            && isJet4Mdb
+            && !hasNonMemoExtendedKeyType
+            && index.Fields.Count == 1
+            && !(index.Descending is { Count: > 0 } && index.Descending[0])
+            && !index.PrimaryKey
+            && !index.Unique
+            && !index.DisallowNull
+            && !index.IgnoreNull
+            && TryFindMatchingPhysicalIndex(table, index, out _);
+        if (isExtendedKeyType && request.Route != SchemaRoute.Sql && !allowedDaoExtendedAccdb && !allowedDaoMemoMdb)
         {
             return new SchemaOutcome(new SchemaRefusal(null, $"CREATE INDEX via {request.Route} on extended key type is not recorded (evidence/r-q44, r-q47, r-q49, r-q51 record DAO/SQL only)"), default, _pageCount);
         }

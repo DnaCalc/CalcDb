@@ -1072,6 +1072,12 @@ public sealed class BoundSelect : IDisposable
 
     /// <summary>For each GROUP BY key, whether it is a Memo column (compared on the first 255 UTF-16 units, R-SORT-3 Length510).</summary>
     internal List<bool> KeyMemoPrefix { get; } = [];
+    /// <summary>
+    /// Recorded derived-table <c>SELECT DISTINCT M FROM (SELECT M FROM T [WHERE ...]) AS sub [ORDER BY M]</c> shape
+    /// (<c>r-q76</c> call 172; <c>r-q94</c> calls 20, 24, 28, 36 ACCDB &amp; 109, 113, 117, 125 Jet 4 MDB).
+    /// </summary>
+    internal bool IsRecordedDerivedMemoDistinct { get; private set; }
+    internal void SetRecordedDerivedMemoDistinct() => IsRecordedDerivedMemoDistinct = true;
 
     /// <summary>For each GROUP BY key, whether the select list, HAVING, or ORDER BY reads that key.</summary>
     internal List<bool> KeyReferenced { get; } = [];
@@ -3542,6 +3548,11 @@ public sealed class BoundSelect : IDisposable
                     if (c.Program.BareField is null
                         && (c.FieldType == 12 || (c.SourceColumn?.Column is { } memoCol && EffectiveType(memoCol) == NativeTypes.Memo)))
                     {
+                        if (IsRecordedDerivedMemoDistinctShape(c))
+                        {
+                            bound.SetRecordedDerivedMemoDistinct();
+                            continue;
+                        }
                         return Open("NotModelled.DistinctMemo", "SELECT DISTINCT over a Memo column or expression from a derived table, view, or subquery");
                     }
                     if (c.FieldType is 9 or 11 || c.SourceColumn?.Column.TypeCode is NativeTypes.Ole or NativeTypes.Binary)
@@ -8200,6 +8211,72 @@ public sealed class BoundSelect : IDisposable
                 return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Checks whether this <c>SELECT DISTINCT</c> matches the sealed derived-table Memo shape
+        /// <c>SELECT DISTINCT M FROM (SELECT M FROM T [WHERE ...]) AS sub [ORDER BY M]</c>
+        /// (<c>r-q76</c> call 172; <c>r-q94</c> calls 20, 24, 28, 36 ACCDB &amp; 109, 113, 117, 125 Jet 4 MDB).
+        /// Saved views, <c>SELECT DISTINCT *</c>, multi-column projections, outer <c>WHERE</c>, <c>TOP</c>,
+        /// descending <c>ORDER BY</c>, and inner <c>WHERE</c> + outer <c>ORDER BY</c> remain refused as
+        /// <c>NotModelled.DistinctMemo</c>.
+        /// </summary>
+        private bool IsRecordedDerivedMemoDistinctShape(ResultColumn col)
+        {
+            if (bound.ColumnList.Count != 1
+                || syntax.Items.Count != 1
+                || syntax.Items[0].Star
+                || bound.SourceList.Count != 1
+                || bound.Tree is not null
+                || bound.Where is not null
+                || bound.Top is not null
+                || bound.ComplexExpansionList.Count != 0)
+            {
+                return false;
+            }
+            SourceSlot src = bound.SourceList[0];
+            if (src.Subquery is not { } inner || src.SavedQueryName is not null)
+            {
+                return false;
+            }
+            if (col.Origin != ColumnOrigin.DerivedColumn
+                || col.Program.BareSlot is not int derivedSlot
+                || derivedSlot < DerivedSlot0
+                || derivedSlot >= ComplexSlot0)
+            {
+                return false;
+            }
+            (int dSrc, int dCol) = DecodeDerivedSlot(derivedSlot);
+            if (dSrc != 0 || dCol != 0)
+            {
+                return false;
+            }
+            if (inner.Sources.Count != 1
+                || inner.Sources[0].Subquery is not null
+                || inner.Tree is not null
+                || inner.ComplexExpansionList.Count != 0
+                || inner.Grouped
+                || inner.Predicate != SelectPredicate.All
+                || inner.Top is not null
+                || inner.Order.Count != 0
+                || inner.IsUnion
+                || inner.IsCrosstab
+                || inner.Columns.Count != 1
+                || inner.Columns[0].Program.BareField is not { Column: { } innerMemoCol }
+                || innerMemoCol.TypeCode != NativeTypes.Memo
+                || innerMemoCol.CalculatedResultType is not null)
+            {
+                return false;
+            }
+            if (syntax.OrderBy.Count == 0)
+            {
+                return true;
+            }
+            return syntax.OrderBy.Count == 1
+                && inner.Where is null
+                && bound.Order.Count == 1
+                && !bound.Order[0].Descending
+                && bound.Order[0].Program.BareSlot == derivedSlot;
         }
 
     }
