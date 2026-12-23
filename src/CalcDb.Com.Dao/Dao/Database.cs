@@ -4061,7 +4061,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotImplemented(stale));
             }
-            indexes.Relist();
+            // evidence/r-q93-ready-gate/memo-index-and-order-by-memo-accdb-mdb (75e53236cb.a1 calls 30, 125):
+            // live DAO appends a newly created Index at the end of the cached Indexes collection until Refresh().
+            indexes.Relist(appendNew: true);
             if (tableDef.Definition is { } updatedDef
                 && updatedDef.LogicalIndexes.FirstOrDefault(li => string.Equals(li.Name, newIndex.Name, StringComparison.OrdinalIgnoreCase)) is { } addedLogical)
             {

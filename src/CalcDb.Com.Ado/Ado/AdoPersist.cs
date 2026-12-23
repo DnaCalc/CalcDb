@@ -1582,15 +1582,19 @@ internal static unsafe class AdoXmlPersistCodec
     private const string NsRowset = "urn:schemas-microsoft-com:rowset";
     private const string NsRow = "#RowsetSchema";
 
-    private const int XmlAttributeWrapBytes = 128;
+    private const int XmlAttributeWrapBytes = 107;
 
     /// <summary>
-    /// Encode a persisted Recordset as MS-Persist XML. MS-Persist wraps <c>&lt;s:AttributeType&gt;</c> and
-    /// <c>&lt;s:datatype&gt;</c> attributes with <c>\r\n\t\t\t </c> based on the encoded byte width of the line:
-    /// 2 bytes/char for UTF-16LE <c>ADODB.Stream</c> output (<c>evidence/r-ado-1b/persist-stream-roundtrip</c>, 2922B)
-    /// vs 1 byte/char for single-byte file output (<c>evidence/r-fix-wire-ado/persist-save-two-parameter</c> 1430B,
-    /// <c>evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb</c> 2400B <c>q68-xml.xml</c>, and
-    /// <c>evidence/r-q79-ready-gate/ado-open-persisted-no-adcmdfile</c> 2001B <c>out.xml</c>).
+    /// Encode a persisted Recordset as MS-Persist XML. MS-Persist wraps <c>&lt;s:AttributeType&gt;</c>,
+    /// <c>&lt;s:datatype&gt;</c>, and <c>&lt;z:row&gt;</c> attributes with <c>\r\n&lt;indent&gt; </c> when the current
+    /// line's encoded byte width exceeds 107 bytes (2 bytes/char for UTF-16LE <c>ADODB.Stream</c> output:
+    /// <c>evidence/r-ado-1b/persist-stream-roundtrip</c> 2922B and
+    /// <c>evidence/r-q95-ready-gate/ado-persist-typed-and-stream-roundtrip-kept-bytes-accdb</c> 7552B;
+    /// 1 byte/char for single-byte file output: <c>evidence/r-fix-wire-ado/persist-save-two-parameter</c> 1430B,
+    /// <c>evidence/r-q68-ready-gate/ado-events-async-and-persist-accdb</c> 2400B <c>q68-xml.xml</c>,
+    /// <c>evidence/r-q79-ready-gate/ado-open-persisted-no-adcmdfile</c> 2001B <c>out.xml</c>, and
+    /// <c>evidence/r-q95-ready-gate/ado-persist-typed-and-stream-roundtrip-kept-bytes-accdb</c> <c>typed.xml</c> 3651B,
+    /// <c>typed-batch.xml</c> 4257B, <c>typed-batch-pending.xml</c> 4358B).
     /// </summary>
     public static string Encode(PersistedRecordsetData data, out Failure? refusal, bool isUnicodeStream = true)
     {
@@ -1634,10 +1638,10 @@ internal static unsafe class AdoXmlPersistCodec
             int lineBytes = (sb.Length - lineStart) * bytesPerChar;
             if (nullable)
             {
-                AppendWrappedAttribute(sb, ref lineBytes, "rs:nullable='true'", bytesPerChar);
+                AppendWrappedAttribute(sb, ref lineBytes, "rs:nullable='true'", "\t\t\t", bytesPerChar);
             }
-            AppendWrappedAttribute(sb, ref lineBytes, "rs:maydefer='true'", bytesPerChar);
-            AppendWrappedAttribute(sb, ref lineBytes, "rs:writeunknown='true'", bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, "rs:maydefer='true'", "\t\t\t", bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, "rs:writeunknown='true'", "\t\t\t", bytesPerChar);
             if (data.IsUpdatable)
             {
                 if (!string.IsNullOrEmpty(col.BaseTableName))
@@ -1646,7 +1650,7 @@ internal static unsafe class AdoXmlPersistCodec
                     {
                         return "";
                     }
-                    AppendWrappedAttribute(sb, ref lineBytes, $"rs:basetable='{escapedBaseTable}'", bytesPerChar);
+                    AppendWrappedAttribute(sb, ref lineBytes, $"rs:basetable='{escapedBaseTable}'", "\t\t\t", bytesPerChar);
                 }
                 if (!string.IsNullOrEmpty(col.BaseColumnName))
                 {
@@ -1654,11 +1658,11 @@ internal static unsafe class AdoXmlPersistCodec
                     {
                         return "";
                     }
-                    AppendWrappedAttribute(sb, ref lineBytes, $"rs:basecolumn='{escapedBaseCol}'", bytesPerChar);
+                    AppendWrappedAttribute(sb, ref lineBytes, $"rs:basecolumn='{escapedBaseCol}'", "\t\t\t", bytesPerChar);
                 }
                 if (col.IsKeyColumn)
                 {
-                    AppendWrappedAttribute(sb, ref lineBytes, "rs:keycolumn='true'", bytesPerChar);
+                    AppendWrappedAttribute(sb, ref lineBytes, "rs:keycolumn='true'", "\t\t\t", bytesPerChar);
                 }
             }
             sb.Append(">\r\n");
@@ -1685,20 +1689,19 @@ internal static unsafe class AdoXmlPersistCodec
             switch (row.State)
             {
                 case ClientRowState.Clean:
-                    sb.Append('\t');
-                    if (!TryAppendRowElement(sb, data.Columns, row.Current, out refusal)) return "";
+                    if (!TryAppendRowElement(sb, "\t", data.Columns, row.Current, bytesPerChar, out refusal)) return "";
                     sb.Append("\r\n");
                     break;
                 case ClientRowState.Modified:
-                    sb.Append("\t<rs:update>\r\n\t\t<rs:original>\r\n\t\t\t");
-                    if (!TryAppendRowElement(sb, data.Columns, row.Original, out refusal)) return "";
-                    sb.Append("\r\n\t\t</rs:original>\r\n\t\t");
-                    if (!TryAppendUpdatedRowElement(sb, data.Columns, row, out refusal)) return "";
+                    sb.Append("\t<rs:update>\r\n\t\t<rs:original>\r\n");
+                    if (!TryAppendRowElement(sb, "\t\t\t", data.Columns, row.Original, bytesPerChar, out refusal)) return "";
+                    sb.Append("\r\n\t\t</rs:original>\r\n");
+                    if (!TryAppendUpdatedRowElement(sb, "\t\t", data.Columns, row, bytesPerChar, out refusal)) return "";
                     sb.Append("\r\n\t</rs:update>\r\n");
                     break;
                 case ClientRowState.New:
-                    sb.Append("\t<rs:insert>\r\n\t\t");
-                    if (!TryAppendRowElement(sb, data.Columns, row.Current, out refusal)) return "";
+                    sb.Append("\t<rs:insert>\r\n");
+                    if (!TryAppendRowElement(sb, "\t\t", data.Columns, row.Current, bytesPerChar, out refusal)) return "";
                     sb.Append("\r\n\t</rs:insert>\r\n");
                     break;
                 case ClientRowState.Deleted:
@@ -1714,8 +1717,8 @@ internal static unsafe class AdoXmlPersistCodec
                 {
                     continue;
                 }
-                sb.Append("\t<rs:delete>\r\n\t\t");
-                if (!TryAppendRowElement(sb, data.Columns, row.Original, out refusal)) return "";
+                sb.Append("\t<rs:delete>\r\n");
+                if (!TryAppendRowElement(sb, "\t\t", data.Columns, row.Original, bytesPerChar, out refusal)) return "";
                 sb.Append("\r\n\t</rs:delete>\r\n");
             }
         }
@@ -1753,7 +1756,7 @@ internal static unsafe class AdoXmlPersistCodec
         XDocument doc;
         try
         {
-            doc = XDocument.Parse(xmlText, LoadOptions.PreserveWhitespace);
+            doc = XDocument.Parse(PreserveRawNewlinesInXmlAttributes(xmlText), LoadOptions.PreserveWhitespace);
         }
         catch (XmlException)
         {
@@ -1914,18 +1917,22 @@ internal static unsafe class AdoXmlPersistCodec
         return false;
     }
 
-    private static void AppendWrappedAttribute(StringBuilder sb, ref int lineBytes, string attribute, int bytesPerChar)
+    private static void AppendWrappedAttribute(StringBuilder sb, ref int lineBytes, string attribute, string wrapIndent, int bytesPerChar)
     {
-        int addedBytes = (1 + attribute.Length) * bytesPerChar;
-        if (lineBytes + addedBytes > XmlAttributeWrapBytes)
+        if (lineBytes > XmlAttributeWrapBytes)
         {
-            sb.Append("\r\n\t\t\t ").Append(attribute);
-            lineBytes = (4 + attribute.Length) * bytesPerChar;
+            sb.Append("\r\n").Append(wrapIndent).Append(' ').Append(attribute);
+            lineBytes = attribute.Length * bytesPerChar;
         }
         else
         {
             sb.Append(' ').Append(attribute);
-            lineBytes += addedBytes;
+            lineBytes += (1 + attribute.Length) * bytesPerChar;
+        }
+        int lastNewline = attribute.LastIndexOf('\n');
+        if (lastNewline >= 0)
+        {
+            lineBytes = (attribute.Length - (lastNewline + 1)) * bytesPerChar;
         }
     }
 
@@ -2018,32 +2025,34 @@ internal static unsafe class AdoXmlPersistCodec
         sb.Append(prefix);
         if (attr1 is not null)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, attr1, bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, attr1, "\t\t\t", bytesPerChar);
         }
         if (attr2 is not null)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, attr2, bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, attr2, "\t\t\t", bytesPerChar);
         }
         if (attr3 is not null)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, attr3, bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, attr3, "\t\t\t", bytesPerChar);
         }
         if (attr4 is not null)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, attr4, bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, attr4, "\t\t\t", bytesPerChar);
         }
         if (fixedLength)
         {
-            AppendWrappedAttribute(sb, ref lineBytes, "rs:fixedlength='true'", bytesPerChar);
+            AppendWrappedAttribute(sb, ref lineBytes, "rs:fixedlength='true'", "\t\t\t", bytesPerChar);
         }
         sb.Append("/>\r\n");
         return true;
     }
 
-    private static bool TryAppendRowElement(StringBuilder sb, PersistedColumn[] columns, OwnedVariant[] values, out Failure? refusal)
+    private static bool TryAppendRowElement(StringBuilder sb, string rowIndent, PersistedColumn[] columns, OwnedVariant[] values, int bytesPerChar, out Failure? refusal)
     {
         refusal = null;
-        sb.Append("<z:row");
+        string wrapIndent = rowIndent + "\t";
+        sb.Append(rowIndent).Append("<z:row");
+        int lineBytes = (rowIndent.Length + 6) * bytesPerChar;
         for (int i = 0; i < columns.Length; i++)
         {
             OwnedVariant val = values[i];
@@ -2051,24 +2060,31 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 continue;
             }
-            if (!TryFormatXmlValue(columns[i], val, out string? formatted, out refusal))
+            if (!TryFormatXmlValue(columns[i], val, wrapIndent, out string? formatted, out refusal))
             {
                 return false;
             }
-            if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out string escaped, out refusal))
+            string attrVal;
+            if (columns[i].AdoType is 204 or 205)
+            {
+                attrVal = formatted!;
+            }
+            else if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out attrVal, out refusal))
             {
                 return false;
             }
-            sb.Append(' ').Append(columns[i].Name).Append("='").Append(escaped).Append('\'');
+            AppendWrappedAttribute(sb, ref lineBytes, $"{columns[i].Name}='{attrVal}'", wrapIndent, bytesPerChar);
         }
         sb.Append("/>");
         return true;
     }
 
-    private static bool TryAppendUpdatedRowElement(StringBuilder sb, PersistedColumn[] columns, PersistedRow row, out Failure? refusal)
+    private static bool TryAppendUpdatedRowElement(StringBuilder sb, string rowIndent, PersistedColumn[] columns, PersistedRow row, int bytesPerChar, out Failure? refusal)
     {
         refusal = null;
-        sb.Append("<z:row");
+        string wrapIndent = rowIndent + "\t";
+        sb.Append(rowIndent).Append("<z:row");
+        int lineBytes = (rowIndent.Length + 6) * bytesPerChar;
         for (int i = 0; i < columns.Length; i++)
         {
             bool changed = (i < row.ModifiedColumns.Length && row.ModifiedColumns[i])
@@ -2089,21 +2105,26 @@ internal static unsafe class AdoXmlPersistCodec
                 }
                 continue;
             }
-            if (!TryFormatXmlValue(columns[i], val, out string? formatted, out refusal))
+            if (!TryFormatXmlValue(columns[i], val, wrapIndent, out string? formatted, out refusal))
             {
                 return false;
             }
-            if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out string escaped, out refusal))
+            string attrVal;
+            if (columns[i].AdoType is 204 or 205)
+            {
+                attrVal = formatted!;
+            }
+            else if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out attrVal, out refusal))
             {
                 return false;
             }
-            sb.Append(' ').Append(columns[i].Name).Append("='").Append(escaped).Append('\'');
+            AppendWrappedAttribute(sb, ref lineBytes, $"{columns[i].Name}='{attrVal}'", wrapIndent, bytesPerChar);
         }
         sb.Append("/>");
         return true;
     }
 
-    private static bool TryFormatXmlValue(PersistedColumn col, OwnedVariant val, out string? formatted, out Failure? refusal)
+    private static bool TryFormatXmlValue(PersistedColumn col, OwnedVariant val, string binaryLineIndent, out string? formatted, out Failure? refusal)
     {
         refusal = null;
         formatted = null;
@@ -2189,7 +2210,7 @@ internal static unsafe class AdoXmlPersistCodec
                         return true;
                     }
                     ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(psa, shape[0].Lower), len);
-                    formatted = Convert.ToHexString(raw).ToLowerInvariant();
+                    formatted = $"\r\n{binaryLineIndent}{Convert.ToHexStringLower(raw)}";
                     return true;
                 }
             default:
@@ -2366,6 +2387,18 @@ internal static unsafe class AdoXmlPersistCodec
 
     private static OwnedVariant ParseHexBytes(string hex)
     {
+        if (hex.IndexOfAny([' ', '\t', '\r', '\n']) >= 0)
+        {
+            var sb = new StringBuilder(hex.Length);
+            foreach (char c in hex)
+            {
+                if (c is not (' ' or '\t' or '\r' or '\n'))
+                {
+                    sb.Append(c);
+                }
+            }
+            hex = sb.ToString();
+        }
         byte[] bytes = hex.Length == 0 ? [] : Convert.FromHexString(hex);
         nint psa = SafeArrays.Create(VarType.UI1, (0, bytes.Length));
         if (bytes.Length > 0)
@@ -2425,9 +2458,13 @@ internal static unsafe class AdoXmlPersistCodec
     }
 
     /// <summary>
-    /// Escape single-quoted XML attribute values matching MS-Persist (<c>&amp;apos;</c> rendered as <c>&amp;#x27;</c> in
-    /// <c>r-ado-1b/persist-stream-roundtrip</c> row 6 <c>it&amp;#x27;s</c>), refusing XML 1.0 illegal control characters
-    /// and unpaired surrogates so <c>Save</c> never emits XML that fails <c>XDocument.Parse</c> on reload (BUG-CRB-020).
+    /// Escape single-quoted XML attribute values matching MS-Persist lowercase hex character references
+    /// (<c>&amp;#x26;</c>, <c>&amp;#x3c;</c>, <c>&amp;#x3e;</c>, <c>&amp;#x27;</c>, <c>&amp;#x22;</c>) and literal
+    /// <c>\r\n</c> newlines (<c>evidence/r-ado-1b/persist-stream-roundtrip</c> row 6 <c>it&amp;#x27;s</c>;
+    /// <c>evidence/r-q95-ready-gate/ado-persist-typed-and-stream-roundtrip-kept-bytes-accdb</c> <c>typed.xml</c> row 1
+    /// <c>Txt='hi &amp;#x26; &amp;#x3c;x&amp;#x3e; &amp;#x22;q&amp;#x22;'</c> and <c>Mem='memo line1\r\nline2'</c>),
+    /// refusing XML 1.0 illegal control characters and unpaired surrogates so <c>Save</c> never emits XML that fails
+    /// <c>XDocument.Parse</c> on reload (BUG-CRB-020).
     /// </summary>
     private static bool TryEscapeAttr(string value, string contextLabel, out string escaped, out Failure? refusal)
     {
@@ -2438,13 +2475,13 @@ internal static unsafe class AdoXmlPersistCodec
             char c = value[i];
             switch (c)
             {
-                case '&': sb.Append("&amp;"); break;
-                case '<': sb.Append("&lt;"); break;
-                case '>': sb.Append("&gt;"); break;
+                case '&': sb.Append("&#x26;"); break;
+                case '<': sb.Append("&#x3c;"); break;
+                case '>': sb.Append("&#x3e;"); break;
                 case '\'': sb.Append("&#x27;"); break;
-                case '"': sb.Append("&quot;"); break;
-                case '\r': sb.Append("&#xD;"); break;
-                case '\n': sb.Append("&#xA;"); break;
+                case '"': sb.Append("&#x22;"); break;
+                case '\r': sb.Append('\r'); break;
+                case '\n': sb.Append('\n'); break;
                 case '\t': sb.Append("&#x9;"); break;
                 default:
                     if (char.IsHighSurrogate(c))
@@ -2475,5 +2512,69 @@ internal static unsafe class AdoXmlPersistCodec
         }
         escaped = sb.ToString();
         return true;
+    }
+
+    private static string PreserveRawNewlinesInXmlAttributes(string xml)
+    {
+        if (xml.IndexOfAny(['\r', '\n']) < 0)
+        {
+            return xml;
+        }
+        StringBuilder? sb = null;
+        int copyStart = 0;
+        bool inTag = false;
+        char quote = '\0';
+        for (int i = 0; i < xml.Length; i++)
+        {
+            char c = xml[i];
+            if (!inTag)
+            {
+                if (c == '<')
+                {
+                    if (i + 3 < xml.Length && xml[i + 1] == '!' && xml[i + 2] == '-' && xml[i + 3] == '-')
+                    {
+                        int end = xml.IndexOf("-->", i + 4, StringComparison.Ordinal);
+                        i = end >= 0 ? end + 2 : xml.Length - 1;
+                    }
+                    else if (i + 8 < xml.Length && xml.AsSpan(i, 9).SequenceEqual("<![CDATA["))
+                    {
+                        int end = xml.IndexOf("]]>", i + 9, StringComparison.Ordinal);
+                        i = end >= 0 ? end + 2 : xml.Length - 1;
+                    }
+                    else
+                    {
+                        inTag = true;
+                    }
+                }
+            }
+            else if (quote == '\0')
+            {
+                if (c is '\'' or '"')
+                {
+                    quote = c;
+                }
+                else if (c == '>')
+                {
+                    inTag = false;
+                }
+            }
+            else if (c == quote)
+            {
+                quote = '\0';
+            }
+            else if (c is '\r' or '\n')
+            {
+                sb ??= new StringBuilder(xml.Length + 32);
+                sb.Append(xml, copyStart, i - copyStart);
+                sb.Append(c == '\r' ? "&#xD;" : "&#xA;");
+                copyStart = i + 1;
+            }
+        }
+        if (sb is null)
+        {
+            return xml;
+        }
+        sb.Append(xml, copyStart, xml.Length - copyStart);
+        return sb.ToString();
     }
 }
