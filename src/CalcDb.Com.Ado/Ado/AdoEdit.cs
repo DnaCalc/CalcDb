@@ -32,7 +32,9 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         public List<int> RowDepths { get; }
         public List<DeletedKeysetRow> DeletedTombstones { get; } = [];
         public List<KeysetRowSource> Peers { get; } = [];
+        public HashSet<RowId> PendingDeletedRows { get; } = [];
         public bool HasMutated { get; set; }
+        public bool LastRollbackChangedShape { get; set; }
 
         public KeysetMembership(List<RowId> rowIds)
         {
@@ -88,6 +90,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private ulong _readerExtent;
     private int _currentIndex;
     private bool _deletedCurrent;
+    private bool _removedFromMembership;
     private int _deletedAtDepth = -1;
     private bool _failedAddPut;
     private int _failedAddPutOrdinal = -1;
@@ -215,6 +218,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         else if (_currentIndex == removedIndex)
         {
             _deletedCurrent = true;
+            _removedFromMembership = true;
             _deletedAtDepth = _session.Transactions.Depth;
             _recordStatus = 262144;
         }
@@ -485,6 +489,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     public bool IsDeletedCurrent => _deletedCurrent;
 
+    public bool HasSharedPeers => _membership.Peers.Count > 1;
+
+    public bool HasUnconsumedPeerDelete => !_deletedCurrent && _membership.PendingDeletedRows.Count > 0;
+
     public bool HasPendingFailedDelete => _failedDelete;
 
     public string? ActiveIndexName => _activeIndexName;
@@ -577,6 +585,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         _deletedTombstones.Clear();
         _deletedCurrent = false;
+        _removedFromMembership = false;
         _deletedAtDepth = -1;
         _failedDelete = false;
         _recordStatus = 0;
@@ -774,14 +783,16 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
         int removedIndex = -1;
-        if (_currentIndex >= 0 && _currentIndex < _rowIds.Count)
+        if (!_removedFromMembership && _currentIndex >= 0 && _currentIndex < _rowIds.Count)
         {
             removedIndex = _currentIndex;
+            RowId removedRowId = _rowIds[_currentIndex];
+            _membership.PendingDeletedRows.Remove(removedRowId);
             if (_deletedAtDepth > 0)
             {
                 // W-09 / R-ADO-1 ADO-TXN: retain a tombstone while an explicit transaction is active
                 // so RollbackTrans restores the deleted RowId into _rowIds in exact order.
-                _deletedTombstones.Add(new DeletedKeysetRow(_currentIndex, _rowIds[_currentIndex], _rowDepths[_currentIndex], _deletedAtDepth));
+                _deletedTombstones.Add(new DeletedKeysetRow(_currentIndex, removedRowId, _rowDepths[_currentIndex], _deletedAtDepth));
             }
             _rowIds.RemoveAt(_currentIndex);
             _rowDepths.RemoveAt(_currentIndex);
@@ -791,6 +802,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         DisposeFetchedRow();
         ClearAppendChunkState();
         _deletedCurrent = false;
+        _removedFromMembership = false;
         _deletedAtDepth = -1;
         _failedDelete = false;
         _pendingDateTime2BstrColumns?.Clear();
@@ -824,8 +836,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 _pendingDateTime2BstrColumns?.Clear();
             }
             _deletedCurrent = false;
+            _removedFromMembership = false;
             _deletedAtDepth = -1;
             _failedDelete = false;
+            _recordStatus = 0;
+        }
+        else if (!_deletedCurrent)
+        {
             _recordStatus = 0;
         }
         _currentIndex = index;
@@ -1196,6 +1213,15 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             }
         }
 
+        if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
+            || (_chunkText is not null && _chunkText.ContainsKey(ordinal))
+            || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoFieldPutAfterAppendChunk",
+                $"Field.Value assignment on '{col.Name}' after Field.AppendChunk in the same edit is not recorded");
+            return false;
+        }
         bool startedImplicitEdit = false;
         if (_frame.Mode == EditMode.None)
         {
@@ -1206,6 +1232,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 MapEditOutcome(editRes, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
                 return false;
             }
+            _recordStatus = 0;
             bool staleFetched = false;
             if (IsOptimisticKeyset
                 && _fetchedRowIndex == _currentIndex
@@ -1629,6 +1656,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             refusal = Failure.NotImplemented("Recordset.AddNew on a non-updatable keyset cursor");
             return false;
         }
+        if (_membership.Peers.Count > 1)
+        {
+            refusal = Failure.NotModelled(
+                "NotModelled.AdoKeysetCloneAddNew",
+                "Recordset.AddNew on a server keyset with an open Clone() is not recorded");
+            return false;
+        }
         EditOutcome res = _frame.AddNew();
         if (!res.Succeeded)
         {
@@ -1638,6 +1672,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         DisposeFetchedRow();
         ClearAppendChunkState();
         _deletedCurrent = false;
+        _removedFromMembership = false;
         _deletedAtDepth = -1;
         _failedAddPut = false;
         _failedAddPutOrdinal = -1;
@@ -1749,6 +1784,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         ClearAppendChunkState();
         _recordStatus = 0;
         _deletedCurrent = false;
+        _removedFromMembership = false;
         _deletedAtDepth = -1;
         _failedAddPut = false;
         _failedAddPutOrdinal = -1;
@@ -1844,8 +1880,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         // r-oledb-odbc/rowlife-clone-delete-requery #24-25: self-Delete sets Status = 262144 (adRecDBDeleted).
         _pendingDateTime2BstrColumns?.Clear();
         _deletedCurrent = true;
+        _removedFromMembership = false;
         _deletedAtDepth = _session.Transactions.Depth;
         _recordStatus = 262144;
+        if (_membership.Peers.Count > 1 && _currentIndex >= 0 && _currentIndex < _rowIds.Count)
+        {
+            _membership.PendingDeletedRows.Add(_rowIds[_currentIndex]);
+        }
         return true;
     }
 
@@ -1927,11 +1968,17 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                     shapeChanged = true;
                 }
             }
+            _membership.LastRollbackChangedShape = shapeChanged;
+        }
+        else
+        {
+            shapeChanged = _membership.LastRollbackChangedShape;
         }
         // Finding #2: only clear _deletedCurrent when the delete belonged to a rolled-back scope (_deletedAtDepth > newDepth).
         if (_deletedCurrent && _deletedAtDepth > newDepth)
         {
             _deletedCurrent = false;
+            _removedFromMembership = false;
             _deletedAtDepth = -1;
             _recordStatus = 0;
         }
@@ -1962,7 +2009,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     public void Dispose()
     {
-        if (_deletedCurrent && _membership.Peers.Count > 1)
+        if (_deletedCurrent && !_removedFromMembership && _membership.Peers.Count > 1)
         {
             ConsumeDeletedCurrent();
         }
@@ -2553,25 +2600,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             if (vt == VarType.Null)
             {
+                if (_frame.Mode != EditMode.AddNew)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(Null) on an existing row is not recorded (only AddNew is recorded in evidence/r-oledb-odbc/stream-appendchunk)");
+                    return false;
+                }
                 if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
                     || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkNullAfterData", "Field.AppendChunk(Null) after a prior chunk in the same edit is not recorded");
                     return false;
                 }
-                if (!EnsureEditingForAppendChunk(out bool startedEdit, out providerError, out refusal))
-                {
-                    return false;
-                }
                 NativeVariant nullVar = new() { Vt = (ushort)VarType.Null };
                 EditOutcome res = _frame.Assign(col, in nullVar);
                 if (!res.Succeeded)
                 {
-                    if (startedEdit)
-                    {
-                        _frame.Discard();
-                        DisposeOriginalSnapshot();
-                    }
                     MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
                     return false;
                 }
@@ -2592,25 +2635,21 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             int chunkLen = shape[0].Count;
             if (chunkLen == 0)
             {
+                if (_frame.Mode != EditMode.AddNew)
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk(empty array) on an existing row is not recorded (only AddNew is recorded in evidence/r-oledb-odbc/stream-appendchunk)");
+                    return false;
+                }
                 if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
                     || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
                 {
                     refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkEmptyAfterData", "Field.AppendChunk(empty array) after a prior chunk in the same edit is not recorded");
                     return false;
                 }
-                if (!EnsureEditingForAppendChunk(out bool startedEdit, out providerError, out refusal))
-                {
-                    return false;
-                }
                 NativeVariant nullVar = new() { Vt = (ushort)VarType.Null };
                 EditOutcome res = _frame.Assign(col, in nullVar);
                 if (!res.Succeeded)
                 {
-                    if (startedEdit)
-                    {
-                        _frame.Discard();
-                        DisposeOriginalSnapshot();
-                    }
                     MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
                     return false;
                 }
@@ -2657,6 +2696,11 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         if (col.TypeCode == NativeTypes.Memo)
         {
+            if (_frame.Mode != EditMode.AddNew)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkExistingRow", "Field.AppendChunk on Memo on an existing row is not recorded (only AddNew is recorded in evidence/r-oledb-odbc/stream-appendchunk)");
+                return false;
+            }
             if (vt != VarType.Bstr)
             {
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with VarType {vt} is not recorded");
@@ -2673,10 +2717,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with text after Null chunk in the same edit is not recorded");
                 return false;
             }
-            if (!EnsureEditingForAppendChunk(out bool startedMemoEdit, out providerError, out refusal))
-            {
-                return false;
-            }
             string piece = Bstrs.Chars(cell->Pointer).ToString();
             string combined = _chunkText is not null && _chunkText.TryGetValue(ordinal, out string? priorText)
                 ? priorText + piece
@@ -2685,11 +2725,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             EditOutcome memoRes = _frame.Assign(col, in *textVar.Pointer);
             if (!memoRes.Succeeded)
             {
-                if (startedMemoEdit)
-                {
-                    _frame.Discard();
-                    DisposeOriginalSnapshot();
-                }
                 MapAppendChunkAssignFailure(memoRes, in *textVar.Pointer, col, errorIid, out providerError, out refusal);
                 return false;
             }
@@ -2716,6 +2751,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             MapEditOutcome(editRes, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
             return false;
         }
+        _recordStatus = 0;
         bool staleFetched = false;
         if (IsOptimisticKeyset
             && _fetchedRowIndex == _currentIndex

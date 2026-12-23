@@ -774,7 +774,7 @@ internal sealed class ParametersObject : AdoObject
 
     protected override OperationTable Table => Operations;
 
-    private CallResult? EnsureDerivedIfPending()
+    private CallResult? EnsureDerivedIfPending(bool fromRefresh = false)
     {
         if (_owner is not { } owner)
         {
@@ -809,7 +809,7 @@ internal sealed class ParametersObject : AdoObject
         {
             return NotImplemented($"Parameters derivation for CommandType {owner.CommandTypeValue} (not recorded)");
         }
-        if (DeriveQuestionMarkParameters(session, text) is { } err)
+        if (DeriveQuestionMarkParameters(session, text, fromRefresh) is { } err)
         {
             return err;
         }
@@ -818,7 +818,7 @@ internal sealed class ParametersObject : AdoObject
         return null;
     }
 
-    private CallResult? DeriveQuestionMarkParameters(AdoOpenSession session, string text)
+    private CallResult? DeriveQuestionMarkParameters(AdoOpenSession session, string text, bool fromRefresh)
     {
         string rewritten = AdoSqlText.RewriteQuestionMarkParameters(text, out int qCount);
         // Only derive when the SQL prepares against the open database (r-str-ado-act/ado-params #32-#33: missing table K yields 0).
@@ -847,6 +847,10 @@ internal sealed class ParametersObject : AdoObject
                 // ACCDB adCmdText SELECT with inline PARAMETERS declaring Long (DaoType=4 -> Type=3, Size=4)
                 // and/or Text (DaoType=10 -> Type=202, Size=255) derives each parameter in declaration order
                 // with Direction=1, Precision=255, NumericScale=255, Attributes=64 (adParamNullable), Value=VT_EMPTY.
+                if (fromRefresh)
+                {
+                    return NotImplemented("Parameters.Refresh before implicit Count on inline PARAMETERS adCmdText SELECT (not recorded)");
+                }
                 if (session.Profile.Format == CalcDb.Format.FileFormat.Jet4
                     || _owner?.CommandTypeValue != AdoSqlText.AdCmdText)
                 {
@@ -872,6 +876,10 @@ internal sealed class ParametersObject : AdoObject
                     _items.Add(derived);
                 }
                 return null;
+            }
+            if (plan is { Parameters.Count: > 0 } && plan.Parameters.Any(static p => p.Declared))
+            {
+                return NotImplemented("Parameters derivation for SQL mixing inline PARAMETERS with '?' markers (not recorded)");
             }
             preparedOk = plan is not null;
         }
@@ -976,7 +984,7 @@ internal sealed class ParametersObject : AdoObject
         // r-ado-1b/cmd-before-connection #37 (Refresh replacing manually appended parameter with derived ?):
         ClearAll();
         _state = DerivationState.Pending;
-        if (EnsureDerivedIfPending() is { } err)
+        if (EnsureDerivedIfPending(fromRefresh: true) is { } err)
         {
             return err;
         }
@@ -1921,7 +1929,8 @@ internal static unsafe class AdoCommandParameters
         string key0 = param0Name is ['[', .., ']'] ? param0Name[1..^1] : param0Name;
         string key1 = param1Name is ['[', .., ']'] ? param1Name[1..^1] : param1Name;
         using CalcDb.Sql.SelectSyntax? syntax = CalcDb.Sql.SqlParser.Parse(effectiveSql, out _);
-        if (syntax is not { IsUnion: false, IsCrosstab: false, GroupBy.Count: 0, Having: null, From.Count: 1, Where: { } where }
+        if (syntax is not { IsUnion: false, IsCrosstab: false, Predicate: CalcDb.Sql.SelectPredicate.All, Top: null, GroupBy.Count: 0, Having: null, From.Count: 1, Where: { } where }
+            || syntax.Items.Count == 0
             || syntax.From[0] is not CalcDb.Sql.NamedSource ts
             || where.Syntax.Root is not
             {
@@ -1932,6 +1941,14 @@ internal static unsafe class AdoCommandParameters
             })
         {
             return false;
+        }
+        // Only admit plain non-aggregate column/star projections (exclude COUNT(*)/aggregates/subqueries).
+        foreach (CalcDb.Sql.SelectItem item in syntax.Items)
+        {
+            if (!item.Star && item.Expression?.Syntax.Root is not { Kind: CalcDb.Expressions.SyntaxKind.Name })
+            {
+                return false;
+            }
         }
         string? col0 = string.Equals(r0.Text, key0, StringComparison.OrdinalIgnoreCase)
             ? l0.Text

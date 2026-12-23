@@ -754,6 +754,132 @@ public sealed unsafe class Wave173ComAdoOledbClosuresTests : IDisposable
         OkVoid(Method(cn, "Close"));
     }
 
+    [Fact]
+    public void Gate4ReviewRegressions_ClonedKeysetAppendChunkAndParameterBoundaries()
+    {
+        DBEngineObject eng = CreateEngine();
+        string accdbPath = Path.Combine(_dir, "gate4.accdb");
+        DaoDatabaseObject db = As<DaoDatabaseObject>(Method(eng, "CreateDatabase", accdbPath, DbLangGeneral, DbVersion120));
+        OkVoid(Method(db, "Execute", "CREATE TABLE T (ID COUNTER PRIMARY KEY, Code TEXT(20), B LONGBINARY, M MEMO)", DbFailOnError));
+        OkVoid(Method(db, "Execute", "INSERT INTO T (Code) VALUES ('a1')", DbFailOnError));
+        OkVoid(Method(db, "Execute", "INSERT INTO T (Code) VALUES ('a2')", DbFailOnError));
+        OkVoid(Method(db, "Execute", "INSERT INTO T (Code) VALUES ('a3')", DbFailOnError));
+        OkVoid(Method(db, "Close"));
+
+        ConnectionObject cn = OpenAceConnection(accdbPath);
+
+        // 1. Finding #1 & #2: Clone on same deleted row does not double-remove the next live row;
+        //    AddNew / BeginTrans / unconsumed-peer-delete boundaries refuse cleanly.
+        AdoRecordsetObject rs = CreateAdoRecordset();
+        OkVoid(Put(rs, "CursorLocation", 2));
+        OkVoid(Method(rs, "Open", "SELECT ID, Code, B, M FROM T ORDER BY ID", cn, 1, 3, 1));
+        AdoRecordsetObject rc = As<AdoRecordsetObject>(Method(rs, "Clone"));
+        AdoFieldsObject rsf = As<AdoFieldsObject>(Get(rs, "Fields"));
+        AdoFieldsObject rcf = As<AdoFieldsObject>(Get(rc, "Fields"));
+
+        Assert.Contains("NotModelled.AdoKeysetCloneAddNew", Fail(Method(rs, "AddNew")).Description);
+        Assert.Contains("NotModelled.AdoKeysetCloneBeginTrans", Fail(Method(cn, "BeginTrans")).Description);
+
+        // Both rs and rc positioned on ID=2.
+        OkVoid(Method(rs, "MoveNext"));
+        OkVoid(Method(rc, "MoveNext"));
+        Assert.Equal(2, Int32Val(Get(As<AdoFieldObject>(Get(rsf, "Item", "ID")), "Value")));
+        Assert.Equal(2, Int32Val(Get(As<AdoFieldObject>(Get(rcf, "Item", "ID")), "Value")));
+
+        // Delete ID=2 via rs; before rs moves off deleted row, rc refuses unconsumed-peer-delete observations.
+        OkVoid(Method(rs, "Delete"));
+        Assert.Contains("NotModelled.AdoKeysetCloneUnconsumedDelete", Fail(Get(rc, "RecordCount")).Description);
+        Assert.Contains("NotModelled.AdoKeysetCloneUnconsumedDelete", Fail(Get(As<AdoFieldObject>(Get(rcf, "Item", "ID")), "Value")).Description);
+        Assert.Contains("NotModelled.AdoKeysetCloneUnconsumedDelete", Fail(Method(rc, "MoveNext")).Description);
+
+        // rs.MoveNext consumes ID=2 and lands on ID=3; rc is on peer-deleted slot (Status=262144, Value->0x80040E23).
+        OkVoid(Method(rs, "MoveNext"));
+        Assert.Equal(3, Int32Val(Get(As<AdoFieldObject>(Get(rsf, "Item", "ID")), "Value")));
+        Assert.Equal(2, Int32Val(Get(rs, "RecordCount")));
+        Assert.Equal(262144, Int32Val(Get(rc, "Status")));
+        Assert.Equal(unchecked((int)0x80040E23), Fail(Get(As<AdoFieldObject>(Get(rcf, "Item", "ID")), "Value")).Scode);
+
+        // rc.MoveNext must NOT remove ID=3 from shared membership; both cursors see ID=3 and RecordCount=2.
+        OkVoid(Method(rc, "MoveNext"));
+        Assert.Equal(3, Int32Val(Get(As<AdoFieldObject>(Get(rcf, "Item", "ID")), "Value")));
+        Assert.Equal(2, Int32Val(Get(rc, "RecordCount")));
+        Assert.Equal(2, Int32Val(Get(rs, "RecordCount")));
+        OkVoid(Method(rc, "Close"));
+        Assert.Equal(2, Int32Val(Get(rs, "RecordCount")));
+        Assert.Equal(3, Int32Val(Get(As<AdoFieldObject>(Get(rsf, "Item", "ID")), "Value")));
+
+        // 2. Finding #3: Cancelled-add Status=262144 clears on Move(0), MoveNext, AbsolutePosition, and implicit Edit.
+        OkVoid(Method(rs, "MoveFirst"));
+        OkVoid(Method(rs, "AddNew"));
+        OkVoid(Method(rs, "CancelUpdate"));
+        Assert.Equal(262144, Int32Val(Get(rs, "Status")));
+        OkVoid(Method(rs, "Move", 0));
+        Assert.Equal(0, Int32Val(Get(rs, "Status")));
+
+        OkVoid(Method(rs, "AddNew"));
+        OkVoid(Method(rs, "CancelUpdate"));
+        Assert.Equal(262144, Int32Val(Get(rs, "Status")));
+        OkVoid(Method(rs, "MoveNext"));
+        Assert.Equal(0, Int32Val(Get(rs, "Status")));
+
+        OkVoid(Method(rs, "AddNew"));
+        OkVoid(Method(rs, "CancelUpdate"));
+        Assert.Equal(262144, Int32Val(Get(rs, "Status")));
+        OkVoid(Put(rs, "AbsolutePosition", 1));
+        Assert.Equal(0, Int32Val(Get(rs, "Status")));
+
+        OkVoid(Method(rs, "AddNew"));
+        OkVoid(Method(rs, "CancelUpdate"));
+        Assert.Equal(262144, Int32Val(Get(rs, "Status")));
+        OkVoid(Put(As<AdoFieldObject>(Get(rsf, "Item", "Code")), "Value", "edited"));
+        Assert.Equal(0, Int32Val(Get(rs, "Status")));
+        OkVoid(Method(rs, "CancelUpdate"));
+
+        // 3. Finding #4: AppendChunk existing-row restrictions, Value put after AppendChunk, and EOF guard ordering.
+        AdoFieldObject fCode = As<AdoFieldObject>(Get(rsf, "Item", "Code"));
+        AdoFieldObject fB = As<AdoFieldObject>(Get(rsf, "Item", "B"));
+        AdoFieldObject fM = As<AdoFieldObject>(Get(rsf, "Item", "M"));
+        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fM, "AppendChunk", "memo")).Description);
+        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fB, "AppendChunk", (object?)null)).Description);
+        Assert.Contains("NotModelled.AdoFieldAppendChunkExistingRow", Fail(Method(fB, "AppendChunk", Array.Empty<byte>())).Description);
+
+        OkVoid(Method(rs, "AddNew"));
+        OkVoid(Method(fB, "AppendChunk", new byte[] { 1, 2 }));
+        Assert.Contains("NotModelled.AdoFieldPutAfterAppendChunk", Fail(Put(fB, "Value", new byte[] { 3 })).Description);
+        OkVoid(Method(rs, "CancelUpdate"));
+
+        OkVoid(Method(rs, "MoveLast"));
+        OkVoid(Method(rs, "MoveNext"));
+        Assert.True(BoolVal(Get(rs, "EOF")));
+        Assert.Contains("NotModelled.AdoFieldAppendChunkNoCurrent", Fail(Method(fCode, "AppendChunk", "x")).Description);
+        OkVoid(Method(rs, "Close"));
+
+        // 4. Finding #6: Aggregate SELECT COUNT(*) excluded from conjunctive 0-row Text/Long shortcut.
+        AdoCommandObject cmdAgg = CreateAdoCommand();
+        OkVoid(PutRef(cmdAgg, "ActiveConnection", cn));
+        OkVoid(Put(cmdAgg, "CommandText", "SELECT COUNT(*) FROM T WHERE Code = ? AND ID = ?"));
+        OkVoid(Put(cmdAgg, "CommandType", 1));
+        AdoParametersObject aggP = As<AdoParametersObject>(Get(cmdAgg, "Parameters"));
+        OkVoid(Method(aggP, "Append", As<AdoParameterObject>(Method(cmdAgg, "CreateParameter", "pID", 3, 1, 0, 2))));
+        OkVoid(Method(aggP, "Append", As<AdoParameterObject>(Method(cmdAgg, "CreateParameter", "pCode", 202, 1, 10, "a2"))));
+        Assert.Contains("NotModelled.WhereFailureAtOpen", Fail(Method(cmdAgg, "Execute")).Description);
+
+        // 5. Finding #7: Refresh()-first on inline PARAMETERS and mixed PARAMETERS + '?' both refuse.
+        AdoCommandObject cmdRefFirst = CreateAdoCommand();
+        OkVoid(PutRef(cmdRefFirst, "ActiveConnection", cn));
+        OkVoid(Put(cmdRefFirst, "CommandText", "PARAMETERS pX Long; SELECT ID FROM T WHERE ID = pX;"));
+        OkVoid(Put(cmdRefFirst, "CommandType", 1));
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Method(As<AdoParametersObject>(Get(cmdRefFirst, "Parameters")), "Refresh")).Scode);
+
+        AdoCommandObject cmdMixed = CreateAdoCommand();
+        OkVoid(PutRef(cmdMixed, "ActiveConnection", cn));
+        OkVoid(Put(cmdMixed, "CommandText", "PARAMETERS pX Long; SELECT ID FROM T WHERE ID = pX AND Code = ?;"));
+        OkVoid(Put(cmdMixed, "CommandType", 1));
+        Assert.Equal(HResults.E_NOTIMPL, Fail(Get(As<AdoParametersObject>(Get(cmdMixed, "Parameters")), "Count")).Scode);
+
+        OkVoid(Method(cn, "Close"));
+    }
+
     private static void AssertDerivedParam(
         AdoParameterObject p,
         string name,

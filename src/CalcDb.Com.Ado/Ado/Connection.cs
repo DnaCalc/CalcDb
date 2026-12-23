@@ -723,6 +723,18 @@ internal sealed class AdoOpenSession : ISqlSessionHost
         return false;
     }
 
+    public bool HasClonedServerKeysets()
+    {
+        foreach (RecordsetObject rs in _openRecordsets)
+        {
+            if (rs.HasClonedServerKeyset)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public bool IsTableInUse(string tableName) => _shared.IsTableHeldByAnyServerCursor(tableName);
 
     public bool IsTableHeldByServerCursor(string tableName)
@@ -3047,6 +3059,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         else if (_attributes == 0 && _session.Transactions.Depth >= 3)
         {
             return NotImplemented("Connection.BeginTrans beyond nesting depth 3 with Attributes=0 (only depths 1-3 are recorded)");
+        }
+        if (_session.HasClonedServerKeysets())
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoKeysetCloneBeginTrans",
+                "Connection.BeginTrans while a cloned server keyset Recordset is open is not recorded"));
         }
         if (_session.Transactions.BeginTrans(out MutationOpen beginOpen, out string? beginDetail) is { } mutErr)
         {

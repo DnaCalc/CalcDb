@@ -736,8 +736,10 @@ internal enum PropertiesMode : byte
     ServerRecordset,
 
     /// <summary>
-    /// ACCDB client read-only (3,3,1) Recordset: only "Others' Changes Visible", "Own Changes Visible", and "Remove Deleted Rows"
-    /// are recorded (evidence/r-oledb-odbc/update-others-visible k4 #84-96); other names, ordinals, and puts refuse by name.
+    /// ACCDB client read-only (3,3,1) Recordset: only "Others' Changes Visible", "Own Changes Visible",
+    /// "Remove Deleted Rows" (evidence/r-oledb-odbc/update-others-visible k4 #84-96), "Preserve on Commit",
+    /// and "Preserve on Abort" (evidence/r-oledb-odbc/txn-held-rows 91a0129038.a1 #64-72) are recorded;
+    /// other names, ordinals, and puts refuse by name.
     /// </summary>
     ClientReadOnlyAccdb,
 

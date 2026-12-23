@@ -2205,6 +2205,24 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _chunkFieldOrdinal >= 0
         || (_chunkConsumedOrdinals is not null && _chunkConsumedOrdinals.Count > 0);
 
+    internal bool HasClonedServerKeyset =>
+        _rows is KeysetRowSource { HasSharedPeers: true };
+
+    private CallResult? RefuseIfUnconsumedPeerDelete(string operation) =>
+        _rows is KeysetRowSource { HasUnconsumedPeerDelete: true }
+            ? CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoKeysetCloneUnconsumedDelete",
+                $"Recordset.{operation} on a cloned server keyset before the deleting peer navigates off the deleted row is not recorded"))
+            : null;
+
+    private void ClearKeysetRecordStatusOnNavigate()
+    {
+        if (_rows is KeysetRowSource ks)
+        {
+            ks.ClearRecordStatusOnNavigate();
+        }
+    }
+
     internal bool TryGetConsumedChunkColumnName(out string? columnName)
     {
         if (!IsClientCursor && _chunkConsumedOrdinals is { Count: > 0 } && _rows is not null)
@@ -3912,6 +3930,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return NotImplemented($"{member} on a non-updatable cursor");
         }
+        if (keyset.HasUnconsumedPeerDelete)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoKeysetCloneUnconsumedDelete",
+                $"{member} on a cloned server keyset before the deleting peer navigates off the deleted row is not recorded"));
+        }
         ks = keyset;
         return null;
     }
@@ -4249,8 +4273,15 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 ks.CancelUpdate();
                 RestorePreAddNewPosition();
                 // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 calls 32-34):
-                // CancelUpdate of a pending AddNew on ACCDB server keyset (2, 1, 3) leaves EditMode=0 and Status=262144 (adRecDBDeleted) until navigation.
-                if (!_isMdb && _effectiveCursorLocation == 2 && _effectiveCursorType == 1 && _effectiveLockType == 3)
+                // CancelUpdate of a pending AddNew on ACCDB server keyset (2, 1, 3) adCmdText leaves EditMode=0 and Status=262144 (adRecDBDeleted) until navigation.
+                if (!_isMdb
+                    && _effectiveCursorLocation == 2
+                    && _effectiveCursorType == 1
+                    && _effectiveLockType == 3
+                    && _openedCommandType == AdoSqlText.AdCmdText
+                    && !_openedFromSavedQuery
+                    && !_bof
+                    && !_eof)
                 {
                     ks.MarkCancelledAddStatus();
                 }
@@ -5254,9 +5285,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 return NotImplemented($"Recordset.Clone on server keyset (isMdb={_isMdb}, loc={_effectiveCursorLocation}, type={_effectiveCursorType}, lock={_effectiveLockType}, cmdType={_openedCommandType}, savedQuery={_openedFromSavedQuery}) is not recorded");
             }
-            if (IsEditing || ks.IsDeletedCurrent || ks.HasPendingFailedDelete)
+            if (IsEditing || ks.IsDeletedCurrent || ks.HasPendingFailedDelete || ks.HasUnconsumedPeerDelete)
             {
-                return NotImplemented("Recordset.Clone on server keyset while editing, on a deleted row, or after a failed Delete (not recorded)");
+                return NotImplemented("Recordset.Clone on server keyset while editing, on a deleted row, after a failed Delete, or with an unconsumed peer delete (not recorded)");
             }
             if (_activeConnection?.OpenSession is { Transactions.Depth: > 0 })
             {
@@ -6901,6 +6932,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfUnconsumedPeerDelete("RecordCount") is { } unconsumedCount)
+        {
+            return unconsumedCount;
+        }
         if (_recordCountRefusal is { } refusal)
         {
             return CallResult.Fail(refusal);
@@ -7234,6 +7269,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfUnconsumedPeerDelete("AbsolutePosition") is { } unconsumedAbsPos)
+        {
+            return unconsumedAbsPos;
+        }
         if (RefuseIfPendingForwardGetRowsZero("AbsolutePosition") is { } pendingZeroPos)
         {
             return pendingZeroPos;
@@ -7268,6 +7307,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfUnconsumedPeerDelete("AbsolutePosition") is { } unconsumedPutAbsPos)
+        {
+            return unconsumedPutAbsPos;
         }
         if (HasActiveChunkState)
         {
@@ -7697,10 +7740,18 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (_rows is KeysetRowSource ks)
         {
-            if (ks.EditModeValue == 0 && (_bof || _eof || _suspendedAfterForwardMoveLast))
+            if (ks.EditModeValue == 0
+                && _eof
+                && !_isMdb
+                && _effectiveCursorLocation == 2
+                && _effectiveCursorType == 1
+                && _effectiveLockType == 3
+                && _openedCommandType == AdoSqlText.AdCmdText
+                && !_openedFromSavedQuery
+                && ks.IsUpdatable)
             {
                 // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 call 56):
-                // EditMode at EOF on a server keyset fails 0x800A0BCD (NoCurrentRecord).
+                // EditMode at EOF on an ACCDB updatable server keyset (2, 1, 3) adCmdText fails 0x800A0BCD (NoCurrentRecord).
                 return FailAdo(AdoErrors.NoCurrentRecord);
             }
             return Int32(ks.EditModeValue);
@@ -7713,6 +7764,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfUnconsumedPeerDelete("Status") is { } unconsumedStatus)
+        {
+            return unconsumedStatus;
         }
         if (_rows is ClientBatchRowSource cb)
         {
@@ -9216,6 +9271,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             return FailAdo(AdoErrors.ObjectClosed);
         }
+        if (RefuseIfUnconsumedPeerDelete("MoveFirst") is { } unconsumedFirst)
+        {
+            return unconsumedFirst;
+        }
         if (RefuseIfPendingForwardGetRowsZero("MoveFirst") is { } pendingZeroFirst)
         {
             return pendingZeroFirst;
@@ -9264,6 +9323,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfUnconsumedPeerDelete("MoveLast") is { } unconsumedLast)
+        {
+            return unconsumedLast;
         }
         if (RefuseIfPendingForwardGetRowsZero("MoveLast") is { } pendingZeroLast)
         {
@@ -9353,6 +9416,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfUnconsumedPeerDelete("MoveNext") is { } unconsumedNext)
+        {
+            return unconsumedNext;
         }
         if (RefuseIfPendingForwardGetRowsZero("MoveNext") is { } pendingZeroNext)
         {
@@ -9451,6 +9518,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _bof = ViewIsEmpty;
             _eof = true;
             _position = target;
+            ClearKeysetRecordStatusOnNavigate();
             ResetChunkState();
             AdoEvents.EndOfRecordset(_events, this);
             AdoEvents.MoveComplete(_events, AdoEventReason.MoveNext, null, AdoEventStatus.Ok, this);
@@ -9494,6 +9562,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _bof = ViewIsEmpty;
             _eof = true;
             _position = target;
+            ClearKeysetRecordStatusOnNavigate();
             ResetChunkState();
             AdoEvents.EndOfRecordset(_events, this);
             AdoEvents.MoveComplete(_events, AdoEventReason.MoveNext, null, AdoEventStatus.Ok, this);
@@ -9516,6 +9585,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfUnconsumedPeerDelete("MovePrevious") is { } unconsumedPrev)
+        {
+            return unconsumedPrev;
         }
         if (RefuseIfPendingForwardGetRowsZero("MovePrevious") is { } pendingZeroPrev)
         {
@@ -9576,6 +9649,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _eof = ViewIsEmpty;
             _suspendedAfterForwardMoveLast = false;
             _position = -1;
+            ClearKeysetRecordStatusOnNavigate();
             ResetServerValueReadState();
             AdoEvents.MoveComplete(_events, AdoEventReason.MovePrevious, null, AdoEventStatus.Ok, this);
             return CallResult.Nothing;
@@ -9600,6 +9674,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (!IsOpen)
         {
             return FailAdo(AdoErrors.ObjectClosed);
+        }
+        if (RefuseIfUnconsumedPeerDelete("Move") is { } unconsumedMove)
+        {
+            return unconsumedMove;
         }
         if (RefuseIfPendingForwardGetRowsZero("Move") is { } pendingZeroMove)
         {
@@ -9657,6 +9735,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         if (delta == 0)
         {
+            ClearKeysetRecordStatusOnNavigate();
             if (_bof || _eof)
             {
                 // r-oledb-odbc/fetch-moves #147-150: Move(0) at BOF/EOF sets BOF=-1, EOF=-1, AbsolutePosition=-1.
@@ -9703,6 +9782,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _bothBofEofAfterForwardMove = false;
             _suspendedAfterForwardMoveLast = false;
             _position = -1;
+            ClearKeysetRecordStatusOnNavigate();
             ResetServerValueReadState();
             AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
             return CallResult.Nothing;
@@ -9748,6 +9828,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             _suspendedAfterForwardMoveLast = false;
             int afterKnown = ViewKnownCount;
             _position = afterKnown >= 0 ? afterKnown : (int)Math.Min(target, int.MaxValue);
+            ClearKeysetRecordStatusOnNavigate();
             ResetServerValueReadState();
             // r-q2-ado-misc/ado-events-recordset-moves #34-36: Move past end fires EndOfRecordset before MoveComplete.
             AdoEvents.EndOfRecordset(_events, this);
@@ -9850,6 +9931,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         {
             ClearConnectionErrors();
             return field.Fail(AdoErrors.NoCurrentRecord);
+        }
+        if (RefuseIfUnconsumedPeerDelete("Field.Value") is { } unconsumedRead)
+        {
+            return unconsumedRead;
         }
         if (RefuseIfPendingForwardGetRowsZero("Field.Value") is { } pendingZeroVal)
         {
@@ -10549,6 +10634,24 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 "NotModelled.AdoFieldAppendChunkCursor",
                 $"Field.AppendChunk on this cursor (isMdb={_isMdb}, loc={_effectiveCursorLocation}, type={_effectiveCursorType}, lock={_effectiveLockType}, cmdType={_openedCommandType}, savedQuery={_openedFromSavedQuery}) is not recorded"));
         }
+        if (ks.HasUnconsumedPeerDelete)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoKeysetCloneUnconsumedDelete",
+                "Field.AppendChunk on a cloned server keyset before the deleting peer navigates off the deleted row is not recorded"));
+        }
+        if (_filterExpr is not null || _sortSpec is not null)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkFilteredOrSorted",
+                "Field.AppendChunk on a filtered or sorted server keyset is not recorded"));
+        }
+        if (_events.HasSinks)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkEvents",
+                "Field.AppendChunk with Recordset event sinks is not recorded"));
+        }
         if (dataArg == 0 || TypedCall.IsMissing(Args.Cell(dataArg)))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded"));
@@ -10559,18 +10662,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({rawVt}) is not recorded"));
         }
         AdoFieldDescriptor desc = _rows.Columns[ordinal];
-        if ((desc.Attributes & 0x80) == 0)
+        if (desc.MetadataRefusal is { } metaRefusal)
         {
-            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 call 41):
-            // AppendChunk on a non-long column (e.g. Text(50)) fails 0x800A0C93 (ADODB.Field, helpContext 1240646) without entering Edit mode.
-            ClearConnectionErrors();
-            return field.Fail(AdoErrors.NotAllowedInContext);
-        }
-        if (desc.AdoType is not (203 or 205))
-        {
-            return CallResult.Fail(Failure.NotModelled(
-                "NotModelled.AdoFieldAppendChunkType",
-                $"Field.AppendChunk on field '{desc.Name}' (AdoType={desc.AdoType}) is not recorded"));
+            return CallResult.Fail(metaRefusal);
         }
         if (ks.IsDeletedCurrent)
         {
@@ -10590,6 +10684,19 @@ internal sealed unsafe class RecordsetObject : AdoObject
             {
                 return seekFail is not null ? CallResult.Fail(seekFail) : CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkNoCurrent", "Field.AppendChunk seek failed"));
             }
+        }
+        if ((desc.Attributes & 0x80) == 0)
+        {
+            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 call 41):
+            // AppendChunk on a non-long column (e.g. Text(50)) on a live current row fails 0x800A0C93 (ADODB.Field, helpContext 1240646) without entering Edit mode.
+            ClearConnectionErrors();
+            return field.Fail(AdoErrors.NotAllowedInContext);
+        }
+        if (desc.AdoType is not (203 or 205))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkType",
+                $"Field.AppendChunk on field '{desc.Name}' (AdoType={desc.AdoType}) is not recorded"));
         }
         if (!ks.TryAppendChunk(ordinal, dataArg, field.Declaration.Iid, out MappedProviderError? pe, out Failure? refusal))
         {
