@@ -209,6 +209,15 @@ public abstract unsafe class DispatchObject : ComObject
     protected virtual Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => null;
 
     /// <summary>
+    /// Overload of <see cref="ScalarArgumentRefusal(MemberDecl, int, VarType)"/> that also distinguishes whether
+    /// <paramref name="sourceType"/> was dereferenced from a <c>VT_BYREF</c> cell by
+    /// <see cref="AdmitsByRefScalarArgument"/>, so a ByRef-only recorded form never silently widens an unrecorded
+    /// by-value VarType.
+    /// </summary>
+    protected virtual Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) =>
+        ScalarArgumentRefusal(member, parameter, sourceType);
+
+    /// <summary>
     /// The failure an Invoke publishes when a declared scalar argument does not coerce, or null for the standard HRESULT
     /// of VariantChangeType (DISP_E_TYPEMISMATCH, DISP_E_OVERFLOW). <see cref="ArgumentConversion.Missing"/> is a Missing
     /// argument for a required scalar parameter, which without a failure here reaches the operation as omitted. A DAO
@@ -574,13 +583,15 @@ public abstract unsafe class DispatchObject : ComObject
                     NativeVariant deref = default;
                     NativeVariant* source = raw;
                     VarType sourceType = rawType;
+                    bool fromByRef = false;
                     if ((rawType & VarType.ByRef) != 0 && AdmitsByRefScalarArgument(member, k, args))
                     {
                         deref = ByRefValues.Dereference(raw);
                         source = &deref;
                         sourceType = (VarType)deref.Vt;
+                        fromByRef = true;
                     }
-                    if (ScalarArgumentRefusal(member, k, sourceType) is { } refused)
+                    if (ScalarArgumentRefusal(member, k, sourceType, fromByRef) is { } refused)
                     {
                         OnFailure(refused);
                         return ErrorPublication.ToExcepInfo(refused, info);

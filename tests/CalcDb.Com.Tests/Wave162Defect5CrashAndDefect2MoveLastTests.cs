@@ -713,18 +713,28 @@ public sealed unsafe class Wave162Defect5CrashAndDefect2MoveLastTests : ComManag
                     Assert.False(dispNonZero.PublishesErrorInfo);
                 }
 
-                // 4C. Unrecorded non-integer VarTypes (Empty, "0", 0.0, False, ByRef 0) stay refused before IDispatch coercion.
+                // 4C. Recorded ByRef I4 0 succeeds via IDispatch coercion
+                // (evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb 8c2c193330.a1 calls 42, 131);
+                // unrecorded by-value VarTypes (Empty, "0", 0.0, False) stay refused before IDispatch coercion.
                 int byRefZero = 0;
                 nint zeroBstr = Marshal.StringToBSTR("0");
                 try
                 {
+                    Ok(Method(rs, "MoveFirst"));
+                    (int okHr, NativeVariant okRes, ExcepInfo okEi) = RawDispatchInvoke(
+                        rsPtr, "MoveLast", InvokeKind.Method,
+                        new NativeVariant { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&byRefZero) });
+                    ClearVariant(ref okRes);
+                    ClearExcepInfo(ref okEi);
+                    Assert.Equal(HResults.S_OK, okHr);
+                    Assert.Equal(expectedLastCode, TextValue(Ok(Get(codeFld, "Value"))));
+
                     NativeVariant[] refusedForms =
                     [
                         new NativeVariant { Vt = (ushort)VarType.Empty },
                         new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = zeroBstr },
                         new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 },
                         new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = 0 },
-                        new NativeVariant { Vt = (ushort)(VarType.ByRef | VarType.I4), Pointer = (nint)(&byRefZero) },
                     ];
                     foreach (NativeVariant refusedArg in refusedForms)
                     {

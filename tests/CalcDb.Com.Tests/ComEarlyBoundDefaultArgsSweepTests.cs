@@ -602,7 +602,8 @@ public sealed unsafe class ComEarlyBoundDefaultArgsSweepTests : ComManagedTestBa
             DispatchObject rsObj = ComObject.Recover<DispatchObject>(pRs);
 
             // MoveLast(0), MoveFirst(), MoveNext(), MovePrevious() via vtable and late-bound;
-            // ByRef MoveLast(Options) is unrecorded (open for r-q94) and stays refused as NotModelled.MoveLastOptionsType.
+            // ByRef MoveLast(Options) (I4, Empty, BSTR) is admitted on ACCDB and Jet 4 MDB per
+            // evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb 8c2c193330.a1 calls 42-63, 131-152.
             AssertVtableOk(((delegate* unmanaged<nint, int, int>)VtableOf(pRs)[SlotOf(DaoTypes.Recordset2, "MoveLast")])(pRs, 0), $"RS({rsType}).MoveLast(0)");
             AssertLateOk(rsObj, "MoveLast", InvokeKind.Method);
             AssertLateOk(rsObj, "MoveLast", InvokeKind.Method, I4Var(0));
@@ -610,16 +611,13 @@ public sealed unsafe class ComEarlyBoundDefaultArgsSweepTests : ComManagedTestBa
             NativeVariant byRefZeroI4 = default;
             byRefZeroI4.Vt = (ushort)(VarType.ByRef | VarType.I4);
             byRefZeroI4.Pointer = (nint)(&zeroI4);
-            int byRefMoveLastHr = InvokeLate(rsObj, "MoveLast", InvokeKind.Method, out NativeVariant byRefMoveLastRes, out string byRefMoveLastErr, byRefZeroI4);
-            ClearVar(ref byRefMoveLastRes);
-            Assert.Equal(HResults.DISP_E_EXCEPTION, byRefMoveLastHr);
-            Assert.Contains("NotModelled.MoveLastOptionsType", byRefMoveLastErr);
+            AssertLateOk(rsObj, "MoveLast", InvokeKind.Method, byRefZeroI4);
             AssertVtableOk(((delegate* unmanaged<nint, int>)VtableOf(pRs)[SlotOf(DaoTypes.Recordset2, "MoveFirst")])(pRs), $"RS({rsType}).MoveFirst");
             AssertVtableOk(((delegate* unmanaged<nint, int>)VtableOf(pRs)[SlotOf(DaoTypes.Recordset2, "MoveNext")])(pRs), $"RS({rsType}).MoveNext");
             AssertVtableOk(((delegate* unmanaged<nint, int>)VtableOf(pRs)[SlotOf(DaoTypes.Recordset2, "MovePrevious")])(pRs), $"RS({rsType}).MovePrevious");
 
-            // Move(1, &Missing), late Move(1), and ByRef Move (ACCDB recorded by r-q2-cursor-dao/byref-dao-move-seek;
-            // Jet 4 MDB ByRef Move stays refused as NotModelled.MoveArgumentType, open for r-q94).
+            // Move(1, &Missing), late Move(1), and ByRef Move (ACCDB: r-q2-cursor-dao/byref-dao-move-seek;
+            // Jet 4 MDB ByRef I4: evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb calls 155-166).
             AssertVtableOk(((delegate* unmanaged<nint, int, NativeVariant*, int>)VtableOf(pRs)[SlotOf(DaoTypes.Recordset2, "Move")])(pRs, 1, &missing), $"RS({rsType}).Move(1, &Missing)");
             AssertLateOk(rsObj, "Move", InvokeKind.Method, I4Var(-1));
             int oneI4 = 1;
@@ -629,18 +627,9 @@ public sealed unsafe class ComEarlyBoundDefaultArgsSweepTests : ComManagedTestBa
             NativeVariant byRefMissingVar = default;
             byRefMissingVar.Vt = (ushort)(VarType.ByRef | VarType.Variant);
             byRefMissingVar.Pointer = (nint)(&missing);
-            if (!isMdb)
-            {
-                AssertLateOk(rsObj, "Move", InvokeKind.Method, byRefOneI4, byRefMissingVar);
-                AssertLateOk(rsObj, "Move", InvokeKind.Method, I4Var(-1));
-            }
-            else
-            {
-                int mdbByRefHr = InvokeLate(rsObj, "Move", InvokeKind.Method, out NativeVariant mdbByRefRes, out string mdbByRefErr, byRefOneI4, byRefMissingVar);
-                ClearVar(ref mdbByRefRes);
-                Assert.Equal(HResults.DISP_E_EXCEPTION, mdbByRefHr);
-                Assert.Contains("NotModelled.MoveArgumentType", mdbByRefErr);
-            }
+            AssertLateOk(rsObj, "Move", InvokeKind.Method, byRefOneI4, byRefMissingVar);
+            AssertLateOk(rsObj, "Move", InvokeKind.Method, I4Var(-1));
+            _ = isMdb;
 
             // GetRows(&Missing) and GetRows(&2) via vtable
             NativeVariant rows1 = default;

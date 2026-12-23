@@ -1643,17 +1643,48 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     /// By-reference scalar arguments (typed VT_BYREF|T and VT_BYREF|VT_VARIANT) behave as by-value on ACCDB for
     /// Move(Rows), FindFirst/FindLast/FindNext/FindPrevious(Criteria), and PercentPosition put
     /// (r-q2-cursor-dao/byref-dao-move-seek calls 9, 26; r-q35-byref-args/dao-rs-percentposition, dao-rs-findlast),
-    /// matching Dao.RecordsetObject. MDB ByRef forms are not recorded and stay refused by name.
+    /// and on both ACCDB and Jet 4 MDB for MoveLast(Options) (I4, Empty, BSTR) and Jet 4 MDB Move(Rows) (I4)
+    /// (evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb 8c2c193330.a1 calls 42-63, 131-166).
+    /// Other MDB ByRef forms are not recorded and stay refused by name.
     /// </summary>
-    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args) =>
-        !IsMdb && parameter == 0 && (
-            member.Name is "Move" or "FindFirst" or "FindLast" or "FindNext" or "FindPrevious"
+    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args)
+    {
+        if (parameter != 0)
+        {
+            return false;
+        }
+        if (member.Name == "MoveLast")
+        {
+            return (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt is VarType.I4 or VarType.Empty or VarType.Bstr;
+        }
+        if (member.Name == "Move")
+        {
+            return !IsMdb || (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt == VarType.I4;
+        }
+        return !IsMdb && (
+            member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious"
             || (member.Name == "PercentPosition" && member.Kind == InvokeKind.PropertyPut));
+    }
+
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) => (member.Name, parameter) switch
+    {
+        ("MoveLast", 0) when fromByRef && sourceType is not (VarType.I4 or VarType.Empty or VarType.Bstr) =>
+            Failure.NotModelled(
+                "NotModelled.MoveLastOptionsType",
+                $"Recordset.MoveLast with ByRef {sourceType} Options argument (only ByRef VT_I4, Empty, and BSTR are recorded)"),
+        ("MoveLast", 0) when !fromByRef && sourceType is not (VarType.I4 or VarType.I2) =>
+            Failure.NotModelled(
+                "NotModelled.MoveLastOptionsType",
+                $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded by value)"),
+        ("MoveLast", 0) => null,
+        _ => ScalarArgumentRefusal(member, parameter, sourceType),
+    };
 
     /// <summary>
-    /// Refuse unrecorded Move(Rows), AbsolutePosition put, PercentPosition put, and Find* source VarTypes before
-    /// IDispatch coercion, matching Dao.RecordsetObject (r-cursor-1b/move-argument-forms,
-    /// r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb, abspos-get-put-read-mdb, r-wire/opt-find-criteria).
+    /// Refuse unrecorded MoveLast(Options), Move(Rows), AbsolutePosition put, PercentPosition put, and Find* source
+    /// VarTypes before IDispatch coercion, matching Dao.RecordsetObject (r-cursor-1b/move-argument-forms,
+    /// r-q53-conv-abspos-subq-loc/abspos-get-put-read-accdb, abspos-get-put-read-mdb, r-wire/opt-find-criteria,
+    /// r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb).
     /// </summary>
     protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType) => (member.Name, parameter) switch
     {
@@ -4878,8 +4909,10 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // with Filter = "", Sort = "", surviving parent Close().
             return SelectRoute.OpenDerived(Database, this, spec, RecordsetType, filter: "", sort: "", typeArg: 0, optionsArg: 0);
         }
+        // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30;
+        // r-def-cursor-dao/delete-by-other-cursor-current-row calls 122-161 (ACCDB depth 1);
+        // evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb 19c4f19c1c.a1 calls 266-272 (Jet 4 MDB depth 0).
         bool allowWritableDynasetClone = !_isDerived
-            && !IsMdb
             && !Database.ReadOnly
             && RecordsetType == 2
             && _options == 0
@@ -4887,7 +4920,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && Plan.Parameters.Count == 0
             && !_appendOnly
             && Database.Workspace.Transactions.Depth == _openLevels.Length
-            && _openLevels.Length <= 1
+            && (!IsMdb ? _openLevels.Length <= 1 : _openLevels.Length == 0)
             && _deletedRows is not { Count: > 0 }
             && !_keyset.HasAnyAddedSlots
             && PrimarySession.Cache.PublishedSerial == _openPublishedSerial;
@@ -4908,8 +4941,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (allowWritableDynasetClone || allowReadOnlySnapshotClone)
         {
             // r-dao-1-err-1/life-recordset-querydef-release call 6; r-q-cursor-dao/life-clone-population-order calls 11, 19, 30;
-            // r-def-cursor-dao/delete-by-other-cursor-current-row calls 122-161 (depth 1):
-            // non-derived writable ACCDB single-table SELECT dynaset Clone shares full-population state and Plan lifetime across the family.
+            // r-def-cursor-dao/delete-by-other-cursor-current-row calls 122-161 (ACCDB depth 1);
+            // evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb 19c4f19c1c.a1 calls 266-272 (Jet 4 MDB depth 0):
+            // non-derived writable single-table SELECT dynaset Clone (ACCDB depth <= 1, Jet 4 MDB depth 0) shares full-population state and Plan lifetime across the family.
             SelectCursor? cloneCursor = SelectRoute.OpenCursor(
                 Database,
                 Plan,
@@ -8171,9 +8205,12 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CursorType", $"Field.Properties on a type {Recordset.RecordsetType} query recordset (only dynaset and snapshot are recorded)"));
         }
         bool isBase = Column.Origin == ColumnOrigin.BaseColumn && Column.SourceColumn is not null;
-        if (Recordset.RecordsetType == 4 && !Recordset.Database.ReadOnly && isBase)
+        // evidence/r-par-1/create-fold 5441f0887c.a1 call 825 and evidence/r-par-1/create-fold2 d4013c5c6f.a1 call 726:
+        // writable ACCDB snapshot base columns expose Field.Properties (Precision/Scale; DecimalPlaces -> 3270).
+        // Writable MDB snapshot base columns remain unrecorded and refused by name.
+        if (Recordset.RecordsetType == 4 && !Recordset.Database.ReadOnly && isBase && Recordset.IsMdb)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CursorType", $"Field.Properties on a writable-database snapshot base column ({Column.Name}: not recorded)"));
+            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CursorType", $"Field.Properties on a writable-database MDB snapshot base column ({Column.Name}: not recorded)"));
         }
         bool isSingleColumnExpr = Column.Origin == ColumnOrigin.Expression
             && Column.SourceTable is { Length: > 0 }
@@ -8200,7 +8237,10 @@ internal sealed unsafe class SelectFieldObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.CalculatedColumn", $"Field.Properties of the calculated column {Column.Name} (not recorded)"));
             }
-            if (HasStoredColumnProperties(sc.TableName, sc.Column.Name) is { } refused)
+            bool allowDefaultRequiredFalse = !Recordset.IsMdb
+                && Recordset.RecordsetType == 4
+                && Column.Origin == ColumnOrigin.BaseColumn;
+            if (HasStoredColumnProperties(sc.TableName, sc.Column.Name, allowDefaultRequiredFalse) is { } refused)
             {
                 return refused;
             }
@@ -8222,15 +8262,29 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
     }
 
-    private CallResult? HasStoredColumnProperties(string tableName, string columnName)
+    private CallResult? HasStoredColumnProperties(string tableName, string columnName, bool allowDefaultRequiredFalse = false)
     {
         if (!Recordset.TryTableBlob(tableName, out PropertyBlob? blob, out string? blobFailure))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.PropertyBlob", $"Field.Properties of {Column.Name} when table {tableName}'s property blob cannot be read: {blobFailure}"));
         }
-        if (blob?.Map(PropertySectionKind.ColumnValues, columnName) is { Properties.Count: > 0 })
+        if (blob?.Map(PropertySectionKind.ColumnValues, columnName) is { Properties.Count: > 0 } map)
         {
-            return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.StoredColumnProperties", $"Field.Properties of query column {Column.Name} whose source column {tableName}.{columnName} has stored column properties (not recorded)"));
+            // evidence/r-par-1/create-fold 5441f0887c.a1 calls 612-614, 825[2]:
+            // TableDef.Fields.Append writes default built-in Required=False into LvProp ColumnValues;
+            // on an ACCDB snapshot base column with no other stored column properties, Field.Properties
+            // exposes only the built-in property set (Precision/Scale, DecimalPlaces -> 3270).
+            // Direct Field.* getters (DirectUnsetColumnProperty) pass allowDefaultRequiredFalse: false and stay refused.
+            bool onlyDefaultRequiredFalse = allowDefaultRequiredFalse
+                && map.Properties.All(static p =>
+                    string.Equals(p.Name, "Required", StringComparison.OrdinalIgnoreCase)
+                    && p.NativeType == NativeTypes.Boolean
+                    && p.Payload.Length == 1
+                    && p.Payload[0] == 0x00);
+            if (!onlyDefaultRequiredFalse)
+            {
+                return CallResult.Fail(Failure.NotModelled("NotModelled.FieldProperties.StoredColumnProperties", $"Field.Properties of query column {Column.Name} whose source column {tableName}.{columnName} has stored column properties (not recorded)"));
+            }
         }
         return null;
     }

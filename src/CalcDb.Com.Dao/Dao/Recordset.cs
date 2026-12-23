@@ -706,17 +706,44 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     /// By-reference scalar arguments (typed VT_BYREF|T and VT_BYREF|VT_VARIANT) behave as by-value on ACCDB for
     /// Move(Rows), FindFirst(Criteria), Seek(Comparison) (r-q2-cursor-dao/byref-dao-move-seek calls 9, 26, 46),
     /// PercentPosition put (r-q35-byref-args/dao-rs-percentposition), and FindLast/FindNext/FindPrevious(Criteria)
-    /// (r-q35-byref-args/dao-rs-findlast). MDB ByRef forms are not recorded and stay refused by name.
+    /// (r-q35-byref-args/dao-rs-findlast), and on both ACCDB and Jet 4 MDB for MoveLast(Options) (I4, Empty, BSTR)
+    /// and Jet 4 MDB Move(Rows) (I4) (evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb
+    /// 8c2c193330.a1 calls 42-63, 131-166). Other MDB ByRef forms are not recorded and stay refused by name.
     /// </summary>
-    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args) =>
-        !IsMdb && parameter == 0 && (
-            member.Name is "Move" or "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" or "Seek"
+    protected override bool AdmitsByRefScalarArgument(MemberDecl member, int parameter, ReadOnlySpan<nint> args)
+    {
+        if (parameter != 0)
+        {
+            return false;
+        }
+        if (member.Name == "MoveLast")
+        {
+            return (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt is VarType.I4 or VarType.Empty or VarType.Bstr;
+        }
+        if (member.Name == "Move")
+        {
+            return !IsMdb || (VarType)ByRefValues.Dereference(Args.Cell(args[0])).Vt == VarType.I4;
+        }
+        return !IsMdb && (
+            member.Name is "FindFirst" or "FindLast" or "FindNext" or "FindPrevious" or "Seek"
             || (member.Name == "PercentPosition" && member.Kind == InvokeKind.PropertyPut));
+    }
+
+    protected override Failure? ScalarArgumentRefusal(MemberDecl member, int parameter, VarType sourceType, bool fromByRef) => (member.Name, parameter) switch
+    {
+        ("MoveLast", 0) when fromByRef && sourceType is not (VarType.I4 or VarType.Empty or VarType.Bstr) =>
+            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with ByRef {sourceType} Options argument (only ByRef VT_I4, Empty, and BSTR are recorded)"),
+        ("MoveLast", 0) when !fromByRef && sourceType is not (VarType.I4 or VarType.I2) =>
+            Failure.NotModelled("NotModelled.MoveLastOptionsType", $"Recordset.MoveLast with {sourceType} Options argument (only omitted, Missing, VT_I4, and VT_I2 are recorded by value)"),
+        ("MoveLast", 0) => null,
+        _ => ScalarArgumentRefusal(member, parameter, sourceType),
+    };
 
     /// <summary>
     /// Refuse unrecorded source VarTypes before IDispatch coercion for members whose records probe only a specific subset:
-    /// Move (r-cursor-1b/move-argument-forms; ByRef: r-q2-cursor-dao/byref-dao-move-seek call 9), PercentPosition
-    /// (r-cursor-1b/percent-assign; ByRef: r-q35-byref-args/dao-rs-percentposition), Seek comparison
+    /// MoveLast (r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb), Move (r-cursor-1b/move-argument-forms;
+    /// ByRef: r-q2-cursor-dao/byref-dao-move-seek call 9; MDB ByRef I4: r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb),
+    /// PercentPosition (r-cursor-1b/percent-assign; ByRef: r-q35-byref-args/dao-rs-percentposition), Seek comparison
     /// (r-cursor-1b/seek-operator-spelling, r-wire/opt-seek; ByRef: r-q2-cursor-dao/byref-dao-move-seek call 46),
     /// FindFirst/FindNext criteria (r-cursor-1b/find-expression-forms, r-wire/opt-find-criteria; ByRef:
     /// r-q2-cursor-dao/byref-dao-move-seek call 26, r-q35-byref-args/dao-rs-findlast), and FindLast/FindPrevious
