@@ -768,6 +768,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         foundIndex = idx;
         DisposeFetchedRow();
         TrySeek(idx, out _);
+        ClearRecordStatusOnNavigate();
         return true;
     }
 
@@ -839,10 +840,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             _removedFromMembership = false;
             _deletedAtDepth = -1;
             _failedDelete = false;
-            _recordStatus = 0;
-        }
-        else if (!_deletedCurrent)
-        {
             _recordStatus = 0;
         }
         _currentIndex = index;

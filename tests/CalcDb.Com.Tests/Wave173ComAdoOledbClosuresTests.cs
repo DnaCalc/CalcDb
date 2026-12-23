@@ -1180,4 +1180,48 @@ public sealed unsafe class Wave173ComAdoOledbClosuresTests : IDisposable
         r.Value?.Dispose();
         return result;
     }
+
+    [Fact]
+    public void Keyset_optimistic_conflict_preserves_Status16_across_Value_and_OriginalValue_reads()
+    {
+        // evidence/r-ado-1b/values-keyset-conflict: reading Field.Value and Field.OriginalValue
+        // after a 3197 (0x80040E21) optimistic Update conflict calls TrySeek(sameIndex) and must
+        // preserve Recordset.Status == 16 (adRecInvalid) until CancelUpdate or navigation.
+        string dbPath = CopyOledbFixture("w174-keyset-status16.accdb");
+        ConnectionObject cn1 = OpenAceConnection(dbPath);
+        ConnectionObject cn2 = OpenAceConnection(dbPath);
+        AdoRecordsetObject rs = CreateAdoRecordset();
+        OkVoid(Put(rs, "CursorLocation", 2));
+        OkVoid(Method(rs, "Open", "SELECT ID, Code, Txt FROM Items ORDER BY ID", cn1, 1, 3, 1));
+        AdoFieldsObject fl = As<AdoFieldsObject>(Get(rs, "Fields"));
+        AdoFieldObject fTxt = As<AdoFieldObject>(Get(fl, "Item", "Txt"));
+
+        OkVoid(Put(fTxt, "Value", "first"));
+        OkVoid(Method(rs, "Update"));
+
+        OkVoid(Put(fTxt, "Value", "mine"));
+        Assert.Equal(1, Int32Val(Get(rs, "EditMode")));
+        Assert.Equal("first", Str(Get(fTxt, "OriginalValue")));
+
+        OkVoid(Method(cn2, "Execute", "UPDATE Items SET Txt = 'theirs' WHERE ID = 1", Missing, 129));
+        Assert.Equal("first", Str(Get(fTxt, "OriginalValue")));
+
+        Failure updErr = Fail(Method(rs, "Update"));
+        Assert.Equal(unchecked((int)0x80040E21), updErr.Scode);
+
+        // Non-navigating Field.Value and Field.OriginalValue reads must NOT wipe Status == 16.
+        Assert.Equal("mine", Str(Get(fTxt, "Value")));
+        Assert.Equal("theirs", Str(Get(fTxt, "OriginalValue")));
+        Assert.Equal(16, Int32Val(Get(rs, "Status")));
+        Assert.Equal(1, Int32Val(Get(rs, "EditMode")));
+
+        OkVoid(Method(rs, "CancelUpdate"));
+        Assert.Equal("theirs", Str(Get(fTxt, "Value")));
+        Assert.Equal(0, Int32Val(Get(rs, "EditMode")));
+        Assert.Equal(0, Int32Val(Get(rs, "Status")));
+
+        OkVoid(Method(rs, "Close"));
+        OkVoid(Method(cn1, "Close"));
+        OkVoid(Method(cn2, "Close"));
+    }
 }
