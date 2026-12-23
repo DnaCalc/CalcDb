@@ -211,7 +211,8 @@ internal sealed record PropertyMutationHost(
     Func<StoredProperty, CallResult>? Append,
     Func<StoredProperty, CallResult>? Update,
     Func<string, CallResult>? Delete,
-    string? DetachedAppendErrorSource = null);
+    string? DetachedAppendErrorSource = null,
+    Func<(PropertySpec[]? Specs, CallResult? Error)>? Refresh = null);
 
 /// <summary>
 /// Properties (_DynaCollection; R-DAO-1 DAO-PROP, DAO-COLL): Count, Item by name or ordinal (a missing name is 3270,
@@ -230,7 +231,7 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
             : NewEnumResult(p)))
         .Method("Append", (self, args) => { nint obj = args[0]; return Live(self, p => p.Append(obj)); })
         .Method("Delete", (self, args) => { nint name = args[0]; return Live(self, p => p.Delete(name)); })
-        .Method("Refresh", (self, args) => Live(self, p => CallResult.Nothing));
+        .Method("Refresh", (self, args) => Live(self, p => p.Refresh()));
 
     private DaoObject? _owner;
     private readonly bool _holdsOwner;
@@ -619,6 +620,64 @@ internal sealed unsafe class PropertiesObject : DaoObject, IDaoEnumerableCollect
             }
         }
         _names = new CollectionNames([.. _specs.Select(s => s.Name)]);
+        return CallResult.Nothing;
+    }
+
+    private CallResult Refresh()
+    {
+        if (_owner is null || IsOwnerInvalid)
+        {
+            return Fail(3420, DaoErrors.ObjectInvalid);
+        }
+        if (_host?.Refresh is not { } refresh)
+        {
+            return CallResult.Nothing;
+        }
+        (PropertySpec[]? refreshedSpecs, CallResult? error) = refresh();
+        if (error is { } err)
+        {
+            return err;
+        }
+        if (refreshedSpecs is null)
+        {
+            return CallResult.Nothing;
+        }
+
+        Dictionary<string, PropertyObject>? priorHeld = null;
+        if (_held.Count > 0)
+        {
+            priorHeld = new Dictionary<string, PropertyObject>(_held.Count, StringComparer.OrdinalIgnoreCase);
+            foreach ((int oldIndex, PropertyObject obj) in _held)
+            {
+                if ((uint)oldIndex < (uint)_specs.Count)
+                {
+                    priorHeld.TryAdd(_specs[oldIndex].Name, obj);
+                }
+            }
+        }
+
+        _specs.Clear();
+        _specs.AddRange(refreshedSpecs);
+        _names = new CollectionNames([.. _specs.Select(s => s.Name)]);
+        _held.Clear();
+
+        if (priorHeld is not null)
+        {
+            for (int i = 0; i < _specs.Count; i++)
+            {
+                PropertySpec spec = _specs[i];
+                if (priorHeld.Remove(spec.Name, out PropertyObject? held))
+                {
+                    held.SetIndex(i);
+                    held.UpdateSpec(spec);
+                    _held[i] = held;
+                }
+            }
+            foreach (PropertyObject removed in priorHeld.Values)
+            {
+                removed.MarkDeleted();
+            }
+        }
         return CallResult.Nothing;
     }
 

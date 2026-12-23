@@ -123,6 +123,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private readonly Dictionary<int, string> _sessionSavedSqlOverrides = [];
     private readonly List<TableDefObject> _heldTableDefs = [];
     private readonly Dictionary<int, WeakReference<QueryDefObject>> _pendingCreatedQueryDefs = [];
+    private List<WeakReference<QueryDefObject>>? _pendingExternallyDeletedQueryDefs;
     private List<QueryDefObject>? _txnTemporaryQueryDefs;
     private HashSet<int>? _peerDropped;
     private Dictionary<int, int>? _sessionTableDefRowCounts;
@@ -1519,6 +1520,14 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <c>DBEngine.Idle(dbRefreshCache)</c> is called (R-LOCK-3 / r-q50-jk44-ddl-vis/vis-ado-txn-dao-read-accdb,
     /// vis-cross-cursors-dml-accdb, vis-cross-ddl-accdb).
     /// </summary>
+    internal void RefreshIfPageTimeoutExpired()
+    {
+        if (!Closed && _session.IsPageTimeoutExpired(EngineState.DefaultPageTimeoutMs))
+        {
+            RefreshFromDisk();
+        }
+    }
+
     internal void RefreshFromDisk()
     {
         if (_session.RefreshExternallyModifiedPages(filterPages: null))
@@ -1526,6 +1535,31 @@ internal sealed unsafe class DatabaseObject : DaoObject
             ExternalCatalogEpoch++;
             CatalogSnapshot before = _session.Catalog;
             _session.ReloadCatalogFromCache(IsTableHeld, () => OnSharedCatalogReloaded(before));
+            HashSet<int> externallyDropped = [.. before.LocalTables(Format)
+                .Where(e => !Catalog.LocalTables(Format).Any(n => n.Id == e.Id))
+                .Select(e => e.Id)];
+            if (externallyDropped.Count > 0)
+            {
+                (_peerDropped ??= []).UnionWith(externallyDropped);
+            }
+            if (_queryDefs is not null)
+            {
+                // evidence/r-def-cat-txn/cat-xproc-catalog-visibility (8e9a69fe3c.a1 calls 34-36) and
+                // evidence/r-fix-cat-txn/cat-xproc-catalog-visibility (8a01a7b908.a1 calls 19, 24-25):
+                // QueryDefs membership reflects externally added/removed saved queries immediately once cache refreshes
+                // (via DBEngine.Idle(8) or PageTimeout), while already-held QueryDef wrappers keep their prior SQL
+                // until explicit QueryDefs.Refresh() (evidence/r-q62-ready-gate/cross-session-refresh-cache-idle8-accdb
+                // dcc762e017.a1), and TableDefs and Properties stay cached until Refresh().
+                List<DaoObject> evicted = [];
+                _queryDefs.Relist(evicted: evicted);
+                foreach (DaoObject wrapper in evicted)
+                {
+                    if (wrapper is QueryDefObject qd && qd.Mode == QueryDefMode.Saved)
+                    {
+                        (_pendingExternallyDeletedQueryDefs ??= []).Add(new WeakReference<QueryDefObject>(qd));
+                    }
+                }
+            }
             _sql?.Forget();
         }
     }
@@ -2324,6 +2358,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 Appender = static (c, arg) => c.Database.AppendTableDef(c, arg),
                 Deleter = static (c, arg) => c.Database.DeleteTableDef(c, arg),
                 Membership = TableDefsMembership,
+                BeforeRefresh = static c => c.Database.RefreshIfPageTimeoutExpired(),
                 PreserveHeldByName = true, // r-q-cursor-dao/index-distinctcount-dml call 20: Refresh preserves held TableDef COM identity
                 AppendNewOnRelist = true, // r-q2-cursor-dao/enum-refresh-during-walk: Refresh appends newly created tables at the end
                 Refreshed = static (c, held) => c.Database.TableDefsRefreshed(held),
@@ -3274,6 +3309,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return CallResult.Fail(Failure.Dao(3024, "DAO.TableDef", DaoErrors.FileNotFound(rawPath)));
+        }
+        if (_linkedSessions.TryGetValue(fullPath, out (PooledFileSession Pooled, bool _) heldLinked)
+            && !heldLinked.Pooled.Session.Closed
+            && heldLinked.Pooled.Session.RefreshExternallyModifiedPages(filterPages: null))
+        {
+            heldLinked.Pooled.Session.ReloadCatalogFromCache(static _ => false);
         }
         string sourceTable = tableDef.Entry.ForeignName ?? "";
         if (!TryInspectLinkedTarget(fullPath, password, sourceTable, needDefinition: true, out _, out TableDefinition? targetDef, out PropertyBlob? targetBlob, out _, out LinkedTargetError err, out bool invalidPassword, out string? openFail))
@@ -5173,6 +5214,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 Appender = static (c, arg) => c.Database.AppendQueryDef(c, arg),
                 Deleter = static (c, arg) => c.Database.DeleteQueryDef(c, arg),
                 Membership = QueryDefsMembership,
+                BeforeRead = static c => c.Database.RefreshIfPageTimeoutExpired(),
+                BeforeRefresh = static c => c.Database.RefreshIfPageTimeoutExpired(),
                 PreserveHeldByName = true,
                 Refreshed = static (c, held) => c.Database.QueryDefsRefreshed(held),
                 ClosedSource = "DAO.Database",
@@ -5204,21 +5247,40 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return;
         }
+        if (_pendingExternallyDeletedQueryDefs is { Count: > 0 } pendingDeleted)
+        {
+            foreach (WeakReference<QueryDefObject> weakQd in pendingDeleted)
+            {
+                if (weakQd.TryGetTarget(out QueryDefObject? qd)
+                    && qd.Mode == QueryDefMode.Saved
+                    && !catalog.Queries.Any(q => NamesEqual(q.Name, qd.SavedName)))
+                {
+                    qd.MarkDeleted();
+                }
+            }
+            pendingDeleted.Clear();
+        }
         foreach ((_, DaoObject wrapper) in held)
         {
             if (wrapper is QueryDefObject qd
                 && qd.Mode == QueryDefMode.Saved
-                && qd.CatalogEpoch != ExternalCatalogEpoch
-                && catalog.Queries.FirstOrDefault(q => NamesEqual(q.Name, qd.SavedName)) is { } current)
+                && qd.CatalogEpoch != ExternalCatalogEpoch)
             {
-                if (qd.ObjectId is int oldId)
+                if (catalog.Queries.FirstOrDefault(q => NamesEqual(q.Name, qd.SavedName)) is { } current)
                 {
-                    _sessionSavedSqlOverrides.Remove(oldId);
-                    _sessionQueryTypeOverrides.Remove(oldId);
+                    if (qd.ObjectId is int oldId)
+                    {
+                        _sessionSavedSqlOverrides.Remove(oldId);
+                        _sessionQueryTypeOverrides.Remove(oldId);
+                    }
+                    _sessionSavedSqlOverrides.Remove(current.Entry.Id);
+                    _sessionQueryTypeOverrides.Remove(current.Entry.Id);
+                    qd.RebindAfterRefresh(current, ExternalCatalogEpoch);
                 }
-                _sessionSavedSqlOverrides.Remove(current.Entry.Id);
-                _sessionQueryTypeOverrides.Remove(current.Entry.Id);
-                qd.RebindAfterRefresh(current, ExternalCatalogEpoch);
+                else
+                {
+                    qd.MarkDeleted();
+                }
             }
         }
     }
@@ -6176,7 +6238,22 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 : new PropertyMutationHost(
                     Append: prop => MutateUserProperty(document.Root, "Database (MSysDb)", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true),
                     Update: prop => MutateUserProperty(document.Root, "Database (MSysDb)", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false),
-                    Delete: name => MutateUserProperty(document.Root, "Database (MSysDb)", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false));
+                    Delete: name => MutateUserProperty(document.Root, "Database (MSysDb)", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false),
+                    Refresh: () =>
+                    {
+                        RefreshIfPageTimeoutExpired();
+                        CatalogEntry? liveDocument = DatabaseDocument();
+                        if (liveDocument is null)
+                        {
+                            return (BuiltInProperties.Database, null);
+                        }
+                        PropertyMap? refreshedStored = StoredProperties(liveDocument, out string? refreshFailure);
+                        if (refreshFailure is not null)
+                        {
+                            return (null, CallResult.Fail(Failure.NotImplemented("Database.Properties when the MSysDb property blob cannot be read: " + refreshFailure)));
+                        }
+                        return (BuiltInProperties.With(BuiltInProperties.Database, refreshedStored), null);
+                    });
             _properties = new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Database, stored), host);
         }
         return Object(_properties);

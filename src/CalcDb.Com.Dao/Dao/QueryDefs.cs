@@ -1708,7 +1708,23 @@ internal sealed unsafe class QueryDefObject : DaoObject
             var host = new PropertyMutationHost(
                 Append: prop => MutateUserProperty(prop.Name, prop, isAppend: true),
                 Update: prop => MutateUserProperty(prop.Name, prop, isAppend: false),
-                Delete: name => MutateUserProperty(name, propertyValue: null, isAppend: false));
+                Delete: name => MutateUserProperty(name, propertyValue: null, isAppend: false),
+                Refresh: () =>
+                {
+                    Database.RefreshIfPageTimeoutExpired();
+                    CatalogEntry entry = Database.Catalog.Entries.FirstOrDefault(e => e.Id == _query!.Entry.Id) ?? _query!.Entry;
+                    _stored = Database.StoredProperties(entry, out _storedFailure);
+                    if (_storedFailure is { } refreshFailure)
+                    {
+                        return (null, CallResult.Fail(Failure.NotImplemented("QueryDef.Properties when the property blob cannot be read: " + refreshFailure)));
+                    }
+                    PropertyMap? refreshedInherited = Database.InheritedTableProperties(_query!, out string? refreshedInheritedFailure);
+                    if (refreshedInheritedFailure is not null)
+                    {
+                        return (null, CallResult.Fail(Failure.NotImplemented("QueryDef.Properties when the source table's property blob cannot be read: " + refreshedInheritedFailure)));
+                    }
+                    return (BuiltInProperties.WithInherited(BuiltInProperties.QueryDef, _stored, refreshedInherited), null);
+                });
             return new PropertiesObject(
                 this,
                 BuiltInProperties.WithInherited(BuiltInProperties.QueryDef, _stored, inherited),

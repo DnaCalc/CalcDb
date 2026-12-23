@@ -49,11 +49,17 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     /// </summary>
     public bool AppendNewOnRelist { get; init; }
 
+    /// <summary>Optional hook run before Count / Item / _NewEnum reads (e.g. QueryDefs PageTimeout refresh).</summary>
+    public Action<DefinitionCollection>? BeforeRead { get; init; }
+
+    /// <summary>Optional hook run before Refresh relists membership (e.g. TableDefs / QueryDefs PageTimeout refresh).</summary>
+    public Action<DefinitionCollection>? BeforeRefresh { get; init; }
+
     /// <summary>True when <paramref name="name"/> is present in this collection's current membership.</summary>
     public bool ContainsName(string name) => _lookup.Find(name) is not null;
 
     /// <summary>List the members again from <see cref="Membership"/>; held member wrappers stay valid for their clients.</summary>
-    public string? Relist(bool appendNew = false, (string OldName, string NewName)? renamed = null)
+    public string? Relist(bool appendNew = false, (string OldName, string NewName)? renamed = null, List<DaoObject>? evicted = null)
     {
         if (Membership is { } membership)
         {
@@ -118,10 +124,14 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
             {
                 for (int i = 0; i < _names.Count; i++)
                 {
-                    if (preserved.TryGetValue(_names[i], out DaoObject? wrapper))
+                    if (preserved.Remove(_names[i], out DaoObject? wrapper))
                     {
                         _held[i] = wrapper;
                     }
+                }
+                if (evicted is not null && preserved.Count > 0)
+                {
+                    evicted.AddRange(preserved.Values);
                 }
             }
         }
@@ -317,15 +327,27 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
             if (!Shapes.TryGetValue(decl, out (nint, OperationTable) shape))
             {
                 OperationTable operations = new OperationTable(decl)
-                    .Get("Count", (self, args) => Live(self, c => c.Gap is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
-                        : c.CountDenied is { } denied ? c.Fail(denied.Number, denied.Text) : Int16(c._names.Count)))
+                    .Get("Count", (self, args) => Live(self, c =>
+                    {
+                        c.BeforeRead?.Invoke(c);
+                        return c.Gap is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
+                            : c.CountDenied is { } denied ? c.Fail(denied.Number, denied.Text) : Int16(c._names.Count);
+                    }))
                     .Get("Item", (self, args) =>
                     {
-                        nint index = args[0]; return Live(self, c => (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
-                        : c.Item(index));
+                        nint index = args[0];
+                        return Live(self, c =>
+                        {
+                            c.BeforeRead?.Invoke(c);
+                            return (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap)) : c.Item(index);
+                        });
                     })
-                    .Method("_NewEnum", (self, args) => Live(self, c => (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
-                        : c.CountDenied is { } denied ? c.Fail(denied.Number, denied.Text) : NewEnumResult(c)))
+                    .Method("_NewEnum", (self, args) => Live(self, c =>
+                    {
+                        c.BeforeRead?.Invoke(c);
+                        return (c.Gap ?? c.ItemGap) is { } gap ? CallResult.Fail(Failure.NotImplemented(gap))
+                            : c.CountDenied is { } denied ? c.Fail(denied.Number, denied.Text) : NewEnumResult(c);
+                    }))
                     .Method("Refresh", (self, args) => Live(self, c => c.Refresh()));
                 if (decl.MembersNamed("Append").Length > 0)
                 {
@@ -356,6 +378,7 @@ internal sealed unsafe class DefinitionCollection : DaoObject, IDaoEnumerableCol
     /// <summary>The explicit Refresh: list the members again, then tell the owner which wrappers were held before (<see cref="Refreshed"/>).</summary>
     private CallResult Refresh()
     {
+        BeforeRefresh?.Invoke(this);
         IReadOnlyList<(string Name, DaoObject Wrapper)> held = Refreshed is null ? [] : SnapshotHeld();
         if (Relist(appendNew: AppendNewOnRelist && _activeEnumerators > 0) is { } fail)
         {
@@ -873,7 +896,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         }
     }
 
-    private CallResult LinkedNotModelled(string member) =>
+    internal CallResult LinkedNotModelled(string member) =>
         CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDef", $"{member} on linked TableDef '{_entry.Name}' is not modelled (Track B)"));
 
     private static CallResult Live(ComObject self, Func<TableDefObject, CallResult> op)
@@ -884,7 +907,9 @@ internal sealed unsafe class TableDefObject : DaoObject
 
     private CallResult DefinitionFailure() => CallResult.Fail(Failure.NotImplemented("TableDef member when the TableDef cannot be read: " + _definitionFailure));
 
-    private CallResult BlobFailure() => CallResult.Fail(Failure.NotImplemented("TableDef member when the property blob cannot be read: " + _blobFailure));
+    internal bool HasBlobFailure => _blobFailure is not null;
+
+    internal CallResult BlobFailure() => CallResult.Fail(Failure.NotImplemented("TableDef member when the property blob cannot be read: " + _blobFailure));
 
     /// <summary>ValidationRule and ValidationText: the stored value of the table's own map (CAT-P), "" when none is stored.</summary>
     private CallResult StoredText(string name)
@@ -1393,7 +1418,15 @@ internal sealed unsafe class TableDefObject : DaoObject
             : new PropertyMutationHost(
                 Append: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: true, tableDef: this),
                 Update: prop => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", prop.Name, prop, isAppend: false, tableDef: this),
-                Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this));
+                Delete: name => _owner.Database.MutateUserProperty(_entry.Root, $"TableDef '{_entry.Name}'", PropertySectionKind.ObjectValues, "", name, propertyValue: null, isAppend: false, tableDef: this),
+                Refresh: () =>
+                {
+                    _owner.Database.RefreshIfPageTimeoutExpired();
+                    Refresh(preserveProperties: true);
+                    return _blobFailure is not null
+                        ? (null, BlobFailure())
+                        : (BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap), null);
+                });
         var created = new PropertiesObject(
             this,
             BuiltInProperties.With(BuiltInProperties.TableDef, Blob?.ObjectMap),
@@ -1558,7 +1591,22 @@ internal sealed unsafe class IndexObject : DaoObject
         .Get("DistinctCount", (self, args) => Live(self, x => x.DistinctCount()))
         .Get("Fields", (self, args) => Live(self, x => x.FieldsCollection()))
         .Get("Properties", (self, args) => Live(self, x => x.PropertiesCollection()))
-        .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, x => NewIndexFieldObject.Create(x.Engine, name)); });
+        .Method("CreateField", (self, args) => { nint name = args.Length > 0 ? args[0] : 0; return Live(self, x => NewIndexFieldObject.Create(x.Engine, name)); })
+        .Method("CreateProperty", (self, args) =>
+        {
+            nint name = args.Length > 0 ? args[0] : 0;
+            nint type = args.Length > 1 ? args[1] : 0;
+            nint value = args.Length > 2 ? args[2] : 0;
+            nint ddl = args.Length > 3 ? args[3] : 0;
+            return Live(self, x =>
+                x._tableDef.IsLinked
+                    ? x._tableDef.LinkedNotModelled("Index.CreateProperty")
+                    : !x._owner.Database.Profile.IsAce
+                        ? CallResult.Fail(Failure.NotModelled(
+                            "NotModelled.IndexCreatePropertyMdb",
+                            "Index.CreateProperty on Jet 4 MDB is not recorded (only ACCDB is recorded in evidence/r-fix-cat-txn/create-props-accdb)"))
+                        : PropertyObject.CreateDraft(x.Engine, x.Source, name, type, value, ddl));
+        });
 
     private readonly TableDefObject _tableDef;
     private readonly DefinitionCollection _owner;
@@ -1742,8 +1790,33 @@ internal sealed unsafe class IndexObject : DaoObject
         }
     }
 
-    private CallResult PropertiesCollection() =>
-        PropertiesObject.CachedResult(ref _properties, () => new PropertiesObject(this, BuiltInProperties.Index, holdsOwner: true, onOwnerReleased: ClearPropertiesCache));
+    private CallResult PropertiesCollection()
+    {
+        if (!_tableDef.IsLinked && _owner.Database.Profile.IsAce && _tableDef.HasBlobFailure)
+        {
+            return _tableDef.BlobFailure();
+        }
+        return PropertiesObject.CachedResult(ref _properties, () =>
+        {
+            bool supportsUserProps = !_tableDef.IsLinked && !_tableDef.IsSystem && _owner.Database.Profile.IsAce;
+            PropertyMap? stored = supportsUserProps ? _tableDef.Blob?.Map(PropertySectionKind.IndexValues, _logical.Name) : null;
+            PropertyMutationHost? host = !supportsUserProps
+                ? null
+                : new PropertyMutationHost(
+                    Append: prop => _owner.Database.MutateUserProperty(_tableDef.Entry.Root, $"Index '{_tableDef.Name}.{_logical.Name}'", PropertySectionKind.IndexValues, _logical.Name, prop.Name, prop, isAppend: true, tableDef: _tableDef),
+                    Update: prop => _owner.Database.MutateUserProperty(_tableDef.Entry.Root, $"Index '{_tableDef.Name}.{_logical.Name}'", PropertySectionKind.IndexValues, _logical.Name, prop.Name, prop, isAppend: false, tableDef: _tableDef),
+                    Delete: name => _owner.Database.MutateUserProperty(_tableDef.Entry.Root, $"Index '{_tableDef.Name}.{_logical.Name}'", PropertySectionKind.IndexValues, _logical.Name, name, propertyValue: null, isAppend: false, tableDef: _tableDef),
+                    Refresh: () =>
+                    {
+                        _owner.Database.RefreshIfPageTimeoutExpired();
+                        _tableDef.Refresh(preserveProperties: true);
+                        return _tableDef.HasBlobFailure
+                            ? (null, _tableDef.BlobFailure())
+                            : (BuiltInProperties.With(BuiltInProperties.Index, _tableDef.Blob?.Map(PropertySectionKind.IndexValues, _logical.Name)), null);
+                    });
+            return new PropertiesObject(this, BuiltInProperties.With(BuiltInProperties.Index, stored), host, holdsOwner: true, onOwnerReleased: ClearPropertiesCache);
+        });
+    }
 
     private void ClearPropertiesCache(PropertiesObject properties)
     {
@@ -2242,7 +2315,15 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
             : new PropertyMutationHost(
                 Append: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: true, tableDef: t),
                 Update: prop => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, prop.Name, prop, isAppend: false, tableDef: t),
-                Delete: name => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, name, propertyValue: null, isAppend: false, tableDef: t));
+                Delete: name => _owner.Database.MutateUserProperty(t.Entry.Root, $"Field '{t.Name}.{_column.Name}'", PropertySectionKind.ColumnValues, _column.Name, name, propertyValue: null, isAppend: false, tableDef: t),
+                Refresh: () =>
+                {
+                    _owner.Database.RefreshIfPageTimeoutExpired();
+                    t.Refresh(preserveProperties: true);
+                    return t.HasBlobFailure
+                        ? (null, t.BlobFailure())
+                        : (BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), ColumnMap(t)), null);
+                });
         var created = new PropertiesObject(
             this,
             BuiltInProperties.With(BuiltInProperties.TableDefField((short)type), ColumnMap(t)),

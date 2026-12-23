@@ -194,9 +194,11 @@ internal static unsafe class SelectRoute
         if (syntax is null)
         {
             if (name is null && queryEntry is null && !fromTempQueryDef
-                && recordsetType == 4 && options == 0 && database.Profile.IsAce && !database.ReadOnly
+                && recordsetType is 4 or 2 && options == 0
+                && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
+                && !database.ReadOnly
                 && ((failure!.IsNotModelled && failure.NotModelled == "NotModelled.ExternalSource") || failure.Number == 3131)
-                && ExternalInClauseRoute.TryOpen(database, sql) is { } externalResult)
+                && ExternalInClauseRoute.TryOpen(database, sql, recordsetType) is { } externalResult)
             {
                 return externalResult;
             }
@@ -1405,11 +1407,11 @@ internal static class ActionRoute
             if (syntax is null)
             {
                 if (source == ActionErrorSource.Database
-                    && database.Profile.IsAce
+                    && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
                     && !database.ReadOnly
-                    && options == 0
+                    && options is 0 or 128
                     && parseFailure!.NotModelled is "NotModelled.ExternalDatabaseAction" or "NotModelled.ExternalSource"
-                    && ExternalInClauseRoute.TryExecute(database, caller, sql, ref recordsAffected) is { } externalResult)
+                    && ExternalInClauseRoute.TryExecute(database, caller, sql, options, ref recordsAffected) is { } externalResult)
                 {
                     return externalResult;
                 }
@@ -1828,12 +1830,16 @@ internal static class ActionRoute
 }
 
 /// <summary>
-/// Recorded external-database <c>IN '...'</c> / <c>[;DATABASE=...].T</c> SQL forms on an ACCDB database
-/// (<c>evidence/r-fix-cat-txn/link-select-in-clause-forms-columns</c>, <c>1c51682b47.a1</c> calls 7, 17, 27, 37, 47, 57, 67, 78):
-/// missing <c>IN 'path'</c> fails DAO 3024 (<c>Could not find file</c>), while existing ACCDB sources fail DAO 3251
-/// (<c>Operation is not supported for this type of object.</c>) from <c>DAO.Database</c> without <c>IErrorInfo</c>.
-/// Unrecorded forms (e.g. <c>INSERT INTO T IN '...'</c> without a column list, MDB hosts, non-snapshot opens) stay
-/// refused by name via the SQL parser.
+/// Recorded external-database <c>IN '...'</c> / <c>[;DATABASE=...].T</c> SQL forms on same-format ACCDB and Jet 4 MDB
+/// databases (<c>evidence/r-fix-cat-txn/link-select-in-clause-forms-columns</c>, <c>1c51682b47.a1</c> calls 7, 17, 27, 37,
+/// 47, 57, 67, 78; <c>evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb</c>, <c>0d00124a46.a1</c>
+/// calls 37–43, 154–160): missing <c>IN 'path'</c> on snapshot (<c>Type=4</c>) fails DAO 3024 (<c>Could not find file</c>),
+/// while recorded existing same-format forms fail DAO 3251 (<c>Operation is not supported for this type of object.</c>)
+/// from <c>DAO.Database</c> without <c>IErrorInfo</c> (<c>Type=4</c> <c>InPath</c>/<c>BracketDot</c> and <c>Type=2</c>
+/// <c>InPath</c> on ACCDB &amp; MDB; <c>Type=4</c> <c>InEmptyWithConnect</c> and <c>Options=0</c> <c>INSERT...SELECT</c> /
+/// <c>SELECT INTO</c> on ACCDB; <c>Options=128</c> <c>INSERT...VALUES</c> and <c>UPDATE...SET</c> on ACCDB &amp; MDB).
+/// Unrecorded neighbours (columnless <c>INSERT</c>, <c>DELETE IN</c>, cross-format, <c>Type=2</c> <c>BracketDot</c>, MDB
+/// <c>InEmptyWithConnect</c>, <c>Options=0</c> <c>INSERT...VALUES</c>/<c>UPDATE</c>) stay refused by name.
 /// </summary>
 file static class ExternalInClauseRoute
 {
@@ -1844,56 +1850,81 @@ file static class ExternalInClauseRoute
         BracketDot,
     }
 
-    public static CallResult? TryOpen(DatabaseObject database, string sql)
+    public static CallResult? TryOpen(DatabaseObject database, string sql, int recordsetType)
     {
         if (!TryParseExternalSelect(sql, out ExternalForm form, out string path))
         {
             return null;
         }
-        return ResolveExternalTarget(database, form, path);
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 calls 38, 155):
+        // Type=2 (dynaset) is recorded for InPath against an existing same-format file; keep non-InPath Type=2 refused by name
+        // rather than falling through to the parser's 3131 syntax error on [;DATABASE=...].T.
+        if (recordsetType == 2 && form != ExternalForm.InPath)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ExternalSource",
+                $"FROM external database '{path}' ({form}, Type={recordsetType}) is not recorded"));
+        }
+        // InEmptyWithConnect (IN '' [;DATABASE=...]) is recorded only on ACCDB (1c51682b47.a1 calls 37, 47), not Jet 4 MDB.
+        if (form == ExternalForm.InEmptyWithConnect && !database.Profile.IsAce)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.ExternalSource",
+                $"FROM external database '{path}' ({form}) on Jet 4 MDB is not recorded"));
+        }
+        return ResolveExternalTarget(database, form, path, allowMissing3024: recordsetType == 4);
     }
 
-    public static CallResult? TryExecute(DatabaseObject database, DaoObject caller, string sql, ref RecordsAffectedState recordsAffected)
+    public static CallResult? TryExecute(DatabaseObject database, DaoObject caller, string sql, int options, ref RecordsAffectedState recordsAffected)
     {
-        if (TryParseInsertWithColumnsAndIn(sql, out string targetPath, out string sourcePath))
+        if (options == 0 && database.Profile.IsAce && TryParseInsertWithColumnsAndIn(sql, out string targetPath, out string sourcePath))
         {
-            if (IsExternalAceTarget(database, targetPath, out _, out _, out _, out _, out _)
-                && IsExternalAceTarget(database, sourcePath, out _, out _, out _, out _, out _)
-                && TryOpenAceTarget(database, targetPath, out _, out _)
-                && TryOpenAceTarget(database, sourcePath, out _, out _))
+            if (IsExternalSameFormatTarget(database, targetPath, out _, out _, out _, out _, out _)
+                && IsExternalSameFormatTarget(database, sourcePath, out _, out _, out _, out _, out _)
+                && TryOpenSameFormatTarget(database, targetPath, out _, out _)
+                && TryOpenSameFormatTarget(database, sourcePath, out _, out _))
             {
-                recordsAffected.Fail();
-                if (ReferenceEquals(caller, database))
-                {
-                    database.ClearDdlRecordsAffectedOverride();
-                }
-                return caller.Fail(3251, DaoErrors.NotSupportedForType);
+                return FailExternal3251(database, caller, ref recordsAffected);
             }
             return null;
         }
-        if (TryParseSelectIntoFromIn(sql, out string makeSourcePath))
+        if (options == 0 && database.Profile.IsAce && TryParseSelectIntoFromIn(sql, out string makeSourcePath))
         {
-            if (IsExternalAceTarget(database, makeSourcePath, out _, out _, out _, out _, out _)
-                && TryOpenAceTarget(database, makeSourcePath, out _, out _))
+            if (IsExternalSameFormatTarget(database, makeSourcePath, out _, out _, out _, out _, out _)
+                && TryOpenSameFormatTarget(database, makeSourcePath, out _, out _))
             {
-                recordsAffected.Fail();
-                if (ReferenceEquals(caller, database))
-                {
-                    database.ClearDdlRecordsAffectedOverride();
-                }
-                return caller.Fail(3251, DaoErrors.NotSupportedForType);
+                return FailExternal3251(database, caller, ref recordsAffected);
             }
             return null;
+        }
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 calls 41-42, 158-159):
+        // Options=128 (dbFailOnError) INSERT INTO T (<cols>) IN '<file>' VALUES (...) and UPDATE T IN '<file>' SET ... -> 3251.
+        if (options == 128
+            && (TryParseInsertValuesWithIn(sql, out string actionPath) || TryParseUpdateWithIn(sql, out actionPath))
+            && IsExternalSameFormatTarget(database, actionPath, out _, out _, out _, out _, out _)
+            && TryOpenSameFormatTarget(database, actionPath, out _, out _))
+        {
+            return FailExternal3251(database, caller, ref recordsAffected);
         }
         return null;
     }
 
-    private static CallResult ResolveExternalTarget(DatabaseObject database, ExternalForm form, string path)
+    private static CallResult FailExternal3251(DatabaseObject database, DaoObject caller, ref RecordsAffectedState recordsAffected)
     {
-        bool isAce = IsExternalAceTarget(database, path, out bool validPath, out bool directoryExists, out bool isSelf, out bool fileExists, out string fullPath);
-        if (!isAce)
+        recordsAffected.Fail();
+        if (ReferenceEquals(caller, database))
         {
-            if (validPath && directoryExists && !isSelf && !fileExists && form == ExternalForm.InPath)
+            database.ClearDdlRecordsAffectedOverride();
+        }
+        return caller.Fail(3251, DaoErrors.NotSupportedForType);
+    }
+
+    private static CallResult ResolveExternalTarget(DatabaseObject database, ExternalForm form, string path, bool allowMissing3024)
+    {
+        bool sameFormat = IsExternalSameFormatTarget(database, path, out bool validPath, out bool directoryExists, out bool isSelf, out bool fileExists, out string fullPath);
+        if (!sameFormat)
+        {
+            if (allowMissing3024 && validPath && directoryExists && !isSelf && !fileExists && form == ExternalForm.InPath)
             {
                 return database.Fail(3024, DaoErrors.FileNotFound(fullPath));
             }
@@ -1901,7 +1932,7 @@ file static class ExternalInClauseRoute
                 "NotModelled.ExternalSource",
                 $"FROM external database '{path}' ({form}) is not recorded"));
         }
-        if (TryOpenAceTarget(database, path, out LinkedTargetError err, out fullPath))
+        if (TryOpenSameFormatTarget(database, path, out LinkedTargetError err, out fullPath))
         {
             return database.Fail(3251, DaoErrors.NotSupportedForType);
         }
@@ -1910,7 +1941,7 @@ file static class ExternalInClauseRoute
             $"FROM external database '{path}' ({form}, error={err}) is not recorded"));
     }
 
-    private static bool IsExternalAceTarget(
+    private static bool IsExternalSameFormatTarget(
         DatabaseObject database,
         string path,
         out bool validPath,
@@ -1964,9 +1995,10 @@ file static class ExternalInClauseRoute
                 return false;
             }
             ProfileSelector.Select(header, out FileProfile? profile);
-            return profile is not null
-                && profile.IsAce
-                && DatabaseProtection.TryAuthenticate(header, null, out _, out _, out _, profile.Descriptor);
+            bool formatMatches = profile is not null
+                && (database.Profile.IsAce ? profile.IsAce : profile.Format == FileFormat.Jet4);
+            return formatMatches
+                && DatabaseProtection.TryAuthenticate(header, null, out _, out _, out _, profile!.Descriptor);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1974,10 +2006,11 @@ file static class ExternalInClauseRoute
         }
     }
 
-    private static bool TryOpenAceTarget(DatabaseObject database, string path, out LinkedTargetError error, out string fullPath)
+    private static bool TryOpenSameFormatTarget(DatabaseObject database, string path, out LinkedTargetError error, out string fullPath)
     {
         ComDatabaseSession? session = database.AcquireLinkedSession(path, out error, out _, out fullPath);
-        return session is not null && session.Profile.IsAce;
+        return session is not null
+            && (database.Profile.IsAce ? session.Profile.IsAce : session.Profile.Format == FileFormat.Jet4);
     }
 
     private static bool TryParseExternalSelect(string sql, out ExternalForm form, out string path)
@@ -2107,6 +2140,111 @@ file static class ExternalInClauseRoute
             SkipWs(sql, ref i);
         }
         return i == sql.Length;
+    }
+
+    private static bool TryParseInsertValuesWithIn(string sql, out string targetPath)
+    {
+        targetPath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "INSERT") || !TakeWord(sql, ref i, "INTO") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i >= sql.Length || sql[i] != '(')
+        {
+            return false;
+        }
+        i++;
+        if (!ScanColumnList(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "VALUES"))
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i >= sql.Length || sql[i] != '(')
+        {
+            return false;
+        }
+        int depth = 1;
+        i++;
+        bool sawToken = false;
+        while (i < sql.Length && depth > 0)
+        {
+            SkipWs(sql, ref i);
+            if (i >= sql.Length)
+            {
+                return false;
+            }
+            if (!AdvanceToken(sql, ref i, ref depth))
+            {
+                return false;
+            }
+            if (depth > 0)
+            {
+                sawToken = true;
+            }
+        }
+        if (depth != 0 || !sawToken)
+        {
+            return false;
+        }
+        SkipWs(sql, ref i);
+        if (i < sql.Length && sql[i] == ';')
+        {
+            i++;
+            SkipWs(sql, ref i);
+        }
+        return i == sql.Length;
+    }
+
+    private static bool TryParseUpdateWithIn(string sql, out string targetPath)
+    {
+        targetPath = "";
+        int i = 0;
+        SkipWs(sql, ref i);
+        if (!TakeWord(sql, ref i, "UPDATE") || !TakeIdentifier(sql, ref i))
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "IN") || !TakeSingleQuoted(sql, ref i, out targetPath) || targetPath.Length == 0)
+        {
+            return false;
+        }
+        if (!TakeWord(sql, ref i, "SET"))
+        {
+            return false;
+        }
+        int depth = 0;
+        bool sawSetTokens = false;
+        while (i < sql.Length)
+        {
+            SkipWs(sql, ref i);
+            if (i >= sql.Length)
+            {
+                break;
+            }
+            if (depth == 0 && sql[i] == ';')
+            {
+                i++;
+                SkipWs(sql, ref i);
+                return sawSetTokens && i == sql.Length;
+            }
+            if (!AdvanceToken(sql, ref i, ref depth))
+            {
+                return false;
+            }
+            sawSetTokens = true;
+        }
+        return depth == 0 && sawSetTokens;
     }
 
     private static bool TryParseExternalFromSource(string sql, ref int i, out ExternalForm form, out string path)

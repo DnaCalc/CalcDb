@@ -57,6 +57,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private CalcDb.Expressions.DatabaseCollation? _collation;
     private bool _collationMade;
     private DateTime _lastObservedDiskWriteUtc;
+    private long _lastDiskRefreshTickMs;
 
     public ComDatabaseSession(
         SessionFile file,
@@ -86,7 +87,26 @@ public sealed class ComDatabaseSession : IPublicationTarget
         _ownerLabel = ownerLabel;
         _onEditContextCreated = onEditContextCreated;
         _lastObservedDiskWriteUtc = file.LastLocalWriteUtc;
+        if (_lastObservedDiskWriteUtc == default && file.FullPath.Length > 0)
+        {
+            try
+            {
+                _lastObservedDiskWriteUtc = File.GetLastWriteTimeUtc(file.FullPath);
+            }
+            catch (IOException)
+            {
+            }
+        }
+        _lastDiskRefreshTickMs = Environment.TickCount64;
     }
+
+    /// <summary>
+    /// True when at least <paramref name="pageTimeoutMs"/> milliseconds have elapsed since this shared session
+    /// opened or last refreshed from disk (ACE default <c>dbPageTimeout</c> = 5000 ms;
+    /// <c>evidence/r-fix-cat-txn/cat-xproc-catalog-visibility</c> 8a01a7b908.a1 call 19).
+    /// </summary>
+    public bool IsPageTimeoutExpired(int pageTimeoutMs) =>
+        !Exclusive && pageTimeoutMs > 0 && Environment.TickCount64 - _lastDiskRefreshTickMs >= pageTimeoutMs;
 
     /// <summary>Optional encryption page wrapper over this session's file, for live <c>Database.NewPassword</c> cipher swaps.</summary>
     public EncryptedDatabaseFile? EncryptedFile => _encryptedFile;
@@ -431,11 +451,16 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
-        if (diskExtent > _extentPages)
+        bool extentGrew = diskExtent > _extentPages;
+        if (extentGrew)
         {
             _extentPages = diskExtent;
             Cache.NoteExtent(diskExtent);
             _relationshipContext = null;
+        }
+        if (filterPages is null)
+        {
+            _lastDiskRefreshTickMs = Environment.TickCount64;
         }
 
         if (externalOsWrite)
@@ -450,7 +475,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         if (modified.Length == 0)
         {
-            return false;
+            return extentGrew;
         }
         ExternalInvalidationReceipt receipt = Cache.RefreshFromFile(modified);
         if (receipt.SessionClosed)
@@ -459,7 +484,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         }
         RequeueSkippedPages(receipt.SkippedActiveLoadPages, clearedConflictPages, Math.Max(diskExtent, _extentPages));
         RetireEditContextsForPages(receipt.InvalidatedPages);
-        return receipt.InvalidatedPages.Count > 0;
+        return receipt.InvalidatedPages.Count > 0 || extentGrew;
     }
 
     private static bool ContainsPage(ulong[] pages, ulong target)

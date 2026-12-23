@@ -179,9 +179,18 @@ public sealed class Wave101DaoOpenErrorsTests : ComManagedTestBase
         Assert.Equal(FailureKind.NotModelled, missingBracketDot.Kind);
         Assert.StartsWith("NotModelled.ExternalSource:", missingBracketDot.Description, StringComparison.Ordinal);
 
-        Failure dynasetIn = Fail(Method(db, "OpenRecordset", $"SELECT * FROM T IN '{srcPath}' ORDER BY ID", DbOpenDynaset));
-        Assert.Equal(FailureKind.NotModelled, dynasetIn.Kind);
-        Assert.StartsWith("NotModelled.ExternalSource:", dynasetIn.Description, StringComparison.Ordinal);
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 call 38):
+        // DbOpenDynaset (2) on SELECT ... FROM T IN '<src>' ORDER BY ID is now sealed -> DAO 3251.
+        AssertExactDaoFailure(
+            Method(db, "OpenRecordset", $"SELECT * FROM T IN '{srcPath}' ORDER BY ID", DbOpenDynaset),
+            3251,
+            "DAO.Database",
+            msg3251);
+
+        // Unprobed neighbour: DbOpenDynaset (2) on [;DATABASE=...].T stays refused as NotModelled.ExternalSource.
+        Failure dynasetBracket = Fail(Method(db, "OpenRecordset", $"SELECT * FROM [;DATABASE={srcPath}].T ORDER BY ID", DbOpenDynaset));
+        Assert.Equal(FailureKind.NotModelled, dynasetBracket.Kind);
+        Assert.StartsWith("NotModelled.ExternalSource:", dynasetBracket.Description, StringComparison.Ordinal);
 
         // Refused neighbour: missing parent directory in IN 'path' must not map to 3024.
         string missingDirPath = Path.Combine(dir, "no-such-dir", "missing.accdb");

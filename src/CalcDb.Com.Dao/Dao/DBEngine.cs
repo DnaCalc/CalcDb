@@ -215,6 +215,9 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     public bool IsSecondaryCommitSlot(PageCache cache) =>
         FindOpenSession(cache) is { } session && ((IPublicationTarget)session).IsSecondaryCommitSlot(cache);
 
+    /// <summary>ACE default <c>dbPageTimeout</c> in milliseconds (evidence/r-fix-cat-txn/cat-xproc-catalog-visibility 8a01a7b908.a1 call 19).</summary>
+    internal const int DefaultPageTimeoutMs = 5000;
+
     /// <summary>True once <c>DBEngine.Idle</c> has been called since the last <c>CreateQueryDef</c> deferred commit (<c>r-q54-excl-ddl-ix-cmd/dao-dbengine-idle-*</c>).</summary>
     internal bool IdleCalledForDeferredQueryDef { get; set; }
 
