@@ -29,7 +29,7 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
     public void R_q96_all_16_European_Latin_locales_create_collatingorder_index_and_order_match_oracle()
     {
         // Replays calls 101-1145 of evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1).
-        (Dictionary<string, (int Id, string S)[]> oracleExpected, Dictionary<string, byte[]> keptHandles) = LoadRq96LocaleOracleData();
+        (Dictionary<string, (int Id, string S)[]> oracleExpected, _) = LoadRq96LocaleOracleData();
         Assert.Equal(16, oracleExpected.Count);
 
         (string Target, string FileName, string Locale, int Option, string ExpectedVersion, int ExpectedCollatingOrder, string[] Rows)[] cases =
@@ -68,15 +68,6 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
                 ["a", "à", "e", "è", "é"]),
         ];
 
-        // 5 newly added r-q96 locales whose ASCII field-name comparison in CalcDb.Format.FieldNameComparison
-        // (owned by Track 1) is not yet extended; for these 8 databases we verify CreateDatabase + Version +
-        // CollatingOrder + Properties("CollatingOrder") + reopen here AND verify SELECT ORDER BY S, Id GetRows
-        // against the retained c313cd5030.a1 output artifacts below.
-        HashSet<string> fieldNameComparisonPending =
-        [
-            "q_depa", "q_esma", "q_esmm", "q_hua", "q_hum", "q_ism", "q_ita", "q_itm",
-        ];
-
         string dir = CreateTempDir("calcdb-w172-locales-");
         DBEngineObject eng = CreateDaoEngine();
 
@@ -92,87 +83,43 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
                 DispatchObject props = Recover<DispatchObject>(Ok(Get(db, "Properties")));
                 Assert.Equal(tc.ExpectedCollatingOrder, Int32Value(Ok(Get(Item(props, "CollatingOrder"), "Value"))));
 
-                if (!fieldNameComparisonPending.Contains(tc.Target))
+                Ok(Method(db, "Execute", "CREATE TABLE K (Id LONG CONSTRAINT PK_K PRIMARY KEY, S TEXT(40))", 128));
+                RecordsetObject rs = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "K", DbOpenTable)));
+                try
                 {
-                    Ok(Method(db, "Execute", "CREATE TABLE K (Id LONG CONSTRAINT PK_K PRIMARY KEY, S TEXT(40))", 128));
-                    RecordsetObject rs = Recover<RecordsetObject>(Ok(Method(db, "OpenRecordset", "K", DbOpenTable)));
-                    try
+                    DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
+                    DispatchObject fId = Item(flds, "Id");
+                    DispatchObject fS = Item(flds, "S");
+                    for (int i = 0; i < tc.Rows.Length; i++)
                     {
-                        DispatchObject flds = Recover<DispatchObject>(Ok(Get(rs, "Fields")));
-                        DispatchObject fId = Item(flds, "Id");
-                        DispatchObject fS = Item(flds, "S");
-                        for (int i = 0; i < tc.Rows.Length; i++)
-                        {
-                            Ok(Method(rs, "AddNew"));
-                            Ok(Put(fId, "Value", i + 1));
-                            Ok(Put(fS, "Value", tc.Rows[i]));
-                            Ok(Method(rs, "Update"));
-                        }
-                        Ok(Method(rs, "Close"));
+                        Ok(Method(rs, "AddNew"));
+                        Ok(Put(fId, "Value", i + 1));
+                        Ok(Put(fS, "Value", tc.Rows[i]));
+                        Ok(Method(rs, "Update"));
                     }
-                    finally
+                    Ok(Method(rs, "Close"));
+                }
+                finally
+                {
+                    if (!rs.Closed)
                     {
-                        if (!rs.Closed)
-                        {
-                            _ = Method(rs, "Close");
-                        }
-                    }
-
-                    Ok(Method(db, "Execute", "CREATE INDEX IX_S ON K (S)", 128));
-                    SelectRecordsetObject q = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT Id, S FROM K ORDER BY S, Id", DbOpenSnapshot)));
-                    try
-                    {
-                        (int Id, string S)[] actual = ReadIdTextRows(Ok(Method(q, "GetRows", 30)));
-                        Assert.Equal(oracleExpected[tc.Target], actual);
-                        Ok(Method(q, "Close"));
-                    }
-                    finally
-                    {
-                        if (!q.Closed)
-                        {
-                            _ = Method(q, "Close");
-                        }
+                        _ = Method(rs, "Close");
                     }
                 }
-                else
-                {
-                    // Confirms CreateDatabase succeeded while CalcDb.Format.FieldNameComparison (Track 1) still gates multi-column DDL
-                    // for 0x00010407, 0x0C0A, 0x040E, 0x040F, and 0x0410.
-                    AssertNotModelled(
-                        Method(db, "Execute", "CREATE TABLE K (Id LONG CONSTRAINT PK_K PRIMARY KEY, S TEXT(40))", 128),
-                        "NotModelled.DdlFieldNamePair");
 
-                    // Verify COM OpenDatabase + CollatingOrder + SQL ORDER BY S, Id GetRows(30) against the retained ACE 16 kept bytes.
-                    string handleName = "h_" + tc.Target[2..];
-                    string oracleCopy = Path.Combine(dir, "oracle-" + tc.FileName);
-                    File.WriteAllBytes(oracleCopy, keptHandles[handleName]);
-                    DatabaseObject oracleDb = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", oracleCopy, false, true)));
-                    try
+                Ok(Method(db, "Execute", "CREATE INDEX IX_S ON K (S)", 128));
+                SelectRecordsetObject q = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT Id, S FROM K ORDER BY S, Id", DbOpenSnapshot)));
+                try
+                {
+                    (int Id, string S)[] actual = ReadIdTextRows(Ok(Method(q, "GetRows", 30)));
+                    Assert.Equal(oracleExpected[tc.Target], actual);
+                    Ok(Method(q, "Close"));
+                }
+                finally
+                {
+                    if (!q.Closed)
                     {
-                        Assert.Equal(tc.ExpectedVersion, TextValue(Ok(Get(oracleDb, "Version"))));
-                        Assert.Equal(tc.ExpectedCollatingOrder, Int32Value(Ok(Get(oracleDb, "CollatingOrder"))));
-                        SelectRecordsetObject q = Recover<SelectRecordsetObject>(Ok(Method(oracleDb, "OpenRecordset", "SELECT Id, S FROM K ORDER BY S, Id", DbOpenSnapshot)));
-                        try
-                        {
-                            (int Id, string S)[] actual = ReadIdTextRows(Ok(Method(q, "GetRows", 30)));
-                            Assert.Equal(oracleExpected[tc.Target], actual);
-                            Ok(Method(q, "Close"));
-                        }
-                        finally
-                        {
-                            if (!q.Closed)
-                            {
-                                _ = Method(q, "Close");
-                            }
-                        }
-                        Ok(Method(oracleDb, "Close"));
-                    }
-                    finally
-                    {
-                        if (!oracleDb.Closed)
-                        {
-                            _ = Method(oracleDb, "Close");
-                        }
+                        _ = Method(q, "Close");
                     }
                 }
 
@@ -229,7 +176,7 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
             "NotModelled.CreateLocale");
 
         // German Phonebook Field.CollatingOrder (non-zero Reserved byte 1 in column TypeInfo 0x00010407) refuses instead of truncating to 1031.
-        string dePhoneCopy = Path.Combine(dir, "oracle-q96-de-phone.accdb");
+        string dePhoneCopy = Path.Combine(dir, "q96-de-phone.accdb");
         DatabaseObject dePhoneDb = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", dePhoneCopy, false, true)));
         try
         {
