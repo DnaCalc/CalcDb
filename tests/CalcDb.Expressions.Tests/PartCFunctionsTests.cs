@@ -94,13 +94,10 @@ public sealed class PartCFunctionsTests
         AssertEvalAce("FormatNumber(1, 2, -2, -2, 1)", AceError.InvalidProcedureCall);
         AssertEvalAce("FormatNumber(1, Null)", AceError.TypeMismatch);
 
-        // Unrecorded Null inputs to FormatCurrency/FormatPercent refuse by name.
-        using BoundExpression fcNull = Bind("FormatCurrency(Null)");
-        Assert.False(fcNull.Evaluate(EmptyRow.Instance));
-        Assert.Equal("NotModelled.Scalar.NullArgument", fcNull.LastFailure?.NotModelled);
-        using BoundExpression fpNull = Bind("FormatPercent(Null)");
-        Assert.False(fpNull.Evaluate(EmptyRow.Instance));
-        Assert.Equal("NotModelled.Scalar.NullArgument", fpNull.LastFailure?.NotModelled);
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 63..72):
+        // FormatCurrency(Null) and FormatPercent(Null) return "" (matching FormatNumber(Null)).
+        AssertText("FormatCurrency(Null)", "");
+        AssertText("FormatPercent(Null)", "");
     }
 
     [Fact]

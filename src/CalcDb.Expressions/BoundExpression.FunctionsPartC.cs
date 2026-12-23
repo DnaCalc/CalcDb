@@ -257,11 +257,10 @@ public sealed unsafe partial class BoundExpression
             }
             if (expr.Vt == (ushort)VarType.Null)
             {
-                // r-q47-bigint-expr-edges/meta-fmt-date-strconv-dao-ado-accdb (#1005) records FormatNumber(Null) -> "";
-                // FormatCurrency(Null) and FormatPercent(Null) have no retained record and refuse by name.
-                result = ins.Function == ExprFunction.FormatNumber
-                    ? MakeBstr(ReadOnlySpan<char>.Empty)
-                    : ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, _descriptors[d].Site, _descriptors[d].Operation));
+                // evidence/r-q47-bigint-expr-edges/meta-fmt-date-strconv-dao-ado-accdb (#1005) &
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 58..72):
+                // FormatNumber(Null), FormatCurrency(Null), and FormatPercent(Null) all return "".
+                result = MakeBstr(ReadOnlySpan<char>.Empty);
                 return true;
             }
             result = ins.Function switch
@@ -1319,7 +1318,9 @@ public sealed unsafe partial class BoundExpression
             }
             if (val == 0.0)
             {
-                val = 0.0;
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 26[14]/[15]):
+                // Str(NegZ) on stored VT_R8 -0.0 returns "-0", while positive zero and VT_I4 0 return " 0".
+                return MakeBstr(arg.Vt == (ushort)VarType.R8 && double.IsNegative(val) ? "-0" : " 0");
             }
             string formatted = val.ToString("G15", CultureInfo.InvariantCulture);
             if (!formatted.StartsWith('-'))

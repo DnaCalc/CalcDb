@@ -135,23 +135,18 @@ public sealed class Wave164BitExactExprAndNotModelledTests
     [Fact]
     public void Two_arg_IIf_and_CDec_match_r93_and_preserve_unprobed_boundaries()
     {
-        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 150..157, 160..175):
-        // 2-arg IIf(False, 1) and IIf(Null, 1) -> VT_NULL in Query & Find; unprobed DefaultValue/ValidationRule/CalculatedColumn stay NotModelled.IIfMissingFalsePart.
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 150..157, 160..175) &
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 122..152):
+        // 2-arg IIf(False, 1) and IIf(Null, 1) -> VT_NULL in Query, Find, DefaultValue, and ValidationRule;
+        // unprobed CalculatedColumn stays NotModelled.IIfMissingFalsePart.
         foreach (string iifExpr in new[] { "IIf(False, 1)", "IIf(Null, 1)" })
         {
-            foreach (ExpressionContext admitted in new[] { QueryContext, FindContext })
+            foreach (ExpressionContext admitted in new[] { QueryContext, FindContext, DefaultContext, ValidationContext })
             {
                 using BoundExpression? e = BoundExpression.Compile(iifExpr, Schema, admitted, out ExpressionFailure? bf);
                 Assert.Null(bf);
                 Assert.True(e!.Evaluate(EmptyRow.Instance), e.LastFailure?.ToString());
                 Assert.Equal((ushort)VarType.Null, e.Value.Vt);
-            }
-            foreach (ExpressionContext unprobed in new[] { DefaultContext, ValidationContext })
-            {
-                using BoundExpression? e = BoundExpression.Compile(iifExpr, Schema, unprobed, out ExpressionFailure? bf);
-                Assert.Null(bf);
-                Assert.False(e!.Evaluate(EmptyRow.Instance));
-                Assert.Equal("NotModelled.IIfMissingFalsePart", e.LastFailure?.NotModelled);
             }
             using BoundExpression? calc = BoundExpression.CompileCalculated(iifExpr, Schema, ValidationContext, out ExpressionFailure? calcBf);
             Assert.Null(calcBf);
@@ -223,11 +218,22 @@ public sealed class Wave164BitExactExprAndNotModelledTests
             Assert.Equal(expected, (int)conv.Value.Integer);
         }
 
-        // Unprobed Integer column stays refused as NotModelled.Function.
-        using (IFieldDefault? badInt = binder.BindDefault(table, intCol, "Date()", out string? intErr))
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..203):
+        // Integer (SHORT) column now admits Date()/Now()/Time() binding (Date()/Now() overflow Int16 on conversion; Time() rounds via CInt);
+        // unprobed Byte column stays refused as NotModelled.Function.
+        using (IFieldDefault? shortDate = binder.BindDefault(table, intCol, "Date()", out string? intErr))
         {
-            Assert.Null(badInt);
-            Assert.StartsWith("NotModelled.Function:", intErr, StringComparison.Ordinal);
+            Assert.Null(intErr);
+            Assert.NotNull(shortDate);
+            Assert.True(shortDate!.Sample(out NativeVariant sampled, out string? sErr), sErr);
+            ConversionResult conv = AssignmentConversion.Convert(sampled, intCol, 1033, allowDaoConversions: true);
+            Assert.False(conv.Succeeded);
+        }
+        ColumnDescriptor byteCol = intCol with { Name = "VByte", TypeCode = NativeTypes.Byte, Length = 1 };
+        using (IFieldDefault? badByte = binder.BindDefault(table, byteCol, "Date()", out string? byteErr))
+        {
+            Assert.Null(badByte);
+            Assert.StartsWith("NotModelled.Function:", byteErr, StringComparison.Ordinal);
         }
 
         // Field ValidationRule: <=Date(), <=Now(), <=Time() Or >=#00:00:00#

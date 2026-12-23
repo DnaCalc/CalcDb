@@ -2391,6 +2391,18 @@ public sealed partial class SchemaWriter
                     }
                     return new SchemaRefusal(null, $"DAO TableDefs.Append field '{f.Name}' DefaultValue '{defText}' failed binding ({defNotAdmitted}): only missing-operator 3320 rollback is recorded (r-q49-dt2-draftprops/draft-props-errors-*)");
                 }
+                if (col.TypeCode == NativeTypes.Integer && boundDef.Sample(out CalcDb.Values.NativeVariant sampledDef, out _)
+                    && sampledDef.Type == CalcDb.Foundation.VarType.Date)
+                {
+                    // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176):
+                    // SHORT (Integer) field with =Date() / =Now() DefaultValue fails TableDefs.Append with DAO 6 ("Overflow", DAO.Field)
+                    // without creating the table, whereas =Time() (in [0, 1)) succeeds.
+                    double rounded = Math.Round(sampledDef.Double, MidpointRounding.ToEven);
+                    if (double.IsNaN(rounded) || rounded < short.MinValue || rounded > short.MaxValue)
+                    {
+                        return new SchemaRefusal(6, null, "Overflow");
+                    }
+                }
             }
             if (f.ValidationRule is { } ruleText)
             {

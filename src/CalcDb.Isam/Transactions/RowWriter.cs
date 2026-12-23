@@ -3909,10 +3909,19 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         return found;
     }
 
-    private static bool TryPickInteriorSplit(IReadOnlyList<byte[]> entries, int entryAreaBytes, out int mid)
+    private static bool TryPickInteriorSplit(
+        IReadOnlyList<byte[]> entries,
+        int entryAreaBytes,
+        int parentPrefix,
+        int uncoveredAt,
+        out int mid,
+        out int leftPrefix,
+        out int rightPrefix)
     {
         int m = entries.Count;
         mid = 0;
+        leftPrefix = 0;
+        rightPrefix = 0;
         if (m < 2)
         {
             return false;
@@ -3930,8 +3939,21 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         int end = m >= 3 ? m - 1 : m;
         for (int s = start; s < end; s++)
         {
-            int leftBytes = sumLen[s];
-            int rightBytes = sumLen[m] - sumLen[s + 1];
+            int rightCount = m - (s + 1);
+            int lp = parentPrefix > 0
+                && s > 0
+                && (uncoveredAt < 0 || uncoveredAt >= s)
+                && AllShareInteriorPrefix(entries, 0, s, parentPrefix)
+                ? parentPrefix
+                : 0;
+            int rp = parentPrefix > 0
+                && rightCount > 0
+                && (uncoveredAt < 0 || uncoveredAt <= s)
+                && AllShareInteriorPrefix(entries, s + 1, rightCount, parentPrefix)
+                ? parentPrefix
+                : 0;
+            int leftBytes = s == 0 ? 0 : sumLen[s] - ((s - 1) * lp);
+            int rightBytes = rightCount == 0 ? 0 : (sumLen[m] - sumLen[s + 1]) - ((rightCount - 1) * rp);
             if (leftBytes > entryAreaBytes || rightBytes > entryAreaBytes)
             {
                 continue;
@@ -3944,6 +3966,8 @@ public sealed class SameWidthWriter(TableFootprints footprints)
                 bestDiff = diff;
                 bestMidDist = midDist;
                 mid = s;
+                leftPrefix = lp;
+                rightPrefix = rp;
             }
         }
         return found;
@@ -4145,8 +4169,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return false;
         }
         List<byte[]> parentEntries = [.. IndexPages.Entries(parent)];
+        int parentPrefix = parent.PrefixLength;
+        bool covered = parentPrefix == 0
+            || parentEntries.Count == 0
+            || lowerFence.AsSpan().StartsWith(parentEntries[0].AsSpan(0, parentPrefix));
         uint tail = parent.TailChild;
         int named = parentEntries.FindIndex(e => ChildOf(e) == existingChild);
+        bool appendedToTail = false;
+        int insertedAt;
         if (named >= 0)
         {
             // The old fence keeps its key, even one a delete left stale, and names the new page (split-inner-below).
@@ -4157,11 +4187,14 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             moved[^1] = (byte)newRightChild;
             parentEntries[named] = moved;
             parentEntries.Insert(named, lowerFence);
+            insertedAt = named;
         }
         else if (tail == existingChild)
         {
+            insertedAt = parentEntries.Count;
             parentEntries.Add(lowerFence);
             tail = newRightChild;
+            appendedToTail = true;
         }
         else
         {
@@ -4172,7 +4205,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
         byte[] updated = parentRaw.ToArray();
         uint prevPeer = parent.PreviousPeer;
         uint nextPeer = parent.NextPeer;
-        if (IndexPages.TryMakeInterior(updated, parentEntries, tail, parent.Level, _d, out failure))
+        if (covered && IndexPages.TryMakeInterior(updated, parentEntries, tail, parent.Level, _d, out failure, parentPrefix))
         {
             if (parentPage != physical.RootPage)
             {
@@ -4182,11 +4215,34 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return true;
         }
 
-        if (!TryPickInteriorSplit(parentEntries, _d.IndexPage.EntryAreaBytes, out int mid))
+        // evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb (9e5d6c7653.a1 s1/s2/s3):
+        // - Covered overflow (s2 p123 -> p123 + p188): both halves keep parentPrefix.
+        // - Uncovered append past rightmost non-root interior tail (s3 p188 -> p188 + p203): keep the covered left
+        //   entries on parentPage (prefix = parentPrefix), promote the last covered fence, and start the new rightmost
+        //   interior page at prefix 0 with the uncovered tail entry.
+        // - Uncovered interior insert (s1 p122 -> p122 + p145): split immediately; the half receiving lowerFence drops
+        //   its prefix to 0 while the other half keeps parentPrefix, with exact per-candidate byte budgets verified in TryPickInteriorSplit.
+        int mid;
+        int leftPrefix;
+        int rightPrefix;
+        if (!covered && appendedToTail && nextPeer == 0 && parentPage != physical.RootPage && parentEntries.Count >= 3
+            && AllShareInteriorPrefix(parentEntries, 0, parentEntries.Count - 2, parentPrefix))
         {
-            failure = $"interior page {parentPage} with {parentEntries.Count} entries cannot be split";
-            return false;
+            mid = parentEntries.Count - 2;
+            leftPrefix = parentPrefix;
+            rightPrefix = 0;
         }
+        else
+        {
+            int uncoveredAt = covered ? -1 : insertedAt;
+            if (!TryPickInteriorSplit(parentEntries, _d.IndexPage.EntryAreaBytes, parentPrefix, uncoveredAt, out mid, out leftPrefix, out rightPrefix)
+                && (parentPrefix == 0 || !TryPickInteriorSplit(parentEntries, _d.IndexPage.EntryAreaBytes, 0, -1, out mid, out leftPrefix, out rightPrefix)))
+            {
+                failure = $"interior page {parentPage} with {parentEntries.Count} entries cannot be split";
+                return false;
+            }
+        }
+
         List<byte[]> leftEntries = [.. parentEntries.Take(mid)];
         uint leftTail = ChildOf(parentEntries[mid]);
         byte[] promotedSeparator = parentEntries[mid][..^4];
@@ -4202,7 +4258,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             }
             byte[] leftBytes = new byte[_d.PageSize];
             IndexPages.InitializeLeaf(leftBytes, parent.Owner, _d);
-            if (!IndexPages.TryMakeInterior(leftBytes, leftEntries, leftTail, parent.Level, _d, out failure))
+            if (!IndexPages.TryMakeInterior(leftBytes, leftEntries, leftTail, parent.Level, _d, out failure, leftPrefix))
             {
                 failure = $"the split left interior: {failure}";
                 return false;
@@ -4211,7 +4267,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
 
             byte[] rightBytes = new byte[_d.PageSize];
             IndexPages.InitializeLeaf(rightBytes, parent.Owner, _d);
-            if (!IndexPages.TryMakeInterior(rightBytes, rightEntries, rightTail, parent.Level, _d, out failure))
+            if (!IndexPages.TryMakeInterior(rightBytes, rightEntries, rightTail, parent.Level, _d, out failure, rightPrefix))
             {
                 failure = $"the split right interior: {failure}";
                 return false;
@@ -4240,7 +4296,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
             return false;
         }
         byte[] keptBytes = parentRaw.ToArray();
-        if (!IndexPages.TryMakeInterior(keptBytes, leftEntries, leftTail, parent.Level, _d, out failure))
+        if (!IndexPages.TryMakeInterior(keptBytes, leftEntries, leftTail, parent.Level, _d, out failure, leftPrefix))
         {
             failure = $"the split kept interior: {failure}";
             return false;
@@ -4249,7 +4305,7 @@ public sealed class SameWidthWriter(TableFootprints footprints)
 
         byte[] addedBytes = new byte[_d.PageSize];
         IndexPages.InitializeLeaf(addedBytes, parent.Owner, _d);
-        if (!IndexPages.TryMakeInterior(addedBytes, rightEntries, rightTail, parent.Level, _d, out failure))
+        if (!IndexPages.TryMakeInterior(addedBytes, rightEntries, rightTail, parent.Level, _d, out failure, rightPrefix))
         {
             failure = $"the split added interior: {failure}";
             return false;
@@ -4676,6 +4732,27 @@ public sealed class SameWidthWriter(TableFootprints footprints)
     {
         using PagePin? tdefPin = Seen(seen).Pin(_table.FirstPage).Pin;
         return tdefPin is not null ? (uint)_d.TableDef.ComplexAutoNumber.Read(tdefPin.Bytes) : _table.ComplexAutoNumber;
+    }
+
+    private static bool AllShareInteriorPrefix(IReadOnlyList<byte[]> entries, int start, int count, int prefixLength)
+    {
+        if (prefixLength <= 0)
+        {
+            return true;
+        }
+        if (count <= 0 || entries[start].Length < prefixLength)
+        {
+            return false;
+        }
+        ReadOnlySpan<byte> prefix = entries[start].AsSpan(0, prefixLength);
+        for (int i = start + 1; i < start + count; i++)
+        {
+            if (entries[i].Length < prefixLength || !entries[i].AsSpan(0, prefixLength).SequenceEqual(prefix))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }
 

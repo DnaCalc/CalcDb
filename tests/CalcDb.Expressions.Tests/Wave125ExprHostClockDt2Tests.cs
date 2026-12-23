@@ -402,7 +402,8 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
             Assert.Contains("NotModelled.DefaultName", bracketErr, StringComparison.Ordinal);
         }
 
-        // Paren-ful Date() binds on DateTime and Long (r-q93 calls 184..195, 225..231) and refuses NotModelled.Function on unprobed Integer.
+        // Paren-ful Date() binds on DateTime, Long (r-q93 calls 184..195, 225..231), and Integer (r-q95 bf094a5daa.a1 calls 153..203)
+        // and refuses NotModelled.Function on unprobed Byte.
         using (IFieldDefault? okDt = binder.BindDefault(table, dtCol, "Date()", out string? okErr))
         {
             Assert.Null(okErr);
@@ -413,10 +414,16 @@ public sealed unsafe class Wave125ExprHostClockDt2Tests
             Assert.Null(longErr);
             Assert.NotNull(okLong);
         }
-        using (IFieldDefault? badInt = binder.BindDefault(table, intCol, "Date()", out string? intErr))
+        using (IFieldDefault? okInt = binder.BindDefault(table, intCol, "Date()", out string? intErr))
         {
-            Assert.Null(badInt);
-            Assert.StartsWith("NotModelled.Function:", intErr, StringComparison.Ordinal);
+            Assert.Null(intErr);
+            Assert.NotNull(okInt);
+        }
+        ColumnDescriptor byteCol = intCol with { Name = "B", TypeCode = NativeTypes.Byte, Length = 1 };
+        using (IFieldDefault? badByte = binder.BindDefault(table, byteCol, "Date()", out string? byteErr))
+        {
+            Assert.Null(badByte);
+            Assert.StartsWith("NotModelled.Function:", byteErr, StringComparison.Ordinal);
         }
     }
 

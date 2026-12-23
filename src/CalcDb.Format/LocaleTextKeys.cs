@@ -189,9 +189,13 @@ public static class LocaleTextKeys
         }
         if (id is GermanId or SwedishId or JapaneseId)
         {
+            // evidence/r-q95-ready-gate/sort-nonlatin-locales-and-kana-accents-accdb-mdb (a8bbf5906f.a1 after-japanese):
+            // 0x0411 (1041/0) also encodes recorded katakana/hiragana 'か', 'が', 'カ', 'ｶ' (and their prolonged-mark forms) with GeneralLegacy weights.
             foreach (char c in units)
             {
-                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || (id == GermanId && IsRecordedGerman0407Extra(c))))
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c)
+                    || (id == GermanId && IsRecordedGerman0407Extra(c))
+                    || (id == JapaneseId && c is 'か' or 'が' or 'カ' or 'ｶ')))
                 {
                     return false;
                 }
@@ -236,11 +240,12 @@ public static class LocaleTextKeys
 
         if (id == PolishId)
         {
-            // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46):
-            // 0x0415 (1045/0) admits the recorded Polish letters and leaves unrecorded diacritics (e.g. 'ę', 'ń') refused.
+            // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46) &
+            // evidence/r-q95-ready-gate/sort-nonlatin-locales-and-kana-accents-accdb-mdb (a8bbf5906f.a1 after-polish):
+            // 0x0415 (1045/0) admits the recorded Polish letters and leaves unrecorded diacritics (e.g. 'Ę', 'Ń', 'Ś', 'Ź') refused.
             foreach (char c in units)
             {
-                if (c >= 0x80 && c is not ('ą' or 'ć' or 'ł' or 'Ł' or 'ó' or 'ś' or 'ź' or 'ż' or 'Ż'))
+                if (c >= 0x80 && c is not ('ą' or 'Ą' or 'ć' or 'Ć' or 'ę' or 'ł' or 'Ł' or 'ń' or 'ó' or 'ś' or 'ź' or 'ż' or 'Ż'))
                 {
                     return false;
                 }
@@ -501,13 +506,16 @@ public static class LocaleTextKeys
         }
         else if (id == PolishId)
         {
-            // r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46):
-            // ą -> 4B 03, ć -> 4E 02, ł/Ł -> 5F 05, ó -> 65 02, ś -> 6C 07, ź -> 79 03, ż/Ż -> 79 04 (all sec 0x02; ch/cz stay two Latin letters).
+            // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46) &
+            // evidence/r-q95-ready-gate/sort-nonlatin-locales-and-kana-accents-accdb-mdb (a8bbf5906f.a1 after-polish):
+            // ą/Ą -> 4B 03, ć/Ć -> 4E 02, ę -> 52 02, ł/Ł -> 5F 05, ń -> 63 03, ó -> 65 02, ś -> 6C 07, ź -> 79 03, ż/Ż -> 79 04 (all sec 0x02; ch/cz stay two Latin letters).
             switch (c)
             {
-                case 'ą': weight = new OverrideWeight(0x4B, 0x03, 2, 0x02, 1); return true;
-                case 'ć': weight = new OverrideWeight(0x4E, 0x02, 2, 0x02, 1); return true;
+                case 'ą' or 'Ą': weight = new OverrideWeight(0x4B, 0x03, 2, 0x02, 1); return true;
+                case 'ć' or 'Ć': weight = new OverrideWeight(0x4E, 0x02, 2, 0x02, 1); return true;
+                case 'ę': weight = new OverrideWeight(0x52, 0x02, 2, 0x02, 1); return true;
                 case 'ł' or 'Ł': weight = new OverrideWeight(0x5F, 0x05, 2, 0x02, 1); return true;
+                case 'ń': weight = new OverrideWeight(0x63, 0x03, 2, 0x02, 1); return true;
                 case 'ó': weight = new OverrideWeight(0x65, 0x02, 2, 0x02, 1); return true;
                 case 'ś': weight = new OverrideWeight(0x6C, 0x07, 2, 0x02, 1); return true;
                 case 'ź': weight = new OverrideWeight(0x79, 0x03, 2, 0x02, 1); return true;
