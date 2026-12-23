@@ -6093,9 +6093,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     /// <summary>
     /// DAO <c>Relations.Append</c> (W-07 / R-CAT-1, R-DAO-1; evidence/r-q46-dao-ddl-multi/rel-*,
-    /// evidence/r-q47-bigint-expr-edges/rel-*): lowers the draft <see cref="NewRelationObject"/> via
-    /// <see cref="SchemaWriter.AddForeignKey"/> on <see cref="SchemaRoute.Dao"/>, reloads the catalog and relists
-    /// <paramref name="relations"/>, and maps ACE's exact refusal errors (3012, 3011, 3366, 3201, 3368).
+    /// evidence/r-q47-bigint-expr-edges/rel-*, evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb):
+    /// lowers the draft <see cref="NewRelationObject"/> via <see cref="SchemaWriter.AddForeignKey"/> on
+    /// <see cref="SchemaRoute.Dao"/>, reloads the catalog and relists <paramref name="relations"/>, and maps ACE's
+    /// exact refusal errors (3012, 3011, 3366, 3201, 3368, 3609).
     /// </summary>
     internal CallResult AppendRelation(DefinitionCollection relations, nint arg)
     {

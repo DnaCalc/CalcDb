@@ -578,7 +578,7 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
         DatabaseObject h1 = As<DatabaseObject>(Method(eng, "OpenDatabase", host, false, false));
         if (mdb)
         {
-            // Jet 4 MDB shared-session CreateLinkedTable (0d00124a46.a1 calls 134-140, 197-200).
+            // Jet 4 MDB shared-session CreateLinkedTable (0d00124a46.a1 calls 197-200; exclusive mh0 calls 134-140 stay refused above).
             DispatchObject lkMdb = As<DispatchObject>(Method(h1, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
             DefinitionCollection tdsMdb = As<DefinitionCollection>(Get(h1, "TableDefs"));
             Assert.Null(Method(tdsMdb, "Append", lkMdb).Failure);
