@@ -251,7 +251,12 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal(HResults.S_OK, TypeLibrary.SaveImages(dir));
             string module = Path.Combine(dir, "CalcDb.dll");
 
-            // Register Own first.
+            // Pre-existing foreign HKCU compat CLSID key (CLSID parent already exists): Own registers cleanly beside it.
+            string foreignPath = $@"{PerUserRegistration.Classes}\CLSID\{ActivationProfile.CompatibilityDBEngine.Clsid.ToString("B").ToUpperInvariant()}";
+            using (RegistryKey foreign = sandbox.UserRoot.CreateSubKey(foreignPath, writable: true))
+            {
+                foreign.SetValue("", "Foreign.Handler");
+            }
             Assert.Equal(HResults.S_OK, PerUserRegistration.RegisterCore(module, sandbox.UserRoot, sandbox.MergedRoot, RegistrationMode.Own));
 
             // Remove compat tlb -> Compat fails ModuleNotFound and preserves the existing Own registration.
@@ -259,19 +264,24 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal(PerUserRegistration.ModuleNotFound, PerUserRegistration.RegisterCore(module, sandbox.UserRoot, sandbox.MergedRoot, RegistrationMode.Compat));
             AssertRecord(sandbox.UserRoot, module, expectedMode: "own", expectedCompatMode: null);
 
-            // Restore all 4 images, unregister, plant a foreign HKCU compat CLSID key -> Compat refuses AlreadyRegistered.
+            // Restore all 4 images -> switching Own -> Compat detects the foreign HKCU compat CLSID key BEFORE
+            // unregistering Own, returning AlreadyRegistered while preserving both Own and the foreign key!
             Assert.Equal(HResults.S_OK, TypeLibrary.SaveImages(dir));
-            Assert.Equal(HResults.S_OK, PerUserRegistration.UnregisterCore(sandbox.UserRoot));
-            string foreignPath = $@"{PerUserRegistration.Classes}\CLSID\{ActivationProfile.CompatibilityDBEngine.Clsid.ToString("B").ToUpperInvariant()}";
-            using (RegistryKey foreign = sandbox.UserRoot.CreateSubKey(foreignPath, writable: true))
-            {
-                foreign.SetValue("", "Foreign.Handler");
-            }
             Assert.Equal(PerUserRegistration.AlreadyRegistered, PerUserRegistration.RegisterCore(module, sandbox.UserRoot, sandbox.MergedRoot, RegistrationMode.Compat));
+            AssertRecord(sandbox.UserRoot, module, expectedMode: "own", expectedCompatMode: null);
             using (RegistryKey? stillForeign = sandbox.UserRoot.OpenSubKey(foreignPath))
             {
                 Assert.NotNull(stillForeign);
                 Assert.Equal("Foreign.Handler", stillForeign.GetValue(""));
+            }
+
+            // Unregister Own cleanly (returns S_OK, leaving the foreign key untouched), and verify Compat still refuses AlreadyRegistered.
+            Assert.Equal(HResults.S_OK, PerUserRegistration.UnregisterCore(sandbox.UserRoot));
+            Assert.Equal(PerUserRegistration.AlreadyRegistered, PerUserRegistration.RegisterCore(module, sandbox.UserRoot, sandbox.MergedRoot, RegistrationMode.Compat));
+            using (RegistryKey? stillForeignAfterOff = sandbox.UserRoot.OpenSubKey(foreignPath))
+            {
+                Assert.NotNull(stillForeignAfterOff);
+                Assert.Equal("Foreign.Handler", stillForeignAfterOff.GetValue(""));
             }
             Assert.Null(sandbox.UserRoot.OpenSubKey(PerUserRegistration.Record));
         }
@@ -326,6 +336,19 @@ public sealed unsafe partial class DualTypeLibAndRegistrationSwitcherTests
             Assert.Equal(HResults.S_OK, ActivationProfile.Resolve(ActivationProfile.CompatibilityConnection.Clsid, out ClassDescriptor? adoDesc, out HostBinding? adoBinding));
             Assert.Equal(ActivationProfile.CompatibilityConnection, adoDesc);
             Assert.Same(HostAnchor.Standalone, adoBinding);
+
+            // Non-DAO/ADODB compatibility identities (ADOX.*, Microsoft.ACE.OLEDB.12.0) stay strictly Active-host-only (T-INT-48).
+            foreach (ClassDescriptor nonSwitch in new[]
+            {
+                ActivationProfile.CompatibilityCatalog,
+                ActivationProfile.CompatibilityTable,
+                ActivationProfile.CompatibilityColumn,
+                ActivationProfile.CompatibilityOleDbProvider,
+            })
+            {
+                Assert.Equal(HResults.CLASS_E_CLASSNOTAVAILABLE, ActivationProfile.Resolve(nonSwitch.Clsid, out _, out HostBinding? nonSwitchBinding));
+                Assert.Null(nonSwitchBinding);
+            }
 
             // Switching to Off immediately restores T-INT-48 refusal.
             Assert.Equal(HResults.S_OK, PerUserRegistration.UnregisterCore(sandbox.UserRoot));

@@ -86,6 +86,10 @@ internal static class PerUserRegistration
         ActivationProfile.CompatibilityRecord,
     ];
 
+    /// <summary>True iff <paramref name="descriptor"/> is one of the DAO/ADODB classes covered by the HKCU <c>Compat</c> switcher.</summary>
+    internal static bool IsCompatSwitchClass(ClassDescriptor descriptor) =>
+        CompatSwitchClasses.Contains(descriptor);
+
     /// <summary>One key CalcDb creates, relative to HKCU\Software\Classes, and its values (a null name is the default value).</summary>
     public sealed record PlannedKey(string Path, IReadOnlyList<(string? Name, string Value)> Values);
 
@@ -96,13 +100,20 @@ internal static class PerUserRegistration
     public static string VersionKey(LibraryDecl library) => $"{library.Major:x}.{library.Minor:x}";
 
     /// <summary>
-    /// The plan for <paramref name="module"/> against the merged view <paramref name="merged"/> (HKCR) and optional
-    /// <paramref name="userClasses"/> (<c>HKCU\Software\Classes</c>). Pure: reads only.
-    /// In <see cref="RegistrationMode.Own"/>, conflicts are own class keys present in <paramref name="merged"/>.
-    /// In <see cref="RegistrationMode.Compat"/>, compatibility overrides intentionally supersede HKLM entries in
-    /// <paramref name="merged"/>, so conflicts for compatibility keys are checked only against <paramref name="userClasses"/>.
+    /// The <see cref="RegistrationMode.Own"/> plan for <paramref name="module"/> against the merged view
+    /// <paramref name="merged"/> (HKCR). Pure: reads only.
     /// </summary>
-    public static Plan For(string module, RegistryKey merged, RegistrationMode mode = RegistrationMode.Own, RegistryKey? userClasses = null)
+    public static Plan For(string module, RegistryKey merged) =>
+        For(module, merged, RegistrationMode.Own, userClasses: null);
+
+    /// <summary>
+    /// The plan for <paramref name="module"/> against the merged view <paramref name="merged"/> (HKCR) and
+    /// <paramref name="userClasses"/> (<c>HKCU\Software\Classes</c>, null only if that key does not exist yet). Pure:
+    /// reads only. In <see cref="RegistrationMode.Own"/>, conflicts are own class keys present in <paramref name="merged"/>.
+    /// In <see cref="RegistrationMode.Compat"/>, compatibility overrides intentionally supersede HKLM entries in
+    /// <paramref name="merged"/>, so conflicts for compatibility keys are checked against <paramref name="userClasses"/>.
+    /// </summary>
+    public static Plan For(string module, RegistryKey merged, RegistrationMode mode, RegistryKey? userClasses)
     {
         if (mode is not (RegistrationMode.Own or RegistrationMode.Compat))
         {
@@ -274,6 +285,10 @@ internal static class PerUserRegistration
         {
             return ModuleNotFound;
         }
+        if (mode == RegistrationMode.Compat && HasForeignCompatConflict(userRoot))
+        {
+            return AlreadyRegistered;
+        }
         int previous = UnregisterCore(userRoot);
         if (previous < 0)
         {
@@ -299,6 +314,47 @@ internal static class PerUserRegistration
             }
             throw;
         }
+    }
+
+    private static bool HasForeignCompatConflict(RegistryKey userRoot)
+    {
+        using RegistryKey? userClasses = userRoot.OpenSubKey(Classes);
+        if (userClasses is null)
+        {
+            return false;
+        }
+        string? currentId;
+        using (RegistryKey? existingRecord = userRoot.OpenSubKey(Record))
+        {
+            currentId = existingRecord?.GetValue(IdValue) as string;
+        }
+        foreach (ClassDescriptor c in CompatSwitchClasses)
+        {
+            string clsid = c.Clsid.ToString("B").ToUpperInvariant();
+            if (IsForeignKey(userClasses, @"CLSID\" + clsid, currentId) || IsForeignKey(userClasses, c.ProgId, currentId))
+            {
+                return true;
+            }
+        }
+        foreach (LibraryDecl compatLibrary in DeclarationIndex.Libraries)
+        {
+            string compatTypeLib = @"TypeLib\" + compatLibrary.Guid.ToString("B").ToUpperInvariant();
+            if (IsForeignKey(userClasses, compatTypeLib, currentId))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsForeignKey(RegistryKey root, string path, string? currentId)
+    {
+        using RegistryKey? key = root.OpenSubKey(path);
+        if (key is null)
+        {
+            return false;
+        }
+        return string.IsNullOrEmpty(currentId) || key.GetValue(Marker) as string != currentId;
     }
 
     private static bool HasRequiredImages(string directory, RegistrationMode mode)

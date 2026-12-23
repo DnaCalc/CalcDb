@@ -405,7 +405,7 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Ok(Put(fShort, "DefaultValue", "=Time()"));
         Assert.Equal("=Time()", TextValue(Ok(Get(fShort, "DefaultValue"))));
 
-        // Unrecorded BYTE and SINGLE columns retain NotModelled.Function for host-clock defaults.
+        // Unrecorded BYTE, SINGLE, and DATETIME2 columns retain their named NotModelled refusals for host-clock defaults.
         Failure nowOnByte = Fail(Put(FieldObj(td, "DBadByte"), "DefaultValue", "Now()"));
         Assert.Equal(FailureKind.NotModelled, nowOnByte.Kind);
         Assert.StartsWith("NotModelled.Function:", nowOnByte.Description);
@@ -413,6 +413,17 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Failure nowOnSingle = Fail(Put(FieldObj(td, "DBadSng"), "DefaultValue", "Now()"));
         Assert.Equal(FailureKind.NotModelled, nowOnSingle.Kind);
         Assert.StartsWith("NotModelled.Function:", nowOnSingle.Description);
+
+        CalcDb.Format.ColumnDescriptor dt2Col = dtCol with
+        {
+            Name = "DT2",
+            TypeCode = CalcDb.Format.NativeTypes.ExtendedDateTime,
+            Length = 42,
+        };
+        Failure? dateOnDt2 = FieldValidationRuleValidator.ValidateDefaultValue("TDef", dt2Col, "Date()", dtCtx);
+        Assert.NotNull(dateOnDt2);
+        Assert.Equal(FailureKind.NotModelled, dateOnDt2.Kind);
+        Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dateOnDt2.Description);
 
         // Draft TableDefs.Append parity for SHORT =Date() / =Now() overflow (bf094a5daa.a1 calls 153..176)
         // on a shared session (SchemaWriter admits DAO draft DefaultValue on shared sessions).

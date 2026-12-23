@@ -19,12 +19,13 @@ internal unsafe delegate int CreateInstance(HostBinding binding, nint outer, in 
 internal sealed record ClassDescriptor(Guid Clsid, string ProgId, ActivationRole Role, CreateInstance Create);
 
 /// <summary>
-/// The activation profile (II-13 §2, §15): which class identities map to which CalcDb factories. CalcDb's own classes
-/// (CalcDb.DBEngine and the ADO classes CalcDb.Connection, .Recordset, .Command, .Stream, .Record) are served standalone
-/// at any time (T-INT-49); the compatibility identities (DAO.DBEngine.120 and the version-independent ADODB names R-ACT-1
-/// ACT-NAME resolved) only under an Active host binding, and otherwise refused, never served standalone and never
-/// forwarded to ACE or system ADO (T-INT-48, ACT-ADO-SCOPE). Which ADODB uses reach CalcDb is the host's decision
-/// (II-12 §15): a host binds the compatibility names only where it routes them.
+/// The activation profile (II-13 §2, §15; docs/work/libid-architecture.md): which class identities map to which CalcDb
+/// factories. CalcDb's own classes (<c>CalcDb.DBEngine</c>, <c>CalcDb.Connection</c>, <c>.Recordset</c>, <c>.Command</c>,
+/// <c>.Stream</c>, <c>.Record</c>, <c>CalcDb.OLEDB.12.0</c>) are served standalone at any time (T-INT-49). Compatibility
+/// identities are served under an Active host binding and otherwise refused (<c>CLASS_E_CLASSNOTAVAILABLE</c>, T-INT-48,
+/// ACT-ADO-SCOPE), except that the 6 DAO/ADODB compatibility identities in <see cref="PerUserRegistration.CompatSwitchClasses"/>
+/// also resolve to <see cref="HostAnchor.Standalone"/> when the host anchor is Absent and explicit per-user HKCU
+/// <c>CompatMode = 1</c> registration is active for this exact loaded <c>CalcDb.dll</c> path.
 /// </summary>
 internal static unsafe class ActivationProfile
 {
@@ -109,7 +110,11 @@ internal static unsafe class ActivationProfile
         {
             ActivationRole.Own => HostAnchor.Standalone,
             ActivationRole.Compatibility => HostAnchor.Active
-                ?? (HostAnchor.State == HostLifecycle.Absent && IsStandaloneCompatOptInActive() ? HostAnchor.Standalone : null),
+                ?? (HostAnchor.State == HostLifecycle.Absent
+                    && PerUserRegistration.IsCompatSwitchClass(descriptor)
+                    && IsStandaloneCompatOptInActive()
+                    ? HostAnchor.Standalone
+                    : null),
             _ => null,
         };
         return binding is null ? HResults.CLASS_E_CLASSNOTAVAILABLE : HResults.S_OK;
