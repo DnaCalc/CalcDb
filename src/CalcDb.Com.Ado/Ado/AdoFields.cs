@@ -1616,7 +1616,8 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         var f = (AdoFieldObject)self;
         if (!f.IsValid)
         {
-            f._fields.ClearRecordsetConnectionErrors();
+            // evidence/r-oledb-odbc/update-others-visible (dd3de677e8.a1 calls 153, 158, 165):
+            // Accessing an invalidated Field wrapper fails 0x800A0D5C (ADODB.Field) without clearing Connection.Errors.
             return f.Fail(AdoErrors.ObjectNoLongerValid);
         }
         return op(f);

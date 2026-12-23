@@ -326,11 +326,20 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Ok(Method(dml0, "Execute", "CREATE TABLE MLW (Id LONG CONSTRAINT PK_MLW PRIMARY KEY, V LONG, P1 TEXT(255), P2 TEXT(255))", 128));
         string padX = new('x', 200);
         string padY = new('y', 200);
+        // Insert ML and MLW in ACE 16's 3-way Seed cross-join evaluation order (c=0..9, b=0..9, a=0..2)
+        // matching 53113f13f1.a1 calls 18, 20 so PK_MLW scan hits 17 pages at 22 rows (N=20) and 47 pages at 62 rows (N=50).
         Ok(Method(ws, "BeginTrans"));
-        for (int id = 1; id <= 300; id++)
+        for (int c = 0; c < 10; c++)
         {
-            Ok(Method(dml0, "Execute", $"INSERT INTO ML (Id, V) VALUES ({id}, 0)", 128));
-            Ok(Method(dml0, "Execute", $"INSERT INTO MLW (Id, V, P1, P2) VALUES ({id}, 0, '{padX}', '{padY}')", 128));
+            for (int b = 0; b < 10; b++)
+            {
+                for (int a = 0; a < 3; a++)
+                {
+                    int id = (a * 100) + (b * 10) + c + 1;
+                    Ok(Method(dml0, "Execute", $"INSERT INTO ML (Id, V) VALUES ({id}, 0)", 128));
+                    Ok(Method(dml0, "Execute", $"INSERT INTO MLW (Id, V, P1, P2) VALUES ({id}, 0, '{padX}', '{padY}')", 128));
+                }
+            }
         }
         Ok(Method(ws, "CommitTrans"));
         Ok(Method(dml0, "Close"));
@@ -347,14 +356,31 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Assert.Equal(0, Int32Value(Ok(Get(dml, "RecordsAffected"))));
         AssertEngineTopError(eng, 3035, "DAO.Database");
 
-        // SetOption(62, 50): wide MLW still exceeds 50 locked pages -> 3035.
+        // Call 44: depth-0 partial autocommit commits rows on the first 17 locked data pages (3 + 17 = 20) -> MIN=0, MAX=1, SUM=22.
+        DispatchObject rm2 = Recover<DispatchObject>(Ok(Method(dml, "OpenRecordset", "SELECT COUNT(*), MIN(V), MAX(V), SUM(V) FROM MLW", DbOpenSnapshot)));
+        object?[,] mlwAfter20 = ReadGetRows(Ok(Method(rm2, "GetRows", 2)));
+        Assert.Equal(300, mlwAfter20[0, 0]);
+        Assert.Equal(0, mlwAfter20[1, 0]);
+        Assert.Equal(1, mlwAfter20[2, 0]);
+        Assert.Equal(22.0, Convert.ToDouble(mlwAfter20[3, 0]));
+        Ok(Method(rm2, "Close"));
+
+        // SetOption(62, 50): wide MLW still exceeds 50 locked pages -> 3035 after partial autocommit (call 58: MIN=0, MAX=2, SUM=84).
         Ok(Method(eng, "SetOption", 62, 50));
         Failure mlw50 = Fail(Method(dml, "Execute", "UPDATE MLW SET V = V + 1", 128));
         AssertDaoFailureExact(mlw50, 3035, "DAO.Database", "System resource exceeded.", null, -1, publishesErrorInfo: false);
         Assert.Equal(0, Int32Value(Ok(Get(dml, "RecordsAffected"))));
         AssertEngineTopError(eng, 3035, "DAO.Database");
 
-        // Inside BeginTrans at MaxLocksPerFile=20: ML succeeds, MLW fails 3035, Rollback leaves ML & MLW untouched.
+        DispatchObject rm3 = Recover<DispatchObject>(Ok(Method(dml, "OpenRecordset", "SELECT COUNT(*), MIN(V), MAX(V), SUM(V) FROM MLW", DbOpenSnapshot)));
+        object?[,] mlwAfter50 = ReadGetRows(Ok(Method(rm3, "GetRows", 2)));
+        Assert.Equal(300, mlwAfter50[0, 0]);
+        Assert.Equal(0, mlwAfter50[1, 0]);
+        Assert.Equal(2, mlwAfter50[2, 0]);
+        Assert.Equal(84.0, Convert.ToDouble(mlwAfter50[3, 0]));
+        Ok(Method(rm3, "Close"));
+
+        // Inside BeginTrans at MaxLocksPerFile=20: ML succeeds, MLW fails 3035 with per-statement rollback, Rollback preserves ML=300 & MLW=84 (calls 76, 80).
         Ok(Method(eng, "SetOption", 62, 20));
         Ok(Method(ws, "BeginTrans"));
         Ok(Method(dml, "Execute", "UPDATE ML SET V = V + 10", 128));
@@ -370,6 +396,13 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Assert.Equal(1, mlAfterRb[1, 0]);
         Assert.Equal(300.0, Convert.ToDouble(mlAfterRb[2, 0]));
         Ok(Method(rm4, "Close"));
+
+        DispatchObject rm5 = Recover<DispatchObject>(Ok(Method(dml, "OpenRecordset", "SELECT MIN(V), MAX(V), SUM(V) FROM MLW", DbOpenSnapshot)));
+        object?[,] mlwAfterRb = ReadGetRows(Ok(Method(rm5, "GetRows", 2)));
+        Assert.Equal(0, mlwAfterRb[0, 0]);
+        Assert.Equal(2, mlwAfterRb[1, 0]);
+        Assert.Equal(84.0, Convert.ToDouble(mlwAfterRb[2, 0]));
+        Ok(Method(rm5, "Close"));
 
         // Calls 83–120: SetOption(62, 5) + BeginTrans + Recordset.Edit loop hits 3052 on 3rd row, leaving EditMode=0 (3020 on put/Update).
         Ok(Method(eng, "SetOption", 62, 5));
@@ -411,10 +444,8 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Ok(Method(rmlw, "Close"));
         Ok(Method(ws, "Rollback"));
 
-        // Calls 121–133: Raising SetOption(62, 10000) allows bulk UPDATE MLW to succeed with RecordsAffected = 300.
-        // Note: ACE's depth-0 partial autocommit before 3035 (SUM=22 at limit 20, SUM=84 at limit 50, final MAX=3/SUM=384
-        // in 53113f13f1.a1 calls 44/58/129) requires per-page enforcement inside CalcDb.Sql/ActionExecutor (tracked as Open);
-        // here COM-layer upfront 3035 leaves MLW untouched until SetOption(62, 10000) commits all 300 rows (SUM=300).
+        // Calls 121–133: Raising SetOption(62, 10000) allows bulk UPDATE MLW to succeed with RecordsAffected = 300,
+        // bringing MLW to MIN=1, MAX=3, SUM=384 (84 from depth-0 partial autocommits + 300; 53113f13f1.a1 call 129).
         Ok(Method(eng, "SetOption", 62, 10000));
         Ok(Method(dml, "Execute", "UPDATE ML SET V = V + 1", 128));
         Assert.Equal(300, Int32Value(Ok(Get(dml, "RecordsAffected"))));
@@ -426,8 +457,8 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         DispatchObject rm6 = Recover<DispatchObject>(Ok(Method(dml, "OpenRecordset", "SELECT MIN(V), MAX(V), SUM(V) FROM MLW", DbOpenSnapshot)));
         object?[,] mlwFinal = ReadGetRows(Ok(Method(rm6, "GetRows", 2)));
         Assert.Equal(1, mlwFinal[0, 0]);
-        Assert.Equal(1, mlwFinal[1, 0]);
-        Assert.Equal(300.0, Convert.ToDouble(mlwFinal[2, 0]));
+        Assert.Equal(3, mlwFinal[1, 0]);
+        Assert.Equal(384.0, Convert.ToDouble(mlwFinal[2, 0]));
         Ok(Method(rm6, "Close"));
 
         // Nested Rollback releases inner lock counts cleanly and re-Edit on same row near limit does not double-charge (Finding 7)

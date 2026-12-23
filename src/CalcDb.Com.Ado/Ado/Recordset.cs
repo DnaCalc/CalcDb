@@ -5557,7 +5557,13 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _initialPositionPending = isServerKeyset;
         // Invalidates previously held Field wrappers with 0x800A0D5C (r-q48-ado-batch-edits/txn-updatebatch-rollback-accdb, r-q48-ado-batch-edits/txn-updatebatch-rollback-mdb).
         FieldsCollection.Bind(fresh.Columns);
-        ClearConnectionErrors();
+        // evidence/r-oledb-odbc/update-others-visible (dd3de677e8.a1 calls 153, 156, 158, 165):
+        // Client static (3, 3, 1) Recordset.Requery() preserves prior provider errors in Connection.Errors
+        // (e.g. 0x80004005 Microsoft Cursor Engine NativeError 1006 from Resync(3, 2)).
+        if (!isClientStatic)
+        {
+            ClearConnectionErrors();
+        }
         AdoEvents.WillMove(_events, AdoEventReason.Move, AdoEventStatus.CantDeny, this);
         AdoEvents.MoveComplete(_events, AdoEventReason.Move, null, AdoEventStatus.Ok, this);
         _activeConnection.EmitExecuteComplete(0, null, AdoEventStatus.Ok, null, this);

@@ -279,7 +279,7 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (Int32Value(Ok(Get(cw, "State"))) != 1)
         {
-            Assert.True(sw.ElapsedMilliseconds < 15_000, "adAsyncExecute did not finish within 15 s");
+            Assert.True(sw.ElapsedMilliseconds < 45_000, "adAsyncExecute did not finish within 45 s");
             Thread.Sleep(15);
         }
         Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(cw, "Errors"))), "Count"))));

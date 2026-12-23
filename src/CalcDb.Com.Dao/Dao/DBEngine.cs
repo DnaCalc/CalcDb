@@ -337,8 +337,15 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>Current per-file lock limit configured via <c>DBEngine.SetOption(dbMaxLocksPerFile=62, value)</c>.</summary>
     public int MaxLocksPerFile { get; private set; } = DefaultMaxLocksPerFile;
 
-    /// <summary>Set <c>dbMaxLocksPerFile</c>; non-positive values restore ACE's default (<see cref="DefaultMaxLocksPerFile"/>).</summary>
-    public void SetMaxLocksPerFile(int value) => MaxLocksPerFile = value > 0 ? value : DefaultMaxLocksPerFile;
+    /// <summary>Set <c>dbMaxLocksPerFile</c> on this engine and on every Workspace's coordinator (those made later included); non-positive values restore ACE's default (<see cref="DefaultMaxLocksPerFile"/>).</summary>
+    public void SetMaxLocksPerFile(int value)
+    {
+        MaxLocksPerFile = value > 0 ? value : DefaultMaxLocksPerFile;
+        foreach (TransactionCoordinator w in Changes.Workspaces)
+        {
+            w.MaxLocksPerFile = MaxLocksPerFile;
+        }
+    }
 
     /// <summary>
     /// The conflict wait every Workspace of this engine uses: dbLockRetry × dbLockDelay as SetOption last set them, ACE's
@@ -1399,8 +1406,6 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private HashSet<(ComDatabaseSession Session, ulong Page)>? _txnLockedPages;
     private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnLockedPagesByFrame;
 
-    internal int TxnEditLocksHeld => _txnEditLocksHeld;
-
     internal bool TryReserveTxnEditLocks(int count)
     {
         if (count <= 0)
@@ -1815,6 +1820,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         {
             Publisher = new LockerAttributedPublicationTarget(engine, locker),
             WaitPolicy = engine.LockWait,
+            MaxLocksPerFile = engine.MaxLocksPerFile,
             ImmediateConflict = true,
             AutoNumberPublished = engine.Changes.MarkAutoNumberPublished,
             OnTransactionLockConflict = engine.Changes.TryFlushPendingTableDefOnConflict,

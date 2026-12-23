@@ -1607,13 +1607,9 @@ internal static class ActionRoute
             return true;
         }
 
-        int heldLocks = database.Workspace.TxnEditLocksHeld;
-        int maxLocks = database.Engine.MaxLocksPerFile;
         bool inTxn = database.Workspace.Transactions.Depth > 0;
         bool checkExternalLocks = database.Session.HasExternalLockFile;
-        IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(database.Sql.Source, database.Format, plan.TargetTable.OwnedMap, database.Sql.PageCount, out _);
-        bool mightExceedBudget = ownedPages is not null && (long)heldLocks + ownedPages.Count > maxLocks;
-        if (!checkExternalLocks && !mightExceedBudget && !inTxn)
+        if (!checkExternalLocks && !inTxn)
         {
             return true;
         }
@@ -1651,25 +1647,6 @@ internal static class ActionRoute
         if (targetPages.Count == 0)
         {
             return true;
-        }
-
-        // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 34, 48, 65):
-        // bulk UPDATE whose net new locked page count exceeds DBEngine.SetOption(dbMaxLocksPerFile=62, ...) fails DAO 3035
-        // ("System resource exceeded.", HelpFile=null, HelpContext=-1, no IErrorInfo, RecordsAffected=0).
-        // Note: depth-0 partial autocommit before 3035 (53113f13f1.a1 calls 44/58/129) requires CalcDb.Sql/ActionExecutor
-        // per-page enforcement (tracked as Open handoff).
-        int newBudgetPages = inTxn
-            ? database.Workspace.CountNewTxnPages(database.Session, targetPages)
-            : targetPages.Count;
-        if ((long)heldLocks + newBudgetPages > maxLocks)
-        {
-            recordsAffected.Fail();
-            if (ReferenceEquals(caller, database))
-            {
-                database.ClearDdlRecordsAffectedOverride();
-            }
-            failure = CallResult.Fail(Failure.Dao(3035, caller.Source, DaoErrors.SystemResourceExceeded) with { HelpFile = null, HelpContext = -1 });
-            return false;
         }
 
         if (inTxn)
@@ -2085,6 +2062,14 @@ internal static class ActionRoute
             // evidence/r-q50-jk44-ddl-vis/vis-cross-conflict-accdb and vis-cross-conflict-mdb calls 87, 91:
             // Cross-engine ADO transaction lock fails DAO 3260 ("locked by user 'Admin' on machine '...'"), not 3188.
             return caller.Fail(3260, $"Could not update; currently locked by user '{adoUser}' on machine '{Environment.MachineName}'.");
+        }
+        if (failure.Number == 3035)
+        {
+            // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 34, 48, 65),
+            // evidence/r-txn-1b/implicit-exhaustion-failonerror (call 9), evidence/r-txn-1b/implicit-exhaustion-nofail (call 9),
+            // evidence/r-txn-1/exhaust-locks-commit (call 16):
+            // 3035 ("System resource exceeded.") has HelpFile=null, HelpContext=-1 (0xFFFFFFFF), and no IErrorInfo.
+            return CallResult.Fail(Failure.Dao(3035, caller.Source, failure.Message) with { HelpFile = null, HelpContext = unchecked((int)0xFFFFFFFF) });
         }
         return caller.Fail(failure.Number, failure.Message);
     }
