@@ -1175,10 +1175,9 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             Release(mdbCn);
         }
 
-        // Finding 5 (block 5): MDB Binary (204) on (3, 3, 1) succeeds at Open (metadata, ID, and client static RecordCount
-        // per evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb 19c4f19c1c.a1 call 345);
-        // Bin.Value / GetString refuse NotModelled.AdoSqlBinaryMdb, ActualSize refuses AdoActualSizeBinaryCursor,
-        // GetRows refuses AdoGetRowsBinaryMdb.
+        // Finding 5 (block 5): MDB Binary (204) on (3, 3, 1) succeeds at Open (metadata, ID readable);
+        // RecordCount refuses NotModelled.AdoRecordCount.Mdb, Bin.Value / GetString refuse NotModelled.AdoSqlBinaryMdb,
+        // ActualSize refuses AdoActualSizeBinaryCursor, GetRows refuses AdoGetRowsBinaryMdb.
         nint mdbBinCn = OpenAceConnection(mdbBinPath, mode: 1);
         try
         {
@@ -1187,7 +1186,7 @@ public sealed unsafe class AdoSelectBinaryChunkGetRowsTests
             {
                 Assert.Null(Put(rs, "CursorLocation", 3).Failure);
                 Assert.Null(Call(rs, "Open", "SELECT ID, Bin FROM Items ORDER BY ID", new Dispatch(mdbBinCn), 3, 1, 1).Failure);
-                Assert.Equal(5, Get(rs, "RecordCount"));
+                AssertNotModelled(TryGet(rs, "RecordCount"), "NotModelled.AdoRecordCount.Mdb");
                 nint flds = (nint)Get(rs, "Fields")!;
                 nint fid = (nint)Get(flds, "Item", "ID")!;
                 nint fbin = (nint)Get(flds, "Item", "Bin")!;

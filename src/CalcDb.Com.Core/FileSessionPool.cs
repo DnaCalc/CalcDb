@@ -42,6 +42,7 @@ public sealed class InProcessFileCoordinator
     private ulong _diskExtentPages;
     private FileFormat? _format;
     private DateTime _lastLocalWriteUtc;
+    private byte[]? _lastLocalPage0;
 
     internal InProcessFileCoordinator(string fullPath)
     {
@@ -301,9 +302,22 @@ public sealed class InProcessFileCoordinator
         ulong extentPages,
         LockerId? writerLocker = null)
     {
+        byte[]? page0Snapshot = null;
+        foreach (ulong page in pages)
+        {
+            if (page == 0UL)
+            {
+                page0Snapshot = writer.ReadDiskPage0Snapshot();
+                break;
+            }
+        }
         lock (_gate)
         {
             long version = ++_diskVersion;
+            if (page0Snapshot is not null)
+            {
+                _lastLocalPage0 = page0Snapshot;
+            }
             try
             {
                 if (FullPath.Length > 0)
@@ -691,6 +705,68 @@ public sealed class InProcessFileCoordinator
                 }
             }
             return matched is null ? [] : [.. matched];
+        }
+    }
+
+    /// <summary>Highest known extent in pages across all in-process sessions coordinated here.</summary>
+    public ulong DiskExtentPages
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _diskExtentPages;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Compare <paramref name="diskPage0"/> against the most recent page-0 image written by an in-process session
+    /// coordinated here, so <see cref="ComDatabaseSession.RefreshIfExternalOsWrite"/> distinguishes external-process
+    /// disk writes from pending in-process peer writes without violating <c>r-q50-jk44-ddl-vis</c> staleness rules.
+    /// </summary>
+    public bool TryCompareLastLocalPage0(ReadOnlySpan<byte> diskPage0, out bool matches)
+    {
+        lock (_gate)
+        {
+            if (_lastLocalPage0 is null || _lastLocalPage0.Length != diskPage0.Length)
+            {
+                matches = false;
+                return false;
+            }
+            matches = _lastLocalPage0.AsSpan().SequenceEqual(diskPage0);
+            return true;
+        }
+    }
+
+    /// <summary>Record OS write timestamp, extent, and raw disk page-0 bytes after an in-process <see cref="SessionFile.Flush"/> completes.</summary>
+    public void RecordLocalFlush(DateTime utc, SessionFile file, int pageSize)
+    {
+        ulong extentPages = pageSize > 0 ? file.GetExtent() / (ulong)pageSize : 0UL;
+        byte[]? page0Snapshot = null;
+        if (pageSize > 0)
+        {
+            byte[] buf = new byte[pageSize];
+            TransferReceipt receipt = file.ReadAt(0, buf);
+            if (receipt.Status == TransferStatus.Complete && receipt.ProvenPrefixBytes >= (ulong)pageSize)
+            {
+                page0Snapshot = buf;
+            }
+        }
+        lock (_gate)
+        {
+            if (utc > _lastLocalWriteUtc)
+            {
+                _lastLocalWriteUtc = utc;
+            }
+            if (extentPages > _diskExtentPages)
+            {
+                _diskExtentPages = extentPages;
+            }
+            if (page0Snapshot is not null)
+            {
+                _lastLocalPage0 = page0Snapshot;
+            }
         }
     }
 }

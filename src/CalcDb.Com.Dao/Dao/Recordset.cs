@@ -2056,11 +2056,12 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
         }
-        int editLockCost = 0;
+        int editLockDelta = 0;
         if (frame.Updatable && Database.Workspace.Transactions.Depth > 0)
         {
-            editLockCost = 1 + frame.Table.Semantics.Table.PhysicalIndexes.Count;
-            if (!Database.Workspace.TryReserveTxnEditLocks(editLockCost))
+            int editLockCost = 1 + frame.Table.Semantics.Table.PhysicalIndexes.Count;
+            editLockDelta = Math.Max(0, editLockCost - _pendingTxnEditLocks);
+            if (editLockDelta > 0 && !Database.Workspace.TryReserveTxnEditLocks(editLockDelta))
             {
                 return Fail(3052, DaoErrors.MaxLocksExceeded);
             }
@@ -2075,9 +2076,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             if (!TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
             {
-                if (editLockCost > 0)
+                if (editLockDelta > 0)
                 {
-                    Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+                    Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
                 }
                 return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
             }
@@ -2096,12 +2097,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             {
                 ReleaseExternalEditLock(transferToTransaction: false);
             }
-            else if (_pendingTxnEditLocks > 0 && editLockCost > 0)
-            {
-                Database.Workspace.ReleaseTxnEditLocks(_pendingTxnEditLocks);
-                _pendingTxnEditLocks = 0;
-            }
-            _pendingTxnEditLocks += editLockCost;
+            _pendingTxnEditLocks += editLockDelta;
             _readsNullAfterAddNewMoveZero = false;
             DiscardComplexChildStage();
             ClearChunkAppends();
@@ -2112,9 +2108,9 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             {
                 TargetSession.ReleaseExternalPageLock(failedPage);
             }
-            if (editLockCost > 0)
+            if (editLockDelta > 0)
             {
-                Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+                Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
             }
         }
         return editResult;
@@ -2143,6 +2139,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult addResult = EditPublication.Of(outcome);
         if (addResult.Failure is null)
         {
+            ReleaseExternalEditLock(transferToTransaction: false);
             _readsNullAfterAddNewMoveZero = false;
             DiscardComplexChildStage();
             _noCurrentAfterDeletedBookmark = false;
@@ -2418,10 +2415,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (outermost)
         {
             DiscardComplexChildStage();
-            if (_frame is not { Mode: EditMode.Edit })
-            {
-                ReleaseExternalEditLock(transferToTransaction: false);
-            }
+            ReleaseExternalEditLock(transferToTransaction: false);
         }
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
@@ -2776,6 +2770,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CallResult result = EditPublication.Of(frame.Delete(), Database);
         if (result.Failure is null)
         {
+            ReleaseExternalEditLock(transferToTransaction: false);
             _readsNullAfterAddNewMoveZero = false;
             _noCurrentAfterDeletedBookmark = false;
             if (deletedBookmark is not null)

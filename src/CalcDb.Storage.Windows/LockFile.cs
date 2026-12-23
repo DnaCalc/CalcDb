@@ -4,33 +4,44 @@ namespace CalcDb.Storage.Windows;
 
 /// <summary>
 /// The lock-file slot protocol as ACE uses it for shared sessions (W-10/native-readers-only; R-LOCK-2 RO-NATIVE and
-/// RO-PAIR, observed in w-10-readers-only/lock-ranges-shared-readonly and lock-ranges-two-readers): the companion
-/// file is the database name with <c>.laccdb</c> (ACCDB) or <c>.ldb</c> (MDB) beside it; a session holds a one-byte
-/// lock at <see cref="SlotLockBase"/> + n for its slot n (from 1) and writes its 64-byte record at (n - 1) * 64: the
-/// computer name and the user name, each a NUL-terminated ANSI string space-padded to 32 bytes. A departed session's
+/// RO-PAIR, observed in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> and <c>lock-ranges-two-readers</c>):
+/// the companion file is the database name with <c>.laccdb</c> (ACCDB) or <c>.ldb</c> (MDB) beside it; a session holds a
+/// one-byte lock at <see cref="SlotLockBase"/> + n for its slot n (from 1) and writes its 64-byte record at (n - 1) * 64:
+/// the computer name and the user name, each a NUL-terminated ANSI string space-padded to 32 bytes. A departed session's
 /// record stays and its slot is reused once its lock byte is free; the last session to leave deletes the file.
 /// Exclusive opens use no lock file (R-LOCK-1 EX-PROBE). The database file itself carries no byte-range locks.
-/// Not yet: the table and page locks a recordset adds (0x40005401 and 0x50005401 for a table-type recordset, one
-/// observation), the MDB form (unobserved), and folder permissions (T-LOCK-11).
+/// <para>
+/// CalcDb-to-CalcDb multi-process coordination (W-11/W-12) also places per-table open locks in the
+/// <see cref="TableReadLockBase"/> / <see cref="TableWriteIntentLockBase"/> bands (matching the single ACCDB slot-1
+/// page-42 observation <c>0x40005401+1</c> and <c>0x50005401+1</c> in <c>34110f93a8.a1</c> event 15) and per-page write
+/// locks in <see cref="PageLockBase"/>. Mixed CalcDb+ACE live co-access byte ranges for multi-slot table locks, MDB
+/// <c>.ldb</c>, pessimistic page locks, and DDL range locks remain unprobed (<c>II-09 §20</c>, Open) and are not claimed
+/// as ACE-qualified native offsets.
+/// </para>
 /// </summary>
 public sealed class LockFile : IDisposable
 {
     public const ulong SlotLockBase = 0x1000_0000;
 
-    /// <summary>Base offset for live OS per-page write/edit locks (<see cref="PageLockBase"/> + pageNumber, 1 byte exclusive; W-12).</summary>
+    /// <summary>
+    /// CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte
+    /// exclusive; W-12). Not an ACE-probed offset; mixed CalcDb+ACE co-access page-lock ranges remain Open (<c>II-09 §20</c>).
+    /// </summary>
     public const ulong PageLockBase = 0x2000_0000;
 
     /// <summary>
-    /// Base offset for per-slot table open read locks (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>;
-    /// <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> <c>34110f93a8.a1</c> event 15: <c>0x40005401+1</c>
-    /// for TableDef page 42 (<c>0x2A</c>), slot 1).
+    /// Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single ACCDB
+    /// slot-1 page-42 observation (<c>0x40005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
+    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination; multi-slot and MDB
+    /// mixed-ACE encodings remain Open (<c>II-09 §20</c>).
     /// </summary>
     public const ulong TableReadLockBase = 0x4000_0000;
 
     /// <summary>
-    /// Base offset for per-slot table open write-intent locks (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>;
-    /// <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> <c>34110f93a8.a1</c> event 15: <c>0x50005401+1</c>
-    /// for TableDef page 42 (<c>0x2A</c>), slot 1).
+    /// Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single
+    /// ACCDB slot-1 page-42 observation (<c>0x50005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
+    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination; multi-slot and MDB
+    /// mixed-ACE encodings remain Open (<c>II-09 §20</c>).
     /// </summary>
     public const ulong TableWriteIntentLockBase = 0x5000_0000;
 

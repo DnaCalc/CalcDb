@@ -41,6 +41,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
     private readonly string _ownerLabel;
     private readonly Action<TableEditContext, CatalogEntry, TableDefinition>? _onEditContextCreated;
     private SessionFile? _file;
+    private readonly string _fullPath;
     private readonly EncryptedDatabaseFile? _encryptedFile;
     private LockFile? _lockFile;
     private LockFile? _writerLockFile;
@@ -80,6 +81,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         EncryptedDatabaseFile? encryptedFile = null)
     {
         _file = file;
+        _fullPath = file.FullPath;
         _encryptedFile = encryptedFile;
         _lockFile = lockFile;
         if (lockFile is not null)
@@ -140,44 +142,8 @@ public sealed class ComDatabaseSession : IPublicationTarget
     /// Acquire ref-counted per-slot OS table-open locks (<c>0x4000_0000</c> and <c>0x5000_0000</c> bands;
     /// <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> <c>34110f93a8.a1</c> event 15) on <paramref name="tableDefPage"/>.
     /// </summary>
-    public bool AcquireExternalTableOpenLock(ulong tableDefPage)
-    {
-        if (Exclusive || tableDefPage == 0)
-        {
-            return true;
-        }
-        lock (_nativeLockGate)
-        {
-            if (_lockFile is not { } lf || _nativeLocks is not { } adapter)
-            {
-                return true;
-            }
-            if (_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
-            {
-                _tableOpenLocks[tableDefPage] = (existing.RefCount + 1, existing.ReadGrant, existing.IntentGrant);
-                return true;
-            }
-            ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
-            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
-            NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
-            if (!readRes.Granted || readRes.Grant is null)
-            {
-                return false;
-            }
-            NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
-            if (!intentRes.Granted || intentRes.Grant is null)
-            {
-                adapter.Release(readRes.Grant);
-                return false;
-            }
-            _tableOpenLocks[tableDefPage] = (1, readRes.Grant, intentRes.Grant);
-            if (_file is { FullPath.Length: > 0 } file)
-            {
-                SameThreadOsLockTracker.Register(this, file.FullPath, isTable: true, tableDefPage);
-            }
-            return true;
-        }
-    }
+    public bool AcquireExternalTableOpenLock(ulong tableDefPage) =>
+        TryAcquireExternalTableOpenLock(tableDefPage, out _, out _);
 
     /// <summary>Release one ref-count of the OS table-open locks on <paramref name="tableDefPage"/>.</summary>
     public void ReleaseExternalTableOpenLock(ulong tableDefPage)
@@ -198,9 +164,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return;
             }
             _tableOpenLocks.Remove(tableDefPage);
-            if (_file is { FullPath.Length: > 0 } file)
+            if (_fullPath.Length > 0)
             {
-                SameThreadOsLockTracker.Unregister(this, file.FullPath, isTable: true, tableDefPage);
+                SameThreadOsLockTracker.Unregister(this, _fullPath, isTable: true, tableDefPage);
             }
             if (_nativeLocks is { } adapter)
             {
@@ -236,7 +202,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             lf = _lockFile;
             adapter = _nativeLocks;
-            fullPath = _file?.FullPath ?? "";
+            fullPath = _fullPath;
         }
         if (lf is null || adapter is null)
         {
@@ -320,7 +286,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
             lf = _lockFile;
             adapter = _nativeLocks;
-            fullPath = _file?.FullPath ?? "";
+            fullPath = _fullPath;
         }
 
         ulong offset = LockFile.PageLockOffset(pageNumber);
@@ -382,9 +348,9 @@ public sealed class ComDatabaseSession : IPublicationTarget
                 return;
             }
             _pageEditLocks.Remove(pageNumber);
-            if (_file is { FullPath.Length: > 0 } file)
+            if (_fullPath.Length > 0)
             {
-                SameThreadOsLockTracker.Unregister(this, file.FullPath, isTable: false, pageNumber);
+                SameThreadOsLockTracker.Unregister(this, _fullPath, isTable: false, pageNumber);
             }
             _nativeLocks?.Release(existing.Grant);
         }
@@ -414,12 +380,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             return false;
         }
-        if (_fileCoordinator is { } coord && coord.HasPendingExternalPages(this, [0UL]))
-        {
-            // Pending in-process peer write is already coordinated; keep in-process staleness rules intact.
-            return false;
-        }
-        ulong diskExtent = _extentPages;
+        ulong diskExtent = Math.Max(_extentPages, _fileCoordinator?.DiskExtentPages ?? 0UL);
         if (!DetectExternalOsWrite(file, ref diskExtent))
         {
             return false;
@@ -687,7 +648,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
             if (_file is { } file)
             {
                 file.OnPagesWritten = (pages, extentPages) => coordinator.RecordDiskWrite(this, pages, extentPages, t_activeWriteLocker);
-                file.OnFlushed = utc => coordinator.RecordLocalFlushUtc(utc);
+                file.OnFlushed = utc => coordinator.RecordLocalFlush(utc, file, Format.PageSize);
             }
             Cache.OnWriteLockAcquired = (_, resources) =>
             {
@@ -863,6 +824,10 @@ public sealed class ComDatabaseSession : IPublicationTarget
         if (receipt.Status != TransferStatus.Complete || receipt.ProvenPrefixBytes < (ulong)Format.PageSize)
         {
             return false;
+        }
+        if (_fileCoordinator is { } coord && coord.TryCompareLastLocalPage0(diskPage0, out bool matchesLocal))
+        {
+            return !matchesLocal;
         }
         using PagePin? cached0 = Cache.Pin(0).Pin;
         return cached0 is not null && !cached0.Bytes.SequenceEqual(diskPage0);
@@ -1436,7 +1401,7 @@ public sealed class ComDatabaseSession : IPublicationTarget
         {
             nativeLocks = _nativeLocks;
             _nativeLocks = null;
-            fullPath = _file?.FullPath ?? "";
+            fullPath = _fullPath;
             if (fullPath.Length > 0)
             {
                 foreach (ulong tablePage in _tableOpenLocks.Keys)
@@ -1846,6 +1811,22 @@ public sealed class ComDatabaseSession : IPublicationTarget
             }
         }
 
+        public static int ActiveCount(string fullPath)
+        {
+            int total = 0;
+            lock (Gate)
+            {
+                foreach (KeyValuePair<(string FullPath, bool IsTable, ulong Key), List<HolderEntry>> kv in Active)
+                {
+                    if (StringComparer.OrdinalIgnoreCase.Equals(kv.Key.FullPath, fullPath))
+                    {
+                        total += kv.Value.Count;
+                    }
+                }
+            }
+            return total;
+        }
+
         private sealed class KeyComparer : IEqualityComparer<(string FullPath, bool IsTable, ulong Key)>
         {
             public static readonly KeyComparer Instance = new();
@@ -1858,6 +1839,65 @@ public sealed class ComDatabaseSession : IPublicationTarget
             public int GetHashCode((string FullPath, bool IsTable, ulong Key) obj) =>
                 HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.FullPath), obj.IsTable, obj.Key);
         }
+    }
+
+    public bool TryAcquireExternalTableOpenLock(ulong tableDefPage, out string holderUser, out string holderMachine)
+    {
+        holderUser = "admin";
+        holderMachine = Environment.MachineName;
+        if (Exclusive || tableDefPage == 0)
+        {
+            return true;
+        }
+        lock (_nativeLockGate)
+        {
+            if (_lockFile is not { } lf || _nativeLocks is not { } adapter)
+            {
+                return true;
+            }
+            if (_tableOpenLocks.TryGetValue(tableDefPage, out var existing))
+            {
+                _tableOpenLocks[tableDefPage] = (existing.RefCount + 1, existing.ReadGrant, existing.IntentGrant);
+                return true;
+            }
+            ulong readOffset = LockFile.TableReadLockOffset(tableDefPage, lf.Slot);
+            ulong intentOffset = LockFile.TableWriteIntentLockOffset(tableDefPage, lf.Slot);
+            NativeRangeAcquireResult readRes = adapter.Acquire(CreateLockFileRequest(readOffset, 1UL, NativeLockMode.Exclusive));
+            if (!readRes.Granted || readRes.Grant is null)
+            {
+                TryReadExternalLockHolder(out holderUser, out holderMachine);
+                return false;
+            }
+            NativeRangeAcquireResult intentRes = adapter.Acquire(CreateLockFileRequest(intentOffset, 1UL, NativeLockMode.Exclusive));
+            if (!intentRes.Granted || intentRes.Grant is null)
+            {
+                adapter.Release(readRes.Grant);
+                TryReadExternalLockHolder(out holderUser, out holderMachine);
+                return false;
+            }
+            _tableOpenLocks[tableDefPage] = (1, readRes.Grant, intentRes.Grant);
+            if (_fullPath.Length > 0)
+            {
+                SameThreadOsLockTracker.Register(this, _fullPath, isTable: true, tableDefPage);
+            }
+            return true;
+        }
+    }
+
+    internal static int ActiveSameThreadLockCountForTest(string fullPath) =>
+        SameThreadOsLockTracker.ActiveCount(fullPath);
+
+    internal byte[]? ReadDiskPage0Snapshot()
+    {
+        if (_file is not { } file)
+        {
+            return null;
+        }
+        byte[] buf = new byte[Format.PageSize];
+        TransferReceipt receipt = file.ReadAt(0, buf);
+        return receipt.Status == TransferStatus.Complete && receipt.ProvenPrefixBytes >= (ulong)Format.PageSize
+            ? buf
+            : null;
     }
 }
 

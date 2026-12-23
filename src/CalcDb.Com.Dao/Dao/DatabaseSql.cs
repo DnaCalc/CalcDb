@@ -1398,7 +1398,8 @@ internal static class ActionRoute
                 HashSet<ulong>? lockedTableDefs = null;
                 foreach (string targetTable in DatabaseObject.DdlTargets(ddlParsed))
                 {
-                    // Own-session holds stay on the normal DAO 3211 path (r-q96 95ab69ba01.a1 calls b:39, b:109).
+                    // Own-session holds stay on the normal DAO 3211 path
+                    // (evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1 calls b:39, b:109).
                     if (database.SharedHold(targetTable) == TableHold.Locked)
                     {
                         continue;
@@ -1508,7 +1509,7 @@ internal static class ActionRoute
                         {
                             return dmlDeferredOpen;
                         }
-                        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref recordsAffected, out List<ulong>? externalUpdatePages, out CallResult? updateLockFailure))
+                        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref recordsAffected, out List<ulong>? externalUpdatePages, out List<ulong>? txnUpdatePages, out CallResult? updateLockFailure))
                         {
                             return updateLockFailure!.Value;
                         }
@@ -1518,7 +1519,7 @@ internal static class ActionRoute
                         }
                         finally
                         {
-                            SettleUpdateExternalLocks(database, externalUpdatePages, succeeded: outcome.Failure is null);
+                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: outcome.Failure is null);
                         }
                     }
                 }
@@ -1588,9 +1589,11 @@ internal static class ActionRoute
         IReadOnlyList<NativeVariant?>? values,
         ref RecordsAffectedState recordsAffected,
         out List<ulong>? acquiredPages,
+        out List<ulong>? trackedTxnPages,
         out CallResult? failure)
     {
         acquiredPages = null;
+        trackedTxnPages = null;
         failure = null;
         if (database.ReadOnly
             || plan.Kind != ActionKind.Update
@@ -1606,10 +1609,11 @@ internal static class ActionRoute
 
         int heldLocks = database.Workspace.TxnEditLocksHeld;
         int maxLocks = database.Engine.MaxLocksPerFile;
+        bool inTxn = database.Workspace.Transactions.Depth > 0;
         bool checkExternalLocks = database.Session.HasExternalLockFile;
         IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(database.Sql.Source, database.Format, plan.TargetTable.OwnedMap, database.Sql.PageCount, out _);
         bool mightExceedBudget = ownedPages is not null && (long)heldLocks + ownedPages.Count > maxLocks;
-        if (!checkExternalLocks && !mightExceedBudget)
+        if (!checkExternalLocks && !mightExceedBudget && !inTxn)
         {
             return true;
         }
@@ -1650,9 +1654,14 @@ internal static class ActionRoute
         }
 
         // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 34, 48, 65):
-        // bulk UPDATE whose locked page count exceeds DBEngine.SetOption(dbMaxLocksPerFile=62, ...) fails DAO 3035
+        // bulk UPDATE whose net new locked page count exceeds DBEngine.SetOption(dbMaxLocksPerFile=62, ...) fails DAO 3035
         // ("System resource exceeded.", HelpFile=null, HelpContext=-1, no IErrorInfo, RecordsAffected=0).
-        if ((long)heldLocks + targetPages.Count > maxLocks)
+        // Note: depth-0 partial autocommit before 3035 (53113f13f1.a1 calls 44/58/129) requires CalcDb.Sql/ActionExecutor
+        // per-page enforcement (tracked as Open handoff).
+        int newBudgetPages = inTxn
+            ? database.Workspace.CountNewTxnPages(database.Session, targetPages)
+            : targetPages.Count;
+        if ((long)heldLocks + newBudgetPages > maxLocks)
         {
             recordsAffected.Fail();
             if (ReferenceEquals(caller, database))
@@ -1661,6 +1670,11 @@ internal static class ActionRoute
             }
             failure = CallResult.Fail(Failure.Dao(3035, caller.Source, DaoErrors.SystemResourceExceeded) with { HelpFile = null, HelpContext = -1 });
             return false;
+        }
+
+        if (inTxn)
+        {
+            trackedTxnPages = [.. targetPages];
         }
 
         if (!checkExternalLocks)
@@ -1691,7 +1705,10 @@ internal static class ActionRoute
                     failure = caller.Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
                     return false;
                 }
-                return true;
+                failure = CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ExternalUpdateSkipLockedPages",
+                    "non-dbFailOnError UPDATE skipping externally OS-locked pages is not yet wired in ActionExecutor (W-12)"));
+                return false;
             }
             held.Add(page);
         }
@@ -1706,24 +1723,33 @@ internal static class ActionRoute
         return true;
     }
 
-    private static void SettleUpdateExternalLocks(DatabaseObject database, List<ulong>? acquiredPages, bool succeeded)
+    private static void SettleUpdateExternalLocks(
+        DatabaseObject database,
+        List<ulong>? acquiredPages,
+        List<ulong>? trackedTxnPages,
+        bool succeeded)
     {
-        if (acquiredPages is not { Count: > 0 })
-        {
-            return;
-        }
         if (succeeded && database.Workspace.Transactions.Depth > 0)
         {
-            database.Workspace.TryReserveTxnEditLocks(acquiredPages.Count);
-            foreach (ulong page in acquiredPages)
+            if (trackedTxnPages is { Count: > 0 })
             {
-                database.Workspace.TrackTxnExternalPageLock(database.Session, page);
+                _ = database.Workspace.TryReserveTxnPages(database.Session, trackedTxnPages);
+            }
+            if (acquiredPages is { Count: > 0 })
+            {
+                foreach (ulong page in acquiredPages)
+                {
+                    database.Workspace.TrackTxnExternalPageLock(database.Session, page);
+                }
             }
             return;
         }
-        for (int i = acquiredPages.Count - 1; i >= 0; i--)
+        if (acquiredPages is { Count: > 0 })
         {
-            database.Session.ReleaseExternalPageLock(acquiredPages[i]);
+            for (int i = acquiredPages.Count - 1; i >= 0; i--)
+            {
+                database.Session.ReleaseExternalPageLock(acquiredPages[i]);
+            }
         }
     }
 
@@ -1869,7 +1895,7 @@ internal static class ActionRoute
         }
         database.Sql.ClearLastLinkedError();
         RecordsAffectedState qdState = default;
-        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref qdState, out List<ulong>? qdExternalPages, out CallResult? qdUpdateFailure))
+        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref qdState, out List<ulong>? qdExternalPages, out List<ulong>? qdTxnPages, out CallResult? qdUpdateFailure))
         {
             recordsAffected = 0;
             return qdUpdateFailure!.Value;
@@ -1884,7 +1910,7 @@ internal static class ActionRoute
         }
         finally
         {
-            SettleUpdateExternalLocks(database, qdExternalPages, succeeded: outcome.Failure is null);
+            SettleUpdateExternalLocks(database, qdExternalPages, qdTxnPages, succeeded: outcome.Failure is null);
         }
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {

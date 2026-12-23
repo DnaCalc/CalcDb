@@ -1390,7 +1390,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private PropertiesObject? _properties;
     private readonly Dictionary<ExplicitFrame, ulong> _frameBeginSeq = [];
     private int _txnEditLocksHeld;
-    private List<(ComDatabaseSession Session, ulong Page)>? _txnExternalPageLocks;
+    private Dictionary<ExplicitFrame, int>? _txnEditLocksByFrame;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnExternalPageLocksByFrame;
+    private HashSet<(ComDatabaseSession Session, ulong Page)>? _txnLockedPages;
+    private Dictionary<ExplicitFrame, List<(ComDatabaseSession Session, ulong Page)>>? _txnLockedPagesByFrame;
 
     internal int TxnEditLocksHeld => _txnEditLocksHeld;
 
@@ -1405,32 +1408,185 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             return false;
         }
         _txnEditLocksHeld += count;
+        if (Transactions.Depth > 0)
+        {
+            ExplicitFrame frame = Transactions.Frames[^1];
+            _txnEditLocksByFrame ??= [];
+            _txnEditLocksByFrame[frame] = _txnEditLocksByFrame.GetValueOrDefault(frame) + count;
+        }
         return true;
     }
 
     internal void ReleaseTxnEditLocks(int count)
     {
-        if (count > 0)
+        if (count <= 0)
         {
-            _txnEditLocksHeld = Math.Max(0, _txnEditLocksHeld - count);
+            return;
         }
+        _txnEditLocksHeld = Math.Max(0, _txnEditLocksHeld - count);
+        if (Transactions.Depth > 0 && _txnEditLocksByFrame is not null)
+        {
+            ExplicitFrame frame = Transactions.Frames[^1];
+            if (_txnEditLocksByFrame.TryGetValue(frame, out int frameCount))
+            {
+                int remaining = frameCount - count;
+                if (remaining > 0)
+                {
+                    _txnEditLocksByFrame[frame] = remaining;
+                }
+                else
+                {
+                    _txnEditLocksByFrame.Remove(frame);
+                }
+            }
+        }
+    }
+
+    internal int CountNewTxnPages(ComDatabaseSession session, IReadOnlyCollection<ulong> pages)
+    {
+        if (pages.Count == 0)
+        {
+            return 0;
+        }
+        if (_txnLockedPages is not { Count: > 0 })
+        {
+            return pages.Count;
+        }
+        int added = 0;
+        foreach (ulong page in pages)
+        {
+            if (!_txnLockedPages.Contains((session, page)))
+            {
+                added++;
+            }
+        }
+        return added;
+    }
+
+    internal bool TryReserveTxnPages(ComDatabaseSession session, IReadOnlyCollection<ulong> pages)
+    {
+        if (pages.Count == 0 || Transactions.Depth == 0)
+        {
+            return true;
+        }
+        int added = CountNewTxnPages(session, pages);
+        if (!TryReserveTxnEditLocks(added))
+        {
+            return false;
+        }
+        if (added > 0)
+        {
+            ExplicitFrame frame = Transactions.Frames[^1];
+            _txnLockedPages ??= [];
+            _txnLockedPagesByFrame ??= [];
+            if (!_txnLockedPagesByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong Page)>? framePages))
+            {
+                _txnLockedPagesByFrame[frame] = framePages = [];
+            }
+            foreach (ulong page in pages)
+            {
+                if (_txnLockedPages.Add((session, page)))
+                {
+                    framePages.Add((session, page));
+                }
+            }
+        }
+        return true;
     }
 
     internal void TrackTxnExternalPageLock(ComDatabaseSession session, ulong page)
     {
-        (_txnExternalPageLocks ??= []).Add((session, page));
+        if (Transactions.Depth == 0)
+        {
+            session.ReleaseExternalPageLock(page);
+            return;
+        }
+        ExplicitFrame frame = Transactions.Frames[^1];
+        _txnExternalPageLocksByFrame ??= [];
+        if (!_txnExternalPageLocksByFrame.TryGetValue(frame, out List<(ComDatabaseSession Session, ulong Page)>? list))
+        {
+            _txnExternalPageLocksByFrame[frame] = list = [];
+        }
+        list.Add((session, page));
+    }
+
+    private void CommitInnerTxnLockFrame(ExplicitFrame inner)
+    {
+        ExplicitFrame? parent = Transactions.Depth > 0 ? Transactions.Frames[^1] : null;
+        if (parent is null)
+        {
+            ResetTxnLockState();
+            return;
+        }
+        if (_txnEditLocksByFrame is not null && _txnEditLocksByFrame.Remove(inner, out int innerCount) && innerCount > 0)
+        {
+            _txnEditLocksByFrame[parent] = _txnEditLocksByFrame.GetValueOrDefault(parent) + innerCount;
+        }
+        if (_txnLockedPagesByFrame is not null && _txnLockedPagesByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerPages) && innerPages.Count > 0)
+        {
+            if (!_txnLockedPagesByFrame.TryGetValue(parent, out List<(ComDatabaseSession Session, ulong Page)>? parentPages))
+            {
+                _txnLockedPagesByFrame[parent] = innerPages;
+            }
+            else
+            {
+                parentPages.AddRange(innerPages);
+            }
+        }
+        if (_txnExternalPageLocksByFrame is not null && _txnExternalPageLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerExt) && innerExt.Count > 0)
+        {
+            if (!_txnExternalPageLocksByFrame.TryGetValue(parent, out List<(ComDatabaseSession Session, ulong Page)>? parentExt))
+            {
+                _txnExternalPageLocksByFrame[parent] = innerExt;
+            }
+            else
+            {
+                parentExt.AddRange(innerExt);
+            }
+        }
+    }
+
+    private void RollbackInnerTxnLockFrame(ExplicitFrame inner)
+    {
+        if (_txnEditLocksByFrame is not null && _txnEditLocksByFrame.Remove(inner, out int innerCount) && innerCount > 0)
+        {
+            _txnEditLocksHeld = Math.Max(0, _txnEditLocksHeld - innerCount);
+        }
+        if (_txnLockedPagesByFrame is not null && _txnLockedPagesByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerPages))
+        {
+            if (_txnLockedPages is not null)
+            {
+                foreach ((ComDatabaseSession Session, ulong Page) item in innerPages)
+                {
+                    _txnLockedPages.Remove(item);
+                }
+            }
+        }
+        if (_txnExternalPageLocksByFrame is not null && _txnExternalPageLocksByFrame.Remove(inner, out List<(ComDatabaseSession Session, ulong Page)>? innerExt))
+        {
+            for (int i = innerExt.Count - 1; i >= 0; i--)
+            {
+                innerExt[i].Session.ReleaseExternalPageLock(innerExt[i].Page);
+            }
+        }
     }
 
     internal void ResetTxnLockState()
     {
         _txnEditLocksHeld = 0;
-        if (_txnExternalPageLocks is { Count: > 0 } held)
+        _txnEditLocksByFrame?.Clear();
+        _txnLockedPages?.Clear();
+        _txnLockedPagesByFrame?.Clear();
+        if (_txnExternalPageLocksByFrame is { Count: > 0 } byFrame)
         {
-            for (int i = held.Count - 1; i >= 0; i--)
+            foreach (List<(ComDatabaseSession Session, ulong Page)> held in byFrame.Values)
             {
-                held[i].Session.ReleaseExternalPageLock(held[i].Page);
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    held[i].Session.ReleaseExternalPageLock(held[i].Page);
+                }
             }
-            held.Clear();
+            byFrame.Clear();
         }
     }
     private short _isolateOdbcTrans;
@@ -1856,6 +2012,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             {
                 ResetTxnLockState();
             }
+            else if (level is not null)
+            {
+                CommitInnerTxnLockFrame(level);
+            }
             if (outermost is not null)
             {
                 Engine.Changes.MarkPublished(outermost);
@@ -1916,6 +2076,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             if (level.Level == 1)
             {
                 ResetTxnLockState();
+            }
+            else
+            {
+                RollbackInnerTxnLockFrame(level);
             }
             foreach (DatabaseObject d in _databases.ToArray())
             {
@@ -2697,6 +2861,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         MarkFinalReleased();
         Engine.Appended.RemoveAll(w => ReferenceEquals(w, this)); // it leaves Workspaces (ENGINE-IDENTITY)
         Transactions.Close();
+        ResetTxnLockState();
         SettleClosedTransactionSessions();
         Engine.Changes.Remove(Transactions);
         _databasesCollection?.Release();

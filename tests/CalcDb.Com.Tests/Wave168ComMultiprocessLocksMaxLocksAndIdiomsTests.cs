@@ -119,6 +119,11 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Assert.Equal(0, Int32Value(Ok(Get(dbB, "RecordsAffected"))));
         AssertEngineTopError(engB, 3260, "DAO.Database");
 
+        // Non-dbFailOnError UPDATE on externally locked row refuses by name rather than overwriting locked row (Finding 4)
+        Failure updNoFail = Fail(Method(dbB, "Execute", "UPDATE T SET V = 55 WHERE ID = 1", 0));
+        Assert.Equal(FailureKind.NotModelled, updNoFail.Kind);
+        Assert.StartsWith("NotModelled.ExternalUpdateSkipLockedPages:", updNoFail.Description);
+
         // Pessimistic Edit/Update on ID = 64 (different page) succeeds!
         DispatchObject br64 = Recover<DispatchObject>(Ok(Method(dbB, "OpenRecordset", "SELECT * FROM T WHERE ID = 64", DbOpenDynaset, 0, 2)));
         DispatchObject br64f = Recover<DispatchObject>(Ok(Get(br64, "Fields")));
@@ -176,9 +181,10 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Ok(Method(bs2, "Close"));
         Ok(Method(dbB, "Close"));
 
-        // Participant A closes its database -> lock file deleted; B opens exclusive and creates AfterExclA/M
+        // Participant A closes its database -> lock file deleted & zero tracker leaks; B opens exclusive and creates AfterExclA/M
         Ok(Method(dbA, "Close"));
         Assert.False(File.Exists(lockPath));
+        Assert.Equal(0, ComDatabaseSession.ActiveSameThreadLockCountForTest(path));
 
         DatabaseObject dbExcl = OpenDaoPath(path, exclusive: true, readOnly: false, engine: engB);
         Ok(Method(dbExcl, "Execute", $"CREATE TABLE {afterExclTable} (Id LONG)", 128));
@@ -406,6 +412,9 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Ok(Method(ws, "Rollback"));
 
         // Calls 121–133: Raising SetOption(62, 10000) allows bulk UPDATE MLW to succeed with RecordsAffected = 300.
+        // Note: ACE's depth-0 partial autocommit before 3035 (SUM=22 at limit 20, SUM=84 at limit 50, final MAX=3/SUM=384
+        // in 53113f13f1.a1 calls 44/58/129) requires per-page enforcement inside CalcDb.Sql/ActionExecutor (tracked as Open);
+        // here COM-layer upfront 3035 leaves MLW untouched until SetOption(62, 10000) commits all 300 rows (SUM=300).
         Ok(Method(eng, "SetOption", 62, 10000));
         Ok(Method(dml, "Execute", "UPDATE ML SET V = V + 1", 128));
         Assert.Equal(300, Int32Value(Ok(Get(dml, "RecordsAffected"))));
@@ -420,6 +429,24 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         Assert.Equal(1, mlwFinal[1, 0]);
         Assert.Equal(300.0, Convert.ToDouble(mlwFinal[2, 0]));
         Ok(Method(rm6, "Close"));
+
+        // Nested Rollback releases inner lock counts cleanly and re-Edit on same row near limit does not double-charge (Finding 7)
+        Ok(Method(eng, "SetOption", 62, 5));
+        DispatchObject rn = Recover<DispatchObject>(Ok(Method(dml, "OpenRecordset", "MLW", DbOpenTable)));
+        Ok(Method(ws, "BeginTrans"));
+        Ok(Method(ws, "BeginTrans"));
+        Ok(Method(rn, "Edit"));
+        Ok(Method(rn, "Edit")); // re-editing same row does not double-charge
+        Ok(Method(rn, "Update"));
+        Ok(Method(rn, "MoveNext"));
+        Ok(Method(rn, "Edit"));
+        Ok(Method(rn, "Update"));
+        Ok(Method(ws, "Rollback")); // inner rollback frees inner 4 locks
+        Ok(Method(rn, "MoveFirst"));
+        Ok(Method(rn, "Edit"));
+        Ok(Method(rn, "Update")); // succeeds because inner lock count was released
+        Ok(Method(rn, "Close"));
+        Ok(Method(ws, "Rollback"));
 
         Ok(Method(eng, "SetOption", 62, 9500));
         Ok(Method(dml, "Close"));
@@ -469,18 +496,9 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
             Assert.Equal(expectedDaoTypes[i], Int16Value(Ok(Get(f, "Type"))));
         }
         Assert.False(BoolValue(Ok(Get(drs, "EOF"))));
-        byte[]? bm0 = null;
-        if (isAccdb)
-        {
-            // 53113f13f1.a1 is ACCDB-only; MDB ordered SELECT snapshot Bookmark remains refused by name.
-            bm0 = Assert.IsType<byte[]>(VariantScalar(Ok(Get(drs, "Bookmark"))));
-        }
-        else
-        {
-            Failure mdbBm = Fail(Get(drs, "Bookmark"));
-            Assert.Equal(FailureKind.NotModelled, mdbBm.Kind);
-            Assert.StartsWith("NotModelled.QueryRecordsetBookmark:", mdbBm.Description);
-        }
+        // 53113f13f1.a1 records row-0 Bookmark get (01000000) and put for BOTH ACCDB (calls 198, 203) and Jet 4 MDB (calls 352, 357).
+        byte[] bm0 = Assert.IsType<byte[]>(VariantScalar(Ok(Get(drs, "Bookmark"))));
+        Assert.Equal(new byte[] { 1, 0, 0, 0 }, bm0);
 
         object?[,] chunk1 = ReadGetRows(Ok(Method(drs, "GetRows", 2)));
         AssertCopyRow1And2(chunk1);
@@ -496,15 +514,12 @@ public sealed unsafe class Wave168ComMultiprocessLocksMaxLocksAndIdiomsTests : C
         }
         Assert.True(BoolValue(Ok(Get(drs, "EOF"))));
 
-        // Bookmark restore returns to row 1, MoveNext advances to row 2 (ACCDB-recorded in 53113f13f1.a1)
-        if (isAccdb)
-        {
-            Ok(Put(drs, "Bookmark", bm0!));
-            Assert.False(BoolValue(Ok(Get(drs, "EOF"))));
-            Assert.Equal(1, Int32Value(Ok(Get(drs, "Collect", 0))));
-            Ok(Method(drs, "MoveNext"));
-            Assert.Equal(2, Int32Value(Ok(Get(drs, "Collect", 0))));
-        }
+        // Bookmark restore returns to row 1, MoveNext advances to row 2 (ACCDB & Jet 4 MDB in 53113f13f1.a1)
+        Ok(Put(drs, "Bookmark", bm0));
+        Assert.False(BoolValue(Ok(Get(drs, "EOF"))));
+        Assert.Equal(1, Int32Value(Ok(Get(drs, "Collect", 0))));
+        Ok(Method(drs, "MoveNext"));
+        Assert.Equal(2, Int32Value(Ok(Get(drs, "Collect", 0))));
         Ok(Method(drs, "Close"));
 
         // Empty DAO recordset GetRows -> 3021 (0x800A0BCD)

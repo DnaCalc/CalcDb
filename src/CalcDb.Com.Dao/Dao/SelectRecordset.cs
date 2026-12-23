@@ -2730,7 +2730,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetBookmark",
                 "Recordset.Bookmark on a saved UNION snapshot after movement or without a current row (not recorded)"));
         }
-        if (!IsMdb && !_isDerived && _isSingleTableRowSelect && _hasOrderBy && RecordsetType == 4 && _options == 0 && !_appendOnly && Plan.Parameters.Count == 0)
+        if ((Database.Profile.IsAce || Database.Profile.Format == FileFormat.Jet4) && !_isDerived && _isSingleTableRowSelect && _hasOrderBy && RecordsetType == 4 && _options == 0 && !_appendOnly && Plan.Parameters.Count == 0)
         {
             if (_deletedCurrent || IsAtBof || IsAtEof || _selectOrdinal < 0)
             {
@@ -2739,8 +2739,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             if (_selectOrdinal == 0)
             {
                 // r-q24-bookmarks/q4-dyn-beside-select-snapshot, r2-q1-snap-w-beside-queries,
-                // r-txn-1b/rs-types-after-rollback, r-wire/ident-clone-sharing calls 12, 13, 21:
-                // ordered single-table ACCDB SELECT snapshot Bookmark at row 0 is 01000000.
+                // r-txn-1b/rs-types-after-rollback, r-wire/ident-clone-sharing calls 12, 13, 21,
+                // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 198 ACCDB, 352 MDB):
+                // ordered single-table ACCDB/Jet 4 MDB SELECT snapshot Bookmark at row 0 is 01000000.
                 _rowZeroBookmarked = true;
                 if (_selectFamily is not null)
                 {
@@ -2749,7 +2750,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 return Bytes(BitConverter.GetBytes(1));
             }
             bool rowZeroSeen = _rowZeroBookmarked || _selectFamily is { RowZeroBookmarked: true };
-            if (rowZeroSeen && _lastRowViaDirectMoveLast && _selectOrdinal > 0 && _selectOrdinal == (int)Cursor.RecordCount - 1)
+            if (!IsMdb && rowZeroSeen && _lastRowViaDirectMoveLast && _selectOrdinal > 0 && _selectOrdinal == (int)Cursor.RecordCount - 1)
             {
                 // r-wire/ident-clone-sharing call 20: after row 0's bookmark (01000000) was read and MoveLast
                 // positioned directly from row 0 onto the last row, Bookmark returns 02000000.
@@ -2811,7 +2812,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
-        bool recordedOrderedAccdbSnapshot = !IsMdb
+        bool recordedOrderedSnapshot = (Database.Profile.IsAce || Database.Profile.Format == FileFormat.Jet4)
             && !_isDerived
             && _isSingleTableRowSelect
             && _hasOrderBy
@@ -2819,11 +2820,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _options == 0
             && !_appendOnly
             && Plan.Parameters.Count == 0;
-        if (recordedOrderedAccdbSnapshot)
+        if (recordedOrderedSnapshot)
         {
-            // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 197–208):
-            // restoring the row-0 bookmark (01000000) on an ordered single-table ACCDB SELECT snapshot repositions
-            // from EOF or another row back to row 0.
+            // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 198-204 ACCDB, 352-358 MDB):
+            // restoring the row-0 bookmark (01000000) on an ordered single-table ACCDB or Jet 4 MDB SELECT snapshot
+            // repositions from EOF or another row back to row 0.
             NativeVariant snapDeref = ByRefValues.Dereference(Args.Cell(value));
             NativeVariant* snapCell = &snapDeref;
             if ((VarType)snapCell->Vt != (VarType.Array | VarType.UI1) || snapCell->Pointer == 0)
@@ -2840,7 +2841,8 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     "Recordset.Bookmark put with non-4-byte array on an ordered SELECT snapshot (not recorded)"));
             }
             ReadOnlySpan<byte> snapBytes = new((byte*)SafeArrays.ElementPointer(snapCell->Pointer, 0), 4);
-            if (BitConverter.ToInt32(snapBytes) != 1 || !_rowZeroBookmarked)
+            bool rowZeroSeen = _rowZeroBookmarked || _selectFamily is { RowZeroBookmarked: true };
+            if (BitConverter.ToInt32(snapBytes) != 1 || !rowZeroSeen)
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.QueryRecordsetBookmarkValue",
@@ -6208,11 +6210,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
         }
-        int editLockCost = 0;
+        int editLockDelta = 0;
         if (frame.Updatable && Database.Workspace.Transactions.Depth > 0)
         {
-            editLockCost = 1 + frame.Table.Semantics.Table.PhysicalIndexes.Count;
-            if (!Database.Workspace.TryReserveTxnEditLocks(editLockCost))
+            int editLockCost = 1 + frame.Table.Semantics.Table.PhysicalIndexes.Count;
+            editLockDelta = Math.Max(0, editLockCost - _pendingTxnEditLocks);
+            if (editLockDelta > 0 && !Database.Workspace.TryReserveTxnEditLocks(editLockDelta))
             {
                 return Fail(3052, DaoErrors.MaxLocksExceeded);
             }
@@ -6227,9 +6230,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             if (!Database.Session.TryAcquireExternalPageLock(targetRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
             {
-                if (editLockCost > 0)
+                if (editLockDelta > 0)
                 {
-                    Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+                    Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
                 }
                 return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
             }
@@ -6249,12 +6252,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 ReleaseExternalEditLock(transferToTransaction: false);
             }
-            else if (_pendingTxnEditLocks > 0 && editLockCost > 0)
-            {
-                Database.Workspace.ReleaseTxnEditLocks(_pendingTxnEditLocks);
-                _pendingTxnEditLocks = 0;
-            }
-            _pendingTxnEditLocks += editLockCost;
+            _pendingTxnEditLocks += editLockDelta;
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
             DiscardComplexChildStage();
@@ -6266,9 +6264,9 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 Database.Session.ReleaseExternalPageLock(failedPage);
             }
-            if (editLockCost > 0)
+            if (editLockDelta > 0)
             {
-                Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+                Database.Workspace.ReleaseTxnEditLocks(editLockDelta);
             }
         }
         return editRes;
@@ -6351,6 +6349,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult addResult = EditPublication.Of(frame.AddNew());
         if (addResult.Failure is null)
         {
+            ReleaseExternalEditLock(transferToTransaction: false);
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
             DiscardComplexChildStage();

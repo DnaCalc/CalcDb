@@ -1974,8 +1974,16 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             Engine.OccupyTempPages(claimedStart, recordset);
         }
+        if (!TryAcquireExternalTableLocksForRecordset(recordset, out CallResult lockFailure))
+        {
+            if (tempStartPage is uint claimedToRelease)
+            {
+                Engine.ReleaseTempPages(claimedToRelease, recordset);
+            }
+            recordset.Release();
+            return lockFailure;
+        }
         _recordsets.Add(recordset);
-        AcquireExternalTableLocksForRecordset(recordset);
         CallResult result = Object(recordset);
         recordset.Release();
         return result;
@@ -2190,8 +2198,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>A new SELECT query or identity recordset of this Database: kept until it closes, returned with the caller's reference.</summary>
     public CallResult Adopt<T>(T recordset) where T : DaoObject, IDatabaseRecordset
     {
+        if (!TryAcquireExternalTableLocksForRecordset(recordset, out CallResult lockFailure))
+        {
+            recordset.Release();
+            return lockFailure;
+        }
         _recordsets.Add(recordset);
-        AcquireExternalTableLocksForRecordset(recordset);
         CallResult result = Object(recordset);
         recordset.Release();
         return result;
@@ -6393,34 +6405,55 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     private Dictionary<IDatabaseRecordset, List<ulong>>? _externalTableLocks;
 
-    private void AcquireExternalTableLocksForRecordset(IDatabaseRecordset recordset)
+    private bool TryAcquireExternalTableLocksForRecordset(IDatabaseRecordset recordset, out CallResult failure)
     {
+        failure = default;
         if (!_session.HasExternalLockFile)
         {
-            return;
+            return true;
         }
+        // Only Table-type (1) and Dynaset (2) recordsets hold OS table-open locks (matching SharedHold TableHold.Locked,
+        // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15, and
+        // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1).
         List<ulong>? pages = null;
-        if (recordset is RecordsetObject rs && !rs.IsLinked && rs.TableDefPage > 0)
+        if (recordset is RecordsetObject rs && rs.RecordsetType is 1 or 2 && !rs.IsLinked && rs.TableDefPage > 0)
         {
-            if (_session.AcquireExternalTableOpenLock(rs.TableDefPage))
+            if (!_session.TryAcquireExternalTableOpenLock(rs.TableDefPage, out string holderUser, out string holderMachine))
             {
-                pages = [rs.TableDefPage];
+                failure = Fail(3262, DaoErrors.TableLockedByUser(rs.TableName, holderUser, holderMachine));
+                return false;
             }
+            pages = [rs.TableDefPage];
         }
-        else if (recordset is SelectRecordsetObject srs)
+        else if (recordset is SelectRecordsetObject srs && srs.RecordsetType == 2)
         {
             foreach (ulong page in srs.LocalSourceTableDefPages())
             {
-                if (page > 0 && _session.AcquireExternalTableOpenLock(page))
+                if (page == 0)
                 {
-                    (pages ??= []).Add(page);
+                    continue;
                 }
+                if (!_session.TryAcquireExternalTableOpenLock(page, out string holderUser, out string holderMachine))
+                {
+                    if (pages is not null)
+                    {
+                        for (int i = pages.Count - 1; i >= 0; i--)
+                        {
+                            _session.ReleaseExternalTableOpenLock(pages[i]);
+                        }
+                    }
+                    string tableName = srs.Plan.Sources.FirstOrDefault(s => s.Table?.FirstPage == page)?.TableName ?? "";
+                    failure = Fail(3262, DaoErrors.TableLockedByUser(tableName, holderUser, holderMachine));
+                    return false;
+                }
+                (pages ??= []).Add(page);
             }
         }
         if (pages is { Count: > 0 })
         {
             (_externalTableLocks ??= new Dictionary<IDatabaseRecordset, List<ulong>>(ReferenceEqualityComparer.Instance))[recordset] = pages;
         }
+        return true;
     }
 
     private void ReleaseExternalTableLocksForRecordset(IDatabaseRecordset recordset)
@@ -6848,8 +6881,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
         if (lastHolder)
         {
             session.FileCoordinator?.UnregisterLocker(_workspace.Transactions.Locker);
-            session.DisposeFile();
             session.DisposeLockFile();
+            session.DisposeFile();
             session.DisposeEditContexts();
         }
         return closing;
@@ -6882,8 +6915,8 @@ internal sealed unsafe class DatabaseObject : DaoObject
             session.RefreshBeforeWrite(allPages: false);
             _ = CloseCommitSession(pooled, coordinator);
             session.FileCoordinator?.UnregisterLocker(coordinator.Locker);
-            session.DisposeFile();
             session.DisposeLockFile();
+            session.DisposeFile();
             session.DisposeEditContexts();
         }
         else if (!stillHeldInWorkspace)
