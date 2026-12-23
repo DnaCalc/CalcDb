@@ -5453,8 +5453,20 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (top.HasSchemaPageAllocationFor(p.Cache))
                 {
                     int catalogAllocs = top.SchemaCatalogAllocCountFor(p.Cache);
-                    if (catalogAllocs <= 0 || !HasCommitCounterHeader(p.Cache))
+                    if (!HasCommitCounterHeader(p.Cache))
                     {
+                        continue;
+                    }
+                    if (catalogAllocs <= 0)
+                    {
+                        bool hasIndexPageAlloc = top.Changes.Exists(c =>
+                            c.Physical is { } phys
+                            && ReferenceEquals(phys.File, p.Cache)
+                            && phys.Edits.Any(e => e.Role == PageRole.Index));
+                        if (hasIndexPageAlloc)
+                        {
+                            return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional CREATE INDEX level without MSysObjects catalog mutations is not recorded (r-q94)", top.Changes.Count);
+                        }
                         continue;
                     }
                     if (IsExclusive(p.Cache) || HasPublishedGlobalMapActivity(p.Cache))
@@ -7653,7 +7665,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             IReadOnlyList<PageEdit> schemaEdits = physical.Edits;
             for (int ei = 0; ei < schemaEdits.Count; ei++)
             {
-                if (schemaEdits[ei].Page == objectsRoot && schemaEdits[ei].Delta is TableDefCountsDelta { RowCountDelta: > 0 })
+                if (schemaEdits[ei].Page == objectsRoot && schemaEdits[ei].Delta is TableDefCountsDelta { RowCountDelta: not 0 })
                 {
                     activeFrame.IncrementSchemaCatalogAlloc(file);
                 }

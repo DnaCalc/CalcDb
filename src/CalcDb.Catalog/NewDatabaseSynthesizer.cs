@@ -39,11 +39,17 @@ public sealed record NewDatabaseRequest(
     /// <summary>Spanish Traditional sort order (<c>1034, 0, 0</c>, <c>0x040A</c>; <c>r-q51-codecs-props-compact/locale-create-spanish-*</c>).</summary>
     public static TextSortOrder SpanishSort { get; } = new(1034, 0, 0);
 
+    /// <summary>Spanish Modern sort order (<c>3082, 0, 0</c>, <c>0x0C0A</c>, CP 1252; <c>evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages</c> <c>c313cd5030.a1</c>).</summary>
+    public static TextSortOrder SpanishModernSort { get; } = new(3082, 0, 0);
+
     /// <summary>Swedish/Finnish sort order (<c>1053, 0, 0</c>, <c>0x041D</c>; <c>r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*</c>).</summary>
     public static TextSortOrder SwedishSort { get; } = new(1053, 0, 0);
 
     /// <summary>German sort order (<c>1031, 0, 0</c>, <c>0x0407</c>; <c>r-q53-conv-abspos-subq-loc/createdb-german-0407-*</c>).</summary>
     public static TextSortOrder GermanSort { get; } = new(1031, 0, 0);
+
+    /// <summary>German Phonebook sort order (<c>1031, 1, 0</c>, <c>0x00010407</c>, CP 1252; <c>evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages</c> <c>c313cd5030.a1</c>).</summary>
+    public static TextSortOrder GermanPhonebookSort { get; } = new(1031, 1, 0);
 
     /// <summary>Czech sort order (<c>1029, 0, 0</c>, <c>0x0405</c>, CP 1250; <c>r-q60-ready-gate/locale-v256-and-extra-locales-accdb</c>).</summary>
     public static TextSortOrder CzechSort { get; } = new(1029, 0, 0);
@@ -83,6 +89,9 @@ public sealed record NewDatabaseRequest(
 
     /// <summary>Icelandic sort order (<c>1039, 0, 0</c>, <c>0x040F</c>, CP 1252; <c>r-q62-ready-gate/create-locale-remaining-and-lu-accdb</c>).</summary>
     public static TextSortOrder IcelandicSort { get; } = new(1039, 0, 0);
+
+    /// <summary>Italian sort order (<c>1040, 0, 0</c>, <c>0x0410</c>, CP 1252; <c>evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages</c> <c>c313cd5030.a1</c>).</summary>
+    public static TextSortOrder ItalianSort { get; } = new(1040, 0, 0);
 
     /// <summary>Polish sort order (<c>1045, 0, 0</c>, <c>0x0415</c>, CP 1250; <c>r-q62-ready-gate/create-locale-remaining-and-lu-accdb</c>).</summary>
     public static TextSortOrder PolishSort { get; } = new(1045, 0, 0);
@@ -134,10 +143,10 @@ public sealed record NewDatabaseRequest(
     /// <summary>Native ANSI code page recorded in page 0 offset <c>0x003C</c> for a recorded ACCDB creation locale.</summary>
     public static bool TryGetNativeCodePage(TextSortOrder order, out ushort codePage)
     {
-        if (order == GeneralLegacySort || order == GeneralSort || order == SpanishSort
-            || order == SwedishSort || order == GermanSort || order == DanishSort
+        if (order == GeneralLegacySort || order == GeneralSort || order == SpanishSort || order == SpanishModernSort
+            || order == SwedishSort || order == GermanSort || order == GermanPhonebookSort || order == DanishSort
             || order == UkEnglishSort || order == NorwegianSort || order == FinnishSort
-            || order == IcelandicSort || order == FrenchSort || order == DutchSort)
+            || order == IcelandicSort || order == ItalianSort || order == FrenchSort || order == DutchSort)
         {
             codePage = WesternCodePage;
             return true;
@@ -173,7 +182,14 @@ public sealed record NewDatabaseRequest(
         }
         if (format == FileFormat.Jet4)
         {
-            return ((IsSupportedSortOrder(order) || order == UkEnglishSort) && codePage == WesternCodePage)
+            return ((IsSupportedSortOrder(order)
+                    || order == UkEnglishSort
+                    || order == SpanishModernSort
+                    || order == ItalianSort
+                    || order == DanishSort
+                    || order == IcelandicSort
+                    || order == DutchSort) && codePage == WesternCodePage)
+                || ((order == CzechSort || order == HungarianSort) && codePage == 1250)
                 || (order == LithuanianSort && codePage == 1257);
         }
         if (format == FileFormat.Ace2007)

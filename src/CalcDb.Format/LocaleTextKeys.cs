@@ -9,8 +9,10 @@ namespace CalcDb.Format;
 public static class LocaleTextKeys
 {
     public const ushort SpanishId = 1034;     // 0x040A
+    public const ushort SpanishModernId = 3082; // 0x0C0A
     public const ushort SwedishId = 1053;     // 0x041D
     public const ushort GermanId = 1031;      // 0x0407
+    public const byte GermanPhonebookReserved = 1; // 0x00010407 (66567)
     public const ushort CzechId = 1029;       // 0x0405
     public const ushort DanishId = 1030;      // 0x0406
     public const ushort GreekId = 1032;       // 0x0408
@@ -24,6 +26,7 @@ public static class LocaleTextKeys
     public const ushort NorwegianId = 1044;   // 0x0414
     public const ushort FinnishId = 1035;     // 0x040B
     public const ushort IcelandicId = 1039;   // 0x040F
+    public const ushort ItalianId = 1040;     // 0x0410
     public const ushort PolishId = 1045;      // 0x0415
     public const ushort HungarianId = 1038;   // 0x040E
     public const ushort FrenchId = 1036;      // 0x040C
@@ -34,11 +37,13 @@ public static class LocaleTextKeys
 
     /// <summary>Whether <paramref name="order"/> is one of the recorded version-0 non-General sort orders.</summary>
     public static bool IsSupported(TextSortOrder order) =>
-        order.Reserved == 0 && order.Version == 0 && order.Identifier is
-            GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId or
-            TurkishId or LithuanianId or HungarianId or RussianId or GreekId or DanishId or
-            NorwegianId or DutchId or UkEnglishId or EstonianId or LatvianId or FinnishId or
-            IcelandicId or PolishId or InvalidId;
+        order.Version == 0
+        && ((order.Reserved == 0 && order.Identifier is
+                GermanId or FrenchId or SwedishId or CzechId or JapaneseId or SpanishId or SpanishModernId or
+                TurkishId or LithuanianId or HungarianId or RussianId or GreekId or DanishId or
+                NorwegianId or DutchId or UkEnglishId or EstonianId or LatvianId or FinnishId or
+                IcelandicId or ItalianId or PolishId or InvalidId)
+            || (order.Identifier == GermanId && order.Reserved == GermanPhonebookReserved));
 
     /// <summary>Upper bound on payload bytes (excluding field marker) for <paramref name="units"/> key units.</summary>
     public static int MaxPayloadBytes(int units = TextKeys.MaxIndexedUnits) =>
@@ -172,15 +177,56 @@ public static class LocaleTextKeys
         {
             return true;
         }
+        if (id == GermanId && order.Reserved == GermanPhonebookReserved)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-de-phone-accdb):
+            // German Phonebook (0x00010407) admits ASCII plus recorded ä, Ä, ö, ü, ß.
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && c is not ('ä' or 'Ä' or 'ö' or 'ü' or 'ß'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (id == SpanishModernId)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-es-mod-accdb, after-es-mod-mdb):
+            // Spanish Modern (0x0C0A) admits ASCII plus ñ, Ñ (no ch/ll digraph contractions).
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && c is not ('ñ' or 'Ñ'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (id == ItalianId)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-it-accdb, after-it-mdb):
+            // Italian (0x0410) admits ASCII plus recorded accented vowels à, á, è, é, ò, ù with GeneralLegacy weights.
+            foreach (char c in units)
+            {
+                if (c >= 0x80 && c is not ('à' or 'á' or 'è' or 'é' or 'ò' or 'ù'))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         if (id == CzechId)
         {
             // evidence/r-q77-lab-ready-gate/estonian-1061-and-digraph-case-collations (ee68f07012.a1 q77-cs.accdb p45):
             // 0x0405 (1029/0) also admits 'ý' (GeneralLegacy 0x76 sec 0x0E) and 'ž' (0x79 0x05).
             // evidence/r-q85-ready-gate/locale-text-keys-french-spanish-danish-czech-accdb (8f142b2930.a1 pCs q85-loc-cs.accdb p45):
             // 0x0405 (1029/0) also admits 'ť' (GeneralLegacy 0x6D sec 0x14; "žluť" = 7F 79 05 5E 6F 6D 01 02 02 02 14 00).
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-cs-mdb):
+            // 0x0405 (1029/0) also admits 'ě' (0x51 sec 0x14) and 'ů' (0x6F sec 0x1A) with GeneralLegacy weights.
             foreach (char c in units)
             {
-                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || c is 'ý' or 'ž' or 'ť'))
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || IsRecordedRSort3CorpusChar(c) || c is 'ý' or 'ž' or 'ť' or 'ě' or 'ů'))
                 {
                     return false;
                 }
@@ -207,7 +253,7 @@ public static class LocaleTextKeys
         {
             foreach (char c in units)
             {
-                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || c is 'á' or 'Á' or 'ô' or 'Ô' or 'ë' or 'Ë'))
+                if (c >= 0x80 && !(IsRecordedExtendedRepertoire(c) || c is 'á' or 'Á' or 'ô' or 'Ô' or 'ë' or 'Ë' || (id == FrenchId && c == 'ê')))
                 {
                     return false;
                 }
@@ -276,13 +322,46 @@ public static class LocaleTextKeys
                 {
                     continue;
                 }
+                // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1):
+                // Hungarian 0x040E (after-hu-accdb, after-hu-mdb), Icelandic 0x040F (after-is-mdb), Dutch 0x0413 (after-nl-accdb, after-nl-mdb).
+                if (id == HungarianId && c is 'á' or 'ó' or 'ö' or 'ő' or 'ú' or 'ü' or 'ű')
+                {
+                    continue;
+                }
+                if (id == IcelandicId && c is 'ð' or 'þ' or 'æ' or 'ö')
+                {
+                    continue;
+                }
+                if (id == DutchId && c is 'ĳ' or 'ë')
+                {
+                    continue;
+                }
                 return false;
             }
             if (id == HungarianId && i + 1 < units.Length)
             {
                 char u1 = char.ToUpperInvariant(c);
                 char u2 = char.ToUpperInvariant(units[i + 1]);
-                if ((c is 't' or 'T') && units[i + 1] == 'y')
+                if (c == 'd' && units[i + 1] == 'z' && i + 2 < units.Length)
+                {
+                    if (units[i + 2] == 's')
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if (units[i + 2] == 'S')
+                    {
+                        return false;
+                    }
+                }
+                if ((c == 'c' && units[i + 1] == 's')
+                    || (c == 'd' && units[i + 1] == 'z')
+                    || (c == 'g' && units[i + 1] == 'y')
+                    || (c == 'l' && units[i + 1] == 'y')
+                    || (c == 'n' && units[i + 1] == 'y')
+                    || (c == 's' && units[i + 1] == 'z')
+                    || ((c is 't' or 'T') && units[i + 1] == 'y')
+                    || (c == 'z' && units[i + 1] == 's'))
                 {
                     i++;
                     continue;
@@ -522,13 +601,68 @@ public static class LocaleTextKeys
                 case 'ż' or 'Ż': weight = new OverrideWeight(0x79, 0x04, 2, 0x02, 1); return true;
             }
         }
+        else if (id == GermanId && order.Reserved == GermanPhonebookReserved)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-de-phone-accdb):
+            // German Phonebook (0x00010407 -> Identifier=0x0407, Reserved=1, Version=0): ä/Ä -> ae (4A 51), ö -> oe (64 51), ü -> ue (6F 51).
+            switch (c)
+            {
+                case 'ä' or 'Ä': weight = new OverrideWeight(0x4A, 0x51, 2, 0x02, 1, SecondaryCount: 2); return true;
+                case 'ö': weight = new OverrideWeight(0x64, 0x51, 2, 0x02, 1, SecondaryCount: 2); return true;
+                case 'ü': weight = new OverrideWeight(0x6F, 0x51, 2, 0x02, 1, SecondaryCount: 2); return true;
+            }
+        }
+        else if (id == SpanishModernId)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-es-mod-accdb, after-es-mod-mdb):
+            // Spanish Modern (0x0C0A): ñ/Ñ -> 63 04 (sec 02); ch and ll do NOT contract.
+            if (c is 'ñ' or 'Ñ')
+            {
+                weight = new OverrideWeight(0x63, 0x04, 2, 0x02, 1);
+                return true;
+            }
+        }
+        else if (id == IcelandicId)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-is-mdb):
+            // Icelandic (0x040F): ð -> 50 02, þ -> 79 03, æ -> 79 04, ö -> 79 05 (all sec 02).
+            switch (c)
+            {
+                case 'ð': weight = new OverrideWeight(0x50, 0x02, 2, 0x02, 1); return true;
+                case 'þ': weight = new OverrideWeight(0x79, 0x03, 2, 0x02, 1); return true;
+                case 'æ': weight = new OverrideWeight(0x79, 0x04, 2, 0x02, 1); return true;
+                case 'ö': weight = new OverrideWeight(0x79, 0x05, 2, 0x02, 1); return true;
+            }
+        }
         else if (id == HungarianId)
         {
-            // r-q62-ready-gate: 'ty'/'Ty' -> 6E 06.
-            if ((c is 't' or 'T') && index + 1 < units.Length && units[index + 1] == 'y')
+            // r-q62-ready-gate ('ty'/'Ty' -> 6E 06) and
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-hu-accdb, after-hu-mdb):
+            // dzs -> 50 05, cs -> 4E 05, dz -> 50 03, gy -> 56 03, ly -> 5F 05, ny -> 63 06, sz -> 6C 08, ty/Ty -> 6E 06, zs -> 79 09;
+            // ö -> 65 02 (sec 02), ő -> 65 02 (sec 1B), ü -> 70 03 (sec 02), ű -> 70 03 (sec 1B).
+            if (c == 'd' && index + 2 < units.Length && units[index + 1] == 'z' && units[index + 2] == 's')
             {
-                weight = new OverrideWeight(0x6E, 0x06, 2, 0x02, 2);
+                weight = new OverrideWeight(0x50, 0x05, 2, 0x02, 3);
                 return true;
+            }
+            if (index + 1 < units.Length)
+            {
+                char n = units[index + 1];
+                if (c == 'c' && n == 's') { weight = new OverrideWeight(0x4E, 0x05, 2, 0x02, 2); return true; }
+                if (c == 'd' && n == 'z') { weight = new OverrideWeight(0x50, 0x03, 2, 0x02, 2); return true; }
+                if (c == 'g' && n == 'y') { weight = new OverrideWeight(0x56, 0x03, 2, 0x02, 2); return true; }
+                if (c == 'l' && n == 'y') { weight = new OverrideWeight(0x5F, 0x05, 2, 0x02, 2); return true; }
+                if (c == 'n' && n == 'y') { weight = new OverrideWeight(0x63, 0x06, 2, 0x02, 2); return true; }
+                if (c == 's' && n == 'z') { weight = new OverrideWeight(0x6C, 0x08, 2, 0x02, 2); return true; }
+                if ((c is 't' or 'T') && n == 'y') { weight = new OverrideWeight(0x6E, 0x06, 2, 0x02, 2); return true; }
+                if (c == 'z' && n == 's') { weight = new OverrideWeight(0x79, 0x09, 2, 0x02, 2); return true; }
+            }
+            switch (c)
+            {
+                case 'ö': weight = new OverrideWeight(0x65, 0x02, 2, 0x02, 1); return true;
+                case 'ő': weight = new OverrideWeight(0x65, 0x02, 2, 0x1B, 1); return true;
+                case 'ü': weight = new OverrideWeight(0x70, 0x03, 2, 0x02, 1); return true;
+                case 'ű': weight = new OverrideWeight(0x70, 0x03, 2, 0x1B, 1); return true;
             }
         }
 

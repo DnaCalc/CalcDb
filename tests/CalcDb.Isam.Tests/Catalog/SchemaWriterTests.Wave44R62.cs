@@ -162,8 +162,14 @@ public sealed partial class SchemaWriterTests
         Span<byte> buf = stackalloc byte[256];
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "MSysComplexType_Short", true, buf, out int huLen));
         Assert.True(huLen > 0);
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "cs", true, buf, out _));
-        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "á", true, buf, out _));
+        // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-hu-accdb, after-hu-mdb):
+        // Hungarian 'cs' encodes as 7F 4E 05 01 00 and 'á' encodes as 7F 4A 01 0E 00; unrecorded uppercase 'CS' and 'é' remain refused.
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "cs", true, buf, out int huCsLen));
+        Assert.Equal([0x7F, 0x4E, 0x05, 0x01, 0x00], buf[..huCsLen].ToArray());
+        Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "á", true, buf, out int huALen));
+        Assert.Equal([0x7F, 0x4A, 0x01, 0x0E, 0x00], buf[..huALen].ToArray());
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "CS", true, buf, out _));
+        Assert.False(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.HungarianSort, "é", true, buf, out _));
         // r-q67-ready-gate/sort3-np-and-delete-burst-accdb (ed7353154e.a1.json q67-no-0414 p45): Norwegian 'aa' sorts at 79 09 (sec 03).
         Assert.True(NewDatabaseSynthesizer.TryEncodeLocaleTextKey(NewDatabaseRequest.NorwegianSort, "aa", true, buf, out int noAaLen));
         Assert.Equal([0x7F, 0x79, 0x09, 0x01, 0x03, 0x00], buf[..noAaLen].ToArray());

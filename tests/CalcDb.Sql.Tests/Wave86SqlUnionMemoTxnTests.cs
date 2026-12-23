@@ -375,22 +375,30 @@ public sealed unsafe class Wave86SqlUnionMemoTxnTests
     [Fact]
     public void Cluster3_UnprobedTransactionalDdlRollbackNeighbours_StayHonestlyRefused()
     {
-        // r-txn-1/ddl-alter-index-drop-rollback, r-txn-1b/ddl-drop-recreate-rollback, r-txn-1b/temp-make-table-rollback
-        // lack retained kept catalog page bytes (calcdb-oracle show --diff: no kept page bytes; qualified.md:1099 Open).
+        // Depth-1 shared SQL ALTER TABLE ADD COLUMN (Text/Long), CREATE INDEX (non-unique ASC Long), DROP INDEX, and
+        // DROP TABLE are now sealed and admitted per evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb (12304ba162.a1).
+        // Unprobed transactional DDL neighbours (SELECT ... INTO, ALTER ADD COLUMN MEMO, ALTER DROP COLUMN, and depth-2 BeginTrans)
+        // remain honestly refused as NotModelled.TransactionalDdlOverlay.
         using var db = new WritableSqlFixture(Txn1bMainAccdbSha);
         Assert.Null(db.Workspace.BeginTrans());
 
-        ActionOutcome alter = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN Z LONG", db, options: 128);
-        Assert.False(alter.Succeeded);
-        Assert.Equal("NotModelled.TransactionalDdlOverlay", alter.Failure?.NotModelled);
+        ActionOutcome alterMemo = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN M MEMO", db, options: 128);
+        Assert.False(alterMemo.Succeeded);
+        Assert.Equal("NotModelled.TransactionalDdlOverlay", alterMemo.Failure?.NotModelled);
 
-        ActionOutcome dropExisting = ActionExecutor.Execute("DROP TABLE S", db, options: 128);
-        Assert.False(dropExisting.Succeeded);
-        Assert.True(dropExisting.Failure?.IsNotModelled);
+        ActionOutcome alterDropCol = ActionExecutor.Execute("ALTER TABLE T DROP COLUMN V", db, options: 128);
+        Assert.False(alterDropCol.Succeeded);
+        Assert.Equal("NotModelled.TransactionalDdlOverlay", alterDropCol.Failure?.NotModelled);
 
         ActionOutcome makeTable = ActionExecutor.Execute("SELECT ID, V INTO Snap FROM T", db, options: 128);
         Assert.False(makeTable.Succeeded);
         Assert.Equal("NotModelled.TransactionalDdlOverlay", makeTable.Failure?.NotModelled);
+
+        Assert.Null(db.Workspace.BeginTrans());
+        ActionOutcome depth2Alter = ActionExecutor.Execute("ALTER TABLE T ADD COLUMN Z LONG", db, options: 128);
+        Assert.False(depth2Alter.Succeeded);
+        Assert.Equal("NotModelled.TransactionalDdlOverlay", depth2Alter.Failure?.NotModelled);
+        Assert.True(db.Workspace.Rollback().Succeeded);
 
         Assert.True(db.Workspace.Rollback().Succeeded);
     }

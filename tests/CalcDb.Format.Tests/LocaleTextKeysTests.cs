@@ -468,7 +468,8 @@ public sealed class LocaleTextKeysTests
         // 5. Negative boundaries: unrecorded characters (incl. uppercase 'Ť', 'Ž', 'Ř', 'Š', 'Ý', 'Ñ', 'Œ') and unsupported
         //    sort versions/reserved bytes fail closed as NotModelled.SortOrder (TryEncode == false).
         byte[] buf = new byte[64];
-        foreach (string unrecorded in new[] { "Ť", "Ž", "Ř", "Š", "Ý", "ě", "ď", "ň", "ů", "α", "я", "\u05D0" })
+        // Czech 'ě' and 'ů' are now recorded in evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 after-cs-mdb).
+        foreach (string unrecorded in new[] { "Ť", "Ž", "Ř", "Š", "Ý", "ď", "ň", "α", "я", "\u05D0" })
         {
             Assert.False(LocaleTextKeys.TryEncode(cs, unrecorded, true, buf, out _), $"Czech should refuse unrecorded '{unrecorded}'");
         }

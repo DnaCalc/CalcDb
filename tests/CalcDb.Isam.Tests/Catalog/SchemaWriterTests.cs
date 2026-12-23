@@ -1488,14 +1488,20 @@ public sealed partial class SchemaWriterTests
             Assert.Contains("BeginTrans", inTx.Refused?.NotWritten);
             Assert.Null(session.Workspace.Rollback().Error);
             Assert.Null(session.Workspace.Rollback().Error);
-            // Create a table on MDB, then verify CreateIndex inside BeginTrans, DAO/ADO CreateIndex, and DropTable stay refused by name,
-            // while SQL CreateIndex on MDB outside BeginTrans is now admitted (ddl2, evidence/r-q34-ddl-sweep/ix-cat1b-chain-mdb-dao, uqix-*-mdb-dao).
+            // Create a table on MDB, then verify CreateIndex inside nested depth-2 BeginTrans (depth-1 non-unique SQL ASC Long is now admitted
+            // per evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb 12304ba162.a1), depth-1 UNIQUE, and ADO CreateIndex stay refused by name.
             session.Create(new("T", [Long("n")], SchemaRoute.Sql), 1, 1);
+            Assert.Null(session.Workspace.BeginTrans());
+            SchemaOutcome uqInTx = session.Writer().CreateIndex(session.Workspace, new("T", new("UX_TX", ["n"], PrimaryKey: false, Unique: true), SchemaRoute.Sql), 2);
+            Assert.False(uqInTx.Succeeded);
+            Assert.False(uqInTx.PublishedAny);
+            Assert.Contains("BeginTrans", uqInTx.Refused?.NotWritten);
             Assert.Null(session.Workspace.BeginTrans());
             SchemaOutcome ixInTx = session.Writer().CreateIndex(session.Workspace, new("T", new("IX_TX", ["n"], PrimaryKey: false), SchemaRoute.Sql), 2);
             Assert.False(ixInTx.Succeeded);
             Assert.False(ixInTx.PublishedAny);
             Assert.Contains("BeginTrans", ixInTx.Refused?.NotWritten);
+            Assert.Null(session.Workspace.Rollback().Error);
             Assert.Null(session.Workspace.Rollback().Error);
             // DAO CreateIndex on MDB is now admitted (r-q52-ddl-make-domain/dao-idx-empty-mdb, dao-idx-populated-mdb); ADO stays refused.
             SchemaOutcome ixAdo = session.Writer().CreateIndex(session.Workspace, new("T", new("IX_ADO", ["n"], PrimaryKey: false), SchemaRoute.Ado), 2);
@@ -1742,13 +1748,14 @@ public sealed partial class SchemaWriterTests
             Assert.Contains("ADO", adoLvalIndex.Refused?.NotWritten);
             Assert.Equal(before, session.File.Snapshot());
 
-            // ACCDB empty table (0-index SQL, 0-index ADO, and indexed SQL) inside BeginTrans refuses with 0 bytes written.
+            // ACCDB inside depth-1 BeginTrans refuses ADO and UNIQUE CreateIndex (depth-1 non-unique SQL ASC Long is admitted per r-q94 12304ba162.a1),
+            // and nested depth-2 BeginTrans refuses SQL CreateIndex with 0 bytes written.
             Assert.Null(session.Workspace.BeginTrans());
             foreach (CreateIndexRequest req in new CreateIndexRequest[]
             {
-                new("E", new("IX_SQL", ["K"], PrimaryKey: false), SchemaRoute.Sql),
+                new("E", new("UX_SQL", ["K"], PrimaryKey: false, Unique: true), SchemaRoute.Sql),
                 new("E", new("IX_ADO", ["K"], PrimaryKey: false), SchemaRoute.Ado),
-                new("T", new("IX_PK", ["K"], PrimaryKey: false), SchemaRoute.Sql),
+                new("T", new("IX_DESC", ["K"], PrimaryKey: false, Descending: [true]), SchemaRoute.Sql),
             })
             {
                 SchemaOutcome inTx = session.Writer().CreateIndex(session.Workspace, req, 2);
@@ -1756,6 +1763,12 @@ public sealed partial class SchemaWriterTests
                 Assert.False(inTx.PublishedAny);
                 Assert.Contains("BeginTrans", inTx.Refused?.NotWritten);
             }
+            Assert.Null(session.Workspace.BeginTrans());
+            SchemaOutcome depth2Ix = session.Writer().CreateIndex(session.Workspace, new("E", new("IX_D2", ["K"], PrimaryKey: false), SchemaRoute.Sql), 2);
+            Assert.False(depth2Ix.Succeeded);
+            Assert.False(depth2Ix.PublishedAny);
+            Assert.Contains("BeginTrans", depth2Ix.Refused?.NotWritten);
+            Assert.Null(session.Workspace.Rollback().Error);
             Assert.Null(session.Workspace.Rollback().Error);
             Assert.Equal(before, session.File.Snapshot());
         }
@@ -1793,12 +1806,19 @@ public sealed partial class SchemaWriterTests
         byte[] dupImage = Kept.AfterSetupImage("ix-nonuq-rows-nopk-accdb-dao");
         using (var session = new Session(dupImage))
         {
-            // Populated table inside BeginTrans refuses by name and writes 0 bytes.
+            // Populated table inside nested depth-2 BeginTrans (and depth-1 UNIQUE) refuses by name and writes 0 bytes
+            // (depth-1 non-unique SQL ASC Long is admitted per evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb 12304ba162.a1).
+            Assert.Null(session.Workspace.BeginTrans());
+            SchemaOutcome uqInTx = session.Writer().CreateIndex(session.Workspace, new("T", new("UX_TX", ["K"], PrimaryKey: false, Unique: true), SchemaRoute.Sql), 2);
+            Assert.False(uqInTx.Succeeded);
+            Assert.False(uqInTx.PublishedAny);
+            Assert.Contains("BeginTrans", uqInTx.Refused?.NotWritten);
             Assert.Null(session.Workspace.BeginTrans());
             SchemaOutcome inTx = session.Writer().CreateIndex(session.Workspace, new("T", new("IX_TX", ["K"], PrimaryKey: false), SchemaRoute.Sql), 2);
             Assert.False(inTx.Succeeded);
             Assert.False(inTx.PublishedAny);
             Assert.Contains("BeginTrans", inTx.Refused?.NotWritten);
+            Assert.Null(session.Workspace.Rollback().Error);
             Assert.Null(session.Workspace.Rollback().Error);
             Assert.Equal(dupImage, session.File.Snapshot());
 
