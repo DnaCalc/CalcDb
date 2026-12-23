@@ -685,7 +685,7 @@ public sealed unsafe class Wave138AdoAggVarCharAffectedTests : IDisposable
         OkVoid(Method(cn, "Close"));
 
         // 3. adFilterAffectedRecords boundaries: empty before batch, CancelUpdate does not populate,
-        // CancelBatch(1) & CancelBatch(2) populate for modified rows, and Delete -> CancelBatch -> Filter=2 refuses by name.
+        // CancelBatch(1) populates for modified rows while CancelBatch(2) stays refused, and Delete -> CancelBatch -> Filter=2 refuses by name.
         string custPath = CreateCustomersDatabase("q82-affected-boundaries.accdb");
         ConnectionObject cnC = OpenAceConnection(custPath);
         AdoRecordsetObject rsC = CreateAdoRecordset();
@@ -709,13 +709,15 @@ public sealed unsafe class Wave138AdoAggVarCharAffectedTests : IDisposable
         Assert.Equal(0, Int32Val(Get(rsC, "RecordCount")));
         OkVoid(Put(rsC, "Filter", 0));
 
-        // CancelBatch(1) and CancelBatch(2) followed immediately by Filter=2 are not recorded -> refuse by name; Filter=0 resets.
+        // CancelBatch(1) on a Modified row followed immediately by Filter=2 surfaces the reverted row
+        // (evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb 1c60aa37fc.a1 calls 68-72);
+        // CancelBatch(2) followed immediately by Filter=2 stays refused by name.
         OkVoid(Put(fCityC, "Value", "Changed1"));
         OkVoid(Method(rsC, "Update"));
         OkVoid(Method(rsC, "CancelBatch", 1));
-        Failure cb1Fail = Fail(Put(rsC, "Filter", 2));
-        Assert.Equal(HResults.E_NOTIMPL, cb1Fail.Scode);
-        Assert.StartsWith("NotModelled.AdoFilterAffectedCancelBatchScope", cb1Fail.Description, StringComparison.Ordinal);
+        OkVoid(Put(rsC, "Filter", 2));
+        Assert.Equal(1, Int32Val(Get(rsC, "RecordCount")));
+        Assert.Equal(8, Int32Val(Get(rsC, "Status")));
         OkVoid(Put(rsC, "Filter", 0));
 
         OkVoid(Put(fCityC, "Value", "ChangedA"));

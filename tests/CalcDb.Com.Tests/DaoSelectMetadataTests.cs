@@ -409,8 +409,9 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
     {
         DatabaseObject db = Open(DefCursorMain, readOnly: false);
 
-        // Base column on a writable snapshot: DataUpdatable is False and Attributes is 1 (r-fix-cursor-dao/updatable-members-rw #28-#41,
-        // r-fix-wire-ado/create-param #1219-#1279), Properties refuses snapshot (NotModelled.FieldProperties.CursorType);
+        // Base column on a writable ACCDB snapshot: DataUpdatable is False and Attributes is 1 (r-fix-cursor-dao/updatable-members-rw #28-#41,
+        // r-fix-wire-ado/create-param #1219-#1279), Properties exposes Precision/Scale (r-par-1/create-fold #825, r-par-1/create-fold2 #726),
+        // while forward-only (type 8) still refuses Properties (NotModelled.FieldProperties.CursorType);
         // typed expressions on the same snapshot report DataUpdatable False and Attributes 1 (r-fix-cursor-dao/field-metadata-rw),
         // while an unrecorded expression whose static type Sql leaves open (all-Null IIf; bare literal 7 is now statically
         // typed per r-wire/expr-literal-tags) refuses Size and Attributes with NotModelled.ExpressionFieldType.
@@ -420,7 +421,10 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         SelectFieldObject snapId = Object<SelectFieldObject>(snapFields, "Item", 0);
         Assert.False(BoolValue(Ok(Get(snapId, "DataUpdatable"))));
         Assert.Equal(1, Int32Value(Ok(Get(snapId, "Attributes"))));
-        AssertNotModelled(Get(snapId, "Properties"), "NotModelled.FieldProperties.CursorType");
+        PropertiesObject snapIdProps = Object<PropertiesObject>(snapId, "Properties");
+        Assert.Equal((short)1033, Int16Value(Ok(Get(Object<PropertyObject>(snapIdProps, "Item", "Precision"), "Value"))));
+        Assert.Equal((short)0, Int16Value(Ok(Get(Object<PropertyObject>(snapIdProps, "Item", "Scale"), "Value"))));
+        AssertDaoError(Get(snapIdProps, "Item", "DecimalPlaces"), 3270, "DAO.Properties");
         AssertField(snapFields, 1, "A1", attributes: 1, dataUpdatable: false, "T", "N", required: false);
         AssertField(snapFields, 2, "A5", attributes: 1, dataUpdatable: false, "", "", required: false);
         SelectFieldObject lit = Object<SelectFieldObject>(snapFields, "Item", 3);
@@ -429,6 +433,11 @@ public sealed unsafe class DaoSelectMetadataTests : IDisposable
         AssertNotModelled(Get(lit, "Size"), "NotModelled.ExpressionFieldType");
         AssertNotModelled(Get(lit, "Attributes"), "NotModelled.ExpressionFieldType");
         Ok(Method(snap, "Close"));
+
+        SelectRecordsetObject fwdOnly = Recover<SelectRecordsetObject>(Ok(Method(db, "OpenRecordset", "SELECT ID FROM T WHERE ID = 1", 8)));
+        SelectFieldObject fwdId = Object<SelectFieldObject>(Object<SelectFieldsObject>(fwdOnly, "Fields"), "Item", 0);
+        AssertNotModelled(Get(fwdId, "Properties"), "NotModelled.FieldProperties.CursorType");
+        Ok(Method(fwdOnly, "Close"));
 
         // Multi-column expression: SourceTable/SourceField not identified (NotModelled.FieldSource), Properties refused;
         // DataUpdatable False, Attributes 1, Required False.

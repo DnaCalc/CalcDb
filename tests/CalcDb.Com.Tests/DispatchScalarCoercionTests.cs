@@ -732,8 +732,10 @@ public sealed unsafe class DispatchScalarCoercionTests : IDisposable
                 RawByRef(VarType.Bstr, (nint)(&critNext)));
             AssertInvokeNotModelled(mdbRs, "FindPrevious", InvokeKind.Method, "NotModelled.FindCriteriaType",
                 RawByRef(VarType.Bstr, (nint)(&critPrev)));
+            // Jet 4 MDB Move with ByRef I4 is recorded by evidence/r-q94-ready-gate/distinct-memo-and-w163-com-edges-accdb-mdb
+            // (calls 155-166); unrecorded MDB ByRef BSTR stays refused as NotModelled.MoveArgumentType.
             AssertInvokeNotModelled(mdbRs, "Move", InvokeKind.Method, "NotModelled.MoveArgumentType",
-                RawByRef(VarType.I4, (nint)(&ppI4)));
+                RawByRef(VarType.Bstr, (nint)(&ppBstr)));
             AssertInvokeNotModelled(ws, "CommitTrans", InvokeKind.Method, "NotModelled.CommitTransArgumentType",
                 RawByRef(VarType.I4, (nint)(&commitI4)));
             AssertInvokeNotModelled(engineObj, "CommitTrans", InvokeKind.Method, "NotModelled.EngineTransactionArguments",

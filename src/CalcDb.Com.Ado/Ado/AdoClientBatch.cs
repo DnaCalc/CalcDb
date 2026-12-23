@@ -1013,9 +1013,10 @@ internal sealed unsafe class ClientRowBuffer
     /// <summary>
     /// Cancel pending changes on <paramref name="targets"/> for <c>Recordset.CancelBatch</c> and mark surviving
     /// reverted <see cref="ClientRowState.Modified"/> rows in <see cref="ClientRow.InAffectedGroup"/> for the recorded
-    /// <c>adAffectAll (3)</c> scope so a subsequent <c>Filter = adFilterAffectedRecords (2)</c> surfaces them
-    /// (evidence/r-q82-ready-gate/ado-filter-affected-records-after-updatebatch-accdb 11045743cd.a1 calls 81-86).
-    /// Unrecorded <c>CancelBatch</c> scopes (<c>adAffectCurrent (1)</c>, <c>adAffectGroup (2)</c>) and cancelled
+    /// <c>adAffectCurrent (1)</c> and <c>adAffectAll (3)</c> scopes so a subsequent <c>Filter = adFilterAffectedRecords (2)</c>
+    /// surfaces them (evidence/r-q82-ready-gate/ado-filter-affected-records-after-updatebatch-accdb 11045743cd.a1 calls 81-86;
+    /// evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb 1c60aa37fc.a1 calls 68-72).
+    /// Unrecorded <c>CancelBatch</c> scope (<c>adAffectGroup (2)</c>) and cancelled
     /// pending <c>Delete</c>/<c>AddNew</c> rows record an explicit refusal for an immediate <c>Filter = 2</c>.
     /// </summary>
     public void CancelBatchRows(IReadOnlyList<ClientRow> targets, int affectScope)
@@ -1025,7 +1026,7 @@ internal sealed unsafe class ClientRowBuffer
         {
             ClientRowState prior = row.State;
             CancelRow(row);
-            if (affectScope == 3)
+            if (affectScope is 1 or 3)
             {
                 if (prior == ClientRowState.Modified && row.State != ClientRowState.Purged)
                 {
@@ -2843,11 +2844,14 @@ internal sealed class ClientBatchRowSource : IAdoRowSource
 
         if (filterGroup == 3) // adFilterFetchedRecords
         {
+            // evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb 1c60aa37fc.a1 calls 49-53:
+            // adFilterFetchedRecords preserves every non-purged row captured from the prior view, including
+            // pending-deleted rows captured from Filter = adFilterPendingRecords (1).
             if (nextFetched is { Length: > 0 })
             {
                 foreach (ClientRow fetchedRow in nextFetched)
                 {
-                    if (fetchedRow.State is ClientRowState.Clean or ClientRowState.New or ClientRowState.Modified)
+                    if (fetchedRow.State != ClientRowState.Purged)
                     {
                         if (filterExpr is null || filterExpr.MatchesClientRow(fetchedRow, out failure))
                         {
