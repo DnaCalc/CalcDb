@@ -1509,19 +1509,34 @@ internal sealed unsafe class AdoFieldObject : AdoObject
         ExcepInfo* info,
         uint* argError)
     {
-        // Named arguments on GetChunk (e.g. Length:=4) are not recorded; DispatchObject handles ArgCount and
-        // ScalarArgumentRefusal handles every non-VT_I4 source type before coercion.
-        if (dispId == 1108 && (flags & 1) != 0)
+        // Named arguments on AppendChunk (1107) and GetChunk (1108) are not recorded; DispatchObject handles ArgCount
+        // and ScalarArgumentRefusal handles every non-VT_I4 GetChunk source type before coercion.
+        if (dispId is 1107 or 1108 && (flags & 1) != 0)
         {
             AdoFieldObject field = Recover<AdoFieldObject>(self);
-            field._getChunkNamedArg = parameters is not null && parameters->NamedArgCount != 0;
+            bool hasNamed = parameters is not null && parameters->NamedArgCount != 0;
+            if (dispId == 1108)
+            {
+                field._getChunkNamedArg = hasNamed;
+            }
+            else
+            {
+                field._appendChunkNamedArg = hasNamed;
+            }
             try
             {
                 return _baseInvoke(self, dispId, iid, lcid, flags, parameters, result, info, argError);
             }
             finally
             {
-                field._getChunkNamedArg = false;
+                if (dispId == 1108)
+                {
+                    field._getChunkNamedArg = false;
+                }
+                else
+                {
+                    field._appendChunkNamedArg = false;
+                }
             }
         }
         return _baseInvoke(self, dispId, iid, lcid, flags, parameters, result, info, argError);
@@ -1541,6 +1556,7 @@ internal sealed unsafe class AdoFieldObject : AdoObject
             nint val = args[0];
             return Live(self, f => f.PutValue(val));
         })
+        .Method("AppendChunk", (self, args) => ((AdoFieldObject)self).AppendChunk(args[0]))
         .Method("GetChunk", (self, args) => ((AdoFieldObject)self).GetChunk(args[0]))
         .Get("OriginalValue", (self, args) => Live(self, f => f.GetOriginalValue()))
         .Get("UnderlyingValue", (self, args) => Live(self, f => f.GetUnderlyingValue()))
@@ -1551,6 +1567,7 @@ internal sealed unsafe class AdoFieldObject : AdoObject
     private readonly int _ordinal;
     private readonly int _generation;
     private bool _getChunkNamedArg;
+    private bool _appendChunkNamedArg;
     private PropertiesObject? _properties;
 
     public AdoFieldObject(AdoFieldsObject fields, int ordinal, int generation) : base(Decl, Vtable, "ADODB.Field")
@@ -1566,7 +1583,9 @@ internal sealed unsafe class AdoFieldObject : AdoObject
     protected override Failure? ArgumentCountFailure(MemberDecl member) =>
         member.Name == "GetChunk"
             ? Failure.NotModelled("NotModelled.AdoGetChunkArg", "Field.GetChunk requires exactly 1 positional I4 argument (not recorded)")
-            : null;
+            : member.Name == "AppendChunk"
+                ? Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk requires exactly 1 positional Data argument (not recorded)")
+                : null;
 
     /// <summary>
     /// By-reference VT_I4 and VT_BYREF|VT_VARIANT(VT_I4) behave as by-value for ADO Field.GetChunk(Length) on ACCDB
@@ -1584,7 +1603,9 @@ internal sealed unsafe class AdoFieldObject : AdoObject
     protected override Failure? ArgumentConversionFailure(MemberDecl member, ArgumentConversion conversion) =>
         member.Name == "GetChunk" && conversion.Missing
             ? Failure.NotModelled("NotModelled.AdoGetChunkArg", "Field.GetChunk with Missing argument is not recorded")
-            : null;
+            : member.Name == "AppendChunk" && conversion.Missing
+                ? Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with Missing argument is not recorded")
+                : null;
 
     private AdoFieldDescriptor Desc => _fields.Descriptor(_ordinal);
 
@@ -1609,6 +1630,21 @@ internal sealed unsafe class AdoFieldObject : AdoObject
 
     private static CallResult MetaAttributes(ComObject self, Func<AdoFieldDescriptor, CallResult> op) =>
         Live(self, f => (f.Desc.MetadataRefusal ?? f.Desc.AttributesRefusal) is { } refusal ? CallResult.Fail(refusal) : op(f.Desc));
+
+    private CallResult AppendChunk(nint dataArg)
+    {
+        if (_appendChunkNamedArg)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk requires 1 positional Data argument (named arguments are not recorded)"));
+        }
+        if (!IsValid || _fields.Recordset is not { IsOpen: true } rs)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkClosed",
+                "Field.AppendChunk on a closed Recordset or invalidated Field wrapper is not recorded"));
+        }
+        return rs.WriteFieldAppendChunk(_ordinal, dataArg, this);
+    }
 
     private CallResult GetChunk(nint lengthArg)
     {

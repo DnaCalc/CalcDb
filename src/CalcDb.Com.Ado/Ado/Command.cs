@@ -839,9 +839,39 @@ internal sealed class ParametersObject : AdoObject
             }
             if (qCount == 0)
             {
-                return plan is { Parameters.Count: > 0 }
-                    ? NotImplemented("Parameters derivation for named/declared PARAMETERS on adCmdText (not recorded)")
-                    : null;
+                if (plan is not { Parameters.Count: > 0 })
+                {
+                    return null;
+                }
+                // evidence/r-oledb-odbc/param-derived (4ff0566be6.a1 d7 calls 130-149):
+                // ACCDB adCmdText SELECT with inline PARAMETERS declaring Long (DaoType=4 -> Type=3, Size=4)
+                // and/or Text (DaoType=10 -> Type=202, Size=255) derives each parameter in declaration order
+                // with Direction=1, Precision=255, NumericScale=255, Attributes=64 (adParamNullable), Value=VT_EMPTY.
+                if (session.Profile.Format == CalcDb.Format.FileFormat.Jet4
+                    || _owner?.CommandTypeValue != AdoSqlText.AdCmdText)
+                {
+                    return NotImplemented("Parameters derivation for named/declared PARAMETERS outside ACCDB adCmdText SELECT (not recorded)");
+                }
+                for (int i = 0; i < plan.Parameters.Count; i++)
+                {
+                    CalcDb.Sql.QueryParameter qp = plan.Parameters[i];
+                    if (!qp.Declared || qp.DaoType is not (4 or 10) || qp.Name.StartsWith('['))
+                    {
+                        return NotImplemented($"Parameters derivation for inline parameter '{qp.Name}' (Declared={qp.Declared}, DaoType={qp.DaoType}) on adCmdText (only declared Long and Text are recorded in evidence/r-oledb-odbc/param-derived)");
+                    }
+                }
+                for (int i = 0; i < plan.Parameters.Count; i++)
+                {
+                    CalcDb.Sql.QueryParameter qp = plan.Parameters[i];
+                    int adoType = qp.DaoType == 4 ? 3 : 202;
+                    int size = qp.DaoType == 4 ? 4 : 255;
+                    var derived = new ParameterObject(qp.Name, adoType, 1, size, precision: 255, numericScale: 255, attributes: 64)
+                    {
+                        Appended = true,
+                    };
+                    _items.Add(derived);
+                }
+                return null;
             }
             preparedOk = plan is not null;
         }
@@ -1628,6 +1658,54 @@ internal static unsafe class AdoCommandParameters
             return null;
         }
         var bound = new NativeVariant?[expected.Count];
+        if (!isSavedQuery
+            && !prepared
+            && isCommandExecute
+            && session.Profile.Format != CalcDb.Format.FileFormat.Jet4
+            && effectiveSql is not null
+            && expected.Count == 2
+            && supplied.Count == 2
+            && !expected[0].Declared
+            && !expected[1].Declared
+            && supplied[0].DeclaredAdoType == 3
+            && (VarType)supplied[0].Value.Pointer->Vt == VarType.I4
+            && supplied[1].DeclaredAdoType == 202
+            && (VarType)supplied[1].Value.Pointer->Vt == VarType.Bstr
+            && !TryParseIntegerBstr(in *supplied[1].Value.Pointer, out _)
+            && TryFindConjunctiveTextAndLongEquality(session, effectiveSql, expected[0].Name, expected[1].Name, out string conjTable, out string conjTextCol))
+        {
+            // evidence/r-oledb-odbc/param-order-binding (92ef1f32bf.a1 ob calls 53-77 & od calls 103-129):
+            // ad-hoc ACCDB Command.Execute `WHERE <TextCol> = ? AND <LongCol> = ?` with positional adInteger (VT_I4)
+            // bound to <TextCol> and non-integer adVarWChar (VT_BSTR) bound to <LongCol> coerces the I4 parameter
+            // to BSTR and returns 0 rows (EOF=True, no error) when <TextCol> = <coerced BSTR> matches 0 rows.
+            // If a row actually matches <TextCol> = <coerced BSTR>, refuse honestly (unrecorded whether ACE returns 0 rows or 3464).
+            NativeVariant srcInt = *supplied[0].Value.Pointer;
+            NativeVariant coercedText = default;
+            if (OleAut.VariantChangeTypeEx(&coercedText, &srcInt, SessionLocale.Lcid, 0, (ushort)VarType.Bstr) < 0)
+            {
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoParamConjunctiveCoercion",
+                    "Converting positional VT_I4 parameter to BSTR for conjunctive Text/Long equality failed");
+                return null;
+            }
+            if (!TryCheckTextColumnHasNoMatch(session, conjTable, conjTextCol, in coercedText, out bool noMatch, out Failure? probeRefusal))
+            {
+                CalcDb.Sql.SqlParameters.Release(ref coercedText);
+                refusal = probeRefusal!;
+                return null;
+            }
+            if (!noMatch)
+            {
+                CalcDb.Sql.SqlParameters.Release(ref coercedText);
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoParamNonNumericLongMatch",
+                    $"Conjunctive WHERE [{conjTextCol}] = ? AND <LongCol> = ? with non-integer BSTR matched a row on [{conjTextCol}] (only the 0-row case is recorded in evidence/r-oledb-odbc/param-order-binding)");
+                return null;
+            }
+            bound[0] = coercedText;
+            bound[1] = new NativeVariant { Vt = (ushort)VarType.Null };
+            return bound;
+        }
         CalcDb.Values.Scalar.ExpressionContext? exprCtx = null;
         for (int i = 0; i < expected.Count; i++)
         {
@@ -1824,6 +1902,107 @@ internal static unsafe class AdoCommandParameters
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// Match a plain single-table <c>SELECT ... FROM table WHERE textCol = param0 AND longCol = param1</c>
+    /// (<c>evidence/r-oledb-odbc/param-order-binding</c> <c>92ef1f32bf.a1</c> <c>ob</c>/<c>od</c>).
+    /// </summary>
+    private static bool TryFindConjunctiveTextAndLongEquality(
+        AdoOpenSession session,
+        string effectiveSql,
+        string param0Name,
+        string param1Name,
+        out string tableName,
+        out string textColumnName)
+    {
+        tableName = "";
+        textColumnName = "";
+        string key0 = param0Name is ['[', .., ']'] ? param0Name[1..^1] : param0Name;
+        string key1 = param1Name is ['[', .., ']'] ? param1Name[1..^1] : param1Name;
+        using CalcDb.Sql.SelectSyntax? syntax = CalcDb.Sql.SqlParser.Parse(effectiveSql, out _);
+        if (syntax is not { IsUnion: false, IsCrosstab: false, GroupBy.Count: 0, Having: null, From.Count: 1, Where: { } where }
+            || syntax.From[0] is not CalcDb.Sql.NamedSource ts
+            || where.Syntax.Root is not
+            {
+                Kind: CalcDb.Expressions.SyntaxKind.Binary,
+                Operation: CalcDb.Values.Scalar.ScalarOperation.And,
+                Left: { Kind: CalcDb.Expressions.SyntaxKind.Binary, Operation: CalcDb.Values.Scalar.ScalarOperation.Equal, Left: { Kind: CalcDb.Expressions.SyntaxKind.Name } l0, Right: { Kind: CalcDb.Expressions.SyntaxKind.Name } r0 },
+                Right: { Kind: CalcDb.Expressions.SyntaxKind.Binary, Operation: CalcDb.Values.Scalar.ScalarOperation.Equal, Left: { Kind: CalcDb.Expressions.SyntaxKind.Name } l1, Right: { Kind: CalcDb.Expressions.SyntaxKind.Name } r1 },
+            })
+        {
+            return false;
+        }
+        string? col0 = string.Equals(r0.Text, key0, StringComparison.OrdinalIgnoreCase)
+            ? l0.Text
+            : string.Equals(l0.Text, key0, StringComparison.OrdinalIgnoreCase) ? r0.Text : null;
+        string? col1 = string.Equals(r1.Text, key1, StringComparison.OrdinalIgnoreCase)
+            ? l1.Text
+            : string.Equals(l1.Text, key1, StringComparison.OrdinalIgnoreCase) ? r1.Text : null;
+        if (col0 is null || col1 is null || session.Sql.Table(ts.Name) is not { } table)
+        {
+            return false;
+        }
+        CalcDb.Format.ColumnDescriptor? desc0 = null;
+        CalcDb.Format.ColumnDescriptor? desc1 = null;
+        foreach (CalcDb.Format.ColumnDescriptor col in table.Columns)
+        {
+            if (string.Equals(col.Name, col0, StringComparison.OrdinalIgnoreCase))
+            {
+                desc0 = col;
+            }
+            if (string.Equals(col.Name, col1, StringComparison.OrdinalIgnoreCase))
+            {
+                desc1 = col;
+            }
+        }
+        if (desc0 is not { TypeCode: CalcDb.Format.NativeTypes.Text } || desc1 is not { TypeCode: CalcDb.Format.NativeTypes.Long })
+        {
+            return false;
+        }
+        tableName = ts.Name;
+        textColumnName = desc0.Name;
+        return true;
+    }
+
+    private static bool TryCheckTextColumnHasNoMatch(
+        AdoOpenSession session,
+        string tableName,
+        string textColumnName,
+        in NativeVariant textValue,
+        out bool noMatch,
+        out Failure? refusal)
+    {
+        noMatch = false;
+        refusal = null;
+        string probeSql = $"SELECT 1 FROM [{tableName.Replace("]", "]]")}] WHERE [{textColumnName.Replace("]", "]]")}] = __ado_p1";
+        using CalcDb.Sql.BoundSelect? probePlan = CalcDb.Sql.BoundSelect.Prepare(probeSql, session.SqlWithViews, out CalcDb.Sql.SqlFailure? prepFail, ansi92Like: true);
+        if (probePlan is null)
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoParamConjunctiveProbe", prepFail?.Message ?? "Conjunctive parameter probe prepare failed");
+            return false;
+        }
+        if (!TryCopyVariant(in textValue, out NativeVariant copy, out int hr))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoParamConjunctiveProbe", $"Conjunctive parameter probe copy failed (0x{hr:X8})");
+            return false;
+        }
+        NativeVariant?[] probeParams = [copy];
+        try
+        {
+            using CalcDb.Sql.SelectCursor? cursor = CalcDb.Sql.SelectCursor.Open(probePlan, session.Sql, CalcDb.Sql.ResultKind.Snapshot, probeParams, out CalcDb.Sql.SqlFailure? openFail);
+            if (cursor is null)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoParamConjunctiveProbe", openFail?.Message ?? "Conjunctive parameter probe open failed");
+                return false;
+            }
+            noMatch = cursor.Eof;
+            return true;
+        }
+        finally
+        {
+            Release(probeParams);
+        }
     }
 
     public static void Release(NativeVariant?[]? values)

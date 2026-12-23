@@ -26,19 +26,63 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 {
     private readonly record struct DeletedKeysetRow(int Index, RowId RowId, int InsertDepth, int DeleteDepth);
 
+    private sealed class KeysetMembership
+    {
+        public List<RowId> RowIds { get; }
+        public List<int> RowDepths { get; }
+        public List<DeletedKeysetRow> DeletedTombstones { get; } = [];
+        public List<KeysetRowSource> Peers { get; } = [];
+        public bool HasMutated { get; set; }
+
+        public KeysetMembership(List<RowId> rowIds)
+        {
+            RowIds = rowIds;
+            RowDepths = new List<int>(rowIds.Count);
+            for (int i = 0; i < rowIds.Count; i++)
+            {
+                RowDepths.Add(0);
+            }
+        }
+
+        public void NotifyPeerRowRemovedAt(KeysetRowSource source, int removedIndex)
+        {
+            for (int i = 0; i < Peers.Count; i++)
+            {
+                KeysetRowSource peer = Peers[i];
+                if (ReferenceEquals(peer, source))
+                {
+                    continue;
+                }
+                peer.OnPeerRowRemoved(removedIndex);
+            }
+        }
+    }
+
     private readonly AdoOpenSession _session;
     private readonly TableDefinition _table;
     private readonly AdoFieldDescriptor[] _columns;
     private readonly ColumnDescriptor[] _columnMap;
     private readonly string[] _heldTables;
-    private readonly List<RowId> _rowIds;
-    private readonly List<int> _rowDepths;
-    private readonly List<DeletedKeysetRow> _deletedTombstones = [];
+    private readonly KeysetMembership _membership;
+    private readonly TableEditContext? _editContext;
+    private List<RowId> _rowIds => _membership.RowIds;
+    private List<int> _rowDepths => _membership.RowDepths;
+    private List<DeletedKeysetRow> _deletedTombstones => _membership.DeletedTombstones;
+    private bool _hasKeysetShapeMutated
+    {
+        get => _membership.HasMutated;
+        set => _membership.HasMutated = value;
+    }
     private readonly AdoKeysetCursor _cursor;
     private readonly EditFrame? _frame;
     private readonly bool _lockPessimistic;
     private readonly bool _fromTable;
     private readonly bool _fromSavedQuery;
+    private Dictionary<int, byte[]>? _chunkBinary;
+    private Dictionary<int, string>? _chunkText;
+    private HashSet<int>? _chunkNullOrEmpty;
+    private HashSet<int>? _directPutColumns;
+    internal Action<int>? OnPeerRowRemovedAt { get; set; }
     private RowReader? _reader;
     private PrivateOverlay? _readerOverlay;
     private ulong _readerExtent;
@@ -55,7 +99,6 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
     private bool _failedDelete;
     private HashSet<int>? _pendingDateTime2BstrColumns;
     private HashSet<int>? _corruptDateTime2ReadOrdinals;
-    private bool _hasKeysetShapeMutated;
     private int _recordStatus;
     private OwnedVariant?[]? _originalSnapshot;
     private PageHold? _fetchHold;
@@ -76,7 +119,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         TableDefinition table,
         AdoFieldDescriptor[] columns,
         ColumnDescriptor[] columnMap,
-        List<RowId> rowIds,
+        KeysetMembership membership,
         RowReader reader,
         PrivateOverlay? readerOverlay,
         ulong readerExtent,
@@ -90,16 +133,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         _columns = columns;
         _columnMap = columnMap;
         _heldTables = [tableName];
-        _rowIds = rowIds;
-        _rowDepths = new List<int>(rowIds.Count);
-        for (int i = 0; i < rowIds.Count; i++)
-        {
-            _rowDepths.Add(0);
-        }
+        _membership = membership;
+        _membership.Peers.Add(this);
+        _editContext = editContext;
         _reader = reader;
         _readerOverlay = readerOverlay;
         _readerExtent = readerExtent;
-        _currentIndex = rowIds.Count > 0 ? 0 : -1;
+        _currentIndex = membership.RowIds.Count > 0 ? 0 : -1;
         _lockPessimistic = lockPessimistic;
         _fromTable = fromTable;
         _fromSavedQuery = fromSavedQuery;
@@ -113,6 +153,90 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
                 UseAdoOleDbDateTime2Timestamp = true,
             };
         }
+    }
+
+    private KeysetRowSource(
+        AdoOpenSession session,
+        string tableName,
+        TableDefinition table,
+        AdoFieldDescriptor[] columns,
+        ColumnDescriptor[] columnMap,
+        List<RowId> rowIds,
+        RowReader reader,
+        PrivateOverlay? readerOverlay,
+        ulong readerExtent,
+        TableEditContext? editContext,
+        bool lockPessimistic,
+        bool fromTable,
+        bool fromSavedQuery)
+        : this(session, tableName, table, columns, columnMap, new KeysetMembership(rowIds), reader, readerOverlay, readerExtent, editContext, lockPessimistic, fromTable, fromSavedQuery)
+    {
+    }
+
+    /// <summary>
+    /// Create a live server keyset clone sharing the underlying <see cref="KeysetMembership"/> while owning an
+    /// independent cursor position, <see cref="RowReader"/>, and <see cref="EditFrame"/>
+    /// (<c>evidence/r-oledb-odbc/rowlife-clone-delete-requery</c> <c>2e2d332056.a1</c> calls 16-59).
+    /// </summary>
+    public KeysetRowSource? CreateClone(out Failure? refusal)
+    {
+        refusal = null;
+        PrivateOverlay? overlay = _session.Transactions.OverlayOf(_session.Cache);
+        ulong extent = PageAllocator.ExtentOf(_session.Cache, _session.PageCount, overlay);
+        RowReader? reader = RowReader.Open(new PageSource(_session.Cache, overlay), _session.Format, _table, extent, out TraversalFailure? tf);
+        if (reader is null)
+        {
+            refusal = Failure.NotImplemented($"Keyset clone RowReader failure for '{_heldTables[0]}': {tf?.Predicate}");
+            return null;
+        }
+        return new KeysetRowSource(
+            _session,
+            _heldTables[0],
+            _table,
+            _columns,
+            _columnMap,
+            _membership,
+            reader,
+            overlay,
+            extent,
+            _editContext,
+            _lockPessimistic,
+            _fromTable,
+            _fromSavedQuery);
+    }
+
+    private void OnPeerRowRemoved(int removedIndex)
+    {
+        DisposeFetchedRow();
+        if (_currentIndex > removedIndex)
+        {
+            _currentIndex--;
+        }
+        else if (_currentIndex == removedIndex)
+        {
+            _deletedCurrent = true;
+            _deletedAtDepth = _session.Transactions.Depth;
+            _recordStatus = 262144;
+        }
+        OnPeerRowRemovedAt?.Invoke(removedIndex);
+    }
+
+    public void MarkCancelledAddStatus() => _recordStatus = 262144;
+
+    public void ClearRecordStatusOnNavigate()
+    {
+        if (!_deletedCurrent)
+        {
+            _recordStatus = 0;
+        }
+    }
+
+    private void ClearAppendChunkState()
+    {
+        _chunkBinary?.Clear();
+        _chunkText?.Clear();
+        _chunkNullOrEmpty?.Clear();
+        _directPutColumns?.Clear();
     }
 
     public static KeysetRowSource? TryOpenTable(
@@ -211,7 +335,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             {
                 return null;
             }
-            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
+            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery, session: session.Core);
             return null;
         }
 
@@ -250,7 +374,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             using SelectCursor? select = SelectCursor.Open(plan, session.SqlWithViews, ResultKind.Snapshot, null, out failure);
             if (select is null)
             {
-                providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery);
+                providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: !isSavedQuery, session: session.Core);
                 return null;
             }
 
@@ -649,8 +773,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             return false;
         }
+        int removedIndex = -1;
         if (_currentIndex >= 0 && _currentIndex < _rowIds.Count)
         {
+            removedIndex = _currentIndex;
             if (_deletedAtDepth > 0)
             {
                 // W-09 / R-ADO-1 ADO-TXN: retain a tombstone while an explicit transaction is active
@@ -663,12 +789,17 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
+        ClearAppendChunkState();
         _deletedCurrent = false;
         _deletedAtDepth = -1;
         _failedDelete = false;
         _pendingDateTime2BstrColumns?.Clear();
         _recordStatus = 0;
         _currentIndex = -1;
+        if (removedIndex >= 0)
+        {
+            _membership.NotifyPeerRowRemovedAt(this, removedIndex);
+        }
         return true;
     }
 
@@ -687,6 +818,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         {
             DisposeOriginalSnapshot();
             DisposeFetchedRow();
+            ClearAppendChunkState();
             if (_frame is null || _frame.Mode == EditMode.None)
             {
                 _pendingDateTime2BstrColumns?.Clear();
@@ -1329,6 +1461,10 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             }
             return false;
         }
+        _chunkBinary?.Remove(ordinal);
+        _chunkText?.Remove(ordinal);
+        _chunkNullOrEmpty?.Remove(ordinal);
+        (_directPutColumns ??= []).Add(ordinal);
         if (col.TypeCode == NativeTypes.ExtendedDateTime && incoming.Type == VarType.Bstr)
         {
             // r-q49-dt2-draftprops/dt2-ado-addnew-edit-accdb #134/#140: OLE-parseable BSTR put on DATETIME2 is
@@ -1500,6 +1636,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             return false;
         }
         DisposeFetchedRow();
+        ClearAppendChunkState();
         _deletedCurrent = false;
         _deletedAtDepth = -1;
         _failedAddPut = false;
@@ -1609,6 +1746,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
+        ClearAppendChunkState();
         _recordStatus = 0;
         _deletedCurrent = false;
         _deletedAtDepth = -1;
@@ -1656,6 +1794,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
+        ClearAppendChunkState();
         if (!_lockPessimistic && _session.Transactions.Depth == 0)
         {
             _session.Core.RefreshExternallyModifiedPages(filterPages: null);
@@ -1680,6 +1819,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
         }
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
+        ClearAppendChunkState();
         _recordStatus = 0;
         _failedDelete = false;
         UpdateOutcome res = _frame.Delete();
@@ -1711,75 +1851,81 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     public void OnTransactionCommitted(int newDepth)
     {
-        for (int i = 0; i < _rowDepths.Count; i++)
+        if (_membership.Peers.Count == 0 || ReferenceEquals(this, _membership.Peers[0]))
         {
-            if (_rowDepths[i] > newDepth)
+            for (int i = 0; i < _rowDepths.Count; i++)
             {
-                _rowDepths[i] = newDepth;
+                if (_rowDepths[i] > newDepth)
+                {
+                    _rowDepths[i] = newDepth;
+                }
+            }
+            if (newDepth == 0)
+            {
+                _deletedTombstones.Clear();
+            }
+            else
+            {
+                for (int i = 0; i < _deletedTombstones.Count; i++)
+                {
+                    DeletedKeysetRow t = _deletedTombstones[i];
+                    int clampedIns = t.InsertDepth > newDepth ? newDepth : t.InsertDepth;
+                    int clampedDel = t.DeleteDepth > newDepth ? newDepth : t.DeleteDepth;
+                    if (clampedIns != t.InsertDepth || clampedDel != t.DeleteDepth)
+                    {
+                        _deletedTombstones[i] = t with { InsertDepth = clampedIns, DeleteDepth = clampedDel };
+                    }
+                }
             }
         }
         if (_deletedAtDepth > newDepth)
         {
             _deletedAtDepth = newDepth;
         }
-        if (newDepth == 0)
-        {
-            _deletedTombstones.Clear();
-        }
-        else
-        {
-            for (int i = 0; i < _deletedTombstones.Count; i++)
-            {
-                DeletedKeysetRow t = _deletedTombstones[i];
-                int clampedIns = t.InsertDepth > newDepth ? newDepth : t.InsertDepth;
-                int clampedDel = t.DeleteDepth > newDepth ? newDepth : t.DeleteDepth;
-                if (clampedIns != t.InsertDepth || clampedDel != t.DeleteDepth)
-                {
-                    _deletedTombstones[i] = t with { InsertDepth = clampedIns, DeleteDepth = clampedDel };
-                }
-            }
-        }
     }
 
     public bool OnTransactionRolledBack(int newDepth, out int clampedCount)
     {
         bool shapeChanged = false;
-        // Replay consumed delete tombstones in reverse chronological order BEFORE dropping rolled-back inserts,
-        // restoring each RowId at its exact original keyset index (W-09 / R-ADO-1 ADO-TXN).
-        for (int i = _deletedTombstones.Count - 1; i >= 0; i--)
+        if (_membership.Peers.Count == 0 || ReferenceEquals(this, _membership.Peers[0]))
         {
-            DeletedKeysetRow t = _deletedTombstones[i];
-            if (t.DeleteDepth > newDepth)
+            // Replay consumed delete tombstones in reverse chronological order BEFORE dropping rolled-back inserts,
+            // restoring each RowId at its exact original keyset index (W-09 / R-ADO-1 ADO-TXN).
+            for (int i = _deletedTombstones.Count - 1; i >= 0; i--)
             {
-                _deletedTombstones.RemoveAt(i);
-                int insertAt = Math.Clamp(t.Index, 0, _rowIds.Count);
-                _rowIds.Insert(insertAt, t.RowId);
-                if (t.InsertDepth <= newDepth)
+                DeletedKeysetRow t = _deletedTombstones[i];
+                if (t.DeleteDepth > newDepth)
                 {
-                    _rowDepths.Insert(insertAt, t.InsertDepth);
+                    _deletedTombstones.RemoveAt(i);
+                    int insertAt = Math.Clamp(t.Index, 0, _rowIds.Count);
+                    _rowIds.Insert(insertAt, t.RowId);
+                    if (t.InsertDepth <= newDepth)
+                    {
+                        _rowDepths.Insert(insertAt, t.InsertDepth);
+                        shapeChanged = true;
+                    }
+                    else
+                    {
+                        // Alignment placeholder for a row both inserted and deleted in the rolled-back scope;
+                        // removed below without falsely flagging shapeChanged.
+                        _rowDepths.Insert(insertAt, -1);
+                    }
+                }
+            }
+            for (int i = _rowIds.Count - 1; i >= 0; i--)
+            {
+                int depth = _rowDepths[i];
+                if (depth < 0)
+                {
+                    _rowIds.RemoveAt(i);
+                    _rowDepths.RemoveAt(i);
+                }
+                else if (depth > newDepth)
+                {
+                    _rowIds.RemoveAt(i);
+                    _rowDepths.RemoveAt(i);
                     shapeChanged = true;
                 }
-                else
-                {
-                    // Alignment placeholder for a row both inserted and deleted in the rolled-back scope;
-                    // removed below without falsely flagging shapeChanged.
-                    _rowDepths.Insert(insertAt, -1);
-                }
-            }
-        }
-        for (int i = _rowIds.Count - 1; i >= 0; i--)
-        {
-            int depth = _rowDepths[i];
-            if (depth < 0)
-            {
-                _rowIds.RemoveAt(i);
-                _rowDepths.RemoveAt(i);
-            }
-            else if (depth > newDepth)
-            {
-                _rowIds.RemoveAt(i);
-                _rowDepths.RemoveAt(i);
-                shapeChanged = true;
             }
         }
         // Finding #2: only clear _deletedCurrent when the delete belonged to a rolled-back scope (_deletedAtDepth > newDepth).
@@ -1794,6 +1940,7 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
             // TransactionCoordinator.Rollback() already dropped active EditFrames at outer rollback (and refuses inner rollback with a pending edit).
             DisposeOriginalSnapshot();
             DisposeFetchedRow();
+            ClearAppendChunkState();
             _pendingDateTime2BstrColumns?.Clear();
             _failedAddPut = false;
             _failedAddPutOrdinal = -1;
@@ -1815,6 +1962,13 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
     public void Dispose()
     {
+        if (_deletedCurrent && _membership.Peers.Count > 1)
+        {
+            ConsumeDeletedCurrent();
+        }
+        _membership.Peers.Remove(this);
+        OnPeerRowRemovedAt = null;
+        ClearAppendChunkState();
         DisposeOriginalSnapshot();
         DisposeFetchedRow();
         _fetchHold?.Dispose();
@@ -2341,6 +2495,272 @@ internal sealed unsafe class KeysetRowSource : IAdoRowSource
 
         public void Dispose()
         {
+        }
+    }
+
+    /// <summary>
+    /// <c>Field.AppendChunk(Data)</c> on an ACCDB updatable server keyset (<c>2, 1, 3</c>) SQL SELECT cursor
+    /// (<c>evidence/r-oledb-odbc/stream-appendchunk</c> <c>389512d0b0.a1</c> calls 21-65):
+    /// <list type="bullet">
+    /// <item>LongBinary (<c>NativeTypes.Ole</c>, 205): chained non-empty 1-D zero-based <c>VT_ARRAY|VT_UI1</c> chunks
+    /// accumulate in the active <c>AddNew</c>/<c>Edit</c> buffer (the first chunk on an existing row starts implicit
+    /// <c>Edit</c> and replaces the stored value); <c>VT_NULL</c> or a 0-byte <c>VT_ARRAY|VT_UI1</c> as the initial
+    /// chunk stores <c>VT_NULL</c> (<c>ActualSize == 0</c>).</item>
+    /// <item>Memo (<c>NativeTypes.Memo</c>, 203): chained non-empty even-byte <c>VT_BSTR</c> chunks accumulate in the
+    /// active <c>AddNew</c>/<c>Edit</c> buffer.</item>
+    /// </list>
+    /// Unrecorded data forms, ByRef arguments, and null/empty chunks after prior non-empty chunks refuse by name.
+    /// </summary>
+    public bool TryAppendChunk(
+        int ordinal,
+        nint dataArg,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        if (_frame is null)
+        {
+            refusal = Failure.NotImplemented("Field.AppendChunk on a non-updatable keyset cursor");
+            return false;
+        }
+        if (dataArg == 0 || TypedCall.IsMissing(Args.Cell(dataArg)))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded");
+            return false;
+        }
+        NativeVariant* cell = Args.Cell(dataArg);
+        VarType vt = cell->Type;
+        if ((vt & VarType.ByRef) != 0)
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({vt}) is not recorded");
+            return false;
+        }
+        if (_frame.Mode == EditMode.AddNew && _failedAddPut)
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkPoisoned", "Field.AppendChunk on a poisoned AddNew buffer is not recorded");
+            return false;
+        }
+        if (_directPutColumns is not null && _directPutColumns.Contains(ordinal))
+        {
+            refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterPut", "Field.AppendChunk after Field.Value put on the same column in the same edit is not recorded");
+            return false;
+        }
+
+        ColumnDescriptor col = _columnMap[ordinal];
+        if (col.TypeCode == NativeTypes.Ole)
+        {
+            if (vt == VarType.Null)
+            {
+                if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
+                    || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkNullAfterData", "Field.AppendChunk(Null) after a prior chunk in the same edit is not recorded");
+                    return false;
+                }
+                if (!EnsureEditingForAppendChunk(out bool startedEdit, out providerError, out refusal))
+                {
+                    return false;
+                }
+                NativeVariant nullVar = new() { Vt = (ushort)VarType.Null };
+                EditOutcome res = _frame.Assign(col, in nullVar);
+                if (!res.Succeeded)
+                {
+                    if (startedEdit)
+                    {
+                        _frame.Discard();
+                        DisposeOriginalSnapshot();
+                    }
+                    MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
+                    return false;
+                }
+                (_chunkNullOrEmpty ??= []).Add(ordinal);
+                return true;
+            }
+            if (vt != (VarType.Array | VarType.UI1) || cell->Pointer == 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary column '{col.Name}' with VarType {vt} is not recorded");
+                return false;
+            }
+            (int Lower, int Count)[] shape = SafeArrays.Shape(cell->Pointer);
+            if (shape.Length != 1 || shape[0].Lower != 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on LongBinary column '{col.Name}' with {shape.Length}-D array (lower={(shape.Length > 0 ? shape[0].Lower : 0)}) is not recorded");
+                return false;
+            }
+            int chunkLen = shape[0].Count;
+            if (chunkLen == 0)
+            {
+                if ((_chunkBinary is not null && _chunkBinary.ContainsKey(ordinal))
+                    || (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal)))
+                {
+                    refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkEmptyAfterData", "Field.AppendChunk(empty array) after a prior chunk in the same edit is not recorded");
+                    return false;
+                }
+                if (!EnsureEditingForAppendChunk(out bool startedEdit, out providerError, out refusal))
+                {
+                    return false;
+                }
+                NativeVariant nullVar = new() { Vt = (ushort)VarType.Null };
+                EditOutcome res = _frame.Assign(col, in nullVar);
+                if (!res.Succeeded)
+                {
+                    if (startedEdit)
+                    {
+                        _frame.Discard();
+                        DisposeOriginalSnapshot();
+                    }
+                    MapAppendChunkAssignFailure(res, in nullVar, col, errorIid, out providerError, out refusal);
+                    return false;
+                }
+                (_chunkNullOrEmpty ??= []).Add(ordinal);
+                return true;
+            }
+            if (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal))
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with non-empty data after Null/empty chunk in the same edit is not recorded");
+                return false;
+            }
+            if (!EnsureEditingForAppendChunk(out bool startedBinEdit, out providerError, out refusal))
+            {
+                return false;
+            }
+            ReadOnlySpan<byte> chunkSpan = new(SafeArrays.ElementPointer(cell->Pointer, 0), chunkLen);
+            byte[] combined;
+            if (_chunkBinary is not null && _chunkBinary.TryGetValue(ordinal, out byte[]? prior))
+            {
+                combined = new byte[checked(prior.Length + chunkLen)];
+                prior.CopyTo(combined, 0);
+                chunkSpan.CopyTo(combined.AsSpan(prior.Length));
+            }
+            else
+            {
+                combined = chunkSpan.ToArray();
+            }
+            nint psa = SafeArrays.Create(VarType.UI1, (0, combined.Length));
+            combined.CopyTo(new Span<byte>(SafeArrays.ElementPointer(psa, 0), combined.Length));
+            using OwnedVariant binVar = OwnedVariant.TakeArray(psa, VarType.UI1);
+            EditOutcome binRes = _frame.Assign(col, in *binVar.Pointer);
+            if (!binRes.Succeeded)
+            {
+                if (startedBinEdit)
+                {
+                    _frame.Discard();
+                    DisposeOriginalSnapshot();
+                }
+                MapAppendChunkAssignFailure(binRes, in *binVar.Pointer, col, errorIid, out providerError, out refusal);
+                return false;
+            }
+            (_chunkBinary ??= [])[ordinal] = combined;
+            return true;
+        }
+        if (col.TypeCode == NativeTypes.Memo)
+        {
+            if (vt != VarType.Bstr)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with VarType {vt} is not recorded");
+                return false;
+            }
+            ReadOnlySpan<byte> rawBytes = Bstrs.Bytes(cell->Pointer);
+            if (rawBytes.Length == 0 || (rawBytes.Length & 1) != 0)
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk on Memo column '{col.Name}' with {rawBytes.Length}-byte BSTR is not recorded");
+                return false;
+            }
+            if (_chunkNullOrEmpty is not null && _chunkNullOrEmpty.Contains(ordinal))
+            {
+                refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkAfterNull", "Field.AppendChunk with text after Null chunk in the same edit is not recorded");
+                return false;
+            }
+            if (!EnsureEditingForAppendChunk(out bool startedMemoEdit, out providerError, out refusal))
+            {
+                return false;
+            }
+            string piece = Bstrs.Chars(cell->Pointer).ToString();
+            string combined = _chunkText is not null && _chunkText.TryGetValue(ordinal, out string? priorText)
+                ? priorText + piece
+                : piece;
+            using OwnedVariant textVar = OwnedVariant.FromText(combined);
+            EditOutcome memoRes = _frame.Assign(col, in *textVar.Pointer);
+            if (!memoRes.Succeeded)
+            {
+                if (startedMemoEdit)
+                {
+                    _frame.Discard();
+                    DisposeOriginalSnapshot();
+                }
+                MapAppendChunkAssignFailure(memoRes, in *textVar.Pointer, col, errorIid, out providerError, out refusal);
+                return false;
+            }
+            (_chunkText ??= [])[ordinal] = combined;
+            return true;
+        }
+        refusal = Failure.NotModelled("NotModelled.AdoFieldAppendChunkType", $"Field.AppendChunk on column '{col.Name}' (type {col.TypeCode}) is not recorded");
+        return false;
+    }
+
+    private bool EnsureEditingForAppendChunk(out bool startedImplicitEdit, out MappedProviderError? providerError, out Failure? refusal)
+    {
+        startedImplicitEdit = false;
+        providerError = null;
+        refusal = null;
+        if (_frame!.Mode != EditMode.None)
+        {
+            return true;
+        }
+        EditOutcome editRes = _frame.Edit();
+        if (!editRes.Succeeded)
+        {
+            DisposeFetchedRow();
+            MapEditOutcome(editRes, isAccdbOptimistic: IsOptimisticKeyset, out providerError, out refusal);
+            return false;
+        }
+        bool staleFetched = false;
+        if (IsOptimisticKeyset
+            && _fetchedRowIndex == _currentIndex
+            && _currentIndex >= 0
+            && _currentIndex < _rowIds.Count
+            && _fetchedRowId == _rowIds[_currentIndex]
+            && _fetchedRawRow is not null)
+        {
+            staleFetched = !TryRowBytesEqual(_fetchedRowId, _fetchedRawRow.AsSpan(0, _fetchedRawRowLen));
+        }
+        _staleFetchedConflict = staleFetched;
+        if (staleFetched && _fetchedRawRow is not null)
+        {
+            CaptureOriginalSnapshotFromFetchedBytes(_fetchedRawRow.AsSpan(0, _fetchedRawRowLen));
+        }
+        else
+        {
+            CaptureOriginalSnapshot(fromFrame: false);
+        }
+        _pendingDateTime2BstrColumns?.Clear();
+        startedImplicitEdit = true;
+        return true;
+    }
+
+    private static void MapAppendChunkAssignFailure(
+        EditOutcome assignRes,
+        in NativeVariant incoming,
+        ColumnDescriptor col,
+        in Guid errorIid,
+        out MappedProviderError? providerError,
+        out Failure? refusal)
+    {
+        providerError = null;
+        refusal = null;
+        if (assignRes.Error is { } mutErr)
+        {
+            providerError = AdoEditErrors.MapAssignError(mutErr, in incoming, col, SessionLocale.Lcid, errorIid, out refusal);
+        }
+        else if (AdoEditErrors.TryMapOpenAssignError(assignRes.Open, in incoming, col, SessionLocale.Lcid, errorIid) is { } openErr)
+        {
+            providerError = openErr;
+        }
+        else
+        {
+            refusal = AdoEditErrors.MapOpen(assignRes.Open, assignRes.Detail);
         }
     }
 }

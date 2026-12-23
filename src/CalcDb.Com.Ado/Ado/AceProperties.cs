@@ -1052,11 +1052,16 @@ internal sealed class PropertiesObject : AdoObject
         }
         if (_mode is PropertiesMode.ClientReadOnlyAccdb or PropertiesMode.ServerRecordsetVisibilityOnly)
         {
-            // evidence/r-oledb-odbc/update-others-visible k1/k3/k4: only visibility/delete-row reads are recorded on server (1,1)/(2,1) and client (3,3,1).
+            // evidence/r-oledb-odbc/update-others-visible k1/k3/k4: visibility/delete-row reads on server (1,1)/(2,1) and client (3,3,1);
+            // evidence/r-oledb-odbc/txn-held-rows (91a0129038.a1 calls 64-71): "Preserve on Commit" and "Preserve on Abort" (both True, Attributes=513) on client (3,3,1).
+            bool allowPreserveOnClientReadOnly = _mode == PropertiesMode.ClientReadOnlyAccdb;
             if (Args.Text(index) is { } roName
                 && (string.Equals(roName, "Others' Changes Visible", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(roName, "Own Changes Visible", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(roName, "Remove Deleted Rows", StringComparison.OrdinalIgnoreCase)))
+                    || string.Equals(roName, "Remove Deleted Rows", StringComparison.OrdinalIgnoreCase)
+                    || (allowPreserveOnClientReadOnly
+                        && (string.Equals(roName, "Preserve on Commit", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(roName, "Preserve on Abort", StringComparison.OrdinalIgnoreCase)))))
             {
                 for (int i = 0; i < _names.Length; i++)
                 {
@@ -1067,7 +1072,7 @@ internal sealed class PropertiesObject : AdoObject
                 }
             }
             string label = _mode == PropertiesMode.ClientReadOnlyAccdb ? "Client read-only (3,3,1)" : "Server read-only (1,1)/(2,1)";
-            return NotImplemented($"{label} Recordset.Properties.Item outside recorded visibility properties (not recorded)");
+            return NotImplemented($"{label} Recordset.Properties.Item outside recorded visibility/preservation properties (not recorded)");
         }
         if (_mode is PropertiesMode.ServerRecordset or PropertiesMode.Field)
         {

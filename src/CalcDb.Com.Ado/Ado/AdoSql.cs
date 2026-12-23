@@ -885,6 +885,18 @@ internal static class AdoSqlErrors
                 "3061",
                 -531565506,
                 AdoObject.IidCommand),
+            // evidence/r-oledb-odbc/access-ordinals (2cd4e9a5cc.a1 call 10):
+            // duplicate output alias (3062) on ACCDB ad-hoc SELECT fails 0x80040E14, helpContext 5003000, IID_ICommand; SQLState/NativeError unobserved.
+            3062 when !isSavedQuery && isSelect && session is { Profile.Format: not CalcDb.Format.FileFormat.Jet4 } => Make(
+                AdoObject.HResultErrorsInCommand,
+                failure.Message,
+                5003000,
+                null,
+                null,
+                AdoObject.IidCommand),
+            3062 => FailUnmodelledDetail(
+                "ADO OLE DB error detail for ACE error 3062 on this route, format, or saved query is not recorded (only ACCDB ad-hoc SELECT is recorded in evidence/r-oledb-odbc/access-ordinals)",
+                out unmodelled),
             // r-ado-1b/errors-by-route (ad-hoc vs saved query parameter failure)
             3061 when !isSavedQuery => Make(
                 AdoObject.HResultParamNotOptional,

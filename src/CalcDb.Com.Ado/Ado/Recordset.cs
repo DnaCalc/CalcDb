@@ -223,7 +223,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
             {
                 return null;
             }
-            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true);
+            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true, session: session.Core);
             return null;
         }
         // evidence/r-q50-jk44-ddl-vis/vis-cross-ddl-accdb, vis-cross-ddl-mdb calls 124-147:
@@ -284,7 +284,7 @@ internal sealed unsafe class SelectRowSource : IAdoRowSource
                 failedOpenColumns = BuildSelectColumns(session, plan, cursor: null, out _);
             }
             plan.Dispose();
-            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true);
+            providerError = AdoSqlErrors.TryMap(failure!, isSavedQuery, out refusal, isSelect: true, session: session.Core);
             return null;
         }
 
@@ -4248,6 +4248,12 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 AdoEvents.WillChangeRecord(_events, AdoEventReason.UndoAddNew, 1, this);
                 ks.CancelUpdate();
                 RestorePreAddNewPosition();
+                // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 calls 32-34):
+                // CancelUpdate of a pending AddNew on ACCDB server keyset (2, 1, 3) leaves EditMode=0 and Status=262144 (adRecDBDeleted) until navigation.
+                if (!_isMdb && _effectiveCursorLocation == 2 && _effectiveCursorType == 1 && _effectiveLockType == 3)
+                {
+                    ks.MarkCancelledAddStatus();
+                }
                 AdoEvents.RecordChangeComplete(_events, AdoEventReason.UndoAddNew, 1, null, AdoEventStatus.Ok, this);
                 AdoEvents.MoveComplete(_events, AdoEventReason.MoveLast, null, AdoEventStatus.Ok, this);
             }
@@ -5233,6 +5239,64 @@ internal sealed unsafe class RecordsetObject : AdoObject
             memClone.Release();
             return memRes;
         }
+        if (_rows is KeysetRowSource ks)
+        {
+            // evidence/r-oledb-odbc/rowlife-clone-delete-requery (2e2d332056.a1 calls 16-59):
+            // ACCDB server keyset optimistic (2, 1, 3) adCmdText SQL SELECT Clone() shares live keyset membership
+            // and delete visibility while owning independent cursor position, Fields, and open lifetime across Requery/Close.
+            if (_isMdb
+                || _effectiveCursorLocation != 2
+                || _effectiveCursorType != 1
+                || _effectiveLockType != 3
+                || _openedCommandType != AdoSqlText.AdCmdText
+                || _openedFromSavedQuery
+                || !ks.IsUpdatable)
+            {
+                return NotImplemented($"Recordset.Clone on server keyset (isMdb={_isMdb}, loc={_effectiveCursorLocation}, type={_effectiveCursorType}, lock={_effectiveLockType}, cmdType={_openedCommandType}, savedQuery={_openedFromSavedQuery}) is not recorded");
+            }
+            if (IsEditing || ks.IsDeletedCurrent || ks.HasPendingFailedDelete)
+            {
+                return NotImplemented("Recordset.Clone on server keyset while editing, on a deleted row, or after a failed Delete (not recorded)");
+            }
+            if (_activeConnection?.OpenSession is { Transactions.Depth: > 0 })
+            {
+                return NotImplemented("Recordset.Clone on server keyset inside BeginTrans (not recorded)");
+            }
+            KeysetRowSource? clonedKs = ks.CreateClone(out Failure? cloneRefusal);
+            if (clonedKs is null)
+            {
+                return CallResult.Fail(cloneRefusal!);
+            }
+            var ksClone = new RecordsetObject
+            {
+                _isClone = true,
+                _marshalOptions = _marshalOptions,
+                _source = _source,
+                _openedOriginalSource = _openedOriginalSource,
+                _openedEffectiveSource = _openedEffectiveSource,
+                _requestedCursorType = _requestedCursorType,
+                _requestedLockType = _requestedLockType,
+            };
+            ksClone.SetActiveConnectionInternal(_activeConnection);
+            ksClone.InstallOpenRows(
+                clonedKs,
+                _effectiveCursorType,
+                _effectiveLockType,
+                _effectiveCursorLocation,
+                _hasBookmarks,
+                _supportedOptions,
+                _openedCommandType,
+                _isMdb,
+                _openedSelectContext,
+                openedFromExecute: _openedFromExecute,
+                openedFromSavedQuery: _openedFromSavedQuery,
+                openedFromCommand: _openedFromCommand,
+                recordCountSource: _recordCountSource,
+                selectShape: _selectShape);
+            CallResult ksRes = Object(ksClone);
+            ksClone.Release();
+            return ksRes;
+        }
         if (_rows is ClientBatchRowSource { Buffer.IsFabricated: true })
         {
             return NotImplemented("Recordset.Clone on a fabricated connectionless Recordset (not recorded)");
@@ -5422,6 +5486,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
 
         _rows = fresh;
+        if (fresh is KeysetRowSource freshKs)
+        {
+            freshKs.OnPeerRowRemovedAt = OnKeysetPeerRowRemoved;
+        }
         _closedAfterOpen = false;
         _syncedClientBatchVersion = fresh is ClientBatchRowSource freshCb ? freshCb.Buffer.Version : -1;
         session.RegisterRecordset(this);
@@ -7627,7 +7695,17 @@ internal sealed unsafe class RecordsetObject : AdoObject
             }
             return Int32(cb.ActiveRow!.EditModeValue);
         }
-        return Int32(_rows is KeysetRowSource ks ? ks.EditModeValue : 0);
+        if (_rows is KeysetRowSource ks)
+        {
+            if (ks.EditModeValue == 0 && (_bof || _eof || _suspendedAfterForwardMoveLast))
+            {
+                // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 call 56):
+                // EditMode at EOF on a server keyset fails 0x800A0BCD (NoCurrentRecord).
+                return FailAdo(AdoErrors.NoCurrentRecord);
+            }
+            return Int32(ks.EditModeValue);
+        }
+        return Int32(0);
     }
 
     private CallResult GetStatus()
@@ -8891,6 +8969,10 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _closedSelectSource = null;
         _closedDdlGeneration = 0;
         _rows = rowSource;
+        if (rowSource is KeysetRowSource initKs)
+        {
+            initKs.OnPeerRowRemovedAt = OnKeysetPeerRowRemoved;
+        }
         _syncedClientBatchVersion = rowSource is ClientBatchRowSource initCb ? initCb.Buffer.Version : -1;
         _effectiveCursorType = effectiveCursorType;
         _effectiveLockType = effectiveLockType;
@@ -9160,6 +9242,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (_rows is KeysetRowSource ksFirst)
         {
             ksFirst.InvalidateFetchedRow();
+            ksFirst.ClearRecordStatusOnNavigate();
         }
         if (!TrySeekView(0, out Failure? fail))
         {
@@ -9248,6 +9331,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         if (_rows is KeysetRowSource ksLast)
         {
             ksLast.InvalidateFetchedRow();
+            ksLast.ClearRecordStatusOnNavigate();
         }
         if (!TrySeekView(last, out Failure? fail))
         {
@@ -10421,10 +10505,102 @@ internal sealed unsafe class RecordsetObject : AdoObject
             (AdoSelectRoute.RecordsetOpenSql, 3, 3, 4, 204 or 205) => true,
             // evidence/r-oledb-odbc/stream-getchunk (sf):
             (AdoSelectRoute.RecordsetOpenSql, 2, 0, 1, 205) => true,
+            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 calls 23, 27, 39, 64):
+            (AdoSelectRoute.RecordsetOpenSql, 2, 1, 3, 205) => true,
             // evidence/r-oledb-odbc/buffer-typed-server:
             (AdoSelectRoute.ConnectionExecuteSql, 2, 0, 1, 204 or 205) => true,
             _ => false,
         };
+    }
+
+    private void OnKeysetPeerRowRemoved(int removedIndex)
+    {
+        if (!_bof && !_eof && _position > removedIndex)
+        {
+            _position--;
+        }
+    }
+
+    /// <summary>
+    /// <c>Field.AppendChunk(Data)</c> on an ACCDB updatable server keyset (<c>2, 1, 3</c>) SQL SELECT cursor
+    /// (<c>evidence/r-oledb-odbc/stream-appendchunk</c> <c>389512d0b0.a1</c> calls 21-65).
+    /// Non-long fields (missing <c>adFldLong</c> 0x80) fail <c>0x800A0C93</c> (<c>ADODB.Field</c>,
+    /// <c>NotAllowedInContext</c>) without entering Edit mode; unrecorded cursors, formats, and routes refuse by name.
+    /// </summary>
+    public CallResult WriteFieldAppendChunk(int ordinal, nint dataArg, AdoFieldObject field)
+    {
+        if (!IsOpen)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkClosed",
+                "Field.AppendChunk on a closed Recordset is not recorded"));
+        }
+        EnsureInitialPositionRealized();
+        if (_isMdb
+            || IsClientCursor
+            || _effectiveCursorLocation != 2
+            || _effectiveCursorType != 1
+            || _effectiveLockType != 3
+            || _openedCommandType != AdoSqlText.AdCmdText
+            || _openedFromSavedQuery
+            || _rows is not KeysetRowSource { IsUpdatable: true } ks)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkCursor",
+                $"Field.AppendChunk on this cursor (isMdb={_isMdb}, loc={_effectiveCursorLocation}, type={_effectiveCursorType}, lock={_effectiveLockType}, cmdType={_openedCommandType}, savedQuery={_openedFromSavedQuery}) is not recorded"));
+        }
+        if (dataArg == 0 || TypedCall.IsMissing(Args.Cell(dataArg)))
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", "Field.AppendChunk with missing or null argument is not recorded"));
+        }
+        VarType rawVt = Args.Cell(dataArg)->Type;
+        if ((rawVt & VarType.ByRef) != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkArg", $"Field.AppendChunk with ByRef argument ({rawVt}) is not recorded"));
+        }
+        AdoFieldDescriptor desc = _rows.Columns[ordinal];
+        if ((desc.Attributes & 0x80) == 0)
+        {
+            // evidence/r-oledb-odbc/stream-appendchunk (389512d0b0.a1 call 41):
+            // AppendChunk on a non-long column (e.g. Text(50)) fails 0x800A0C93 (ADODB.Field, helpContext 1240646) without entering Edit mode.
+            ClearConnectionErrors();
+            return field.Fail(AdoErrors.NotAllowedInContext);
+        }
+        if (desc.AdoType is not (203 or 205))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkType",
+                $"Field.AppendChunk on field '{desc.Name}' (AdoType={desc.AdoType}) is not recorded"));
+        }
+        if (ks.IsDeletedCurrent)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoFieldAppendChunkDeletedRow",
+                "Field.AppendChunk on a deleted row is not recorded"));
+        }
+        if (ks.EditModeValue == 0)
+        {
+            if (_bof || _eof || _suspendedAfterForwardMoveLast)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoFieldAppendChunkNoCurrent",
+                    "Field.AppendChunk at BOF/EOF is not recorded"));
+            }
+            if (!TrySeekView(_position, out Failure? seekFail))
+            {
+                return seekFail is not null ? CallResult.Fail(seekFail) : CallResult.Fail(Failure.NotModelled("NotModelled.AdoFieldAppendChunkNoCurrent", "Field.AppendChunk seek failed"));
+            }
+        }
+        if (!ks.TryAppendChunk(ordinal, dataArg, field.Declaration.Iid, out MappedProviderError? pe, out Failure? refusal))
+        {
+            if (pe is { } provErr)
+            {
+                ReportProviderError(provErr);
+                return CallResult.Fail(provErr.ComFailure);
+            }
+            return CallResult.Fail(refusal!);
+        }
+        return CallResult.Nothing;
     }
 
     protected override void OnFinalRelease()
