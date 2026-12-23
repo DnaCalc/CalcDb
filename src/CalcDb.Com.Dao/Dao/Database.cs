@@ -3712,6 +3712,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
             }
             return refused.Error switch
             {
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176):
+                // SHORT (Integer) draft field with =Date() / =Now() DefaultValue fails TableDefs.Append with DAO 6 (0x800A0006,
+                // "Overflow") from DAO.Field, HelpFile=null, HelpContext=-1, no IErrorInfo.
+                6 => CallResult.Fail(Failure.Dao(6, "DAO.Field", refused.Message ?? "Overflow")),
                 3001 => CallResult.Fail(Failure.Dao(3001, "DAO.TableDef", DaoErrors.InvalidArgument)),
                 3010 => tableDefs.Fail(3010, DaoErrors.TableExists(request.Name)),
                 // Draft Text field Size > 255 fails 3017 from DAO.TableDef after allocating and freeing 0-col TDEF

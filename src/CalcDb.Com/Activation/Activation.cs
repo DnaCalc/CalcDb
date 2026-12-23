@@ -29,21 +29,21 @@ internal sealed record ClassDescriptor(Guid Clsid, string ProgId, ActivationRole
 internal static unsafe class ActivationProfile
 {
     /// <summary>CalcDb's own DBEngine class, CalcDb.DBEngine.</summary>
-    public static readonly ClassDescriptor OwnDBEngine = new(new Guid("D44A3A3E-4FD9-4426-A7B7-8351E8421EBF"), "CalcDb.DBEngine", ActivationRole.Own, DBEngineObject.Create);
+    public static readonly ClassDescriptor OwnDBEngine = new(TypeLibrary.OwnDBEngineClsid, "CalcDb.DBEngine", ActivationRole.Own, DBEngineObject.Create);
 
     /// <summary>DAO.DBEngine.120 as R-ACT-1 ACT-NAME captured it on the reference build.</summary>
     public static readonly ClassDescriptor CompatibilityDBEngine = new(new Guid("CD7791B9-43FD-42C5-AE42-8DD2811F0419"), "DAO.DBEngine.120", ActivationRole.Compatibility, DBEngineObject.Create);
 
     /// <summary>CalcDb's own ADO classes (W-09/construction-policy).</summary>
-    public static readonly ClassDescriptor OwnConnection = new(new Guid("B29F5595-8BF1-4AA8-9397-1F2F10F3A101"), "CalcDb.Connection", ActivationRole.Own, ConnectionObject.Create);
+    public static readonly ClassDescriptor OwnConnection = new(TypeLibrary.OwnConnectionClsid, "CalcDb.Connection", ActivationRole.Own, ConnectionObject.Create);
 
-    public static readonly ClassDescriptor OwnRecordset = new(new Guid("892D19AC-84CA-4F73-8A3E-00B7C066245A"), "CalcDb.Recordset", ActivationRole.Own, Ado.RecordsetObject.Create);
+    public static readonly ClassDescriptor OwnRecordset = new(TypeLibrary.OwnRecordsetClsid, "CalcDb.Recordset", ActivationRole.Own, Ado.RecordsetObject.Create);
 
-    public static readonly ClassDescriptor OwnCommand = new(new Guid("7AF35BF5-1686-4FB7-AA3E-9DC4EF68ECD5"), "CalcDb.Command", ActivationRole.Own, CommandObject.Create);
+    public static readonly ClassDescriptor OwnCommand = new(TypeLibrary.OwnCommandClsid, "CalcDb.Command", ActivationRole.Own, CommandObject.Create);
 
-    public static readonly ClassDescriptor OwnStream = new(new Guid("95C5FB19-3B72-4FFA-868F-12A68495FF37"), "CalcDb.Stream", ActivationRole.Own, StreamObject.Create);
+    public static readonly ClassDescriptor OwnStream = new(TypeLibrary.OwnStreamClsid, "CalcDb.Stream", ActivationRole.Own, StreamObject.Create);
 
-    public static readonly ClassDescriptor OwnRecord = new(new Guid("2CA37905-9986-469E-8E8D-8E14E85E606E"), "CalcDb.Record", ActivationRole.Own, RecordObject.Create);
+    public static readonly ClassDescriptor OwnRecord = new(TypeLibrary.OwnRecordClsid, "CalcDb.Record", ActivationRole.Own, RecordObject.Create);
 
     /// <summary>The ADODB classes as R-ACT-1 ACT-NAME captured them on the reference build (msado15.dll's CLSIDs).</summary>
     public static readonly ClassDescriptor CompatibilityConnection = new(new Guid("00000514-0000-0010-8000-00AA006D2EA4"), "ADODB.Connection", ActivationRole.Compatibility, ConnectionObject.Create);
@@ -77,7 +77,30 @@ internal static unsafe class ActivationProfile
         OwnOleDbProvider, CompatibilityOleDbProvider,
     ];
 
-    /// <summary>The descriptor and the binding a factory for <paramref name="clsid"/> captures now, or the refusal.</summary>
+    private static readonly AsyncLocal<Func<bool>?> StandaloneCompatOptInOverrideSlot = new();
+
+    /// <summary>
+    /// Internal async-local test hook overriding the per-user HKCU <c>CompatMode</c> opt-in check so parallel unit
+    /// tests stay isolated and never touch real HKCU. Null in production (checks
+    /// <see cref="PerUserRegistration.IsCompatModeActiveForLoadedModule"/>).
+    /// </summary>
+    internal static Func<bool>? StandaloneCompatOptInOverride
+    {
+        get => StandaloneCompatOptInOverrideSlot.Value;
+        set => StandaloneCompatOptInOverrideSlot.Value = value;
+    }
+
+    private static bool IsStandaloneCompatOptInActive() =>
+        StandaloneCompatOptInOverride is { } testOverride
+            ? testOverride()
+            : PerUserRegistration.IsCompatModeActiveForLoadedModule();
+
+    /// <summary>
+    /// The descriptor and the binding a factory for <paramref name="clsid"/> captures now, or the refusal.
+    /// Compatibility classes stay refused (<c>CLASS_E_CLASSNOTAVAILABLE</c>, T-INT-48) unless either an Active host
+    /// binding exists OR the host anchor is Absent and explicit per-user <c>CompatMode = 1</c> registration is active
+    /// for this exact loaded <c>CalcDb.dll</c> path (docs/work/libid-architecture.md).
+    /// </summary>
     public static int Resolve(in Guid clsid, out ClassDescriptor? descriptor, out HostBinding? binding)
     {
         Guid wanted = clsid;
@@ -85,7 +108,8 @@ internal static unsafe class ActivationProfile
         binding = descriptor?.Role switch
         {
             ActivationRole.Own => HostAnchor.Standalone,
-            ActivationRole.Compatibility => HostAnchor.Active,
+            ActivationRole.Compatibility => HostAnchor.Active
+                ?? (HostAnchor.State == HostLifecycle.Absent && IsStandaloneCompatOptInActive() ? HostAnchor.Standalone : null),
             _ => null,
         };
         return binding is null ? HResults.CLASS_E_CLASSNOTAVAILABLE : HResults.S_OK;

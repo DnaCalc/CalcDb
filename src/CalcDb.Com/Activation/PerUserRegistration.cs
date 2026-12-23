@@ -4,23 +4,35 @@ using Microsoft.Win32;
 
 namespace CalcDb.Com.Activation;
 
+/// <summary>Per-user HKCU registration mode for CalcDb (docs/work/libid-architecture.md; R-ACT-1 ACT-COEXIST).</summary>
+internal enum RegistrationMode
+{
+    Off = 0,
+    Own = 1,
+    Compat = 2,
+}
+
 /// <summary>
-/// Per-user side-by-side registration of CalcDb's own classes, for testing (R-ACT-1 ACT-COEXIST, ACT-NAME, ACT-CLSID;
-/// W-08/activation-route-matrix, task gs33; README "COM identity and platforms": an explicit per-user opt-in, never
-/// HKLM). It writes under HKCU\Software\Classes only:
+/// Per-user HKCU-only registration switcher for CalcDb (R-ACT-1 ACT-COEXIST, ACT-NAME, ACT-CLSID;
+/// W-08/activation-route-matrix, task gs33; docs/work/libid-architecture.md). Never writes to HKLM.
 /// <list type="bullet">
-/// <item>each own class of <see cref="ActivationProfile"/> (CalcDb.DBEngine, CalcDb.Connection, ...): CLSID\{clsid} with
-/// InprocServer32 = the full path of the CalcDb.dll that registers itself and ThreadingModel=Apartment (II-13 §18), its
-/// ProgID key and the ProgID's CLSID back-reference. Never a compatibility name (DAO.DBEngine.120, ADODB.*) or its CLSID.</item>
-/// <item>the type library and interface keys of CalcDb.DAO.tlb and CalcDb.ADODB.tlb only where the merged view (HKCR) has
-/// none. The libraries share DAO's and ADODB's LIBIDs and IIDs (the compatibility identity, II-13 §2), so a key of
-/// CalcDb's there would shadow ACE's registration for this user. A library is skipped when HKCR has any version of its
-/// LIBID with the same major: LoadRegTypeLib selects a higher minor of the same major (II-13 §2), so even a new minor
-/// would shadow. An interface is written only for a library CalcDb registers.</item>
+/// <item><see cref="RegistrationMode.Own"/> (default): writes CalcDb's own classes (<c>CalcDb.DBEngine</c>,
+/// <c>CalcDb.Connection</c>, ..., <c>CalcDb.OLEDB.12.0</c>) and CalcDb's own type libraries (<c>CalcDb.Dao.tlb</c> =
+/// <c>CalcDbDAO</c>, <c>CalcDb.Adodb.tlb</c> = <c>CalcDbADODB</c> with CalcDb's own LIBIDs), plus <c>Interface\{iid}</c>
+/// marshaling keys only where absent in HKCR. Safe side-by-side with Office/ACE/MDAC; never writes compatibility
+/// CLSIDs, ProgIDs, LIBIDs, or <c>CompatMode</c>.</item>
+/// <item><see cref="RegistrationMode.Compat"/> (explicit opt-in test switcher): writes everything in <c>Own</c> plus
+/// <c>HKCU\Software\Classes</c> overrides for compatibility DAO and ADODB CLSIDs/ProgIDs (<c>DAO.DBEngine.120</c>,
+/// <c>ADODB.Connection</c>/.<c>Recordset</c>/.<c>Command</c>/.<c>Stream</c>/.<c>Record</c>) and compatibility type
+/// libraries (<c>CalcDb.Dao.compat.tlb</c>, <c>CalcDb.Adodb.compat.tlb</c>), recording <c>Mode = "compat"</c> and
+/// <c>CompatMode = 1</c> under <c>HKCU\Software\CalcDb\Registration</c>.</item>
+/// <item><see cref="RegistrationMode.Off"/>: deletes every recorded HKCU key created by either <c>Own</c> or
+/// <c>Compat</c> (including <c>CompatMode</c>), restoring prior user state cleanly.</item>
 /// </list>
 /// Every key CalcDb creates carries <see cref="Marker"/> (the registration's id) and is listed, in creation order, under
-/// HKCU\Software\CalcDb\Registration, before its values are written; unregister deletes exactly the listed keys that still
-/// carry the marker and have no subkeys, and nothing else. A key CalcDb did not create is never written or deleted.
+/// <c>HKCU\Software\CalcDb\Registration</c> before its values are written; unregister deletes exactly the listed keys
+/// that still carry the marker and have no subkeys, and nothing else. A key CalcDb did not create is never written or
+/// deleted.
 /// </summary>
 internal static class PerUserRegistration
 {
@@ -33,10 +45,14 @@ internal static class PerUserRegistration
     /// <summary>The value on every key CalcDb created: the registration's id.</summary>
     public const string Marker = "CalcDb.Registration";
 
-    /// <summary>The record's values: id, module, created keys (REG_MULTI_SZ, relative to HKCU\Software\Classes), skips.</summary>
+    /// <summary>The record's values: id, module, mode, compat-mode marker, created keys (REG_MULTI_SZ, relative to HKCU\Software\Classes), skips.</summary>
     public const string IdValue = "Id";
 
     public const string ModuleValue = "Module";
+
+    public const string ModeValue = "Mode";
+
+    public const string CompatModeValue = "CompatMode";
 
     public const string KeysValue = "Keys";
 
@@ -50,14 +66,25 @@ internal static class PerUserRegistration
 
     public const string DispatchMarshaler = "{00020420-0000-0000-C000-000000000046}";
 
-    /// <summary>A class key exists that CalcDb did not create (HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)).</summary>
+    /// <summary>A class or typelib key exists that CalcDb did not create (HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)).</summary>
     public const int AlreadyRegistered = unchecked((int)0x800700B7);
 
-    /// <summary>No native CalcDb.dll or no type-library image beside it (HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)).</summary>
+    /// <summary>No native CalcDb.dll or no required type-library image beside it (HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)).</summary>
     public const int ModuleNotFound = unchecked((int)0x80070002);
 
     /// <summary>Unregister left a listed key: no longer CalcDb's, or with subkeys CalcDb did not write (ERROR_DIR_NOT_EMPTY).</summary>
     public const int KeysLeft = unchecked((int)0x80070091);
+
+    /// <summary>Compatibility DAO and ADODB classes overridden in HKCU when <see cref="RegistrationMode.Compat"/> is explicitly opted into.</summary>
+    internal static readonly ClassDescriptor[] CompatSwitchClasses =
+    [
+        ActivationProfile.CompatibilityDBEngine,
+        ActivationProfile.CompatibilityConnection,
+        ActivationProfile.CompatibilityRecordset,
+        ActivationProfile.CompatibilityCommand,
+        ActivationProfile.CompatibilityStream,
+        ActivationProfile.CompatibilityRecord,
+    ];
 
     /// <summary>One key CalcDb creates, relative to HKCU\Software\Classes, and its values (a null name is the default value).</summary>
     public sealed record PlannedKey(string Path, IReadOnlyList<(string? Name, string Value)> Values);
@@ -69,105 +96,203 @@ internal static class PerUserRegistration
     public static string VersionKey(LibraryDecl library) => $"{library.Major:x}.{library.Minor:x}";
 
     /// <summary>
-    /// The plan for <paramref name="module"/> against the merged view <paramref name="merged"/> (HKCR). Pure: reads only.
-    /// Conflicts are own class keys present that CalcDb would have to overwrite.
+    /// The plan for <paramref name="module"/> against the merged view <paramref name="merged"/> (HKCR) and optional
+    /// <paramref name="userClasses"/> (<c>HKCU\Software\Classes</c>). Pure: reads only.
+    /// In <see cref="RegistrationMode.Own"/>, conflicts are own class keys present in <paramref name="merged"/>.
+    /// In <see cref="RegistrationMode.Compat"/>, compatibility overrides intentionally supersede HKLM entries in
+    /// <paramref name="merged"/>, so conflicts for compatibility keys are checked only against <paramref name="userClasses"/>.
     /// </summary>
-    public static Plan For(string module, RegistryKey merged)
+    public static Plan For(string module, RegistryKey merged, RegistrationMode mode = RegistrationMode.Own, RegistryKey? userClasses = null)
     {
+        if (mode is not (RegistrationMode.Own or RegistrationMode.Compat))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Plan requires RegistrationMode.Own or RegistrationMode.Compat.");
+        }
         ComLibraries.EnsureRegistered();
         var keys = new List<PlannedKey>();
         var skipped = new List<string>();
         var conflicts = new List<string>();
+
         foreach (ClassDescriptor c in ActivationProfile.Classes.Where(c => c.Role == ActivationRole.Own))
         {
-            string clsid = c.Clsid.ToString("B").ToUpperInvariant();
+            PlanClass(c, module, conflictScope: merged, keys, conflicts);
+        }
+
+        if (mode == RegistrationMode.Compat)
+        {
+            foreach (ClassDescriptor c in CompatSwitchClasses)
+            {
+                PlanClass(c, module, conflictScope: userClasses, keys, conflicts);
+            }
+        }
+
+        string directory = Path.GetDirectoryName(module)!;
+        var plannedInterfaceIids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (LibraryDecl compatLibrary in DeclarationIndex.Libraries)
+        {
+            LibraryDecl ownLibrary = TypeLibrary.OwnDeclaration(compatLibrary);
+            string ownLibId = ownLibrary.Guid.ToString("B").ToUpperInvariant();
+            string ownVersion = VersionKey(ownLibrary);
+            string ownTypeLib = @"TypeLib\" + ownLibId;
+            string? ownRegistered = SameMajor(merged, ownTypeLib, ownLibrary.Major);
+            bool ownPlanned = false;
+
+            if (ownRegistered is not null)
+            {
+                skipped.Add($@"{ownTypeLib}\{ownVersion}: {ownTypeLib}\{ownRegistered} is registered; LoadRegTypeLib would choose between them, so CalcDb's would shadow it");
+            }
+            else
+            {
+                if (userClasses is not null && Exists(userClasses, ownTypeLib))
+                {
+                    conflicts.Add(ownTypeLib);
+                }
+                PlanTypeLib(ownLibrary, ownLibId, ownVersion, ownTypeLib, Path.Combine(directory, TypeLibrary.OwnImageFile(compatLibrary)), directory, keys);
+                ownPlanned = true;
+            }
+
+            if (mode == RegistrationMode.Compat)
+            {
+                string compatLibId = compatLibrary.Guid.ToString("B").ToUpperInvariant();
+                string compatVersion = VersionKey(compatLibrary);
+                string compatTypeLib = @"TypeLib\" + compatLibId;
+                if (userClasses is not null && Exists(userClasses, compatTypeLib))
+                {
+                    conflicts.Add(compatTypeLib);
+                }
+                PlanTypeLib(compatLibrary, compatLibId, compatVersion, compatTypeLib, Path.Combine(directory, TypeLibrary.CompatImageFile(compatLibrary)), directory, keys);
+                PlanInterfaces(compatLibrary, compatLibId, compatVersion, merged, plannedInterfaceIids, keys, skipped);
+            }
+            else if (ownPlanned)
+            {
+                PlanInterfaces(ownLibrary, ownLibId, ownVersion, merged, plannedInterfaceIids, keys, skipped);
+            }
+            else
+            {
+                foreach (string iid in Iids(ownLibrary).Select(i => i.Iid).Where(iid => !Exists(merged, @"Interface\" + iid)))
+                {
+                    skipped.Add($@"Interface\{iid}: not registered, and its library {ownLibId} {ownVersion} is the one registered, not CalcDb's");
+                }
+            }
+        }
+
+        return new(keys, skipped, conflicts);
+    }
+
+    private static void PlanClass(ClassDescriptor c, string module, RegistryKey? conflictScope, List<PlannedKey> keys, List<string> conflicts)
+    {
+        string clsid = c.Clsid.ToString("B").ToUpperInvariant();
+        if (conflictScope is not null)
+        {
             foreach (string path in new[] { @"CLSID\" + clsid, c.ProgId })
             {
-                if (Exists(merged, path))
+                if (Exists(conflictScope, path))
                 {
                     conflicts.Add(path);
                 }
             }
-            keys.Add(new(@"CLSID\" + clsid, [(null, c.ProgId)]));
-            keys.Add(new(@"CLSID\" + clsid + @"\InprocServer32", [(null, module), ("ThreadingModel", "Apartment")]));
-            keys.Add(new(@"CLSID\" + clsid + @"\ProgID", [(null, c.ProgId)]));
-            keys.Add(new(c.ProgId, [(null, c.ProgId)]));
-            keys.Add(new(c.ProgId + @"\CLSID", [(null, clsid)]));
         }
-        string directory = Path.GetDirectoryName(module)!;
-        foreach (LibraryDecl library in DeclarationIndex.Libraries)
+        keys.Add(new(@"CLSID\" + clsid, [(null, c.ProgId)]));
+        keys.Add(new(@"CLSID\" + clsid + @"\InprocServer32", [(null, module), ("ThreadingModel", "Apartment")]));
+        keys.Add(new(@"CLSID\" + clsid + @"\ProgID", [(null, c.ProgId)]));
+        keys.Add(new(c.ProgId, [(null, c.ProgId)]));
+        keys.Add(new(c.ProgId + @"\CLSID", [(null, clsid)]));
+    }
+
+    private static void PlanTypeLib(LibraryDecl library, string libid, string version, string typeLib, string tlbPath, string directory, List<PlannedKey> keys)
+    {
+        keys.Add(new(typeLib, []));
+        keys.Add(new($@"{typeLib}\{version}", [(null, library.Image.HelpString ?? library.Name)]));
+        keys.Add(new($@"{typeLib}\{version}\{library.Lcid:x}", []));
+        keys.Add(new($@"{typeLib}\{version}\{library.Lcid:x}\win64", [(null, tlbPath)]));
+        keys.Add(new($@"{typeLib}\{version}\FLAGS", [(null, library.Image.Flags.ToString("x"))]));
+        keys.Add(new($@"{typeLib}\{version}\HELPDIR", [(null, directory)]));
+    }
+
+    private static void PlanInterfaces(LibraryDecl library, string libid, string version, RegistryKey merged, HashSet<string> plannedIids, List<PlannedKey> keys, List<string> skipped)
+    {
+        foreach ((string iid, string name, string? marshaler) in Iids(library))
         {
-            string libid = library.Guid.ToString("B").ToUpperInvariant();
-            string version = VersionKey(library);
-            string typeLib = @"TypeLib\" + libid;
-            string? registered = SameMajor(merged, typeLib, library.Major);
-            if (registered is not null)
+            if (!plannedIids.Add(iid))
             {
-                skipped.Add($@"{typeLib}\{version}: {typeLib}\{registered} is registered; LoadRegTypeLib would choose between them, so CalcDb's would shadow it");
-                foreach (string iid in Iids(library).Select(i => i.Iid).Where(iid => !Exists(merged, @"Interface\" + iid)))
-                {
-                    skipped.Add($@"Interface\{iid}: not registered, and its library {libid} {version} is the one registered, not CalcDb's");
-                }
                 continue;
             }
-            keys.Add(new(typeLib, []));
-            keys.Add(new($@"{typeLib}\{version}", [(null, library.Image.HelpString ?? library.Name)]));
-            keys.Add(new($@"{typeLib}\{version}\{library.Lcid:x}", []));
-            keys.Add(new($@"{typeLib}\{version}\{library.Lcid:x}\win64", [(null, Path.Combine(directory, TypeLibrary.ImageFile(library)))]));
-            keys.Add(new($@"{typeLib}\{version}\FLAGS", [(null, library.Image.Flags.ToString("x"))]));
-            keys.Add(new($@"{typeLib}\{version}\HELPDIR", [(null, directory)]));
-            foreach ((string iid, string name, string? marshaler) in Iids(library))
+            string path = @"Interface\" + iid;
+            if (Exists(merged, path))
             {
-                string path = @"Interface\" + iid;
-                if (Exists(merged, path))
-                {
-                    skipped.Add($"{path} ({name}): registered; it marshals through the registered proxy/stub");
-                    continue;
-                }
-                if (marshaler is null)
-                {
-                    skipped.Add($"{path} ({name}): a vtable interface that is not oleautomation, which the type-library marshaler cannot serve");
-                    continue;
-                }
-                keys.Add(new(path, [(null, name)]));
-                keys.Add(new(path + @"\ProxyStubClsid", [(null, marshaler)]));
-                keys.Add(new(path + @"\ProxyStubClsid32", [(null, marshaler)]));
-                keys.Add(new(path + @"\TypeLib", [(null, libid), ("Version", version)]));
+                skipped.Add($"{path} ({name}): registered; it marshals through the registered proxy/stub");
+                continue;
             }
+            if (marshaler is null)
+            {
+                skipped.Add($"{path} ({name}): a vtable interface that is not oleautomation, which the type-library marshaler cannot serve");
+                continue;
+            }
+            keys.Add(new(path, [(null, name)]));
+            keys.Add(new(path + @"\ProxyStubClsid", [(null, marshaler)]));
+            keys.Add(new(path + @"\ProxyStubClsid32", [(null, marshaler)]));
+            keys.Add(new(path + @"\TypeLib", [(null, libid), ("Version", version)]));
         }
-        return new(keys, skipped, conflicts);
     }
 
     /// <summary>
-    /// Register the loaded CalcDb.dll for this user. A registration already recorded is removed first, so registering
-    /// again from another path moves it. On failure everything this call wrote is removed again.
+    /// Register the loaded CalcDb.dll for this user in <paramref name="mode"/> (default <see cref="RegistrationMode.Own"/>).
+    /// A registration already recorded is removed first, so switching between <c>Own</c> and <c>Compat</c> or moving
+    /// paths leaves no stale keys. On failure everything this call wrote is removed again.
     /// </summary>
-    public static int Register()
+    public static int Register(RegistrationMode mode = RegistrationMode.Own)
     {
-        ComLibraries.EnsureRegistered();
-        if (NativeModule.File is not { } module
-            || DeclarationIndex.Libraries.Any(l => !File.Exists(Path.Combine(Path.GetDirectoryName(module)!, TypeLibrary.ImageFile(l)))))
+        if (mode == RegistrationMode.Off)
+        {
+            return Unregister();
+        }
+        if (mode is not (RegistrationMode.Own or RegistrationMode.Compat))
+        {
+            return HResults.E_INVALIDARG;
+        }
+        if (NativeModule.File is not { } module)
         {
             return ModuleNotFound;
         }
-        int previous = Unregister();
+        return RegisterCore(module, Registry.CurrentUser, Registry.ClassesRoot, mode);
+    }
+
+    internal static int RegisterCore(string module, RegistryKey userRoot, RegistryKey mergedClasses, RegistrationMode mode)
+    {
+        if (mode == RegistrationMode.Off)
+        {
+            return UnregisterCore(userRoot);
+        }
+        if (mode is not (RegistrationMode.Own or RegistrationMode.Compat))
+        {
+            return HResults.E_INVALIDARG;
+        }
+        ComLibraries.EnsureRegistered();
+        string? directory = Path.GetDirectoryName(module);
+        if (string.IsNullOrEmpty(directory) || !HasRequiredImages(directory, mode))
+        {
+            return ModuleNotFound;
+        }
+        int previous = UnregisterCore(userRoot);
         if (previous < 0)
         {
             return previous;
         }
-        Plan plan = For(module, Registry.ClassesRoot);
+        using RegistryKey? userClasses = userRoot.OpenSubKey(Classes);
+        Plan plan = For(module, mergedClasses, mode, userClasses);
         if (plan.Conflicts.Count > 0)
         {
             return AlreadyRegistered;
         }
         try
         {
-            Write(module, plan);
+            Write(userRoot, module, mode, plan);
             return HResults.S_OK;
         }
         catch (Exception e)
         {
-            _ = Unregister();
+            _ = UnregisterCore(userRoot);
             if (e is UnauthorizedAccessException or IOException or System.Security.SecurityException)
             {
                 return e.HResult < 0 ? e.HResult : HResults.E_UNEXPECTED;
@@ -176,73 +301,152 @@ internal static class PerUserRegistration
         }
     }
 
+    private static bool HasRequiredImages(string directory, RegistrationMode mode)
+    {
+        foreach (LibraryDecl l in DeclarationIndex.Libraries)
+        {
+            if (!File.Exists(Path.Combine(directory, TypeLibrary.OwnImageFile(l))))
+            {
+                return false;
+            }
+            if (mode == RegistrationMode.Compat && !File.Exists(Path.Combine(directory, TypeLibrary.CompatImageFile(l))))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// <summary>
     /// Remove what the recorded registration created: S_OK when all of it is gone (or nothing was registered, S_FALSE);
     /// <see cref="KeysLeft"/> when a listed key is no longer CalcDb's or has subkeys, which stay listed.
     /// </summary>
-    public static int Unregister()
+    public static int Unregister() => UnregisterCore(Registry.CurrentUser);
+
+    internal static int UnregisterCore(RegistryKey userRoot)
     {
-        using RegistryKey? record = Registry.CurrentUser.OpenSubKey(Record, writable: true);
+        using RegistryKey? record = userRoot.OpenSubKey(Record, writable: true);
         if (record is null)
         {
             return HResults.S_FALSE;
         }
+        // Always disarm CompatMode before removing keys so no partially-unregistered state can retain CompatMode = 1.
+        record.DeleteValue(CompatModeValue, throwOnMissingValue: false);
         string id = record.GetValue(IdValue) as string ?? "";
         string[] created = record.GetValue(KeysValue) as string[] ?? [];
-        using RegistryKey classes = Registry.CurrentUser.OpenSubKey(Classes, writable: true)
-            ?? throw new IOException(@"HKCU\Software\Classes is missing");
         var left = new List<string>();
-        for (int i = created.Length - 1; i >= 0; i--)
+        if (created.Length > 0)
         {
-            string path = created[i];
-            using (RegistryKey? key = classes.OpenSubKey(path))
+            using RegistryKey classes = userRoot.OpenSubKey(Classes, writable: true)
+                ?? throw new IOException(@"HKCU\Software\Classes is missing");
+            for (int i = created.Length - 1; i >= 0; i--)
             {
-                if (key is null)
+                string path = created[i];
+                using (RegistryKey? key = classes.OpenSubKey(path))
                 {
-                    continue; // already gone
+                    if (key is null)
+                    {
+                        continue; // already gone
+                    }
+                    if (id.Length == 0 || key.GetValue(Marker) as string != id || key.SubKeyCount > 0)
+                    {
+                        left.Insert(0, path);
+                        continue;
+                    }
                 }
-                if (id.Length == 0 || key.GetValue(Marker) as string != id || key.SubKeyCount > 0)
-                {
-                    left.Insert(0, path);
-                    continue;
-                }
+                classes.DeleteSubKey(path, throwOnMissingSubKey: false);
             }
-            classes.DeleteSubKey(path, throwOnMissingSubKey: false);
         }
         if (left.Count > 0)
         {
+            record.SetValue(ModeValue, "off");
             record.SetValue(KeysValue, left.ToArray(), RegistryValueKind.MultiString);
             return KeysLeft;
         }
         bool createdRoot = record.GetValue(CreatedRootValue) is int flag && flag == 1;
         record.Close();
-        Registry.CurrentUser.DeleteSubKey(Record, throwOnMissingSubKey: false);
+        userRoot.DeleteSubKey(Record, throwOnMissingSubKey: false);
         if (createdRoot)
         {
-            using RegistryKey? root = Registry.CurrentUser.OpenSubKey(Root);
+            using RegistryKey? root = userRoot.OpenSubKey(Root);
             bool empty = root is { SubKeyCount: 0, ValueCount: 0 };
             root?.Close();
             if (empty)
             {
-                Registry.CurrentUser.DeleteSubKey(Root, throwOnMissingSubKey: false);
+                userRoot.DeleteSubKey(Root, throwOnMissingSubKey: false);
             }
         }
         return HResults.S_OK;
     }
 
-    /// <summary>The record first, then each key: created segment by segment, marked and listed before its values.</summary>
-    private static void Write(string module, Plan plan)
+    /// <summary>
+    /// True iff HKCU\Software\CalcDb\Registration records <c>CompatMode = 1</c> for the exact loaded native
+    /// <c>CalcDb.dll</c> full path (never true under a managed host where <see cref="NativeModule.File"/> is null).
+    /// </summary>
+    internal static bool IsCompatModeActiveForLoadedModule()
     {
-        bool createdRoot = !Exists(Registry.CurrentUser, Root);
-        using RegistryKey record = Registry.CurrentUser.CreateSubKey(Record, writable: true);
+        string? module = NativeModule.File;
+        return !string.IsNullOrEmpty(module) && IsCompatModeActive(Registry.CurrentUser, module);
+    }
+
+    /// <summary>
+    /// True iff <paramref name="userRoot"/>\<see cref="Record"/> has <c>CompatMode == 1</c> AND its recorded
+    /// <c>Module</c> full path matches <paramref name="modulePath"/> (case-insensitive full path comparison).
+    /// </summary>
+    internal static bool IsCompatModeActive(RegistryKey userRoot, string? modulePath)
+    {
+        if (string.IsNullOrWhiteSpace(modulePath))
+        {
+            return false;
+        }
+        string normalizedModule;
+        try
+        {
+            normalizedModule = Path.GetFullPath(modulePath);
+        }
+        catch (Exception e) when (e is ArgumentException or PathTooLongException or NotSupportedException)
+        {
+            return false;
+        }
+        try
+        {
+            using RegistryKey? record = userRoot.OpenSubKey(Record, writable: false);
+            if (record is null)
+            {
+                return false;
+            }
+            if (record.GetValue(CompatModeValue) is not int compat || compat != 1)
+            {
+                return false;
+            }
+            if (record.GetValue(ModuleValue) is not string registered || string.IsNullOrWhiteSpace(registered))
+            {
+                return false;
+            }
+            string normalizedRegistered = Path.GetFullPath(registered);
+            return string.Equals(normalizedRegistered, normalizedModule, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException or ArgumentException or PathTooLongException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The record first, then each key: created segment by segment, marked and listed before its values.</summary>
+    private static void Write(RegistryKey userRoot, string module, RegistrationMode mode, Plan plan)
+    {
+        bool createdRoot = !Exists(userRoot, Root);
+        using RegistryKey record = userRoot.CreateSubKey(Record, writable: true);
         string id = Guid.NewGuid().ToString("B").ToUpperInvariant();
         record.SetValue(CreatedRootValue, createdRoot ? 1 : 0, RegistryValueKind.DWord);
         record.SetValue(IdValue, id);
         record.SetValue(ModuleValue, module);
+        record.SetValue(ModeValue, mode == RegistrationMode.Compat ? "compat" : "own");
+        record.DeleteValue(CompatModeValue, throwOnMissingValue: false);
         record.SetValue(SkippedValue, plan.Skipped.ToArray(), RegistryValueKind.MultiString);
         var created = new List<string>();
         record.SetValue(KeysValue, Array.Empty<string>(), RegistryValueKind.MultiString);
-        using RegistryKey classes = Registry.CurrentUser.CreateSubKey(Classes, writable: true);
+        using RegistryKey classes = userRoot.CreateSubKey(Classes, writable: true);
         foreach (PlannedKey planned in plan.Keys)
         {
             using RegistryKey key = Ensure(classes, planned.Path, id, created, record);
@@ -250,6 +454,10 @@ internal static class PerUserRegistration
             {
                 key.SetValue(name ?? "", value);
             }
+        }
+        if (mode == RegistrationMode.Compat)
+        {
+            record.SetValue(CompatModeValue, 1, RegistryValueKind.DWord);
         }
     }
 

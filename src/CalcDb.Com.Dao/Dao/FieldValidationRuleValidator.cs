@@ -203,13 +203,15 @@ internal static class FieldValidationRuleValidator
             return null;
         }
 
-        // Date(), Now(), and Time() evaluate at DefaultValue runtime on DateTime/Text/Memo/Long fields
+        // Date(), Now(), and Time() evaluate at DefaultValue runtime on DateTime/Text/Memo/Long/Integer/Double/Currency fields
         // (evidence/r-cat-1b/field-defaultvalue-inputs-text #46;
         // evidence/r-q63-ready-gate/edit-publication-remaining-accdb-mdb c7b9842800.a1 calls 251..255;
-        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231);
-        // other column types keep NotModelled.Function (Wave45ComAdoDaoR63Tests DBadInt).
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231;
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277);
+        // unrecorded column types (Byte, Single, ExtendedDateTime, etc.) keep NotModelled.Function / NotModelled.ExtendedDateTimeClockDefault.
         if (FindHostClockFunction(syntax.Root) is { } hostClockFn
-            && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long))
+            && column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long
+                or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency))
         {
             if (column.TypeCode == NativeTypes.ExtendedDateTime)
             {
@@ -328,6 +330,18 @@ internal static class FieldValidationRuleValidator
                     }
                     candidate = OwnedVariant.DecimalCell(new DecimalValue(scale, dv.Negative, (uint)(magnitude >> 64), (ulong)magnitude));
                 }
+            }
+        }
+
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 163, 176):
+        // SHORT (Integer) column with a VT_DATE default outside Int16 range (e.g. Date()/Now()) fails DAO 6 (0x800A0006,
+        // "Overflow", DAO.Field, HelpFile=null, HelpContext=-1, no IErrorInfo), whereas Time() fits Int16 and succeeds.
+        if (column.TypeCode == NativeTypes.Integer && candidate.Type == VarType.Date)
+        {
+            double rounded = Math.Round(candidate.Double, MidpointRounding.ToEven);
+            if (double.IsNaN(rounded) || rounded < short.MinValue || rounded > short.MaxValue)
+            {
+                return Failure.Dao(6, "DAO.Field", "Overflow");
             }
         }
 

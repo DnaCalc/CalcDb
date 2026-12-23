@@ -5,12 +5,22 @@ using CalcDb.Values;
 namespace CalcDb.Com.Com;
 
 /// <summary>
-/// CalcDb's own type information (II-13 §§2, 11, 16): a type library built through ICreateTypeLib2 from the generated
-/// declarations, saved as a deployment image beside the module (<see cref="ImageFile"/>, written at publish by the
-/// CalcDbSaveTypeLibraries export) and loaded from it, never registered. Dual interfaces are created as TKIND_INTERFACE
-/// with their captured flags on IDispatch (stdole2), so each has its dispatch view and, through
-/// GetRefTypeOfImplType(-1), its vtable view. Each library keeps the compatibility identity the clients consume (DAO 12.0,
-/// ADODB 6.1). Each is loaded once, on first use, and retained for the module's lifetime.
+/// CalcDb's own type information (II-13 §§2, 11, 16; docs/work/libid-architecture.md): dual-pair type libraries built
+/// through ICreateTypeLib2 from the generated declarations, saved as deployment images beside the module by
+/// <see cref="SaveImages"/> (run at publish by the CalcDbSaveTypeLibraries export) and loaded from disk, never
+/// registered by default:
+/// <list type="bullet">
+/// <item>Own standalone pair (<c>CalcDb.Dao.tlb</c> = <c>CalcDbDAO</c>, <c>CalcDb.Adodb.tlb</c> = <c>CalcDbADODB</c>):
+/// CalcDb's own deterministic LIBIDs and coclass CLSIDs sharing 100% identical Microsoft interface IIDs, safe to
+/// register under HKCU side-by-side with Office/ACE/MDAC.</item>
+/// <item>Compatibility pair (<c>CalcDb.Dao.compat.tlb</c> = <c>DAO</c>, <c>CalcDb.Adodb.compat.tlb</c> = <c>ADODB</c>):
+/// Microsoft's compatibility LIBIDs (DAO 12.0, ADODB 6.1), reference coclass CLSIDs, and identical interface IIDs.
+/// In-process <see cref="TypeInfoOf"/> loads the compatibility image so <c>IDispatch::GetTypeInfo</c> and
+/// <c>ITypeLib::GetLibAttr</c> keep exact ACE 16 parity.</item>
+/// </list>
+/// Dual interfaces are created as TKIND_INTERFACE with their captured flags on IDispatch (stdole2), so each has its
+/// dispatch view and, through GetRefTypeOfImplType(-1), its vtable view. Each is loaded once, on first use, and
+/// retained for the module's lifetime.
 /// <para>
 /// R-ACT-1 ACT-META (77wt): in an x64 process ACE's DAO library reports SYS_WIN32 and ADO's SYS_WIN64, both with
 /// LIBFLAG_FHASDISKIMAGE (r-str-ado-act act-dao120, ado-describe, act-ado-classes); the image takes the system kind,
@@ -23,6 +33,48 @@ namespace CalcDb.Com.Com;
 /// </summary>
 public static unsafe partial class TypeLibrary
 {
+    /// <summary>CalcDb's own deterministic LIBID for <c>CalcDbDAO</c> (<c>CalcDb.Dao.tlb</c>, 12.0).</summary>
+    public static readonly Guid OwnDaoLibId = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E601");
+
+    /// <summary>CalcDb's own deterministic LIBID for <c>CalcDbADODB</c> (<c>CalcDb.Adodb.tlb</c>, 6.1).</summary>
+    public static readonly Guid OwnAdodbLibId = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E602");
+
+    /// <summary>CalcDb's own creatable coclass CLSIDs (shared with ActivationProfile as the single source of truth).</summary>
+    public static readonly Guid OwnDBEngineClsid = new("D44A3A3E-4FD9-4426-A7B7-8351E8421EBF");
+
+    public static readonly Guid OwnConnectionClsid = new("B29F5595-8BF1-4AA8-9397-1F2F10F3A101");
+
+    public static readonly Guid OwnRecordsetClsid = new("892D19AC-84CA-4F73-8A3E-00B7C066245A");
+
+    public static readonly Guid OwnCommandClsid = new("7AF35BF5-1686-4FB7-AA3E-9DC4EF68ECD5");
+
+    public static readonly Guid OwnStreamClsid = new("95C5FB19-3B72-4FFA-868F-12A68495FF37");
+
+    public static readonly Guid OwnRecordClsid = new("2CA37905-9986-469E-8E8D-8E14E85E606E");
+
+    private static readonly Dictionary<string, Guid> OwnDaoCoclassClsids = new(StringComparer.Ordinal)
+    {
+        ["DBEngine"] = OwnDBEngineClsid,
+        ["TableDef"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E611"),
+        ["Field"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E612"),
+        ["Index"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E613"),
+        ["QueryDef"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E614"),
+        ["Relation"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E615"),
+        ["User"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E616"),
+        ["Group"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E617"),
+        ["PrivDBEngine"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E618"),
+    };
+
+    private static readonly Dictionary<string, Guid> OwnAdodbCoclassClsids = new(StringComparer.Ordinal)
+    {
+        ["Connection"] = OwnConnectionClsid,
+        ["Record"] = OwnRecordClsid,
+        ["Stream"] = OwnStreamClsid,
+        ["Command"] = OwnCommandClsid,
+        ["Recordset"] = OwnRecordsetClsid,
+        ["Parameter"] = new("8F1A6C2E-9D41-4E53-B712-3A94D0C8E621"),
+    };
+
     private static readonly Lock Gate = new();
     private static readonly Dictionary<LibraryDecl, (nint Library, int Failure)> Loaded = new(ReferenceEqualityComparer.Instance);
 
@@ -35,35 +87,95 @@ public static unsafe partial class TypeLibrary
     /// </summary>
     public static string ImageDirectory { get; set; } = ModuleDirectory();
 
-    /// <summary>The image file of a library: CalcDb.DAO.tlb, CalcDb.ADODB.tlb.</summary>
-    public static string ImageFile(LibraryDecl decl) => "CalcDb." + decl.Name + ".tlb";
+    /// <summary>The own standalone image file of a library: <c>CalcDb.Dao.tlb</c>, <c>CalcDb.Adodb.tlb</c>.</summary>
+    public static string OwnImageFile(LibraryDecl decl) => decl.Name switch
+    {
+        "DAO" or "CalcDbDAO" => "CalcDb.Dao.tlb",
+        "ADODB" or "CalcDbADODB" => "CalcDb.Adodb.tlb",
+        _ => "CalcDb." + decl.Name + ".tlb",
+    };
 
-    /// <summary>Build and save the image of every library into <paramref name="directory"/>; the first failure, or S_OK.</summary>
+    /// <summary>The compatibility image file of a library: <c>CalcDb.Dao.compat.tlb</c>, <c>CalcDb.Adodb.compat.tlb</c>.</summary>
+    public static string CompatImageFile(LibraryDecl decl) => decl.Name switch
+    {
+        "DAO" or "CalcDbDAO" => "CalcDb.Dao.compat.tlb",
+        "ADODB" or "CalcDbADODB" => "CalcDb.Adodb.compat.tlb",
+        _ => "CalcDb." + decl.Name + ".compat.tlb",
+    };
+
+    /// <summary>The default (own standalone) image file of a library: <c>CalcDb.Dao.tlb</c>, <c>CalcDb.Adodb.tlb</c>.</summary>
+    public static string ImageFile(LibraryDecl decl) => OwnImageFile(decl);
+
+    /// <summary>
+    /// Derives CalcDb's own standalone <see cref="LibraryDecl"/> (<c>CalcDbDAO</c> / <c>CalcDbADODB</c>) from a
+    /// compatibility declaration: fresh deterministic CalcDb LIBID and coclass CLSIDs while preserving 100% identical
+    /// Microsoft interface IIDs, vtable layouts, enums, aliases, modules, metadata, flags, and type order.
+    /// </summary>
+    public static LibraryDecl OwnDeclaration(LibraryDecl compat)
+    {
+        (string ownName, Guid ownLibId, string ownHelp, Dictionary<string, Guid> coclassMap) = compat.Name switch
+        {
+            "DAO" => ("CalcDbDAO", OwnDaoLibId, "CalcDb DAO 12.0 Object Library", OwnDaoCoclassClsids),
+            "ADODB" => ("CalcDbADODB", OwnAdodbLibId, "CalcDb ActiveX Data Objects 6.1 Library", OwnAdodbCoclassClsids),
+            _ => throw new ArgumentException($"Library '{compat.Name}' does not have an own standalone identity.", nameof(compat)),
+        };
+        var ownCoclasses = new CoclassDecl[compat.Coclasses.Count];
+        for (int i = 0; i < compat.Coclasses.Count; i++)
+        {
+            CoclassDecl c = compat.Coclasses[i];
+            if (!coclassMap.TryGetValue(c.Name, out Guid ownClsid))
+            {
+                throw new InvalidOperationException($"Missing own coclass CLSID mapping for '{compat.Name}.{c.Name}'.");
+            }
+            ownCoclasses[i] = c with { Guid = ownClsid };
+        }
+        return compat with
+        {
+            Name = ownName,
+            Guid = ownLibId,
+            Image = compat.Image with { HelpString = ownHelp },
+            Coclasses = ownCoclasses,
+        };
+    }
+
+    /// <summary>
+    /// Build and save both the own standalone (<c>CalcDb.Dao.tlb</c>, <c>CalcDb.Adodb.tlb</c>) and compatibility
+    /// (<c>CalcDb.Dao.compat.tlb</c>, <c>CalcDb.Adodb.compat.tlb</c>) images of every primary library into
+    /// <paramref name="directory"/>; returns the first failure, or S_OK.
+    /// </summary>
     public static int SaveImages(string directory)
     {
         var written = new List<string>();
-        foreach (LibraryDecl decl in DeclarationIndex.Libraries)
+        foreach (LibraryDecl compat in DeclarationIndex.Libraries)
         {
-            string targetPath = Path.Combine(directory, ImageFile(decl));
-            bool existedBefore = File.Exists(targetPath);
-            int hr = Build(decl, targetPath, out nint built);
-            if (hr < 0)
+            (LibraryDecl Decl, string FileName)[] pair =
+            [
+                (OwnDeclaration(compat), OwnImageFile(compat)),
+                (compat, CompatImageFile(compat)),
+            ];
+            foreach ((LibraryDecl decl, string fileName) in pair)
             {
-                if (!existedBefore && File.Exists(targetPath))
+                string targetPath = Path.Combine(directory, fileName);
+                bool existedBefore = File.Exists(targetPath);
+                int hr = Build(decl, targetPath, out nint built);
+                if (hr < 0)
                 {
-                    TryDeleteFile(targetPath);
+                    if (!existedBefore && File.Exists(targetPath))
+                    {
+                        TryDeleteFile(targetPath);
+                    }
+                    foreach (string prior in written)
+                    {
+                        TryDeleteFile(prior);
+                    }
+                    return hr;
                 }
-                foreach (string prior in written)
+                if (!existedBefore)
                 {
-                    TryDeleteFile(prior);
+                    written.Add(targetPath);
                 }
-                return hr;
+                Release(built);
             }
-            if (!existedBefore)
-            {
-                written.Add(targetPath);
-            }
-            Release(built);
         }
         return HResults.S_OK;
     }
@@ -105,7 +217,10 @@ public static unsafe partial class TypeLibrary
                 return cached.Library;
             }
             bool isCompanion = !DeclarationIndex.Libraries.Contains(decl);
-            string path = Path.Combine(ImageDirectory, ImageFile(decl));
+            // In-process IDispatch::GetTypeInfo always loads the compatibility image for primary libraries so
+            // ITypeLib::GetLibAttr matches Microsoft's DAO 12.0 / ADODB 6.1 identity (r-str-ado-act, r-dao-1-err-1).
+            string imageFile = isCompanion ? ImageFile(decl) : CompatImageFile(decl);
+            string path = Path.Combine(ImageDirectory, imageFile);
             int hr = OleAut.LoadTypeLibEx(path, 2 /* REGKIND_NONE */, out nint library);
             if ((hr < 0 || library == 0) && isCompanion)
             {

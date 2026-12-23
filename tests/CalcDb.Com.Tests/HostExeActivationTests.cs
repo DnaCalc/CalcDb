@@ -486,6 +486,7 @@ internal static unsafe partial class HostExeClient
         foreach (LibraryDecl library in DeclarationIndex.Libraries)
         {
             paths.Add($@"{classes}\TypeLib\{library.Guid.ToString("B").ToUpperInvariant()}");
+            paths.Add($@"{classes}\TypeLib\{TypeLibrary.OwnDeclaration(library).Guid.ToString("B").ToUpperInvariant()}");
             paths.AddRange(PerUserRegistration.Iids(library).Select(i => $@"{classes}\Interface\{i.Iid}"));
         }
         var lines = new List<string>();

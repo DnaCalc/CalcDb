@@ -311,7 +311,7 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         _databases.Add(db);
 
         Ok(Method(db, "Execute",
-            "CREATE TABLE TDef (ID LONG CONSTRAINT PK_TDef PRIMARY KEY, DConst LONG, DDate DATETIME, DNow DATETIME, DTime DATETIME, DExpr TEXT(30), DRnd DOUBLE, DBad LONG, DBadInt SHORT)",
+            "CREATE TABLE TDef (ID LONG CONSTRAINT PK_TDef PRIMARY KEY, DConst LONG, DDate DATETIME, DNow DATETIME, DTime DATETIME, DExpr TEXT(30), DRnd DOUBLE, DCur CURRENCY, DBad LONG, DBadInt SHORT, DBadByte BYTE, DBadSng SINGLE)",
             128));
         DispatchObject td = Item(Recover<DispatchObject>(Ok(Get(db, "TableDefs"))), "TDef");
 
@@ -362,13 +362,84 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Assert.Equal(-1, divZero.HelpContext);
         Assert.False(divZero.PublishesErrorInfo);
 
-        // Host-clock Now() is now admitted on LONG columns (evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231),
-        // while unrecorded non-DateTime/Text/Memo/Long column types (e.g. Integer) keep NotModelled.Function.
+        // Host-clock Now()/Date()/Time() are admitted on LONG (evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb b4ce3ced09.a1 calls 184..195, 225..231)
+        // and on SHORT (Integer), DOUBLE, and CURRENCY (evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb bf094a5daa.a1 calls 153..277):
+        // SHORT Date()/Now() overflow Int16 -> DAO 6 (0x800A0006, "Overflow", DAO.Field, no IErrorInfo), while SHORT Time() succeeds;
+        // unrecorded non-admitted numeric types (BYTE, SINGLE) keep NotModelled.Function.
         Ok(Put(fBad, "DefaultValue", "Now()"));
         Assert.Equal("Now()", TextValue(Ok(Get(fBad, "DefaultValue"))));
-        Failure nowOnInt = Fail(Put(FieldObj(td, "DBadInt"), "DefaultValue", "Now()"));
-        Assert.Equal(FailureKind.NotModelled, nowOnInt.Kind);
-        Assert.StartsWith("NotModelled.Function:", nowOnInt.Description);
+
+        DispatchObject fDbl = FieldObj(td, "DRnd");
+        Ok(Put(fDbl, "DefaultValue", "=Date()"));
+        Assert.Equal("=Date()", TextValue(Ok(Get(fDbl, "DefaultValue"))));
+        Ok(Put(fDbl, "DefaultValue", "=Now()"));
+        Assert.Equal("=Now()", TextValue(Ok(Get(fDbl, "DefaultValue"))));
+        Ok(Put(fDbl, "DefaultValue", "=Time()"));
+        Assert.Equal("=Time()", TextValue(Ok(Get(fDbl, "DefaultValue"))));
+
+        DispatchObject fCur = FieldObj(td, "DCur");
+        Ok(Put(fCur, "DefaultValue", "=Date()"));
+        Assert.Equal("=Date()", TextValue(Ok(Get(fCur, "DefaultValue"))));
+        Ok(Put(fCur, "DefaultValue", "=Now()"));
+        Assert.Equal("=Now()", TextValue(Ok(Get(fCur, "DefaultValue"))));
+        Ok(Put(fCur, "DefaultValue", "=Time()"));
+        Assert.Equal("=Time()", TextValue(Ok(Get(fCur, "DefaultValue"))));
+
+        DispatchObject fShort = FieldObj(td, "DBadInt");
+        Failure nowOnInt = Fail(Put(fShort, "DefaultValue", "Now()"));
+        Assert.Equal(unchecked((int)0x800A0006), nowOnInt.Scode);
+        Assert.Equal("DAO.Field", nowOnInt.Source);
+        Assert.Equal("Overflow", nowOnInt.Description);
+        Assert.Null(nowOnInt.HelpFile);
+        Assert.Equal(-1, nowOnInt.HelpContext);
+        Assert.False(nowOnInt.PublishesErrorInfo);
+
+        Failure dateOnInt = Fail(Put(fShort, "DefaultValue", "=Date()"));
+        Assert.Equal(unchecked((int)0x800A0006), dateOnInt.Scode);
+        Assert.Equal("DAO.Field", dateOnInt.Source);
+        Assert.Equal("Overflow", dateOnInt.Description);
+        Assert.Null(dateOnInt.HelpFile);
+        Assert.Equal(-1, dateOnInt.HelpContext);
+        Assert.False(dateOnInt.PublishesErrorInfo);
+
+        Ok(Put(fShort, "DefaultValue", "=Time()"));
+        Assert.Equal("=Time()", TextValue(Ok(Get(fShort, "DefaultValue"))));
+
+        // Unrecorded BYTE and SINGLE columns retain NotModelled.Function for host-clock defaults.
+        Failure nowOnByte = Fail(Put(FieldObj(td, "DBadByte"), "DefaultValue", "Now()"));
+        Assert.Equal(FailureKind.NotModelled, nowOnByte.Kind);
+        Assert.StartsWith("NotModelled.Function:", nowOnByte.Description);
+
+        Failure nowOnSingle = Fail(Put(FieldObj(td, "DBadSng"), "DefaultValue", "Now()"));
+        Assert.Equal(FailureKind.NotModelled, nowOnSingle.Kind);
+        Assert.StartsWith("NotModelled.Function:", nowOnSingle.Description);
+
+        // Draft TableDefs.Append parity for SHORT =Date() / =Now() overflow (bf094a5daa.a1 calls 153..176)
+        // on a shared session (SchemaWriter admits DAO draft DefaultValue on shared sessions).
+        string sharedPath = TempPath(".accdb");
+        DispatchObject engine = OpenEngine();
+        DatabaseObject seedDb = Recover<DatabaseObject>(Ok(Method(engine, "CreateDatabase", sharedPath, DbLangGeneral, DbVersion120)));
+        Ok(Method(seedDb, "Close"));
+        DatabaseObject sharedDb = Recover<DatabaseObject>(Ok(Method(engine, "OpenDatabase", sharedPath, false, false)));
+        _databases.Add(sharedDb);
+        DispatchObject tdefs = Recover<DispatchObject>(Ok(Get(sharedDb, "TableDefs")));
+        foreach ((string tblName, string expr) in new[] { ("TDvShortDate", "=Date()"), ("TDvShortNow", "=Now()") })
+        {
+            DispatchObject draftTd = Recover<DispatchObject>(Ok(Method(sharedDb, "CreateTableDef", tblName)));
+            DispatchObject draftFields = Recover<DispatchObject>(Ok(Get(draftTd, "Fields")));
+            DispatchObject fId = Recover<DispatchObject>(Ok(Method(draftTd, "CreateField", "Id", 4)));
+            Ok(Method(draftFields, "Append", fId));
+            DispatchObject fS = Recover<DispatchObject>(Ok(Method(draftTd, "CreateField", "S", 3)));
+            Ok(Put(fS, "DefaultValue", expr));
+            Ok(Method(draftFields, "Append", fS));
+            Failure draftOverflow = Fail(Method(tdefs, "Append", draftTd));
+            Assert.Equal(unchecked((int)0x800A0006), draftOverflow.Scode);
+            Assert.Equal("DAO.Field", draftOverflow.Source);
+            Assert.Equal("Overflow", draftOverflow.Description);
+            Assert.Null(draftOverflow.HelpFile);
+            Assert.Equal(-1, draftOverflow.HelpContext);
+            Assert.False(draftOverflow.PublishesErrorInfo);
+        }
     }
 
     [Fact]

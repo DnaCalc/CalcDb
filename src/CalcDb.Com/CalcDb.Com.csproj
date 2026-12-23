@@ -26,15 +26,16 @@
     <ProjectReference Include="..\CalcDb.Com.Dao\CalcDb.Com.Dao.csproj" />
     <ProjectReference Include="..\CalcDb.Com.Ado\CalcDb.Com.Ado.csproj" />
   </ItemGroup>
-  <!-- The deployment image's type libraries (II-13 §§11, 16; R-ACT-1 ACT-META, 77wt): the published module saves its
-       own declarations as CalcDb.DAO.tlb and CalcDb.ADODB.tlb beside itself. Nothing is registered. -->
+  <!-- The deployment image's type libraries (II-13 §§11, 16; R-ACT-1 ACT-META, 77wt; docs/work/libid-architecture.md):
+       the published module saves both its own standalone pair (CalcDb.Dao.tlb, CalcDb.Adodb.tlb) and its compatibility
+       pair (CalcDb.Dao.compat.tlb, CalcDb.Adodb.compat.tlb) beside itself. Nothing is registered. -->
   <Target Name="SaveTypeLibraryImages" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' == 'win-x64'">
     <PropertyGroup>
       <_CalcDbModule>$([System.IO.Path]::GetFullPath('$(PublishDir)CalcDb.dll'))</_CalcDbModule>
       <_CalcDbImageDir>$([System.IO.Path]::GetDirectoryName('$(_CalcDbModule)'))</_CalcDbImageDir>
     </PropertyGroup>
-    <Delete Files="$(_CalcDbImageDir)\CalcDb.DAO.tlb;$(_CalcDbImageDir)\CalcDb.ADODB.tlb" />
+    <Delete Files="$(_CalcDbImageDir)\CalcDb.Dao.tlb;$(_CalcDbImageDir)\CalcDb.Adodb.tlb;$(_CalcDbImageDir)\CalcDb.Dao.compat.tlb;$(_CalcDbImageDir)\CalcDb.Adodb.compat.tlb" />
     <Exec Command="&quot;$(SystemRoot)\System32\rundll32.exe&quot; &quot;$(_CalcDbModule)&quot;,CalcDbSaveTypeLibraries" />
-    <Error Condition="!Exists('$(_CalcDbImageDir)\CalcDb.DAO.tlb') Or !Exists('$(_CalcDbImageDir)\CalcDb.ADODB.tlb')" Text="$(_CalcDbModule) did not save its type libraries." />
+    <Error Condition="!Exists('$(_CalcDbImageDir)\CalcDb.Dao.tlb') Or !Exists('$(_CalcDbImageDir)\CalcDb.Adodb.tlb') Or !Exists('$(_CalcDbImageDir)\CalcDb.Dao.compat.tlb') Or !Exists('$(_CalcDbImageDir)\CalcDb.Adodb.compat.tlb')" Text="$(_CalcDbModule) did not save its type libraries." />
   </Target>
 </Project>

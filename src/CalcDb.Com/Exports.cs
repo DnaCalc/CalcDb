@@ -87,21 +87,29 @@ internal static unsafe class Exports
     }
 
     /// <summary>
-    /// Per-user side-by-side registration of CalcDb's own classes for testing (R-ACT-1 ACT-COEXIST, ACT-NAME; gs33;
-    /// docs/work/activation-routes.md): <c>rundll32 CalcDb.dll,CalcDbRegisterPerUser</c>. HKCU only. rundll32's entry
+    /// Per-user side-by-side registration of CalcDb's own classes and own TypeLibs (R-ACT-1 ACT-COEXIST, ACT-NAME; gs33;
+    /// docs/work/libid-architecture.md): <c>rundll32 CalcDb.dll,CalcDbRegisterPerUser</c>. HKCU only. rundll32's entry
     /// signature reports nothing: the outcome is the record under HKCU\Software\CalcDb\Registration, or
     /// <see cref="CalcDbPerUserRegistration"/>'s HRESULT.
     /// </summary>
     [UnmanagedCallersOnly(EntryPoint = "CalcDbRegisterPerUser")]
-    public static void CalcDbRegisterPerUser(nint window, nint instance, byte* commandLine, int show) => _ = PerUserRegistrationCall(1);
-
-    /// <summary><c>rundll32 CalcDb.dll,CalcDbUnregisterPerUser</c>: removes exactly what the recorded registration created.</summary>
-    [UnmanagedCallersOnly(EntryPoint = "CalcDbUnregisterPerUser")]
-    public static void CalcDbUnregisterPerUser(nint window, nint instance, byte* commandLine, int show) => _ = PerUserRegistrationCall(0);
+    public static void CalcDbRegisterPerUser(nint window, nint instance, byte* commandLine, int show) => _ = PerUserRegistrationCall((int)RegistrationMode.Own);
 
     /// <summary>
-    /// The same registration with its HRESULT, for tests and tooling: <paramref name="register"/> 1 registers, 0
-    /// unregisters (S_FALSE: nothing was registered).
+    /// Explicit opt-in HKCU compatibility switcher (<c>rundll32 CalcDb.dll,CalcDbRegisterCompatPerUser</c>;
+    /// docs/work/libid-architecture.md): registers Own plus HKCU overrides for DAO/ADODB compatibility CLSIDs/ProgIDs
+    /// and compatibility TypeLibs, recording <c>CompatMode = 1</c> under HKCU\Software\CalcDb\Registration. Never touches HKLM.
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "CalcDbRegisterCompatPerUser")]
+    public static void CalcDbRegisterCompatPerUser(nint window, nint instance, byte* commandLine, int show) => _ = PerUserRegistrationCall((int)RegistrationMode.Compat);
+
+    /// <summary><c>rundll32 CalcDb.dll,CalcDbUnregisterPerUser</c>: removes exactly what the recorded registration created (Own or Compat).</summary>
+    [UnmanagedCallersOnly(EntryPoint = "CalcDbUnregisterPerUser")]
+    public static void CalcDbUnregisterPerUser(nint window, nint instance, byte* commandLine, int show) => _ = PerUserRegistrationCall((int)RegistrationMode.Off);
+
+    /// <summary>
+    /// The same HKCU registration switcher with its HRESULT, for tests and tooling: <paramref name="register"/> 0
+    /// unregisters (Off; S_FALSE when nothing was registered), 1 registers Own, 2 registers Compat.
     /// </summary>
     [UnmanagedCallersOnly(EntryPoint = "CalcDbPerUserRegistration")]
     public static int CalcDbPerUserRegistration(int register) => PerUserRegistrationCall(register);
@@ -112,8 +120,9 @@ internal static unsafe class Exports
         {
             return register switch
             {
-                1 => PerUserRegistration.Register(),
-                0 => PerUserRegistration.Unregister(),
+                (int)RegistrationMode.Off => PerUserRegistration.Unregister(),
+                (int)RegistrationMode.Own => PerUserRegistration.Register(RegistrationMode.Own),
+                (int)RegistrationMode.Compat => PerUserRegistration.Register(RegistrationMode.Compat),
                 _ => HResults.E_INVALIDARG,
             };
         }

@@ -96,6 +96,8 @@ public sealed unsafe class PerUserRegistrationTests(Xunit.Abstractions.ITestOutp
         Assert.NotNull(record);
         string id = Assert.IsType<string>(record.GetValue(PerUserRegistration.IdValue));
         Assert.Equal(module, record.GetValue(PerUserRegistration.ModuleValue));
+        Assert.Equal("own", record.GetValue(PerUserRegistration.ModeValue));
+        Assert.Null(record.GetValue(PerUserRegistration.CompatModeValue));
         Assert.Equal(plan.Skipped, Assert.IsType<string[]>(record.GetValue(PerUserRegistration.SkippedValue)));
         string[] listed = Assert.IsType<string[]>(record.GetValue(PerUserRegistration.KeysValue));
         using RegistryKey classes = Registry.CurrentUser.OpenSubKey(PerUserRegistration.Classes)!;
@@ -126,16 +128,19 @@ public sealed unsafe class PerUserRegistrationTests(Xunit.Abstractions.ITestOutp
             Assert.Equal("Apartment", server.GetValue("ThreadingModel"));
             Assert.Equal(own.Clsid, RegistryNames(own.ProgId));
         }
-        // A library whose LIBID HKCR already has in the same major is never registered by CalcDb (no shadowing).
+        // Own mode registers CalcDb's own TypeLibs (CalcDb.Dao.tlb, CalcDb.Adodb.tlb) and never writes compat LIBIDs.
         foreach (LibraryDecl library in DeclarationIndex.Libraries)
         {
-            string typeLib = $@"TypeLib\{library.Guid.ToString("B").ToUpperInvariant()}";
-            bool skipped = plan.Skipped.Any(s => s.StartsWith(typeLib + @"\", StringComparison.Ordinal));
-            Assert.Equal(!skipped, listed.Contains($@"{typeLib}\{PerUserRegistration.VersionKey(library)}"));
-            if (skipped)
+            LibraryDecl ownLibrary = TypeLibrary.OwnDeclaration(library);
+            string ownTypeLib = $@"TypeLib\{ownLibrary.Guid.ToString("B").ToUpperInvariant()}";
+            bool ownSkipped = plan.Skipped.Any(s => s.StartsWith(ownTypeLib + @"\", StringComparison.Ordinal));
+            Assert.Equal(!ownSkipped, listed.Contains($@"{ownTypeLib}\{PerUserRegistration.VersionKey(ownLibrary)}"));
+            if (ownSkipped)
             {
-                Assert.DoesNotContain(listed, p => p.StartsWith(typeLib, StringComparison.Ordinal));
+                Assert.DoesNotContain(listed, p => p.StartsWith(ownTypeLib, StringComparison.Ordinal));
             }
+            string compatTypeLib = $@"TypeLib\{library.Guid.ToString("B").ToUpperInvariant()}";
+            Assert.DoesNotContain(listed, p => p.StartsWith(compatTypeLib, StringComparison.OrdinalIgnoreCase));
         }
         return id;
     }
@@ -158,6 +163,7 @@ public sealed unsafe class PerUserRegistrationTests(Xunit.Abstractions.ITestOutp
         foreach (LibraryDecl library in DeclarationIndex.Libraries)
         {
             paths.Add($@"{classes}\TypeLib\{library.Guid.ToString("B").ToUpperInvariant()}");
+            paths.Add($@"{classes}\TypeLib\{TypeLibrary.OwnDeclaration(library).Guid.ToString("B").ToUpperInvariant()}");
             paths.AddRange(PerUserRegistration.Iids(library).Select(i => $@"{classes}\Interface\{i.Iid}"));
         }
         var lines = new List<string>();
