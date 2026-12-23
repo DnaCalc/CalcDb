@@ -29,9 +29,15 @@ public enum FieldNameClash : byte
 /// </summary>
 public static class FieldNameComparison
 {
+    // evidence/r-q60-ready-gate/locale-v256-and-extra-locales-accdb,
+    // evidence/r-q61-ready-gate/ddl-field-name-pair-and-index-shape-accdb-mdb (b3dde04c73.a1), and
+    // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1:
+    // CREATE TABLE K (Id LONG CONSTRAINT PK_K PRIMARY KEY, S TEXT(40)) under 0x00010407 German Phonebook,
+    // 0x0C0A Spanish Modern, 0x040E Hungarian, 0x040F Icelandic, and 0x0410 Italian).
     private static bool IsRecordedExtraLocale(TextSortOrder order) =>
-        order is { Reserved: 0, Version: 0 }
-        && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1041 or 1043 or 1044 or 1045 or 1049 or 1053 or 1055 or 1061 or 1063 or 2057;
+        (order is { Reserved: 0, Version: 0 }
+            && order.Identifier is 1029 or 1030 or 1032 or 1034 or 1036 or 1038 or 1039 or 1040 or 1041 or 1043 or 1044 or 1045 or 1049 or 1053 or 1055 or 1061 or 1063 or 2057 or 3082)
+        || order is { Identifier: 1031, Reserved: 1, Version: 0 };
 
     private static bool IsRecordedLocaleNonAsciiClash(string a, string b, TextSortOrder so, out bool isDuplicate)
     {
@@ -373,9 +379,10 @@ public static class FieldNameComparison
 
     /// <summary>
     /// Field-name comparison across General Legacy (<c>1033/0</c>), General (<c>1033/1</c>), German (<c>0x0407</c>),
-    /// and recorded extra locales (<c>0x0405</c>, <c>0x0406</c>, <c>0x0408</c>, <c>0x040A</c>, <c>0x040C</c>,
-    /// <c>0x0411</c>, <c>0x0413</c>, <c>0x0414</c>, <c>0x0415</c>, <c>0x0419</c>, <c>0x041D</c>, <c>0x041F</c>,
-    /// <c>0x0425</c>, <c>0x0427</c>, <c>0x0809</c>).
+    /// German Phonebook (<c>0x00010407</c>), and recorded extra locales (<c>0x0405</c>, <c>0x0406</c>, <c>0x0408</c>,
+    /// <c>0x040A</c>, <c>0x040C</c>, <c>0x040E</c>, <c>0x040F</c>, <c>0x0410</c>, <c>0x0411</c>, <c>0x0413</c>,
+    /// <c>0x0414</c>, <c>0x0415</c>, <c>0x0419</c>, <c>0x041D</c>, <c>0x041F</c>, <c>0x0425</c>, <c>0x0427</c>,
+    /// <c>0x0809</c>, <c>0x0C0A</c>).
     /// </summary>
     public static FieldNameClash FieldNameClashOf(
         IEnumerable<string> earlier,
@@ -384,11 +391,11 @@ public static class FieldNameComparison
         out string? undecided)
     {
         undecided = null;
-        if (sortOrder is not { Reserved: 0 } so)
+        if (sortOrder is not { } so || (so.Reserved != 0 && !IsRecordedExtraLocale(so)))
         {
             return ExactOrUndecided(earlier, name, sortOrder, out undecided);
         }
-        if (so.Identifier == TextSortOrder.GeneralIdentifier && so.Version is 0 or 1
+        if (so is { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 or 1 }
             && SortDescriptors.For(so, out _) is { } sort)
         {
             string? possible = null;
@@ -500,7 +507,7 @@ public static class FieldNameComparison
             undecided = $"fields {possible} and {name}: {possibleReason}";
             return FieldNameClash.Undecided;
         }
-        if (so is { Identifier: 1031, Version: 0 })
+        if (so is { Identifier: 1031, Reserved: 0, Version: 0 })
         {
             bool nameHasSurrogate = HasSurrogate(name);
             string? nameFormC = nameHasSurrogate ? null : name.Normalize(NormalizationForm.FormC);
@@ -611,7 +618,7 @@ public static class FieldNameComparison
                     }
                     continue;
                 }
-                if (HasRecordedLocaleSkeletonMismatch(e.Normalize(NormalizationForm.FormC), nameFormC!, so))
+                if (so.Reserved == 0 && HasRecordedLocaleSkeletonMismatch(e.Normalize(NormalizationForm.FormC), nameFormC!, so))
                 {
                     continue;
                 }
@@ -658,9 +665,9 @@ public static class FieldNameComparison
             undecided = null;
             return FieldNameClash.Duplicate;
         }
-        if (sortOrder is { Reserved: 0 } so && IsAsciiOnly(existing) && IsAsciiOnly(candidate)
-            && ((so.Identifier == TextSortOrder.GeneralIdentifier && so.Version is 0 or 1)
-                || (so is { Identifier: 1031, Version: 0 })
+        if (sortOrder is { } so && IsAsciiOnly(existing) && IsAsciiOnly(candidate)
+            && (so is { Identifier: TextSortOrder.GeneralIdentifier, Reserved: 0, Version: 0 or 1 }
+                || so is { Identifier: 1031, Reserved: 0, Version: 0 }
                 || IsRecordedExtraLocale(so)))
         {
             bool clash = IsRecordedAsciiPairClash(existing, candidate, so, out bool asciiUndecided);

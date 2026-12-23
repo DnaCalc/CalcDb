@@ -162,7 +162,9 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
         Assert.False(fkRes.Succeeded);
         Assert.Equal("NotModelled.CompactDroppedColumns", fkRes.NotModelledTag);
 
-        // 5. ACCDB table with dropped column AND calculated column -> NotModelled.CompactDroppedColumns.
+        // 5. ACCDB table with dropped column AND calculated column: attached calculated Fields.Append upgrades
+        //    page 0 offset 0x14 to Ace2010 (0x03; evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb
+        //    b99afe390d.a1 call 15), so compacting Ace2010 with a remaining calculated column refuses NotModelled.CompactSourceFormat.
         byte[] accdbCalcCreated = RunSchema(accdbBase, s =>
         {
             s.Exec((w, ws, _) => w.CreateTable(ws, new CreateTableRequest(
@@ -181,7 +183,7 @@ public sealed class Wave139CompactAndCatalogR81R83Tests
         });
         CompactResult calcRes = DatabaseCompactor.Compact(accdbCalcDrop, new CompactRequest(FileFormat.Ace2007, CreationDateBits: FixedDateBits), D);
         Assert.False(calcRes.Succeeded);
-        Assert.Equal("NotModelled.CompactDroppedColumns", calcRes.NotModelledTag);
+        Assert.Equal("NotModelled.CompactSourceFormat", calcRes.NotModelledTag);
     }
 
     [Fact]

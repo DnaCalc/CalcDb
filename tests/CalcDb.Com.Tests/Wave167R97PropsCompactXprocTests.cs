@@ -553,40 +553,17 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
 
         string host = TempPath($"q97-p3-host{ext}");
         DatabaseObject h0 = As<DatabaseObject>(Method(eng, "CreateDatabase", host, DbLangGeneral, version));
-        if (!mdb)
-        {
-            DispatchObject lk0 = As<DispatchObject>(Method(h0, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
-            DefinitionCollection tds0 = As<DefinitionCollection>(Get(h0, "TableDefs"));
-            Assert.Null(Method(tds0, "Append", lk0).Failure);
-            Assert.Null(Method(tds0, "Refresh").Failure);
-            Assert.Equal(1073741824, IntOf(Get(lk0, "Attributes")));
-            Assert.Equal($";DATABASE={src}", TextOf(Get(lk0, "Connect")));
-            Assert.Equal("SrcT", TextOf(Get(lk0, "SourceTableName")));
-        }
-        else
-        {
-            // Negative boundary: Jet 4 MDB CreateLinkedTable on an exclusive CreateDatabase session stays refused by SchemaWriter.
-            DispatchObject lkExcl = As<DispatchObject>(Method(h0, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
-            DefinitionCollection tdsExcl = As<DefinitionCollection>(Get(h0, "TableDefs"));
-            CallResult exclRes = Method(tdsExcl, "Append", lkExcl);
-            Assert.NotNull(exclRes.Failure);
-            Assert.Equal(FailureKind.NotImplemented, exclRes.Failure!.Kind);
-        }
+        DispatchObject lk0 = As<DispatchObject>(Method(h0, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
+        DefinitionCollection tds0 = As<DefinitionCollection>(Get(h0, "TableDefs"));
+        Assert.Null(Method(tds0, "Append", lk0).Failure);
+        Assert.Null(Method(tds0, "Refresh").Failure);
+        Assert.Equal(1073741824, IntOf(Get(lk0, "Attributes")));
+        Assert.Equal($";DATABASE={src}", TextOf(Get(lk0, "Connect")));
+        Assert.Equal("SrcT", TextOf(Get(lk0, "SourceTableName")));
         Assert.Null(Method(h0, "Close").Failure);
 
         // Phase 1: SQL IN-clause error parity on BOTH ACCDB and Jet 4 MDB (0d00124a46.a1 calls 37-43, 154-160).
         DatabaseObject h1 = As<DatabaseObject>(Method(eng, "OpenDatabase", host, false, false));
-        if (mdb)
-        {
-            // Jet 4 MDB shared-session CreateLinkedTable (0d00124a46.a1 calls 197-200; exclusive mh0 calls 134-140 stay refused above).
-            DispatchObject lkMdb = As<DispatchObject>(Method(h1, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
-            DefinitionCollection tdsMdb = As<DefinitionCollection>(Get(h1, "TableDefs"));
-            Assert.Null(Method(tdsMdb, "Append", lkMdb).Failure);
-            Assert.Null(Method(tdsMdb, "Refresh").Failure);
-            Assert.Equal(1073741824, IntOf(Get(lkMdb, "Attributes")));
-            Assert.Equal($";DATABASE={src}", TextOf(Get(lkMdb, "Connect")));
-            Assert.Equal("SrcT", TextOf(Get(lkMdb, "SourceTableName")));
-        }
         string missing = TempPath($"q97-p3-missing{ext}");
         AssertDaoError(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '{src}' ORDER BY Id", 4), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
         AssertDaoError(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '{src}' ORDER BY Id", 2), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
@@ -816,16 +793,25 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
         DatabaseObject seed = As<DatabaseObject>(Method(eng, "CreateDatabase", path, DbLangGeneral, DbVersion120));
         Assert.Null(Method(seed, "Execute", "CREATE TABLE TAttached (Id LONG, X LONG)", DbFailOnError).Failure);
 
-        // Document negative boundary: exclusive CreateDatabase session TIifDv stays refused in SchemaWriter.
+        // Exclusive CreateDatabase session Long + Long DefaultValue is admitted per bf094a5daa.a1 call 133;
+        // unrecorded exclusive Long + Byte remains refused in SchemaWriter.
         DispatchObject exclTd = As<DispatchObject>(Method(seed, "CreateTableDef", "TIifDvExcl"));
         DispatchObject exclFs = As<DispatchObject>(Get(exclTd, "Fields"));
         Assert.Null(Method(exclFs, "Append", As<DispatchObject>(Method(exclTd, "CreateField", "Id", 4))).Failure);
         DispatchObject exclX = As<DispatchObject>(Method(exclTd, "CreateField", "X", 4));
         Assert.Null(Put(exclX, "DefaultValue", "=IIf(False, 1)").Failure);
         Assert.Null(Method(exclFs, "Append", exclX).Failure);
-        CallResult exclAppend = Method(As<DefinitionCollection>(Get(seed, "TableDefs")), "Append", exclTd);
-        Assert.NotNull(exclAppend.Failure);
-        Assert.Equal(FailureKind.NotImplemented, exclAppend.Failure!.Kind);
+        Assert.Null(Method(As<DefinitionCollection>(Get(seed, "TableDefs")), "Append", exclTd).Failure);
+
+        DispatchObject negTd = As<DispatchObject>(Method(seed, "CreateTableDef", "TIifByteExcl"));
+        DispatchObject negFs = As<DispatchObject>(Get(negTd, "Fields"));
+        Assert.Null(Method(negFs, "Append", As<DispatchObject>(Method(negTd, "CreateField", "Id", 4))).Failure);
+        DispatchObject negB = As<DispatchObject>(Method(negTd, "CreateField", "B", 2));
+        Assert.Null(Put(negB, "DefaultValue", "1").Failure);
+        Assert.Null(Method(negFs, "Append", negB).Failure);
+        CallResult negAppend = Method(As<DefinitionCollection>(Get(seed, "TableDefs")), "Append", negTd);
+        Assert.NotNull(negAppend.Failure);
+        Assert.Equal(FailureKind.NotImplemented, negAppend.Failure!.Kind);
         Assert.Null(Method(seed, "Close").Failure);
 
         DatabaseObject db = As<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));

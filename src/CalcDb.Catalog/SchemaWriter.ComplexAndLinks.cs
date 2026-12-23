@@ -67,9 +67,12 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(file, default, _pageCount);
         }
-        if (isJet4Mdb && (request.SavePassword || request.Connect is not null || workspace.IsExclusiveSession(_cache)))
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1 call 136
+        // mdb-host-after-link exclusive, call 199 mdb-host-after-relink shared): plain ;DATABASE=... links on Jet 4 MDB
+        // are recorded for both exclusive and shared sessions.
+        if (isJet4Mdb && (request.SavePassword || request.Connect is not null))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable on Jet 4 MDB with SavePassword, explicit Connect, or an exclusive session is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records plain ;DATABASE=... links in a shared session)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable on Jet 4 MDB with SavePassword or explicit Connect is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records plain ;DATABASE=... links)"), default, _pageCount);
         }
         if (workspace.Depth > 0)
         {

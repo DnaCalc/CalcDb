@@ -282,9 +282,11 @@ public sealed class Wave139DdlPkFkCalcCompactTests
             new NewDatabaseRequest(FileFormat.Jet4, NewDatabaseRequest.GeneralLegacySort, 1252, FixedDateBits), D);
         using (var dbMdb = new WritableSqlFixture(mdb))
         {
-            // Jet 4 MDB keeps Short PK, Guid PK, 3-col PK, numeric NOT NULL, and FK with secondary index gated.
+            // Jet 4 MDB keeps unnamed Short/Guid PK (single-column named SQL Short/Guid PK is recorded in
+            // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb e0c88af29b.a1 P_Int, P_Guid),
+            // 3-col PK, numeric NOT NULL, and FK with secondary index gated.
             ExecNotModelled(dbMdb, "CREATE TABLE MShort (Code SHORT PRIMARY KEY, Label TEXT(10))");
-            ExecNotModelled(dbMdb, "CREATE TABLE MGuid (GID GUID CONSTRAINT PK_MG PRIMARY KEY, Label TEXT(10))");
+            ExecNotModelled(dbMdb, "CREATE TABLE MGuid (GID GUID PRIMARY KEY, Label TEXT(10))");
             ExecNotModelled(dbMdb, "CREATE TABLE M3 (A LONG, B SHORT, C TEXT(10), CONSTRAINT PK_M3 PRIMARY KEY (A, B, C))");
             ExecNotModelled(dbMdb, "CREATE TABLE MDblNn (X DOUBLE NOT NULL)");
             ExecNotModelled(dbMdb, "CREATE TABLE MByteNn (X BYTE NOT NULL)");

@@ -448,6 +448,8 @@ public sealed class ExplicitFrame
 
     internal HashSet<(PageCache Cache, uint TableDefPage)>? StatementTableDefPages { get; set; }
 
+    internal HashSet<(PageCache Cache, ulong Page)>? LockedDataPages { get; set; }
+
     internal bool HasAutoNumberTarget { get; set; }
 
     internal bool HasGeneratedAutoNumber { get; set; }
@@ -717,7 +719,8 @@ public sealed class ExplicitFrame
         HasGeneratedAutoNumber,
         RolledBackGlobalMapAllocations is { Count: > 0 } ? [.. RolledBackGlobalMapAllocations] : null,
         InitialExplicitCounters is { Count: > 0 } ? new Dictionary<AutoNumberCounter, long>(InitialExplicitCounters, ReferenceEqualityComparer.Instance) : null,
-        PendingCounterReseed);
+        PendingCounterReseed,
+        LockedDataPages is { Count: > 0 } ? [.. LockedDataPages] : null);
 
     internal void RestoreCheckpoint(StatementFrameCheckpoint checkpoint)
     {
@@ -739,6 +742,7 @@ public sealed class ExplicitFrame
             ? null
             : new Dictionary<AutoNumberCounter, long>(checkpoint.InitialExplicitCounters, ReferenceEqualityComparer.Instance);
         PendingCounterReseed = checkpoint.PendingCounterReseed;
+        LockedDataPages = checkpoint.LockedDataPages is null ? null : [.. checkpoint.LockedDataPages];
     }
 }
 
@@ -753,7 +757,8 @@ internal sealed record StatementFrameCheckpoint(
     bool HasGeneratedAutoNumber,
     HashSet<PageCache>? RolledBackGlobalMapAllocations,
     Dictionary<AutoNumberCounter, long>? InitialExplicitCounters,
-    (AutoNumberCounter Counter, long Value)? PendingCounterReseed);
+    (AutoNumberCounter Counter, long Value)? PendingCounterReseed,
+    HashSet<(PageCache Cache, ulong Page)>? LockedDataPages);
 
 /// <summary>
 /// The AutoNumber a transaction level consumed in one table (R-FMT-2 Generated values), persisted to TableDef 0x14 by
@@ -1116,6 +1121,76 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
     /// so the DAO adapter advances its stored-counter floor only when the value actually reaches the file (CUR-EDIT).
     /// </summary>
     public Action<PageCache, uint, uint>? AutoNumberPublished { get; set; }
+
+    /// <summary>ACE default <c>dbMaxLocksPerFile</c> (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb 53113f13f1.a1 call 132).</summary>
+    public const int DefaultMaxLocksPerFile = 9500;
+
+    /// <summary>
+    /// Base non-data-page lock overhead held by a bulk <c>UPDATE</c> statement (TableDef + map/header + index/cursor;
+    /// matches all five ACE 16 data points: <c>evidence/r-txn-1b/implicit-exhaustion-failonerror</c> and
+    /// <c>evidence/r-txn-1b/implicit-exhaustion-nofail</c> <c>Big</c> 2 data pages + 3 = 5 -&gt; 510 rows;
+    /// <c>evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb</c> <c>53113f13f1.a1</c>
+    /// <c>ML</c> 2 + 3 = 5 &lt;= 20, <c>MLW</c> 17 + 3 = 20 -&gt; 22 rows, <c>MLW</c> 47 + 3 = 50 -&gt; 62 rows,
+    /// and <c>MLW</c> transactional <c>Edit</c> 2 + 3 = 5).
+    /// </summary>
+    public const int BulkUpdateBaseLockCount = 3;
+
+    private int _maxLocksPerFile = DefaultMaxLocksPerFile;
+
+    /// <summary>
+    /// Per-file lock limit configured via <c>DBEngine.SetOption(dbMaxLocksPerFile=62, value)</c>
+    /// (II-09 §26, <c>R-LOCK-1</c>). Non-positive values restore <see cref="DefaultMaxLocksPerFile"/>.
+    /// </summary>
+    public int MaxLocksPerFile
+    {
+        get => _maxLocksPerFile;
+        set => _maxLocksPerFile = value > 0 ? value : DefaultMaxLocksPerFile;
+    }
+
+    /// <summary>
+    /// Collects the distinct data pages already locked across active <c>BeginTrans</c> frames for <paramref name="cache"/>
+    /// so a subsequent SQL <c>UPDATE</c> inside the same transaction enforces <see cref="MaxLocksPerFile"/> cumulatively.
+    /// </summary>
+    public HashSet<ulong> SnapshotTxnLockedDataPages(PageCache? cache)
+    {
+        HashSet<ulong> pages = [];
+        if (cache is null || _frames.Count == 0)
+        {
+            return pages;
+        }
+        foreach (ExplicitFrame frame in _frames)
+        {
+            if (frame.LockedDataPages is { Count: > 0 } framePages)
+            {
+                foreach ((PageCache c, ulong p) in framePages)
+                {
+                    if (ReferenceEquals(c, cache))
+                    {
+                        pages.Add(p);
+                    }
+                }
+            }
+        }
+        return pages;
+    }
+
+    /// <summary>
+    /// Records data pages locked by a succeeding SQL <c>UPDATE</c> inside an active <c>BeginTrans</c> level
+    /// so later statements in the transaction count them against <see cref="MaxLocksPerFile"/>.
+    /// </summary>
+    public void RecordTxnLockedDataPages(PageCache? cache, IEnumerable<ulong> pages)
+    {
+        if (cache is null || _frames.Count == 0)
+        {
+            return;
+        }
+        ExplicitFrame top = _frames[^1];
+        top.LockedDataPages ??= [];
+        foreach (ulong page in pages)
+        {
+            top.LockedDataPages.Add((cache, page));
+        }
+    }
 
     /// <summary>Whether a SQL action statement is open (<see cref="BeginStatement"/>): its changes publish at its end.</summary>
     public bool InStatement => _statement is not null;
@@ -2953,6 +3028,11 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             {
                 parent.StatementTableDefPages ??= [];
                 parent.StatementTableDefPages.UnionWith(sidePages);
+            }
+            if (top.LockedDataPages is { Count: > 0 } lockedDataPages)
+            {
+                parent.LockedDataPages ??= [];
+                parent.LockedDataPages.UnionWith(lockedDataPages);
             }
             if (top.RolledBackGlobalMapAllocations is { Count: > 0 } rolledAlloc)
             {
