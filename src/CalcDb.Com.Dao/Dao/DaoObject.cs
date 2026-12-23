@@ -151,6 +151,9 @@ internal static class DaoErrors
     /// <summary>3368 (r-q47-bigint-expr-edges/rel-mismatch-3368-*: enforced Relations.Append with mismatched field types).</summary>
     public const string RelationTypeMismatch = "Relationship must be on the same number of fields with the same data types.";
 
+    /// <summary>3609 (evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb e0c88af29b.a1 calls 186, 348: Relations.Append referencing primary columns without a matching unique index).</summary>
+    public const string NoUniqueReferencedIndex = "No unique index found for the referenced field of the primary table.";
+
     /// <summary>3201 (r-q46-dao-ddl-multi/rel-errors-*, r-cat-1b/rel-append-over-existing-orphans: orphan child row).</summary>
     public static string RelatedRecordRequired(string parentTable) => $"You cannot add or change a record because a related record is required in table '{parentTable}'.";
 

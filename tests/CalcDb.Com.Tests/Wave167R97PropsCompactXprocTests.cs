@@ -6,6 +6,7 @@ using CalcDb.Com.Declarations;
 using CalcDb.Com.Host;
 using CalcDb.Foundation;
 using CalcDb.Values;
+using System.Text.Json;
 
 namespace CalcDb.Com.Tests;
 
@@ -562,10 +563,30 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
             Assert.Equal($";DATABASE={src}", TextOf(Get(lk0, "Connect")));
             Assert.Equal("SrcT", TextOf(Get(lk0, "SourceTableName")));
         }
+        else
+        {
+            // Negative boundary: Jet 4 MDB CreateLinkedTable on an exclusive CreateDatabase session stays refused by SchemaWriter.
+            DispatchObject lkExcl = As<DispatchObject>(Method(h0, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
+            DefinitionCollection tdsExcl = As<DefinitionCollection>(Get(h0, "TableDefs"));
+            CallResult exclRes = Method(tdsExcl, "Append", lkExcl);
+            Assert.NotNull(exclRes.Failure);
+            Assert.Equal(FailureKind.NotImplemented, exclRes.Failure!.Kind);
+        }
         Assert.Null(Method(h0, "Close").Failure);
 
         // Phase 1: SQL IN-clause error parity on BOTH ACCDB and Jet 4 MDB (0d00124a46.a1 calls 37-43, 154-160).
         DatabaseObject h1 = As<DatabaseObject>(Method(eng, "OpenDatabase", host, false, false));
+        if (mdb)
+        {
+            // Jet 4 MDB shared-session CreateLinkedTable (0d00124a46.a1 calls 134-140, 197-200).
+            DispatchObject lkMdb = As<DispatchObject>(Method(h1, "CreateTableDef", "LnkT", 0, "SrcT", $";DATABASE={src}"));
+            DefinitionCollection tdsMdb = As<DefinitionCollection>(Get(h1, "TableDefs"));
+            Assert.Null(Method(tdsMdb, "Append", lkMdb).Failure);
+            Assert.Null(Method(tdsMdb, "Refresh").Failure);
+            Assert.Equal(1073741824, IntOf(Get(lkMdb, "Attributes")));
+            Assert.Equal($";DATABASE={src}", TextOf(Get(lkMdb, "Connect")));
+            Assert.Equal("SrcT", TextOf(Get(lkMdb, "SourceTableName")));
+        }
         string missing = TempPath($"q97-p3-missing{ext}");
         AssertDaoError(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '{src}' ORDER BY Id", 4), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
         AssertDaoError(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '{src}' ORDER BY Id", 2), 3251, "DAO.Database", DaoErrors.NotSupportedForType);
@@ -584,9 +605,6 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
         if (mdb)
         {
             AssertNotModelled(Method(h1, "OpenRecordset", $"SELECT * FROM SrcT IN '' [;DATABASE={src}] ORDER BY Id", 4), "NotModelled.ExternalSource");
-            // Jet 4 MDB linked-table catalog append/refresh is gated in CalcDb.Catalog/SchemaWriter.
-            Assert.Null(Method(h1, "Close").Failure);
-            return;
         }
 
         // Gate 4 Major 3: Index.CreateProperty on a linked TableDef is refused as NotModelled.LinkedTable.
@@ -650,5 +668,318 @@ public sealed unsafe class Wave167R97PropsCompactXprocTests : IDisposable
         Assert.Equal([10, 100, "ten", "ex10"], rows2[0]);
         Assert.Equal([20, 200, "twenty", "ex20"], rows2[1]);
         Assert.Null(Method(h2, "Close").Failure);
+    }
+
+    [Fact]
+    public void Plaintext_Ace2010_after_dropping_calculated_column_compacts_to_Ace2007_matches_r_q97_call59()
+    {
+        // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 call 59).
+        DBEngineObject eng = CreateEngine();
+        string src = TempPath("q97-p1-accdb-src.accdb");
+        string dst = TempPath("q97-p1-accdb-plain.accdb");
+        string dstBlocked = TempPath("q97-p1-accdb-blocked.accdb");
+
+        // Replay the exact kept accdb-before-compact plaintext Ace2010 (03 00) image after dropping Tags & CalcV.
+        byte[] beforeCompact = ReadEvidenceSnapshot(
+            "r-q97-ready-gate",
+            "compact-repair-and-encrypted-compact-kept-pages-accdb-mdb",
+            "accdb-before-compact");
+        Assert.Equal(0x03, beforeCompact[0x14]);
+        Assert.Equal(0x00, beforeCompact[0x15]);
+        File.WriteAllBytes(src, beforeCompact);
+
+        // Negative boundaries on post-drop plaintext Ace2010: Options=0 (target Ace2010) -> NotModelled.CompactSourceFormat;
+        // Options=256 -> NotModelled.CompactAce2010.
+        AssertNotModelled(Method(eng, "CompactDatabase", src, dstBlocked, DbLangGeneral, 0), "NotModelled.CompactSourceFormat");
+        AssertNotModelled(Method(eng, "CompactDatabase", src, dstBlocked, DbLangGeneral, 256), "NotModelled.CompactAce2010");
+        Assert.False(File.Exists(dstBlocked));
+
+        // Positive check (b99afe390d.a1 call 59): plaintext Ace2010 with 0 calc/complex columns compacts cleanly to Ace2007 (128).
+        Assert.Null(Method(eng, "CompactDatabase", src, dst, DbLangGeneral, DbVersion120).Failure);
+        byte[] compactedBytes = File.ReadAllBytes(dst);
+        Assert.Equal(0x02, compactedBytes[0x14]);
+        Assert.Equal(0x00, compactedBytes[0x15]);
+
+        DatabaseObject dbOut = As<DatabaseObject>(Method(eng, "OpenDatabase", dst, false, false));
+        Assert.Equal("12.0", TextOf(Get(dbOut, "Version")));
+        Assert.Equal(1033, IntOf(Get(dbOut, "CollatingOrder")));
+        List<object?[]> rows = ReadAllRows(dbOut, "SELECT ID, K, V, Len(M) FROM T ORDER BY ID");
+        Assert.Equal(4, rows.Count);
+        Assert.Equal([1, "äpfel", 10, 2600], rows[0]);
+        Assert.Equal([2, "apfel", 20, 2600], rows[1]);
+        Assert.Equal([3, "straße", 30, 2600], rows[2]);
+        Assert.Equal([4, "strasse", 40, 2600], rows[3]);
+        Assert.Null(Method(dbOut, "Close").Failure);
+
+        // Negative boundary: plaintext Ace2010 that STILL has a calculated column stays refused by DatabaseCompactor
+        // with NotModelled.CompactSourceFormat even when Options=128.
+        string activeCalcPath = TempPath("q97-p1-accdb-active-calc.accdb");
+        DatabaseObject dbCalc = As<DatabaseObject>(Method(eng, "CreateDatabase", activeCalcPath, DbLangGeneral, DbVersion120));
+        DefinitionCollection tds = As<DefinitionCollection>(Get(dbCalc, "TableDefs"));
+        DispatchObject tdCalc = As<DispatchObject>(Method(dbCalc, "CreateTableDef", "TCalc"));
+        DispatchObject calcFields = As<DispatchObject>(Get(tdCalc, "Fields"));
+        Assert.Null(Method(calcFields, "Append", As<DispatchObject>(Method(tdCalc, "CreateField", "ID", 4))).Failure);
+        DispatchObject calcField = As<DispatchObject>(Method(tdCalc, "CreateField", "CalcV", 4));
+        Assert.Null(Put(calcField, "Expression", "[ID] * 2").Failure);
+        Assert.Null(Method(calcFields, "Append", calcField).Failure);
+        Assert.Null(Method(tds, "Append", tdCalc).Failure);
+        Assert.Null(Method(dbCalc, "Close").Failure);
+
+        byte[] activeCalcBytes = File.ReadAllBytes(activeCalcPath);
+        Assert.Equal(0x03, activeCalcBytes[0x14]);
+        Assert.Equal(0x00, activeCalcBytes[0x15]);
+        AssertNotModelled(Method(eng, "CompactDatabase", activeCalcPath, dstBlocked, DbLangGeneral, DbVersion120), "NotModelled.CompactSourceFormat");
+        AssertNotModelled(Method(eng, "CompactDatabase", activeCalcPath, dstBlocked, DbLangGeneral, 0), "NotModelled.CompactSourceFormat");
+        Assert.False(File.Exists(dstBlocked));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Relations_Append_type_pairs_and_3609_parity_matches_r_q97_part_b(bool mdb)
+    {
+        // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1 Part B:
+        // ACCDB calls 116-205, Jet 4 MDB calls 278-368; 3609 on calls 186 & 348).
+        DBEngineObject eng = CreateEngine();
+        string path = TempPath(mdb ? "q97-p4-rel.mdb" : "q97-p4-rel.accdb");
+        byte[] relBefore = ReadEvidenceSnapshot(
+            "r-q97-ready-gate",
+            "xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb",
+            mdb ? "mdb-rel-before" : "accdb-rel-before");
+        File.WriteAllBytes(path, relBefore);
+
+        DatabaseObject db = As<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));
+        DefinitionCollection rels = As<DefinitionCollection>(Get(db, "Relations"));
+
+        CallResult AppendRel(string name, string primary, string foreign, string pField, string fField)
+        {
+            DispatchObject rl = As<DispatchObject>(Method(db, "CreateRelation", name, primary, foreign, 0));
+            DispatchObject rf = As<DispatchObject>(Method(rl, "CreateField", pField));
+            Assert.Null(Put(rf, "ForeignName", fField).Failure);
+            DispatchObject rfs = As<DispatchObject>(Get(rl, "Fields"));
+            Assert.Null(Method(rfs, "Append", rf).Failure);
+            return Method(rels, "Append", rl);
+        }
+
+        // Negative boundary: 3609 before any MSysRelationships row / page-1 reservation exists stays refused by SchemaWriter.
+        CallResult early3609 = AppendRel("R_MismatchEarly", "P_Comp", "Child", "A", "FL");
+        Assert.NotNull(early3609.Failure);
+        Assert.Equal(FailureKind.NotImplemented, early3609.Failure!.Kind);
+
+        Assert.Null(AppendRel("R_Long_Long", "P_Long", "Child", "ID", "FL").Failure);
+        AssertDaoError(AppendRel("R_Long_Int", "P_Long", "Child", "ID", "FI"), 3368, "DAO.Relations", DaoErrors.RelationTypeMismatch);
+        AssertDaoError(AppendRel("R_Long_Text", "P_Long", "Child", "ID", "FT10"), 3368, "DAO.Relations", DaoErrors.RelationTypeMismatch);
+        Assert.Null(AppendRel("R_Int_Int", "P_Int", "Child", "ID", "FI").Failure);
+        Assert.Null(AppendRel("R_Text10_Text20", "P_Text10", "Child", "ID", "FT20").Failure);
+        Assert.Null(AppendRel("R_Guid_Guid", "P_Guid", "Child", "ID", "FG").Failure);
+        Assert.Null(AppendRel("R_Counter_Long", "P_Counter", "Child", "ID", "FL").Failure);
+
+        // e0c88af29b.a1 calls 186 (ACCDB) & 348 (MDB): referencing subset A of composite PK (A, B) fails DAO 3609
+        // (0x800A0E19, DAO.Relations, jeterr40.chm, 5003609, no IErrorInfo).
+        CallResult res3609 = AppendRel("R_MismatchCnt", "P_Comp", "Child", "A", "FL");
+        AssertDaoError(res3609, 3609, "DAO.Relations", DaoErrors.NoUniqueReferencedIndex);
+        Assert.Equal(unchecked((int)0x800A0E19), res3609.Failure!.Scode);
+        Assert.Equal("jeterr40.chm", res3609.Failure.HelpFile);
+        Assert.Equal(5003609, res3609.Failure.HelpContext);
+        Assert.False(res3609.Failure.PublishesErrorInfo);
+
+        AssertDaoError(AppendRel("R_Long_Long", "P_Long", "Child", "ID", "FL"), 3012, "DAO.Relations", DaoErrors.ObjectExists("R_Long_Long"));
+        DispatchObject zeroRel = As<DispatchObject>(Method(db, "CreateRelation", "R_ZeroFields", "P_Long", "Child", 0));
+        AssertDaoError(Method(rels, "Append", zeroRel), 3366, "DAO.Relations", DaoErrors.RelationNoFields);
+
+        Assert.Null(Method(rels, "Refresh").Failure);
+        Assert.Equal(5, IntOf(Get(rels, "Count")));
+        Assert.Null(Method(db, "Close").Failure);
+
+        // Negative boundary: 3609 in an exclusive session stays refused by SchemaWriter.
+        DatabaseObject exclDb = As<DatabaseObject>(Method(eng, "OpenDatabase", path, true, false));
+        DefinitionCollection exclRels = As<DefinitionCollection>(Get(exclDb, "Relations"));
+        DispatchObject exclRl = As<DispatchObject>(Method(exclDb, "CreateRelation", "R_ExclMismatch", "P_Comp", "Child", 0));
+        DispatchObject exclRf = As<DispatchObject>(Method(exclRl, "CreateField", "A"));
+        Assert.Null(Put(exclRf, "ForeignName", "FL").Failure);
+        Assert.Null(Method(As<DispatchObject>(Get(exclRl, "Fields")), "Append", exclRf).Failure);
+        CallResult excl3609 = Method(exclRels, "Append", exclRl);
+        Assert.NotNull(excl3609.Failure);
+        Assert.Equal(FailureKind.NotImplemented, excl3609.Failure!.Kind);
+        Assert.Null(Method(exclDb, "Close").Failure);
+    }
+
+    [Fact]
+    public void TwoArg_IIf_and_host_clock_DefaultValue_ValidationRule_shared_COM_parity_matches_r_q95()
+    {
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 122-280).
+        // Shared-session replay of TIifDv, TIifVr, TDvShortDate/Now/Time, TDvDouble, TDvCur, TDvText plus attached-field puts
+        // (exclusive-session Long+Long/Short/Double/Currency TableDefs.Append remains gated in CalcDb.Catalog/SchemaWriter).
+        DBEngineObject eng = CreateEngine();
+        string path = TempPath("q95-p4-values.accdb");
+
+        DatabaseObject seed = As<DatabaseObject>(Method(eng, "CreateDatabase", path, DbLangGeneral, DbVersion120));
+        Assert.Null(Method(seed, "Execute", "CREATE TABLE TAttached (Id LONG, X LONG)", DbFailOnError).Failure);
+
+        // Document negative boundary: exclusive CreateDatabase session TIifDv stays refused in SchemaWriter.
+        DispatchObject exclTd = As<DispatchObject>(Method(seed, "CreateTableDef", "TIifDvExcl"));
+        DispatchObject exclFs = As<DispatchObject>(Get(exclTd, "Fields"));
+        Assert.Null(Method(exclFs, "Append", As<DispatchObject>(Method(exclTd, "CreateField", "Id", 4))).Failure);
+        DispatchObject exclX = As<DispatchObject>(Method(exclTd, "CreateField", "X", 4));
+        Assert.Null(Put(exclX, "DefaultValue", "=IIf(False, 1)").Failure);
+        Assert.Null(Method(exclFs, "Append", exclX).Failure);
+        CallResult exclAppend = Method(As<DefinitionCollection>(Get(seed, "TableDefs")), "Append", exclTd);
+        Assert.NotNull(exclAppend.Failure);
+        Assert.Equal(FailureKind.NotImplemented, exclAppend.Failure!.Kind);
+        Assert.Null(Method(seed, "Close").Failure);
+
+        DatabaseObject db = As<DatabaseObject>(Method(eng, "OpenDatabase", path, false, false));
+        DefinitionCollection tdefs = As<DefinitionCollection>(Get(db, "TableDefs"));
+
+        CallResult AppendTwoColTable(string name, int colType, string colName, string? defaultValue = null, string? validationRule = null)
+        {
+            DispatchObject td = As<DispatchObject>(Method(db, "CreateTableDef", name));
+            DispatchObject fs = As<DispatchObject>(Get(td, "Fields"));
+            Assert.Null(Method(fs, "Append", As<DispatchObject>(Method(td, "CreateField", "Id", 4))).Failure);
+            DispatchObject fc = As<DispatchObject>(Method(td, "CreateField", colName, colType));
+            if (defaultValue is not null)
+            {
+                Assert.Null(Put(fc, "DefaultValue", defaultValue).Failure);
+            }
+            if (validationRule is not null)
+            {
+                Assert.Null(Put(fc, "ValidationRule", validationRule).Failure);
+            }
+            Assert.Null(Method(fs, "Append", fc).Failure);
+            return Method(tdefs, "Append", td);
+        }
+
+        // Calls 123-139: TIifDv (DefaultValue = "=IIf(False, 1)" -> NULL).
+        Assert.Null(AppendTwoColTable("TIifDv", 4, "X", defaultValue: "=IIf(False, 1)").Failure);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TIifDv (Id) VALUES (1)", DbFailOnError).Failure);
+        List<object?[]> idvRows = ReadAllRows(db, "SELECT Id, X FROM TIifDv");
+        Assert.Single(idvRows);
+        Assert.Equal([1, null], idvRows[0]);
+
+        // Calls 140-152: TIifVr (ValidationRule = "IIf(False, 1)" -> NULL admits row).
+        Assert.Null(AppendTwoColTable("TIifVr", 4, "X", validationRule: "IIf(False, 1)").Failure);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TIifVr (Id, X) VALUES (1, 10)", DbFailOnError).Failure);
+        List<object?[]> ivrRows = ReadAllRows(db, "SELECT Id, X FROM TIifVr");
+        Assert.Single(ivrRows);
+        Assert.Equal([1, 10], ivrRows[0]);
+
+        // Calls 153-178: TDvShortDate (=Date()) & TDvShortNow (=Now()) fail DAO 6 ("Overflow", DAO.Field, no IErrorInfo).
+        foreach ((string tbl, string expr) in new[] { ("TDvShortDate", "=Date()"), ("TDvShortNow", "=Now()") })
+        {
+            CallResult ovf = AppendTwoColTable(tbl, 3, "S", defaultValue: expr);
+            AssertDaoError(ovf, 6, "DAO.Field", "Overflow");
+            Assert.Equal(unchecked((int)0x800A0006), ovf.Failure!.Scode);
+            Assert.Null(ovf.Failure.HelpFile);
+            Assert.Equal(-1, ovf.Failure.HelpContext);
+            Assert.False(ovf.Failure.PublishesErrorInfo);
+            AssertDaoError(Method(db, "Execute", $"INSERT INTO {tbl} (Id) VALUES (1)", DbFailOnError), 3192, "DAO.Database");
+        }
+
+        // Calls 179-203: TDvShortTime (=Time(), =#12:00:00#, =#12:00:01#).
+        DispatchObject tdSt = As<DispatchObject>(Method(db, "CreateTableDef", "TDvShortTime"));
+        DispatchObject fsSt = As<DispatchObject>(Get(tdSt, "Fields"));
+        Assert.Null(Method(fsSt, "Append", As<DispatchObject>(Method(tdSt, "CreateField", "Id", 4))).Failure);
+        foreach ((string col, string expr) in new[] { ("S", "=Time()"), ("SNoon", "=#12:00:00#"), ("SPm", "=#12:00:01#") })
+        {
+            DispatchObject f = As<DispatchObject>(Method(tdSt, "CreateField", col, 3));
+            Assert.Null(Put(f, "DefaultValue", expr).Failure);
+            Assert.Null(Method(fsSt, "Append", f).Failure);
+        }
+        Assert.Null(Method(tdefs, "Append", tdSt).Failure);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TDvShortTime (Id) VALUES (1)", DbFailOnError).Failure);
+        List<object?[]> stRows = ReadAllRows(db, "SELECT Id, VarType(S) AS vt, (S = CInt(Time())) AS eq_cint, SNoon, SPm FROM TDvShortTime");
+        Assert.Single(stRows);
+        Assert.Equal([1, 2, -1, 0, 1], stRows[0]);
+
+        // Calls 204-228: TDvDouble.
+        DispatchObject tdDbl = As<DispatchObject>(Method(db, "CreateTableDef", "TDvDouble"));
+        DispatchObject fsDbl = As<DispatchObject>(Get(tdDbl, "Fields"));
+        Assert.Null(Method(fsDbl, "Append", As<DispatchObject>(Method(tdDbl, "CreateField", "Id", 4))).Failure);
+        foreach ((string col, string expr) in new[] { ("DDate", "=Date()"), ("DNow", "=Now()"), ("DTime", "=Time()") })
+        {
+            DispatchObject f = As<DispatchObject>(Method(tdDbl, "CreateField", col, 7));
+            Assert.Null(Put(f, "DefaultValue", expr).Failure);
+            Assert.Null(Method(fsDbl, "Append", f).Failure);
+        }
+        Assert.Null(Method(tdefs, "Append", tdDbl).Failure);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TDvDouble (Id) VALUES (1)", DbFailOnError).Failure);
+        List<object?[]> dblRows = ReadAllRows(db, "SELECT Id, VarType(DDate) AS vtd, VarType(DNow) AS vtn, VarType(DTime) AS vtt, (DDate = CDbl(Date())) AS d_eq, (Abs(DNow - CDbl(Now())) < 0.01) AS n_ok, (DTime >= 0 And DTime < 1) AS t_ok FROM TDvDouble");
+        Assert.Single(dblRows);
+        Assert.Equal([1, 5, 5, 5, -1, -1, -1], dblRows[0]);
+
+        // Calls 229-253: TDvCur.
+        DispatchObject tdCur = As<DispatchObject>(Method(db, "CreateTableDef", "TDvCur"));
+        DispatchObject fsCur = As<DispatchObject>(Get(tdCur, "Fields"));
+        Assert.Null(Method(fsCur, "Append", As<DispatchObject>(Method(tdCur, "CreateField", "Id", 4))).Failure);
+        foreach ((string col, string expr) in new[] { ("CDateCol", "=Date()"), ("CNowCol", "=Now()"), ("CTimeCol", "=Time()") })
+        {
+            DispatchObject f = As<DispatchObject>(Method(tdCur, "CreateField", col, 5));
+            Assert.Null(Put(f, "DefaultValue", expr).Failure);
+            Assert.Null(Method(fsCur, "Append", f).Failure);
+        }
+        Assert.Null(Method(tdefs, "Append", tdCur).Failure);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TDvCur (Id) VALUES (1)", DbFailOnError).Failure);
+        List<object?[]> curRows = ReadAllRows(db, "SELECT Id, VarType(CDateCol) AS vtd, VarType(CNowCol) AS vtn, VarType(CTimeCol) AS vtt, (CDateCol = CCur(Date())) AS d_eq, (Abs(CNowCol - CCur(Now())) < 0.01) AS n_ok, (CTimeCol >= 0 And CTimeCol < 1) AS t_ok FROM TDvCur");
+        Assert.Single(curRows);
+        Assert.Equal([1, 6, 6, 6, -1, -1, -1], curRows[0]);
+
+        // Calls 254-279: TDvText.
+        DispatchObject tdTxt = As<DispatchObject>(Method(db, "CreateTableDef", "TDvText"));
+        DispatchObject fsTxt = As<DispatchObject>(Get(tdTxt, "Fields"));
+        Assert.Null(Method(fsTxt, "Append", As<DispatchObject>(Method(tdTxt, "CreateField", "Id", 4))).Failure);
+        foreach ((string col, string expr) in new[] { ("TDate", "=Date()"), ("TNow", "=Now()"), ("TTime", "=Time()") })
+        {
+            DispatchObject f = As<DispatchObject>(Method(tdTxt, "CreateField", col, 10, 50));
+            Assert.Null(Put(f, "DefaultValue", expr).Failure);
+            Assert.Null(Method(fsTxt, "Append", f).Failure);
+        }
+        Assert.Null(Method(tdefs, "Append", tdTxt).Failure);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TDvText (Id) VALUES (1)", DbFailOnError).Failure);
+        List<object?[]> txtRows = ReadAllRows(db, "SELECT Id, VarType(TDate) AS vtd, VarType(TNow) AS vtn, VarType(TTime) AS vtt, (TDate = CStr(Date())) AS d_eq, IsDate(TNow) AS n_isdate, (Abs(CDate(TNow) - Now()) < 0.01) AS n_ok, IsDate(TTime) AS t_isdate, (Abs(CDate(TTime) - Time()) < 0.01) AS t_ok FROM TDvText");
+        Assert.Single(txtRows);
+        Assert.Equal([1, 8, 8, 8, -1, -1, -1, -1, -1], txtRows[0]);
+
+        // Attached-field puts + negative boundaries: attached DefaultValue/ValidationRule accept 2-arg IIf(False, 1),
+        // while TableDef.ValidationRule rejects 0-field constant "IIf(False, 1)" and non-Null 0-field field rule "IIf(True, 1)" refuses on INSERT.
+        TableDefObject attTd = As<TableDefObject>(Get(tdefs, "Item", "TAttached"));
+        DefinitionFieldObject attX = As<DefinitionFieldObject>(Get(As<DefinitionCollection>(Get(attTd, "Fields")), "Item", "X"));
+        Assert.Null(Put(attX, "DefaultValue", "=IIf(False, 1)").Failure);
+        Assert.Null(Put(attX, "ValidationRule", "IIf(False, 1)").Failure);
+        CallResult tblRuleRefusal = Put(attTd, "ValidationRule", "IIf(False, 1)");
+        Assert.NotNull(tblRuleRefusal.Failure);
+        Assert.Equal(FailureKind.NotImplemented, tblRuleRefusal.Failure!.Kind);
+        Assert.Null(Method(db, "Execute", "INSERT INTO TAttached (Id) VALUES (1)", DbFailOnError).Failure);
+        Assert.Equal([1, null], ReadAllRows(db, "SELECT Id, X FROM TAttached")[0]);
+
+        Assert.Null(AppendTwoColTable("TIifVrTrue", 4, "X", validationRule: "IIf(True, 1)").Failure);
+        CallResult trueRuleRes = Method(db, "Execute", "INSERT INTO TIifVrTrue (Id, X) VALUES (1, 10)", DbFailOnError);
+        AssertNotModelled(trueRuleRes, "NotModelled.Edit.Rule");
+        Assert.Contains("NotModelled.FieldRuleForm", trueRuleRes.Failure!.Description, StringComparison.Ordinal);
+        Assert.Null(Method(db, "Close").Failure);
+    }
+
+    private static byte[] ReadEvidenceSnapshot(string folder, string question, string label)
+    {
+        string dir = Path.Combine(DeclarationGenerationTests.Root(), "evidence", folder, question);
+        string recordPath = Directory.GetFiles(dir, "*.json").OrderBy(f => f, StringComparer.Ordinal).First();
+        using FileStream stream = File.OpenRead(recordPath);
+        using JsonDocument doc = JsonDocument.Parse(stream);
+        string? currentLabel = null;
+        foreach (JsonElement ev in doc.RootElement.GetProperty("capture").GetProperty("events").EnumerateArray())
+        {
+            string kind = ev.GetProperty("event").GetString()!;
+            if (kind == "files")
+            {
+                currentLabel = ev.GetProperty("label").GetString()!;
+            }
+            else if (kind == "handle"
+                && string.Equals(currentLabel, label, StringComparison.Ordinal)
+                && ev.TryGetProperty("op", out JsonElement op) && op.GetString() == "read"
+                && ev.TryGetProperty("bytes", out JsonElement bytesEl))
+            {
+                return Convert.FromHexString(bytesEl.GetString()!);
+            }
+        }
+        throw new InvalidOperationException($"Snapshot '{label}' not found in evidence/{folder}/{question}.");
     }
 }

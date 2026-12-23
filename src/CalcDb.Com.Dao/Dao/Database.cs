@@ -6144,6 +6144,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
                 3366 => relations.Fail(3366, DaoErrors.RelationNoFields),
                 3201 => relations.Fail(3201, DaoErrors.RelatedRecordRequired(draft.PrimaryTable)),
                 3368 => relations.Fail(3368, DaoErrors.RelationTypeMismatch),
+                // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1 calls 186, 348):
+                // Relations.Append referencing primary columns without a matching unique index fails DAO 3609 from DAO.Relations (no IErrorInfo).
+                3609 => relations.Fail(3609, DaoErrors.NoUniqueReferencedIndex),
                 _ => CallResult.Fail(Failure.NotImplemented("Relations.Append: " + refused.NotWritten)),
             };
         }

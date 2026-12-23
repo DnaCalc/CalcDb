@@ -863,10 +863,14 @@ internal sealed unsafe class DBEngineObject : DaoObject
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactEncryptDecrypt", $"CompactDatabase Jet 4 MDB to {targetFormat} with encrypt/decrypt option {optionFlags} is not recorded"));
         }
 
-        // Ace2010 sources are admitted for 3818 complex/calculated downgrade check to Jet 4 MDB (option 64; r-cplx-rebuild/compact-complex-fixtures),
-        // or when Agile-flagged (header byte 0x15 == 0x01 from ACCDB password encryption; a68320f3ea.a1 calls 95, 100 with Options=128).
+        // Ace2010 sources are admitted for:
+        // - 3818 complex/calculated downgrade check to Jet 4 MDB (option 64; r-cplx-rebuild/compact-complex-fixtures),
+        // - Agile-flagged encrypted ACCDBs (header byte 0x15 == 0x01; a68320f3ea.a1 calls 95, 100 with Options=128),
+        // - plaintext Ace2010 (03 00) -> Ace2007 (option 128; evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb
+        //   b99afe390d.a1 call 59), delegated to DatabaseCompactor.Compact so remaining calculated/complex/modern/backing
+        //   columns still fail NotModelled.CompactSourceFormat.
         bool srcIsAgileFlagged = srcProfile.Format == FileFormat.Ace2010 && srcBytes[FormatDescriptor.Jet4Family.Header.Version.Offset + 1] == 0x01;
-        if (srcProfile.Format == FileFormat.Ace2010 && targetFormat != FileFormat.Jet4 && !srcIsAgileFlagged)
+        if (srcProfile.Format == FileFormat.Ace2010 && targetFormat is not (FileFormat.Jet4 or FileFormat.Ace2007) && !srcIsAgileFlagged)
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.CompactSourceFormat", $"CompactDatabase source format {srcProfile.Format} is not recorded"));
         }
