@@ -234,6 +234,45 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
     private EditFrame? _frame;
     private HashSet<int>? _chunkAppendOrdinals;
     private bool _staleEditModeAfterCloneCloseAbort;
+    private ulong? _externalEditLockPage;
+    private int _pendingTxnEditLocks;
+
+    internal ulong TableDefPage => (ulong)(uint)_entry.Id;
+
+    internal bool IsLinked => _linkedTargetSession is not null;
+
+    private ComDatabaseSession TargetSession => _linkedTargetSession ?? Database.Session;
+
+    private void ReleaseExternalEditLock(bool transferToTransaction = false)
+    {
+        if (_externalEditLockPage is ulong lockedPage)
+        {
+            _externalEditLockPage = null;
+            if (transferToTransaction && Database.Workspace.Transactions.Depth > 0)
+            {
+                Database.Workspace.TrackTxnExternalPageLock(TargetSession, lockedPage);
+            }
+            else
+            {
+                TargetSession.ReleaseExternalPageLock(lockedPage);
+            }
+        }
+        if (_pendingTxnEditLocks > 0)
+        {
+            int count = _pendingTxnEditLocks;
+            _pendingTxnEditLocks = 0;
+            if (!transferToTransaction)
+            {
+                Database.Workspace.ReleaseTxnEditLocks(count);
+            }
+        }
+    }
+
+    private void DiscardEditFrame()
+    {
+        _frame?.Discard();
+        ReleaseExternalEditLock(transferToTransaction: false);
+    }
     private bool _readsNullAfterAddNewMoveZero;
     private bool _staleBofAfterSetIndex;
     private bool _staleEofAfterSetIndex;
@@ -1363,7 +1402,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         RecordMoveAfterEdit("Find");
         _lockEditsChangedDuringEdit = false;
-        _frame?.Discard(); // FindFirst and its siblings discard a pending edit (CUR-EDIT)
+        DiscardEditFrame(); // FindFirst and its siblings discard a pending edit (CUR-EDIT)
         DiscardComplexChildStage();
         _staleEditModeAfterCloneCloseAbort = false;
         FindResult result = criteria is null ? cursor.CriteriaFailed(direction) : cursor.Find(direction, criteria);
@@ -1456,7 +1495,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         }
         r._lockEditsChangedDuringEdit = false;
         wasAddNew = r._frame is { Mode: EditMode.AddNew };
-        r._frame?.Discard();
+        r.DiscardEditFrame();
         r.DiscardComplexChildStage();
         if (wasAddNew)
         {
@@ -1816,7 +1855,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     break;
                 }
                 _lockEditsChangedDuringEdit = false;
-                _frame?.Discard(); // the move discards the edit (EditMode 0 after, CancelUpdate 3020)
+                DiscardEditFrame(); // the move discards the edit (EditMode 0 after, CancelUpdate 3020)
                 DiscardComplexChildStage();
                 _readsNullAfterAddNewMoveZero = false;
                 rows++;
@@ -2017,12 +2056,66 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
         }
+        int editLockCost = 0;
+        if (frame.Updatable && Database.Workspace.Transactions.Depth > 0)
+        {
+            editLockCost = 1 + frame.Table.Semantics.Table.PhysicalIndexes.Count;
+            if (!Database.Workspace.TryReserveTxnEditLocks(editLockCost))
+            {
+                return Fail(3052, DaoErrors.MaxLocksExceeded);
+            }
+        }
+        ulong? acquiredExternalPage = null;
+        if (frame.Updatable
+            && frame.LockEdits
+            && TargetSession.HasExternalLockFile
+            && Cursor is IRowPositioned positionedRow
+            && positionedRow.CurrentRow is { } currentRow
+            && _externalEditLockPage != currentRow.Page)
+        {
+            if (!TargetSession.TryAcquireExternalPageLock(currentRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+            {
+                if (editLockCost > 0)
+                {
+                    Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+                }
+                return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+            }
+            acquiredExternalPage = currentRow.Page;
+            TargetSession.RefreshExternallyModifiedPages(filterPages: [0UL, currentRow.Page]);
+        }
         CallResult editResult = EditPublication.Of(frame.Edit(), Database);
         if (editResult.Failure is null)
         {
+            if (acquiredExternalPage is ulong newlyLocked)
+            {
+                ReleaseExternalEditLock(transferToTransaction: false);
+                _externalEditLockPage = newlyLocked;
+            }
+            else if (!frame.LockEdits)
+            {
+                ReleaseExternalEditLock(transferToTransaction: false);
+            }
+            else if (_pendingTxnEditLocks > 0 && editLockCost > 0)
+            {
+                Database.Workspace.ReleaseTxnEditLocks(_pendingTxnEditLocks);
+                _pendingTxnEditLocks = 0;
+            }
+            _pendingTxnEditLocks += editLockCost;
             _readsNullAfterAddNewMoveZero = false;
             DiscardComplexChildStage();
             ClearChunkAppends();
+        }
+        else
+        {
+            if (acquiredExternalPage is ulong failedPage)
+            {
+                TargetSession.ReleaseExternalPageLock(failedPage);
+            }
+            if (editLockCost > 0)
+            {
+                Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+            }
         }
         return editResult;
     }
@@ -2081,10 +2174,15 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             return unpublished;
         }
         EditMode mode = frame.Mode;
+        if (frame.Updatable && mode != EditMode.None)
+        {
+            Database.RefreshBeforeWrite(allPages: false);
+        }
         UpdateOutcome outcome = frame.Update(type, force);
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
+            ReleaseExternalEditLock(transferToTransaction: Database.Workspace.Transactions.Depth > 0);
             CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
             _readsNullAfterAddNewMoveZero = false;
             if (!abortedTransactions)
@@ -2320,6 +2418,10 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         if (outermost)
         {
             DiscardComplexChildStage();
+            if (_frame is not { Mode: EditMode.Edit })
+            {
+                ReleaseExternalEditLock(transferToTransaction: false);
+            }
         }
         if (Array.IndexOf(_openLevels, level) >= 0)
         {
@@ -2624,9 +2726,16 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.CancelUpdateType", "CancelUpdate with an UpdateType other than dbUpdateRegular (batch updates are not recorded)"));
         }
-        return Frame(out CallResult refused) is { } frame
-            ? ClearChunksOnOk(EditPublication.Of(frame.CancelUpdate()))
-            : ReadOnlyByOption ? NoEditPending : refused;
+        if (Frame(out CallResult refused) is not { } frame)
+        {
+            return ReadOnlyByOption ? NoEditPending : refused;
+        }
+        CallResult cancelled = ClearChunksOnOk(EditPublication.Of(frame.CancelUpdate()));
+        if (cancelled.Failure is null)
+        {
+            ReleaseExternalEditLock(transferToTransaction: false);
+        }
+        return cancelled;
     }
 
     private CallResult ClearChunksOnOk(CallResult r)
@@ -2775,7 +2884,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         CursorFailure? failure = pop.SetAbsolutePosition(target);
         if (failure is null)
         {
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
@@ -2867,7 +2976,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         };
         if (failure is null)
         {
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _readsNullAfterAddNewMoveZero = false;
             _staleEditModeAfterCloneCloseAbort = false;
@@ -3026,7 +3135,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
         _family.NestedInFrame = null;
         _family.ResetEditTracking(null);
         _family.ClearDeletedBookmarks();
-        _frame?.Discard();
+        DiscardEditFrame();
         DiscardComplexChildStage();
         _readsNullAfterAddNewMoveZero = false;
         _noCurrentAfterDeletedBookmark = false;
@@ -3356,6 +3465,7 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
             _staleEditModeAfterCloneCloseAbort = false;
             _readsNullAfterAddNewMoveZero = false;
             ClearStaleSetIndexFlags();
+            ReleaseExternalEditLock(transferToTransaction: false);
             _frame?.Dispose();
             _frame = null;
             _seeChangesReader?.Dispose();
@@ -3414,12 +3524,13 @@ internal sealed unsafe class RecordsetObject : DaoObject, IDatabaseRecordset
                     if (member._frame is { Mode: EditMode.Edit } editFrame)
                     {
                         editFrame.Discard();
+                        member.ReleaseExternalEditLock(transferToTransaction: false);
                         member.DiscardComplexChildStage();
                         member._staleEditModeAfterCloneCloseAbort = true;
                     }
                     else
                     {
-                        member._frame?.Discard();
+                        member.DiscardEditFrame();
                         member.DiscardComplexChildStage();
                     }
                 }

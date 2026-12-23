@@ -166,8 +166,15 @@ internal static class DaoErrors
     /// <summary>3000 (r-wire/read-dao, r-wire/read-sql, r-dec-read/*-daofield-*: non-Null read of a precision-38 Decimal column).</summary>
     public const string DecimalPrecision38 = "Reserved error (-1038); there is no message for this error.";
 
-    /// <summary>3035 (r-wire/getrows-numrows-args: GetRows(Int32.MaxValue)).</summary>
+    /// <summary>3035 (r-wire/getrows-numrows-args: GetRows(Int32.MaxValue); r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb).</summary>
     public const string SystemResourceExceeded = "System resource exceeded.";
+
+    /// <summary>3052 (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb 53113f13f1.a1 calls 99, 104): Recordset.Edit inside BeginTrans exceeding dbMaxLocksPerFile.</summary>
+    public const string MaxLocksExceeded = "File sharing lock count exceeded. Increase MaxLocksPerFile registry entry.";
+
+    /// <summary>3260 (evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1 calls b:14, b:20, b:84, b:90): page locked by another user/process.</summary>
+    public static string RecordLockedByUser(string user, string machine) =>
+        $"Could not update; currently locked by user '{user}' on machine '{machine}'.";
 
     /// <summary>3033 (r-q60-ready-gate/rename-variants-and-enum-mutation-accdb call 60: TableDef.Name put on MSysObjects).</summary>
     public static string NoPermissions(string name) =>

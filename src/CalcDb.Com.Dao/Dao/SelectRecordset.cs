@@ -253,6 +253,55 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private bool _rolledBackEof;
     private bool _readsNullAfterAddNewRollback;
     private bool _pendingEditSurvivedCommit;
+    private ulong? _externalEditLockPage;
+    private int _pendingTxnEditLocks;
+
+    internal IEnumerable<ulong> LocalSourceTableDefPages()
+    {
+        HashSet<ulong>? seen = null;
+        foreach (SourceSlot src in Plan.Sources)
+        {
+            if (src.Table is { FirstPage: > 0 } table && !Database.Sql.IsLinkedTargetTable(table))
+            {
+                ulong page = table.FirstPage;
+                if ((seen ??= []).Add(page))
+                {
+                    yield return page;
+                }
+            }
+        }
+    }
+
+    private void ReleaseExternalEditLock(bool transferToTransaction = false)
+    {
+        if (_externalEditLockPage is ulong lockedPage)
+        {
+            _externalEditLockPage = null;
+            if (transferToTransaction && Database.Workspace.Transactions.Depth > 0)
+            {
+                Database.Workspace.TrackTxnExternalPageLock(Database.Session, lockedPage);
+            }
+            else
+            {
+                Database.Session.ReleaseExternalPageLock(lockedPage);
+            }
+        }
+        if (_pendingTxnEditLocks > 0)
+        {
+            int count = _pendingTxnEditLocks;
+            _pendingTxnEditLocks = 0;
+            if (!transferToTransaction)
+            {
+                Database.Workspace.ReleaseTxnEditLocks(count);
+            }
+        }
+    }
+
+    private void DiscardEditFrame()
+    {
+        _frame?.Discard();
+        ReleaseExternalEditLock(transferToTransaction: false);
+    }
     private ExplicitFrame? _editedInFrame;
 
     internal enum SelectAfterRollback
@@ -793,7 +842,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         DiscardJoinReaders();
         if (outermost)
         {
-            _frame?.Discard();
+            DiscardEditFrame();
             _pendingEditSurvivedCommit = false;
             DiscardComplexChildStage();
         }
@@ -1838,7 +1887,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             _movedSinceOpen = true;
             CaptureSeeChangesRow();
         }
-        _frame?.Discard();
+        DiscardEditFrame();
         DiscardComplexChildStage();
         return CallResult.Nothing;
     }
@@ -1968,7 +2017,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return Moved(m);
             }
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _deletedCurrent = false;
             _addedRowIndex = -1;
@@ -1979,7 +2028,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         else
         {
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _deletedCurrent = false;
             _addedRowBof = false;
@@ -2762,6 +2811,60 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(3219, DaoErrors.InvalidOperation);
         }
+        bool recordedOrderedAccdbSnapshot = !IsMdb
+            && !_isDerived
+            && _isSingleTableRowSelect
+            && _hasOrderBy
+            && RecordsetType == 4
+            && _options == 0
+            && !_appendOnly
+            && Plan.Parameters.Count == 0;
+        if (recordedOrderedAccdbSnapshot)
+        {
+            // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 197–208):
+            // restoring the row-0 bookmark (01000000) on an ordered single-table ACCDB SELECT snapshot repositions
+            // from EOF or another row back to row 0.
+            NativeVariant snapDeref = ByRefValues.Dereference(Args.Cell(value));
+            NativeVariant* snapCell = &snapDeref;
+            if ((VarType)snapCell->Vt != (VarType.Array | VarType.UI1) || snapCell->Pointer == 0)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetBookmarkArg",
+                    $"Recordset.Bookmark put with {(VarType)snapCell->Vt} argument on an ordered SELECT snapshot (not recorded)"));
+            }
+            (int Lower, int Count)[] snapShape = SafeArrays.Shape(snapCell->Pointer);
+            if (snapShape.Length != 1 || snapShape[0].Lower != 0 || snapShape[0].Count != 4)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetBookmarkShape",
+                    "Recordset.Bookmark put with non-4-byte array on an ordered SELECT snapshot (not recorded)"));
+            }
+            ReadOnlySpan<byte> snapBytes = new((byte*)SafeArrays.ElementPointer(snapCell->Pointer, 0), 4);
+            if (BitConverter.ToInt32(snapBytes) != 1 || !_rowZeroBookmarked)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryRecordsetBookmarkValue",
+                    "Recordset.Bookmark put on an ordered SELECT snapshot with a bookmark other than the read row-0 bookmark (not recorded)"));
+            }
+            CallResult snapMove = MoveCursorToOrdinal(0);
+            if (snapMove.Failure is not null)
+            {
+                return snapMove;
+            }
+            if (Cursor.Eof)
+            {
+                return Fail(3021, DaoErrors.NoCurrentRecord);
+            }
+            _deletedCurrent = false;
+            _addedRowIndex = -1;
+            _addedRowBof = false;
+            _addedRowEof = false;
+            _noMatch = false;
+            _lastRowViaDirectMoveLast = false;
+            _selectOrdinal = 0;
+            _movedSinceOpen = true;
+            return CallResult.Nothing;
+        }
         if (!_isSingleTableRowSelect || _appendOnly || RecordsetType != 2)
         {
             return CallResult.Fail(Failure.NotModelled(
@@ -2795,7 +2898,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
             // Bookmark put targeting a row deleted by a sibling Clone fails DAO 3167 and leaves no current record (3021),
             // including when the Clone has not moved/populated its own cursor before the sibling deleted the row.
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _deletedCurrent = true;
             _deletedCursorOrdinal = target;
@@ -2845,7 +2948,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
                 // Bookmark put targeting a row deleted by a sibling Clone fails DAO 3167 and leaves no current record (3021).
-                _frame?.Discard();
+                DiscardEditFrame();
                 DiscardComplexChildStage();
                 _deletedCurrent = true;
                 _deletedCursorOrdinal = target;
@@ -2856,7 +2959,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _noMatch = false;
                 return Fail(3167, DaoErrors.RecordDeleted);
             }
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _deletedCurrent = false;
             _addedRowIndex = -1;
@@ -2876,7 +2979,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 // r-q74-lab-ready-gate/com-stream-dao-readonly-find-olechunk-accdb 09ce34c140.a1 calls 244-257:
                 // Deleted added-row bookmark also leaves no current record (3021) and clears pending edit state.
-                _frame?.Discard();
+                DiscardEditFrame();
                 DiscardComplexChildStage();
                 _deletedCurrent = true;
                 _deletedCursorOrdinal = -1;
@@ -2887,7 +2990,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 _noMatch = false;
                 return Fail(3167, DaoErrors.RecordDeleted);
             }
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _deletedCurrent = false;
             _addedRowIndex = addedIdx;
@@ -2983,7 +3086,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled(exprFailure.NotModelled!, exprFailure.Message));
             }
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             if (_joinFrames is not null)
             {
@@ -3020,7 +3123,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             }
             return Fail(exprFailure.Number, exprFailure.Message);
         }
-        _frame?.Discard();
+        DiscardEditFrame();
         DiscardComplexChildStage();
         if (_joinFrames is not null)
         {
@@ -4157,7 +4260,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
     private CallResult MoveAppendOnly(AppendOnlyMove kind, int relativeRows = 0)
     {
         _movedSinceOpen = true;
-        _frame?.Discard();
+        DiscardEditFrame();
         DiscardComplexChildStage();
         int count = _appendOnlyRows!.Count;
         if (count == 0)
@@ -5147,7 +5250,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         }
         if (allowNoOrderByDynasetAfterEdit)
         {
-            _frame?.Discard();
+            DiscardEditFrame();
             DiscardComplexChildStage();
             _editReader?.Position(null);
             ClearChunkAppends();
@@ -6105,14 +6208,68 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         {
             return Fail(MutationError.WriteConflict, "The Microsoft Access database engine stopped the process because you and another user are attempting to change the same data at the same time.");
         }
+        int editLockCost = 0;
+        if (frame.Updatable && Database.Workspace.Transactions.Depth > 0)
+        {
+            editLockCost = 1 + frame.Table.Semantics.Table.PhysicalIndexes.Count;
+            if (!Database.Workspace.TryReserveTxnEditLocks(editLockCost))
+            {
+                return Fail(3052, DaoErrors.MaxLocksExceeded);
+            }
+        }
+        ulong? acquiredExternalPage = null;
+        TableDefinition targetTable = Plan.Sources[0].Table!;
+        if (frame.Updatable
+            && frame.LockEdits
+            && !Database.Sql.IsLinkedTargetTable(targetTable)
+            && Database.Session.HasExternalLockFile
+            && _externalEditLockPage != targetRow.Page)
+        {
+            if (!Database.Session.TryAcquireExternalPageLock(targetRow.Page, Database.Engine.LockWait, out string holderUser, out string holderMachine))
+            {
+                if (editLockCost > 0)
+                {
+                    Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+                }
+                return Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+            }
+            acquiredExternalPage = targetRow.Page;
+            Database.Session.RefreshExternallyModifiedPages(filterPages: [0UL, targetRow.Page]);
+        }
         _editReader!.Position(targetRow);
         CallResult editRes = EditPublication.Of(frame.Edit(), Database);
         if (editRes.Failure is null)
         {
+            if (acquiredExternalPage is ulong newlyLocked)
+            {
+                ReleaseExternalEditLock(transferToTransaction: false);
+                _externalEditLockPage = newlyLocked;
+            }
+            else if (!frame.LockEdits)
+            {
+                ReleaseExternalEditLock(transferToTransaction: false);
+            }
+            else if (_pendingTxnEditLocks > 0 && editLockCost > 0)
+            {
+                Database.Workspace.ReleaseTxnEditLocks(_pendingTxnEditLocks);
+                _pendingTxnEditLocks = 0;
+            }
+            _pendingTxnEditLocks += editLockCost;
             _readsNullAfterAddNewRollback = false;
             _pendingEditSurvivedCommit = false;
             DiscardComplexChildStage();
             ClearChunkAppends();
+        }
+        else
+        {
+            if (acquiredExternalPage is ulong failedPage)
+            {
+                Database.Session.ReleaseExternalPageLock(failedPage);
+            }
+            if (editLockCost > 0)
+            {
+                Database.Workspace.ReleaseTxnEditLocks(editLockCost);
+            }
         }
         return editRes;
     }
@@ -6802,10 +6959,15 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                 "NotModelled.QueryRecordsetAppendOnlyTransaction",
                 "Update of AddNew on a dbAppendOnly SELECT dynaset inside an active transaction (not recorded)"));
         }
+        if (frame.Updatable && mode != EditMode.None)
+        {
+            Database.RefreshBeforeWrite(allPages: false);
+        }
         UpdateOutcome outcome = frame.Update(type: 1, force: false);
         CallResult result = EditPublication.Of(outcome, Database);
         if (result.Failure is null && frame.Mode == EditMode.None)
         {
+            ReleaseExternalEditLock(transferToTransaction: Database.Workspace.Transactions.Depth > 0);
             CallResult childFlush = CommitComplexChildStageOnParentUpdate(out bool abortedTransactions);
             if (!abortedTransactions)
             {
@@ -6972,6 +7134,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         CallResult result = EditPublication.Of(frame.CancelUpdate());
         if (result.Failure is null)
         {
+            ReleaseExternalEditLock(transferToTransaction: false);
             DiscardComplexChildStage();
             _pendingEditSurvivedCommit = false;
             _editReader?.Position(null);
@@ -7157,6 +7320,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         if (!Closed)
         {
             DiscardComplexChildStage();
+            ReleaseExternalEditLock(transferToTransaction: false);
             _frame?.Dispose();
             _frame = null;
             ClearChunkAppends();
@@ -7222,7 +7386,7 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 foreach (SelectRecordsetObject member in fam.Live)
                 {
-                    member._frame?.Discard();
+                    member.DiscardEditFrame();
                     member.DiscardComplexChildStage();
                 }
                 Database.Workspace.AbortTransactionsForCloneClose(fam.Root);

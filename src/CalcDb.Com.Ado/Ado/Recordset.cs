@@ -6839,19 +6839,25 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     $"ADO OpenSchema Recordset.RecordCount on isMdb={isMdb}, CursorLocation={effectiveCursorLocation} is not recorded");
         }
 
-        // Jet 4 MDB RecordCount is recorded ONLY for client batch-optimistic cursors (3, 3, 4) over plain single-table queries
-        // (r-q48-ado-batch-edits/batch-delete-scopes-mdb, resync-all-vs-underlying-mdb, conflict-batch-mdb,
-        // txn-updatebatch-commit-mdb, txn-updatebatch-rollback-mdb).
+        // Jet 4 MDB RecordCount is recorded for:
+        // - client batch-optimistic cursors (3, 3, 4) over plain single-table queries
+        //   (r-q48-ado-batch-edits/batch-delete-scopes-mdb, resync-all-vs-underlying-mdb, conflict-batch-mdb,
+        //   txn-updatebatch-commit-mdb, txn-updatebatch-rollback-mdb), and
+        // - client static read-only cursors (3, 3, 1) over plain single-table SELECT queries
+        //   (evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb 19c4f19c1c.a1 call 345).
         if (isMdb)
         {
             if (effectiveCursorLocation == 3
                 && effectiveCursorType == 3
-                && effectiveLockType == 4
                 && hasBookmarks
                 && !openedFromExecute
                 && !openedFromSavedQuery
                 && !openedFromCommand
-                && sourceKind is AdoRecordCountSource.ClientBatchSelect or AdoRecordCountSource.ClientBatchTable)
+                && ((effectiveLockType == 4
+                        && sourceKind is AdoRecordCountSource.ClientBatchSelect or AdoRecordCountSource.ClientBatchTable)
+                    || (effectiveLockType == 1
+                        && selectShape == AdoSelectShape.PlainSingleTable
+                        && sourceKind is AdoRecordCountSource.Select or AdoRecordCountSource.ClientBatchSelect)))
             {
                 return null;
             }

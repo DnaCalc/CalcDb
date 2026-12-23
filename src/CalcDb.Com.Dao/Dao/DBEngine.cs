@@ -331,6 +331,15 @@ internal sealed class EngineState(HostBinding binding) : IPublicationTarget
     /// <summary>The accepted, unpublished changes of this engine's Workspaces, as its reads ask for them (W-05/edit-frames).</summary>
     public UnpublishedChanges Changes { get; } = new();
 
+    /// <summary>ACE default <c>dbMaxLocksPerFile</c> (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb 53113f13f1.a1 call 132).</summary>
+    internal const int DefaultMaxLocksPerFile = 9500;
+
+    /// <summary>Current per-file lock limit configured via <c>DBEngine.SetOption(dbMaxLocksPerFile=62, value)</c>.</summary>
+    public int MaxLocksPerFile { get; private set; } = DefaultMaxLocksPerFile;
+
+    /// <summary>Set <c>dbMaxLocksPerFile</c>; non-positive values restore ACE's default (<see cref="DefaultMaxLocksPerFile"/>).</summary>
+    public void SetMaxLocksPerFile(int value) => MaxLocksPerFile = value > 0 ? value : DefaultMaxLocksPerFile;
+
     /// <summary>
     /// The conflict wait every Workspace of this engine uses: dbLockRetry × dbLockDelay as SetOption last set them, ACE's
     /// 20 × 100 ms until then (qualified.md R-TXN-1 TXN-LOCAL; W-05/local-lockers-rebase). Several DBEngine objects of one
@@ -1180,6 +1189,10 @@ internal sealed unsafe class DBEngineObject : DaoObject
                     {
                         Engine.SetLockWait(Engine.LockWait with { Delay = TimeSpan.FromMilliseconds(Math.Max(0, value)) });
                     }
+                    else if (option.Value == MaxLocksPerFileOption)
+                    {
+                        Engine.SetMaxLocksPerFile(value);
+                    }
                     return CallResult.Nothing;
                 }
 
@@ -1376,6 +1389,50 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     private EmptyCollection? _groups;
     private PropertiesObject? _properties;
     private readonly Dictionary<ExplicitFrame, ulong> _frameBeginSeq = [];
+    private int _txnEditLocksHeld;
+    private List<(ComDatabaseSession Session, ulong Page)>? _txnExternalPageLocks;
+
+    internal int TxnEditLocksHeld => _txnEditLocksHeld;
+
+    internal bool TryReserveTxnEditLocks(int count)
+    {
+        if (count <= 0)
+        {
+            return true;
+        }
+        if ((long)_txnEditLocksHeld + count > Engine.MaxLocksPerFile)
+        {
+            return false;
+        }
+        _txnEditLocksHeld += count;
+        return true;
+    }
+
+    internal void ReleaseTxnEditLocks(int count)
+    {
+        if (count > 0)
+        {
+            _txnEditLocksHeld = Math.Max(0, _txnEditLocksHeld - count);
+        }
+    }
+
+    internal void TrackTxnExternalPageLock(ComDatabaseSession session, ulong page)
+    {
+        (_txnExternalPageLocks ??= []).Add((session, page));
+    }
+
+    internal void ResetTxnLockState()
+    {
+        _txnEditLocksHeld = 0;
+        if (_txnExternalPageLocks is { Count: > 0 } held)
+        {
+            for (int i = held.Count - 1; i >= 0; i--)
+            {
+                held[i].Session.ReleaseExternalPageLock(held[i].Page);
+            }
+            held.Clear();
+        }
+    }
     private short _isolateOdbcTrans;
     private int _lastIdentity;
     private bool _hasRecordedIdentity;
@@ -1795,6 +1852,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             {
                 _frameBeginSeq.Remove(level);
             }
+            if (level is { Level: 1 })
+            {
+                ResetTxnLockState();
+            }
             if (outermost is not null)
             {
                 Engine.Changes.MarkPublished(outermost);
@@ -1852,6 +1913,10 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         if (level is not null && outcome.Error is null && outcome.Open == MutationOpen.None)
         {
             _frameBeginSeq.Remove(level);
+            if (level.Level == 1)
+            {
+                ResetTxnLockState();
+            }
             foreach (DatabaseObject d in _databases.ToArray())
             {
                 d.RolledBack(level, outermost: level.Level == 1);
@@ -1959,6 +2024,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         finally
         {
             _skipRollbackFor = previous;
+            ResetTxnLockState();
             SettleClosedTransactionSessions();
         }
     }
@@ -1995,6 +2061,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         finally
         {
             _skipRollbackFor = previous;
+            ResetTxnLockState();
             SettleClosedTransactionSessions();
         }
     }
@@ -2610,6 +2677,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
     {
         // Close with open levels rolls every level back and returns without error (TXN-CLOSE, workspace-close-depth-1 and -3).
         Transactions.Close();
+        ResetTxnLockState();
         SettleClosedTransactionSessions();
         foreach (DatabaseObject d in _databases.ToArray())
         {

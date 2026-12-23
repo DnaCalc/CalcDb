@@ -857,9 +857,9 @@ internal sealed unsafe class DatabaseObject : DaoObject
             return Join(workspace, name, full, exclusive, readOnly, password, pooled, out database);
         }
         if (FileSessionPool.FindCoordinator(full) is { } existingCoord
-            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive, readOnly, out EngineKind holderKind, out bool holderExclusive, out _, out _))
+            && existingCoord.HasExclusiveConflict(EngineKind.Dao, exclusive, readOnly, out EngineKind holderKind, out bool holderExclusive, out _, out FileFormat? existingFormat))
         {
-            return OpenDatabaseExclusiveConflictFailure(workspace, name, exclusive, holderKind, holderExclusive);
+            return OpenDatabaseExclusiveConflictFailure(workspace, name, full, exclusive, holderKind, holderExclusive, existingFormat);
         }
         Admission admission = (exclusive, readOnly) switch
         {
@@ -970,22 +970,41 @@ internal sealed unsafe class DatabaseObject : DaoObject
             (ctx, ent, tbl) => RegisterEditContextChanges(openEngine, full, cache, ctx, ent, tbl),
             exclusive: exclusive,
             encryptedFile: encryptedFile);
-        if (!session.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out EngineKind raceHolderKind, out bool raceHolderExclusive, out _, out _))
+        if (!session.TryAttachFileCoordinator(coordinator, EngineKind.Dao, out EngineKind raceHolderKind, out bool raceHolderExclusive, out _, out FileFormat? raceFormat))
         {
             session.DisposeAll();
             FileSessionPool.ReleaseCoordinatorIfEmpty(coordinator);
-            return OpenDatabaseExclusiveConflictFailure(workspace, name, exclusive, raceHolderKind, raceHolderExclusive);
+            return OpenDatabaseExclusiveConflictFailure(workspace, name, full, exclusive, raceHolderKind, raceHolderExclusive, raceFormat ?? profile.Format);
         }
         database = new DatabaseObject(workspace, full, readOnly, exclusive, session, coordinator);
         return CallResult.Nothing;
     }
 
-    private static CallResult OpenDatabaseExclusiveConflictFailure(WorkspaceObject workspace, string name, bool exclusive, EngineKind holderKind, bool holderExclusive)
+    private static CallResult OpenDatabaseExclusiveConflictFailure(
+        WorkspaceObject workspace,
+        string name,
+        string full,
+        bool exclusive,
+        EngineKind holderKind,
+        bool holderExclusive,
+        FileFormat? format)
     {
         if (holderKind == EngineKind.Ado && holderExclusive && !exclusive)
         {
             // evidence/r-q50-jk44-ddl-vis/vis-dao-ado-admit-accdb and vis-dao-ado-admit-mdb calls 166, 170:
             // ADO Exclusive (Mode=12) blocks DAO Shared RW & RO with DAO 3045 from DAO.Workspace.
+            return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
+        }
+        if (holderKind == EngineKind.Dao && !holderExclusive && exclusive)
+        {
+            // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb (95ab69ba01.a1 calls b:3, b:73):
+            // Exclusive open beside an unpooled shared DAO session fails 3704 on ACCDB and 3045 on Jet 4 MDB.
+            bool isAce = format is FileFormat.Ace2007 or FileFormat.Ace2010
+                || (format is null && full.EndsWith(".accdb", StringComparison.OrdinalIgnoreCase));
+            if (isAce && LockFile.TryReadActiveSharedHolder(full, out string? lockUser, out string? lockMachine))
+            {
+                return workspace.Fail(3704, DaoErrors.AlreadyOpenedByUser(lockUser!, lockMachine!));
+            }
             return workspace.Fail(3045, DaoErrors.FileAlreadyInUse(name));
         }
         return CallResult.Fail(Failure.NotModelled(
@@ -1528,6 +1547,24 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
+    internal void RefreshIfExternalOsWrite()
+    {
+        if (!Closed && _session.RefreshIfExternalOsWrite())
+        {
+            ExternalCatalogEpoch++;
+            CatalogSnapshot before = _session.Catalog;
+            _session.ReloadCatalogFromCache(IsTableHeld, () => OnSharedCatalogReloaded(before));
+            HashSet<int> externallyDropped = [.. before.LocalTables(Format)
+                .Where(e => !Catalog.LocalTables(Format).Any(n => n.Id == e.Id))
+                .Select(e => e.Id)];
+            if (externallyDropped.Count > 0)
+            {
+                (_peerDropped ??= []).UnionWith(externallyDropped);
+            }
+            _sql?.Forget();
+        }
+    }
+
     internal void RefreshFromDisk()
     {
         if (_session.RefreshExternallyModifiedPages(filterPages: null))
@@ -1782,6 +1819,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             // LockEdit outside {2 dbPessimistic, 3 dbOptimistic, 4 dbReadOnly} fails 3001 without IErrorInfo.
             return Fail(3001, DaoErrors.InvalidArgument);
         }
+        RefreshIfExternalOsWrite();
         CatalogEntry? entry = Catalog.LocalTables(Format).FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
         if (type is null && options != 0 && !(entry is not null && options == 4 && lockEdit is null or 3))
         {
@@ -1937,6 +1975,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
             Engine.OccupyTempPages(claimedStart, recordset);
         }
         _recordsets.Add(recordset);
+        AcquireExternalTableLocksForRecordset(recordset);
         CallResult result = Object(recordset);
         recordset.Release();
         return result;
@@ -2152,6 +2191,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     public CallResult Adopt<T>(T recordset) where T : DaoObject, IDatabaseRecordset
     {
         _recordsets.Add(recordset);
+        AcquireExternalTableLocksForRecordset(recordset);
         CallResult result = Object(recordset);
         recordset.Release();
         return result;
@@ -2262,7 +2302,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         return Relationships(out string? failure) is null ? Failure.NotImplemented("DDL when " + failure) : null;
     }
 
-    private static IEnumerable<string> DdlTargets(DdlStatement? statement)
+    internal static IEnumerable<string> DdlTargets(DdlStatement? statement)
     {
         switch (statement)
         {
@@ -6351,7 +6391,70 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     private RecordsetsObject RecordsetsCollection() => _recordsetsCollection ??= new RecordsetsObject(this);
 
-    public void Forget(IDatabaseRecordset recordset) => _recordsets.Remove(recordset);
+    private Dictionary<IDatabaseRecordset, List<ulong>>? _externalTableLocks;
+
+    private void AcquireExternalTableLocksForRecordset(IDatabaseRecordset recordset)
+    {
+        if (!_session.HasExternalLockFile)
+        {
+            return;
+        }
+        List<ulong>? pages = null;
+        if (recordset is RecordsetObject rs && !rs.IsLinked && rs.TableDefPage > 0)
+        {
+            if (_session.AcquireExternalTableOpenLock(rs.TableDefPage))
+            {
+                pages = [rs.TableDefPage];
+            }
+        }
+        else if (recordset is SelectRecordsetObject srs)
+        {
+            foreach (ulong page in srs.LocalSourceTableDefPages())
+            {
+                if (page > 0 && _session.AcquireExternalTableOpenLock(page))
+                {
+                    (pages ??= []).Add(page);
+                }
+            }
+        }
+        if (pages is { Count: > 0 })
+        {
+            (_externalTableLocks ??= new Dictionary<IDatabaseRecordset, List<ulong>>(ReferenceEqualityComparer.Instance))[recordset] = pages;
+        }
+    }
+
+    private void ReleaseExternalTableLocksForRecordset(IDatabaseRecordset recordset)
+    {
+        if (_externalTableLocks is not null && _externalTableLocks.Remove(recordset, out List<ulong>? pages))
+        {
+            foreach (ulong page in pages)
+            {
+                _session.ReleaseExternalTableOpenLock(page);
+            }
+        }
+    }
+
+    private void ReleaseAllExternalTableLocks()
+    {
+        if (_externalTableLocks is not { Count: > 0 } map)
+        {
+            return;
+        }
+        foreach (List<ulong> pages in map.Values)
+        {
+            foreach (ulong page in pages)
+            {
+                _session.ReleaseExternalTableOpenLock(page);
+            }
+        }
+        map.Clear();
+    }
+
+    public void Forget(IDatabaseRecordset recordset)
+    {
+        ReleaseExternalTableLocksForRecordset(recordset);
+        _recordsets.Remove(recordset);
+    }
 
     /// <summary>Whether a recordset of this Database is open.</summary>
     internal bool HasOpenRecordsets => _recordsets.Count > 0;
@@ -6631,6 +6734,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             r.CloseCursor();
         }
+        ReleaseAllExternalTableLocks();
         _recordsets.Clear();
         ClearOverlaySchemaCache(forceDisposeAll: true);
         _sql?.Dispose();

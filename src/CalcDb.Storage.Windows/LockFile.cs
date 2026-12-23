@@ -16,11 +16,41 @@ namespace CalcDb.Storage.Windows;
 public sealed class LockFile : IDisposable
 {
     public const ulong SlotLockBase = 0x1000_0000;
+
+    /// <summary>Base offset for live OS per-page write/edit locks (<see cref="PageLockBase"/> + pageNumber, 1 byte exclusive; W-12).</summary>
+    public const ulong PageLockBase = 0x2000_0000;
+
+    /// <summary>
+    /// Base offset for per-slot table open read locks (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>;
+    /// <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> <c>34110f93a8.a1</c> event 15: <c>0x40005401+1</c>
+    /// for TableDef page 42 (<c>0x2A</c>), slot 1).
+    /// </summary>
+    public const ulong TableReadLockBase = 0x4000_0000;
+
+    /// <summary>
+    /// Base offset for per-slot table open write-intent locks (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>;
+    /// <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> <c>34110f93a8.a1</c> event 15: <c>0x50005401+1</c>
+    /// for TableDef page 42 (<c>0x2A</c>), slot 1).
+    /// </summary>
+    public const ulong TableWriteIntentLockBase = 0x5000_0000;
+
     public const int RecordBytes = 64;
     public const int NameBytes = 32;
 
     /// <summary>The slots a session may take; the observed protocol counts from 1 and has no observed upper bound.</summary>
     public const int MaxSlots = 255;
+
+    public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableReadLockBase + (tableDefPage << 9) + (ulong)slot);
+
+    public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableWriteIntentLockBase + (tableDefPage << 9) + (ulong)slot);
+
+    public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
+        checked(TableReadLockBase + (tableDefPage << 9) + 1UL);
+
+    public static ulong PageLockOffset(ulong pageNumber) =>
+        checked(PageLockBase + pageNumber);
 
     private readonly WindowsFile _file;
     private readonly LockReceipt _slotLock;
@@ -153,23 +183,119 @@ public sealed class LockFile : IDisposable
                 {
                     continue;
                 }
-                if (slotRecord[0] == 0)
+                if (TryParseSlotRecord(slotRecord, out user, out machine))
                 {
-                    continue;
-                }
-                int machineEnd = Array.IndexOf(slotRecord, (byte)0, 0, NameBytes);
-                int userEnd = Array.IndexOf(slotRecord, (byte)0, NameBytes, NameBytes);
-                string m = Encoding.Latin1.GetString(slotRecord, 0, machineEnd < 0 ? NameBytes : machineEnd).Trim();
-                string u = Encoding.Latin1.GetString(slotRecord, NameBytes, userEnd < 0 ? NameBytes : userEnd - NameBytes).Trim();
-                if (m.Length > 0 && u.Length > 0)
-                {
-                    machine = m;
-                    user = u;
                     return true;
                 }
             }
             return false;
         }
+    }
+
+    /// <summary>Parse a 64-byte <c>.laccdb</c>/<c>.ldb</c> slot record (32-byte machine + 32-byte user, NUL-terminated Latin1).</summary>
+    private static bool TryParseSlotRecord(ReadOnlySpan<byte> slotRecord, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (slotRecord.Length < RecordBytes || slotRecord[0] == 0)
+        {
+            return false;
+        }
+        int machineEnd = slotRecord[..NameBytes].IndexOf((byte)0);
+        int userEnd = slotRecord.Slice(NameBytes, NameBytes).IndexOf((byte)0);
+        string m = Encoding.Latin1.GetString(slotRecord[..(machineEnd < 0 ? NameBytes : machineEnd)]).Trim();
+        string u = Encoding.Latin1.GetString(slotRecord.Slice(NameBytes, userEnd < 0 ? NameBytes : userEnd)).Trim();
+        if (m.Length > 0 && u.Length > 0)
+        {
+            machine = m;
+            user = u;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Read the recorded user and machine name at 1-based <paramref name="slot"/> from this open lock file.</summary>
+    public bool TryReadSlotRecord(int slot, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0 || slot < 1 || slot > MaxSlots)
+        {
+            return false;
+        }
+        byte[] slotRecord = new byte[RecordBytes];
+        TransferReceipt read = _file.ReadAt((ulong)((slot - 1) * RecordBytes), slotRecord);
+        return read.Status == TransferStatus.Complete
+            && read.ProvenPrefixBytes >= RecordBytes
+            && TryParseSlotRecord(slotRecord, out user, out machine);
+    }
+
+    /// <summary>
+    /// Probe the companion lock file for another actively locked session slot (skipping <see cref="Slot"/>)
+    /// and return its recorded user and machine name (<c>evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb</c>).
+    /// </summary>
+    public bool TryReadOtherActiveHolder(out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        ulong extent = _file.GetExtent();
+        int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        {
+            if (slot == Slot)
+            {
+                continue;
+            }
+            LockReceipt probe = _file.Lock(SlotLockBase + (ulong)slot, 1, exclusive: false, failImmediately: true);
+            if (probe.Outcome == LockOutcome.Granted)
+            {
+                _file.Unlock(probe);
+                continue;
+            }
+            if (probe.Outcome == LockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Probe per-slot table open locks on <paramref name="tableDefPage"/> (skipping <see cref="Slot"/>) to identify
+    /// the peer session holding that table open for DAO <c>3262</c> attribution.
+    /// </summary>
+    public bool TryFindTableLockHolder(ulong tableDefPage, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        ulong extent = _file.GetExtent();
+        int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        {
+            if (slot == Slot)
+            {
+                continue;
+            }
+            LockReceipt probe = _file.Lock(TableReadLockOffset(tableDefPage, slot), 1, exclusive: true, failImmediately: true);
+            if (probe.Outcome == LockOutcome.Granted)
+            {
+                _file.Unlock(probe);
+                continue;
+            }
+            if (probe.Outcome == LockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
