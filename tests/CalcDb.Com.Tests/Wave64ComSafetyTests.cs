@@ -150,9 +150,13 @@ public sealed unsafe class Wave64ComSafetyTests : IDisposable
         // 1. Connection.Cancel() cancels pending Recordset.Open(..., 18) and leaves rs closed (State = 0).
         AdoConnectionObject cn1 = OpenAdoPath(path);
         AdoRecordsetObject rs1 = CreateAdoRecordset();
-        Ok(Method(rs1, "Open", "T", cn1, 1, 1, 18));
-        Assert.Equal(4, Int32Value(Ok(Get(rs1, "State"))));
-        Ok(Method(cn1, "Cancel"));
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope asyncGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(rs1, "Open", "T", cn1, 1, 1, 18));
+            Assert.Equal(4, Int32Value(Ok(Get(rs1, "State"))));
+            Ok(Method(cn1, "Cancel"));
+            asyncGate.Release();
+        }
         Assert.Equal(0, Int32Value(Ok(Get(rs1, "State"))));
         Assert.Equal(1, Int32Value(Ok(Get(cn1, "State"))));
         Ok(Method(cn1, "Close"));

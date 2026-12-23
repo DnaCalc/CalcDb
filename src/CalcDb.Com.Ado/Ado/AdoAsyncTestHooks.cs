@@ -11,6 +11,10 @@ internal static class AdoAsyncTestHooks
 {
     private static readonly AsyncLocal<ManualResetEventSlim?> PauseGate = new();
 
+    internal static bool IsPaused => PauseGate.Value is { IsSet: false };
+
+    internal static void ReleaseIfPaused() => PauseGate.Value?.Set();
+
     internal static PauseScope PauseAsyncCompletion()
     {
         var gate = new ManualResetEventSlim(initialState: false);

@@ -795,10 +795,10 @@ public sealed class Wave119DaoAdoQueryDefParamSchemaSafetyTests : ComManagedTest
         ulong targetPage = (ulong)(uint)catalog.LocalTables(fmt).First(e => e.Name == "OdbcT").Id;
         Assert.False(odbcDb.Cache.IsResident(odbcDb.Cache.CurrentImage(targetPage)));
 
-        // Block an active Pin load on targetPage.
+        // Block an active Pin load on targetPage using a dedicated thread so parallel xUnit ThreadPool load cannot starve startup.
         gate.BlockPage = targetPage;
-        Task<PinResult> blockedLoad = Task.Run(() => odbcDb.Cache.Pin(targetPage));
-        Assert.True(gate.LoadStarted.Wait(TimeSpan.FromSeconds(5)));
+        Task<PinResult> blockedLoad = Task.Factory.StartNew(() => odbcDb.Cache.Pin(targetPage), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Assert.True(gate.LoadStarted.Wait(TimeSpan.FromSeconds(15)));
 
         // Queue external committed write notification for targetPage and refresh while active load is in flight.
         odbcDb.RecordExternalDiskWrite([targetPage], pages);
@@ -811,7 +811,7 @@ public sealed class Wave119DaoAdoQueryDefParamSchemaSafetyTests : ComManagedTest
 
         // Let the blocked load settle with old bytes.
         gate.AllowFinish.Set();
-        using (PagePin stalePin = (await blockedLoad.WaitAsync(TimeSpan.FromSeconds(5))).Pin!)
+        using (PagePin stalePin = (await blockedLoad.WaitAsync(TimeSpan.FromSeconds(15))).Pin!)
         {
             Assert.NotNull(stalePin);
         }

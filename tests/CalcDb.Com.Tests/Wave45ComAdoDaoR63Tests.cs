@@ -141,8 +141,12 @@ public sealed unsafe class Wave45ComAdoDaoR63Tests : IDisposable
         Ok(Method(c3, "Close"));
 
         Ok(Put(c3, "Provider", "MSPersist"));
-        Ok(Method(c3, "Open", Missing(), Missing(), Missing(), 16));
-        Assert.Equal(2, Int32Value(Ok(Get(c3, "State"))));
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope persistGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(c3, "Open", Missing(), Missing(), Missing(), 16));
+            Assert.Equal(2, Int32Value(Ok(Get(c3, "State"))));
+            persistGate.Release();
+        }
 
         // Calls 60..113: cn DDL/transaction rollback & commit + Execute CommandTypes 2/512/4 + cn2 open.
         AdoConnectionObject cn = CreateAdoConnection();

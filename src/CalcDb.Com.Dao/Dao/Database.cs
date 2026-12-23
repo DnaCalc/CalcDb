@@ -618,13 +618,23 @@ internal sealed unsafe class DatabaseObject : DaoObject
     /// <summary>
     /// CollatingOrder: the database sort identifier of page 0 as VT_I4, the LANGID requested at creation (qualified,
     /// R-FMT-1 FMT1-COLLATING: r-fix-fmt-sort/fmt1-collating-contrast, r-sort-3b/locale-*, r-q-fmt-sort/locale-extra-accdb;
-    /// the header field is confirmed against the retained fixtures by HeaderFieldTests). A descriptor whose byte +2 is
-    /// not zero is not observed (an LCID beyond 16 bits, such as dbSortJapaneseRadicalStrokeCount 263185, may use it)
-    /// and is refused rather than guessed.
+    /// the header field is confirmed against the retained fixtures by HeaderFieldTests). German Phonebook ACCDB
+    /// (evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages c313cd5030.a1 calls 101-103)
+    /// stores (Identifier=1031, Reserved=1, Version=0) and reports 66567 = (Reserved &lt;&lt; 16) | Identifier (0x00010407).
+    /// Any other descriptor whose byte +2 is not zero is unrecorded and refused rather than guessed.
     /// </summary>
-    private CallResult CollatingOrder() => Header.SortOrder.Reserved == 0
-        ? Int32(Header.SortOrder == NewDatabaseRequest.InvalidLocaleSort ? 65279 : Header.SortOrder.Identifier)
-        : CallResult.Fail(Failure.NotImplemented($"Database.CollatingOrder of sort descriptor {Header.SortOrder} with byte +2 = {Header.SortOrder.Reserved} (not observed)"));
+    private CallResult CollatingOrder()
+    {
+        if (Header.SortOrder.Reserved == 0)
+        {
+            return Int32(Header.SortOrder == NewDatabaseRequest.InvalidLocaleSort ? 65279 : Header.SortOrder.Identifier);
+        }
+        if (Header.SortOrder == NewDatabaseRequest.GermanPhonebookSort)
+        {
+            return Int32((Header.SortOrder.Reserved << 16) | Header.SortOrder.Identifier);
+        }
+        return CallResult.Fail(Failure.NotImplemented($"Database.CollatingOrder of sort descriptor {Header.SortOrder} with byte +2 = {Header.SortOrder.Reserved} (not observed)"));
+    }
 
     /// <summary>
     /// The file's extent in pages: the larger of the extent at open (or after this session's last catalog change,

@@ -124,18 +124,26 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
         Assert.Equal(1, Int32Value(Ok(Get(ef2, "State"))));
         Ok(Method(ef2, "Close"));
 
-        CallResult exec145 = Ok(Method(cm, "Execute", "UPDATE K SET L = L WHERE ID <= 2", null, 145));
-        Assert.True(exec145.HasScalar && (VarType)exec145.Scalar.Vt == VarType.Dispatch && exec145.Scalar.Pointer == 0);
-        Assert.Equal(5, Int32Value(Ok(Get(cm, "State"))));
-        PollConnectionReady(cm, 5_000);
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope actionGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            CallResult exec145 = Ok(Method(cm, "Execute", "UPDATE K SET L = L WHERE ID <= 2", null, 145));
+            Assert.True(exec145.HasScalar && (VarType)exec145.Scalar.Vt == VarType.Dispatch && exec145.Scalar.Pointer == 0);
+            Assert.Equal(5, Int32Value(Ok(Get(cm, "State"))));
+            actionGate.Release();
+        }
+        PollConnectionReady(cm, 15_000);
         Assert.Equal(1, Int32Value(Ok(Get(cm, "State"))));
 
         AdoRecordsetObject rm2 = CreateAdoRecordset();
-        Ok(Method(rm2, "Open", "K", cm, 1, 1, 18));
-        Assert.Equal(4, Int32Value(Ok(Get(rm2, "State"))));
-        Failure doubleOpenFail = Fail(Method(rm2, "Open", "K", cm, 1, 1, 18));
-        Assert.Equal(unchecked((int)0x800A0E7F), doubleOpenFail.Scode);
-        PollRecordsetReady(rm2, 5_000);
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope openGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(rm2, "Open", "K", cm, 1, 1, 18));
+            Assert.Equal(4, Int32Value(Ok(Get(rm2, "State"))));
+            Failure doubleOpenFail = Fail(Method(rm2, "Open", "K", cm, 1, 1, 18));
+            Assert.Equal(unchecked((int)0x800A0E7F), doubleOpenFail.Scode);
+            openGate.Release();
+        }
+        PollRecordsetReady(rm2, 15_000);
         Assert.Equal(1, Int32Value(Ok(Get(rm2, "State"))));
         Ok(Method(rm2, "Close"));
         Ok(Method(cm, "Close"));
@@ -149,11 +157,15 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
             _ = Int32Value(Ok(Method(locker, "BeginTrans")));
             _ = Ok(Method(locker, "Execute", "UPDATE K SET L = L + 1 WHERE ID = 1", null, 129));
 
-            CallResult lockExec1 = Ok(Method(cl, "Execute", "UPDATE K SET L = L + 10 WHERE ID = 1", null, 145));
-            Assert.True(lockExec1.HasScalar && (VarType)lockExec1.Scalar.Vt == VarType.Dispatch && lockExec1.Scalar.Pointer == 0);
-            Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
-            Thread.Sleep(250);
-            Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
+            using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope lockGate1 = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+            {
+                CallResult lockExec1 = Ok(Method(cl, "Execute", "UPDATE K SET L = L + 10 WHERE ID = 1", null, 145));
+                Assert.True(lockExec1.HasScalar && (VarType)lockExec1.Scalar.Vt == VarType.Dispatch && lockExec1.Scalar.Pointer == 0);
+                Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
+                Thread.Sleep(250);
+                Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
+                lockGate1.Release();
+            }
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             CallResult lockState = default;
@@ -175,26 +187,34 @@ public sealed unsafe class Wave49TrackAComTests : IDisposable
             Assert.Equal(1, Int32Value(Ok(Get(clErrs1, "Count"))));
             Assert.Equal(unchecked((int)0x80004005), Int32Value(Ok(Get(Item(clErrs1, 0), "Number"))));
 
-            _ = Ok(Method(cl, "Execute", "UPDATE K SET L = L + 20 WHERE ID = 1", null, 145));
-            Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
-            Ok(Method(cl, "Cancel"));
+            using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope lockGate2 = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+            {
+                _ = Ok(Method(cl, "Execute", "UPDATE K SET L = L + 20 WHERE ID = 1", null, 145));
+                Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
+                Ok(Method(cl, "Cancel"));
+                lockGate2.Release();
+            }
             Assert.Equal(1, Int32Value(Ok(Get(cl, "State"))));
             Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(cl, "Errors"))), "Count"))));
 
-            _ = Ok(Method(cl, "Execute", "UPDATE K SET L = L + 30 WHERE ID = 1", null, 145));
-            Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(cl, "BeginTrans")).Scode);
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(cl, "OpenSchema", 20)).Scode);
-            AdoRecordsetObject guardRs = CreateAdoRecordset();
-            Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(guardRs, "Open", "K", cl, 1, 1, 2)).Scode);
-            Failure closeWhileAsync = Fail(Method(cl, "Close"));
-            Assert.Equal(FailureKind.Ado, closeWhileAsync.Kind);
-            Assert.Equal(unchecked((int)0x800A0E7F), closeWhileAsync.Scode);
-            Assert.Equal(1240660, closeWhileAsync.HelpContext);
-            Assert.Equal("ADODB.Connection", closeWhileAsync.Source);
-            Assert.Equal("Operation cannot be performed while executing asynchronously.", closeWhileAsync.Description);
+            using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope lockGate3 = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+            {
+                _ = Ok(Method(cl, "Execute", "UPDATE K SET L = L + 30 WHERE ID = 1", null, 145));
+                Assert.Equal(5, Int32Value(Ok(Get(cl, "State"))));
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(cl, "BeginTrans")).Scode);
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(cl, "OpenSchema", 20)).Scode);
+                AdoRecordsetObject guardRs = CreateAdoRecordset();
+                Assert.Equal(unchecked((int)0x800A0E7F), Fail(Method(guardRs, "Open", "K", cl, 1, 1, 2)).Scode);
+                Failure closeWhileAsync = Fail(Method(cl, "Close"));
+                Assert.Equal(FailureKind.Ado, closeWhileAsync.Kind);
+                Assert.Equal(unchecked((int)0x800A0E7F), closeWhileAsync.Scode);
+                Assert.Equal(1240660, closeWhileAsync.HelpContext);
+                Assert.Equal("ADODB.Connection", closeWhileAsync.Source);
+                Assert.Equal("Operation cannot be performed while executing asynchronously.", closeWhileAsync.Description);
 
-            Ok(Method(cl, "Cancel"));
+                Ok(Method(cl, "Cancel"));
+                lockGate3.Release();
+            }
             Ok(Method(cl, "Close"));
             Ok(Method(locker, "RollbackTrans"));
             Ok(Method(locker, "Close"));

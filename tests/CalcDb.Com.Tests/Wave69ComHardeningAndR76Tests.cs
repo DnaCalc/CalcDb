@@ -151,18 +151,22 @@ public sealed unsafe class Wave69ComHardeningAndR76Tests : ComManagedTestBase
         AdoConnectionObject cnAsync = CreateAdoConnection();
         Ok(Put(cnAsync, "Provider", AceProvider));
         Ok(Put(cnAsync, "ConnectionString", $"Provider={AceProvider};Data Source={dbPath}"));
-        Ok(Method(cnAsync, "Open", Missing(), Missing(), Missing(), 16)); // adAsyncConnect = 16
-        Assert.Equal(2, Int32Value(Ok(Get(cnAsync, "State")))); // adStateConnecting
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope connectGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(cnAsync, "Open", Missing(), Missing(), Missing(), 16)); // adAsyncConnect = 16
+            Assert.Equal(2, Int32Value(Ok(Get(cnAsync, "State")))); // adStateConnecting
 
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "Provider", AceProvider)).Scode);
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Get(cnAsync, "ConnectionString")).Scode);
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "ConnectionString", "x")).Scode);
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "Mode", 3)).Scode);
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Get(cnAsync, "DefaultDatabase")).Scode);
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "DefaultDatabase", "db")).Scode);
-        Assert.Equal(unchecked((int)0x800A0E81), Fail(Get(cnAsync, "Properties")).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "Provider", AceProvider)).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Get(cnAsync, "ConnectionString")).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "ConnectionString", "x")).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "Mode", 3)).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Get(cnAsync, "DefaultDatabase")).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Put(cnAsync, "DefaultDatabase", "db")).Scode);
+            Assert.Equal(unchecked((int)0x800A0E81), Fail(Get(cnAsync, "Properties")).Scode);
 
-        Ok(Method(cnAsync, "Cancel"));
+            Ok(Method(cnAsync, "Cancel"));
+            connectGate.Release();
+        }
         Assert.Equal(0, Int32Value(Ok(Get(cnAsync, "State"))));
 
         // Properties work again after Cancel completes.
