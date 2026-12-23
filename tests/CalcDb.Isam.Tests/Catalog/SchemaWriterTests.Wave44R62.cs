@@ -833,4 +833,42 @@ public sealed partial class SchemaWriterTests
         Assert.Null(sql.NotModelled);
         Assert.Equal("SELECT ID, A, B * 2 AS Twice\r\nFROM T\r\nWHERE B > 5\r\nORDER BY ID;\r\n", sql.Text);
     }
+
+    [Fact]
+    public void R_q96_NewDatabaseSynthesizer_supports_recorded_european_sort_orders_and_refuses_mdb_german_phonebook()
+    {
+        // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1):
+        // ACCDB admits GermanPhonebook (1031/1/0, CP 1252), SpanishModern (3082/0/0, CP 1252), Italian (1040/0/0, CP 1252).
+        // Jet 4 MDB admits SpanishModern, Italian, Danish, Icelandic, Dutch (CP 1252) and Czech, Hungarian (CP 1250),
+        // and refuses unrecorded GermanPhonebook (1031/1/0).
+        Assert.True(NewDatabaseRequest.TryGetNativeCodePage(NewDatabaseRequest.GermanPhonebookSort, out ushort gpCp) && gpCp == 1252);
+        Assert.True(NewDatabaseRequest.TryGetNativeCodePage(NewDatabaseRequest.SpanishModernSort, out ushort esmCp) && esmCp == 1252);
+        Assert.True(NewDatabaseRequest.TryGetNativeCodePage(NewDatabaseRequest.ItalianSort, out ushort itCp) && itCp == 1252);
+
+        Assert.False(NewDatabaseRequest.IsSupportedCreateRequest(FileFormat.Jet4, NewDatabaseRequest.GermanPhonebookSort, 1252));
+
+        (FileFormat Format, TextSortOrder Sort, ushort CodePage)[] recorded =
+        [
+            (FileFormat.Ace2007, NewDatabaseRequest.GermanPhonebookSort, 1252),
+            (FileFormat.Ace2007, NewDatabaseRequest.SpanishModernSort, 1252),
+            (FileFormat.Ace2007, NewDatabaseRequest.ItalianSort, 1252),
+            (FileFormat.Jet4, NewDatabaseRequest.SpanishModernSort, 1252),
+            (FileFormat.Jet4, NewDatabaseRequest.ItalianSort, 1252),
+            (FileFormat.Jet4, NewDatabaseRequest.DanishSort, 1252),
+            (FileFormat.Jet4, NewDatabaseRequest.IcelandicSort, 1252),
+            (FileFormat.Jet4, NewDatabaseRequest.DutchSort, 1252),
+            (FileFormat.Jet4, NewDatabaseRequest.CzechSort, 1250),
+            (FileFormat.Jet4, NewDatabaseRequest.HungarianSort, 1250),
+        ];
+        ulong dateBits = SchemaWriter.DateBits(new DateTime(2026, 12, 23, 12, 0, 0));
+        foreach ((FileFormat format, TextSortOrder sort, ushort cp) in recorded)
+        {
+            Assert.True(NewDatabaseRequest.IsSupportedCreateRequest(format, sort, cp), $"{format} {sort} CP={cp}");
+            var req = new NewDatabaseRequest(format, sort, cp, dateBits, IncrementComplexTypeUpdateUlp: format != FileFormat.Jet4);
+            byte[] image = NewDatabaseSynthesizer.SynthesizeImage(req, D);
+            byte[] decodedPage0 = HeaderMask.Decode(image.AsSpan(0, D.PageSize), D);
+            Assert.Equal(sort, TextSortOrder.Read(decodedPage0, D.Header));
+            Assert.Equal(cp, BinaryPrimitives.ReadUInt16LittleEndian(decodedPage0.AsSpan(DatabaseHeaderEncoder.CodePageOffset, 2)));
+        }
+    }
 }

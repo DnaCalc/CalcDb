@@ -3141,8 +3141,9 @@ public static class DdlExecutor
             return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.SchemaHost", "database host does not implement ISqlSchemaDatabase"));
         }
         bool allowedDepth1Ddl = plan.Kind is BoundDdlKind.CreateTable or BoundDdlKind.DropTable
-            || (source != ActionErrorSource.Ado
-                && plan.Kind is BoundDdlKind.AlterAddColumn or BoundDdlKind.CreateIndex or BoundDdlKind.DropIndex);
+            || (source == ActionErrorSource.Database
+                && (plan.Kind is BoundDdlKind.AlterAddColumn or BoundDdlKind.CreateIndex
+                    || (plan.Kind == BoundDdlKind.DropIndex && plan.Syntax is not AlterTableStatement)));
         if (database.Workspace.Depth > 1
             || (database.Workspace.Depth == 1 && !allowedDepth1Ddl))
         {

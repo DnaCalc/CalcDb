@@ -480,6 +480,8 @@ public sealed class ExplicitFrame
 
     internal Dictionary<PageCache, HashSet<string>>? TxnCreatedTables { get; set; }
 
+    internal HashSet<PageCache>? TxnDroppedPersistedTableCaches { get; private set; }
+
     internal HashSet<PageCache>? DaoCreatedTableCaches { get; private set; }
 
     internal Dictionary<PageCache, PropertyTxnRollbackPlan>? PropertyTxnRollbacks { get; private set; }
@@ -518,6 +520,15 @@ public sealed class ExplicitFrame
     {
         SchemaCatalogAllocCounts ??= new Dictionary<PageCache, int>(ReferenceEqualityComparer.Instance);
         SchemaCatalogAllocCounts[cache] = SchemaCatalogAllocCounts.GetValueOrDefault(cache) + 1;
+    }
+
+    internal bool HasTxnDroppedPersistedTableFor(PageCache cache) =>
+        TxnDroppedPersistedTableCaches is not null && TxnDroppedPersistedTableCaches.Contains(cache);
+
+    internal void MarkTxnDroppedPersistedTable(PageCache cache)
+    {
+        TxnDroppedPersistedTableCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+        TxnDroppedPersistedTableCaches.Add(cache);
     }
 
     internal void RecordTxnCreatedTable(PageCache cache, string tableName, bool isDao = false)
@@ -2283,6 +2294,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_frames.Count > 0)
         {
             _frames[^1].RecordTxnCreatedTable(cache, tableName, isDao);
+        }
+    }
+
+    /// <summary>Record that a persisted (pre-existing) table was dropped inside the active explicit transaction level.</summary>
+    public void RecordTxnDroppedPersistedTable(PageCache cache)
+    {
+        if (_frames.Count > 0)
+        {
+            _frames[^1].MarkTxnDroppedPersistedTable(cache);
         }
     }
 
@@ -5495,7 +5515,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new ResolutionOutcome(null, MutationOpen.Publication, $"transactional DDL Rollback could not plan page-1 extent reservation: {resFail}", top.Changes.Count);
                     }
-                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, countEdits, catalogAllocs >= 2));
+                    bool splitClose = catalogAllocs >= 2 || (catalogAllocs >= 1 && top.HasTxnDroppedPersistedTableFor(p.Cache));
+                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, countEdits, splitClose));
                 }
                 else
                 {
@@ -7665,7 +7686,7 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
             IReadOnlyList<PageEdit> schemaEdits = physical.Edits;
             for (int ei = 0; ei < schemaEdits.Count; ei++)
             {
-                if (schemaEdits[ei].Page == objectsRoot && schemaEdits[ei].Delta is TableDefCountsDelta { RowCountDelta: not 0 })
+                if (schemaEdits[ei].Page == objectsRoot && schemaEdits[ei].Delta is TableDefCountsDelta { RowCountDelta: > 0 })
                 {
                     activeFrame.IncrementSchemaCatalogAlloc(file);
                 }

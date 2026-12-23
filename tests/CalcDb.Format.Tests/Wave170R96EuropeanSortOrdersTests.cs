@@ -223,12 +223,16 @@ public sealed class Wave170R96EuropeanSortOrdersTests
         var icelandic = new TextSortOrder(LocaleTextKeys.IcelandicId, 0, 0);
         Assert.False(LocaleTextKeys.TryEncode(icelandic, "ý", ascending: true, buf, out _));
 
-        // Hungarian (0x040E): unrecorded non-ASCII and unrecorded uppercase/mixed-case digraphs/trigraphs stay refused.
+        // Hungarian (0x040E): unrecorded non-ASCII, uppercase/mixed-case digraphs, geminates (ccs/Ccs/ddzs), and overlapping boundaries (dzsz/csz/szs/szS) stay refused.
         var hu = new TextSortOrder(LocaleTextKeys.HungarianId, 0, 0);
         Assert.False(LocaleTextKeys.TryEncode(hu, "é", ascending: true, buf, out _));
         Assert.False(LocaleTextKeys.TryEncode(hu, "CS", ascending: true, buf, out _));
         Assert.False(LocaleTextKeys.TryEncode(hu, "dzS", ascending: true, buf, out _));
         Assert.False(LocaleTextKeys.TryEncode(hu, "tY", ascending: true, buf, out _));
+        foreach (string unrecordedHu in new[] { "ccs", "Ccs", "ddz", "ddzs", "Ddzs", "ggy", "lly", "nny", "ssz", "tty", "zzs", "dzsz", "csz", "szs", "szS" })
+        {
+            Assert.False(LocaleTextKeys.TryEncode(hu, unrecordedHu, ascending: true, buf, out _), $"Hungarian should refuse unrecorded '{unrecordedHu}'");
+        }
 
         // Dutch (0x0413): unrecorded non-ASCII stays refused.
         var nl = new TextSortOrder(LocaleTextKeys.DutchId, 0, 0);

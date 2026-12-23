@@ -340,12 +340,22 @@ public static class LocaleTextKeys
             }
             if (id == HungarianId && i + 1 < units.Length)
             {
-                char u1 = char.ToUpperInvariant(c);
-                char u2 = char.ToUpperInvariant(units[i + 1]);
+                // Refuse unrecorded Hungarian geminate (doubled) contractions such as ccs/Ccs/ddz/ddzs/ggy/lly/nny/ssz/tty/zzs.
+                if (i + 2 < units.Length
+                    && char.ToUpperInvariant(c) == char.ToUpperInvariant(units[i + 1])
+                    && IsHungarianDigraphStart(units[i + 1], units[i + 2]))
+                {
+                    return false;
+                }
                 if (c == 'd' && units[i + 1] == 'z' && i + 2 < units.Length)
                 {
                     if (units[i + 2] == 's')
                     {
+                        // Refuse unrecorded overlapping boundary after dzs (e.g. dzsz).
+                        if (i + 3 < units.Length && IsHungarianDigraphStart(units[i + 2], units[i + 3]))
+                        {
+                            return false;
+                        }
                         i += 2;
                         continue;
                     }
@@ -363,17 +373,15 @@ public static class LocaleTextKeys
                     || ((c is 't' or 'T') && units[i + 1] == 'y')
                     || (c == 'z' && units[i + 1] == 's'))
                 {
+                    // Refuse unrecorded overlapping digraph boundaries such as csz, szs, szS.
+                    if (i + 2 < units.Length && IsHungarianDigraphStart(units[i + 1], units[i + 2]))
+                    {
+                        return false;
+                    }
                     i++;
                     continue;
                 }
-                if ((u1 == 'T' && u2 == 'Y')
-                    || (u1 == 'C' && u2 == 'S')
-                    || (u1 == 'D' && u2 == 'Z')
-                    || (u1 == 'G' && u2 == 'Y')
-                    || (u1 == 'L' && u2 == 'Y')
-                    || (u1 == 'N' && u2 == 'Y')
-                    || (u1 == 'S' && u2 == 'Z')
-                    || (u1 == 'Z' && u2 == 'S'))
+                if (IsHungarianDigraphStart(c, units[i + 1]))
                 {
                     return false;
                 }
@@ -668,5 +676,19 @@ public static class LocaleTextKeys
 
         weight = default;
         return false;
+    }
+
+    private static bool IsHungarianDigraphStart(char a, char b)
+    {
+        char u1 = char.ToUpperInvariant(a);
+        char u2 = char.ToUpperInvariant(b);
+        return (u1 == 'T' && u2 == 'Y')
+            || (u1 == 'C' && u2 == 'S')
+            || (u1 == 'D' && u2 == 'Z')
+            || (u1 == 'G' && u2 == 'Y')
+            || (u1 == 'L' && u2 == 'Y')
+            || (u1 == 'N' && u2 == 'Y')
+            || (u1 == 'S' && u2 == 'Z')
+            || (u1 == 'Z' && u2 == 'S');
     }
 }

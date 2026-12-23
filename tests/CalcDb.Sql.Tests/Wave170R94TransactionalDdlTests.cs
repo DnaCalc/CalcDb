@@ -173,7 +173,7 @@ public sealed class Wave170R94TransactionalDdlTests
             Assert.Equal("NotModelled.DdlDropIndex",
                 ActionExecutor.Execute("DROP INDEX IX_DropMe ON TDropMe", db, DbFailOnError, source: ActionErrorSource.Ado).Failure?.NotModelled);
 
-            // Depth 1 unrecorded SQL shapes: NOT NULL, MEMO, UNIQUE index, DESC index, ALTER DROP COLUMN.
+            // Depth 1 unrecorded SQL shapes: NOT NULL, MEMO, UNIQUE index, DESC index, ALTER DROP COLUMN, ALTER DROP CONSTRAINT, QueryDef route.
             Assert.Equal("NotModelled.TransactionalDdlOverlay",
                 ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN M MEMO", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.TransactionalDdlOverlay",
@@ -184,8 +184,24 @@ public sealed class Wave170R94TransactionalDdlTests
                 ActionExecutor.Execute("CREATE INDEX IX_VD ON TBase (V DESC)", db, DbFailOnError).Failure?.NotModelled);
             Assert.Equal("NotModelled.TransactionalDdlOverlay",
                 ActionExecutor.Execute("ALTER TABLE TBase DROP COLUMN V", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.TransactionalDdlOverlay",
+                ActionExecutor.Execute("ALTER TABLE TDropMe DROP CONSTRAINT IX_DropMe", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.TransactionalDdlOverlay",
+                ActionExecutor.Execute("DROP INDEX PK_TDropMe ON TDropMe", db, DbFailOnError).Failure?.NotModelled);
+            Assert.Equal("NotModelled.TransactionalDdlOverlay",
+                ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN ExtraQ TEXT(20)", db, DbFailOnError, source: ActionErrorSource.QueryDef).Failure?.NotModelled);
 
             Assert.True(db.Workspace.Rollback().Succeeded);
+        }
+
+        // Jet 4 MDB depth 1 refuses unrecorded ALTER TABLE ADD COLUMN LONG (only Text is recorded in r-q94).
+        byte[] mdbBefore = ReadSnapshotBytes(record, "q94-p2-txnddl.mdb", "mdb-before-txn");
+        using (var mdb = new WritableSqlFixture((byte[])mdbBefore.Clone()))
+        {
+            Assert.Null(mdb.Workspace.BeginTrans());
+            Assert.Equal("NotModelled.TransactionalDdlOverlay",
+                ActionExecutor.Execute("ALTER TABLE TBase ADD COLUMN Z LONG", mdb, DbFailOnError).Failure?.NotModelled);
+            Assert.True(mdb.Workspace.Rollback().Succeeded);
         }
 
         // Depth 1 exclusive session refuses ALTER ADD COLUMN / CREATE INDEX / DROP INDEX cleanly.
@@ -201,11 +217,12 @@ public sealed class Wave170R94TransactionalDdlTests
             Assert.True(excl.Workspace.Rollback().Succeeded);
         }
 
-        // Depth 1 standalone CREATE INDEX + Rollback (allocating without MSysObjects row count mutation) refuses Rollback cleanly.
+        // Depth 1 allocating CREATE INDEX + Rollback without CREATE TABLE (even if DROP TABLE also ran) refuses Rollback cleanly.
         using (var dbIdxRb = new WritableSqlFixture((byte[])accdbBefore.Clone()))
         {
             Assert.Null(dbIdxRb.Workspace.BeginTrans());
             AssertDdlOk(ActionExecutor.Execute("CREATE INDEX IX_BaseV ON TBase (V)", dbIdxRb, DbFailOnError));
+            AssertDdlOk(ActionExecutor.Execute("DROP TABLE TDropMe", dbIdxRb, DbFailOnError));
             ResolutionOutcome rb = dbIdxRb.Workspace.Rollback();
             Assert.False(rb.Succeeded);
             Assert.Equal(MutationOpen.Publication, rb.Open);

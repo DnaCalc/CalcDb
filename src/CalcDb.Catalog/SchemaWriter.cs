@@ -4722,9 +4722,12 @@ public sealed partial class SchemaWriter
         }
         if (workspace.Depth == 1)
         {
-            if (table.Segments.Count > 1)
+            if (table.TableType != 0x4E
+                || table.Segments.Count > 1
+                || table.LongValueMaps.Count > 0
+                || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX on multi-page TableDef inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: CREATE INDEX on multi-page, LVAL, complex, calculated, or system TableDef inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
             }
             string[] depth1ColNames = [.. table.Columns.Select(c => c.Name)];
             if (!TryMatchFieldName(request.Index.Fields[0], depth1ColNames, out int d1ColIdx, out _)
@@ -5253,9 +5256,9 @@ public sealed partial class SchemaWriter
             && TryMatchFieldName(index.Fields[0], tableColNames, out int multiPageColIdx, out _)
             && multiPageColIdx >= 0
             && table.Columns[multiPageColIdx].TypeCode == NativeTypes.Long;
-        if (workspace.Depth == 1 && sortedEntries is not null)
+        if (workspace.Depth == 1 && (sortedEntries is not null || entryCount != table.RowCount || uniqueEntryCount != entryCount))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: multi-leaf CREATE INDEX inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: multi-leaf, null-key, or duplicate-key CREATE INDEX inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
         }
         bool daoBurstCommit = !fromDraftTableCreate && request.Route == SchemaRoute.Dao;
         ulong extent = _pageCount;
@@ -6010,9 +6013,9 @@ public sealed partial class SchemaWriter
                 || d1Field.UnicodeCompression
                 || d1Field.Seed is not null
                 || d1Field.Increment is not null
-                || d1Field.Type is not (NewFieldType.Text or NewFieldType.Long))
+                || (isJet4Mdb ? d1Field.Type != NewFieldType.Text : d1Field.Type is not (NewFieldType.Text or NewFieldType.Long)))
             {
-                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside BeginTrans is recorded only for shared SQL single-column nullable Text/Long without constraints or defaults (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+                return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN inside BeginTrans is recorded only for shared SQL single-column nullable Text (ACCDB/MDB) or Long (ACCDB) without constraints or defaults (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
             }
         }
         if (HasPendingCatalogCloseEdits(workspace))
@@ -6052,9 +6055,14 @@ public sealed partial class SchemaWriter
         {
             return new SchemaOutcome(new SchemaRefusal(null, tableFail), default, _pageCount);
         }
-        if (workspace.Depth == 1 && table.Segments.Count > 1)
+        if (workspace.Depth == 1
+            && (table.TableType != 0x4E
+                || table.Segments.Count > 1
+                || table.MaxColumns != table.Columns.Count
+                || table.LongValueMaps.Count > 0
+                || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null)))
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN on multi-page TableDef inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, "NotModelled.TransactionalDdlOverlay: ALTER TABLE ADD COLUMN on multi-page, dropped-column-gap, LVAL, complex, calculated, or system TableDef inside BeginTrans is not recorded (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb)"), default, _pageCount);
         }
         if (request.InlineUniqueIndex is not null && request.InlineForeignKey is not null)
         {
@@ -9892,6 +9900,20 @@ public sealed partial class SchemaWriter
             return new SchemaOutcome(new SchemaRefusal(null, $"DROP INDEX '{targetLogical.Name}' of non-last physical index {removedPhysNum} of {remainingPhysicals.Count} in a shared {(isJet4Mdb ? "Jet 4 MDB" : request.Route.ToString())} session is not recorded (evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-mdb records exclusive MDB; evidence/r-q52-ddl-make-domain/dao-idx-delete-accdb, evidence/r-q54-excl-ddl-ix-cmd/excl-alter-add-drop-accdb, and evidence/r-def-expr-sql/ddl-index-forms calls 117 & 142 cover shared ACCDB SQL/DAO)"), default, _pageCount);
         }
         PhysicalIndexSpec removedPhys = remainingPhysicals[(int)removedPhysNum];
+        if (workspace.Depth == 1)
+        {
+            bool isUnique = (removedPhys.Flags & _d.IndexDescriptor.UniqueFlag) != 0;
+            if (table.TableType != 0x4E
+                || table.LongValueMaps.Count > 0
+                || table.Columns.Any(c => c.TypeCode == NativeTypes.Complex || ScalarCodecs.IsCalculated(c, _d.Payload) || c.CalculatedResultType is not null)
+                || targetLogical.IndexType != 0
+                || (isJet4Mdb && isUnique)
+                || removedPhys.Columns.Count != 1
+                || (isJet4Mdb && removedPhysNum != remainingPhysicals.Count - 1))
+            {
+                return new SchemaOutcome(new SchemaRefusal(null, $"NotModelled.TransactionalDdlOverlay: DROP INDEX '{targetLogical.Name}' inside BeginTrans is recorded only for ordinary single-column non-PK indexes (evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb, evidence/r-txn-1/ddl-alter-index-drop-rollback)"), default, _pageCount);
+            }
+        }
         if (PinCopy(removedPhys.OwnedMap.Page) is not { } idxMapPage
             || MapPages.InlinePages(idxMapPage, removedPhys.OwnedMap.Row, _d, out string? idxOwnedFail) is not { } idxOwnedPages)
         {
@@ -11420,9 +11442,16 @@ public sealed partial class SchemaWriter
             _cache,
             ObjectSemantics,
             p => CompileDropTable(p, entry, table, inSameTxn, clearIndexMapBits, complexColsTable, complexRowsToDelete, complexBackingTables, childRelPlan));
-        if (accepted.Accepted && isSameTxnCreated)
+        if (accepted.Accepted)
         {
-            workspace.RemoveTxnCreatedTable(_cache, entry.Name);
+            if (isSameTxnCreated)
+            {
+                workspace.RemoveTxnCreatedTable(_cache, entry.Name);
+            }
+            else if (workspace.Depth == 1)
+            {
+                workspace.RecordTxnDroppedPersistedTable(_cache);
+            }
         }
         return new SchemaOutcome(null, accepted, _pageCount, PublishedAny: (workspace.Depth == 0 && Published(accepted)) || flushedPriorDeferred);
     }
