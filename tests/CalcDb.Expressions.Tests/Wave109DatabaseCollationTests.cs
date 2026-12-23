@@ -56,7 +56,10 @@ public sealed class Wave109DatabaseCollationTests
     public void DatabaseCollation_For_refuses_InvalidId_unrecorded_locales_and_non_zero_version()
     {
         Assert.Null(DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.InvalidId, 0, 0)));
-        Assert.Null(DatabaseCollation.For(new TextSortOrder(1040, 0, 0))); // Italian (unrecorded)
+        Assert.Null(DatabaseCollation.For(new TextSortOrder(1046, 0, 0))); // Portuguese-Brazil (unrecorded)
+        Assert.NotNull(DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.ItalianId, 0, 0)));
+        Assert.NotNull(DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.SpanishModernId, 0, 0)));
+        Assert.NotNull(DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.GermanId, LocaleTextKeys.GermanPhonebookReserved, 0)));
         Assert.Null(DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.HungarianId, 0, 1)));
         Assert.Null(DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.HungarianId, 1, 0)));
     }
@@ -64,14 +67,19 @@ public sealed class Wave109DatabaseCollationTests
     [Fact]
     public void Newly_admitted_locales_enforce_recorded_repertoire_and_fail_closed_outside_it()
     {
-        // Hungarian (1038/0): admits ASCII and recorded 'ty' digraph; refuses unrecorded 'cs' digraph and non-ASCII.
+        // Hungarian (1038/0): admits ASCII and recorded digraphs/diacritics ('ty', 'cs', 'á' per r-q96 c313cd5030.a1);
+        // refuses unrecorded geminate contractions ('ccs') and unrecorded non-ASCII ('é').
         DatabaseCollation hu = DatabaseCollation.For(new TextSortOrder(LocaleTextKeys.HungarianId, 0, 0))!;
         Assert.True(hu.TryCompare("MSysComplexType_Short", "msyscomplextype_short", out int huEq));
         Assert.Equal(0, huEq);
         Assert.True(hu.TryCompare("tz", "ty", out int huTy));
-        Assert.True(huTy < 0); // 'ty' sorts after 'tz' in Hungarian (LocaleTextKeys Hungarian override 0x70 0x05)
-        Assert.False(hu.TryCompare("cs", "cz", out _));
-        Assert.False(hu.TryCompare("á", "a", out _));
+        Assert.True(huTy < 0); // 'ty' sorts after 'tz' in Hungarian (LocaleTextKeys Hungarian override 0x6E 0x06)
+        Assert.True(hu.TryCompare("cz", "cs", out int huCs));
+        Assert.True(huCs < 0); // 'cs' sorts after 'cz' in Hungarian (LocaleTextKeys Hungarian override 0x4E 0x05)
+        Assert.True(hu.TryCompare("a", "á", out int huA));
+        Assert.True(huA < 0);
+        Assert.False(hu.TryCompare("ccs", "cz", out _));
+        Assert.False(hu.TryCompare("é", "e", out _));
 
         // Latvian (1062/0), Finnish (1035/0), Icelandic (1039/0): admit ASCII and refuse unrecorded non-ASCII.
         foreach (ushort id in new[] { LocaleTextKeys.LatvianId, LocaleTextKeys.FinnishId, LocaleTextKeys.IcelandicId })

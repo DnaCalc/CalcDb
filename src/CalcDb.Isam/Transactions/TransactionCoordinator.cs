@@ -480,6 +480,8 @@ public sealed class ExplicitFrame
 
     internal Dictionary<PageCache, HashSet<string>>? TxnCreatedTables { get; set; }
 
+    internal HashSet<PageCache>? TxnDroppedPersistedTableCaches { get; private set; }
+
     internal HashSet<PageCache>? DaoCreatedTableCaches { get; private set; }
 
     internal Dictionary<PageCache, PropertyTxnRollbackPlan>? PropertyTxnRollbacks { get; private set; }
@@ -518,6 +520,15 @@ public sealed class ExplicitFrame
     {
         SchemaCatalogAllocCounts ??= new Dictionary<PageCache, int>(ReferenceEqualityComparer.Instance);
         SchemaCatalogAllocCounts[cache] = SchemaCatalogAllocCounts.GetValueOrDefault(cache) + 1;
+    }
+
+    internal bool HasTxnDroppedPersistedTableFor(PageCache cache) =>
+        TxnDroppedPersistedTableCaches is not null && TxnDroppedPersistedTableCaches.Contains(cache);
+
+    internal void MarkTxnDroppedPersistedTable(PageCache cache)
+    {
+        TxnDroppedPersistedTableCaches ??= new HashSet<PageCache>(ReferenceEqualityComparer.Instance);
+        TxnDroppedPersistedTableCaches.Add(cache);
     }
 
     internal void RecordTxnCreatedTable(PageCache cache, string tableName, bool isDao = false)
@@ -2283,6 +2294,15 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
         if (_frames.Count > 0)
         {
             _frames[^1].RecordTxnCreatedTable(cache, tableName, isDao);
+        }
+    }
+
+    /// <summary>Record that a persisted (pre-existing) table was dropped inside the active explicit transaction level.</summary>
+    public void RecordTxnDroppedPersistedTable(PageCache cache)
+    {
+        if (_frames.Count > 0)
+        {
+            _frames[^1].MarkTxnDroppedPersistedTable(cache);
         }
     }
 
@@ -5453,8 +5473,20 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                 if (top.HasSchemaPageAllocationFor(p.Cache))
                 {
                     int catalogAllocs = top.SchemaCatalogAllocCountFor(p.Cache);
-                    if (catalogAllocs <= 0 || !HasCommitCounterHeader(p.Cache))
+                    if (!HasCommitCounterHeader(p.Cache))
                     {
+                        continue;
+                    }
+                    if (catalogAllocs <= 0)
+                    {
+                        bool hasIndexPageAlloc = top.Changes.Exists(c =>
+                            c.Physical is { } phys
+                            && ReferenceEquals(phys.File, p.Cache)
+                            && phys.Edits.Any(e => e.Role == PageRole.Index));
+                        if (hasIndexPageAlloc)
+                        {
+                            return new ResolutionOutcome(null, MutationOpen.Publication, "rolling back an allocating transactional CREATE INDEX level without MSysObjects catalog mutations is not recorded (r-q94)", top.Changes.Count);
+                        }
                         continue;
                     }
                     if (IsExclusive(p.Cache) || HasPublishedGlobalMapActivity(p.Cache))
@@ -5483,7 +5515,8 @@ public sealed class TransactionCoordinator(LockerId locker) : IDisposable
                     {
                         return new ResolutionOutcome(null, MutationOpen.Publication, $"transactional DDL Rollback could not plan page-1 extent reservation: {resFail}", top.Changes.Count);
                     }
-                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, countEdits, catalogAllocs >= 2));
+                    bool splitClose = catalogAllocs >= 2 || (catalogAllocs >= 1 && top.HasTxnDroppedPersistedTableFor(p.Cache));
+                    (ddlRollbackPlans ??= []).Add((p.Cache, reserveEdits, reservedPages, countEdits, splitClose));
                 }
                 else
                 {

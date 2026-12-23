@@ -110,6 +110,7 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
         private readonly Dictionary<string, FileState> _files = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<QueryDefState> _queries = [];
         private readonly List<RecordsetState> _recordsets = [];
+        private readonly Dictionary<string, (DatabaseState Db, string TableName)> _heldTableRecordsets = new(StringComparer.Ordinal);
         private ulong _nextLocker = 2;
 
         public int Matched { get; private set; }
@@ -270,9 +271,13 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
             {
                 if (rawEvent is ReleaseEvent rel)
                 {
-                    if (rel.ReturnedCount == 0 && _objects.Remove(rel.Target, out object? released) && released is WorkspaceState relWs)
+                    if (rel.ReturnedCount == 0)
                     {
-                        CloseWorkspace(relWs);
+                        _heldTableRecordsets.Remove(rel.Target);
+                        if (_objects.Remove(rel.Target, out object? released) && released is WorkspaceState relWs)
+                        {
+                            CloseWorkspace(relWs);
+                        }
                     }
                     continue;
                 }
@@ -280,9 +285,13 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
                 {
                     continue;
                 }
-                if (e.Bind is { } rebound && _objects.Remove(rebound, out object? prev) && prev is RecordsetState prevRs)
+                if (e.Bind is { } rebound)
                 {
-                    prevRs.Close();
+                    _heldTableRecordsets.Remove(rebound);
+                    if (_objects.Remove(rebound, out object? prev) && prev is RecordsetState prevRs)
+                    {
+                        prevRs.Close();
+                    }
                 }
 
                 string where = $"#{e.Seq} {e.Target}.{e.Member}";
@@ -341,6 +350,10 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
 
                 if (!_objects.TryGetValue(e.Target, out object? target))
                 {
+                    if (e.Member == "Close" && e.ExcepInfo is null)
+                    {
+                        _heldTableRecordsets.Remove(e.Target);
+                    }
                     // Untracked ADO Connection.Execute or TableDef/Field property writes mutate the file outside DAO SQL.
                     if (e.ExcepInfo is null && (e.Member == "Execute" || e.Flags == 4))
                     {
@@ -453,7 +466,8 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
             _recordsets.Any(rs =>
                 rs.Cursor is not null
                 && rs.Plan is not null
-                && rs.Plan.Sources.Any(s => string.Equals(DdlBinder.NameKey(s.TableName), DdlBinder.NameKey(tableName), StringComparison.OrdinalIgnoreCase)));
+                && rs.Plan.Sources.Any(s => string.Equals(DdlBinder.NameKey(s.TableName), DdlBinder.NameKey(tableName), StringComparison.OrdinalIgnoreCase)))
+            || _heldTableRecordsets.Values.Any(h => string.Equals(DdlBinder.NameKey(h.TableName), DdlBinder.NameKey(tableName), StringComparison.OrdinalIgnoreCase));
 
         private void OnTransaction(InvokeEvent e, string where)
         {
@@ -615,6 +629,14 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
                 _objects[qdName] = qd;
                 return;
             }
+            if (e.Member == "Close" && e.ExcepInfo is null)
+            {
+                foreach (string k in _heldTableRecordsets.Where(kv => ReferenceEquals(kv.Value.Db, db)).Select(kv => kv.Key).ToArray())
+                {
+                    _heldTableRecordsets.Remove(k);
+                }
+                return;
+            }
             if (e.Member == "OpenRecordset")
             {
                 // Table-level deny flags (dbDenyWrite=1, dbDenyRead=2) take locks outside SQL execution.
@@ -623,15 +645,22 @@ public sealed class ActionReplayTests(ITestOutputHelper output)
                     MarkFileDirty(db.File, $"NotModelled.DenyTableLock: {where}");
                     return;
                 }
-                if (e.Args.Count > 0 && e.Args[0].Text is { } rsSql && IsSelectText(rsSql))
+                if (e.Args.Count > 0 && e.Args[0].Text is { } rsSql)
                 {
-                    if (db.File?.ActionCount > 0)
+                    if (IsSelectText(rsSql))
                     {
-                        OpenSelectRecordset(e, db, rsSql, where);
+                        if (db.File?.ActionCount > 0)
+                        {
+                            OpenSelectRecordset(e, db, rsSql, where);
+                        }
+                        else if (e.ExcepInfo is null && db.File is { Dirty: null } && e.Bind is not null)
+                        {
+                            TrackPreActionOpenRecordset(e, db, rsSql);
+                        }
                     }
-                    else if (e.ExcepInfo is null && db.File is { Dirty: null } && e.Bind is not null)
+                    else if (e.ExcepInfo is null && db.File is { Dirty: null } && e.Bind is not null && db.Table(rsSql) is not null)
                     {
-                        TrackPreActionOpenRecordset(e, db, rsSql);
+                        _heldTableRecordsets[e.Bind] = (db, rsSql);
                     }
                 }
             }
