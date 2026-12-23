@@ -2114,8 +2114,11 @@ internal static class ActionRoute
 /// from <c>DAO.Database</c> without <c>IErrorInfo</c> (<c>Type=4</c> <c>InPath</c>/<c>BracketDot</c> and <c>Type=2</c>
 /// <c>InPath</c> on ACCDB &amp; MDB; <c>Type=4</c> <c>InEmptyWithConnect</c> and <c>Options=0</c> <c>INSERT...SELECT</c> /
 /// <c>SELECT INTO</c> on ACCDB; <c>Options=128</c> <c>INSERT...VALUES</c> and <c>UPDATE...SET</c> on ACCDB &amp; MDB).
-/// Unrecorded neighbours (columnless <c>INSERT</c>, <c>DELETE IN</c>, cross-format, <c>Type=2</c> <c>BracketDot</c>, MDB
-/// <c>InEmptyWithConnect</c>, <c>Options=0</c> <c>INSERT...VALUES</c>/<c>UPDATE</c>) stay refused by name.
+/// Columnless <c>Options=0</c> ACCDB <c>INSERT INTO T IN '&lt;file&gt;' SELECT &lt;unaliased expr&gt;, ... FROM T IN '&lt;file&gt;'</c>
+/// fails DAO 3352 (<c>No destination field name in INSERT INTO statement (&lt;expr&gt;).</c>) from <c>DAO.Database</c>
+/// without <c>IErrorInfo</c> (<c>evidence/r-def-cat-txn/link-select-in-clause-forms</c>, <c>9488b2e273.a1</c> call 57).
+/// Unrecorded neighbours (all-named/aliased/star/Options=128/MDB columnless <c>INSERT</c>, <c>DELETE IN</c>, cross-format,
+/// <c>Type=2</c> <c>BracketDot</c>, MDB <c>InEmptyWithConnect</c>, <c>Options=0</c> <c>INSERT...VALUES</c>/<c>UPDATE</c>) stay refused by name.
 /// </summary>
 file static class ExternalInClauseRoute
 {

@@ -767,11 +767,8 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             Assert.Equal("Microsoft Cursor Engine", delFieldFail.Source);
             Assert.Equal("Row handle referred to a deleted row or a row marked for deletion.", delFieldFail.Description);
             Assert.True(delFieldFail.PublishesErrorInfo);
-            Failure delCollectFail = Fail(Get(rs, "Collect", 0));
-            Assert.Equal(unchecked((int)0x80040E23), delCollectFail.Scode);
-            Assert.Equal("Microsoft Cursor Engine", delCollectFail.Source);
-            Assert.Equal("Row handle referred to a deleted row or a row marked for deletion.", delCollectFail.Description);
-            Assert.True(delCollectFail.PublishesErrorInfo);
+            // Unrecorded neighbour: Collect on a deleted row under Filter=1 stays refused as NotModelled.AdoCollectError.
+            AssertNotModelled(Get(rs, "Collect", 0), "NotModelled.AdoCollectError");
             OkVoid(Method(rs, "MoveNext"));
 
             Assert.False(BoolVal(Get(rs, "EOF")));
@@ -819,17 +816,14 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             // Negative boundary at EOF.
             AssertNotModelled(Get(cl, "Collect", 0), "NotModelled.AdoCollectError");
 
-            // cl.Filter = 1 -> RecordCount = 4 (calls 104..105); deleted row at index 1 preserves 0x80040E23.
+            // cl.Filter = 1 -> RecordCount = 4 (calls 104..105); deleted row at index 1 keeps Collect refused by name.
             OkVoid(Put(cl, "Filter", 1));
             Assert.Equal(4, Int32Val(Get(cl, "RecordCount")));
             OkVoid(Method(cl, "MoveNext"));
             Assert.Equal(4, Int32Val(Get(cl, "Status")));
-            Failure clDelFail = Fail(Get(cl, "Collect", 0));
-            Assert.Equal(unchecked((int)0x80040E23), clDelFail.Scode);
-            Assert.Equal("Microsoft Cursor Engine", clDelFail.Source);
-            Assert.Equal("Row handle referred to a deleted row or a row marked for deletion.", clDelFail.Description);
+            AssertNotModelled(Get(cl, "Collect", 0), "NotModelled.AdoCollectError");
 
-            // Negative boundaries on cl: non-VT_I4 index, out-of-range ordinal, Put Collect, editing row.
+            // Negative boundaries on cl: non-VT_I4 index, out-of-range ordinal, Put Collect, zero-put AddNew, unposted put, disconnected.
             OkVoid(Put(cl, "Filter", 0));
             Assert.Equal(FailureKind.NotImplemented, Fail(Get(cl, "Collect", "Id")).Kind);
             Assert.Equal(FailureKind.NotImplemented, Fail(Get(cl, "Collect", (short)0)).Kind);
@@ -837,6 +831,11 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
             AssertNotModelled(Get(cl, "Collect", -1), "NotModelled.AdoCollectError");
             Assert.Equal(FailureKind.NotImplemented, Fail(Put(cl, "Collect", 0, 123)).Kind);
 
+            OkVoid(Method(cl, "AddNew"));
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(cl, "Collect", 0)).Kind);
+            OkVoid(Method(cl, "CancelUpdate"));
+
+            OkVoid(Method(cl, "MoveFirst"));
             DispatchObject clFs = Recover<DispatchObject>(Ok(Get(cl, "Fields")));
             DispatchObject clFV = Recover<DispatchObject>(Ok(Get(clFs, "Item", "V")));
             OkVoid(Put(clFV, "Value", 999));
@@ -845,6 +844,17 @@ public sealed unsafe class Wave164AdoTableDirectConflictAndDaoCollectPar1Tests :
 
             OkVoid(Method(cl, "Close"));
             OkVoid(Method(rs, "Close"));
+
+            // Negative boundary: fabricated connectionless client batch cursor (_activeConnection is null) stays refused.
+            AdoRecordsetObject rsFab = CreateAdoRecordset();
+            DispatchObject fabFields = Recover<DispatchObject>(Ok(Get(rsFab, "Fields")));
+            OkVoid(Method(fabFields, "Append", "Id", 3));
+            OkVoid(Method(rsFab, "Open"));
+            OkVoid(Method(rsFab, "AddNew"));
+            OkVoid(Put(Recover<DispatchObject>(Ok(Get(fabFields, "Item", "Id"))), "Value", 1));
+            OkVoid(Method(rsFab, "Update"));
+            Assert.Equal(FailureKind.NotImplemented, Fail(Get(rsFab, "Collect", 0)).Kind);
+            OkVoid(Method(rsFab, "Close"));
 
             // Negative boundary: client non-batch cursor (LockType=3 adLockOptimistic) stays refused.
             AdoRecordsetObject rsOpt = CreateAdoRecordset();

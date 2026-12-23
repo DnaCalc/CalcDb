@@ -90,6 +90,9 @@ internal sealed class ClientRow : IDisposable
     /// <summary>True between a local <c>Field.Value</c> put and local <c>Update()</c> / implicit move commit.</summary>
     public bool HasUnpostedPut { get; set; }
 
+    /// <summary>True between <c>AddNew()</c> and local <c>Update()</c> / implicit move commit / cancel (covers zero-put pending adds).</summary>
+    public bool HasUnpostedAdd { get; set; }
+
     /// <summary>True immediately after a successful immediate <c>(3,3,3)</c> <c>Update()</c> so <c>Status</c> reads <c>0</c> (<c>adRecOK</c>; r-q48-ado-batch-edits/client-deferred-vs-immediate-accdb, r-q48-ado-batch-edits/client-deferred-vs-immediate-mdb).</summary>
     public bool ImmediateOk { get; set; }
 
@@ -148,6 +151,7 @@ internal sealed class ClientRow : IDisposable
         InConflictingGroup = false;
         InAffectedGroup = false;
         HasUnpostedPut = false;
+        HasUnpostedAdd = false;
         ImmediateOk = false;
         IsPersistedNew = false;
         StagingOrder = 0;
@@ -166,6 +170,7 @@ internal sealed class ClientRow : IDisposable
         InConflictingGroup = false;
         InAffectedGroup = false;
         HasUnpostedPut = false;
+        HasUnpostedAdd = false;
         ImmediateOk = immediateOk;
         IsPersistedNew = false;
         StagingOrder = 0;
@@ -189,6 +194,7 @@ internal sealed class ClientRow : IDisposable
         InConflictingGroup = false;
         InAffectedGroup = false;
         HasUnpostedPut = false;
+        HasUnpostedAdd = false;
         ImmediateOk = false;
         IsPersistedNew = false;
         StagingOrder = 0;
@@ -840,7 +846,10 @@ internal sealed unsafe class ClientRowBuffer
             original,
             underlying,
             ClientRowState.New,
-            ++_nextStagingOrder);
+            ++_nextStagingOrder)
+        {
+            HasUnpostedAdd = true,
+        };
         _rows.Add(row);
         _version++;
         return row;
@@ -954,6 +963,7 @@ internal sealed unsafe class ClientRowBuffer
             return;
         }
         row.HasUnpostedPut = false;
+        row.HasUnpostedAdd = false;
         row.ImmediateOk = false;
         if (row.State == ClientRowState.New)
         {
@@ -988,6 +998,7 @@ internal sealed unsafe class ClientRowBuffer
             row.InConflictingGroup = false;
             row.InAffectedGroup = false;
             row.HasUnpostedPut = false;
+            row.HasUnpostedAdd = false;
         }
     }
 
@@ -1108,6 +1119,7 @@ internal sealed unsafe class ClientRowBuffer
         {
             row.InConflictingGroup = false;
             row.HasUnpostedPut = false;
+            row.HasUnpostedAdd = false;
         }
 
         // r-q2-ado-misc/ado-events-recordset-batch: WillChangeRecord fires for all rows in batch before RecordChangeComplete.
@@ -1247,6 +1259,7 @@ internal sealed unsafe class ClientRowBuffer
                 row.ConcurrencyConflict = false;
                 row.InConflictingGroup = false;
                 row.HasUnpostedPut = false;
+                row.HasUnpostedAdd = false;
                 row.ImmediateOk = false;
                 row.StagingOrder = 0;
                 _version++;

@@ -242,8 +242,9 @@ public sealed unsafe class DaoCompactAndSetOptionTests : IDisposable
     public void Same_process_update_on_page_lock_returns_immediately_under_SetOption_retry_budget(bool mdb)
     {
         // evidence/r-q54-excl-ddl-ix-cmd/field-meta-and-lockwait-accdb and -mdb, plus
-        // r-q2-cursor-dao/errpart-lock-multipage-plain: with SetOption(57, 3) and SetOption(63, 200),
-        // in-process 3188 page locks do not sleep on LockRetryDelay.
+        // r-q2-cursor-dao/errpart-lock-multipage-plain: in-process 3188 page locks do not sleep on
+        // LockRetryDelay (probe uses SetOption(57, 3) / (63, 200); here SetOption(57, 10) / (63, 200)
+        // gives a 2000 ms retry budget to distinguish zero-sleep cleanly under parallel build CPU load).
         DBEngineObject eng = Engine();
         string path = TempPath(mdb ? "lockwait.mdb" : "lockwait.accdb");
         DatabaseObject db0 = Recover<DatabaseObject>(Ok(Method(eng, "CreateDatabase", path, DbLangGeneral, mdb ? DbVersion40 : DbVersion120)));

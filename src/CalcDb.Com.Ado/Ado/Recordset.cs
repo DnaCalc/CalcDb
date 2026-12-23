@@ -3512,15 +3512,16 @@ internal sealed unsafe class RecordsetObject : AdoObject
     }
 
     /// <summary>
-    /// <c>ADODB.Recordset.Collect(VT_I4 ordinal)</c> GET on an ACCDB client-cursor batch-optimistic (<c>3, 3, 4</c>)
+    /// <c>ADODB.Recordset.Collect(VT_I4 ordinal)</c> GET on an ACCDB connected client-cursor batch-optimistic (<c>3, 3, 4</c>)
     /// <c>adCmdText</c> recordset or <c>Clone()</c> (<c>evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb</c>
     /// <c>1c60aa37fc.a1</c> calls 83–103, programPath <c>58[0..3].{1,2}</c>): returns staged current values for
-    /// modified, unchanged, and new rows, and preserves <c>0x80040E23</c> (<c>Microsoft Cursor Engine</c>) on deleted rows
-    /// (e.g., under <c>Filter = adFilterPendingRecords</c>).
+    /// modified, unchanged, and new rows after <c>Update()</c>, and refuses deleted/purged rows, unposted adds/edits,
+    /// disconnected/fabricated/persisted/saved-query cursors, MDB, and non-<c>VT_I4</c> indexes by name.
     /// </summary>
     private CallResult GetClientBatchCollect(ClientBatchRowSource cb, nint indexArg)
     {
         if (_isMdb
+            || _activeConnection is not { IsOpen: true }
             || _effectiveCursorLocation != 3
             || _effectiveCursorType != 3
             || _effectiveLockType != 4
@@ -3528,10 +3529,9 @@ internal sealed unsafe class RecordsetObject : AdoObject
             || !cb.IsBatchOptimistic
             || cb.Buffer.IsFabricated
             || cb.IsPersisted
-            || cb.IsSavedQuery
-            || IsEditing)
+            || cb.IsSavedQuery)
         {
-            return NotImplemented("Recordset.Collect (only ACCDB client batch (3, 3, 4) adCmdText on a non-editing non-fabricated live row is recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
+            return NotImplemented("Recordset.Collect (only ACCDB connected client batch (3, 3, 4) adCmdText on a live non-fabricated row is recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
         }
         if (indexArg == 0 || TypedCall.IsMissing(Args.Cell(indexArg)) || (VarType)Args.Cell(indexArg)->Vt != VarType.I4)
         {
@@ -3546,26 +3546,24 @@ internal sealed unsafe class RecordsetObject : AdoObject
         }
         EnsureInitialPositionRealized();
         SyncClientBatchPosition();
-        if (cb.NoCurrentAfterCancelAdd || (!cb.IsDeletedCurrent && (_bof || _eof || cb.ActiveRow is null)))
+        if (cb.IsDeletedCurrent || cb.ActiveRow is { State: ClientRowState.Deleted or ClientRowState.Purged })
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoCollectError",
+                "Recordset.Collect on a deleted or purged client batch row has no retained ADO error record"));
+        }
+        if (cb.NoCurrentAfterCancelAdd || _bof || _eof || cb.ActiveRow is null)
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.AdoCollectError",
                 "Recordset.Collect at BOF/EOF has no retained ADO error record"));
         }
-        if (cb.ActiveRow is { HasUnpostedPut: true })
+        if (cb.ActiveRow is { HasUnpostedPut: true } or { HasUnpostedAdd: true })
         {
-            return NotImplemented("Recordset.Collect on client batch cursor with unposted Field.Value put before Update (not recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
+            return NotImplemented("Recordset.Collect on client batch cursor with unposted AddNew or Field.Value put before Update (not recorded in evidence/r-q93-ready-gate/ado-batch-edits-kept-pages-discriminator-accdb)");
         }
         CallResult clientRes = cb.ReadCallResult(ordinal, isClientCursor: true, out Failure? clientFail);
-        if (clientFail is not null)
-        {
-            if (clientFail is { Scode: HResultDeletedRecord })
-            {
-                ReportProviderError(AdoSqlErrors.ClientDeletedRowHandle());
-            }
-            return CallResult.Fail(clientFail);
-        }
-        return clientRes;
+        return clientFail is not null ? CallResult.Fail(clientFail) : clientRes;
     }
 
     private CallResult GetIndex()
@@ -3927,8 +3925,16 @@ internal sealed unsafe class RecordsetObject : AdoObject
         providerFailed = false;
         if (_rows is ClientBatchRowSource cb)
         {
-            if (cb.ActiveRow is not { } row || row.State == ClientRowState.Purged || (!row.HasUnpostedPut && (cb.IsBatchOptimistic || row.State != ClientRowState.New)))
+            if (cb.ActiveRow is not { } row || row.State == ClientRowState.Purged)
             {
+                return null;
+            }
+            if (!row.HasUnpostedPut && (cb.IsBatchOptimistic || row.State != ClientRowState.New))
+            {
+                if (cb.IsBatchOptimistic && row.HasUnpostedAdd)
+                {
+                    row.HasUnpostedAdd = false;
+                }
                 return null;
             }
             if (cb.IsBatchOptimistic)
@@ -3936,6 +3942,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
                 // r-q48-ado-batch-edits/client-batch-pending-ops-accdb, r-ado-1b/batch-conflict-*:
                 // navigating away on client (3,3,4) implicitly accepts the local edit without touching disk.
                 row.HasUnpostedPut = false;
+                row.HasUnpostedAdd = false;
                 return null;
             }
             // Client (3,3,3) immediate optimistic: navigating away flushes immediately.
@@ -4439,6 +4446,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // re-evaluates string Filter (off-view non-matching row stays current with AbsolutePosition=-1),
             // and repositions immediately when Sort is active.
             row.HasUnpostedPut = false;
+            row.HasUnpostedAdd = false;
             if (_filterExpr is not null)
             {
                 if (!cb.RebuildView(_filterGroup, _filterExpr, _sortSpec, null, out Failure? filtFail))
