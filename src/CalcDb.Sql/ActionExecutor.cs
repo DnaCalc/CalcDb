@@ -322,6 +322,17 @@ public static unsafe class ActionExecutor
                     statement.Abort();
                     return outcome;
                 }
+                // evidence/r-txn-1/exhaust-locks-commit (9cb3f53f2b.a1 calls 15, 24: Big TotalV=0 while earlier T edits commit),
+                // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 65, 74):
+                // At depth >= 1 (inside BeginTrans), 3035 MaxLocksPerFile exhaustion rolls back only the failing
+                // statement while preserving earlier changes in the enclosing transaction; at depth 0, earlier
+                // updated rows before 3035 publish via statement.Complete() (evidence/r-txn-1b/implicit-exhaustion-failonerror
+                // and evidence/r-txn-1b/implicit-exhaustion-nofail SUM=510; 53113f13f1.a1 calls 44/58 SUM=22 / SUM=84).
+                if (fail.Number == 3035 && database.Workspace.Depth > 0)
+                {
+                    statement.Abort();
+                    return outcome;
+                }
             }
             if (cancellationToken.IsCancellationRequested)
             {
@@ -664,14 +675,14 @@ public static unsafe class ActionExecutor
         string tableName,
         IReadOnlyList<NewField>? fields = null,
         TextSortOrder? sortOrder = null) => errNum switch
-    {
-        3001 => SqlMessages.InvalidArgument,
-        3010 => SqlMessages.TableAlreadyExists(tableName),
-        3125 => SqlMessages.InvalidObjectName(tableName),
-        3191 => SqlMessages.CannotDefineFieldMoreThanOnce,
-        3380 => FormatMakeTableDuplicateFieldError(tableName, fields, sortOrder),
-        _ => $"ACE schema error {errNum}",
-    };
+        {
+            3001 => SqlMessages.InvalidArgument,
+            3010 => SqlMessages.TableAlreadyExists(tableName),
+            3125 => SqlMessages.InvalidObjectName(tableName),
+            3191 => SqlMessages.CannotDefineFieldMoreThanOnce,
+            3380 => FormatMakeTableDuplicateFieldError(tableName, fields, sortOrder),
+            _ => $"ACE schema error {errNum}",
+        };
 
     private static string FormatMakeTableDuplicateFieldError(
         string tableName,
@@ -1470,6 +1481,13 @@ public static unsafe class ActionExecutor
             var evalRow = new ActionRowContext(cursor, paramValues, plan.Subqueries, database, plan.HostContext);
             var evaluated = new NativeVariant[plan.Assignments.Count];
             int affected = 0;
+            int maxLocks = database.Workspace.MaxLocksPerFile;
+            bool inExplicitTxn = database.Workspace.Depth > 0;
+            PageCache? targetCache = editContext!.Footprints?.File;
+            HashSet<ulong> heldDataPages = inExplicitTxn
+                ? database.Workspace.SnapshotTxnLockedDataPages(targetCache)
+                : [];
+            HashSet<ulong>? stmtNewDataPages = inExplicitTxn ? [] : null;
 
             try
             {
@@ -1498,6 +1516,24 @@ public static unsafe class ActionExecutor
                         return ActionOutcome.Fail(evalFail!);
                     }
 
+                    ulong dataPage = rowId.Page;
+                    if (!heldDataPages.Contains(dataPage))
+                    {
+                        if ((long)TransactionCoordinator.BulkUpdateBaseLockCount + heldDataPages.Count + 1 > maxLocks)
+                        {
+                            // R-LOCK-1 / R-TXN-1 (evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb
+                            // 53113f13f1.a1 calls 34-82; evidence/r-txn-1b/implicit-exhaustion-failonerror;
+                            // evidence/r-txn-1b/implicit-exhaustion-nofail; evidence/r-txn-1/exhaust-locks-commit):
+                            // Exceeding dbMaxLocksPerFile stops immediately with DAO 3035 ("System resource exceeded.",
+                            // RecordsAffected=0) regardless of dbFailOnError. Depth 0 commits rows updated on earlier
+                            // locked pages; depth >= 1 aborts only this statement via ActionExecutor.Execute.
+                            ClearAll(evaluated);
+                            return ActionOutcome.Fail(SqlFailure.Ace(SqlPhase.Execute, 3035, "System resource exceeded."));
+                        }
+                        heldDataPages.Add(dataPage);
+                        stmtNewDataPages?.Add(dataPage);
+                    }
+
                     if (!ApplyEvaluatedUpdateRow(plan, frame, failOnError, evaluated, rowConvertedToNull, ref affected, out SqlFailure? writeFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                     {
                         return ActionOutcome.Fail(writeFail!);
@@ -1508,6 +1544,13 @@ public static unsafe class ActionExecutor
             }
             finally
             {
+                // Record newly locked data pages into the active ExplicitFrame so both full success and partial
+                // non-3035 failures preserve cumulative locks on statement.Complete(), while statement.Abort()
+                // (3035, unmodelled failure, or cancellation) restores ExplicitFrame.LockedDataPages via checkpoint.
+                if (inExplicitTxn && stmtNewDataPages is { Count: > 0 })
+                {
+                    database.Workspace.RecordTxnLockedDataPages(targetCache, stmtNewDataPages);
+                }
                 ClearAll(evaluated);
                 frame.Discard();
             }
@@ -2701,364 +2744,375 @@ public static unsafe class ActionExecutor
         {
             case NativeTypes.Binary:
             case NativeTypes.Ole:
-            {
-                if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer == 0 && column.TypeCode == NativeTypes.Binary && column.IsFixed && column.Length > 0)
                 {
-                    // evidence/r-wire/create-param (deb6f0bf2e.a1 #389-#390) & r-wire/read-param (88facdf1cb.a1 71[0]):
-                    // SQL INSERT of an empty/null-SAFEARRAY Binary parameter into fixed BINARY(N) writes N zero bytes.
-                    nint zeroArr = SafeArrays.Create(VarType.UI1, (0, column.Length));
-                    new Span<byte>((byte*)SafeArrays.ElementPointer(zeroArr, 0), column.Length).Clear();
-                    converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = zeroArr };
-                    return true;
-                }
-                if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0)
-                {
-                    (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
-                    if (shape.Length == 1)
+                    if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer == 0 && column.TypeCode == NativeTypes.Binary && column.IsFixed && column.Length > 0)
                     {
-                        // evidence/r-fix-wire-ado/create-sql-extra #20-#48: SQL INSERT of 0x<hex> writes binary bytes into
-                        // BINARY(N) (truncating 256 -> 255 at #32) and LONGBINARY (preserving full length at #40-#48).
-                        int count = shape[0].Count;
-                        int keep = column.TypeCode == NativeTypes.Binary && column.Length > 0 ? Math.Min(count, column.Length) : count;
-                        nint copy = SafeArrays.Create(VarType.UI1, (0, keep));
-                        if (keep > 0)
+                        // evidence/r-wire/create-param (deb6f0bf2e.a1 #389-#390) & r-wire/read-param (88facdf1cb.a1 71[0]):
+                        // SQL INSERT of an empty/null-SAFEARRAY Binary parameter into fixed BINARY(N) writes N zero bytes.
+                        nint zeroArr = SafeArrays.Create(VarType.UI1, (0, column.Length));
+                        new Span<byte>((byte*)SafeArrays.ElementPointer(zeroArr, 0), column.Length).Clear();
+                        converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = zeroArr };
+                        return true;
+                    }
+                    if (vt == (VarType.Array | VarType.UI1) && incoming.Pointer != 0)
+                    {
+                        (int Lower, int Count)[] shape = SafeArrays.Shape(incoming.Pointer);
+                        if (shape.Length == 1)
                         {
-                            new ReadOnlySpan<byte>((byte*)SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), keep)
-                                .CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(copy, 0), keep));
+                            // evidence/r-fix-wire-ado/create-sql-extra #20-#48: SQL INSERT of 0x<hex> writes binary bytes into
+                            // BINARY(N) (truncating 256 -> 255 at #32) and LONGBINARY (preserving full length at #40-#48).
+                            int count = shape[0].Count;
+                            int keep = column.TypeCode == NativeTypes.Binary && column.Length > 0 ? Math.Min(count, column.Length) : count;
+                            nint copy = SafeArrays.Create(VarType.UI1, (0, keep));
+                            if (keep > 0)
+                            {
+                                new ReadOnlySpan<byte>((byte*)SafeArrays.ElementPointer(incoming.Pointer, shape[0].Lower), keep)
+                                    .CopyTo(new Span<byte>((byte*)SafeArrays.ElementPointer(copy, 0), keep));
+                            }
+                            converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
+                            return true;
                         }
-                        converted = new NativeVariant { Vt = (ushort)(VarType.Array | VarType.UI1), Pointer = copy };
-                        return true;
                     }
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"value of VarType {vt} into {(column.TypeCode == NativeTypes.Binary ? "BINARY" : "LONGBINARY")} column '{column.Name}'");
+                    return false;
                 }
-                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"value of VarType {vt} into {(column.TypeCode == NativeTypes.Binary ? "BINARY" : "LONGBINARY")} column '{column.Name}'");
-                return false;
-            }
             case NativeTypes.Byte:
-            {
-                ScalarOutcome whole = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
-                if (whole.Succeeded)
                 {
-                    byte wrapped = unchecked((byte)(int)whole.Value.Int64);
-                    whole.Clear();
-                    converted = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = wrapped };
-                    return true;
-                }
-                failure = MapConversionKernelFailure(whole, column, overflowIs3464: false, overflowIs6: false);
-                return false;
-            }
-            case NativeTypes.Integer:
-            {
-                // evidence/r-q-wire/int-sql-literal-integer: out-of-range VT_I4 literals (32768, -32769) fail 6 (Overflow);
-                // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 34, 79, 84):
-                // half-to-even rounding ('0.5' -> 0), bad text ('abc') and VT_DECIMAL overflow (32767.5) fail 3464.
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CInt, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    converted = r.Value;
-                    return true;
-                }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: vt == VarType.Decimal, overflowIs6: vt == VarType.I4);
-                return false;
-            }
-            case NativeTypes.Long:
-            {
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    converted = r.Value;
-                    return true;
-                }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: true, overflowIs6: false);
-                return false;
-            }
-            case NativeTypes.BigInt:
-            {
-                // evidence/r-q47-bigint-expr-edges/bi-ddl-insert-bounds-accdb, bi-insert-overflow-accdb, bi-update-bounds-accdb;
-                // evidence/r-def-expr-sql/expr-bigint-stored-arith;
-                // evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 51..84):
-                // VT_DECIMAL -> BIGINT uses banker's rounding with hi32 == 0 and [Int64.MinValue, Int64.MaxValue], else 3464;
-                // SQL literal overflow (VT_R8 1E19) fails 3464; expression arithmetic overflow widened to VT_R8 (B + 1, B - 1) fails 6.
-                if (vt == VarType.Decimal)
-                {
-                    if (OwnedVariant.ReadDecimal(incoming).TryToAceBigInt(out long decBigInt))
+                    ScalarOutcome whole = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
+                    if (whole.Succeeded)
                     {
-                        converted = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = decBigInt };
+                        byte wrapped = unchecked((byte)(int)whole.Value.Int64);
+                        whole.Clear();
+                        converted = new NativeVariant { Vt = (ushort)VarType.UI1, Int64 = wrapped };
                         return true;
                     }
-                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                    failure = MapConversionKernelFailure(whole, column, overflowIs3464: false, overflowIs6: false);
                     return false;
                 }
-                NativeVariant source = incoming;
-                if (OwnedVariant.TryChangeScalar(&source, VarType.I8, context.Lcid, out converted, out int hr))
+            case NativeTypes.Integer:
                 {
-                    return true;
-                }
-                const int DispETypeMismatch = unchecked((int)0x80020005);
-                const int DispEOverflow = unchecked((int)0x8002000A);
-                if (hr == DispEOverflow && r8OverflowAs6 && vt == VarType.R8)
-                {
-                    failure = SqlFailure.Ace(SqlPhase.Execute, 6, SqlMessages.Overflow);
-                    return false;
-                }
-                if (hr is DispEOverflow or DispETypeMismatch)
-                {
-                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
-                    return false;
-                }
-                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into BIGINT column '{column.Name}' (hr 0x{hr:X8})");
-                return false;
-            }
-            case NativeTypes.Single:
-            {
-                // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 99, 104):
-                // bad text ('abc') fails 3464; Single overflow (1e39) fails 6 (Overflow).
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CSng, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    converted = r.Value;
-                    return true;
-                }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: true);
-                return false;
-            }
-            case NativeTypes.Double:
-            {
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CDbl, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    converted = r.Value;
-                    return true;
-                }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
-                return false;
-            }
-            case NativeTypes.Currency:
-            {
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CCur, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    converted = r.Value;
-                    return true;
-                }
-                // evidence/r-q-fmt-sort/money-ties-accdb #74: 922337203685477.58075 into Currency fails 3464.
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: true, overflowIs6: false);
-                return false;
-            }
-            case NativeTypes.DateTime:
-            {
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CDate, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    converted = r.Value;
-                    return true;
-                }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
-                return false;
-            }
-            case NativeTypes.Boolean:
-            {
-                if (vt == VarType.Bstr)
-                {
-                    ReadOnlySpan<char> bstr = Bstrs.Chars(incoming.Pointer);
-                    if (bstr.Equals("True", StringComparison.OrdinalIgnoreCase) || bstr.Equals("False", StringComparison.OrdinalIgnoreCase))
+                    // evidence/r-q-wire/int-sql-literal-integer: out-of-range VT_I4 literals (32768, -32769) fail 6 (Overflow);
+                    // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 34, 79, 84):
+                    // half-to-even rounding ('0.5' -> 0), bad text ('abc') and VT_DECIMAL overflow (32767.5) fail 3464.
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CInt, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
                     {
-                        // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 24, 29):
-                        // SQL INSERT/UPDATE rejects boolean-word text ('True', 'False') into Yes/No (BIT) with 3464.
+                        converted = r.Value;
+                        return true;
+                    }
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: vt == VarType.Decimal, overflowIs6: vt == VarType.I4);
+                    return false;
+                }
+            case NativeTypes.Long:
+                {
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
+                    {
+                        converted = r.Value;
+                        return true;
+                    }
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: true, overflowIs6: false);
+                    return false;
+                }
+            case NativeTypes.BigInt:
+                {
+                    // evidence/r-q47-bigint-expr-edges/bi-ddl-insert-bounds-accdb, bi-insert-overflow-accdb, bi-update-bounds-accdb;
+                    // evidence/r-def-expr-sql/expr-bigint-stored-arith;
+                    // evidence/r-q78-dao-inproc-ready-gate/bigint-decimal-overflow-and-cdec-2arg (1482e5369b.a1 calls 51..84):
+                    // VT_DECIMAL -> BIGINT uses banker's rounding with hi32 == 0 and [Int64.MinValue, Int64.MaxValue], else 3464;
+                    // SQL literal overflow (VT_R8 1E19) fails 3464; expression arithmetic overflow widened to VT_R8 (B + 1, B - 1) fails 6.
+                    if (vt == VarType.Decimal)
+                    {
+                        if (OwnedVariant.ReadDecimal(incoming).TryToAceBigInt(out long decBigInt))
+                        {
+                            converted = new NativeVariant { Vt = (ushort)VarType.I8, Int64 = decBigInt };
+                            return true;
+                        }
                         failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
                         return false;
                     }
-                }
-                if (vt is VarType.R4 or VarType.R8 or VarType.Decimal or VarType.Currency)
-                {
-                    // evidence/r-wire/create-sql (6fbd2ee0bf.a1 #89: INSERT INTO W (ID, FBool) VALUES (1205, 0.5)) and
-                    // evidence/r-wire/read-sql (85[5]): SQL INSERT/UPDATE rounds fractional numbers via CLng before
-                    // testing non-zero (0.5 -> 0 -> False), unlike DAO Field.Value (CBool(0.5) -> True).
-                    ScalarOutcome rounded = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
-                    if (rounded.Succeeded)
+                    NativeVariant source = incoming;
+                    if (OwnedVariant.TryChangeScalar(&source, VarType.I8, context.Lcid, out converted, out int hr))
                     {
-                        bool b = (int)rounded.Value.Int64 != 0;
-                        rounded.Clear();
+                        return true;
+                    }
+                    const int DispETypeMismatch = unchecked((int)0x80020005);
+                    const int DispEOverflow = unchecked((int)0x8002000A);
+                    if (hr == DispEOverflow && r8OverflowAs6 && vt == VarType.R8)
+                    {
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 6, SqlMessages.Overflow);
+                        return false;
+                    }
+                    if (hr is DispEOverflow or DispETypeMismatch)
+                    {
+                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        return false;
+                    }
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into BIGINT column '{column.Name}' (hr 0x{hr:X8})");
+                    return false;
+                }
+            case NativeTypes.Single:
+                {
+                    // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 99, 104):
+                    // bad text ('abc') fails 3464; Single overflow (1e39) fails 6 (Overflow).
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CSng, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
+                    {
+                        converted = r.Value;
+                        return true;
+                    }
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: true);
+                    return false;
+                }
+            case NativeTypes.Double:
+                {
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CDbl, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
+                    {
+                        converted = r.Value;
+                        return true;
+                    }
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
+                    return false;
+                }
+            case NativeTypes.Currency:
+                {
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CCur, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
+                    {
+                        converted = r.Value;
+                        return true;
+                    }
+                    // evidence/r-q-fmt-sort/money-ties-accdb #74: 922337203685477.58075 into Currency fails 3464.
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: true, overflowIs6: false);
+                    return false;
+                }
+            case NativeTypes.DateTime:
+                {
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CDate, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
+                    {
+                        converted = r.Value;
+                        return true;
+                    }
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
+                    return false;
+                }
+            case NativeTypes.Boolean:
+                {
+                    if (vt == VarType.Bstr)
+                    {
+                        ReadOnlySpan<char> bstr = Bstrs.Chars(incoming.Pointer);
+                        if (bstr.Equals("True", StringComparison.OrdinalIgnoreCase) || bstr.Equals("False", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 24, 29):
+                            // SQL INSERT/UPDATE rejects boolean-word text ('True', 'False') into Yes/No (BIT) with 3464.
+                            failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                            return false;
+                        }
+                    }
+                    if (vt is VarType.R4 or VarType.R8 or VarType.Decimal or VarType.Currency)
+                    {
+                        // evidence/r-wire/create-sql (6fbd2ee0bf.a1 #89: INSERT INTO W (ID, FBool) VALUES (1205, 0.5)) and
+                        // evidence/r-wire/read-sql (85[5]): SQL INSERT/UPDATE rounds fractional numbers via CLng before
+                        // testing non-zero (0.5 -> 0 -> False), unlike DAO Field.Value (CBool(0.5) -> True).
+                        ScalarOutcome rounded = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CLng, 0, OperandContract.Expression), incoming, context);
+                        if (rounded.Succeeded)
+                        {
+                            bool b = (int)rounded.Value.Int64 != 0;
+                            rounded.Clear();
+                            converted = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = b ? -1L : 0L };
+                            return true;
+                        }
+                        if (rounded.Failure.Number != AceError.Overflow)
+                        {
+                            failure = MapConversionKernelFailure(rounded, column, overflowIs3464: false, overflowIs6: false);
+                            return false;
+                        }
+                    }
+                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CBool, 0, OperandContract.Expression), incoming, context);
+                    if (r.Succeeded)
+                    {
+                        bool b = (short)r.Value.Int64 != 0;
+                        r.Clear();
                         converted = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = b ? -1L : 0L };
                         return true;
                     }
-                    if (rounded.Failure.Number != AceError.Overflow)
-                    {
-                        failure = MapConversionKernelFailure(rounded, column, overflowIs3464: false, overflowIs6: false);
-                        return false;
-                    }
+                    failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
+                    return false;
                 }
-                ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CBool, 0, OperandContract.Expression), incoming, context);
-                if (r.Succeeded)
-                {
-                    bool b = (short)r.Value.Int64 != 0;
-                    r.Clear();
-                    converted = new NativeVariant { Vt = (ushort)VarType.Bool, Int64 = b ? -1L : 0L };
-                    return true;
-                }
-                failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
-                return false;
-            }
             case NativeTypes.Text or NativeTypes.Memo:
-            {
-                NativeVariant textVar;
-                bool ownsTextVar;
-                if (vt == VarType.Bstr)
                 {
-                    textVar = incoming;
-                    ownsTextVar = false;
-                }
-                else
-                {
-                    ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CStr, 0, OperandContract.Expression), incoming, context);
-                    if (!r.Succeeded)
+                    NativeVariant textVar;
+                    bool ownsTextVar;
+                    if (vt == VarType.Bstr)
                     {
-                        failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
-                        return false;
-                    }
-                    textVar = r.Value;
-                    ownsTextVar = true;
-                }
-                try
-                {
-                    ReadOnlySpan<char> units = Bstrs.Chars(textVar.Pointer);
-                    int maxUnits = column.TypeCode == NativeTypes.Text ? column.Length / 2 : units.Length;
-                    if (column.TypeCode == NativeTypes.Text && units.Length > maxUnits)
-                    {
-                        if (errorSource == ActionErrorSource.Ado)
-                        {
-                            failure = SqlFailure.Ace(
-                                SqlPhase.Execute,
-                                MutationError.FieldTooSmall,
-                                new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field).Describe());
-                            return false;
-                        }
-                        if (errorSource == ActionErrorSource.AdoCommand)
-                        {
-                            failure = SqlFailure.Open(
-                                SqlPhase.Execute,
-                                "NotModelled.AdoCommandTextOverflow",
-                                $"Command.Execute text value length ({units.Length}) exceeds column '{column.Name}' width ({maxUnits}); neither 3163 nor truncation is recorded on Command.Execute");
-                            return false;
-                        }
-                    }
-                    int keep = Math.Min(units.Length, maxUnits);
-                    if (ownsTextVar && keep == units.Length)
-                    {
-                        converted = textVar;
+                        textVar = incoming;
                         ownsTextVar = false;
                     }
                     else
                     {
-                        nint copy = Bstrs.FromUnits(keep, textVar.Pointer, static (dest, src) => Bstrs.Chars(src)[..dest.Length].CopyTo(dest));
-                        converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy };
+                        ScalarOutcome r = ScalarKernel.Apply(ScalarDescriptor.Unary(ScalarOperation.CStr, 0, OperandContract.Expression), incoming, context);
+                        if (!r.Succeeded)
+                        {
+                            failure = MapConversionKernelFailure(r, column, overflowIs3464: false, overflowIs6: false);
+                            return false;
+                        }
+                        textVar = r.Value;
+                        ownsTextVar = true;
                     }
-                    return true;
-                }
-                finally
-                {
-                    if (ownsTextVar)
+                    try
                     {
-                        SelectValues.Clear(ref textVar);
+                        ReadOnlySpan<char> units = Bstrs.Chars(textVar.Pointer);
+                        int maxUnits = column.TypeCode == NativeTypes.Text ? column.Length / 2 : units.Length;
+                        if (column.TypeCode == NativeTypes.Text && units.Length > maxUnits)
+                        {
+                            if (errorSource == ActionErrorSource.Ado)
+                            {
+                                failure = SqlFailure.Ace(
+                                    SqlPhase.Execute,
+                                    MutationError.FieldTooSmall,
+                                    new MutationError(MutationError.FieldTooSmall, MutationErrorSource.Field).Describe());
+                                return false;
+                            }
+                            if (errorSource == ActionErrorSource.AdoCommand)
+                            {
+                                failure = SqlFailure.Open(
+                                    SqlPhase.Execute,
+                                    "NotModelled.AdoCommandTextOverflow",
+                                    $"Command.Execute text value length ({units.Length}) exceeds column '{column.Name}' width ({maxUnits}); neither 3163 nor truncation is recorded on Command.Execute");
+                                return false;
+                            }
+                        }
+                        int keep = Math.Min(units.Length, maxUnits);
+                        if (ownsTextVar && keep == units.Length)
+                        {
+                            converted = textVar;
+                            ownsTextVar = false;
+                        }
+                        else
+                        {
+                            nint copy = Bstrs.FromUnits(keep, textVar.Pointer, static (dest, src) => Bstrs.Chars(src)[..dest.Length].CopyTo(dest));
+                            converted = new NativeVariant { Vt = (ushort)VarType.Bstr, Pointer = copy };
+                        }
+                        return true;
+                    }
+                    finally
+                    {
+                        if (ownsTextVar)
+                        {
+                            SelectValues.Clear(ref textVar);
+                        }
                     }
                 }
-            }
             case NativeTypes.Guid:
-            {
-                if (vt == VarType.Bstr)
                 {
-                    ReadOnlySpan<char> chars = Bstrs.Chars(incoming.Pointer);
-                    if (allowGuidLiteralText
-                        && chars.Length >= 8
-                        && chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
-                        && chars[^1] == '}'
-                        && Guid.TryParseExact(chars[6..^1].Trim(), "B", out Guid literalGuid))
+                    if (vt == VarType.Bstr)
                     {
-                        string canonical = "{guid " + literalGuid.ToString("B").ToUpperInvariant() + "}";
+                        ReadOnlySpan<char> chars = Bstrs.Chars(incoming.Pointer);
+                        if (allowGuidLiteralText
+                            && chars.Length >= 8
+                            && chars.StartsWith("{guid ", StringComparison.OrdinalIgnoreCase)
+                            && chars[^1] == '}'
+                            && Guid.TryParseExact(chars[6..^1].Trim(), "B", out Guid literalGuid))
+                        {
+                            string canonical = "{guid " + literalGuid.ToString("B").ToUpperInvariant() + "}";
+                            converted = new NativeVariant
+                            {
+                                Vt = (ushort)VarType.Bstr,
+                                Pointer = Bstrs.FromUnits(canonical.Length, canonical, static (dest, src) => src.AsSpan().CopyTo(dest)),
+                            };
+                            return true;
+                        }
+                        if (chars.Length == 38 && chars[0] == '{' && chars[^1] == '}' && Guid.TryParseExact(chars, "B", out Guid directGuid))
+                        {
+                            string canonical = "{guid " + directGuid.ToString("B").ToUpperInvariant() + "}";
+                            converted = new NativeVariant
+                            {
+                                Vt = (ushort)VarType.Bstr,
+                                Pointer = Bstrs.FromUnits(canonical.Length, canonical, static (dest, src) => src.AsSpan().CopyTo(dest)),
+                            };
+                            return true;
+                        }
+                        // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 calls 30, 32, 33):
+                        // SQL INSERT/UPDATE of invalid or string-quoted GUID text ('not-a-guid', 'bad', '{guid {...}}') coerces to Guid.Empty.
+                        const string emptyGuid = "{guid {00000000-0000-0000-0000-000000000000}}";
                         converted = new NativeVariant
                         {
                             Vt = (ushort)VarType.Bstr,
-                            Pointer = Bstrs.FromUnits(canonical.Length, canonical, static (dest, src) => src.AsSpan().CopyTo(dest)),
+                            Pointer = Bstrs.FromUnits(emptyGuid.Length, emptyGuid, static (dest, src) => src.AsSpan().CopyTo(dest)),
                         };
                         return true;
                     }
-                    if (chars.Length == 38 && chars[0] == '{' && chars[^1] == '}' && Guid.TryParseExact(chars, "B", out Guid directGuid))
-                    {
-                        string canonical = "{guid " + directGuid.ToString("B").ToUpperInvariant() + "}";
-                        converted = new NativeVariant
-                        {
-                            Vt = (ushort)VarType.Bstr,
-                            Pointer = Bstrs.FromUnits(canonical.Length, canonical, static (dest, src) => src.AsSpan().CopyTo(dest)),
-                        };
-                        return true;
-                    }
-                    // evidence/r-q73-lab-ready-gate/guid-literal-coercion-and-dt2-put-accdb (r-q73-q5b.a1 calls 30, 32, 33):
-                    // SQL INSERT/UPDATE of invalid or string-quoted GUID text ('not-a-guid', 'bad', '{guid {...}}') coerces to Guid.Empty.
-                    const string emptyGuid = "{guid {00000000-0000-0000-0000-000000000000}}";
-                    converted = new NativeVariant
-                    {
-                        Vt = (ushort)VarType.Bstr,
-                        Pointer = Bstrs.FromUnits(emptyGuid.Length, emptyGuid, static (dest, src) => src.AsSpan().CopyTo(dest)),
-                    };
-                    return true;
+                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"non-text {vt} into GUID column '{column.Name}'");
+                    return false;
                 }
-                failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"non-text {vt} into GUID column '{column.Name}'");
-                return false;
-            }
             case NativeTypes.Numeric:
-            {
-                // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, dec-desc-keys-mdb, seek-args-decimal-accdb, seek-args-decimal-mdb;
-                // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 34, 129, 134),
-                // dao-draft-decimal-accdb, dao-draft-decimal-mdb (call 146: Decimal(38, 0) passthrough):
-                // SQL INSERT/UPDATE converts numeric/text values via VariantChangeTypeEx(VT_DECIMAL), truncates excess
-                // fractional digits to column.NumericScale ('12.34575' -> 12.3457), fails 3464 on bad text ('abc'),
-                // and fails 3761 when integer magnitude exceeds column.NumericPrecision ('999999999999999.0').
-                NativeVariant source = incoming;
-                bool isDraftDecimal38 = column.NumericPrecision == 38 && column.NumericScale == 0;
-                if (!isDraftDecimal38 && (column.NumericPrecision is 0 or > 28 || column.NumericScale > column.NumericPrecision))
                 {
-                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"DECIMAL({column.NumericPrecision},{column.NumericScale}) column '{column.Name}'");
-                    return false;
-                }
-                if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, context.Lcid, out NativeVariant decVar, out int hr))
-                {
-                    const int DispETypeMismatch = unchecked((int)0x80020005);
-                    const int DispEOverflow = unchecked((int)0x8002000A);
-                    if (hr == DispETypeMismatch)
+                    // evidence/r-q51-codecs-props-compact/dec-desc-keys-accdb, dec-desc-keys-mdb, seek-args-decimal-accdb, seek-args-decimal-mdb;
+                    // evidence/r-q53-conv-abspos-subq-loc/conv-sql-ins-upd-accdb, conv-sql-ins-upd-mdb (calls 34, 129, 134),
+                    // dao-draft-decimal-accdb, dao-draft-decimal-mdb (call 146: Decimal(38, 0) passthrough):
+                    // SQL INSERT/UPDATE converts numeric/text values via VariantChangeTypeEx(VT_DECIMAL), truncates excess
+                    // fractional digits to column.NumericScale ('12.34575' -> 12.3457), fails 3464 on bad text ('abc'),
+                    // and fails 3761 when integer magnitude exceeds column.NumericPrecision ('999999999999999.0').
+                    NativeVariant source = incoming;
+                    bool isDraftDecimal38 = column.NumericPrecision == 38 && column.NumericScale == 0;
+                    if (!isDraftDecimal38 && (column.NumericPrecision is 0 or > 28 || column.NumericScale > column.NumericPrecision))
                     {
-                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"DECIMAL({column.NumericPrecision},{column.NumericScale}) column '{column.Name}'");
                         return false;
                     }
-                    if (hr == DispEOverflow)
+                    if (!OwnedVariant.TryChangeScalar(&source, VarType.Decimal, context.Lcid, out NativeVariant decVar, out int hr))
                     {
-                        // r-q-wire/dec-scale-endpoints call 42: INSERT INTO DE (ID, V) VALUES (4, 99999999999999999999999999999) -> ACE 6 Overflow.
-                        failure = SqlFailure.Ace(SqlPhase.Execute, AceError.Overflow, SqlMessages.Overflow);
+                        const int DispETypeMismatch = unchecked((int)0x80020005);
+                        const int DispEOverflow = unchecked((int)0x8002000A);
+                        if (hr == DispETypeMismatch)
+                        {
+                            failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                            return false;
+                        }
+                        if (hr == DispEOverflow)
+                        {
+                            // r-q-wire/dec-scale-endpoints call 42: INSERT INTO DE (ID, V) VALUES (4, 99999999999999999999999999999) -> ACE 6 Overflow.
+                            failure = SqlFailure.Ace(SqlPhase.Execute, AceError.Overflow, SqlMessages.Overflow);
+                            return false;
+                        }
+                        failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into DECIMAL({column.NumericPrecision},{column.NumericScale}) column '{column.Name}' (hr 0x{hr:X8})");
                         return false;
                     }
-                    failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionConversion", $"converting {vt} into DECIMAL({column.NumericPrecision},{column.NumericScale}) column '{column.Name}' (hr 0x{hr:X8})");
-                    return false;
-                }
-                if (isDraftDecimal38)
-                {
-                    converted = decVar;
-                    return true;
-                }
-                DecimalValue dv = OwnedVariant.ReadDecimal(decVar);
-                UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
-                byte scale = dv.Scale;
-                while (scale > column.NumericScale)
-                {
-                    magnitude /= 10;
-                    scale--;
-                }
-                UInt128 limit = UInt128.One;
-                for (int i = 0; i < column.NumericPrecision; i++)
-                {
-                    limit *= 10;
-                }
-                UInt128 maxBeforeScale = (limit - UInt128.One) / 10;
-                while (scale < column.NumericScale)
-                {
-                    if (magnitude > maxBeforeScale)
+                    if (isDraftDecimal38)
+                    {
+                        converted = decVar;
+                        return true;
+                    }
+                    DecimalValue dv = OwnedVariant.ReadDecimal(decVar);
+                    UInt128 magnitude = ((UInt128)dv.High32 << 64) | dv.Low64;
+                    byte scale = dv.Scale;
+                    while (scale > column.NumericScale)
+                    {
+                        magnitude /= 10;
+                        scale--;
+                    }
+                    UInt128 limit = UInt128.One;
+                    for (int i = 0; i < column.NumericPrecision; i++)
+                    {
+                        limit *= 10;
+                    }
+                    UInt128 maxBeforeScale = (limit - UInt128.One) / 10;
+                    while (scale < column.NumericScale)
+                    {
+                        if (magnitude > maxBeforeScale)
+                        {
+                            failure = SqlFailure.Ace(
+                                SqlPhase.Execute,
+                                MutationError.DecimalPrecisionTooSmall,
+                                new MutationError(MutationError.DecimalPrecisionTooSmall, MutationErrorSource.Database).Describe());
+                            return false;
+                        }
+                        magnitude *= 10;
+                        scale++;
+                    }
+                    if (magnitude >= limit)
                     {
                         failure = SqlFailure.Ace(
                             SqlPhase.Execute,
@@ -3066,49 +3120,38 @@ public static unsafe class ActionExecutor
                             new MutationError(MutationError.DecimalPrecisionTooSmall, MutationErrorSource.Database).Describe());
                         return false;
                     }
-                    magnitude *= 10;
-                    scale++;
+                    bool negative = magnitude != 0 && dv.Negative;
+                    converted = OwnedVariant.DecimalCell(new DecimalValue(scale, negative, (uint)(magnitude >> 64), (ulong)magnitude));
+                    return true;
                 }
-                if (magnitude >= limit)
+            case NativeTypes.ExtendedDateTime:
                 {
-                    failure = SqlFailure.Ace(
-                        SqlPhase.Execute,
-                        MutationError.DecimalPrecisionTooSmall,
-                        new MutationError(MutationError.DecimalPrecisionTooSmall, MutationErrorSource.Database).Describe());
+                    // evidence/r-q49-dt2-draftprops/dt2-ddl-insert-bounds-accdb, dt2-update-invalid-accdb,
+                    // evidence/r-q-fmt-sort/dt2-ticks-accdb: SQL INSERT/UPDATE accepts valid ISO/date/time text and
+                    // #date# (VT_DATE); invalid dates, year 0, year >= 10000, and numbers fail 3464.
+                    if (vt == VarType.Bstr)
+                    {
+                        if (!ExtendedDateTimeCodec.TryParseText(Bstrs.Chars(incoming.Pointer), out _))
+                        {
+                            failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                            return false;
+                        }
+                        converted = SelectValues.Copy(incoming);
+                        return true;
+                    }
+                    if (vt == VarType.Date)
+                    {
+                        if (!ExtendedDateTimeCodec.TryFromOleDate(incoming.Double, out _))
+                        {
+                            failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
+                            return false;
+                        }
+                        converted = incoming;
+                        return true;
+                    }
+                    failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
                     return false;
                 }
-                bool negative = magnitude != 0 && dv.Negative;
-                converted = OwnedVariant.DecimalCell(new DecimalValue(scale, negative, (uint)(magnitude >> 64), (ulong)magnitude));
-                return true;
-            }
-            case NativeTypes.ExtendedDateTime:
-            {
-                // evidence/r-q49-dt2-draftprops/dt2-ddl-insert-bounds-accdb, dt2-update-invalid-accdb,
-                // evidence/r-q-fmt-sort/dt2-ticks-accdb: SQL INSERT/UPDATE accepts valid ISO/date/time text and
-                // #date# (VT_DATE); invalid dates, year 0, year >= 10000, and numbers fail 3464.
-                if (vt == VarType.Bstr)
-                {
-                    if (!ExtendedDateTimeCodec.TryParseText(Bstrs.Chars(incoming.Pointer), out _))
-                    {
-                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
-                        return false;
-                    }
-                    converted = SelectValues.Copy(incoming);
-                    return true;
-                }
-                if (vt == VarType.Date)
-                {
-                    if (!ExtendedDateTimeCodec.TryFromOleDate(incoming.Double, out _))
-                    {
-                        failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
-                        return false;
-                    }
-                    converted = incoming;
-                    return true;
-                }
-                failure = SqlFailure.Ace(SqlPhase.Execute, 3464, SqlMessages.DataTypeMismatch);
-                return false;
-            }
             default:
                 failure = SqlFailure.Open(SqlPhase.Execute, "NotModelled.ColumnType", $"column '{column.Name}' type code {column.TypeCode}");
                 return false;

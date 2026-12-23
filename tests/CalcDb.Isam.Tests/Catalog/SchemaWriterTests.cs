@@ -1124,13 +1124,17 @@ public sealed partial class SchemaWriterTests
         TextSortOrder generalV1 = new(TextSortOrder.GeneralIdentifier, 0, 1);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", generalV1, out _));
         Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["a"], "b", generalV1, out _));
-        // French 1036/0 ASCII names are admitted per 216d483f43.a1 (FR_T); unrecorded non-General sort orders (e.g. Italian 1040/0) refuse non-identical pairs.
+        // French 1036/0 (216d483f43.a1 FR_T) and Italian 1040/0 (evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages c313cd5030.a1)
+        // admit ASCII names while keeping unrecorded non-General sort orders (e.g. Thai 1054/0) refused on non-identical pairs.
         TextSortOrder french = new(1036, 0, 0);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", french, out _));
         Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["a"], "b", french, out _));
         TextSortOrder italian = new(1040, 0, 0);
         Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", italian, out _));
-        Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", italian, out string? nonGeneralWhy));
+        Assert.Equal(FieldNameClash.None, SchemaWriter.FieldNameClashOf(["a"], "b", italian, out _));
+        TextSortOrder unrecordedLocale = new(1054, 0, 0);
+        Assert.Equal(FieldNameClash.Duplicate, SchemaWriter.FieldNameClashOf(["a"], "a", unrecordedLocale, out _));
+        Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", unrecordedLocale, out string? nonGeneralWhy));
         Assert.Contains("is not recorded", nonGeneralWhy);
         Assert.Equal(FieldNameClash.Undecided, SchemaWriter.FieldNameClashOf(["a"], "b", null, out _));
     }

@@ -833,10 +833,11 @@ public sealed partial class SchemaWriter
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Counter
             && request.Fields[1].Type == NewFieldType.Text;
-        // evidence/r-q64-ready-gate/schema-accept-publication-and-legacy-pages-accdb-mdb (897d2eb44b.a1 calls 63-86 TP)
-        // and r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 308-332 MDef):
-        // exclusive ACCDB TableDefs.Append starting with Counter or Long plus non-indexed Text/Long/Memo/DateTime columns
-        // and draft field properties.
+        // evidence/r-q64-ready-gate/schema-accept-publication-and-legacy-pages-accdb-mdb (897d2eb44b.a1 calls 63-86 TP),
+        // evidence/r-q65-ready-gate/percent-position-small-and-outer-rollback-accdb (6f38ad30ea.a1 calls 308-332 MDef),
+        // and evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 133 TIifDv,
+        // 150 TIifVr, 197 TDvShortTime, 222 TDvDouble, 247 TDvCur, 272 TDvText):
+        // exclusive ACCDB TableDefs.Append starting with Counter or Long plus non-indexed scalar columns and draft field properties.
         bool isExclCounterScalarProps = !isJet4Mdb
             && request.Fields.Count >= 2
             && request.Fields[0].Type is NewFieldType.Counter or NewFieldType.Long
@@ -850,7 +851,9 @@ public sealed partial class SchemaWriter
                     ? f.Type is NewFieldType.Text or NewFieldType.Long or NewFieldType.Memo or NewFieldType.DateTime
                         or NewFieldType.Byte or NewFieldType.Short or NewFieldType.Single or NewFieldType.Double
                         or NewFieldType.Currency or NewFieldType.YesNo or NewFieldType.Decimal
-                    : f.Type is NewFieldType.Memo or NewFieldType.DateTime or NewFieldType.Text));
+                    : f.Type is NewFieldType.Memo or NewFieldType.DateTime or NewFieldType.Text
+                        || (f.Type == NewFieldType.Long && (f.DefaultValue is not null || f.ValidationRule is not null))
+                        || (f.Type is NewFieldType.Short or NewFieldType.Double or NewFieldType.Currency && f.DefaultValue is not null)));
         bool isExclGuidAutoIncr = !isJet4Mdb
             && request.Fields.Count == 2
             && request.Fields[0].Type == NewFieldType.Long
@@ -1518,9 +1521,9 @@ public sealed partial class SchemaWriter
                     }
                     if (request.Fields[pkIdx].Type is NewFieldType.Short or NewFieldType.Guid)
                     {
-                        if (isJet4Mdb)
+                        if (isJet4Mdb && (request.Route != SchemaRoute.Sql || pk.Fields.Count != 1 || pk.IsGeneratedName))
                         {
-                            return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' in a Jet 4 MDB is not recorded (evidence/r-q82-ready-gate/ddl-short-pk-3col-pk-and-notnull-double-accdb and evidence/r-q81-ready-gate/alter-table-add-fk-text-column-accdb record ACCDB only)");
+                            return new SchemaRefusal(null, $"PRIMARY KEY index {pk.Name} on {request.Fields[pkIdx].Type} column '{request.Fields[pkIdx].Name}' in a Jet 4 MDB is recorded only for single-column named SQL PRIMARY KEYs (evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb e0c88af29b.a1 P_Int, P_Guid)");
                         }
                         if (request.Fields[pkIdx].Type == NewFieldType.Guid && pk.IsGeneratedName)
                         {
@@ -12025,7 +12028,8 @@ public sealed partial class SchemaWriter
                 sessionReserved1,
                 useExtent1,
                 out extent,
-                calcBackfillEdits),
+                calcBackfillEdits,
+                upgradeToAce2010: f.Expression is not null),
             allowPendingDeferredKind: allowedPendingKind,
             baseExtentPages: _pageCount);
         bool commit1Ok = workspace.Depth > 0 ? commit1.Accepted : Published(commit1);
@@ -12095,7 +12099,8 @@ public sealed partial class SchemaWriter
         IReadOnlyList<uint> sessionReserved,
         bool useSessionExtentReservation,
         out ulong extent,
-        IReadOnlyList<PageEdit>? backfillEdits = null)
+        IReadOnlyList<PageEdit>? backfillEdits = null,
+        bool upgradeToAce2010 = false)
     {
         extent = _pageCount;
         var work = new Work(p);
@@ -12139,6 +12144,24 @@ public sealed partial class SchemaWriter
             allowSharedLvalPage: true))
         {
             return work.NotWritten();
+        }
+        if (upgradeToAce2010)
+        {
+            if (PinCopy(0) is not { } page0)
+            {
+                return NotWritten("page 0 could not be read for Ace2010 version upgrade");
+            }
+            byte currentVersion = (byte)_d.Header.Version.Read(page0);
+            if (currentVersion < Ace2010VersionCode)
+            {
+                // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb
+                // (b99afe390d.a1 call 15, accdb-before-compact page 0 +0x14 -> 0x03):
+                // appending a calculated column to an Ace2007 table upgrades page 0 offset 0x14 to Ace2010 (0x03).
+                if (!work.Apply(new PageEdit(0, new BytePatch(_d.Header.Version.Offset, [Ace2010VersionCode]), PageRole.NativeState)))
+                {
+                    return work.NotWritten();
+                }
+            }
         }
         if (allocator.NewlyReservedExtentPages.Count > 0)
         {
@@ -18448,11 +18471,14 @@ public sealed partial class SchemaWriter
             int common = 0;
             if (idx < sortedEntries.Count && idx - start > 1)
             {
-                common = Math.Max(0, sortedEntries[start].Length - 4);
+                // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages
+                // (c313cd5030.a1 bulk-accdb-after-incr-ix & bulk-mdb-after-incr-ix, TRepeat IX_KR leaves: prefix=84,
+                // free=3398/3398/3400): ACE computes the leaf's common prefix across the FULL entry bytes including
+                // shared leading bytes of the 4-byte RowId trailer (not capped at entry.Length - 4).
+                common = sortedEntries[start].Length;
                 for (int k = start + 1; k < idx; k++)
                 {
-                    int keyCap = Math.Max(0, sortedEntries[k].Length - 4);
-                    common = Math.Min(common, Math.Min(keyCap, sortedEntries[start].AsSpan(0, common).CommonPrefixLength(sortedEntries[k])));
+                    common = Math.Min(common, sortedEntries[start].AsSpan(0, common).CommonPrefixLength(sortedEntries[k]));
                     if (common == 0)
                     {
                         break;
@@ -18468,7 +18494,7 @@ public sealed partial class SchemaWriter
                     while (idx < sortedEntries.Count)
                     {
                         byte[] entry = sortedEntries[idx];
-                        if (entry.Length - 4 < common || !entry.AsSpan(0, common).SequenceEqual(sortedEntries[start].AsSpan(0, common)))
+                        if (entry.Length < common || !entry.AsSpan(0, common).SequenceEqual(sortedEntries[start].AsSpan(0, common)))
                         {
                             break;
                         }

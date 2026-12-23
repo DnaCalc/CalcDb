@@ -1617,7 +1617,7 @@ public static class NativeImageInspector
                     // IndexEntryInsert.EncodeKey; any unrecorded character in a row value resolves below as
                     // NotModelled.SortOrder (Unresolved) rather than a false fault.
                     bool supportedLocale = codecRefusal == KeyCodecRefusal.SortOrderNotModelled
-                        && col.TextSort is { Reserved: 0, Version: 0 } localeSort
+                        && col.TextSort is { Version: 0 } localeSort
                         && localeSort.Identifier != LocaleTextKeys.InvalidId
                         && LocaleTextKeys.IsSupported(localeSort);
                     if (!supportedLocale)
@@ -1820,7 +1820,8 @@ public static class NativeImageInspector
             if (!IndexKeys.IsText(col.TypeCode)
                 || IndexKeys.CodecFor(col, out KeyCodecRefusal refusal, ascending: true) is not null
                 || refusal != KeyCodecRefusal.SortOrderNotModelled
-                || col.TextSort is not { Reserved: 0, Version: 0 } sortOrder
+                || col.TextSort is not { Version: 0 } sortOrder
+                || sortOrder.Identifier == LocaleTextKeys.InvalidId
                 || !LocaleTextKeys.IsSupported(sortOrder))
             {
                 continue;
