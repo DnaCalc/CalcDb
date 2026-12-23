@@ -63,9 +63,13 @@ public sealed partial class SchemaWriter
         ulong dateCreateBits,
         ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (isJet4Mdb && (request.SavePassword || request.Connect is not null || workspace.IsExclusiveSession(_cache)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "CreateLinkedTable on Jet 4 MDB with SavePassword, explicit Connect, or an exclusive session is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records plain ;DATABASE=... links in a shared session)"), default, _pageCount);
         }
         if (workspace.Depth > 0)
         {
@@ -128,9 +132,13 @@ public sealed partial class SchemaWriter
         ulong dateCreateBits,
         ulong dateUpdateBits)
     {
-        if (FileRefusal(allowJet4Mdb: false) is { } file)
+        if (FileRefusal(allowJet4Mdb: true, out bool isJet4Mdb) is { } file)
         {
             return new SchemaOutcome(file, default, _pageCount);
+        }
+        if (isJet4Mdb && (request.SavePassword || request.Connect is not null || workspace.IsExclusiveSession(_cache)))
+        {
+            return new SchemaOutcome(new SchemaRefusal(null, "RefreshLink on Jet 4 MDB with SavePassword, explicit Connect, or an exclusive session is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records plain ;DATABASE=... links in a shared session)"), default, _pageCount);
         }
         if (workspace.Depth > 0)
         {
@@ -194,9 +202,9 @@ public sealed partial class SchemaWriter
         DropTableRequest request,
         bool isJet4Mdb)
     {
-        if (isJet4Mdb)
+        if (isJet4Mdb && request.Route != SchemaRoute.Sql)
         {
-            return new SchemaOutcome(new SchemaRefusal(null, "DROP/Delete of a linked table in Jet 4 MDB is not recorded"), default, _pageCount);
+            return new SchemaOutcome(new SchemaRefusal(null, $"Delete of linked table '{entry.Name}' on {request.Route} route in Jet 4 MDB is not recorded (evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb records SQL DROP TABLE)"), default, _pageCount);
         }
         if (workspace.Depth > 0)
         {
@@ -239,17 +247,22 @@ public sealed partial class SchemaWriter
 
     private int? AllocateNextNegativeObjectId()
     {
-        HashSet<int> usedIds = [.. _catalog.Entries.Select(e => e.Id)];
-        int id = int.MinValue;
-        while (usedIds.Contains(id))
+        // evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1
+        // mdb-host-after-relink & accdb-host-after-relink): negative MSysObjects.Id steps from 0x80000000
+        // by maxNegativeId + 1 while any negative row exists, and starts at 0x80000000 when none exist.
+        int? maxNegative = null;
+        foreach (CatalogEntry entry in _catalog.Entries)
         {
-            if (id == -1)
+            if (entry.Id < 0 && (maxNegative is null || entry.Id > maxNegative.Value))
             {
-                return null;
+                maxNegative = entry.Id;
             }
-            id++;
         }
-        return id;
+        if (maxNegative == -1)
+        {
+            return null;
+        }
+        return maxNegative is int max ? max + 1 : int.MinValue;
     }
 
     private static bool IsRecordedAccessLinkedConnect(string connect, bool savePassword) =>

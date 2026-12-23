@@ -1240,9 +1240,9 @@ public sealed partial class SchemaWriter
                         }
                         break;
                     }
-                    if (request.Route != SchemaRoute.Ado && !(request.IsMakeTable && f.VariableLayout && request.Route == SchemaRoute.Sql))
+                    if (request.Route != SchemaRoute.Ado && !(request.IsMakeTable && request.Route == SchemaRoute.Sql))
                     {
-                        return new SchemaRefusal(null, $"Decimal field {f.Name} on {request.Route} route: DECIMAL is recorded only on the ADO route (r-q21-ddl-types col-decimal-ado*, col-decimal-dao, r-q36-publication-bytes/create-nullfix-mdb), DAO draft CreateField(..., 20) (r-q53-conv-abspos-subq-loc/dao-draft-decimal-*), and variable MakeTable expressions (r-q52-ddl-make-domain/maketable-expr-agg-dao-*)");
+                        return new SchemaRefusal(null, $"Decimal field {f.Name} on {request.Route} route: DECIMAL is recorded only on the ADO route (r-q21-ddl-types col-decimal-ado*, col-decimal-dao, r-q36-publication-bytes/create-nullfix-mdb), DAO draft CreateField(..., 20) (r-q53-conv-abspos-subq-loc/dao-draft-decimal-*), and SQL MakeTable (r-q52-ddl-make-domain/maketable-expr-agg-dao-*, r-q96-ready-gate/action-queries-upd-join-ins-mapping-make-kept-pages-accdb-mdb)");
                     }
                     if (isJet4Mdb && f.ImplicitDecimalPrecision && !(request.IsMakeTable && f.VariableLayout))
                     {
@@ -5528,11 +5528,26 @@ public sealed partial class SchemaWriter
         (string Name, byte TypeCode, bool IsAutoNumber)[] childCols = [.. childTable.Columns.Select(c => (c.Name, c.TypeCode, c.IsAutoNumber))];
         if (PrepareForeignKeyState(childEntry.Name, childTable, childCols, fk, isAlterTable: true, request.Route, out PreparedForeignKey? prepared) is { } fkRefusal)
         {
+            if (isDao && fkRefusal.Error == 3609)
+            {
+                if (workspace.Depth > 0
+                    || workspace.IsExclusiveSession(_cache)
+                    || SystemTable("MSysRelationships", out _) is not { RowCount: > 0 }
+                    || workspace.SessionReservedPages(_cache).Count == 0)
+                {
+                    return new SchemaOutcome(new SchemaRefusal(null, "DAO Relations.Append missing-parent-unique-index 3609 rollback outside a shared session with existing relationships and an active page-1 reservation is not recorded (evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb)"), default, _pageCount);
+                }
+                // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1
+                // accdb-rel-after & mdb-rel-after, R_MismatchCnt): 3609 allocates 0 pages (+0 on 0xE02) and buffers
+                // MSysObjects (+1 RowCount, +1 UEC) and MSysACEs (+2 RowCount, +1 UEC) count increments until Close.
+                BufferRelationRollbackCounts(workspace);
+                return new SchemaOutcome(fkRefusal, default, _pageCount);
+            }
             if (isDao && fkRefusal.Error == 3368)
             {
-                if (workspace.Depth > 0 || (workspace.IsExclusiveSession(_cache) && isJet4Mdb))
+                if (workspace.Depth > 0 || workspace.IsExclusiveSession(_cache))
                 {
-                    return new SchemaOutcome(new SchemaRefusal(null, "DAO Relations.Append type-mismatch 3368 rollback inside BeginTrans or exclusive Jet 4 MDB is not recorded"), default, _pageCount);
+                    return new SchemaOutcome(new SchemaRefusal(null, "DAO Relations.Append type-mismatch 3368 rollback inside BeginTrans or an exclusive session is not recorded"), default, _pageCount);
                 }
                 return EmitRelation3368Rollback(workspace, fkRefusal);
             }
@@ -10509,7 +10524,28 @@ public sealed partial class SchemaWriter
         int pagesRolledBack = relTable.RowCount == 0 ? 2 : 1;
         IReadOnlyList<uint> priorRolledBack = workspace.PendingRolledBackPages(_cache);
         IReadOnlyList<uint> sessionReserved = workspace.SessionReservedPages(_cache);
-        bool reserveExtent = !workspace.HasGlobalMapActivity(_cache) && sessionReserved.Count == 0;
+        bool isExclusive = workspace.IsExclusiveSession(_cache);
+        bool reserveExtent = !isExclusive && !workspace.HasGlobalMapActivity(_cache) && sessionReserved.Count == 0;
+        if (!isExclusive && relTable.RowCount > 0 && !reserveExtent && priorRolledBack.Count == 0 && sessionReserved.Count > 0)
+        {
+            // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1
+            // accdb-rel-before -> accdb-rel-after, mdb-rel-before -> mdb-rel-after, R_Long_Int & R_Long_Text):
+            // when a 32-page session extent is already reserved and MSysRelationships is non-empty, each 3368 consumes
+            // 1 reserved page (left in ReleasedAtClose to free at Close and zero-filled as a gap if a later relation
+            // allocates past it) without writing page 1 or advancing 0xE02 (+0), and buffers MSysObjects/MSysACEs counts.
+            List<uint> silentRolledBack = [];
+            AcceptOutcome silentStep = workspace.AcceptSchemaChange(
+                _cache,
+                ObjectSemantics,
+                p => CompileRelationMismatch3368Rollback(p, priorRolledBack, sessionReserved, reserveExtent: false, pagesToRollBack: 1, silentRolledBack),
+                skipCommitCounter: true);
+            if (!Published(silentStep))
+            {
+                return new SchemaOutcome(null, silentStep, _pageCount);
+            }
+            workspace.AppendDeferredCloseEdits(_cache, countEdits);
+            return new SchemaOutcome(refused, silentStep, _pageCount, PublishedAny: false);
+        }
         List<uint> newlyRolledBack = [];
         AcceptOutcome step = workspace.AcceptSchemaChange(
             _cache,
@@ -17037,6 +17073,7 @@ public sealed partial class SchemaWriter
         // (evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-*: UX_P_S on P.S TEXT(10)).
         LogicalIndex? parentTargetLogical = null;
         PhysicalIndex? parentTargetPhys = null;
+        LogicalIndex? matchedDescendingParentIndex = null;
         List<ColumnDescriptor> matchedParentCols = [];
         foreach (LogicalIndex li in resolvedParentTable.LogicalIndexes)
         {
@@ -17058,14 +17095,14 @@ public sealed partial class SchemaWriter
                 continue;
             }
             bool allMatch = true;
+            bool anyDescending = false;
             List<ColumnDescriptor> cols = new(fk.ReferencedFields.Count);
             for (int i = 0; i < fk.ReferencedFields.Count; i++)
             {
                 IndexColumn ic = phys.Columns[i];
                 if (!ic.Ascending)
                 {
-                    allMatch = false;
-                    break;
+                    anyDescending = true;
                 }
                 ColumnDescriptor? pc = resolvedParentTable.Columns.FirstOrDefault(c => c.PhysicalNumber == ic.PhysicalNumber);
                 if (pc is null)
@@ -17087,6 +17124,11 @@ public sealed partial class SchemaWriter
             }
             if (allMatch)
             {
+                if (anyDescending)
+                {
+                    matchedDescendingParentIndex ??= li;
+                    continue;
+                }
                 parentTargetLogical = li;
                 parentTargetPhys = phys;
                 matchedParentCols = cols;
@@ -17098,6 +17140,33 @@ public sealed partial class SchemaWriter
         }
         if (parentTargetLogical is null || parentTargetPhys is null)
         {
+            if (matchedDescendingParentIndex is not null)
+            {
+                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' references descending unique index '{matchedDescendingParentIndex.Name}' on parent table '{resolvedParentEntry.Name}', which is not recorded");
+            }
+            if (isDao)
+            {
+                string[] parentColNames = [.. resolvedParentTable.Columns.Select(c => c.Name)];
+                bool allParentColsExist = true;
+                foreach (string refField in fk.ReferencedFields)
+                {
+                    if (!TryMatchFieldName(refField, parentColNames, out int pIdx, out string? pLookupUndecided))
+                    {
+                        return new SchemaRefusal(null, pLookupUndecided);
+                    }
+                    if (pIdx < 0)
+                    {
+                        allParentColsExist = false;
+                        break;
+                    }
+                }
+                if (allParentColsExist)
+                {
+                    // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1
+                    // calls 186 & 348, R_MismatchCnt: P_Comp(A, B) PK referenced by 1 field A): DAO fails 3609.
+                    return new SchemaRefusal(3609, null);
+                }
+            }
             return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' references parent table '{resolvedParentEntry.Name}' ({string.Join(", ", fk.ReferencedFields)}), which has no matching {(isDao ? "PRIMARY KEY or UNIQUE" : "PRIMARY KEY")} index");
         }
 
@@ -17110,8 +17179,9 @@ public sealed partial class SchemaWriter
             {
                 if (isDao)
                 {
-                    // evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-accdb, rel-mismatch-3368-mdb:
-                    // enforced cross-type mismatch (Long->Text/Short/Double/GUID) fails 3368.
+                    // evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-accdb, rel-mismatch-3368-mdb;
+                    // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1):
+                    // enforced cross-type mismatch (Long->Text/Short/Double/GUID/Byte, Counter->Short, Short->Long/Byte) fails 3368.
                     return new SchemaRefusal(3368, null);
                 }
                 return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' parent column '{pCol.Name}' (0x{pCol.TypeCode:X2}) does not match child column '{cCol.Name}' (0x{cCol.TypeCode:X2})");
@@ -17123,9 +17193,10 @@ public sealed partial class SchemaWriter
                 && (route == SchemaRoute.Ado
                     ? pCol.TypeCode == NativeTypes.Text
                     : pCol.TypeCode is NativeTypes.Text or NativeTypes.Integer or NativeTypes.Guid);
-            if (pCol.TypeCode != NativeTypes.Long && !isRecordedNonDaoAlterType && (!isDao || pCol.TypeCode != NativeTypes.Text))
+            bool isRecordedDaoType = isDao && pCol.TypeCode is NativeTypes.Long or NativeTypes.Integer or NativeTypes.Text or NativeTypes.Guid;
+            if (pCol.TypeCode != NativeTypes.Long && !isRecordedNonDaoAlterType && !isRecordedDaoType)
             {
-                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on column '{pCol.Name}' of native type 0x{pCol.TypeCode:X2} is not recorded (Long{(isDao ? " and Text" : ", or single-column ACCDB ALTER TABLE Text/Short/Guid")} columns are recorded)");
+                return new SchemaRefusal(null, $"FOREIGN KEY '{fk.Name}' on column '{pCol.Name}' of native type 0x{pCol.TypeCode:X2} is not recorded (Long{(isDao ? ", Integer, Text, and Guid" : ", or single-column ACCDB ALTER TABLE Text/Short/Guid")} columns are recorded)");
             }
             if (cCol.IsAutoNumber)
             {
@@ -17138,11 +17209,11 @@ public sealed partial class SchemaWriter
                     return new SchemaRefusal(null, $"compound ({fk.Fields.Count}-column) DAO Relation '{fk.Name}' with non-plain options, non-Long column, self-ref, or on Jet 4 MDB is not recorded (only plain 2-column Long ACCDB is recorded in evidence/r-q46-dao-ddl-multi/rel-compound-accdb and r-cat-1b/create-rel)");
                 }
             }
-            if (isDao && pCol.TypeCode == NativeTypes.Text)
+            if (isDao && pCol.TypeCode is NativeTypes.Text or NativeTypes.Integer or NativeTypes.Guid)
             {
                 if (fk.Fields.Count != 1 || fk.Unique || fk.OnUpdateCascade || fk.OnDeleteCascade || isSelfRef || (childTable is not null && childTable.RowCount > 0))
                 {
-                    return new SchemaRefusal(null, $"DAO Text Relation '{fk.Name}' on a populated child table or with cascades/Unique/self-ref/compound columns is not recorded (evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-* records empty plain 1-col Text only)");
+                    return new SchemaRefusal(null, $"DAO Relation '{fk.Name}' on native type 0x{pCol.TypeCode:X2} with populated child table, cascades, Unique, self-ref, or compound columns is not recorded (evidence/r-q47-bigint-expr-edges/rel-mismatch-3368-* and evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb record empty plain 1-col Integer/Text/Guid only)");
                 }
             }
             canonicalParentCols.Add(pCol.Name);
@@ -17355,6 +17426,25 @@ public sealed partial class SchemaWriter
                             }
                         }
                         if (matches)
+                        {
+                            sharedChildPhysicalNumber = (uint)pi.Number;
+                            break;
+                        }
+                    }
+                }
+                else if (!fk.OnUpdateCascade && !fk.OnDeleteCascade && !isSelfRef && canonicalChildCols.Count == 1 && childTable.RowCount == 0)
+                {
+                    // evidence/r-q97-ready-gate/xproc-catalog-visibility-and-relation-type-pairs-accdb-mdb (e0c88af29b.a1
+                    // accdb-rel-after page 60 & mdb-rel-after page 37, R_Counter_Long sharing R_Long_Long's physical index 0 on Child.FL):
+                    // plain 1-col DAO Relations on an empty child table share an existing 0x80 ascending physical index on the same column.
+                    foreach (PhysicalIndex pi in childTable.PhysicalIndexes)
+                    {
+                        if (pi.Flags != PlainIndexFlags || pi.ExtendedFlags != 0 || pi.Columns.Count != 1 || !pi.Columns[0].Ascending)
+                        {
+                            continue;
+                        }
+                        ColumnDescriptor? col = childTable.Columns.FirstOrDefault(c => c.PhysicalNumber == pi.Columns[0].PhysicalNumber);
+                        if (col is not null && string.Equals(col.Name, canonicalChildCols[0], StringComparison.Ordinal))
                         {
                             sharedChildPhysicalNumber = (uint)pi.Number;
                             break;
