@@ -5001,6 +5001,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (_asyncConnect is { } pendingConnect)
         {
             _asyncConnect = null;
+            AdoAsyncTestHooks.ReleaseIfPaused();
             try
             {
                 AsyncOpenOutcome outcome = pendingConnect.Task.GetAwaiter().GetResult();

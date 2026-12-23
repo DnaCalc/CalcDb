@@ -2429,8 +2429,12 @@ internal sealed unsafe class QueryFieldObject : DaoObject
 
     private CallResult CollatingOrder() => Column.Origin switch
     {
-        ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc => Int32(ColumnFacts.CollatingOrder(sc.Column)),
-        _ when IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn() => Int32(_fields.Query.Database.Header.SortOrder.Identifier),
+        ColumnOrigin.BaseColumn or ColumnOrigin.GroupKey when Column.SourceColumn is { } sc => ColumnFacts.TryCollatingOrder(sc.Column, out int co)
+            ? Int32(co)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"QueryDef Field.CollatingOrder of column '{sc.Column.Name}' with sort TypeInfo 0x{sc.Column.TypeInfo:X8} (non-zero Reserved byte is not recorded)")),
+        _ when IsRecordedUnionLongColumn() || IsRecordedCrosstabPivotColumn() => _fields.Query.Database.Header.SortOrder.Reserved == 0
+            ? Int32(_fields.Query.Database.Header.SortOrder.Identifier)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} with non-zero sort Reserved byte is not recorded")),
         _ => CallResult.Fail(Failure.NotModelled("NotModelled.QueryFieldCollatingOrder", $"QueryDef Field.CollatingOrder of {Column.Origin} column {Column.Name} is not recorded")),
     };
 

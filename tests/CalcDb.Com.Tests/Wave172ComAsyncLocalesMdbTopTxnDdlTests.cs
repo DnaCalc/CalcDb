@@ -204,7 +204,8 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
         }
 
         // Negative boundaries: unrecorded locale 0x0416, unrecorded Jet 4 MDB German Phonebook 0x00010407,
-        // and wrong code page for Hungarian MDB stay cleanly refused with NotModelled.CreateLocale.
+        // wrong code page for Hungarian MDB, partial spellings / Option=256 for 0x00010407 / 0x0C0A / 0x0410,
+        // and unrecorded German Phonebook Field.CollatingOrder (non-zero Reserved byte) stay cleanly refused by name.
         AssertNotModelled(
             Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-ptbr.accdb"), ";LANGID=0x0416;CP=1252;COUNTRY=0", DbVersion120),
             "NotModelled.CreateLocale");
@@ -212,8 +213,54 @@ public sealed unsafe class Wave172ComAsyncLocalesMdbTopTxnDdlTests : ComManagedT
             Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-dephone.mdb"), ";LANGID=0x00010407;CP=1252;COUNTRY=0", DbVersion40),
             "NotModelled.CreateLocale");
         AssertNotModelled(
+            Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-dephone-partial.accdb"), ";LANGID=0x00010407", DbVersion120),
+            "NotModelled.CreateLocale");
+        AssertNotModelled(
+            Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-dephone-256.accdb"), ";LANGID=0x00010407;CP=1252;COUNTRY=0", 256),
+            "NotModelled.CreateLocale");
+        AssertNotModelled(
+            Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-esmod-partial.accdb"), ";LANGID=0x0C0A", DbVersion120),
+            "NotModelled.CreateLocale");
+        AssertNotModelled(
+            Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-it-256.accdb"), ";LANGID=0x0410;CP=1252;COUNTRY=0", 256),
+            "NotModelled.CreateLocale");
+        AssertNotModelled(
             Method(eng, "CreateDatabase", Path.Combine(dir, "unrec-hu-cp1252.mdb"), ";LANGID=0x040E;CP=1252;COUNTRY=0", DbVersion40),
             "NotModelled.CreateLocale");
+
+        // German Phonebook Field.CollatingOrder (non-zero Reserved byte 1 in column TypeInfo 0x00010407) refuses instead of truncating to 1031.
+        string dePhoneCopy = Path.Combine(dir, "oracle-q96-de-phone.accdb");
+        DatabaseObject dePhoneDb = Recover<DatabaseObject>(Ok(Method(eng, "OpenDatabase", dePhoneCopy, false, true)));
+        try
+        {
+            DispatchObject tds = Recover<DispatchObject>(Ok(Get(dePhoneDb, "TableDefs")));
+            DispatchObject tdK = Item(tds, "K");
+            DispatchObject fS = Item(Recover<DispatchObject>(Ok(Get(tdK, "Fields"))), "S");
+            AssertNotModelled(Get(fS, "CollatingOrder"), "NotModelled.FieldCollatingOrder");
+
+            SelectRecordsetObject qCheck = Recover<SelectRecordsetObject>(Ok(Method(dePhoneDb, "OpenRecordset", "SELECT Id, S FROM K ORDER BY Id", DbOpenSnapshot)));
+            try
+            {
+                DispatchObject qfS = Item(Recover<DispatchObject>(Ok(Get(qCheck, "Fields"))), "S");
+                AssertNotModelled(Get(qfS, "CollatingOrder"), "NotModelled.FieldCollatingOrder");
+                Ok(Method(qCheck, "Close"));
+            }
+            finally
+            {
+                if (!qCheck.Closed)
+                {
+                    _ = Method(qCheck, "Close");
+                }
+            }
+            Ok(Method(dePhoneDb, "Close"));
+        }
+        finally
+        {
+            if (!dePhoneDb.Closed)
+            {
+                _ = Method(dePhoneDb, "Close");
+            }
+        }
     }
 
     [Fact]

@@ -571,7 +571,8 @@ public sealed unsafe class Wave23ComDaoAdoNearTests : IDisposable
         Ok(Method(top4, "Close"));
 
         // 2. r-q62-ready-gate/create-locale-remaining-and-lu-accdb (bad-ffff-cp1): 0xFFFF sentinel now succeeds with
-        // CollatingOrder=65279; unrecorded Portuguese-Brazil 0x0416 stays cleanly refused by name (Italian 0x0410 is recorded in r-q96).
+        // CollatingOrder=65279; unrecorded Portuguese-Brazil 0x0416 stays cleanly refused by name
+        // (Italian 0x0410 is recorded in evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages).
         DatabaseObject ffffDb = Recover<DatabaseObject>(Ok(Method(OpenEngine(), "CreateDatabase", TempPath(".accdb"), ";LANGID=0xFFFF;CP=1;COUNTRY=0")));
         Assert.Equal(65279, Int32Value(Ok(Get(ffffDb, "CollatingOrder"))));
         Ok(Method(ffffDb, "Close"));

@@ -2457,15 +2457,30 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         // (evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages c313cd5030.a1).
         // ACCDB (dbVersion120 and dbVersion140): Option=256 resolves to Ace2010 only for General (0x0409) and stays
         // Ace2007 ("12.0") for explicit non-General locales (NewDatabaseRequest.ResolveOption256Format, 3cdb3850c2.a1).
-        if (format == FileFormat.Ace2010)
-        {
-            format = NewDatabaseRequest.ResolveOption256Format(sortOrder);
-        }
-        if (format == FileFormat.Ace2010 && (!hasCodePage || !hasCountry))
+        bool requestedOption256 = format == FileFormat.Ace2010;
+        if (sortOrder == NewDatabaseRequest.GermanPhonebookSort
+            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CreateLocale",
-                $"CreateDatabase with ACE 2010 (option 256) locale '{locale}': only ';LANGID=0x0409;CP=1252;COUNTRY=0' is recorded"));
+                $"CreateDatabase with German Phonebook locale '{locale}': only ';LANGID=0x00010407;CP=1252;COUNTRY=0' with Option=128/omitted is recorded"));
+        }
+        if ((sortOrder == NewDatabaseRequest.SpanishModernSort || sortOrder == NewDatabaseRequest.ItalianSort)
+            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with locale '{locale}': only full ';LANGID=0x...;CP=1252;COUNTRY=0' with Option=128/omitted or Option=64 is recorded"));
+        }
+        if (requestedOption256 && (!hasCodePage || !hasCountry))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with ACE 2010 (option 256) locale '{locale}': partial locale spellings with Option=256 are not recorded"));
+        }
+        if (format == FileFormat.Ace2010)
+        {
+            format = NewDatabaseRequest.ResolveOption256Format(sortOrder);
         }
         if (format == FileFormat.Jet4)
         {
