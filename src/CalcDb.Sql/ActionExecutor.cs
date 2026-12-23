@@ -1031,7 +1031,7 @@ public static unsafe class ActionExecutor
             ResultKind sourceKind = ShouldUseInsertSelectDynasetScan(plan.SourceSelect)
                 ? ResultKind.Dynaset
                 : ResultKind.Snapshot;
-            using (SelectCursor? source = SelectCursor.Open(plan.SourceSelect, database, sourceKind, nullableParams, out SqlFailure? selectFail))
+            using (SelectCursor? source = SelectCursor.OpenCore(plan.SourceSelect, database, sourceKind, nullableParams, observableColumns: null, out SqlFailure? selectFail, forInsertSelect: true))
             {
                 if (source is null)
                 {

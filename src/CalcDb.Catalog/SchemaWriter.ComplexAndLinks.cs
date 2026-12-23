@@ -2431,10 +2431,7 @@ public sealed partial class SchemaWriter
         {
             return RefuseComplex($"DROP COLUMN on Complex (0x12) column '{col.Name}' on {request.Route} route is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records SQL route only)");
         }
-        if (workspace.IsExclusiveSession(_cache))
-        {
-            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' in an exclusive session is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records shared sessions only)");
-        }
+        bool isExclusive = workspace.IsExclusiveSession(_cache);
         if ((col.ExtendedFlags & ComplexHiddenExtendedFlags) != 0
             || col.Name.StartsWith("VersionHistory_", StringComparison.OrdinalIgnoreCase))
         {
@@ -2445,13 +2442,52 @@ public sealed partial class SchemaWriter
             return RefuseComplex($"ALTER TABLE DROP COLUMN of the last remaining complex column '{col.Name}' on '{entry.Name}' is not recorded");
         }
         PrivateOverlay? dropOverlay = EffectiveOverlay(workspace);
-        if (!TryReadTableLvProp(entry, out LongValuePlan? hostLvPlan, out _, out _, out SchemaRefusal? hostLvRefusal, dropOverlay))
+        if (!TryReadTableLvProp(entry, out LongValuePlan? hostLvPlan, out _, out List<PropertyMap> hostLvMaps, out SchemaRefusal? hostLvRefusal, dropOverlay))
         {
             return new SchemaOutcome(hostLvRefusal, default, _pageCount, PublishedAny: flushedPriorDeferred);
         }
-        if (hostLvPlan is not null)
+        if (hostLvPlan is null)
         {
-            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' when host table '{entry.Name}' holds MSysObjects.LvProp is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records null host LvProp)");
+            if (isExclusive)
+            {
+                return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' with null host LvProp in an exclusive session is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records shared sessions only)");
+            }
+        }
+        else
+        {
+            // evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb (b99afe390d.a1 calls 4..56,
+            // accdb-before-compact): exclusive-session (CreateDatabase) SQL ALTER TABLE T DROP COLUMN Tags on a populated
+            // ComplexText column when host table T also holds a calculated column (CalcV) whose SingleRow MSysObjects.LvProp
+            // contains FCMin*Ver ObjectValues and ColumnValues for other calculated columns (none for the dropped complex
+            // column) leaves host LvProp untouched.
+            if (!isExclusive)
+            {
+                return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' when host table '{entry.Name}' holds MSysObjects.LvProp in a shared session is not recorded (evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb records exclusive CreateDatabase session only)");
+            }
+            bool hasAllowedObjectValues = hostLvMaps.Any(m => m.Kind == PropertySectionKind.ObjectValues)
+                && hostLvMaps
+                    .Where(m => m.Kind != PropertySectionKind.ColumnValues)
+                    .All(m => m.Kind == PropertySectionKind.ObjectValues
+                        && m.MapName.Length == 0
+                        && m.Properties.All(p => FeatureMinVersionNames.Contains(p.Name, StringComparer.Ordinal)));
+            bool hasDroppedColValues = hostLvMaps.Any(m =>
+                m.Kind == PropertySectionKind.ColumnValues
+                && string.Equals(m.MapName, col.Name, StringComparison.OrdinalIgnoreCase));
+            bool allColValuesAreCalculated = hostLvMaps
+                .Where(m => m.Kind == PropertySectionKind.ColumnValues)
+                .All(m => table.Columns.Any(c =>
+                    !string.Equals(c.Name, col.Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(c.Name, m.MapName, StringComparison.OrdinalIgnoreCase)
+                    && ScalarCodecs.IsCalculated(c, _d.Payload)));
+            bool allowedHostLvProp = hostLvPlan.Form == LongValueForm.SingleRow
+                && hasAllowedObjectValues
+                && !hasDroppedColValues
+                && allColValuesAreCalculated
+                && hostLvMaps.Any(m => m.Kind == PropertySectionKind.ColumnValues);
+            if (!allowedHostLvProp)
+            {
+                return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex (0x12) column '{col.Name}' when host table '{entry.Name}' holds MSysObjects.LvProp is not recorded (only null host LvProp in shared sessions per evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb, or exclusive SingleRow calculated-column host LvProp with FCMin*Ver ObjectValues per evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb)");
+            }
         }
         if (TableDefEncoder.SpecOf(table, out string? specFailure) is not { } spec)
         {
@@ -2519,11 +2555,12 @@ public sealed partial class SchemaWriter
         int complexTypeId = (int)targetCcRow[0].Integer;
         int flatTableId = (int)targetCcRow[1].Integer;
         CatalogEntry? typeEntry = activeCatalog.Entries.FirstOrDefault(e => e.Id == complexTypeId);
-        if (typeEntry is null
-            || !(string.Equals(typeEntry.Name, "MSysComplexType_Long", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(typeEntry.Name, "MSysComplexType_Text", StringComparison.OrdinalIgnoreCase)))
+        bool allowedComplexType = typeEntry is not null
+            && (string.Equals(typeEntry.Name, "MSysComplexType_Text", StringComparison.OrdinalIgnoreCase)
+                || (hostLvPlan is null && string.Equals(typeEntry.Name, "MSysComplexType_Long", StringComparison.OrdinalIgnoreCase)));
+        if (!allowedComplexType)
         {
-            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex column '{col.Name}' of type '{typeEntry?.Name ?? complexTypeId.ToString()}' is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records MSysComplexType_Long and MSysComplexType_Text only)");
+            return RefuseComplex($"ALTER TABLE DROP COLUMN on Complex column '{col.Name}' of type '{typeEntry?.Name ?? complexTypeId.ToString()}' (hostLvProp={(hostLvPlan is null ? "null" : "present")}) is not recorded (evidence/r-q88-ready-gate/ddl-drop-complex-empty-and-populated-accdb records MSysComplexType_Long and MSysComplexType_Text with null host LvProp; evidence/r-q97-ready-gate/compact-repair-and-encrypted-compact-kept-pages-accdb-mdb records MSysComplexType_Text with calculated-column host LvProp)");
         }
 
         CatalogEntry? flatEntry = activeCatalog.Entries.FirstOrDefault(e => e.Id == flatTableId);
