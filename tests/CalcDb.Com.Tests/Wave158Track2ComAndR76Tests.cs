@@ -507,11 +507,16 @@ public sealed unsafe class Wave158Track2ComAndR76Tests : IDisposable
             DispatchObject rmdirectOrd = As<DispatchObject>(Method(da, "OpenRecordset", "SELECT DISTINCT M FROM TDist ORDER BY M", DbOpenSnapshot));
             Ok(Method(rmdirectOrd, "Close"));
 
-            // Call 172: derived-table SELECT DISTINCT Memo stays honestly refused by name (NotModelled.DistinctMemo).
-            CallResult derivedDistinctMemo = Method(da, "OpenRecordset", "SELECT DISTINCT M FROM (SELECT M FROM TDist) AS sub", DbOpenSnapshot);
-            Assert.NotNull(derivedDistinctMemo.Failure);
-            Assert.Equal(FailureKind.NotModelled, derivedDistinctMemo.Failure!.Kind);
-            Assert.StartsWith("NotModelled.DistinctMemo:", derivedDistinctMemo.Failure.Description);
+            // Call 172-173 (r-q76, r-q94): derived-table SELECT DISTINCT Memo without inner WHERE returns the first row ["m2"].
+            DispatchObject derivedDistinctMemo = As<DispatchObject>(Method(da, "OpenRecordset", "SELECT DISTINCT M FROM (SELECT M FROM TDist) AS sub", DbOpenSnapshot));
+            NativeVariant[,] gdm = ReadGetRows2D(Method(derivedDistinctMemo, "GetRows", 8), out cols2, out rows2);
+            try
+            {
+                Assert.Equal((1, 1), (cols2, rows2));
+                Assert.Equal("m2", Bstrs.Chars(gdm[0, 0].Pointer).ToString());
+            }
+            finally { FreeGridBstrs(gdm); }
+            Ok(Method(derivedDistinctMemo, "Close"));
 
             DispatchObject rmsort = As<DispatchObject>(Method(da, "OpenRecordset", "SELECT ID, M FROM (SELECT ID, M FROM TDist) AS sub ORDER BY M", DbOpenSnapshot));
             NativeVariant[,] gs = ReadGetRows2D(Method(rmsort, "GetRows", 8), out cols2, out rows2);
