@@ -1462,6 +1462,10 @@ public sealed class BoundSelect : IDisposable
 
     internal void SetMemoSelfJoinWhere() => IsMemoSelfJoinWhere = true;
 
+    internal bool IsThreeWaySelfCrossWhere { get; private set; }
+
+    internal void SetThreeWaySelfCrossWhere() => IsThreeWaySelfCrossWhere = true;
+
     /// <summary>Parse and bind a statement.</summary>
     public static BoundSelect? Prepare(string sql, ISqlDatabase database, out SqlFailure? failure, bool ansi92Like = false, ExpressionHostContext? hostContext = null) =>
         Prepare(sql, database, out failure, ansi92Like, hostContext, bindContext: null);
@@ -3894,6 +3898,22 @@ public sealed class BoundSelect : IDisposable
         /// </summary>
         private void ClassifyTwoTable()
         {
+            if (bound.SourceList.Count == 3
+                && bound.ComplexExpansionList.Count == 0
+                && bound.Tree is CrossNode { Items: [TableNode { Slots: [0] }, TableNode { Slots: [1] }, TableNode { Slots: [2] }] }
+                && bound.SourceList[0].Subquery is null
+                && bound.SourceList[1].Subquery is null
+                && bound.SourceList[2].Subquery is null
+                && bound.SourceList[0].Table.FirstPage == bound.SourceList[1].Table.FirstPage
+                && bound.SourceList[0].Table.FirstPage == bound.SourceList[2].Table.FirstPage
+                && string.Equals(bound.SourceList[0].TableName, bound.SourceList[1].TableName, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(bound.SourceList[0].TableName, bound.SourceList[2].TableName, StringComparison.OrdinalIgnoreCase)
+                && syntax.Where is { Syntax.Root: { } threeWayWhere }
+                && IsRecordedThreeWaySelfCrossWhere(threeWayWhere))
+            {
+                bound.SetThreeWaySelfCrossWhere();
+                return;
+            }
             if (bound.SourceList.Count != 2 || bound.Tree is null || bound.ComplexExpansionList.Count > 0)
             {
                 return;
@@ -3972,6 +3992,62 @@ public sealed class BoundSelect : IDisposable
                 }
             }
             return hasCrossMemo;
+        }
+
+        private bool IsRecordedThreeWaySelfCrossWhere(SyntaxNode root)
+        {
+            // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1 calls 17, 41, 66, 90),
+            // evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb (9e5d6c7653.a1 calls 18, 27, 36, 45),
+            // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 18, 20):
+            // admits a single `<` comparison against a numeric literal where the left side is either a bare Long column on
+            // slot 0 (`a.N < 3`) or a +, * arithmetic expression over Long columns referencing all three slots 0, 1, 2
+            // (`(a.N * 100 + b.N * 10 + c.N) < 300`). Cross-alias equalities and other shapes stay refused as NotModelled.RowOrder.
+            if (root is not { Kind: SyntaxKind.Binary, Operation: ScalarOperation.Less, Left: { } left, Right: { Kind: SyntaxKind.Literal, Literal: LiteralKind.Number } })
+            {
+                return false;
+            }
+            TableDefinition selfTable = bound.SourceList[0].Table;
+            IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+            if (selfTable.PhysicalIndexes.Count != 1
+                || selfTable.LogicalIndexes.Count != 1
+                || selfTable.LogicalIndexes[0].IndexType != idxRules.PrimaryKeyType
+                || selfTable.PhysicalOf(selfTable.LogicalIndexes[0]) is not { Columns: [{ Ascending: true } pkCol] } pkPhys
+                || pkPhys.IgnoreNulls(idxRules))
+            {
+                return false;
+            }
+            if (left is { Kind: SyntaxKind.Name, Text: { } singleName })
+            {
+                return _scope.Resolve(singleName, out _) is { Source: 0, Column: { } singleCol }
+                    && singleCol.PhysicalNumber == pkCol.PhysicalNumber
+                    && EffectiveType(singleCol) == NativeTypes.Long;
+            }
+            int slotMask = 0;
+            bool WalkArith(SyntaxNode node)
+            {
+                switch (node.Kind)
+                {
+                    case SyntaxKind.Literal:
+                        return node.Literal == LiteralKind.Number;
+                    case SyntaxKind.Name when node.Text is { } name:
+                        if (_scope.Resolve(name, out _) is not { Column: { } col } binding
+                            || binding.Source is < 0 or > 2
+                            || col.PhysicalNumber != pkCol.PhysicalNumber
+                            || EffectiveType(col) != NativeTypes.Long)
+                        {
+                            return false;
+                        }
+                        slotMask |= 1 << binding.Source;
+                        return true;
+                    case SyntaxKind.Binary when node.Operation is ScalarOperation.Add or ScalarOperation.Multiply
+                        && node.Left is { } l
+                        && node.Right is { } r:
+                        return WalkArith(l) && WalkArith(r);
+                    default:
+                        return false;
+                }
+            }
+            return WalkArith(left) && slotMask == 0b111;
         }
 
         private static void CollectAndConjuncts(SyntaxNode node, List<SyntaxNode> conjuncts)
