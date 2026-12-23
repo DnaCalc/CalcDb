@@ -583,11 +583,8 @@ public sealed unsafe class Wave69EngineTests
             Assert.Equal(["10", "20"], db.ReadSelect("SELECT DISTINCT V FROM TDistNoMemo ORDER BY TDistNoMemo.V").Select(r => r[0].Integer!).ToArray());
             Assert.Equal(["m1", "m2"], db.ReadSelect("SELECT DISTINCT M FROM TDist ORDER BY M").Select(r => r[0].Text!).ToArray());
             Assert.Equal(["2", "1"], db.ReadSelect("SELECT ID, M FROM (SELECT ID, M FROM TDist) AS sub ORDER BY M").Select(r => r[0].Integer!).ToArray());
-            using (BoundSelect? dMemo = BoundSelect.Prepare("SELECT DISTINCT M FROM (SELECT M FROM TDist) AS sub", db, out SqlFailure? dmFail))
-            {
-                Assert.Null(dMemo);
-                Assert.Equal("NotModelled.DistinctMemo", dmFail?.NotModelled);
-            }
+            // Call 172-173 (r-q76 6e2891041b.a1; r-q94 8c2c193330.a1 #20/#109): unfiltered derived-table SELECT DISTINCT Memo collapses to first row.
+            Assert.Equal(["m2"], db.ReadSelect("SELECT DISTINCT M FROM (SELECT M FROM TDist) AS sub").Select(r => r[0].Text!).ToArray());
 
             // BUG-SMP-088 ACCDB: QueryDef INSERT ... SELECT ... ORDER BY and failed INSERT ... SELECT 3201/3314/3316 with RecordsAffected=0.
             QueryDefinitionCompilation qd = QueryDefinitionCompiler.Compile("INSERT INTO Children (Cid, PId) SELECT Id, PId FROM Src ORDER BY Id");
