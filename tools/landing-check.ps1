@@ -786,7 +786,7 @@ try {
                 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
                 $nativeDir = Join-Path $work "artifacts\native"
                 $stamp = Join-Path $nativeDir "calcdb-native-sources.sha256"
-                $nativeOutputsPresent = (Test-Path (Join-Path $nativeDir "CalcDb.dll")) -and (Test-Path (Join-Path $nativeDir "CalcDb.DAO.tlb")) -and (Test-Path (Join-Path $nativeDir "CalcDb.ADODB.tlb"))
+                $nativeOutputsPresent = (Test-Path (Join-Path $nativeDir "CalcDb.dll")) -and (Test-Path (Join-Path $nativeDir "CalcDb.Dao.tlb")) -and (Test-Path (Join-Path $nativeDir "CalcDb.Adodb.tlb")) -and (Test-Path (Join-Path $nativeDir "CalcDb.Dao.compat.tlb")) -and (Test-Path (Join-Path $nativeDir "CalcDb.Adodb.compat.tlb"))
                 if ($nativeOutputsPresent -and (Test-Path $stamp) -and (Get-Content $stamp -Raw).Trim() -eq $hash) { Step "native deployment current (CalcDb.Com closure unchanged)" }
                 else {
                     $pub = dotnet publish src/CalcDb.Com -r win-x64 -c Release -o artifacts/native @msbuildArgs -v q 2>&1
