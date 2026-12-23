@@ -6819,7 +6819,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
         AdoSelectShape selectShape,
         bool openedFromSavedQuery = false,
         bool openedFromExecute = false,
-        bool openedFromCommand = false)
+        bool openedFromCommand = false,
+        bool hasBinaryColumns = false)
     {
         // Persisted client Recordsets (ADTG/XML files, Streams, MSPersist; r-str-ado-act/ado-persist,
         // r-ado-1b/persist-roundtrip-typed, persist-stream-roundtrip, persist-reconnect-adtg/xml,
@@ -6839,19 +6840,26 @@ internal sealed unsafe class RecordsetObject : AdoObject
                     $"ADO OpenSchema Recordset.RecordCount on isMdb={isMdb}, CursorLocation={effectiveCursorLocation} is not recorded");
         }
 
-        // Jet 4 MDB RecordCount is recorded ONLY for client batch-optimistic cursors (3, 3, 4) over plain single-table queries
-        // (r-q48-ado-batch-edits/batch-delete-scopes-mdb, resync-all-vs-underlying-mdb, conflict-batch-mdb,
-        // txn-updatebatch-commit-mdb, txn-updatebatch-rollback-mdb).
+        // Jet 4 MDB RecordCount is recorded for:
+        // - client batch-optimistic cursors (3, 3, 4) over plain single-table queries
+        //   (r-q48-ado-batch-edits/batch-delete-scopes-mdb, resync-all-vs-underlying-mdb, conflict-batch-mdb,
+        //   txn-updatebatch-commit-mdb, txn-updatebatch-rollback-mdb), and
+        // - client static read-only cursors (3, 3, 1) over non-binary plain single-table SELECT queries
+        //   (evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb 19c4f19c1c.a1 call 345).
         if (isMdb)
         {
             if (effectiveCursorLocation == 3
                 && effectiveCursorType == 3
-                && effectiveLockType == 4
                 && hasBookmarks
                 && !openedFromExecute
                 && !openedFromSavedQuery
                 && !openedFromCommand
-                && sourceKind is AdoRecordCountSource.ClientBatchSelect or AdoRecordCountSource.ClientBatchTable)
+                && ((effectiveLockType == 4
+                        && sourceKind is AdoRecordCountSource.ClientBatchSelect or AdoRecordCountSource.ClientBatchTable)
+                    || (effectiveLockType == 1
+                        && !hasBinaryColumns
+                        && selectShape == AdoSelectShape.PlainSingleTable
+                        && sourceKind == AdoRecordCountSource.Select)))
             {
                 return null;
             }
@@ -8820,6 +8828,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
         _openedCommandType = openedCommandType;
         _isMdb = isMdb;
         _openedSelectContext = openedSelectContext;
+        bool hasBinaryColumns = rowSource.Columns.Any(static c => c.AdoType is 204 or 205);
         _recordCountRefusal = ClassifyRecordCountRefusal(
             isMdb,
             effectiveCursorLocation,
@@ -8830,7 +8839,8 @@ internal sealed unsafe class RecordsetObject : AdoObject
             selectShape,
             openedFromSavedQuery,
             openedFromExecute,
-            openedFromCommand);
+            openedFromCommand,
+            hasBinaryColumns);
         _openedFromExecute = openedFromExecute;
         _openedFromSavedQuery = openedFromSavedQuery;
         _openedFromCommand = openedFromCommand;

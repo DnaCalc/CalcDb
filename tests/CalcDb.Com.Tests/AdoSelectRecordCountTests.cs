@@ -420,14 +420,15 @@ public sealed unsafe class AdoSelectRecordCountTests
 
     private static void MdbAllCursorsRefuseRecordCount(string mdbPath)
     {
-        // Zero retained ACE records read ADODB.Recordset.RecordCount on an MDB database across any cursor or SQL shape.
+        // Server MDB cursors and Connection.Execute remain refused; client static read-only (3, 3, 1) over
+        // plain single-table SELECT is recorded in evidence/r-q94-ready-gate/realworld-vba-dao-ado-idioms-accdb-mdb (19c4f19c1c.a1 call 345).
         nint cn = OpenAceConnection(mdbPath, mode: 1);
         try
         {
             AssertRecordCountRefusal(cn, 2, 0, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
             AssertRecordCountRefusal(cn, 2, 1, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
             AssertRecordCountRefusal(cn, 2, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
-            AssertRecordCountRefusal(cn, 3, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", "NotModelled.AdoRecordCount.Mdb");
+            AssertRecordedCount(cn, 3, 3, 1, 1, "SELECT ID FROM Items ORDER BY ID", 5);
 
             Outcome execOut = Call(cn, "Execute", "SELECT ID FROM Items ORDER BY ID", Missing, 1);
             Assert.Null(execOut.Failure);

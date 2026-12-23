@@ -1370,9 +1370,12 @@ internal static class ActionRoute
             preParsed?.Dispose();
             return CallResult.Fail(refused);
         }
+        List<NativeGrant>? externalDdlGrants = null;
         if (ddl)
         {
-            bool isMissingDropTable = DdlParser.Parse(sql, out _) is DropTableStatement { TableNames.Count: 1 } drop
+            database.RefreshIfExternalOsWrite();
+            DdlStatement? ddlParsed = DdlParser.Parse(sql, out _);
+            bool isMissingDropTable = ddlParsed is DropTableStatement { TableNames.Count: 1 } drop
                 && database.Sql.Table(drop.TableNames[0]) is null;
             if (!isMissingDropTable && database.HasPendingExternalCatalogWrites())
             {
@@ -1390,76 +1393,153 @@ internal static class ActionRoute
                         "DDL on a DAO Database whose catalog pages were modified by another in-process session without DBEngine.Idle(dbRefreshCache) is not recorded"));
                 }
             }
-            if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } ddlDeferredOpen)
+            if (!database.ReadOnly && database.Session.HasExternalLockFile)
             {
-                preParsed?.Dispose();
-                return ddlDeferredOpen;
-            }
-            database.RefreshBeforeWrite(allPages: false);
-        }
-        ActionOutcome outcome;
-        int nul = sql.IndexOf('\0', StringComparison.Ordinal);
-        int effectiveLength = nul >= 0 ? nul : sql.Length;
-        if (!ddl && (preParsed is not null || (effectiveLength <= 65000 && ActionParser.IsSqlStatement(sql))))
-        {
-            SqlFailure? parseFailure = null;
-            ActionSyntax? syntax = preParsed ?? ActionParser.Parse(sql, out parseFailure);
-            if (syntax is null)
-            {
-                if (source == ActionErrorSource.Database
-                    && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
-                    && !database.ReadOnly
-                    && options is 0 or 128
-                    && parseFailure!.NotModelled is "NotModelled.ExternalDatabaseAction" or "NotModelled.ExternalSource"
-                    && ExternalInClauseRoute.TryExecute(database, caller, sql, options, ref recordsAffected) is { } externalResult)
+                HashSet<ulong>? lockedTableDefs = null;
+                foreach (string targetTable in DatabaseObject.DdlTargets(ddlParsed))
                 {
-                    return externalResult;
-                }
-                return Published(database, caller, ActionOutcome.Fail(parseFailure!), source, options, isInsertValues: false, ref recordsAffected);
-            }
-            database.RefreshTableBeforeWrite(syntax.TargetName);
-            if (DenySyntaxLockRefusal(database, caller, syntax) is { } lockRefusal)
-            {
-                syntax.Dispose();
-                recordsAffected.Fail();
-                if (ReferenceEquals(caller, database))
-                {
-                    database.ClearDdlRecordsAffectedOverride();
-                }
-                return lockRefusal;
-            }
-            database.Sql.ClearLastLinkedError();
-            BoundAction? plan = BoundAction.Bind(syntax, database.Sql, out SqlFailure? bindFailure, hostContext: database.EffectiveHostContext);
-            if (plan is null)
-            {
-                outcome = ActionOutcome.Fail(bindFailure!);
-            }
-            else
-            {
-                using (plan)
-                {
-                    if (DenyPlanLockRefusal(database, caller, plan) is { } boundLockRefusal)
+                    // Own-session holds stay on the normal DAO 3211 path
+                    // (evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb 95ab69ba01.a1 calls b:39, b:109).
+                    if (database.SharedHold(targetTable) == TableHold.Locked)
                     {
+                        continue;
+                    }
+                    CatalogEntry? targetEntry = database.Catalog.LocalTables(database.Format)
+                        .FirstOrDefault(e => string.Equals(e.Name, targetTable, StringComparison.OrdinalIgnoreCase));
+                    if (targetEntry is null || targetEntry.Id <= 0)
+                    {
+                        continue;
+                    }
+                    ulong tableDefPage = (ulong)(uint)targetEntry.Id;
+                    if (!(lockedTableDefs ??= []).Add(tableDefPage))
+                    {
+                        continue;
+                    }
+                    if (!database.Session.TryAcquireExternalTableExclusiveLock(tableDefPage, database.Engine.LockWait, out NativeGrant? ddlGrant, out string holderUser, out string holderMachine))
+                    {
+                        if (externalDdlGrants is not null)
+                        {
+                            for (int gi = externalDdlGrants.Count - 1; gi >= 0; gi--)
+                            {
+                                database.Session.ReleaseExternalTableExclusiveLock(externalDdlGrants[gi]);
+                            }
+                        }
+                        preParsed?.Dispose();
                         recordsAffected.Fail();
                         if (ReferenceEquals(caller, database))
                         {
                             database.ClearDdlRecordsAffectedOverride();
                         }
-                        return boundLockRefusal;
+                        return caller.Fail(3262, DaoErrors.TableLockedByUser(targetEntry.Name, holderUser, holderMachine));
                     }
-                    if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } dmlDeferredOpen)
+                    if (ddlGrant is not null)
                     {
-                        return dmlDeferredOpen;
+                        (externalDdlGrants ??= []).Add(ddlGrant);
                     }
-                    outcome = ActionExecutor.Execute(plan, database.Sql, options, values, source);
+                    database.RefreshTableBeforeWrite(targetEntry.Name);
                 }
             }
+            if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } ddlDeferredOpen)
+            {
+                if (externalDdlGrants is not null)
+                {
+                    for (int gi = externalDdlGrants.Count - 1; gi >= 0; gi--)
+                    {
+                        database.Session.ReleaseExternalTableExclusiveLock(externalDdlGrants[gi]);
+                    }
+                }
+                preParsed?.Dispose();
+                return ddlDeferredOpen;
+            }
+            database.RefreshBeforeWrite(allPages: false);
         }
-        else
+        ActionOutcome outcome = default;
+        try
         {
-            preParsed?.Dispose();
-            database.Sql.ClearLastLinkedError();
-            outcome = ActionExecutor.Execute(sql, database.Sql, options, values, source);
+            int nul = sql.IndexOf('\0', StringComparison.Ordinal);
+            int effectiveLength = nul >= 0 ? nul : sql.Length;
+            if (!ddl && (preParsed is not null || (effectiveLength <= 65000 && ActionParser.IsSqlStatement(sql))))
+            {
+                SqlFailure? parseFailure = null;
+                ActionSyntax? syntax = preParsed ?? ActionParser.Parse(sql, out parseFailure);
+                if (syntax is null)
+                {
+                    if (source == ActionErrorSource.Database
+                        && (database.Profile.IsAce || database.Profile.Format == FileFormat.Jet4)
+                        && !database.ReadOnly
+                        && options is 0 or 128
+                        && parseFailure!.NotModelled is "NotModelled.ExternalDatabaseAction" or "NotModelled.ExternalSource"
+                        && ExternalInClauseRoute.TryExecute(database, caller, sql, options, ref recordsAffected) is { } externalResult)
+                    {
+                        return externalResult;
+                    }
+                    return Published(database, caller, ActionOutcome.Fail(parseFailure!), source, options, isInsertValues: false, ref recordsAffected);
+                }
+                database.RefreshTableBeforeWrite(syntax.TargetName);
+                if (DenySyntaxLockRefusal(database, caller, syntax) is { } lockRefusal)
+                {
+                    syntax.Dispose();
+                    recordsAffected.Fail();
+                    if (ReferenceEquals(caller, database))
+                    {
+                        database.ClearDdlRecordsAffectedOverride();
+                    }
+                    return lockRefusal;
+                }
+                database.Sql.ClearLastLinkedError();
+                BoundAction? plan = BoundAction.Bind(syntax, database.Sql, out SqlFailure? bindFailure, hostContext: database.EffectiveHostContext);
+                if (plan is null)
+                {
+                    outcome = ActionOutcome.Fail(bindFailure!);
+                }
+                else
+                {
+                    using (plan)
+                    {
+                        if (DenyPlanLockRefusal(database, caller, plan) is { } boundLockRefusal)
+                        {
+                            recordsAffected.Fail();
+                            if (ReferenceEquals(caller, database))
+                            {
+                                database.ClearDdlRecordsAffectedOverride();
+                            }
+                            return boundLockRefusal;
+                        }
+                        if (!database.ReadOnly && database.FlushPendingDeferredTableDefForExecute() is { } dmlDeferredOpen)
+                        {
+                            return dmlDeferredOpen;
+                        }
+                        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref recordsAffected, out List<ulong>? externalUpdatePages, out List<ulong>? txnUpdatePages, out CallResult? updateLockFailure))
+                        {
+                            return updateLockFailure!.Value;
+                        }
+                        try
+                        {
+                            outcome = ActionExecutor.Execute(plan, database.Sql, options, values, source);
+                        }
+                        finally
+                        {
+                            SettleUpdateExternalLocks(database, externalUpdatePages, txnUpdatePages, succeeded: outcome.Failure is null);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                preParsed?.Dispose();
+                database.Sql.ClearLastLinkedError();
+                outcome = ActionExecutor.Execute(sql, database.Sql, options, values, source);
+            }
+        }
+        finally
+        {
+            if (externalDdlGrants is not null)
+            {
+                for (int gi = externalDdlGrants.Count - 1; gi >= 0; gi--)
+                {
+                    database.Session.ReleaseExternalTableExclusiveLock(externalDdlGrants[gi]);
+                }
+            }
         }
         bool isRecordedInsertValuesAlone = !ddl && IsInsertValues(sql);
         if (ddl
@@ -1499,6 +1579,188 @@ internal static class ActionRoute
             return linkedRefusal;
         }
         return Published(database, caller, outcome, source, options, isRecordedInsertValuesAlone, ref recordsAffected);
+    }
+
+    private static bool TryPrepareUpdateLocks(
+        DatabaseObject database,
+        DaoObject caller,
+        BoundAction plan,
+        int options,
+        IReadOnlyList<NativeVariant?>? values,
+        ref RecordsAffectedState recordsAffected,
+        out List<ulong>? acquiredPages,
+        out List<ulong>? trackedTxnPages,
+        out CallResult? failure)
+    {
+        acquiredPages = null;
+        trackedTxnPages = null;
+        failure = null;
+        if (database.ReadOnly
+            || plan.Kind != ActionKind.Update
+            || plan.UpdateSelect is not null
+            || database.Sql.IsLinkedTargetTable(plan.TargetTable))
+        {
+            return true;
+        }
+        if (plan.Parameters.Count > 0 && (values is null || values.Count < plan.Parameters.Count))
+        {
+            return true;
+        }
+
+        int heldLocks = database.Workspace.TxnEditLocksHeld;
+        int maxLocks = database.Engine.MaxLocksPerFile;
+        bool inTxn = database.Workspace.Transactions.Depth > 0;
+        bool checkExternalLocks = database.Session.HasExternalLockFile;
+        IReadOnlyList<uint>? ownedPages = UsageMaps.Pages(database.Sql.Source, database.Format, plan.TargetTable.OwnedMap, database.Sql.PageCount, out _);
+        bool mightExceedBudget = ownedPages is not null && (long)heldLocks + ownedPages.Count > maxLocks;
+        if (!checkExternalLocks && !mightExceedBudget && !inTxn)
+        {
+            return true;
+        }
+
+        HashSet<ulong> targetPages = [];
+        using (TableCursor? cursor = database.Sql.OpenCursor(plan.TargetTable, out _))
+        {
+            if (cursor is null)
+            {
+                return true;
+            }
+            UpdatePredicateRow? rowAdapter = plan.Where is not null ? new UpdatePredicateRow(cursor, values) : null;
+            for (MoveOutcome step = cursor.MoveFirst(); step == MoveOutcome.Moved; step = cursor.MoveNext())
+            {
+                if (plan.Where is not null)
+                {
+                    RowTest verdict = plan.Where.Test(rowAdapter!);
+                    if (verdict == RowTest.Failed)
+                    {
+                        // Defer expression/subquery failures to ActionExecutor.Execute.
+                        return true;
+                    }
+                    if (verdict == RowTest.NoMatch)
+                    {
+                        continue;
+                    }
+                }
+                if (cursor.CurrentRow is { } current)
+                {
+                    targetPages.Add(current.Page);
+                }
+            }
+        }
+
+        if (targetPages.Count == 0)
+        {
+            return true;
+        }
+
+        // evidence/r-q94-ready-gate/maxlocksperfile-and-copyfromrecordset-shape-accdb (53113f13f1.a1 calls 34, 48, 65):
+        // bulk UPDATE whose net new locked page count exceeds DBEngine.SetOption(dbMaxLocksPerFile=62, ...) fails DAO 3035
+        // ("System resource exceeded.", HelpFile=null, HelpContext=-1, no IErrorInfo, RecordsAffected=0).
+        // Note: depth-0 partial autocommit before 3035 (53113f13f1.a1 calls 44/58/129) requires CalcDb.Sql/ActionExecutor
+        // per-page enforcement (tracked as Open handoff).
+        int newBudgetPages = inTxn
+            ? database.Workspace.CountNewTxnPages(database.Session, targetPages)
+            : targetPages.Count;
+        if ((long)heldLocks + newBudgetPages > maxLocks)
+        {
+            recordsAffected.Fail();
+            if (ReferenceEquals(caller, database))
+            {
+                database.ClearDdlRecordsAffectedOverride();
+            }
+            failure = CallResult.Fail(Failure.Dao(3035, caller.Source, DaoErrors.SystemResourceExceeded) with { HelpFile = null, HelpContext = -1 });
+            return false;
+        }
+
+        if (inTxn)
+        {
+            trackedTxnPages = [.. targetPages];
+        }
+
+        if (!checkExternalLocks)
+        {
+            return true;
+        }
+
+        List<ulong> sortedPages = [.. targetPages];
+        sortedPages.Sort();
+        List<ulong> held = new(sortedPages.Count);
+        foreach (ulong page in sortedPages)
+        {
+            if (!database.Session.TryAcquireExternalPageLock(page, database.Engine.LockWait, out string holderUser, out string holderMachine))
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    database.Session.ReleaseExternalPageLock(held[i]);
+                }
+                if ((options & 128) != 0)
+                {
+                    recordsAffected.Fail();
+                    if (ReferenceEquals(caller, database))
+                    {
+                        database.ClearDdlRecordsAffectedOverride();
+                    }
+                    // evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb (95ab69ba01.a1 calls b:20, b:90):
+                    // Execute("UPDATE ...", dbFailOnError) on an externally locked page fails DAO 3260 from DAO.Database.
+                    failure = caller.Fail(3260, DaoErrors.RecordLockedByUser(holderUser, holderMachine));
+                    return false;
+                }
+                failure = CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.ExternalUpdateSkipLockedPages",
+                    "non-dbFailOnError UPDATE skipping externally OS-locked pages is not yet wired in ActionExecutor (W-12)"));
+                return false;
+            }
+            held.Add(page);
+        }
+        ulong[] refreshTargets = new ulong[held.Count + 1];
+        refreshTargets[0] = 0UL;
+        for (int i = 0; i < held.Count; i++)
+        {
+            refreshTargets[i + 1] = held[i];
+        }
+        database.Session.RefreshExternallyModifiedPages(refreshTargets);
+        acquiredPages = held;
+        return true;
+    }
+
+    private static void SettleUpdateExternalLocks(
+        DatabaseObject database,
+        List<ulong>? acquiredPages,
+        List<ulong>? trackedTxnPages,
+        bool succeeded)
+    {
+        if (succeeded && database.Workspace.Transactions.Depth > 0)
+        {
+            if (trackedTxnPages is { Count: > 0 })
+            {
+                _ = database.Workspace.TryReserveTxnPages(database.Session, trackedTxnPages);
+            }
+            if (acquiredPages is { Count: > 0 })
+            {
+                foreach (ulong page in acquiredPages)
+                {
+                    database.Workspace.TrackTxnExternalPageLock(database.Session, page);
+                }
+            }
+            return;
+        }
+        if (acquiredPages is { Count: > 0 })
+        {
+            for (int i = acquiredPages.Count - 1; i >= 0; i--)
+            {
+                database.Session.ReleaseExternalPageLock(acquiredPages[i]);
+            }
+        }
+    }
+
+    private sealed class UpdatePredicateRow(IRecordCursor reader, IReadOnlyList<NativeVariant?>? parameters) : IExpressionRow
+    {
+        public IRecordCursor? Source(int source) => source == 0 ? reader : null;
+
+        public NativeVariant Slot(int slot) =>
+            parameters is not null && (uint)slot < (uint)parameters.Count && parameters[slot] is { } value
+                ? value
+                : default;
     }
 
     private static CallResult? DenySyntaxLockRefusal(DatabaseObject database, DaoObject caller, ActionSyntax syntax)
@@ -1632,10 +1894,24 @@ internal static class ActionRoute
             return denied;
         }
         database.Sql.ClearLastLinkedError();
+        RecordsAffectedState qdState = default;
+        if (!TryPrepareUpdateLocks(database, caller, plan, options, values, ref qdState, out List<ulong>? qdExternalPages, out List<ulong>? qdTxnPages, out CallResult? qdUpdateFailure))
+        {
+            recordsAffected = 0;
+            return qdUpdateFailure!.Value;
+        }
         bool allowBigIntAction = allowRecordedDaoBigIntParameters
             && !database.Sql.IsLinkedTable(plan.TargetName)
             && !database.Sql.IsLinkedTargetTable(plan.TargetTable);
-        ActionOutcome outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: allowBigIntAction);
+        ActionOutcome outcome = default;
+        try
+        {
+            outcome = ActionExecutor.Execute(plan, database.Sql, options, values, ActionErrorSource.QueryDef, allowRecordedDaoBigIntParameters: allowBigIntAction);
+        }
+        finally
+        {
+            SettleUpdateExternalLocks(database, qdExternalPages, qdTxnPages, succeeded: outcome.Failure is null);
+        }
         if (outcome.Failure is { } actionFail && SelectRoute.TryLinkedTargetFailure(database, actionFail, caller) is { } linkedRefusal)
         {
             recordsAffected = 0;

@@ -44,6 +44,57 @@ public sealed class LockFileTests
         Assert.Equal("474F564552542D4F4D454E00" + string.Concat(Enumerable.Repeat("20", 20)) + "61646D696E00" + string.Concat(Enumerable.Repeat("20", 26)), Convert.ToHexString(r));
     }
 
+    [Fact]
+    public void Recorded_table_and_page_lock_offsets_match_34110f93a8_and_do_not_overlap()
+    {
+        // evidence/w-10-readers-only/lock-ranges-shared-readonly 34110f93a8.a1 event 15:
+        // TableDef page 42 (0x2A), slot 1 -> 0x40005401 and 0x50005401.
+        Assert.Equal(0x4000_5401UL, LockFile.TableReadLockOffset(42UL, 1));
+        Assert.Equal(0x5000_5401UL, LockFile.TableWriteIntentLockOffset(42UL, 1));
+        Assert.Equal(0x4000_5402UL, LockFile.TableReadLockOffset(42UL, 2));
+        Assert.Equal(0x4000_5401UL, LockFile.TableExclusiveRangeOffset(42UL));
+        Assert.Equal(0x2000_002AUL, LockFile.PageLockOffset(42UL));
+    }
+
+    [Fact]
+    public void Peer_holder_and_table_lock_holder_skip_own_slot_and_attribute_active_peer()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "calcdb-lockfile-peer-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        string database = Path.Combine(dir, "t.accdb");
+        File.WriteAllBytes(database, new byte[4096]);
+        try
+        {
+            using LockFile a = LockFile.Join(database, "HOST-A", "alice", out _)!;
+            using LockFile b = LockFile.Join(database, "HOST-B", "bob", out _)!;
+
+            // Each session identifies the OTHER active slot, never itself.
+            Assert.True(b.TryReadOtherActiveHolder(out string? bPeerUser, out string? bPeerMachine));
+            Assert.Equal(("alice", "HOST-A"), (bPeerUser, bPeerMachine));
+            Assert.True(a.TryReadOtherActiveHolder(out string? aPeerUser, out string? aPeerMachine));
+            Assert.Equal(("bob", "HOST-B"), (aPeerUser, aPeerMachine));
+
+            // Table lock held on slot 1 (TableDef page 42) is attributed by session B to ("alice", "HOST-A").
+            LockReceipt tableLock = a.File.Lock(LockFile.TableReadLockOffset(42UL, a.Slot), 1UL, exclusive: true, failImmediately: true);
+            Assert.Equal(LockOutcome.Granted, tableLock.Outcome);
+            try
+            {
+                Assert.True(b.TryFindTableLockHolder(42UL, out string? tblUser, out string? tblMachine));
+                Assert.Equal(("alice", "HOST-A"), (tblUser, tblMachine));
+                // Session A skips its own slot and sees no other table holder.
+                Assert.False(a.TryFindTableLockHolder(42UL, out _, out _));
+            }
+            finally
+            {
+                a.File.Unlock(tableLock);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static byte[] ReadShared(string path)
     {
         using var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

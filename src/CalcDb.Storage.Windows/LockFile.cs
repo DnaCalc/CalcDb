@@ -4,23 +4,64 @@ namespace CalcDb.Storage.Windows;
 
 /// <summary>
 /// The lock-file slot protocol as ACE uses it for shared sessions (W-10/native-readers-only; R-LOCK-2 RO-NATIVE and
-/// RO-PAIR, observed in w-10-readers-only/lock-ranges-shared-readonly and lock-ranges-two-readers): the companion
-/// file is the database name with <c>.laccdb</c> (ACCDB) or <c>.ldb</c> (MDB) beside it; a session holds a one-byte
-/// lock at <see cref="SlotLockBase"/> + n for its slot n (from 1) and writes its 64-byte record at (n - 1) * 64: the
-/// computer name and the user name, each a NUL-terminated ANSI string space-padded to 32 bytes. A departed session's
+/// RO-PAIR, observed in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c> and <c>lock-ranges-two-readers</c>):
+/// the companion file is the database name with <c>.laccdb</c> (ACCDB) or <c>.ldb</c> (MDB) beside it; a session holds a
+/// one-byte lock at <see cref="SlotLockBase"/> + n for its slot n (from 1) and writes its 64-byte record at (n - 1) * 64:
+/// the computer name and the user name, each a NUL-terminated ANSI string space-padded to 32 bytes. A departed session's
 /// record stays and its slot is reused once its lock byte is free; the last session to leave deletes the file.
 /// Exclusive opens use no lock file (R-LOCK-1 EX-PROBE). The database file itself carries no byte-range locks.
-/// Not yet: the table and page locks a recordset adds (0x40005401 and 0x50005401 for a table-type recordset, one
-/// observation), the MDB form (unobserved), and folder permissions (T-LOCK-11).
+/// <para>
+/// CalcDb-to-CalcDb multi-process coordination (W-11/W-12) also places per-table open locks in the
+/// <see cref="TableReadLockBase"/> / <see cref="TableWriteIntentLockBase"/> bands (matching the single ACCDB slot-1
+/// page-42 observation <c>0x40005401+1</c> and <c>0x50005401+1</c> in <c>34110f93a8.a1</c> event 15) and per-page write
+/// locks in <see cref="PageLockBase"/>. Mixed CalcDb+ACE live co-access byte ranges for multi-slot table locks, MDB
+/// <c>.ldb</c>, pessimistic page locks, and DDL range locks remain unprobed (<c>II-09 §20</c>, Open) and are not claimed
+/// as ACE-qualified native offsets.
+/// </para>
 /// </summary>
 public sealed class LockFile : IDisposable
 {
     public const ulong SlotLockBase = 0x1000_0000;
+
+    /// <summary>
+    /// CalcDb-to-CalcDb multi-process per-page edit/write lock base (<see cref="PageLockBase"/> + pageNumber, 1 byte
+    /// exclusive; W-12). Not an ACE-probed offset; mixed CalcDb+ACE co-access page-lock ranges remain Open (<c>II-09 §20</c>).
+    /// </summary>
+    public const ulong PageLockBase = 0x2000_0000;
+
+    /// <summary>
+    /// Per-slot table-open read lock base (<c>0x4000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single ACCDB
+    /// slot-1 page-42 observation (<c>0x40005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
+    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination; multi-slot and MDB
+    /// mixed-ACE encodings remain Open (<c>II-09 §20</c>).
+    /// </summary>
+    public const ulong TableReadLockBase = 0x4000_0000;
+
+    /// <summary>
+    /// Per-slot table-open write-intent lock base (<c>0x5000_0000 + (tableDefPage &lt;&lt; 9) + slot</c>), matching the single
+    /// ACCDB slot-1 page-42 observation (<c>0x50005401+1</c>) in <c>evidence/w-10-readers-only/lock-ranges-shared-readonly</c>
+    /// (<c>34110f93a8.a1</c> event 15) and used for CalcDb-to-CalcDb multi-process coordination; multi-slot and MDB
+    /// mixed-ACE encodings remain Open (<c>II-09 §20</c>).
+    /// </summary>
+    public const ulong TableWriteIntentLockBase = 0x5000_0000;
+
     public const int RecordBytes = 64;
     public const int NameBytes = 32;
 
     /// <summary>The slots a session may take; the observed protocol counts from 1 and has no observed upper bound.</summary>
     public const int MaxSlots = 255;
+
+    public static ulong TableReadLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableReadLockBase + (tableDefPage << 9) + (ulong)slot);
+
+    public static ulong TableWriteIntentLockOffset(ulong tableDefPage, int slot) =>
+        checked(TableWriteIntentLockBase + (tableDefPage << 9) + (ulong)slot);
+
+    public static ulong TableExclusiveRangeOffset(ulong tableDefPage) =>
+        checked(TableReadLockBase + (tableDefPage << 9) + 1UL);
+
+    public static ulong PageLockOffset(ulong pageNumber) =>
+        checked(PageLockBase + pageNumber);
 
     private readonly WindowsFile _file;
     private readonly LockReceipt _slotLock;
@@ -153,23 +194,119 @@ public sealed class LockFile : IDisposable
                 {
                     continue;
                 }
-                if (slotRecord[0] == 0)
+                if (TryParseSlotRecord(slotRecord, out user, out machine))
                 {
-                    continue;
-                }
-                int machineEnd = Array.IndexOf(slotRecord, (byte)0, 0, NameBytes);
-                int userEnd = Array.IndexOf(slotRecord, (byte)0, NameBytes, NameBytes);
-                string m = Encoding.Latin1.GetString(slotRecord, 0, machineEnd < 0 ? NameBytes : machineEnd).Trim();
-                string u = Encoding.Latin1.GetString(slotRecord, NameBytes, userEnd < 0 ? NameBytes : userEnd - NameBytes).Trim();
-                if (m.Length > 0 && u.Length > 0)
-                {
-                    machine = m;
-                    user = u;
                     return true;
                 }
             }
             return false;
         }
+    }
+
+    /// <summary>Parse a 64-byte <c>.laccdb</c>/<c>.ldb</c> slot record (32-byte machine + 32-byte user, NUL-terminated Latin1).</summary>
+    private static bool TryParseSlotRecord(ReadOnlySpan<byte> slotRecord, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (slotRecord.Length < RecordBytes || slotRecord[0] == 0)
+        {
+            return false;
+        }
+        int machineEnd = slotRecord[..NameBytes].IndexOf((byte)0);
+        int userEnd = slotRecord.Slice(NameBytes, NameBytes).IndexOf((byte)0);
+        string m = Encoding.Latin1.GetString(slotRecord[..(machineEnd < 0 ? NameBytes : machineEnd)]).Trim();
+        string u = Encoding.Latin1.GetString(slotRecord.Slice(NameBytes, userEnd < 0 ? NameBytes : userEnd)).Trim();
+        if (m.Length > 0 && u.Length > 0)
+        {
+            machine = m;
+            user = u;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Read the recorded user and machine name at 1-based <paramref name="slot"/> from this open lock file.</summary>
+    public bool TryReadSlotRecord(int slot, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0 || slot < 1 || slot > MaxSlots)
+        {
+            return false;
+        }
+        byte[] slotRecord = new byte[RecordBytes];
+        TransferReceipt read = _file.ReadAt((ulong)((slot - 1) * RecordBytes), slotRecord);
+        return read.Status == TransferStatus.Complete
+            && read.ProvenPrefixBytes >= RecordBytes
+            && TryParseSlotRecord(slotRecord, out user, out machine);
+    }
+
+    /// <summary>
+    /// Probe the companion lock file for another actively locked session slot (skipping <see cref="Slot"/>)
+    /// and return its recorded user and machine name (<c>evidence/r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb</c>).
+    /// </summary>
+    public bool TryReadOtherActiveHolder(out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        ulong extent = _file.GetExtent();
+        int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        {
+            if (slot == Slot)
+            {
+                continue;
+            }
+            LockReceipt probe = _file.Lock(SlotLockBase + (ulong)slot, 1, exclusive: false, failImmediately: true);
+            if (probe.Outcome == LockOutcome.Granted)
+            {
+                _file.Unlock(probe);
+                continue;
+            }
+            if (probe.Outcome == LockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Probe per-slot table open locks on <paramref name="tableDefPage"/> (skipping <see cref="Slot"/>) to identify
+    /// the peer session holding that table open for DAO <c>3262</c> attribution.
+    /// </summary>
+    public bool TryFindTableLockHolder(ulong tableDefPage, out string? user, out string? machine)
+    {
+        user = null;
+        machine = null;
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return false;
+        }
+        ulong extent = _file.GetExtent();
+        int maxReadableSlots = (int)Math.Min((ulong)MaxSlots, extent / RecordBytes);
+        for (int slot = 1; slot <= maxReadableSlots; slot++)
+        {
+            if (slot == Slot)
+            {
+                continue;
+            }
+            LockReceipt probe = _file.Lock(TableReadLockOffset(tableDefPage, slot), 1, exclusive: true, failImmediately: true);
+            if (probe.Outcome == LockOutcome.Granted)
+            {
+                _file.Unlock(probe);
+                continue;
+            }
+            if (probe.Outcome == LockOutcome.Denied && TryReadSlotRecord(slot, out user, out machine))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
