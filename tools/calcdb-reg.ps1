@@ -66,9 +66,9 @@ $entry = switch ($Mode) {
 }
 
 Write-Host "Running: rundll32.exe `"$resolved`",$entry"
-& "$env:SystemRoot\System32\rundll32.exe" "$resolved,$entry"
-if ($LASTEXITCODE -ne 0) {
-    throw "rundll32 failed with exit code $LASTEXITCODE"
+$proc = Start-Process -FilePath "$env:SystemRoot\System32\rundll32.exe" -ArgumentList "`"$resolved`",$entry" -Wait -PassThru -NoNewWindow
+if ($proc.ExitCode -ne 0) {
+    throw "rundll32 failed with exit code $($proc.ExitCode)"
 }
 
 Show-Status
