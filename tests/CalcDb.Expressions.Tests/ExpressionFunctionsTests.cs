@@ -321,7 +321,9 @@ public sealed class ExpressionFunctionsTests
         AssertEvalAce("Log(0)", 5);
         AssertEvalAce("Log(-1)", 5);
         AssertEvalAce("Log(Null)", 3464);
-        AssertEvalOpen("Atn(Null)", "NotModelled.Scalar.NullArgument");
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 115):
+        // Atn(Null) fails ACE 3464 (0x800A0D88).
+        AssertEvalAce("Atn(Null)", 3464);
         // evidence/r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb (3a5e4a1b37.a1 calls 49..76) and
         // evidence/r-expr-1b/num-sqr-exp-log-trig (d02a976b9a.a1 calls 87..159): Sin/Cos/Tan admit Query with bit-exact
         // TrigKernel, fail 3464 on Null/'bad', fail 5 for |x| >= 9.223372E18, and keep non-Query NotModelled.Function.
@@ -497,7 +499,9 @@ public sealed class ExpressionFunctionsTests
         AssertEvalOpen("Oct$(Null)", "NotModelled.Scalar.NullArgument");
         AssertEvalAce("Hex('FF')", 3464);
         AssertEvalAce("Hex('')", 3464);
-        AssertEvalOpen("Hex(1E20)", "NotModelled.HexOctRange");
+        // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 131):
+        // Hex(1E20) fails ACE 6 (Overflow); unrecorded [2^53, 2^64) and negative floats stay NotModelled.HexOctRange.
+        AssertEvalAce("Hex(1E20)", 6);
         AssertEvalOpen("Hex(9007199254740992)", "NotModelled.HexOctRange");
         AssertEvalOpen("Hex(9007199254740993)", "NotModelled.HexOctRange");
         AssertEvalOpen("Hex(-0.4)", "NotModelled.HexOctRange");

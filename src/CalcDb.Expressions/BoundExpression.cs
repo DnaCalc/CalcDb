@@ -1017,7 +1017,21 @@ public sealed unsafe partial class BoundExpression : IDisposable
                         NativeVariant a0 = stack[sp - 3].Value;
                         NativeVariant a1 = stack[sp - 2].Value;
                         NativeVariant a2 = stack[sp - 1].Value;
-                        r = ScalarKernel.Apply(desc, a0, a1, a2, _active);
+                        if (desc.Operation == ScalarOperation.Mid
+                            && !stack[sp - 3].ExtendedDateTimeTag
+                            && !stack[sp - 3].GuidTag
+                            && a0.Vt == (ushort)VarType.Bstr
+                            && a1.Vt == (ushort)VarType.Null
+                            && a2.Vt != (ushort)VarType.Null)
+                        {
+                            // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 112):
+                            // SELECT Mid('abc', Null, 1) FROM V -> 3464 (0x800A0D88).
+                            r = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, desc.Site, ScalarOperation.Mid));
+                        }
+                        else
+                        {
+                            r = ScalarKernel.Apply(desc, a0, a1, a2, _active);
+                        }
                         if (!r.Succeeded
                             && desc.Operation == ScalarOperation.DateSerial
                             && r.Failure.Kind == ScalarFailureKind.NotModelled
@@ -4134,10 +4148,11 @@ public sealed unsafe partial class BoundExpression : IDisposable
                 {
                     falseDepth = Bind(node.Items[2], at).Depth;
                 }
-                else if ((Query || use == ExpressionUse.Find) && !calculatedColumn)
+                else if ((Query || use is ExpressionUse.Find or ExpressionUse.DefaultValue or ExpressionUse.ValidationRule) && !calculatedColumn)
                 {
-                    // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 154..157, 173..175):
-                    // 2-argument IIf(False, x) and IIf(Null, x) return VT_NULL in SQL Query and Find criteria.
+                    // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 154..157, 173..175) &
+                    // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 122..152):
+                    // 2-argument IIf(False, x) and IIf(Null, x) return VT_NULL in SQL Query, Find criteria, DefaultValue, and ValidationRule.
                     Program.Add(new Instruction(Op.LoadConstant, Constants.Count, 0));
                     Constants.Add(ScalarLiterals.Null);
                     falseDepth = 1;

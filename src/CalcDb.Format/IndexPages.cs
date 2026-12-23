@@ -291,14 +291,14 @@ public static class IndexPages
 
     /// <summary>
     /// Make <paramref name="page"/> an intermediate page in place (II-05 §§2, 9.3; W-05/growth-structural-closure): kind
-    /// <see cref="IndexPageRules.InteriorKind"/>, the given level and tail child, no peers, and
-    /// <paramref name="entries"/> (each a leaf entry followed by its child page, big-endian) under prefix 0, the prefix a
-    /// root stores (R-FMT-2 gqv4). The owner and the area bytes past the new payload are kept, as
-    /// <see cref="TryWriteEntries"/> keeps them. ACE's root after its first split is such a page: level 1, one entry
-    /// (the left leaf's last entry and the left leaf) and the right leaf as tail child
-    /// (evidence/r-q7-index-prefix/long-split and text-split page 44).
+    /// <see cref="IndexPageRules.InteriorKind"/>, the given level, prefix length (default 0 for roots), and tail child,
+    /// no peers, and <paramref name="entries"/> (each a leaf entry followed by its child page, big-endian). The owner
+    /// and the area bytes past the new payload are kept, as <see cref="TryWriteEntries"/> keeps them. ACE's root after
+    /// its first split is such a page: level 1, one entry (the left leaf's last entry and the left leaf) and the right
+    /// leaf as tail child (evidence/r-q7-index-prefix/long-split and text-split page 44); non-root level-1 interior
+    /// pages keep their stored prefix across covered inserts and splits (evidence/r-q95-ready-gate/btree-split-inner-and-interior-free-allocator-accdb 9e5d6c7653.a1).
     /// </summary>
-    public static bool TryMakeInterior(Span<byte> page, IReadOnlyList<byte[]> entries, uint tailChild, int level, FormatDescriptor d, out string? failure)
+    public static bool TryMakeInterior(Span<byte> page, IReadOnlyList<byte[]> entries, uint tailChild, int level, FormatDescriptor d, out string? failure, int prefixLength = 0)
     {
         IndexPageRules r = d.IndexPage;
         if (page.Length != d.PageSize)
@@ -306,7 +306,7 @@ public static class IndexPages
             failure = "not a full page";
             return false;
         }
-        if (!TryWriteEntries(page, entries, 0, d, out failure))
+        if (!TryWriteEntries(page, entries, prefixLength, d, out failure))
         {
             return false;
         }

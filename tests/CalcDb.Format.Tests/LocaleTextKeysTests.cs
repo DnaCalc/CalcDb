@@ -163,7 +163,7 @@ public sealed class LocaleTextKeysTests
     public void Polish_0x0415_weights_and_digraphs_match_r_q73_q2_ACE_bytes()
     {
         // evidence/r-q73-lab-ready-gate/textkeys-general-modifier-prolonged-and-polish-accdb-mdb (r-q73-q2.a1 after-polish-close p45/p46):
-        // BUG-HRV-050: Polish 1045/0 key bytes and ordering; ch/cz keep separate Latin primaries; unrecorded 'ę'/'ń' stay refused.
+        // BUG-HRV-050: Polish 1045/0 key bytes and ordering; ch/cz keep separate Latin primaries; unrecorded uppercase 'Ę'/'Ń' stay refused.
         TextSortOrder pl = new(LocaleTextKeys.PolishId, 0, 0);
         Assert.Equal([0x7F, 0x4B, 0x03, 0x01, 0x00], EncodeLocale(pl, "ą"));
         Assert.Equal([0x7F, 0x4E, 0x02, 0x01, 0x00], EncodeLocale(pl, "ć"));
@@ -177,9 +177,16 @@ public sealed class LocaleTextKeysTests
         Assert.Equal([0x7F, 0x5F, 0x05, 0x65, 0x02, 0x4F, 0x79, 0x03, 0x01, 0x00], EncodeLocale(pl, "Łódź"));
         Assert.Equal([0x7F, 0x79, 0x04, 0x65, 0x02, 0x5F, 0x05, 0x4E, 0x02, 0x01, 0x00], EncodeLocale(pl, "Żółć"));
 
+        // evidence/r-q95-ready-gate/sort-nonlatin-locales-and-kana-accents-accdb-mdb (a8bbf5906f.a1 after-polish):
+        // Ą -> 4B 03, Ć -> 4E 02, ę -> 52 02, ń -> 63 03; unrecorded uppercase 'Ę'/'Ń' stay refused.
+        Assert.Equal([0x7F, 0x4B, 0x03, 0x01, 0x00], EncodeLocale(pl, "Ą"));
+        Assert.Equal([0x7F, 0x4E, 0x02, 0x01, 0x00], EncodeLocale(pl, "Ć"));
+        Assert.Equal([0x7F, 0x52, 0x02, 0x01, 0x00], EncodeLocale(pl, "ę"));
+        Assert.Equal([0x7F, 0x63, 0x03, 0x01, 0x00], EncodeLocale(pl, "ń"));
+
         byte[] buf = new byte[64];
-        Assert.False(LocaleTextKeys.TryEncode(pl, "ę", true, buf, out _));
-        Assert.False(LocaleTextKeys.TryEncode(pl, "ń", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(pl, "Ę", true, buf, out _));
+        Assert.False(LocaleTextKeys.TryEncode(pl, "Ń", true, buf, out _));
     }
 
     [Fact]
@@ -393,10 +400,10 @@ public sealed class LocaleTextKeysTests
             Assert.True(EncodeLocale(tr, trOrder[i - 1]).AsSpan().SequenceCompareTo(EncodeLocale(tr, trOrder[i])) < 0);
         }
 
-        // Polish 0x0415 & Lithuanian 0x0427 uppercase diacritics lack retained byte records and stay refused.
+        // Polish 0x0415 (remaining unrecorded uppercase diacritics: Ą/Ć recorded in r-q95 a8bbf5906f.a1) & Lithuanian 0x0427 uppercase diacritics stay refused.
         byte[] buf = new byte[64];
         TextSortOrder pl = new(LocaleTextKeys.PolishId, 0, 0);
-        foreach (string ch in new[] { "Ą", "Ć", "Ó", "Ś", "Ź" })
+        foreach (string ch in new[] { "Ę", "Ń", "Ó", "Ś", "Ź" })
         {
             Assert.False(LocaleTextKeys.TryEncode(pl, ch, true, buf, out _));
         }

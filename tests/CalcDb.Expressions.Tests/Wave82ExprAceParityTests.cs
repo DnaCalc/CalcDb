@@ -147,8 +147,14 @@ public sealed unsafe class Wave82ExprAceParityTests
         Assert.False(roundNullDigits.Evaluate(EmptyRow.Instance));
         Assert.Equal(3464, roundNullDigits.LastFailure!.Number);
 
-        // Unrecorded Mid(Null, Null), 3-arg Mid('abcd', Null, 1), and non-Bstr Mid(123, Null) stay NotModelled.Scalar.NullArgument.
-        foreach (string unrecorded in new[] { "Mid(Null, Null)", "Mid('abcd', Null, 1)", "Mid(123, Null)" })
+        // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 112):
+        // 3-arg Mid('abcd', Null, 1) -> 3464.
+        using BoundExpression mid3NullStart = Bind("Mid('abcd', Null, 1)");
+        Assert.False(mid3NullStart.Evaluate(EmptyRow.Instance));
+        Assert.Equal(3464, mid3NullStart.LastFailure!.Number);
+
+        // Unrecorded Mid(Null, Null), Mid('abcd', Null, Null), and non-Bstr Mid(123, Null) stay NotModelled.Scalar.NullArgument.
+        foreach (string unrecorded in new[] { "Mid(Null, Null)", "Mid('abcd', Null, Null)", "Mid(123, Null)" })
         {
             using BoundExpression open = Bind(unrecorded);
             Assert.False(open.Evaluate(EmptyRow.Instance));

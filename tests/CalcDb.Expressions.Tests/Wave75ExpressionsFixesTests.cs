@@ -413,16 +413,22 @@ public sealed unsafe class Wave75ExpressionsFixesTests
         Assert.StartsWith("NotModelled.ExtendedDateTimeClockDefault:", dt2NotAdmitted, StringComparison.Ordinal);
         Assert.DoesNotContain("non-DateTime", dt2NotAdmitted, StringComparison.OrdinalIgnoreCase);
 
-        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 188..190, 230..231):
-        // Now() in DefaultValue binds on Long, while unprobed Integer stays NotModelled.Function.
+        // evidence/r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb (b4ce3ced09.a1 calls 188..190, 230..231) &
+        // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..203):
+        // Now() in DefaultValue binds on Long and Integer, while unprobed Byte stays NotModelled.Function.
         using IFieldDefault? longDef = binder.BindDefault(table, longCol, "Now()", out string? longNotAdmitted);
         Assert.NotNull(longDef);
         Assert.Null(longNotAdmitted);
 
         using IFieldDefault? intDef = binder.BindDefault(table, intCol, "Now()", out string? intNotAdmitted);
-        Assert.Null(intDef);
-        Assert.NotNull(intNotAdmitted);
-        Assert.StartsWith("NotModelled.Function:", intNotAdmitted, StringComparison.Ordinal);
+        Assert.NotNull(intDef);
+        Assert.Null(intNotAdmitted);
+
+        ColumnDescriptor byteCol = intCol with { Name = "B", TypeCode = NativeTypes.Byte, Length = 1 };
+        using IFieldDefault? byteDef = binder.BindDefault(table, byteCol, "Now()", out string? byteNotAdmitted);
+        Assert.Null(byteDef);
+        Assert.NotNull(byteNotAdmitted);
+        Assert.StartsWith("NotModelled.Function:", byteNotAdmitted, StringComparison.Ordinal);
     }
 
     // -------------------------------------------------------------------------

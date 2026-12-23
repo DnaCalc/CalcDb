@@ -102,11 +102,15 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                         : $"NotModelled.DefaultHostFunction: paren-less host-clock function {hostFn.Name} in DefaultValue on column '{column.Name}'";
                     return null;
                 }
-                if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long))
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 153..277):
+                // paren-full Date()/Now()/Time() are also recorded on SHORT (Integer), DOUBLE, and CURRENCY columns
+                // alongside DateTime/Text/Memo/Long (unrecorded column types such as Byte/Single/ExtendedDateTime stay refused).
+                if (column.TypeCode is not (NativeTypes.DateTime or NativeTypes.Text or NativeTypes.Memo or NativeTypes.Long
+                    or NativeTypes.Integer or NativeTypes.Double or NativeTypes.Currency))
                 {
                     notAdmitted = column.TypeCode == NativeTypes.ExtendedDateTime
                         ? $"NotModelled.ExtendedDateTimeClockDefault: host-clock function {hostFn.Name}() in DefaultValue on DATETIME2 column '{column.Name}'"
-                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on non-DateTime/Text/Long column '{column.Name}'";
+                        : $"NotModelled.Function: host-clock function {hostFn.Name}() in DefaultValue on non-DateTime/Text/Long/Integer/Double/Currency column '{column.Name}'";
                     return null;
                 }
             }
@@ -518,13 +522,19 @@ public sealed class ExpressionRuleBinder(ExpressionContext query) : IMutationRul
                     : bound.LastFailure is { Number: 3167 } deleted ? new RuleResult(RuleVerdict.NotModelled, $"NotModelled.RuleDeletedRecord: {deleted.Message}")
                     : new RuleResult(RuleVerdict.Failed);
             }
+            NativeVariant v = bound.Value;
             if (zeroFieldFieldRule)
             {
-                // qualified.md R-EXPR-1 EXPR-MUTATION Open: a complete 0-field field rule that succeeds evaluation ("1 < 2", "Len('a') = 1")
-                // has no deciding record for whether it reads as a predicate or an equality against the field.
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 calls 140..152 TIifVr):
+                // a 0-field field ValidationRule evaluating to VT_NULL (e.g. "IIf(False, 1)") admits the row.
+                if (v.Vt == (ushort)VarType.Null)
+                {
+                    return new RuleResult(RuleVerdict.Admit);
+                }
+                // qualified.md R-EXPR-1 EXPR-MUTATION Open: a complete 0-field field rule that succeeds evaluation to a non-Null value
+                // ("1 < 2", "Len('a') = 1") has no deciding record for whether it reads as a predicate or an equality against the field.
                 return new RuleResult(RuleVerdict.NotModelled, "NotModelled.FieldRuleForm: a complete field rule that names no field and succeeds evaluation is not recorded");
             }
-            NativeVariant v = bound.Value;
             return (VarType)v.Vt switch
             {
                 VarType.Null => new RuleResult(RuleVerdict.Admit),

@@ -41,7 +41,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
     {
     }
 
-    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false, string? password = null)
+    public WritableSqlFixture(byte[] file, bool readOnly = false, bool exclusive = false, string? password = null, uint lcid = 7177)
     {
         _exclusive = exclusive;
         _image = new MemoryDatabaseFile(file, D.PageSize);
@@ -59,7 +59,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         _relationshipContext = new CatalogRelationshipContext(_cache, D, _relationships, _pageCount, name => EditContext(name, out _));
         DatabaseHeader header = DatabaseHeader.Decode(file.AsSpan(0, D.PageSize), D);
         _sortOrder = header.SortOrder;
-        Context = new ExpressionContext(7177, TextCompareMode.Database, DatabaseCollation.For(header.SortOrder), ExpressionUse.Query, SqlFixture.HostTextOrder(7177));
+        Context = new ExpressionContext(lcid, TextCompareMode.Database, DatabaseCollation.For(header.SortOrder), ExpressionUse.Query, SqlFixture.HostTextOrder(lcid == 0 ? 7177u : lcid));
         _ruleBinder = new ExpressionRuleBinder(Context);
         ReadOnly = readOnly;
         Scheduler = new InstantLockScheduler();
@@ -333,7 +333,7 @@ internal sealed class WritableSqlFixture : ISqlSchemaDatabase, IPublicationTarge
         var ctx = new TableEditContext(
             semantics,
             new StoredUniqueProbe(_cache, D, table, PageCount),
-            7177,
+            Context.Lcid == 0 ? 7177u : Context.Lcid,
             relProbe is not null,
             new TableFootprints(_cache, D, table, PageCount),
             relProbe);

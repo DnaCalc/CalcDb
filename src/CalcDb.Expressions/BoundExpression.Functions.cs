@@ -1028,8 +1028,9 @@ public sealed unsafe partial class BoundExpression
     /// Sqr, Exp, Log, Sin, Cos, Tan, Atn (r-expr-1b/num-sqr-exp-log-trig, r-expr-1b/null-propagation-functions,
     /// r-err-1b/fn-sqr-negative, r-q3-sql/constant-phase, r-q84-ready-gate/switch-arity-and-tan-fv-pv-sln-accdb,
     /// r-q85-ready-gate/sin-cos-tan-bit-exact-and-range-accdb,
-    /// r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb): returns VT_R8. Null fails 3464 for
-    /// Sqr/Exp/Log/Sin/Cos/Tan (named for Atn). Sqr(&lt; 0) fails 5; Exp overflow fails 6; Log(&lt;= 0) fails 5.
+    /// r-q93-ready-gate/expr-financial-math-bitexact-and-notmodelled-accdb,
+    /// r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb): returns VT_R8. Null fails 3464 for
+    /// Sqr/Exp/Log/Sin/Cos/Tan/Atn. Sqr(&lt; 0) fails 5; Exp overflow fails 6; Log(&lt;= 0) fails 5.
     /// Exp, Log, and Atn use the bit-exact <see cref="MathKernel"/> and Sin, Cos, and Tan use <see cref="TrigKernel"/>
     /// (MIT AMD win-libm SSE2 unfused kernels), with Sin/Cos/Tan refusing non-finite inputs by name and failing 5
     /// (<c>Invalid procedure call</c>) for <c>|x| &gt;= 9.223372E18</c> (<c>0x43DFFFFFFDDAD230</c>).
@@ -1045,8 +1046,10 @@ public sealed unsafe partial class BoundExpression
             NativeVariant v = _stack[first].Value;
             if (v.Vt == (ushort)VarType.Null)
             {
+                // evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 115):
+                // Atn(Null) fails ACE 3464 (0x800A0D88), matching Sqr/Exp/Log/Sin/Cos/Tan.
                 result = ins.Function is ExprFunction.Sqr or ExprFunction.Exp or ExprFunction.Log
-                    or ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan
+                    or ExprFunction.Sin or ExprFunction.Cos or ExprFunction.Tan or ExprFunction.Atn
                     ? ScalarOutcome.Fail(ScalarFailure.Ace(AceError.TypeMismatch, site, ScalarOperation.CDbl))
                     : ScalarOutcome.Fail(ScalarFailure.Open(NotModelledCase.NullArgument, site, ScalarOperation.CDbl));
                 return true;
@@ -1523,7 +1526,8 @@ public sealed unsafe partial class BoundExpression
     /// Hex/Hex$/Oct/Oct$ (r-expr-1b/str-hex-oct-forms, r-expr-1b/null-propagation-functions):
     /// Null yields Null for non-$ (named for $); VT_UI1 formats as 8-bit, VT_I2/VT_BOOL as 16-bit unsigned,
     /// VT_I4 as 32-bit unsigned; other non-BigInt types convert via CDbl, round half-to-even, and format as
-    /// unsigned 64-bit strictly below 2^53 (negative non-integer values, VT_I8, and values &gt;= 2^53 named NotModelled.HexOctRange).
+    /// unsigned 64-bit strictly below 2^53; Hex (non-$) &gt;= 2^64 fails ACE 6 (Overflow, r-q96 71c347521d.a1 call 131),
+    /// while negative non-integer values, negative VT_I8, Hex$/Oct overflow, and [2^53, 2^64) stay NotModelled.HexOctRange.
     /// </summary>
     private bool HexOrOct(ref int sp, Instruction ins, bool hex, bool dollar, out ScalarOutcome result)
     {
@@ -1575,6 +1579,13 @@ public sealed unsafe partial class BoundExpression
                         if (conv.Value.Double >= 0.0 && rounded < 9007199254740992.0)
                         {
                             value = (ulong)rounded;
+                        }
+                        else if (hex && !dollar && rounded >= 18446744073709551616.0)
+                        {
+                            // evidence/r-q96-ready-gate/calcvba-vba-string-date-array-and-error-edges-accdb (71c347521d.a1 call 131):
+                            // Hex(1e20) fails ACE 6 (0x800A0006, Overflow).
+                            result = ScalarOutcome.Fail(ScalarFailure.Ace(AceError.Overflow, _descriptors[d].Site, ScalarOperation.CStr));
+                            return true;
                         }
                         else
                         {

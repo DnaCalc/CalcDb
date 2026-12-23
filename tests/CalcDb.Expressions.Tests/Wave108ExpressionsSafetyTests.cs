@@ -649,15 +649,18 @@ public sealed unsafe class Wave108ExpressionsSafetyTests
     [Fact]
     public void EvalStr_canonicalizes_negative_zero_and_preserves_Decimal_Currency_Single_precision()
     {
-        // 1. Negative zero (-0.0 Double, -0.0f Single, -0m Decimal) canonicalizes to " 0", never "-0".
-        AssertText("Str(PPmt(0.05 / 12, 1, 12, 0))", " 0");
+        // 1. evidence/r-q95-ready-gate/calcvba-shared-values-format-coercion-and-errors-accdb (bf094a5daa.a1 call 26[14]/[15]):
+        // Str on VT_R8 -0.0 preserves "-0", while Str(-0.0) literal (VT_I4 0), CSng(-0.0), and -0m Decimal return " 0".
+        AssertText("Str(PPmt(0.05 / 12, 1, 12, 0))", "-0");
+        AssertText("Str(-0.0)", " 0");
         AssertText("Str(CSng(-0.0))", " 0");
 
         var schema = new SingleVariantColumnSchema("X");
         using BoundExpression strExpr = BoundExpression.Compile("Str(X)", schema, QueryContext(), out ExpressionFailure? bf)!;
         Assert.Null(bf);
 
-        AssertSlotText(strExpr, new NativeVariant { Vt = (ushort)VarType.R8, Double = -0.0 }, " 0");
+        AssertSlotText(strExpr, new NativeVariant { Vt = (ushort)VarType.R8, Double = -0.0 }, "-0");
+        AssertSlotText(strExpr, new NativeVariant { Vt = (ushort)VarType.R8, Double = 0.0 }, " 0");
         AssertSlotText(strExpr, new NativeVariant { Vt = (ushort)VarType.R4, Int64 = BitConverter.SingleToUInt32Bits(-0.0f) }, " 0");
         using (OwnedVariant negZeroDec = OwnedVariant.FromDecimal(new DecimalValue(Scale: 2, Negative: true, High32: 0, Low64: 0)))
         {
