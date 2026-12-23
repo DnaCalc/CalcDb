@@ -1,0 +1,263 @@
+{
+  "schema": "calcdb.question/1",
+  "probe": "r-q96-ready-gate/lock-multiprocess-laccdb-conflicts-and-timeouts-accdb-mdb",
+  "bookRefs": ["R-LOCK-1", "R-LOCK-2", "R-LOCK-3", "R-LOCK-4", "W-11", "W-12"],
+  "description": "Two-process .laccdb / .ldb lock conflict and retry probe across BOTH ACCDB (r-lock-3-4-txn-main-accdb.accdb) and Jet 4 MDB (r-lock-3-4-txn-main-mdb.mdb). For each database: participant A opens shared RW, starts pessimistic Edit (LockEdits=True) on row 1 of T; participant B opens shared RW and attempts: (a) read-only snapshot OpenRecordset; (b) pessimistic Edit and SQL UPDATE on the SAME row 1 (capturing exact 3260/3188/3218 error code, user/machine message formatting, DBEngine.Errors, and default elapsed wait); (c) pessimistic Edit/Update on row 64 on a different page (succeeds); (d) OpenDatabase(..., Exclusive=True) (3045/3356); (e) ALTER TABLE T DDL while table is open (3211) and CREATE TABLE NewByB; then A Updates and closes its recordset, B retries row 1 Edit/Update and ALTER TABLE T cleanly, A closes its database, and B retries OpenDatabase(..., Exclusive=True) cleanly. Lock files (.laccdb/.ldb) are observed and kept while both processes hold active handles.",
+  "callerSurface": "native-idispatch/x64",
+  "invokeLcid": 1033,
+  "observationRecipe": ["clearErrorInfoBefore", "excepinfo", "deferredFill", "errorInfo"],
+  "pathBinding": "attempt-local-copy",
+  "inputs": [
+    {
+      "role": "main",
+      "fileName": "r-lock-3-4-txn-main-accdb.accdb",
+      "sha256": "d13aa3a9aa41e0498f91377b1d936ddef59367392f9827944b37c17c0a7a6a44",
+      "length": 290816,
+      "provenance": "r-lock-3-4-txn.create-main-accdb.db5b43c583.a1 qk1-db5b43c583ceb22b806e9d627e0921a2e15d06f9284f9dd4fd5a368f02b1d490 output:r-lock-3-4-txn-main-accdb.accdb"
+    },
+    {
+      "role": "mdb",
+      "fileName": "r-lock-3-4-txn-main-mdb.mdb",
+      "sha256": "ea5a85d97d5e9b2690100863d6786ac1e43dbc91af7431dd8825b94f621ea490",
+      "length": 196608,
+      "provenance": "r-lock-3-4-txn.create-main-mdb.737b551d98.a1 qk1-737b551d98d73c40595a7fa94e8c53f6d00bcb84010fa33559c053bbe5edefd1 output:r-lock-3-4-txn-main-mdb.mdb"
+    }
+  ],
+  "program": [
+    {"op": "observeFiles", "label": "before-open", "keep": false},
+    {"op": "observeModules", "label": "before-create"},
+    {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+    {"op": "observeModules", "label": "after-create"},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dba"},
+    {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 1"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "ra"},
+    {"op": "invoke", "target": "ra", "member": "LockEdits", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "ra", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "raf"},
+    {"op": "invoke", "target": "raf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "N"}], "bind": "raN"},
+    {"op": "invoke", "target": "ra", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "raN", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 9101}]},
+    {"op": "observeFiles", "label": "accdb-a-edit-pending", "keep": true},
+    {"op": "signal", "name": "accdb-a-locked"},
+
+    {"op": "await", "name": "accdb-b-tried", "timeoutMs": 120000},
+    {"op": "invoke", "target": "ra", "member": "Update", "kind": "method", "args": []},
+    {"op": "release", "target": "raN"}, {"op": "release", "target": "raf"},
+    {"op": "invoke", "target": "ra", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ra"},
+    {"op": "signal", "name": "accdb-a-ra-released"},
+
+    {"op": "await", "name": "accdb-b-retried", "timeoutMs": 120000},
+    {"op": "invoke", "target": "dba", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dba"},
+    {"op": "signal", "name": "accdb-a-db-closed"},
+    {"op": "await", "name": "accdb-b-excl-done", "timeoutMs": 120000},
+
+    {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbm"},
+    {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 1"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "rm"},
+    {"op": "invoke", "target": "rm", "member": "LockEdits", "kind": "propertyGet", "args": []},
+    {"op": "invoke", "target": "rm", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "rmf"},
+    {"op": "invoke", "target": "rmf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "N"}], "bind": "rmN"},
+    {"op": "invoke", "target": "rm", "member": "Edit", "kind": "method", "args": []},
+    {"op": "invoke", "target": "rmN", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 9201}]},
+    {"op": "observeFiles", "label": "mdb-a-edit-pending", "keep": true},
+    {"op": "signal", "name": "mdb-a-locked"},
+
+    {"op": "await", "name": "mdb-b-tried", "timeoutMs": 120000},
+    {"op": "invoke", "target": "rm", "member": "Update", "kind": "method", "args": []},
+    {"op": "release", "target": "rmN"}, {"op": "release", "target": "rmf"},
+    {"op": "invoke", "target": "rm", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "rm"},
+    {"op": "signal", "name": "mdb-a-rm-released"},
+
+    {"op": "await", "name": "mdb-b-retried", "timeoutMs": 120000},
+    {"op": "invoke", "target": "dbm", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbm"},
+    {"op": "signal", "name": "mdb-a-db-closed"},
+    {"op": "await", "name": "mdb-b-excl-done", "timeoutMs": 120000},
+
+    {"op": "release", "target": "eng"},
+    {"op": "observeModules", "label": "after-close"},
+    {"op": "observeFiles", "label": "after-close", "keep": false}
+  ],
+  "participants": [
+    {
+      "name": "b",
+      "program": [
+        {"op": "await", "name": "accdb-a-locked", "timeoutMs": 120000},
+        {"op": "create", "progId": "DAO.DBEngine.120", "bind": "eng"},
+        {"op": "observeModules", "label": "after-create"},
+
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": true}, {"type": "bool", "value": false}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e3"},
+        {"op": "forEachItem", "target": "e3", "bind": "ei3", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "ei3", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei3", "member": "Description", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "e3"},
+
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dba"},
+        {"op": "observeFiles", "label": "accdb-both-open", "keep": true},
+
+        {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, N, V FROM T WHERE ID IN (1, 64) ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bs1"},
+        {"op": "invoke", "target": "bs1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 4}]},
+        {"op": "invoke", "target": "bs1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bs1"},
+
+        {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 1"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "br1"},
+        {"op": "invoke", "target": "br1", "member": "Edit", "kind": "method", "args": []},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e1"},
+        {"op": "forEachItem", "target": "e1", "bind": "ei1", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "ei1", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei1", "member": "Description", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei1", "member": "Source", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "e1"},
+        {"op": "invoke", "target": "br1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "br1"},
+
+        {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE T SET V = 55 WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e2"},
+        {"op": "forEachItem", "target": "e2", "bind": "ei2", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "ei2", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei2", "member": "Description", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei2", "member": "Source", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "e2"},
+
+        {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 64"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "br64"},
+        {"op": "invoke", "target": "br64", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "br64f"},
+        {"op": "invoke", "target": "br64f", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "V"}], "bind": "br64v"},
+        {"op": "invoke", "target": "br64", "member": "Edit", "kind": "method", "args": []},
+        {"op": "invoke", "target": "br64v", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 640}]},
+        {"op": "invoke", "target": "br64", "member": "Update", "kind": "method", "args": []},
+        {"op": "release", "target": "br64v"}, {"op": "release", "target": "br64f"},
+        {"op": "invoke", "target": "br64", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "br64"},
+
+        {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN ExtraB LONG"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4"},
+        {"op": "forEachItem", "target": "e4", "bind": "ei4", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "ei4", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei4", "member": "Description", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "e4"},
+        {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "U"}, {"type": "i4", "value": 1}], "bind": "bru"},
+        {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE U ADD COLUMN ExtraU LONG"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "e4u"},
+        {"op": "forEachItem", "target": "e4u", "bind": "ei4u", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "ei4u", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "ei4u", "member": "Description", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "e4u"},
+        {"op": "invoke", "target": "bru", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bru"},
+        {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE NewByB (Id LONG CONSTRAINT PK_NewByB PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+        {"op": "signal", "name": "accdb-b-tried"},
+
+        {"op": "await", "name": "accdb-a-ra-released", "timeoutMs": 120000},
+        {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 1"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "br1r"},
+        {"op": "invoke", "target": "br1r", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "br1rf"},
+        {"op": "invoke", "target": "br1rf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "V"}], "bind": "br1rv"},
+        {"op": "invoke", "target": "br1r", "member": "Edit", "kind": "method", "args": []},
+        {"op": "invoke", "target": "br1rv", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 111}]},
+        {"op": "invoke", "target": "br1r", "member": "Update", "kind": "method", "args": []},
+        {"op": "release", "target": "br1rv"}, {"op": "release", "target": "br1rf"},
+        {"op": "invoke", "target": "br1r", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "br1r"},
+        {"op": "invoke", "target": "dba", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN ExtraB LONG"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "dba", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, N, V, ExtraB FROM T WHERE ID IN (1, 64) ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "bs2"},
+        {"op": "invoke", "target": "bs2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 4}]},
+        {"op": "invoke", "target": "bs2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "bs2"},
+        {"op": "invoke", "target": "dba", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dba"},
+        {"op": "signal", "name": "accdb-b-retried"},
+
+        {"op": "await", "name": "accdb-a-db-closed", "timeoutMs": 120000},
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "main"}, {"type": "bool", "value": true}, {"type": "bool", "value": false}], "bind": "dba_ex"},
+        {"op": "invoke", "target": "dba_ex", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE AfterExclA (Id LONG)"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "dba_ex", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dba_ex"},
+        {"op": "signal", "name": "accdb-b-excl-done"},
+
+        {"op": "await", "name": "mdb-a-locked", "timeoutMs": 120000},
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "mdb"}, {"type": "bool", "value": true}, {"type": "bool", "value": false}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me3"},
+        {"op": "forEachItem", "target": "me3", "bind": "mei3", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "mei3", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei3", "member": "Description", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "me3"},
+
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "mdb"}, {"type": "bool", "value": false}, {"type": "bool", "value": false}], "bind": "dbm"},
+        {"op": "observeFiles", "label": "mdb-both-open", "keep": true},
+
+        {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, N, V FROM T WHERE ID IN (1, 64) ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ms1"},
+        {"op": "invoke", "target": "ms1", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 4}]},
+        {"op": "invoke", "target": "ms1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ms1"},
+
+        {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 1"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "mr1"},
+        {"op": "invoke", "target": "mr1", "member": "Edit", "kind": "method", "args": []},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me1"},
+        {"op": "forEachItem", "target": "me1", "bind": "mei1", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "mei1", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei1", "member": "Description", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei1", "member": "Source", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "me1"},
+        {"op": "invoke", "target": "mr1", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mr1"},
+
+        {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "UPDATE T SET V = 55 WHERE ID = 1"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me2"},
+        {"op": "forEachItem", "target": "me2", "bind": "mei2", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "mei2", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei2", "member": "Description", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei2", "member": "Source", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "me2"},
+
+        {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 64"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "mr64"},
+        {"op": "invoke", "target": "mr64", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mr64f"},
+        {"op": "invoke", "target": "mr64f", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "V"}], "bind": "mr64v"},
+        {"op": "invoke", "target": "mr64", "member": "Edit", "kind": "method", "args": []},
+        {"op": "invoke", "target": "mr64v", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 640}]},
+        {"op": "invoke", "target": "mr64", "member": "Update", "kind": "method", "args": []},
+        {"op": "release", "target": "mr64v"}, {"op": "release", "target": "mr64f"},
+        {"op": "invoke", "target": "mr64", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mr64"},
+
+        {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN ExtraB LONG"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me4"},
+        {"op": "forEachItem", "target": "me4", "bind": "mei4", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "mei4", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei4", "member": "Description", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "me4"},
+        {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "U"}, {"type": "i4", "value": 1}], "bind": "mru"},
+        {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE U ADD COLUMN ExtraU LONG"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "eng", "member": "Errors", "kind": "propertyGet", "args": [], "bind": "me4u"},
+        {"op": "forEachItem", "target": "me4u", "bind": "mei4u", "maxItems": 8, "body": [
+          {"op": "invoke", "target": "mei4u", "member": "Number", "kind": "propertyGet", "args": []},
+          {"op": "invoke", "target": "mei4u", "member": "Description", "kind": "propertyGet", "args": []}
+        ]},
+        {"op": "release", "target": "me4u"},
+        {"op": "invoke", "target": "mru", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mru"},
+        {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE NewByB (Id LONG CONSTRAINT PK_NewByB PRIMARY KEY)"}, {"type": "i4", "value": 128}]},
+        {"op": "signal", "name": "mdb-b-tried"},
+
+        {"op": "await", "name": "mdb-a-rm-released", "timeoutMs": 120000},
+        {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT * FROM T WHERE ID = 1"}, {"type": "i4", "value": 2}, {"type": "i4", "value": 0}, {"type": "i4", "value": 2}], "bind": "mr1r"},
+        {"op": "invoke", "target": "mr1r", "member": "Fields", "kind": "propertyGet", "args": [], "bind": "mr1rf"},
+        {"op": "invoke", "target": "mr1rf", "member": "Item", "kind": "methodOrGet", "args": [{"type": "bstr", "text": "V"}], "bind": "mr1rv"},
+        {"op": "invoke", "target": "mr1r", "member": "Edit", "kind": "method", "args": []},
+        {"op": "invoke", "target": "mr1rv", "member": "Value", "kind": "propertyPut", "args": [{"type": "i4", "value": 222}]},
+        {"op": "invoke", "target": "mr1r", "member": "Update", "kind": "method", "args": []},
+        {"op": "release", "target": "mr1rv"}, {"op": "release", "target": "mr1rf"},
+        {"op": "invoke", "target": "mr1r", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "mr1r"},
+        {"op": "invoke", "target": "dbm", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "ALTER TABLE T ADD COLUMN ExtraB LONG"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "dbm", "member": "OpenRecordset", "kind": "method", "args": [{"type": "bstr", "text": "SELECT ID, N, V, ExtraB FROM T WHERE ID IN (1, 64) ORDER BY ID"}, {"type": "i4", "value": 4}], "bind": "ms2"},
+        {"op": "invoke", "target": "ms2", "member": "GetRows", "kind": "method", "args": [{"type": "i4", "value": 4}]},
+        {"op": "invoke", "target": "ms2", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "ms2"},
+        {"op": "invoke", "target": "dbm", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbm"},
+        {"op": "signal", "name": "mdb-b-retried"},
+
+        {"op": "await", "name": "mdb-a-db-closed", "timeoutMs": 120000},
+        {"op": "invoke", "target": "eng", "member": "OpenDatabase", "kind": "method", "args": [{"type": "inputPath", "role": "mdb"}, {"type": "bool", "value": true}, {"type": "bool", "value": false}], "bind": "dbm_ex"},
+        {"op": "invoke", "target": "dbm_ex", "member": "Execute", "kind": "method", "args": [{"type": "bstr", "text": "CREATE TABLE AfterExclM (Id LONG)"}, {"type": "i4", "value": 128}]},
+        {"op": "invoke", "target": "dbm_ex", "member": "Close", "kind": "method", "args": []}, {"op": "release", "target": "dbm_ex"},
+        {"op": "signal", "name": "mdb-b-excl-done"},
+
+        {"op": "release", "target": "eng"},
+        {"op": "observeModules", "label": "after-close"},
+        {"op": "observeFiles", "label": "after-close", "keep": false}
+      ]
+    }
+  ]
+}
