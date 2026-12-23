@@ -139,15 +139,17 @@ public sealed unsafe class Wave77ComAdoDaoFixesTests : ComManagedTestBase
         AdoOpenSession faultSession = cn.OpenSession!;
         var faultCtx = new AdoSelectContext(IsMdb: false, AdoSelectRoute.ConnectionExecuteSql, CursorLocation: 2, CursorType: 0, LockType: 1);
         using var faultCts = new CancellationTokenSource();
+        var faultTcs = new TaskCompletionSource<AdoRecordsetObject.AsyncExecuteOutcome>();
         var faultOp = new AdoRecordsetObject.AsyncExecuteOperation(cn, faultSession, faultCtx, [], faultCts)
         {
             OpenedFromOpen = false,
-            Task = Task.FromException<AdoRecordsetObject.AsyncExecuteOutcome>(new InvalidOperationException("injected w77 fault"))
+            Task = faultTcs.Task
         };
         AdoRecordsetObject rsFault = AdoRecordsetObject.CreatePendingForAsyncExecute(cn, "SELECT ID FROM T", faultOp);
         cn.EnterAsyncRecordset(faultOp);
         faultOp.MarkConnectionEntered();
         Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
+        faultTcs.SetException(new InvalidOperationException("injected w77 fault"));
         rsFault.CancelAsyncExecute(out Failure? cancelFaultFail, abort: true);
         Assert.NotNull(cancelFaultFail);
         Assert.Equal(1, Int32Value(Ok(Get(cn, "State"))));
@@ -170,16 +172,18 @@ public sealed unsafe class Wave77ComAdoDaoFixesTests : ComManagedTestBase
             var selectContext = new AdoSelectContext(IsMdb: false, AdoSelectRoute.ConnectionExecuteSql, CursorLocation: 2, CursorType: 0, LockType: 1);
             using var cts = new CancellationTokenSource();
             MappedProviderError providerErr = AdoSqlErrors.CommandTextNotSet();
+            var opTcs = new TaskCompletionSource<AdoRecordsetObject.AsyncExecuteOutcome>();
             var op = new AdoRecordsetObject.AsyncExecuteOperation(cn, session, selectContext, [], cts)
             {
                 OpenedFromOpen = false,
-                Task = Task.FromResult(new AdoRecordsetObject.AsyncExecuteOutcome(null, providerErr, null, Canceled: false))
+                Task = opTcs.Task
             };
             AdoRecordsetObject rsAsync = AdoRecordsetObject.CreatePendingForAsyncExecute(cn, "SELECT FROM", op);
             cn.EnterAsyncRecordset(op);
             op.MarkConnectionEntered();
             Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
 
+            opTcs.SetResult(new AdoRecordsetObject.AsyncExecuteOutcome(null, providerErr, null, Canceled: false));
             op.CompletionRequested = true;
             bool polled = rsAsync.TryPollAsyncExecute(out bool stillExecuting, out Failure? pollFail);
             Assert.False(polled);

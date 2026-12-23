@@ -2452,18 +2452,35 @@ internal sealed unsafe class WorkspaceObject : DaoObject
         // Jet 4 MDB General is recorded with ';LANGID=0x0409;CP=1252;COUNTRY=0' and ';LANGID=0x0409'
         // (r-q38-mdb-new-image); partial spellings such as ';LANGID=0x0409;CP=1252' stay refused for Jet 4 MDB.
         // Non-General Jet 4 MDB locales are recorded with full ';LANGID=0x....;CP=...;COUNTRY=0' for 0x040A, 0x041D,
-        // 0x0407 (r-q51, r-q53), 0x0809 (CP=1252), and 0x0427 (CP=1257; r-q62-ready-gate/create-locale-remaining-and-lu-accdb).
+        // 0x0407 (r-q51, r-q53), 0x0809 (CP=1252), 0x0427 (CP=1257; r-q62-ready-gate/create-locale-remaining-and-lu-accdb),
+        // and 0x0C0A, 0x0410, 0x040E (CP=1250), 0x0405 (CP=1250), 0x0406, 0x040F, 0x0413, 0x040C
+        // (evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages c313cd5030.a1).
         // ACCDB (dbVersion120 and dbVersion140): Option=256 resolves to Ace2010 only for General (0x0409) and stays
         // Ace2007 ("12.0") for explicit non-General locales (NewDatabaseRequest.ResolveOption256Format, 3cdb3850c2.a1).
-        if (format == FileFormat.Ace2010)
-        {
-            format = NewDatabaseRequest.ResolveOption256Format(sortOrder);
-        }
-        if (format == FileFormat.Ace2010 && (!hasCodePage || !hasCountry))
+        bool requestedOption256 = format == FileFormat.Ace2010;
+        if (sortOrder == NewDatabaseRequest.GermanPhonebookSort
+            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252))
         {
             return CallResult.Fail(Failure.NotModelled(
                 "NotModelled.CreateLocale",
-                $"CreateDatabase with ACE 2010 (option 256) locale '{locale}': only ';LANGID=0x0409;CP=1252;COUNTRY=0' is recorded"));
+                $"CreateDatabase with German Phonebook locale '{locale}': only ';LANGID=0x00010407;CP=1252;COUNTRY=0' with Option=128/omitted is recorded"));
+        }
+        if ((sortOrder == NewDatabaseRequest.SpanishModernSort || sortOrder == NewDatabaseRequest.ItalianSort)
+            && (requestedOption256 || !hasCodePage || !hasCountry || parsedCodePage != 1252))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with locale '{locale}': only full ';LANGID=0x...;CP=1252;COUNTRY=0' with Option=128/omitted or Option=64 is recorded"));
+        }
+        if (requestedOption256 && (!hasCodePage || !hasCountry))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.CreateLocale",
+                $"CreateDatabase with ACE 2010 (option 256) locale '{locale}': partial locale spellings with Option=256 are not recorded"));
+        }
+        if (format == FileFormat.Ace2010)
+        {
+            format = NewDatabaseRequest.ResolveOption256Format(sortOrder);
         }
         if (format == FileFormat.Jet4)
         {
@@ -2476,7 +2493,7 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             {
                 return CallResult.Fail(Failure.NotModelled(
                     "NotModelled.CreateLocale",
-                    $"CreateDatabase with Jet 4 MDB locale '{locale}': only recorded locales (0x0409 full or ';LANGID=0x0409', and 0x040A/0x041D/0x0407/0x0809/0x0427 full native CP) are implemented"));
+                    $"CreateDatabase with Jet 4 MDB locale '{locale}': only recorded locales (0x0409 full or ';LANGID=0x0409', and recorded non-General MDB locales with full native CP) are implemented"));
             }
         }
 
@@ -2603,11 +2620,14 @@ internal sealed unsafe class WorkspaceObject : DaoObject
             0x0409 => NewDatabaseRequest.GeneralLegacySort,
             0x0809 => NewDatabaseRequest.UkEnglishSort,    // r-q62-ready-gate/create-locale-remaining-and-lu-accdb
             0x040A => NewDatabaseRequest.SpanishSort,      // r-q51-codecs-props-compact/locale-create-spanish-*
+            0x0C0A => NewDatabaseRequest.SpanishModernSort,// evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
             0x041D => NewDatabaseRequest.SwedishSort,      // r-q53-conv-abspos-subq-loc/createdb-swedish-041d-*
             0x0407 => NewDatabaseRequest.GermanSort,       // r-q53-conv-abspos-subq-loc/createdb-german-0407-*
+            0x00010407 => NewDatabaseRequest.GermanPhonebookSort, // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
             0x0405 => NewDatabaseRequest.CzechSort,        // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
             0x0406 => NewDatabaseRequest.DanishSort,       // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
             0x0408 => NewDatabaseRequest.GreekSort,        // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
+            0x0410 => NewDatabaseRequest.ItalianSort,      // evidence/r-q96-ready-gate/r-sort-3-bulk-insert-packing-and-mdb-sort-orders-kept-pages (c313cd5030.a1)
             0x0411 => NewDatabaseRequest.JapaneseSort,     // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
             0x0419 => NewDatabaseRequest.RussianSort,      // r-q60-ready-gate/locale-v256-and-extra-locales-accdb
             0x041F => NewDatabaseRequest.TurkishSort,      // r-q60-ready-gate/locale-v256-and-extra-locales-accdb

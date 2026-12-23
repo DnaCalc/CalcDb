@@ -2932,6 +2932,7 @@ internal sealed unsafe class RecordsetObject : AdoObject
             // r-str-ado-act/ado-async (#10-19): Connection.Cancel() on a running row-returning
             // Connection.Execute(..., adAsyncExecute) completes and keeps the query's result rows (EOF = 0).
             op.CompletionRequested = true;
+            AdoAsyncTestHooks.ReleaseIfPaused();
         }
         try
         {

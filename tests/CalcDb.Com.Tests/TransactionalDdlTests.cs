@@ -389,16 +389,17 @@ public sealed unsafe class TransactionalDdlTests : IDisposable
         DatabaseObject db = Open(ws0, path);
         Ok(Method(db, "Execute", "CREATE TABLE Existing (ID LONG CONSTRAINT PK_E PRIMARY KEY, V LONG)", 128));
 
-        // Depth 1: unrecorded DDL kinds stay refused by name.
+        // Depth 1: unrecorded DDL kinds stay refused by name (DROP TABLE, CREATE/DROP INDEX, and ALTER TABLE ADD COLUMN
+        // are now recorded and admitted per evidence/r-q94-ready-gate/txn-ddl-begintrans-commit-rollback-accdb-mdb).
         Ok(Method(ws0, "BeginTrans"));
-        FailsNotImplementedOrModelled(Method(db, "Execute", "DROP TABLE Existing", 128));
-        FailsNotImplementedOrModelled(Method(db, "Execute", "CREATE INDEX IX_E ON Existing (V)", 128));
-        FailsNotImplementedOrModelled(Method(db, "Execute", "ALTER TABLE Existing ADD COLUMN Extra LONG", 128));
+        FailsNotImplementedOrModelled(Method(db, "Execute", "ALTER TABLE Existing DROP COLUMN V", 128));
         FailsNotImplementedOrModelled(Method(db, "Execute", "SELECT * INTO CopyExisting FROM Existing", 128));
 
         // Depth 2: nested BeginTrans DDL stays refused by name.
         Ok(Method(ws0, "BeginTrans"));
         FailsNotImplementedOrModelled(Method(db, "Execute", "CREATE TABLE NestedT (ID LONG)", 128));
+        FailsNotImplementedOrModelled(Method(db, "Execute", "ALTER TABLE Existing ADD COLUMN Extra LONG", 128));
+        FailsNotImplementedOrModelled(Method(db, "Execute", "DROP TABLE Existing", 128));
         Ok(Method(ws0, "Rollback"));
         Ok(Method(ws0, "Rollback"));
         Ok(Method(db, "Close"));

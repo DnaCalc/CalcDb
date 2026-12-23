@@ -8460,7 +8460,7 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         if (Column.SourceColumn is { } sc)
         {
-            return ColumnFacts.CollatingOrder(sc.Column);
+            return ColumnFacts.TryCollatingOrder(sc.Column, out int co) ? co : null;
         }
         return Recordset.Database.Header.SortOrder.Reserved == 0 ? Recordset.Database.Header.SortOrder.Identifier : null;
     }
@@ -8611,7 +8611,11 @@ internal sealed unsafe class SelectFieldObject : DaoObject
         }
         if (Column.SourceColumn is { } sc)
         {
-            return Int32(ColumnFacts.CollatingOrder(sc.Column));
+            return ColumnFacts.TryCollatingOrder(sc.Column, out int co)
+                ? Int32(co)
+                : CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.FieldCollatingOrder",
+                    $"Field.CollatingOrder of column '{sc.Column.Name}' with sort TypeInfo 0x{sc.Column.TypeInfo:X8} (non-zero Reserved byte is not recorded)"));
         }
         if (Recordset.Database.Header.SortOrder.Reserved == 0)
         {

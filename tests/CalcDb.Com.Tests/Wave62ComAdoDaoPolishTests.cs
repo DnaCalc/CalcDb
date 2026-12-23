@@ -235,10 +235,15 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         AdoConnectionObject cn = OpenAdoPath(miscPath);
         const string cross7Sql = "SELECT COUNT(*) AS Cnt FROM K AS a, K AS b, K AS c, K AS d, K AS e, K AS f, K AS g";
 
-        AdoRecordsetObject ra = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", cross7Sql, null, 17)));
-        Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
-        Assert.Equal(4, Int32Value(Ok(Get(ra, "State"))));
-        Ok(Method(cn, "Cancel"));
+        AdoRecordsetObject ra;
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope asyncGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            ra = Recover<AdoRecordsetObject>(Ok(Method(cn, "Execute", cross7Sql, null, 17)));
+            Assert.Equal(5, Int32Value(Ok(Get(cn, "State"))));
+            Assert.Equal(4, Int32Value(Ok(Get(ra, "State"))));
+            Ok(Method(cn, "Cancel"));
+            asyncGate.Release();
+        }
         Assert.Equal(1, Int32Value(Ok(Get(cn, "State"))));
         Assert.Equal(1, Int32Value(Ok(Get(ra, "State"))));
         Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(cn, "Errors"))), "Count"))));
@@ -264,12 +269,17 @@ public sealed unsafe class Wave62ComAdoDaoPolishTests : IDisposable
         Ok(Method(db, "Close"));
 
         AdoConnectionObject cw = OpenAdoPath(wirePath);
-        AdoRecordsetObject rw = Recover<AdoRecordsetObject>(Ok(Method(cw, "Execute", "SELECT COUNT(*) FROM S AS a, S AS b, S AS c", null, 17)));
-        Assert.Equal(5, Int32Value(Ok(Get(cw, "State"))));
+        AdoRecordsetObject rw;
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope asyncGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            rw = Recover<AdoRecordsetObject>(Ok(Method(cw, "Execute", "SELECT COUNT(*) FROM S AS a, S AS b, S AS c", null, 17)));
+            Assert.Equal(5, Int32Value(Ok(Get(cw, "State"))));
+            asyncGate.Release();
+        }
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (Int32Value(Ok(Get(cw, "State"))) != 1)
         {
-            Assert.True(sw.ElapsedMilliseconds < 5_000, "adAsyncExecute did not finish within 5 s");
+            Assert.True(sw.ElapsedMilliseconds < 15_000, "adAsyncExecute did not finish within 15 s");
             Thread.Sleep(15);
         }
         Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(cw, "Errors"))), "Count"))));

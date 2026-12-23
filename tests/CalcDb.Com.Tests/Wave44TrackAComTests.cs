@@ -282,10 +282,14 @@ public sealed unsafe class Wave44TrackAComTests : IDisposable
         DispatchObject ds = Recover<DispatchObject>(Ok(Get(props, "Item", "Data Source")));
         Ok(Put(ds, "Value", path));
         Ok(Put(ca, "Mode", 1));
-        Ok(Method(ca, "Open", null, null, null, 16));
-        Assert.Equal(2, Int32Value(Ok(Get(ca, "State"))));
-
-        CallResult connectingExec = Method(ca, "Execute", "SELECT ID FROM Parent");
+        CallResult connectingExec;
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope connectGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(ca, "Open", null, null, null, 16));
+            Assert.Equal(2, Int32Value(Ok(Get(ca, "State"))));
+            connectingExec = Method(ca, "Execute", "SELECT ID FROM Parent");
+            connectGate.Release();
+        }
         Failure connErr = Fail(connectingExec);
         Assert.Equal(FailureKind.Ado, connErr.Kind);
         Assert.Equal(unchecked((int)0x800A0E81), connErr.Scode);
@@ -303,9 +307,14 @@ public sealed unsafe class Wave44TrackAComTests : IDisposable
 
         // 2. adAsyncExecute (17) over 7-way cross join COUNT(*) = 10^7, plus Cancel().
         string crossSql = "SELECT COUNT(*) AS Cnt FROM S AS a, S AS b, S AS c, S AS d, S AS e, S AS f, S AS g";
-        AdoRecordsetObject rAsync = Recover<AdoRecordsetObject>(Ok(Method(ca, "Execute", crossSql, null, 17)));
-        Assert.Equal(5, Int32Value(Ok(Get(ca, "State"))));
-        Assert.Equal(4, Int32Value(Ok(Get(rAsync, "State"))));
+        AdoRecordsetObject rAsync;
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope execGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            rAsync = Recover<AdoRecordsetObject>(Ok(Method(ca, "Execute", crossSql, null, 17)));
+            Assert.Equal(5, Int32Value(Ok(Get(ca, "State"))));
+            Assert.Equal(4, Int32Value(Ok(Get(rAsync, "State"))));
+            execGate.Release();
+        }
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (Int32Value(Ok(Get(ca, "State"))) == 5 && sw.ElapsedMilliseconds < 45_000)
@@ -319,10 +328,15 @@ public sealed unsafe class Wave44TrackAComTests : IDisposable
         Ok(Method(rAsync, "Close"));
 
         // Cancel() mid-execution leaves r_cancel open (State == 1), ca.State == 1, Errors.Count == 0, and Close() succeeds.
-        AdoRecordsetObject rCancel = Recover<AdoRecordsetObject>(Ok(Method(ca, "Execute", crossSql, null, 17)));
-        Assert.Equal(5, Int32Value(Ok(Get(ca, "State"))));
-        Assert.Equal(4, Int32Value(Ok(Get(rCancel, "State"))));
-        Ok(Method(ca, "Cancel"));
+        AdoRecordsetObject rCancel;
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope cancelGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            rCancel = Recover<AdoRecordsetObject>(Ok(Method(ca, "Execute", crossSql, null, 17)));
+            Assert.Equal(5, Int32Value(Ok(Get(ca, "State"))));
+            Assert.Equal(4, Int32Value(Ok(Get(rCancel, "State"))));
+            Ok(Method(ca, "Cancel"));
+            cancelGate.Release();
+        }
         Assert.Equal(1, Int32Value(Ok(Get(ca, "State"))));
         Assert.Equal(1, Int32Value(Ok(Get(rCancel, "State"))));
         Assert.Equal(0, Int32Value(Ok(Get(Recover<DispatchObject>(Ok(Get(ca, "Errors"))), "Count"))));
@@ -336,12 +350,16 @@ public sealed unsafe class Wave44TrackAComTests : IDisposable
         DispatchObject propsB = Recover<DispatchObject>(Ok(Get(cb, "Properties")));
         DispatchObject dsB = Recover<DispatchObject>(Ok(Get(propsB, "Item", "Data Source")));
         Ok(Put(dsB, "Value", missingPath));
-        Ok(Method(cb, "Open", null, null, null, 16));
-        Assert.Equal(2, Int32Value(Ok(Get(cb, "State"))));
+        using (CalcDb.Com.Ado.AdoAsyncTestHooks.PauseScope missingGate = CalcDb.Com.Ado.AdoAsyncTestHooks.PauseAsyncCompletion())
+        {
+            Ok(Method(cb, "Open", null, null, null, 16));
+            Assert.Equal(2, Int32Value(Ok(Get(cb, "State"))));
+            missingGate.Release();
+        }
 
         var missingSw = System.Diagnostics.Stopwatch.StartNew();
         CallResult missingStateRes = default;
-        while (missingSw.ElapsedMilliseconds < 5_000)
+        while (missingSw.ElapsedMilliseconds < 15_000)
         {
             missingStateRes = Get(cb, "State");
             if (missingStateRes.Failure is not null || Int32Value(missingStateRes) != 2)

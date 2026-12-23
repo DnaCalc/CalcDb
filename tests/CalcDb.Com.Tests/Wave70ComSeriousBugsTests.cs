@@ -645,16 +645,18 @@ public sealed unsafe class Wave70ComSeriousBugsTests : ComManagedTestBase
         AdoOpenSession session = cn.OpenSession!;
         var selectContext = new AdoSelectContext(IsMdb: false, AdoSelectRoute.RecordsetOpenSql, CursorLocation: 2, CursorType: 0, LockType: 1);
         using var cts = new CancellationTokenSource();
+        var faultTcs = new TaskCompletionSource<AdoRecordsetObject.AsyncExecuteOutcome>();
         var op = new AdoRecordsetObject.AsyncExecuteOperation(cn, session, selectContext, [], cts)
         {
             OpenedFromOpen = false,
-            Task = Task.FromException<AdoRecordsetObject.AsyncExecuteOutcome>(new InvalidOperationException("injected async fault"))
+            Task = faultTcs.Task
         };
         AdoRecordsetObject rsFault = AdoRecordsetObject.CreatePendingForAsyncExecute(cn, "SELECT ID FROM T", op);
         cn.EnterAsyncRecordset(op);
         op.MarkConnectionEntered();
-        Assert.Equal(5, Int32Value(Ok(Get(cn, "State")))); // adStateOpen | adStateExecuting
+        Assert.Equal(5, Int32Value(Ok(Get(cn, "State")))); // adStateOpen | adStateExecuting (deterministic while task is incomplete)
 
+        faultTcs.SetException(new InvalidOperationException("injected async fault"));
         rsFault.CancelAsyncExecute(out Failure? cancelFaultFail, abort: true);
         Assert.NotNull(cancelFaultFail);
         Assert.Contains("injected async fault", cancelFaultFail!.Description, StringComparison.Ordinal);

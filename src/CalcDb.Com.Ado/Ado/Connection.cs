@@ -1390,6 +1390,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 if (stillConnecting)
                 {
                     _asyncConnect = null;
+                    AdoAsyncTestHooks.ReleaseIfPaused();
                     try
                     {
                         AsyncOpenOutcome outcome = pendingConnect.Task.GetAwaiter().GetResult();
@@ -2195,14 +2196,24 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     PropsDataSource: null,
                     new Dictionary<string, OwnedVariant>(StringComparer.Ordinal));
                 EmitWillConnect(persistRequest);
-                _asyncConnect = new AsyncConnectOperation(
-                    persistRequest,
-                    Task.FromResult(new AsyncOpenOutcome
+                Task<AsyncOpenOutcome> persistTask = AdoAsyncTestHooks.IsPaused
+                    ? Task.Run(() =>
+                    {
+                        AdoAsyncTestHooks.WaitIfPaused();
+                        return new AsyncOpenOutcome
+                        {
+                            Kind = AsyncOpenOutcomeKind.Success,
+                            IsAce = false,
+                            DataSource = "",
+                        };
+                    })
+                    : Task.FromResult(new AsyncOpenOutcome
                     {
                         Kind = AsyncOpenOutcomeKind.Success,
                         IsAce = false,
                         DataSource = "",
-                    }));
+                    });
+                _asyncConnect = new AsyncConnectOperation(persistRequest, persistTask);
                 return CallResult.Nothing;
             }
             _isPersistenceOpen = true;
@@ -4990,6 +5001,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
         if (_asyncConnect is { } pendingConnect)
         {
             _asyncConnect = null;
+            AdoAsyncTestHooks.ReleaseIfPaused();
             try
             {
                 AsyncOpenOutcome outcome = pendingConnect.Task.GetAwaiter().GetResult();

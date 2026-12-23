@@ -3726,7 +3726,9 @@ internal sealed unsafe class FieldObject : DaoObject
         .Get("DefaultValue", (self, args) => Live(self, f => f.Stored("DefaultValue", Text(""))))
         .Get("ValidationRule", (self, args) => Live(self, f => f.Stored("ValidationRule", Text(""))))
         .Get("ValidationText", (self, args) => Live(self, f => f.Stored("ValidationText", Text(""))))
-        .Get("CollatingOrder", (self, args) => Live(self, f => Int32(ColumnFacts.CollatingOrder(f.Column))))
+        .Get("CollatingOrder", (self, args) => Live(self, f => ColumnFacts.TryCollatingOrder(f.Column, out int co)
+            ? Int32(co)
+            : CallResult.Fail(Failure.NotModelled("NotModelled.FieldCollatingOrder", $"Field.CollatingOrder of column '{f.Column.Name}' with sort TypeInfo 0x{f.Column.TypeInfo:X8} (non-zero Reserved byte is not recorded)"))))
         .Get("CollectionIndex", (self, args) => Live(self, f => Int16(f._ordinal)))
         .Get("SourceField", (self, args) => Live(self, f => Text(f.Column.Name)))
         .Get("SourceTable", (self, args) => Live(self, f => Text(f.Recordset.TableName)))
@@ -3737,9 +3739,9 @@ internal sealed unsafe class FieldObject : DaoObject
             ? f.CalculatedNamed("Precision")
             : f.Column.TypeCode == NativeTypes.Numeric
                 ? Int16(f.Column.NumericPrecision)
-                : ColumnFacts.CollatingOrder(f.Column) == 1033
+                : ColumnFacts.TryCollatingOrder(f.Column, out int precisionCo) && precisionCo == 1033
                     ? Int16(1033)
-                    : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with CollatingOrder {ColumnFacts.CollatingOrder(f.Column)} (only 1033 is recorded)"))))
+                    : CallResult.Fail(Failure.NotModelled("NotModelled.FieldPrecisionCollatingOrder", $"Field.Precision with sort TypeInfo 0x{f.Column.TypeInfo:X8} (only 1033 is recorded)"))))
         .Get("Scale", (self, args) => Live(self, f => f.Column.CalculatedResultType == NativeTypes.Numeric ? f.CalculatedNamed("Scale") : f.Column.TypeCode == NativeTypes.Numeric ? Int16(f.Column.NumericScale) : Int16(0)))
         .Get("IsComplex", (self, args) => Live(self, f => Bool(f.Column.TypeCode == NativeTypes.Complex)))
         .Get("ComplexType", (self, args) => Live(self, f => f.Fail(3219, DaoErrors.InvalidOperation)))
