@@ -1560,36 +1560,70 @@ public static unsafe class ActionExecutor
         var rows = new List<(RowId[] RowIds, NativeVariant[] Values, bool RowConvertedToNull)>();
         var seenRowIds = new HashSet<(int Slot, RowId RowId)>();
         bool hasDuplicateTarget = false;
-        // r-q-expr-sql/act-upd-join-layout (105930ad58.a1 calls 13, 34, 56, 78): single-target dbFailOnError DAO
-        // autocommit UPDATE over a two-table INNER JOIN with identified join order, a single-column unique ascending
-        // target join index, an unindexed or single-column ascending child join index, and plain non-target RHS
-        // applies each matched child row in child insertion order (last match wins) and counts all matches.
-        bool allowDuplicateTarget = false;
-        if (targetSlots.Count == 1
-            && !plan.UpdateDistinctRow
+        bool deferredDuplicateTargetRefusal = false;
+        var slotHasDuplicate = new bool[targetSlots.Count];
+        var allowDuplicateForSlot = new bool[targetSlots.Count];
+        bool allowLiveTargetOverlay = false;
+
+        // r-q-expr-sql/act-upd-join-layout (105930ad58.a1 calls 13, 34, 56, 78) and
+        // evidence/r-q96-ready-gate/action-queries-upd-join-ins-mapping-make-kept-pages-accdb-mdb (9e2586f551.a1
+        // calls 52, 71 ACCDB & 212, 231 MDB):
+        // - INNER JOIN (1 or 2 targets): a duplicated unique-indexed target whose SET RHS reads only the other side
+        //   applies in child insertion order (last match wins) while counting all joined matches.
+        // - LEFT JOIN (single target on preserved left side): a duplicated unique-indexed left target whose SET RHS
+        //   reads only the left side (e.g. SET P.PVal = P.PVal + 5) evaluates incrementally across matches (10 -> 15 -> 20)
+        //   and counts all joined matches including NULL-extended rows.
+        if (!plan.UpdateDistinctRow
             && failOnError
             && errorSource == ActionErrorSource.Database
             && database.Workspace.Depth == 0
             && plan.Where is null
             && joinCursor.JoinOrderIdentified
-            && plan.UpdateSelect!.TwoTable is { Form: TwoTableJoinForm.InnerEquality, IsCommaJoin: false } twoTable)
+            && plan.UpdateSelect!.TwoTable is { Form: TwoTableJoinForm.InnerEquality or TwoTableJoinForm.LeftEquality, IsCommaJoin: false } twoTable
+            && plan.Assignments.All(static a => !a.Value.UsesSubqueries && !a.Value.UsesDomainFunctions))
         {
-            bool plainNonTargetRhs = plan.Assignments.All(a => !a.Value.UsesSubqueries
-                && !a.Value.UsesDomainFunctions
-                && a.Value.Fields.All(f => f.Source != targetSlots[0]));
-            bool targetLeft = targetSlots[0] == 0;
-            Format.PhysicalIndex? targetIndex = targetLeft ? twoTable.LeftIndex : twoTable.RightIndex;
-            bool targetAmbiguous = targetLeft ? twoTable.AmbiguousLeftIndex : twoTable.AmbiguousRightIndex;
-            Format.PhysicalIndex? childIndex = targetLeft ? twoTable.RightIndex : twoTable.LeftIndex;
-            bool childAmbiguous = targetLeft ? twoTable.AmbiguousRightIndex : twoTable.AmbiguousLeftIndex;
             IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
-            allowDuplicateTarget = plainNonTargetRhs
-                && targetIndex is { Columns.Count: 1 }
-                && targetIndex.Columns[0].Ascending
-                && targetIndex.Unique(idxRules)
-                && !targetAmbiguous
-                && (childIndex is null || (childIndex.Columns.Count == 1 && childIndex.Columns[0].Ascending && !childAmbiguous));
+            if (twoTable.Form == TwoTableJoinForm.InnerEquality && targetSlots.Count is 1 or 2)
+            {
+                for (int k = 0; k < targetSlots.Count; k++)
+                {
+                    int srcSlot = targetSlots[k];
+                    bool plainNonTargetRhs = slotAssignments[k].All(aIdx =>
+                        plan.Assignments[aIdx].Value.Fields.All(f => f.Source != srcSlot));
+                    bool otherTargetReadsSlot = targetSlots.Count == 2
+                        && slotAssignments[1 - k].Any(aIdx =>
+                            plan.Assignments[aIdx].Value.Fields.Any(f => f.Source == srcSlot));
+                    bool targetLeft = srcSlot == 0;
+                    Format.PhysicalIndex? targetIndex = targetLeft ? twoTable.LeftIndex : twoTable.RightIndex;
+                    bool targetAmbiguous = targetLeft ? twoTable.AmbiguousLeftIndex : twoTable.AmbiguousRightIndex;
+                    Format.PhysicalIndex? childIndex = targetLeft ? twoTable.RightIndex : twoTable.LeftIndex;
+                    bool childAmbiguous = targetLeft ? twoTable.AmbiguousRightIndex : twoTable.AmbiguousLeftIndex;
+                    allowDuplicateForSlot[k] = plainNonTargetRhs
+                        && !otherTargetReadsSlot
+                        && targetIndex is { Columns.Count: 1 }
+                        && targetIndex.Columns[0].Ascending
+                        && targetIndex.Unique(idxRules)
+                        && !targetAmbiguous
+                        && (childIndex is null || (childIndex.Columns.Count == 1 && childIndex.Columns[0].Ascending && !childAmbiguous));
+                }
+            }
+            else if (twoTable.Form == TwoTableJoinForm.LeftEquality && targetSlots.Count == 1 && targetSlots[0] == 0)
+            {
+                bool leftOnlyScalarRhs = slotAssignments[0].All(aIdx =>
+                    plan.Assignments[aIdx].Value.Fields.All(f => f.Source == 0)
+                    && SupportsLiveOverlayColumn(plan.Assignments[aIdx].Column));
+                bool leftEligible = leftOnlyScalarRhs
+                    && twoTable.LeftIndex is { Columns.Count: 1 }
+                    && twoTable.LeftIndex.Columns[0].Ascending
+                    && twoTable.LeftIndex.Unique(idxRules)
+                    && !twoTable.AmbiguousLeftIndex
+                    && (twoTable.RightIndex is null || (twoTable.RightIndex.Columns.Count == 1 && twoTable.RightIndex.Columns[0].Ascending && !twoTable.AmbiguousRightIndex));
+                allowDuplicateForSlot[0] = leftEligible;
+                allowLiveTargetOverlay = leftEligible;
+            }
         }
+
+        Dictionary<RowId, Dictionary<int, NativeValue>>? liveOverlayByRow = allowLiveTargetOverlay ? [] : null;
         var joinedRow = new JoinedActionRowContext(joinCursor, plan.Subqueries, database, paramValues);
         bool keepRows = false;
         try
@@ -1626,23 +1660,74 @@ public static unsafe class ActionExecutor
                     }
                     if (maybeRowId is not { } rowId)
                     {
+                        // evidence/r-q96-ready-gate/action-queries-upd-join-ins-mapping-make-kept-pages-accdb-mdb
+                        // (9e2586f551.a1 calls 69 & 229, U2a): assigning to the NULL-extended side of a LEFT JOIN
+                        // when that table has an unassigned non-AutoNumber PK/DisallowNull index fails ACE 3058 with
+                        // RecordsAffected = 0 and 0 bytes written.
+                        if (!plan.UpdateDistinctRow
+                            && failOnError
+                            && errorSource == ActionErrorSource.Database
+                            && database.Workspace.Depth == 0
+                            && plan.UpdateSelect!.TwoTable is { Form: TwoTableJoinForm.LeftEquality, IsCommaJoin: false } twoTableLeft
+                            && targetSlots[k] == 1
+                            && HasUnassignedNullDisallowedKey(plan.UpdateSelect.SourceList[targetSlots[k]], twoTableLeft, plan, slotAssignments[k], database))
+                        {
+                            return ActionOutcome.Fail(SqlFailure.Ace(
+                                SqlPhase.Execute,
+                                MutationError.NullInIndex,
+                                new MutationError(MutationError.NullInIndex, MutationErrorSource.Database).Describe()));
+                        }
                         return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.NullExtendedUpdateTarget", "joined UPDATE matched a NULL-extended target row"));
                     }
-                    if (!seenRowIds.Add((targetSlots[k], rowId)))
-                    {
-                        if (!allowDuplicateTarget)
-                        {
-                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
-                        }
-                        hasDuplicateTarget = true;
-                    }
                     rowIds[k] = rowId;
+                }
+                for (int k = 0; k < targetSlots.Count; k++)
+                {
+                    if (!seenRowIds.Add((targetSlots[k], rowIds[k])))
+                    {
+                        if (!allowDuplicateForSlot[k])
+                        {
+                            deferredDuplicateTargetRefusal = true;
+                        }
+                        else
+                        {
+                            slotHasDuplicate[k] = true;
+                            hasDuplicateTarget = true;
+                        }
+                    }
+                }
+                if (deferredDuplicateTargetRefusal)
+                {
+                    continue;
+                }
+                if (liveOverlayByRow is not null)
+                {
+                    joinedRow.SetLiveOverlay(
+                        targetSlots[0],
+                        liveOverlayByRow.TryGetValue(rowIds[0], out Dictionary<int, NativeValue>? rowOverrides) ? rowOverrides : null);
                 }
                 var evaluated = new NativeVariant[plan.Assignments.Count];
                 if (!EvaluateUpdateRow(plan, joinedRow, errorSource, failOnError, evaluated, out bool rowConvertedToNull, out SqlFailure? evalFail))
                 {
                     ClearAll(evaluated);
                     return ActionOutcome.Fail(evalFail!);
+                }
+                if (liveOverlayByRow is not null)
+                {
+                    if (!liveOverlayByRow.TryGetValue(rowIds[0], out Dictionary<int, NativeValue>? rowOverrides))
+                    {
+                        rowOverrides = [];
+                        liveOverlayByRow[rowIds[0]] = rowOverrides;
+                    }
+                    for (int a = 0; a < plan.Assignments.Count; a++)
+                    {
+                        if (!TryVariantToNativeValue(evaluated[a], plan.Assignments[a].Column, out NativeValue overlayVal))
+                        {
+                            ClearAll(evaluated);
+                            return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE live target overlay does not support this column value"));
+                        }
+                        rowOverrides[plan.Assignments[a].Column.Ordinal] = overlayVal;
+                    }
                 }
                 rows.Add((rowIds, evaluated, rowConvertedToNull));
             }
@@ -1651,6 +1736,10 @@ public static unsafe class ActionExecutor
                 return ActionOutcome.Fail(fetchFail.Number == 3167
                     ? SqlFailure.Open(SqlPhase.Execute, "NotModelled.ActionDeletedRecord", "deleted row encountered while scanning joined UPDATE source (not recorded)")
                     : fetchFail);
+            }
+            if (deferredDuplicateTargetRefusal)
+            {
+                return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.DuplicateJoinedUpdateTarget", "joined UPDATE matched the same target row more than once"));
             }
             if (rows.Count == 0)
             {
@@ -1675,7 +1764,7 @@ public static unsafe class ActionExecutor
                         return ActionOutcome.Fail(openFailure!);
                     }
                     cursors[k] = cursor;
-                    if (hasDuplicateTarget)
+                    if (slotHasDuplicate[k])
                     {
                         bool assignedColumnConstrained = slotAssignments[k].Any(aIdx =>
                         {
@@ -1713,16 +1802,23 @@ public static unsafe class ActionExecutor
                     };
                 }
 
-                // When duplicate matches target the same single-table RowId (r-q-expr-sql/act-upd-join-layout),
+                // When duplicate matches target the same slot RowId (r-q-expr-sql/act-upd-join-layout and
+                // evidence/r-q96-ready-gate/action-queries-upd-join-ins-mapping-make-kept-pages-accdb-mdb),
                 // validate each intermediate match through Edit/Assign/Discard and commit the final match so
-                // the autocommit statement writes the last matched child value once while counting all matches.
-                Dictionary<RowId, int>? lastIndexByRow = null;
+                // the autocommit statement writes the final value once while counting all matches.
+                Dictionary<(int SlotPos, RowId RowId), int>? lastIndexBySlotRow = null;
                 if (hasDuplicateTarget)
                 {
-                    lastIndexByRow = new Dictionary<RowId, int>(rows.Count);
+                    lastIndexBySlotRow = new Dictionary<(int SlotPos, RowId RowId), int>(rows.Count);
                     for (int i = 0; i < rows.Count; i++)
                     {
-                        lastIndexByRow[rows[i].RowIds[0]] = i;
+                        for (int k = 0; k < targetSlots.Count; k++)
+                        {
+                            if (slotHasDuplicate[k])
+                            {
+                                lastIndexBySlotRow[(k, rows[i].RowIds[k])] = i;
+                            }
+                        }
                     }
                 }
 
@@ -1750,7 +1846,7 @@ public static unsafe class ActionExecutor
                                 }
                                 return ActionOutcome.Fail(SqlFailure.Open(SqlPhase.Execute, "NotModelled.Storage", $"UPDATE bookmark failed on {rowId}: {bmFail}"));
                             }
-                            if (lastIndexByRow is not null && lastIndexByRow[rowId] != i)
+                            if (lastIndexBySlotRow is not null && lastIndexBySlotRow.TryGetValue((k, rowId), out int lastIdx) && lastIdx != i)
                             {
                                 if (!ValidateSupersededSlotUpdateRow(plan, slotAssignments[k], frame, failOnError, values, out bool validated, out SqlFailure? valFail, allowEmptyLongBinary: errorSource == ActionErrorSource.AdoCommand))
                                 {
@@ -3235,8 +3331,25 @@ public static unsafe class ActionExecutor
         NativeVariant[] paramValues) : IExpressionRow
     {
         private readonly IExpressionRow _inner = cursor;
+        private int _overlaySlot = -1;
+        private Dictionary<int, NativeValue>? _overlayValues;
 
-        public IRecordCursor? Source(int source) => _inner.Source(source);
+        public void SetLiveOverlay(int sourceSlot, Dictionary<int, NativeValue>? overrides)
+        {
+            if (overrides is null || overrides.Count == 0)
+            {
+                _overlaySlot = -1;
+                _overlayValues = null;
+                return;
+            }
+            _overlaySlot = sourceSlot;
+            _overlayValues = overrides;
+        }
+
+        public IRecordCursor? Source(int source) =>
+            source == _overlaySlot && _overlayValues is not null && _inner.Source(source) is { } underlying
+                ? new OverlayRecordCursor(underlying, _overlayValues)
+                : _inner.Source(source);
 
         public NativeVariant Slot(int slot) => _inner.Slot(slot);
 
@@ -3317,5 +3430,107 @@ public static unsafe class ActionExecutor
             }
         }
         return false;
+    }
+
+    private static bool SupportsLiveOverlayColumn(ColumnDescriptor column) =>
+        column.TypeCode == NativeTypes.Long;
+
+    private static bool TryVariantToNativeValue(in NativeVariant variant, ColumnDescriptor column, out NativeValue value)
+    {
+        VarType vt = (VarType)variant.Vt;
+        if (vt is VarType.Null or VarType.Empty)
+        {
+            value = NativeValue.Null;
+            return true;
+        }
+        if (column.TypeCode == NativeTypes.Long && vt == VarType.I4)
+        {
+            value = new NativeValue(NativeKind.Long) { Integer = (int)variant.Int64 };
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    private static bool HasUnassignedNullDisallowedKey(
+        SourceSlot slot,
+        TwoTableJoin twoTable,
+        BoundAction plan,
+        IReadOnlyList<int> assignmentIndexes,
+        ISqlActionDatabase database)
+    {
+        TableEditContext? editContext = database.EditContext(slot.TableName, out _);
+        if (editContext is null)
+        {
+            return false;
+        }
+        IndexDescriptorRules idxRules = FormatDescriptor.Jet4Family.IndexDescriptor;
+        int? rightJoinKeyPhys = twoTable.RightKey?.PhysicalNumber;
+        foreach (Format.PhysicalIndex pi in slot.Table.PhysicalIndexes)
+        {
+            if (!pi.Required(idxRules))
+            {
+                continue;
+            }
+            foreach (Format.IndexColumn ic in pi.Columns)
+            {
+                if (rightJoinKeyPhys is { } joinPhys && ic.PhysicalNumber == joinPhys)
+                {
+                    continue;
+                }
+                ColumnDescriptor? col = slot.Table.Columns.FirstOrDefault(c => c.PhysicalNumber == ic.PhysicalNumber);
+                if (col is null || col.IsAutoNumber)
+                {
+                    continue;
+                }
+                bool assigned = false;
+                for (int j = 0; j < assignmentIndexes.Count; j++)
+                {
+                    if (plan.Assignments[assignmentIndexes[j]].Column.PhysicalNumber == col.PhysicalNumber)
+                    {
+                        assigned = true;
+                        break;
+                    }
+                }
+                if (assigned)
+                {
+                    continue;
+                }
+                ColumnSemantics? cs = editContext.Semantics.Columns.FirstOrDefault(c => c.Column.PhysicalNumber == col.PhysicalNumber);
+                if (cs?.DefaultText is null)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private sealed class OverlayRecordCursor(IRecordCursor inner, Dictionary<int, NativeValue> overrides) : IRecordCursor
+    {
+        public TableDefinition Table => inner.Table;
+        public bool Bof => inner.Bof;
+        public bool Eof => inner.Eof;
+        public bool NoMatch => inner.NoMatch;
+        public long RecordCount => inner.RecordCount;
+        public MoveOutcome MoveFirst() => inner.MoveFirst();
+        public MoveOutcome MoveLast() => inner.MoveLast();
+        public MoveOutcome MoveNext() => inner.MoveNext();
+        public MoveOutcome MovePrevious() => inner.MovePrevious();
+        public MoveOutcome Move(long rows) => inner.Move(rows);
+        public byte[]? GetBookmark(out CursorFailure? failure) => inner.GetBookmark(out failure);
+        public CursorFailure? SetBookmark(ReadOnlySpan<byte> bookmark) => inner.SetBookmark(bookmark);
+
+        public FieldResult Read(ColumnDescriptor column) =>
+            overrides.TryGetValue(column.Ordinal, out NativeValue overridden)
+                ? new FieldResult(overridden, null)
+                : inner.Read(column);
+
+        public TextFieldRead ReadText(ColumnDescriptor column) =>
+            overrides.TryGetValue(column.Ordinal, out NativeValue overridden)
+                ? new TextFieldRead(new FieldResult(overridden, null))
+                : inner.ReadText(column);
+
+        public void Dispose() { }
     }
 }

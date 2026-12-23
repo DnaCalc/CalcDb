@@ -186,7 +186,8 @@ public sealed partial class SchemaWriterTests
         IReadOnlyList<SystemRow> endAces = SystemTables.Read(s.Cache, D, endCat, s.Pages, "MSysACEs", [("ObjectId", NativeTypes.Long)], out _)!;
         Assert.DoesNotContain(endAces, r => r[0].Integer == int.MinValue + 1);
 
-        // ODBC / Jet 4 MDB / Depth 1 linked-table mutations stay cleanly refused.
+        // ODBC / Jet 4 MDB SavePassword-or-Connect / Depth 1 linked-table mutations stay cleanly refused;
+        // plain ;DATABASE=... Jet 4 MDB CreateLinkedTable is admitted per evidence/r-q97-ready-gate/linked-tables-in-clause-and-ddl-refreshed-accdb-mdb (0d00124a46.a1).
         SchemaOutcome odbcOut = s.Writer().CreateLinkedTable(
             s.Workspace,
             new CreateLinkedTableRequest("LK_Odbc", "SRC", oracleEntry1.Database!, Connect: "ODBC;DSN=Foo"),
@@ -196,7 +197,7 @@ public sealed partial class SchemaWriterTests
         Assert.Null(odbcOut.Refused?.Error);
 
         using var mdbSession = new Session(pg0);
-        // Verify pg0/empty MDB refused on MDB fixture:
+        // Verify plain ;DATABASE=... Jet 4 MDB CreateLinkedTable succeeds while SavePassword/Connect stays refused on MDB:
         byte[] mdbPg0 = ReadR62OrR63MdbHost();
         using var mdb = new Session(mdbPg0);
         SchemaOutcome mdbLink = mdb.Writer().CreateLinkedTable(
@@ -204,7 +205,15 @@ public sealed partial class SchemaWriterTests
             new CreateLinkedTableRequest("LK1", "SRC", oracleEntry1.Database!),
             t1,
             t1);
-        Assert.NotNull(mdbLink.Refused?.NotWritten);
+        Assert.True(mdbLink.Succeeded, mdbLink.Refused?.NotWritten ?? mdbLink.Accepted.Detail);
+        mdb.SyncExtent();
+        SchemaOutcome mdbLinkPwd = mdb.Writer().CreateLinkedTable(
+            mdb.Workspace,
+            new CreateLinkedTableRequest("LK2", "SRC", oracleEntry1.Database!, Connect: "MS Access;PWD=x;", SavePassword: true),
+            t1,
+            t1);
+        Assert.NotNull(mdbLinkPwd.Refused?.NotWritten);
+        Assert.Null(mdbLinkPwd.Refused?.Error);
     }
 
     private static byte[] ReadR62OrR63MdbHost() =>
