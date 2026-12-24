@@ -502,19 +502,32 @@ internal sealed unsafe class TableDefObject : DaoObject
 {
     internal const int SystemObjectFlag = unchecked((int)0x80000000);
     internal const int AttachedTableFlag = 0x40000000;
+    internal const int AttachExclusiveFlag = 0x00010000;
     internal const int AttachSavePwdFlag = 0x00020000;
+    // evidence/r-q98-ready-gate/link-attachexclusive-and-excl-drop-complex-null-lvprop-accdb (316ee3e8e7.a1
+    // calls 18, 24, 41, 46, after-link-excl, after-link-excl-createdb): ACE stores MSysObjects.Flags = 0x40200000
+    // (0x40000000 | 0x00200000) for dbAttachExclusive linked Access tables (Type == 6) and exposes
+    // TableDef.Attributes = 0x40010000 (1073807360 = dbAttachedTable | dbAttachExclusive), Updatable = False.
     // evidence/r-enc-link/create-linked (71871f1208ea): MSysObjects.Flags stores 0x20000000 | 0x00200000 on LKP
     // (CalcDb SchemaWriter.CreateLinkedTable writes 0x20200000 with dbAttachSavePWD and 0x00200000 without),
     // while plain LK stores 0x00200000 with empty Connect;
     // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 after-refresh-open ->
     // after-attr0-close): ACE RefreshLink stores 0x00200000 with non-empty Connect and Attributes = 0 clears Flags
     // to 0 while leaving MSysObjects.Connect untouched (DAO exposes dbAttachSavePWD = 0x00020000).
+    internal const int CatalogAttachExclusiveFlag = 0x40000000;
     internal const int CatalogAttachSavePwdFlag = 0x20000000;
     internal const int CatalogLinkedSavePwdFlag = 0x00200000;
+
+    internal static bool HasCatalogAttachExclusive(CatalogEntry entry) =>
+        (entry.Flags & CatalogAttachExclusiveFlag) != 0;
 
     internal static bool HasCatalogAttachSavePwd(CatalogEntry entry) =>
         (entry.Flags & CatalogAttachSavePwdFlag) != 0
         || ((entry.Flags & CatalogLinkedSavePwdFlag) != 0 && !string.IsNullOrEmpty(entry.Connect));
+
+    internal static int CatalogLinkedDaoAttributes(CatalogEntry entry) =>
+        (HasCatalogAttachExclusive(entry) ? AttachExclusiveFlag : 0)
+        | (HasCatalogAttachSavePwd(entry) ? AttachSavePwdFlag : 0);
     private const int InternalTableFlagsMask = 0x00040000 | 0x00000008;
 
     private static readonly InterfaceDecl Decl = DaoTypes.TableDef;
@@ -524,7 +537,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         .Put("Name", (self, args) => { nint value = args[^1]; return Live(self, t => t.PutName(value)); })
         .Get("Attributes", (self, args) => Live(self, t => t.IsLinked
             ? t._entry.Type == 6
-                ? Int32(AttachedTableFlag | ((t._sessionAttributesOverride ?? (HasCatalogAttachSavePwd(t._entry) ? AttachSavePwdFlag : 0)) & AttachSavePwdFlag))
+                ? Int32(AttachedTableFlag | ((t._sessionAttributesOverride ?? CatalogLinkedDaoAttributes(t._entry)) & (AttachExclusiveFlag | AttachSavePwdFlag)))
                 : t.LinkedNotModelled("TableDef.Attributes")
             : Int32((t._sessionAttributesOverride ?? t._entry.Flags) & ~InternalTableFlagsMask)))
         // evidence/r-q78-dao-inproc-ready-gate/link-clear-savepwd-pages (0509ce8de5.a1 calls 19-21, 37-38) and
@@ -1383,6 +1396,13 @@ internal sealed unsafe class TableDefObject : DaoObject
                     $"TableDef.OpenRecordset with Type {requestedType} is not recorded (only 1, 2, or 4 is recorded)"));
             }
             recordsetType = requestedType;
+        }
+        if (_owner.Database.Workspace.Transactions.Depth == 0)
+        {
+            _owner.Database.RefreshIfPageTimeoutExpired();
+            liveEntry = _owner.Database.Catalog.LocalTables(_owner.Database.Format)
+                .FirstOrDefault(e => e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
+                ?? liveEntry;
         }
         return _owner.Database.OpenLocalTableRecordset(liveEntry, type: recordsetType, options: 0, lockEdit: null, fromTableDef: true);
     }

@@ -1922,17 +1922,12 @@ internal static unsafe class AdoXmlPersistCodec
         if (lineBytes > XmlAttributeWrapBytes)
         {
             sb.Append("\r\n").Append(wrapIndent).Append(' ').Append(attribute);
-            lineBytes = attribute.Length * bytesPerChar;
+            lineBytes = (wrapIndent.Length + 1 + attribute.Length) * bytesPerChar;
         }
         else
         {
             sb.Append(' ').Append(attribute);
             lineBytes += (1 + attribute.Length) * bytesPerChar;
-        }
-        int lastNewline = attribute.LastIndexOf('\n');
-        if (lastNewline >= 0)
-        {
-            lineBytes = (attribute.Length - (lastNewline + 1)) * bytesPerChar;
         }
     }
 
@@ -2060,16 +2055,19 @@ internal static unsafe class AdoXmlPersistCodec
             {
                 continue;
             }
-            if (!TryFormatXmlValue(columns[i], val, wrapIndent, out string? formatted, out refusal))
+            if (columns[i].AdoType is 204 or 205)
+            {
+                if (!TryAppendWrappedBinaryAttribute(sb, ref lineBytes, columns[i], val, wrapIndent, bytesPerChar, out refusal))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (!TryFormatXmlValue(columns[i], val, out string? formatted, out refusal))
             {
                 return false;
             }
-            string attrVal;
-            if (columns[i].AdoType is 204 or 205)
-            {
-                attrVal = formatted!;
-            }
-            else if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out attrVal, out refusal))
+            if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out string attrVal, out refusal))
             {
                 return false;
             }
@@ -2105,16 +2103,19 @@ internal static unsafe class AdoXmlPersistCodec
                 }
                 continue;
             }
-            if (!TryFormatXmlValue(columns[i], val, wrapIndent, out string? formatted, out refusal))
+            if (columns[i].AdoType is 204 or 205)
+            {
+                if (!TryAppendWrappedBinaryAttribute(sb, ref lineBytes, columns[i], val, wrapIndent, bytesPerChar, out refusal))
+                {
+                    return false;
+                }
+                continue;
+            }
+            if (!TryFormatXmlValue(columns[i], val, out string? formatted, out refusal))
             {
                 return false;
             }
-            string attrVal;
-            if (columns[i].AdoType is 204 or 205)
-            {
-                attrVal = formatted!;
-            }
-            else if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out attrVal, out refusal))
+            if (!TryEscapeAttr(formatted!, $"column '{columns[i].Name}'", out string attrVal, out refusal))
             {
                 return false;
             }
@@ -2124,7 +2125,7 @@ internal static unsafe class AdoXmlPersistCodec
         return true;
     }
 
-    private static bool TryFormatXmlValue(PersistedColumn col, OwnedVariant val, string binaryLineIndent, out string? formatted, out Failure? refusal)
+    private static bool TryFormatXmlValue(PersistedColumn col, OwnedVariant val, out string? formatted, out Failure? refusal)
     {
         refusal = null;
         formatted = null;
@@ -2186,33 +2187,6 @@ internal static unsafe class AdoXmlPersistCodec
             case 203:
                 formatted = val.Pointer->Pointer != 0 ? Bstrs.Chars(val.Pointer->Pointer).ToString() : "";
                 return true;
-            case 204:
-            case 205:
-                {
-                    nint psa = val.Pointer->Pointer;
-                    if (psa == 0)
-                    {
-                        formatted = "";
-                        return true;
-                    }
-                    (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
-                    if (shape.Length != 1)
-                    {
-                        refusal = Failure.NotModelled(
-                            "NotModelled.AdoPersistXmlBinaryRank",
-                            $"XML persistence for multi-dimensional binary array on column '{col.Name}' is not recorded");
-                        return false;
-                    }
-                    int len = shape[0].Count;
-                    if (len == 0)
-                    {
-                        formatted = "";
-                        return true;
-                    }
-                    ReadOnlySpan<byte> raw = new(SafeArrays.ElementPointer(psa, shape[0].Lower), len);
-                    formatted = $"\r\n{binaryLineIndent}{Convert.ToHexStringLower(raw)}";
-                    return true;
-                }
             default:
                 refusal = Failure.NotModelled("NotModelled.AdoPersistXmlValue", $"XML value encoding for ADO type {col.AdoType} ('{col.Name}') is not recorded");
                 return false;
@@ -2576,5 +2550,63 @@ internal static unsafe class AdoXmlPersistCodec
         }
         sb.Append(xml, copyStart, xml.Length - copyStart);
         return sb.ToString();
+    }
+
+    // evidence/r-q95-ready-gate/ado-persist-typed-and-stream-roundtrip-kept-bytes-accdb (f28fc2820e.a1 typed.xml,
+    // typed-batch.xml, typed-batch-pending.xml: Bin='\r\n\t\t0102030405060708') and
+    // evidence/r-q98-ready-gate/ado-persist-xml-longvarbinary-and-numeric-kept-bytes-accdb (8738dd3642.a1 q98-t.xml
+    // 4117B sha256 5e44fe03bd737ca2e8da913716dd0d102f455f78ce68722a75f5d156ffac53db: B='000102ff\r\n\t\t00'):
+    // MS-Persist wraps bin.hex attributes in 1-byte (2-hex-char) increments against the same 107-byte line limit,
+    // emitting \r\n + wrapIndent before the next byte whenever lineBytes > 107.
+    private static bool TryAppendWrappedBinaryAttribute(
+        StringBuilder sb,
+        ref int lineBytes,
+        PersistedColumn col,
+        OwnedVariant val,
+        string wrapIndent,
+        int bytesPerChar,
+        out Failure? refusal)
+    {
+        refusal = null;
+        nint psa = val.Pointer->Pointer;
+        ReadOnlySpan<byte> raw = ReadOnlySpan<byte>.Empty;
+        if (psa != 0)
+        {
+            (int Lower, int Count)[] shape = SafeArrays.Shape(psa);
+            if (shape.Length != 1)
+            {
+                refusal = Failure.NotModelled(
+                    "NotModelled.AdoPersistXmlBinaryRank",
+                    $"XML persistence for multi-dimensional binary array on column '{col.Name}' is not recorded");
+                return false;
+            }
+            int len = shape[0].Count;
+            if (len > 0)
+            {
+                raw = new ReadOnlySpan<byte>(SafeArrays.ElementPointer(psa, shape[0].Lower), len);
+            }
+        }
+        if (lineBytes > XmlAttributeWrapBytes)
+        {
+            sb.Append("\r\n").Append(wrapIndent);
+            lineBytes = wrapIndent.Length * bytesPerChar;
+        }
+        sb.Append(' ').Append(col.Name).Append("='");
+        lineBytes += (1 + col.Name.Length + 2) * bytesPerChar;
+        const string Hex = "0123456789abcdef";
+        for (int bi = 0; bi < raw.Length; bi++)
+        {
+            if (lineBytes > XmlAttributeWrapBytes)
+            {
+                sb.Append("\r\n").Append(wrapIndent);
+                lineBytes = wrapIndent.Length * bytesPerChar;
+            }
+            byte b = raw[bi];
+            sb.Append(Hex[b >> 4]).Append(Hex[b & 0xF]);
+            lineBytes += 2 * bytesPerChar;
+        }
+        sb.Append('\'');
+        lineBytes += bytesPerChar;
+        return true;
     }
 }

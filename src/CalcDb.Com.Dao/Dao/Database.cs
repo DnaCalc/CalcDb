@@ -4440,6 +4440,10 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put on a system table (not recorded)"));
         }
+        if (tableDef.IsLinked && TableDefObject.HasCatalogAttachExclusive(tableDef.Entry))
+        {
+            return CallResult.Fail(Failure.NotImplemented("TableDef.Attributes put on a dbAttachExclusive linked table (not recorded)"));
+        }
         if (SharedHold(tableDef.Name) != TableHold.None)
         {
             return CallResult.Fail(Failure.NotImplemented($"TableDef.Attributes put on '{tableDef.Name}' while a recordset of it is open (not recorded)"));
