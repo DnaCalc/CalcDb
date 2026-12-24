@@ -265,4 +265,145 @@ public sealed unsafe class Wave179ComXprocPageTimeoutStalenessTests : ComManaged
             fs.Flush(flushToDisk: true);
         }
     }
+
+    [Fact]
+    public void Idle8_after_local_then_external_os_write_does_not_loop_spurious_refreshes()
+    {
+        // Gate 4 Finding 1: once an external OS write following a local write has been fully refreshed by Idle(8),
+        // a second Idle(8) with no new external write must NOT trigger another full cache wipe / ExternalCatalogEpoch bump.
+        string path = CopyFixture(RLock34TxnMainAccdbSha, "w179-finding1-no-spurious-loop.accdb");
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
+
+        Ok(Method(db, "Execute", "UPDATE T SET N = N + 1000 WHERE ID = 1", 128));
+        CommitExternalOsSql(path, "UPDATE U SET N = N + 5 WHERE ID = 1");
+
+        int epochBeforeFirstIdle = db.ExternalCatalogEpoch;
+        Ok(Method(eng, "Idle", 8));
+        int epochAfterFirstIdle = db.ExternalCatalogEpoch;
+        Assert.Equal(epochBeforeFirstIdle + 1, epochAfterFirstIdle);
+        Assert.Equal(6, ReadSingleInt32(db, "SELECT N FROM U WHERE ID = 1"));
+
+        // Second Idle(8) with zero new writes: must not bump ExternalCatalogEpoch or refresh again.
+        Assert.False(db.Session.RefreshExternallyModifiedPages(filterPages: null));
+        Ok(Method(eng, "Idle", 8));
+        Assert.Equal(epochAfterFirstIdle, db.ExternalCatalogEpoch);
+
+        // A genuinely new external OS write IS still detected after the quiet Idle(8).
+        CommitExternalOsSql(path, "UPDATE U SET N = N + 5 WHERE ID = 1");
+        Ok(Method(eng, "Idle", 8));
+        Assert.Equal(epochAfterFirstIdle + 1, db.ExternalCatalogEpoch);
+        Assert.Equal(11, ReadSingleInt32(db, "SELECT N FROM U WHERE ID = 1"));
+
+        Ok(Method(db, "Close"));
+    }
+
+    [Fact]
+    public void Mixed_inproc_peer_write_and_external_os_write_still_refreshes_target_table_before_update()
+    {
+        // Gate 4 Finding 2: an in-process peer write to U (queueing page 0 in InProcessFileCoordinator) followed by
+        // an external OS write to T must NOT suppress DetectExternalOsWrite during RefreshTableBeforeWrite("T").
+        string path = CopyFixture(RLock34TxnMainAccdbSha, "w179-finding2-mixed-inproc-xproc.accdb");
+        DBEngineObject engA = CreateDaoEngine(fresh: true);
+        DBEngineObject engB = CreateDaoEngine(fresh: true);
+        DatabaseObject dbA = OpenDaoPath(path, exclusive: false, readOnly: false, engine: engA);
+        DatabaseObject dbB = OpenDaoPath(path, exclusive: false, readOnly: false, engine: engB);
+
+        // Prime T (N=10, V=0) and U (N=1) in dbA's cache.
+        Assert.Equal(10, ReadSingleInt32(dbA, "SELECT N FROM T WHERE ID = 1"));
+        Assert.Equal(1, ReadSingleInt32(dbA, "SELECT N FROM U WHERE ID = 1"));
+
+        // In-process peer dbB commits to U -> queues page 0 + U's page on dbA's coordinator.
+        Ok(Method(dbB, "Execute", "UPDATE U SET N = N + 5 WHERE ID = 1", 128));
+        // External OS process commits to T (ID=1: N = 1010).
+        CommitExternalOsSql(path, "UPDATE T SET N = N + 1000 WHERE ID = 1");
+
+        // dbA executes UPDATE T SET V = V + 5 WHERE ID = 1: must refresh T from disk first so N=1010 is preserved!
+        Ok(Method(dbA, "Execute", "UPDATE T SET V = V + 5 WHERE ID = 1", 128));
+        Assert.Equal(1010, ReadSingleInt32(dbA, "SELECT N FROM T WHERE ID = 1"));
+        Assert.Equal(5, ReadSingleInt32(dbA, "SELECT V FROM T WHERE ID = 1"));
+
+        // Unrelated table U remains stale (1) in dbA until Idle(8).
+        Assert.Equal(1, ReadSingleInt32(dbA, "SELECT N FROM U WHERE ID = 1"));
+        Ok(Method(engA, "Idle", 8));
+        Assert.Equal(6, ReadSingleInt32(dbA, "SELECT N FROM U WHERE ID = 1"));
+
+        Ok(Method(dbB, "Close"));
+        Ok(Method(dbA, "Close"));
+    }
+
+    [Fact]
+    public void Repeated_targeted_writes_to_T_within_same_external_epoch_preserve_T_edit_context_and_keep_U_stale()
+    {
+        // Gate 4 Finding 3: after one external OS write to U, repeated targeted writes to T within dbPageTimeout
+        // must refresh T's pages only once for that external epoch rather than retiring T's edit context on every write.
+        string path = CopyFixture(RLock34TxnMainAccdbSha, "w179-finding3-epoch-dedup.accdb");
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
+
+        Assert.Equal(10, ReadSingleInt32(db, "SELECT N FROM T WHERE ID = 1"));
+        Assert.Equal(1, ReadSingleInt32(db, "SELECT N FROM U WHERE ID = 1"));
+        ulong tTableDefPage = (ulong)(uint)db.Catalog.LocalTables(db.Format).Single(e => e.Name == "T").Id;
+
+        // External OS process commits U -> 6.
+        CommitExternalOsSql(path, "UPDATE U SET N = N + 5 WHERE ID = 1");
+
+        // First write to T observes the external epoch and refreshes T's pages once.
+        Ok(Method(db, "Execute", "UPDATE T SET V = V + 1 WHERE ID = 1", 128));
+        // Second targeted refresh on T's TableDef/page 0 within the same external epoch is a no-op (returns false).
+        Assert.False(db.Session.RefreshExternallyModifiedPages(filterPages: [0UL, tTableDefPage]));
+        Ok(Method(db, "Execute", "UPDATE T SET V = V + 1 WHERE ID = 1", 128));
+        Assert.Equal(2, ReadSingleInt32(db, "SELECT V FROM T WHERE ID = 1"));
+
+        // U stays cached stale (1) until PageTimeout expiry, then refreshes to 6.
+        Assert.Equal(1, ReadSingleInt32(db, "SELECT N FROM U WHERE ID = 1"));
+        db.Session.AdvanceDiskRefreshClockForTest(5000);
+        Assert.Equal(6, ReadSingleInt32(db, "SELECT N FROM U WHERE ID = 1"));
+
+        Ok(Method(db, "Close"));
+    }
+
+    [Fact]
+    public void External_os_3260_conflict_followed_by_uncoordinated_os_commit_refreshes_T_and_preserves_U_until_page_timeout()
+    {
+        // Gate 4 Finding 5.3: exercise RefreshConflictInvalidatedPages detecting an uncoordinated external OS commit
+        // (bypassing InProcessFileCoordinator) after a 3260 conflict on T, keeping U stale until PageTimeout expiry.
+        string path = CopyFixture(RLock34TxnMainAccdbSha, "w179-finding5-uncoord-conflict.accdb");
+        DBEngineObject engHolder = CreateDaoEngine(fresh: true);
+        DBEngineObject engReader = CreateDaoEngine(fresh: true);
+        Ok(Method(engReader, "SetOption", 57, 1));
+        Ok(Method(engReader, "SetOption", 63, 5));
+
+        DatabaseObject dbHolder = OpenDaoPath(path, exclusive: false, readOnly: false, engine: engHolder);
+        DispatchObject wsHolder = Item(Recover<DispatchObject>(Ok(Get(engHolder, "Workspaces"))), 0);
+        DatabaseObject dbReader = OpenDaoPath(path, exclusive: false, readOnly: false, engine: engReader);
+
+        Assert.Equal(10, ReadSingleInt32(dbReader, "SELECT N FROM T WHERE ID = 1"));
+        Assert.Equal(1, ReadSingleInt32(dbReader, "SELECT N FROM U WHERE ID = 1"));
+
+        // Holder locks T's data page; reader hits external OS 3260 conflict on T's page, then holder rolls back.
+        Ok(Method(wsHolder, "BeginTrans"));
+        Ok(Method(dbHolder, "Execute", "UPDATE T SET N = N + 1000 WHERE ID = 1", 128));
+        Failure lockFail = Fail(Method(dbReader, "Execute", "UPDATE T SET V = V + 5 WHERE ID = 2", 128));
+        Assert.Equal(FailureKind.Dao, lockFail.Kind);
+        Assert.Equal(3260, lockFail.Number);
+        Ok(Method(wsHolder, "Rollback"));
+        Ok(Method(dbHolder, "Close"));
+
+        // Uncoordinated external OS process commits BOTH T (1010) and U (6).
+        CommitExternalOsSql(
+            path,
+            "UPDATE T SET N = N + 1000 WHERE ID = 1",
+            "UPDATE U SET N = N + 5 WHERE ID = 1");
+
+        // Within dbPageTimeout without Idle(8): conflicted T refreshes immediately (1010) while U stays stale (1).
+        Assert.Equal(1010, ReadSingleInt32(dbReader, "SELECT N FROM T WHERE ID = 1"));
+        Assert.Equal(1, ReadSingleInt32(dbReader, "SELECT N FROM U WHERE ID = 1"));
+
+        // Once dbPageTimeout expires, U refreshes to 6 (proving RefreshConflictInvalidatedPages bumped the external epoch).
+        dbReader.Session.AdvanceDiskRefreshClockForTest(5000);
+        Assert.Equal(6, ReadSingleInt32(dbReader, "SELECT N FROM U WHERE ID = 1"));
+
+        Ok(Method(dbReader, "Close"));
+    }
 }
