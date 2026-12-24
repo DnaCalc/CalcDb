@@ -2311,13 +2311,20 @@ public sealed unsafe class StandInComparisonTests
                     Assert.Equal(OleAut.S_OK, Stand.VariantChangeTypeEx(&dst, &bNum, 7177, 0, (ushort)VarType.R8));
                     Assert.Equal(OleAut.S_OK, Stand.VariantChangeTypeEx(&dst, &bDate, 1033, 0, (ushort)VarType.Date));
                 }
-                long before = GC.GetAllocatedBytesForCurrentThread();
-                for (int i = 0; i < 500; i++)
+                // Measure across attempts and take the minimum so a concurrent GC flushing this thread's TLAB cannot flake.
+                long minBytes = long.MaxValue;
+                for (int attempt = 0; attempt < 5; attempt++)
                 {
-                    _ = Stand.VariantChangeTypeEx(&dst, &bNum, 7177, 0, (ushort)VarType.R8);
-                    _ = Stand.VariantChangeTypeEx(&dst, &bDate, 1033, 0, (ushort)VarType.Date);
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    for (int i = 0; i < 500; i++)
+                    {
+                        _ = Stand.VariantChangeTypeEx(&dst, &bNum, 7177, 0, (ushort)VarType.R8);
+                        _ = Stand.VariantChangeTypeEx(&dst, &bDate, 1033, 0, (ushort)VarType.Date);
+                    }
+                    minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
+                    if (minBytes == 0) break;
                 }
-                Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+                Assert.Equal(0, minBytes);
             }
             finally
             {
@@ -2575,18 +2582,24 @@ public sealed unsafe class StandInComparisonTests
         // Invalid LCID returns false from TryCompare cleanly (matching WindowsTextCollation).
         Assert.False(CalcDb.Values.Scalar.PortableTextCollation.For(0x0009_FFFFu).TryCompare("a", "a", out _));
 
-        // Zero allocations on warm path.
+        // Zero allocations on warm path; take the minimum across attempts so a concurrent GC flushing this thread's TLAB cannot flake.
         for (int warm = 0; warm < 3; warm++)
         {
             _ = portable.Compare("a\0b", "a\0B");
             _ = portable.Compare("ß", "ss");
         }
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1000; i++)
+        long minBytes = long.MaxValue;
+        for (int attempt = 0; attempt < 5; attempt++)
         {
-            _ = portable.Compare("a\0b", "a\0B");
-            _ = portable.Compare("ß", "ss");
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                _ = portable.Compare("a\0b", "a\0B");
+                _ = portable.Compare("ß", "ss");
+            }
+            minBytes = Math.Min(minBytes, GC.GetAllocatedBytesForCurrentThread() - before);
+            if (minBytes == 0) break;
         }
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(0, minBytes);
     }
 }
