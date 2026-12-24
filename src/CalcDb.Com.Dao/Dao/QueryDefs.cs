@@ -919,6 +919,12 @@ internal sealed unsafe class QueryDefObject : DaoObject
             }
             BoundSelect? plan = Plan();
             IReadOnlyList<NativeVariant?> openValues = EffectiveParameterValues();
+            if (HasParameterTypeMismatch())
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.QueryDefExecuteAfterParameterTypeChange",
+                    "opening a QueryDef after QueryDef.SQL changed a surviving parameter's declared type is not recorded (r-cat-1/held-sql-replace)"));
+            }
             bool allowRecordedDaoBigIntParameters = EffectiveFamily == QueryFamily.Select
                 && Database.Profile.IsAce
                 && !Database.ReadOnly

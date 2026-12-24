@@ -1401,8 +1401,17 @@ internal sealed unsafe class TableDefObject : DaoObject
         {
             _owner.Database.RefreshIfPageTimeoutExpired();
             liveEntry = _owner.Database.Catalog.LocalTables(_owner.Database.Format)
-                .FirstOrDefault(e => e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase))
-                ?? liveEntry;
+                .FirstOrDefault(e => e.Id == _entry.Id && string.Equals(e.Name, _entry.Name, StringComparison.OrdinalIgnoreCase));
+            if (liveEntry is null)
+            {
+                if (DroppedByPeer && optionsMissing && recordsetType == 4)
+                {
+                    return CallResult.Fail(Failure.Dao(3078, "DAO.Database", global::CalcDb.Sql.SqlMessages.NoInputTable(_entry.Name)));
+                }
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.TableDefOpenRecordsetStale",
+                    $"TableDef.OpenRecordset on deleted or stale TableDef '{_entry.Name}' (3265/3420/3011 is not recorded)"));
+            }
         }
         return _owner.Database.OpenLocalTableRecordset(liveEntry, type: recordsetType, options: 0, lockEdit: null, fromTableDef: true);
     }

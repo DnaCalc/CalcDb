@@ -241,9 +241,12 @@ public sealed unsafe class Wave180ComR98PersistXmlPageTimeoutAndLockTests : ComM
         Assert.Equal("T", TextValue(Ok(Get(lk, "SourceTableName"))));
         Assert.False(BoolValue(Ok(Get(lk, "Updatable"))));
 
-        // Unrecorded Attributes mutation on a dbAttachExclusive linked table stays refused cleanly.
+        // Unrecorded Attributes mutation and RefreshLink on a dbAttachExclusive linked table stay refused cleanly.
         Failure putFail = Fail(Put(lk, "Attributes", 0));
         Assert.Equal(FailureKind.NotImplemented, putFail.Kind);
+        Failure refreshFail = Fail(Method(lk, "RefreshLink"));
+        Assert.Equal(FailureKind.NotModelled, refreshFail.Kind);
+        Assert.StartsWith("NotModelled.LinkedTableDefRefreshAttachExclusive:", refreshFail.Description, StringComparison.Ordinal);
 
         Ok(Method(db, "Close"));
     }
@@ -345,5 +348,36 @@ public sealed unsafe class Wave180ComR98PersistXmlPageTimeoutAndLockTests : ComM
         using OwnedVariant v = result.Value!;
         Assert.Equal(VarType.Decimal, v.Type);
         return AdoAdtgCodec.ReadDecimalValue(v).ToDecimal();
+    }
+
+    [Fact]
+    public void TableDef_OpenRecordset_after_external_peer_drop_and_page_timeout_fails_3078_instead_of_resurrecting_stale_entry()
+    {
+        // Gate 4 Finding 1: when an external peer drops T and dbPageTimeout (>= 5000 ms) expires,
+        // TableDef.OpenRecordset(dbOpenSnapshot) must not resurrect the pre-refresh CatalogEntry;
+        // it must observe DroppedByPeer and fail DAO 3078 (evidence/r-q47-bigint-expr-edges/mh-held-tdf-after-drop-accdb).
+        string path = CopyFixture(RLock34TxnMainAccdbSha, "w180-tdf-drop-pagetimeout.accdb");
+        DBEngineObject eng = CreateDaoEngine(fresh: true);
+        DatabaseObject db = OpenDaoPath(path, exclusive: false, readOnly: false, engine: eng);
+        DispatchObject tdfs = Recover<DispatchObject>(Ok(Get(db, "TableDefs")));
+        DispatchObject tdT = Item(tdfs, "T");
+
+        Assert.Equal(10, ReadFirstRowN(tdT, DbOpenSnapshot));
+
+        // External OS peer drops T cleanly after reader closed its snapshot.
+        CommitExternalOsSql(path, "DROP TABLE T");
+
+        // Within dbPageTimeout (< 5000 ms): cached T still reads 10.
+        db.Session.AdvanceDiskRefreshClockForTest(4000);
+        Assert.Equal(10, ReadFirstRowN(tdT, DbOpenSnapshot));
+
+        // Once dbPageTimeout (>= 5000 ms) expires: RefreshIfPageTimeoutExpired reloads Catalog, marks T DroppedByPeer,
+        // and TableDef.OpenRecordset(dbOpenSnapshot) fails DAO 3078 instead of reading freed pages.
+        db.Session.AdvanceDiskRefreshClockForTest(1500);
+        Failure dropFail = Fail(Method(tdT, "OpenRecordset", DbOpenSnapshot));
+        Assert.Equal(FailureKind.Dao, dropFail.Kind);
+        Assert.Equal(3078, dropFail.Number);
+
+        Ok(Method(db, "Close"));
     }
 }

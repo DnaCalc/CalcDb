@@ -3407,6 +3407,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
         {
             return CallResult.Fail(Failure.Dao(3078, "DAO.TableDef", SqlMessages.NoInputTable(tableDef.Name)));
         }
+        if (TableDefObject.HasCatalogAttachExclusive(tableDef.Entry))
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.LinkedTableDefRefreshAttachExclusive",
+                "TableDef.RefreshLink on a dbAttachExclusive linked table is not recorded"));
+        }
         if (!TryParseLinkedConnect(connectText, out string rawPath, out string? password))
         {
             return CallResult.Fail(Failure.NotModelled("NotModelled.LinkedTableDefConnect", $"TableDef.RefreshLink Connect '{connectText}' without ';DATABASE=' prefix is not recorded"));
