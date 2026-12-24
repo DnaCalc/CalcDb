@@ -1251,13 +1251,22 @@ internal static unsafe class SelectRoute
             }
             scanDatabase = new SelectSourceDatabase(database.Sql, database, new PageSource(database.Cache, snapshotOverlay), dynamicOverlay: false, snapshotOverlay, linkedScope);
         }
-        else if (recordsetType == 4
+        else if ((recordsetType == 4
+                || (recordsetType == 8
+                    && !database.ReadOnly
+                    && database.Profile.IsAce
+                    && !derived
+                    && plan.Predicate == SelectPredicate.All
+                    && plan.Parameters.Count == 0))
             && singleTableRowSelect
             && !primaryIsLinked
             && hasOrderBy
             && database.Workspace.Transactions.Depth == 0
             && !ProjectsMemoOrOle(plan))
         {
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:91-95, b:109):
+            // a depth-0 writable ACCDB single-table ORDER BY ForwardOnly (type 8) SELECT freezes its open-time
+            // ReadView like a Snapshot so Move(0)/Fields keep pre-commit values until Requery() refreshes them.
             ViewResult registered = database.Cache.RegisterView();
             if (!registered.Succeeded)
             {

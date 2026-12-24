@@ -2113,7 +2113,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
             {
                 return NotImplemented(UnrecordedOpenPropertiesReason(_session.EffectiveMode, _session.Profile.IsAce));
             }
-            return Object(_properties ??= CreateProperties(BuildOpenSlots()));
+            return Object(_properties ??= CreateProperties(BuildOpenSlots(), HasNonDefaultOleDbServices(_session)));
         }
         EffectiveProvider effective = Effective();
         switch (effective.Route)
@@ -2167,8 +2167,8 @@ internal sealed unsafe class ConnectionObject : AdoObject
         }
     }
 
-    private PropertiesObject CreateProperties(PropertySlot[] slots) =>
-        new(slots, () => ErrorsCollection.Clear(), entries => ErrorsCollection.Replace(entries));
+    private PropertiesObject CreateProperties(PropertySlot[] slots, bool restrictInventoryToNamedLookup = false) =>
+        new(slots, () => ErrorsCollection.Clear(), entries => ErrorsCollection.Replace(entries), restrictInventoryToNamedLookup: restrictInventoryToNamedLookup);
 
     private PropertySlot[] BuildOpenSlots()
     {
@@ -2494,7 +2494,7 @@ internal sealed unsafe class ConnectionObject : AdoObject
                     ErrorsCollection.Clear();
                     if (outcome.LockingMode is not null)
                     {
-                        _properties?.MarkStale(BuildOpenSlots);
+                        _properties?.MarkStale(BuildOpenSlots, restrictInventoryToNamedLookup: HasNonDefaultOleDbServices(_session));
                     }
                     else
                     {
@@ -2848,6 +2848,32 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open with Locale Identifier={localeId} (only 1033 was asked)") };
             }
 
+            // evidence/r-oledb-odbc/act-services-variants (2aaae78a8b.a1) and evidence/r-oledb-odbc/act-provider-identity (25acbba9f2.a1):
+            // only OLE DB Services values -6 (default), -5, -4, -2, -1, and 0 are recorded.
+            int oleDbServices = ReadInt32(initValues["OLE DB Services"], -6);
+            if (oleDbServices is not (-6 or -5 or -4 or -2 or -1 or 0))
+            {
+                DisposeValues(initValues);
+                return new AsyncOpenOutcome
+                {
+                    Kind = AsyncOpenOutcomeKind.Refusal,
+                    Refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenOleDbServices",
+                        $"Connection.Open with OLE DB Services={oleDbServices} is not recorded (only -6, -5, -4, -2, -1 and 0 are recorded)"),
+                };
+            }
+            if (oleDbServices != -6 && effectiveMode != 1)
+            {
+                DisposeValues(initValues);
+                return new AsyncOpenOutcome
+                {
+                    Kind = AsyncOpenOutcomeKind.Refusal,
+                    Refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenOleDbServicesMode",
+                        $"Connection.Open with explicit OLE DB Services={oleDbServices} and Mode={effectiveMode} is not recorded (evidence/r-oledb-odbc/act-services-variants records Mode=Read only)"),
+                };
+            }
+
             bool exclusive = effectiveMode == 12;
             bool readOnly = effectiveMode == 1;
             if (FileSessionPool.FindCoordinator(full) is { } existingCoord
@@ -2886,6 +2912,18 @@ internal sealed unsafe class ConnectionObject : AdoObject
                 return new AsyncOpenOutcome { Kind = AsyncOpenOutcomeKind.Refusal, Refusal = Failure.NotImplemented($"Connection.Open of this file profile ({profileRefusal})") };
             }
             FileProfile profile = selectedProfile;
+            if (!profile.IsAce && oleDbServices != -6)
+            {
+                file.Dispose();
+                DisposeValues(initValues);
+                return new AsyncOpenOutcome
+                {
+                    Kind = AsyncOpenOutcomeKind.Refusal,
+                    Refusal = Failure.NotModelled(
+                        "NotModelled.AdoOpenOleDbServicesMdb",
+                        $"Connection.Open on Jet 4 MDB with explicit OLE DB Services={oleDbServices} is not recorded (evidence/r-oledb-odbc/act-services-variants records ACCDB only)"),
+                };
+            }
 
             FormatDescriptor format = profile.Descriptor;
             string databasePassword = ReadText(initValues["Jet OLEDB:Database Password"]);
@@ -5170,6 +5208,12 @@ internal sealed unsafe class ConnectionObject : AdoObject
         int lockingMode,
         IReadOnlyDictionary<string, OwnedVariant> init)
     {
+        if (ReadInt32(init["OLE DB Services"], -6) != -6)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoOpenConnectionStringOleDbServices",
+                "Connection.ConnectionString while open with non-default OLE DB Services is not recorded (evidence/r-oledb-odbc/act-services-variants reads ConnectionString while closed only)"));
+        }
         if (TryFormatMode(mode) is not { } modeName)
         {
             return NotImplemented($"Connection.ConnectionString while open with Mode={mode} (not asked)");
@@ -5401,6 +5445,9 @@ internal sealed unsafe class ConnectionObject : AdoObject
         _properties?.Release();
         base.OnFinalRelease();
     }
+
+    private static bool HasNonDefaultOleDbServices(AdoOpenSession session) =>
+        ReadInt32(session.OpenInitValues["OLE DB Services"], -6) != -6;
 }
 
 /// <summary>ADO DataTypeEnum values and the VARTYPE a value of each is held in (II-02 values; ADO-PARAM, ADO-PROPS).</summary>

@@ -1106,7 +1106,16 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{FormatMemberName(prefix, member)}: a forward-only SELECT recordset while its Workspace has an active overlay (not recorded)"));
             }
-            if (primarySession.Cache.PublishedSerial != _openPublishedSerial)
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:91-95, b:109, b:161-165, b:215-219, b:233):
+            // after an external committed write advances PublishedSerial, a depth-0 writable ACCDB single-table ORDER BY
+            // ForwardOnly SELECT with a frozen ReadView answers Move(0), Fields/Field.Value (pre-commit view),
+            // Transactions (False), and Requery (refreshes cursor and _openPublishedSerial).
+            bool allowForwardOnlyPostPublish = IsRecordedForwardOnlyTxnReader
+                && _snapshotView is not null
+                && (prefix is null
+                    ? member is "Recordset.Requery" or "Recordset.Transactions" or "Fields" or "Field" or "Field.Value"
+                    : prefix == "Recordset." && member is "Requery" or "Transactions" or "Move" or "Fields");
+            if (primarySession.Cache.PublishedSerial != _openPublishedSerial && !allowForwardOnlyPostPublish)
             {
                 return CallResult.Fail(Failure.NotModelled("NotModelled.Edit.ForwardOnlySelectOverlay", $"{FormatMemberName(prefix, member)}: a forward-only SELECT recordset after a committed write to its Database (not recorded)"));
             }
@@ -1283,7 +1292,11 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         ? Bool(true)
         : IsUnionSnapshot
             ? Bool(false)
-            : CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetTransactions", $"Recordset.Transactions on a type {RecordsetType} query recordset (only dynaset and saved UNION snapshot are recorded)"));
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:31, b:41, b:85, b:95, b:155, b:165, b:209, b:219):
+            // depth-0 writable ACCDB local single-table Snapshot (type 4) and ForwardOnly (type 8) SELECT recordsets report Transactions = False.
+            : IsRecordedNonDynasetTransactions
+                ? Bool(false)
+                : CallResult.Fail(Failure.NotModelled("NotModelled.QueryRecordsetTransactions", $"Recordset.Transactions on a type {RecordsetType} query recordset (only dynaset, saved UNION snapshot, and depth-0 writable ACCDB local single-table snapshot/forward-only are recorded)"));
 
     /// <summary>
     /// The catalog MR2 property blob (CAT-P) of a local source table by name, read once per table on this recordset.
@@ -4421,6 +4434,12 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
                     $"Move with StartBookmark of type {sbVt} on a SELECT recordset (not recorded)"));
             }
         }
+        if (RecordsetType == 8 && PrimarySession.Cache.PublishedSerial != _openPublishedSerial && rows.Value != 0)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.Edit.ForwardOnlySelectOverlay",
+                "Recordset.Move: a forward-only SELECT recordset after a committed write to its Database (only Move(0) is recorded in evidence/r-fix-cat-txn/txn-view-readers-late)"));
+        }
         if ((_options & 256) != 0 && rows.Value < 0)
         {
             return Fail(3219, DaoErrors.InvalidOperation);
@@ -5210,10 +5229,13 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
             && _initialParameterValues is not null
             && (_options & 64) == 0
             && (_hasOrderBy || RecordsetType == 2);
+        // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:109, b:233):
+        // Requery on a depth-0 writable ACCDB local single-table ORDER BY ForwardOnly (type 8) SELECT recordset refreshes the cursor.
+        bool allowSingleTableForwardOnlyRequery = IsRecordedForwardOnlyTxnReader;
         if (_appendOnly
             || (_options & 64) != 0
             || (IsMdb && !isUngroupedAggregateSnapshot && !(RecordsetType is 2 or 4 && _openLevels.Length == 0))
-            || RecordsetType is not (2 or 4)
+            || (RecordsetType is not (2 or 4) && !allowSingleTableForwardOnlyRequery)
             || (!_isSingleTableRowSelect && !allowUpdatableJoinDynaset && !allowKnownNonUpdatableNoOrderDynaset && !isUngroupedAggregateSnapshot)
             || (_isSingleTableRowSelect && !_hasOrderBy && !allowSingleTableNoOrderDynaset && !allowKnownNonUpdatableNoOrderDynaset && !(Plan.Parameters.Count > 0 && allowParameterizedSingleTable))
             || (Plan.Parameters.Count > 0 && !allowParameterizedSingleTable)
@@ -7463,6 +7485,27 @@ internal sealed unsafe class SelectRecordsetObject : DaoObject, IDatabaseRecords
         fkId = read.Value.Kind == NativeKind.Long ? (int)read.Value.Integer : null;
         return true;
     }
+
+    private bool IsRecordedNonDynasetTransactions =>
+        !IsMdb
+        && !Database.ReadOnly
+        && RecordsetType is 4 or 8
+        && _isSingleTableRowSelect
+        && !_isDerived
+        && Plan.Parameters.Count == 0
+        && Plan.Predicate == SelectPredicate.All
+        && Plan.Sources.Count == 1
+        && Plan.Sources[0].Table is { } table
+        && !Database.Sql.IsLinkedTargetTable(table)
+        && _options == 0
+        && _openLevels.Length == 0
+        && Database.Workspace.Transactions.Depth == 0;
+
+    private bool IsRecordedForwardOnlyTxnReader =>
+        IsRecordedNonDynasetTransactions
+        && RecordsetType == 8
+        && _hasOrderBy
+        && !_appendOnly;
 }
 
 /// <summary>The VARIANT result of a value the SQL layer made: a result cell, or a QueryDef's parameter value.</summary>

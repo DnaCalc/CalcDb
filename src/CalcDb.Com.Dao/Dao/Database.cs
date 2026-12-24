@@ -129,6 +129,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
     private Dictionary<int, int>? _sessionTableDefRowCounts;
     private Dictionary<int, Dictionary<string, int>>? _sessionIndexDistinctCounts;
     private Dictionary<int, List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>>? _sessionTableDefFields;
+    private Dictionary<int, HashSet<string>>? _unrefreshedAppendedComplexFields;
     private Dictionary<int, string>? _linkedSessionConnects;
 
     /// <summary>Monotonically increases whenever tables or saved queries change on this handle so held QueryDefs re-plan against the new schema (r-cat-1/nested-querydef).</summary>
@@ -260,8 +261,32 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
+    internal void MarkUnrefreshedAppendedComplexField(int tableId, string columnName)
+    {
+        _unrefreshedAppendedComplexFields ??= [];
+        if (!_unrefreshedAppendedComplexFields.TryGetValue(tableId, out HashSet<string>? names))
+        {
+            names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _unrefreshedAppendedComplexFields[tableId] = names;
+        }
+        names.Add(columnName);
+    }
+
+    internal bool IsUnrefreshedAppendedComplexField(int tableId, string columnName) =>
+        _unrefreshedAppendedComplexFields is not null
+        && _unrefreshedAppendedComplexFields.TryGetValue(tableId, out HashSet<string>? names)
+        && names.Contains(columnName);
+
+    internal void ClearUnrefreshedAppendedComplexFields(int tableId) =>
+        _unrefreshedAppendedComplexFields?.Remove(tableId);
+
     internal void RemoveCachedTableDefField(int tableId, string fieldName)
     {
+        if (_unrefreshedAppendedComplexFields is not null
+            && _unrefreshedAppendedComplexFields.TryGetValue(tableId, out HashSet<string>? unrefreshed))
+        {
+            unrefreshed.Remove(fieldName);
+        }
         if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached))
         {
             return;
@@ -278,6 +303,12 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
     internal void RenameCachedTableDefField(int tableId, string oldName, ColumnDescriptor updatedColumn, PropertyBlob? blob)
     {
+        if (_unrefreshedAppendedComplexFields is not null
+            && _unrefreshedAppendedComplexFields.TryGetValue(tableId, out HashSet<string>? unrefreshed)
+            && unrefreshed.Remove(oldName))
+        {
+            unrefreshed.Add(updatedColumn.Name);
+        }
         if (_sessionTableDefFields is null || !_sessionTableDefFields.TryGetValue(tableId, out List<(ColumnDescriptor Column, PropertyBlob? Blob, int? CachedComplexDaoType)>? cached))
         {
             return;
@@ -292,7 +323,11 @@ internal sealed unsafe class DatabaseObject : DaoObject
         }
     }
 
-    internal void InvalidateTableDefFields(int tableId) => _sessionTableDefFields?.Remove(tableId);
+    internal void InvalidateTableDefFields(int tableId)
+    {
+        _sessionTableDefFields?.Remove(tableId);
+        _unrefreshedAppendedComplexFields?.Remove(tableId);
+    }
     private CatalogSnapshot? _overlayCatalog;
     private CatalogSnapshot? _pendingDeferredCatalog;
     private IReadOnlyList<Relationship>? _overlayRelationships;
@@ -2537,6 +2572,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _sessionTableDefRowCounts?.Remove(entry.Id);
         _sessionIndexDistinctCounts?.Remove(entry.Id);
         _sessionTableDefFields?.Remove(entry.Id);
+        _unrefreshedAppendedComplexFields?.Remove(entry.Id);
         _linkedSessionConnects?.Remove(entry.Id);
         foreach (TableDefObject held in _heldTableDefs.ToArray())
         {
@@ -3938,7 +3974,19 @@ internal sealed unsafe class DatabaseObject : DaoObject
                     int? addedComplexType = addedCol.TypeCode == NativeTypes.Complex
                         ? ResolveTableComplexColumnDaoType(tableDef, (int)updatedDef.FirstPage, addedCol.Name)
                         : null;
-                    AppendCachedTableDefField(tableDef.Entry.Id, addedCol, tableDef.Blob, addedComplexType);
+                    if (addedCol.TypeCode == NativeTypes.Complex)
+                    {
+                        // evidence/r-def-cat-txn/cx-drop-complex-column-then-compact (4becf71f99.a1 calls 69[2].1, 89[2].1)
+                        // and evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (calls 53[2..3].1):
+                        // a DAO-appended complex field reports raw NativeTypes.Complex (18) through TableDef.Fields until
+                        // TableDef.Fields.Refresh(), TableDefs.Refresh(), or reopen resolves MSysComplexColumns (101..109).
+                        MarkUnrefreshedAppendedComplexField(tableDef.Entry.Id, addedCol.Name);
+                    }
+                    AppendCachedTableDefField(
+                        tableDef.Entry.Id,
+                        addedCol,
+                        tableDef.Blob,
+                        addedCol.TypeCode == NativeTypes.Complex ? NativeTypes.Complex : addedComplexType);
                     tableDef.RelistFieldsFromCache();
                     field.Attach(tableDef, fields, addedCol, ordinal, addedComplexType);
                     fields.RegisterHeld(addedCol.Name, field);
@@ -5177,6 +5225,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _sessionTableDefRowCounts?.Clear();
         _sessionIndexDistinctCounts?.Clear();
         _sessionTableDefFields?.Clear();
+        _unrefreshedAppendedComplexFields?.Clear();
         // r-fix-cat-txn/link-relink-bad-targets-own-link call 23: TableDefs.Refresh clears session linked-Connect overrides so re-fetched TableDefs read canonical catalog Connect.
         _linkedSessionConnects?.Clear();
         HashSet<TableDefObject>? visited = null;
@@ -6665,6 +6714,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
 
         ClearOverlaySchemaCache();
         _sessionTableDefFields?.Clear();
+        _unrefreshedAppendedComplexFields?.Clear();
         foreach (IDatabaseRecordset r in _recordsets.ToArray())
         {
             r.RolledBack(level, outermost);
@@ -6821,6 +6871,7 @@ internal sealed unsafe class DatabaseObject : DaoObject
         _sessionTableDefRowCounts?.Clear();
         _sessionIndexDistinctCounts?.Clear();
         _sessionTableDefFields?.Clear();
+        _unrefreshedAppendedComplexFields?.Clear();
         _linkedSessionConnects?.Clear();
         _containers?.Release();
         _containers = null;

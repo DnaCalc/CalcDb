@@ -251,11 +251,15 @@ public sealed unsafe class DaoSelectPopulationTests : IDisposable
         Ok(Method(mdbDyn, "Requery"));
         Ok(Method(mdbDyn, "Close"));
 
-        // ForwardOnly RecordCount and Requery are unrecorded.
+        // ForwardOnly RecordCount is unrecorded; writable ACCDB depth-0 ORDER BY ForwardOnly Requery is recorded
+        // (evidence/r-fix-cat-txn/txn-view-readers-late e1bba430ef.a1 calls b:109, b:233), while MDB ForwardOnly Requery stays refused.
         SelectRecordsetObject fwd = OpenSelect(accdb, "SELECT ID, V FROM R ORDER BY ID", 8);
         AssertNotModelled(Get(fwd, "RecordCount"), "NotModelled.QueryRecordCount.ForwardOnly");
-        AssertNotModelled(Method(fwd, "Requery"), "NotModelled.QueryRecordsetRequery");
+        Ok(Method(fwd, "Requery"));
         Ok(Method(fwd, "Close"));
+        SelectRecordsetObject mdbFwd = OpenSelect(mdb, "SELECT ID, V FROM R ORDER BY ID", 8);
+        AssertNotModelled(Method(mdbFwd, "Requery"), "NotModelled.QueryRecordsetRequery");
+        Ok(Method(mdbFwd, "Close"));
 
         // Non-QueryDef Requery arguments raise 3421 (Data type conversion error); actual QueryDef argument remains refused by name
         // (evidence/r-q68-ready-gate/cursor-percent-partial-and-requery-accdb 0e40d843b2.a1 calls 130-132, 154).

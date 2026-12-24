@@ -1129,6 +1129,7 @@ internal sealed unsafe class TableDefObject : DaoObject
         }
         if (reload && !_suppressReloadOnRelist)
         {
+            _owner.Database.ClearUnrefreshedAppendedComplexFields(_entry.Id);
             Refresh();
         }
         if (Definition is not { } d)
@@ -1185,7 +1186,9 @@ internal sealed unsafe class TableDefObject : DaoObject
             string colName = _sessionFieldOrder[i];
             ColumnDescriptor col = visibleColumns.First(c => string.Equals(c.Name, colName, StringComparison.OrdinalIgnoreCase));
             int? complexDaoType = col.TypeCode == NativeTypes.Complex
-                ? _owner.Database.ResolveTableComplexColumnDaoType(this, tableId, col.Name)
+                ? (_owner.Database.IsUnrefreshedAppendedComplexField(_entry.Id, col.Name)
+                    ? NativeTypes.Complex
+                    : _owner.Database.ResolveTableComplexColumnDaoType(this, tableId, col.Name))
                 : null;
             ordered[i] = (col, complexDaoType);
         }
@@ -1970,6 +1973,13 @@ internal sealed unsafe class DefinitionFieldObject : DaoObject
         int tableId = t?.Definition is { } d ? (int)d.FirstPage : t?.Entry.Id ?? 0;
         if ((_column.CalculatedResultType ?? _column.TypeCode) == NativeTypes.Complex)
         {
+            if (t is not null && _owner.Database.IsUnrefreshedAppendedComplexField(t.Entry.Id, _column.Name))
+            {
+                // evidence/r-def-cat-txn/cx-drop-complex-column-then-compact (4becf71f99.a1 calls 69[2].1, 89[2].1)
+                // and evidence/r-q63-ready-gate/complex-fields-and-column-history-accdb (calls 53[2..3].1):
+                // until TableDef.Fields.Refresh(), TableDefs.Refresh(), or reopen, an appended complex field reports 18.
+                return NativeTypes.Complex;
+            }
             int? live = t is not null
                 ? _owner.Database.ResolveTableComplexColumnDaoType(t, tableId, _column.Name)
                 : _owner.Database.ResolveComplexColumnDaoType(tableId, _column.Name);

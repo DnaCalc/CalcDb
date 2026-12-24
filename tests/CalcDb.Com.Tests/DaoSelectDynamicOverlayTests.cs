@@ -369,7 +369,16 @@ public sealed unsafe class DaoSelectDynamicOverlayTests : IDisposable
         SelectRecordsetObject rs1 = OpenSelect(db1, "SELECT ID, V, S FROM T ORDER BY ID", 2);
         SelectRecordsetObject rsSnap = OpenSelect(db1, "SELECT ID, V, S FROM T ORDER BY ID", 4);
         Assert.True(BoolValue(Ok(Get(rs1, "Transactions"))));
-        AssertNotModelled(Get(rsSnap, "Transactions"), "NotModelled.QueryRecordsetTransactions");
+        if (mdb)
+        {
+            AssertNotModelled(Get(rsSnap, "Transactions"), "NotModelled.QueryRecordsetTransactions");
+        }
+        else
+        {
+            // evidence/r-fix-cat-txn/txn-view-readers-late (e1bba430ef.a1 calls b:31, b:85, b:155, b:209):
+            // writable ACCDB single-table Snapshot SELECT reports Transactions = False.
+            Assert.False(BoolValue(Ok(Get(rsSnap, "Transactions"))));
+        }
         Ok(Method(rsSnap, "Close"));
 
         DispatchObject rs2 = Recover<DispatchObject>(Ok(Method(db1, "OpenRecordset", "T2", 1)));

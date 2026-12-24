@@ -288,9 +288,22 @@ internal static class AceProperties
         }
         foreach (var init in InitInventory)
         {
-            if (init.Name is "OLE DB Services" or "Persist Security Info")
+            if (init.Name == "Persist Security Info")
             {
                 continue;
+            }
+            if (init.Name == "OLE DB Services")
+            {
+                // evidence/r-oledb-odbc/act-services-variants (2aaae78a8b.a1 calls 12-14, 58-60, 104-106, 150, 196)
+                // and evidence/r-oledb-odbc/act-provider-identity (25acbba9f2.a1 call 159):
+                // open Connection.Properties retains "OLE DB Services" (Value = captured, Attributes = 1537) when
+                // OLE DB Services is -1, -2, or -4 (DBPROPVAL_OS_CLIENTCURSOR bit 0x04 set) and omits it (0x800A0CC1)
+                // when -5, 0, or default -6.
+                if (!initValues.TryGetValue(init.Name, out OwnedVariant? servicesVal)
+                    || TryReadInt32(servicesVal) is not (-1 or -2 or -4))
+                {
+                    continue;
+                }
             }
             OwnedVariant value = init.Name switch
             {
@@ -687,6 +700,14 @@ internal static class AceProperties
         }
         return nameOnly;
     }
+
+    private static unsafe int? TryReadInt32(OwnedVariant variant) =>
+        variant.Type switch
+        {
+            VarType.I4 => (int)variant.Pointer->Int64,
+            VarType.I2 => (short)variant.Pointer->Int64,
+            _ => null,
+        };
 }
 
 internal enum PropertiesMode : byte
@@ -784,6 +805,8 @@ internal sealed class PropertiesObject : AdoObject
     private readonly Action<AdoErrorEntry[]> _onReadOnlyPropertyPut;
     private readonly PropertiesMode _mode;
     private readonly bool _allowStringMiss;
+    private bool _restrictInventoryToNamedLookup;
+    private bool _pendingRestrictInventoryToNamedLookup;
     private PropertySlot[] _slots;
     private PropertyObject?[] _wrappers;
     private string[] _names;
@@ -796,7 +819,8 @@ internal sealed class PropertiesObject : AdoObject
         Action onLookupMiss,
         Action<AdoErrorEntry[]> onReadOnlyPropertyPut,
         PropertiesMode mode = PropertiesMode.Connection,
-        bool allowStringMiss = false) : base(Decl, Vtable, "ADODB.Properties")
+        bool allowStringMiss = false,
+        bool restrictInventoryToNamedLookup = false) : base(Decl, Vtable, "ADODB.Properties")
     {
         _slots = initialSlots;
         _wrappers = new PropertyObject?[initialSlots.Length];
@@ -805,6 +829,8 @@ internal sealed class PropertiesObject : AdoObject
         _onReadOnlyPropertyPut = onReadOnlyPropertyPut;
         _mode = mode;
         _allowStringMiss = allowStringMiss;
+        _restrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
+        _pendingRestrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
     }
 
     protected override OperationTable Table => Operations;
@@ -814,10 +840,11 @@ internal sealed class PropertiesObject : AdoObject
     /// wrappers until the collection itself is next touched (r-oledb-odbc/prop-jet-options j9/j10;
     /// r-fix-wire-ado/ado-open-provider-property-ace-first).
     /// </summary>
-    public void MarkStale(Func<PropertySlot[]> nextSlots)
+    public void MarkStale(Func<PropertySlot[]> nextSlots, bool restrictInventoryToNamedLookup = false)
     {
         _pendingRefusal = null;
         _pendingFactory = nextSlots;
+        _pendingRestrictInventoryToNamedLookup = restrictInventoryToNamedLookup;
     }
 
     /// <summary>
@@ -924,6 +951,7 @@ internal sealed class PropertiesObject : AdoObject
         _slots = nextSlots;
         _wrappers = new PropertyObject?[nextSlots.Length];
         _names = [.. nextSlots.Select(s => s.Descriptor.Name)];
+        _restrictInventoryToNamedLookup = _pendingRestrictInventoryToNamedLookup;
     }
 
     private CallResult GetCount()
@@ -941,6 +969,12 @@ internal sealed class PropertiesObject : AdoObject
             return NotImplemented($"{_mode} Recordset.Properties.Count (not recorded)");
         }
         EnsureFresh();
+        if (_restrictInventoryToNamedLookup)
+        {
+            return CallResult.Fail(Failure.NotModelled(
+                "NotModelled.AdoOpenPropertiesOleDbServicesInventory",
+                "Connection.Properties.Count while open with non-default OLE DB Services is not recorded (evidence/r-oledb-odbc/act-services-variants queries named properties only)"));
+        }
         return Int32(_slots.Length);
     }
 
@@ -1116,6 +1150,16 @@ internal sealed class PropertiesObject : AdoObject
                 return NotImplemented($"{kindLabel}.Properties.Item('{propName}') miss (not recorded)");
             }
             return NotImplemented($"{kindLabel}.Properties.Item with out-of-range ordinal or unrecorded index form");
+        }
+        if (_restrictInventoryToNamedLookup)
+        {
+            NativeVariant idxDeref = ByRefValues.Dereference(Args.Cell(index));
+            if (idxDeref.Type != VarType.Bstr)
+            {
+                return CallResult.Fail(Failure.NotModelled(
+                    "NotModelled.AdoOpenPropertiesOleDbServicesInventory",
+                    "Connection.Properties.Item(ordinal) while open with non-default OLE DB Services is not recorded (evidence/r-oledb-odbc/act-services-variants queries named properties only)"));
+            }
         }
         switch (AdoLookup.Find(index, _names, out int ordinal))
         {
